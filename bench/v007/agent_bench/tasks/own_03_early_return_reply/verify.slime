@@ -1,0 +1,4 @@
+test "verify_own_03" {
+    assert handle_qty(0u32, take Reply { req_id: 1u64 }) == 400u32
+    assert handle_qty(3u32, take Reply { req_id: 2u64 }) == 201u32
+}

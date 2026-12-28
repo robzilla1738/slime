@@ -1,7 +1,7 @@
 //! Resident check and test runner. Reconcile the input digest before publishing results.
 //! A revision with unrecognized changes goes through normal package compilation.
 use crate::commands::{json_escape, TestProgram};
-use crate::source_watch::{revision, Change, Inputs, Notifications, Snapshot};
+use crate::source_watch::{revision, Change, Inputs, Notifications, Refresh, Snapshot};
 use slime_diagnostics::FileId;
 use slime_mir::Span;
 use slime_pkg::Manifest;
@@ -9,10 +9,19 @@ use slime_syntax::{lex, token::TokenKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(crate) enum PatchOutcome {
+    Applied,
+    /// `mir` is untouched and the single changed patchable file was empty or
+    /// syntactically incomplete; carry that snapshot so retry can recover
+    /// incrementally if the write completes during a failed cold compile.
+    Transient(Snapshot),
+    Failed,
+}
+
 pub(crate) trait Revision {
     fn inputs(&self) -> &Inputs;
     fn into_inputs(self) -> Inputs;
-    fn patch(&mut self, files: Snapshot, watcher: Option<&mut Notifications>) -> Option<()>;
+    fn patch(&mut self, files: Snapshot, watcher: Option<&mut Notifications>) -> PatchOutcome;
     fn publish(&mut self, _file: &str) {}
     fn rejection(&self, _json: bool) -> Option<String> {
         None
@@ -35,31 +44,91 @@ impl Revision for TestProgram {
     fn inputs(&self) -> &Inputs {
         &self.inputs
     }
-    fn patch(&mut self, files: Snapshot, _: Option<&mut Notifications>) -> Option<()> {
+    fn patch(&mut self, files: Snapshot, mut watcher: Option<&mut Notifications>) -> PatchOutcome {
         if self.gpu.is_some() || self.mir.contains_secrets {
-            return None;
+            return PatchOutcome::Failed;
         }
-        let edit = VerifiedEdit::read(&self.inputs, files)?;
-        let (id, path) = patch_revision(
-            &mut self.inputs,
-            &mut self.sources,
-            &mut self.mir,
-            edit,
-            WatchMode::Test,
-        )?;
+        let Some(mut edit) = VerifiedEdit::read(&self.inputs, files, watcher.as_deref_mut()) else {
+            return if watcher.is_some() && self.inputs.snapshot() == self.inputs.files {
+                PatchOutcome::Applied
+            } else {
+                PatchOutcome::Failed
+            };
+        };
+        let mut retried = false;
+        let (id, path) = loop {
+            match patch_revision(
+                &mut self.inputs,
+                &mut self.sources,
+                &mut self.mir,
+                edit,
+                WatchMode::Test,
+            ) {
+                PatchResult::Applied(id, path) => break (id, path),
+                PatchResult::Mutated => return PatchOutcome::Failed,
+                PatchResult::Unmodified { files, transient } => {
+                    let Some(w) = (!retried).then_some(watcher.as_deref_mut()).flatten() else {
+                        return if transient {
+                            PatchOutcome::Transient(files)
+                        } else {
+                            PatchOutcome::Failed
+                        };
+                    };
+                    // If an empty or partial in-place save finished right after
+                    // settle() returned, retry the newer snapshot once before
+                    // falling back to package compilation.
+                    let latest = self.inputs.snapshot();
+                    if latest == self.inputs.files {
+                        return PatchOutcome::Applied;
+                    }
+                    if latest == files {
+                        return if transient {
+                            PatchOutcome::Transient(files)
+                        } else {
+                            PatchOutcome::Failed
+                        };
+                    }
+                    let Some(settled) = w.settle(&self.inputs, latest, false) else {
+                        return if self.inputs.snapshot() == self.inputs.files {
+                            PatchOutcome::Applied
+                        } else {
+                            PatchOutcome::Failed
+                        };
+                    };
+                    let Some(next) = VerifiedEdit::read(&self.inputs, settled, None) else {
+                        return PatchOutcome::Failed;
+                    };
+                    edit = next;
+                    retried = true;
+                }
+            }
+        };
         self.bodies.invalidate(id);
+        debug_assert!({
+            let f = &self.mir.functions[id.index()];
+            !f.is_step
+                && f.intrinsic.is_none()
+                && !f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+                    matches!(s, slime_mir::Statement::Assign { rvalue: slime_mir::Rvalue::StaticBytes(_), .. })
+                })
+        });
         if let Some(lock) = self.lockfile.as_mut() {
             for p in &mut lock.packages {
-                let root = self.inputs.roots.get(&p.name)?;
+                let Some(root) = self.inputs.roots.get(&p.name) else {
+                    return PatchOutcome::Failed;
+                };
                 if path.starts_with(root) {
                     if p.trusted || p.git_rev.is_some() || p.ed25519_sig.is_some() {
-                        return None;
+                        return PatchOutcome::Failed;
                     }
-                    p.sha256 = self.inputs.package_digest(root, &self.sources)?;
+                    let Some(sha256) = self.inputs.package_digest(root, &self.sources) else {
+                        return PatchOutcome::Failed;
+                    };
+                    p.sha256 = sha256;
                 }
             }
         }
-        Some(())
+        PatchOutcome::Applied
     }
 }
 
@@ -86,6 +155,18 @@ fn requested() -> Result<bool, String> {
     }
 }
 
+fn refresh_fields(refresh: &Refresh) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut fields = format!(r#""refresh_ms":{:.3}"#, ms(refresh.elapsed));
+    if let Some(v) = &refresh.vnodes {
+        fields.push_str(&format!(
+            r#","vnode_refresh":{{"changed":{},"adopted":{},"identity_ms":{:.6},"acquire_ms":{:.6},"register_ms":{:.6}}}"#,
+            v.changed, v.adopted, ms(v.identity), ms(v.acquire), ms(v.register)
+        ));
+    }
+    fields
+}
+
 impl Mode {
     fn wait(self, notifications: &mut Option<Notifications>, inputs: &Inputs) -> Result<Option<Change>, String> {
         if self != Self::Stdin {
@@ -97,8 +178,10 @@ impl Mode {
         }
         let start = Instant::now();
         Ok(Some(Change {
+            pending: None,
             files: inputs.snapshot(),
             wakeup: "stdin",
+            refresh: Refresh::default(),
             settle_ms: start.elapsed().as_secs_f64() * 1000.0,
         }))
     }
@@ -113,6 +196,8 @@ pub(crate) fn run<P: Revision>(
 ) -> Result<i32, String> {
     let event = if mode == Mode::Tests { "tests" } else { "check" };
     let mut resident: Option<P> = None;
+    let mut fallback: Option<P> = None;
+    let mut failed_files: Option<Snapshot> = None;
     let mut notifications: Option<Notifications> = None;
     let mut previous: Option<Inputs> = None;
     let mut error = None;
@@ -120,12 +205,56 @@ pub(crate) fn run<P: Revision>(
     let mut retry = 100;
     // Each wake belongs to one attempt. A superseded build or error retry
     // must never report the previous edit's notification and patch costs.
-    let mut pending = Some(("startup", 0.0, 0.0));
+    let mut pending = Some(("startup", 0.0, Refresh::default(), 0.0));
     loop {
-        let (wakeup, mut settle_ms, patch_ms) = pending.take().unwrap_or(("retry", 0.0, 0.0));
+        let (wakeup, mut settle_ms, refresh, mut patch_ms) =
+            pending.take().unwrap_or(("retry", 0.0, Refresh::default(), 0.0));
         let start = Instant::now();
+        if resident.is_none() {
+            if let Some(mut old) = fallback.take() {
+                let failed = failed_files.take();
+                let latest = old.inputs().snapshot();
+                if latest == old.inputs().files {
+                    resident = Some(old);
+                } else if failed.as_ref() != Some(&latest) {
+                    let settle_start = Instant::now();
+                    let settled = if let Some(w) = notifications.as_mut() {
+                        w.settle(old.inputs(), latest, false)
+                    } else {
+                        Some(latest)
+                    };
+                    settle_ms += settle_start.elapsed().as_secs_f64() * 1000.0;
+                    match settled {
+                        None if old.inputs().snapshot() == old.inputs().files => {
+                            resident = Some(old);
+                        }
+                        Some(files) => {
+                            let patch_start = Instant::now();
+                            let outcome = old.patch(files, notifications.as_mut());
+                            patch_ms += patch_start.elapsed().as_secs_f64() * 1000.0;
+                            match outcome {
+                                PatchOutcome::Applied => resident = Some(old),
+                                PatchOutcome::Transient(snapshot) => {
+                                    failed_files = Some(snapshot);
+                                    fallback = Some(old);
+                                }
+                                PatchOutcome::Failed => previous = Some(old.into_inputs()),
+                            }
+                        }
+                        None => previous = Some(old.into_inputs()),
+                    }
+                } else {
+                    failed_files = failed;
+                    fallback = Some(old);
+                }
+            }
+        }
         let incremental = resident.is_some();
-        let before = previous.as_ref().map(|inputs| revision(&inputs.snapshot()));
+        let before = if let Some(inputs) = previous.as_ref() {
+            Some(revision(&inputs.snapshot()))
+        } else {
+            failed_files.as_ref().map(revision)
+        };
         let mut program = match resident.take().map(Ok).unwrap_or_else(&compile) {
             Ok(program) => program,
             Err(message) => {
@@ -133,9 +262,16 @@ pub(crate) fn run<P: Revision>(
                 // Rediscover until the graph is valid, reporting each error once.
                 // A repair may touch many packages during one compile. Never
                 // report a diagnostic from a known mixed input snapshot.
-                if previous.as_ref().map(|i| revision(&i.snapshot())) != before {
+                let current_inputs = previous
+                    .as_ref()
+                    .or_else(|| fallback.as_ref().map(Revision::inputs));
+                if current_inputs.map(|i| revision(&i.snapshot())) != before {
                     retry = 100;
                     continue;
+                }
+                if let Some(old) = fallback.take() {
+                    failed_files = None;
+                    previous = Some(old.into_inputs());
                 }
                 if mode == Mode::Stdin || error.as_ref() != Some(&(before, message.clone())) {
                     generation += 1;
@@ -161,7 +297,7 @@ pub(crate) fn run<P: Revision>(
                     if !requested()? {
                         return Ok(0);
                     }
-                    pending = Some(("stdin", 0.0, 0.0));
+                    pending = Some(("stdin", 0.0, Refresh::default(), 0.0));
                     continue;
                 }
                 if let (Some(w), Some(inputs)) = (&mut notifications, &previous) {
@@ -174,8 +310,16 @@ pub(crate) fn run<P: Revision>(
             }
         };
         previous = None;
+        fallback = None;
+        failed_files = None;
         if !incremental {
             notifications = (mode != Mode::Stdin).then(|| Notifications::new(program.inputs()));
+            #[cfg(target_os = "macos")]
+            if mode == Mode::Check {
+                if let Some(watcher) = &mut notifications {
+                    watcher.enable_editor_channel();
+                }
+            }
             // Error recovery bypasses Notifications::wait because the graph
             // may have changed. Give newly discovered inputs the same settling
             // interval before accepting the repair, including an empty suite.
@@ -193,21 +337,21 @@ pub(crate) fn run<P: Revision>(
                 continue;
             }
         }
+        // Tests stream progress. Report checks only after verifying every input.
         let id = revision(&program.inputs().files);
-        if !json {
-            println!("revision {} ({id})", generation + 1);
-        }
         if let Some(message) = program.rejection(json) {
             // An invalid signature never becomes executable or reusable.
             // Reconcile every input, even when only one event woke us up.
             if program.inputs().snapshot() == program.inputs().files {
                 generation += 1;
                 if json {
+                    let refresh = refresh_fields(&refresh);
                     println!(
-                        r#"{{"event":"error","generation":{generation},"observed_revision":"{id}","file":"{}","incremental":true,"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},"patch_ms":{patch_ms:.3},"diagnostics":{message}}}"#,
+                        r#"{{"event":"error","generation":{generation},"observed_revision":"{id}","file":"{}","incremental":true,"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},{refresh},"patch_ms":{patch_ms:.3},"diagnostics":{message}}}"#,
                         json_escape(file)
                     );
                 } else {
+                    println!("revision {generation} ({id})");
                     eprintln!("{message}");
                 }
             } else {
@@ -215,6 +359,9 @@ pub(crate) fn run<P: Revision>(
                 continue;
             }
         } else {
+            if !json && mode == Mode::Tests {
+                println!("revision {} ({id})", generation + 1);
+            }
             let mut summary = String::new();
             let execution = Instant::now();
             let _code = execute(&mut program, start, &mut summary)?;
@@ -229,28 +376,53 @@ pub(crate) fn run<P: Revision>(
             generation += 1;
             if json {
                 let verify_ms = verify.elapsed().as_secs_f64() * 1000.0;
+                let refresh = refresh_fields(&refresh);
                 let body = summary.strip_prefix('{').ok_or("missing test summary")?;
                 println!(
-                    r#"{{"event":"{event}","generation":{generation},"revision":"{id}","incremental":{incremental},"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},"patch_ms":{patch_ms:.3},"execute_ms":{execute_ms:.3},"reconcile_ms":{verify_ms:.3},{body}"#
+                    r#"{{"event":"{event}","generation":{generation},"revision":"{id}","incremental":{incremental},"wakeup":"{wakeup}","settle_ms":{settle_ms:.3},{refresh},"patch_ms":{patch_ms:.3},"execute_ms":{execute_ms:.3},"reconcile_ms":{verify_ms:.3},{body}"#
                 );
+            } else if mode != Mode::Tests {
+                println!("revision {generation} ({id})");
+                eprint!("{summary}");
+                println!("ok: {file} (0 errors)");
             }
         }
         let Some(change) = mode.wait(&mut notifications, program.inputs())? else {
             return Ok(0);
         };
         let patch = Instant::now();
-        if change.files == program.inputs().files
-            || program.patch(change.files, notifications.as_mut()).is_some()
-        {
-            resident = Some(program);
+        let outcome = if change.files == program.inputs().files {
+            PatchOutcome::Applied
         } else {
-            previous = Some(program.into_inputs());
+            program.patch(change.files, notifications.as_mut())
+        };
+        let patch_ms = patch.elapsed().as_secs_f64() * 1000.0;
+        let mut settle_ms = change.settle_ms;
+        let stable = if let Some(check) = change.pending {
+            let start = Instant::now();
+            let watcher = notifications.as_mut().ok_or("missing check watcher")?;
+            let stable = check.confirm(watcher, program.inputs());
+            // Attribute only the remaining wait to settling. The patch
+            // already accounts for time spent inside the quiet interval.
+            settle_ms += start.elapsed().as_secs_f64() * 1000.0;
+            stable
+        } else {
+            true
+        };
+        match outcome {
+            PatchOutcome::Applied if stable => {
+                resident = Some(program);
+                pending = Some((change.wakeup, settle_ms, change.refresh, patch_ms));
+            }
+            PatchOutcome::Transient(snapshot) if stable && mode == Mode::Tests => {
+                failed_files = Some(snapshot);
+                fallback = Some(program);
+            }
+            _ => {
+                previous = Some(program.into_inputs());
+                pending = Some((change.wakeup, settle_ms, change.refresh, patch_ms));
+            }
         }
-        pending = Some((
-            change.wakeup,
-            change.settle_ms,
-            patch.elapsed().as_secs_f64() * 1000.0,
-        ));
     }
 }
 
@@ -354,6 +526,25 @@ fn lower_closed_leaf(
     Some((f, mir.assertion_messages))
 }
 
+enum PatchError {
+    Unmodified,
+    Mutated,
+}
+
+enum PatchResult {
+    Applied(slime_mir::FuncId, PathBuf),
+    Unmodified { files: Snapshot, transient: bool },
+    Mutated,
+}
+
+fn is_incomplete_source(id: FileId, edition: slime_pkg::Edition, text: &str) -> bool {
+    text.is_empty()
+        || lex(id, text).diagnostics.has_errors()
+        || slime_syntax::parse_with_edition(id, text, edition)
+            .diagnostics
+            .has_errors()
+}
+
 fn patch_release(
     mir: &mut slime_mir::Module,
     fid: slime_mir::FuncId,
@@ -362,8 +553,8 @@ fn patch_release(
     new: &str,
     first: usize,
     updated_end: u32,
-) -> Option<()> {
-    let func = mir.functions.get_mut(fid.index())?;
+) -> Result<(), PatchError> {
+    let func = mir.functions.get_mut(fid.index()).ok_or(PatchError::Unmodified)?;
     let id = FileId(func.span.file);
     let start = func.span.start as usize;
     let end = func.span.end;
@@ -385,8 +576,8 @@ fn patch_release(
         };
         (item.attrs.is_empty() && test.params.is_empty()).then_some(test)
     };
-    let before = parse_test(old, end)?;
-    let after = parse_test(new, updated_end)?;
+    let before = parse_test(old, end).ok_or(PatchError::Unmodified)?;
+    let after = parse_test(new, updated_end).ok_or(PatchError::Unmodified)?;
     let body = |span: slime_diagnostics::Span| Span::new(id.0, span.start, span.end);
     let left = body(before.body.span);
     let right = body(after.body.span);
@@ -397,10 +588,13 @@ fn patch_release(
         || before.replay != after.replay
         || before.releases == after.releases
         || mir.release_tests.get(&func.name) != before.releases.as_ref()
-        || old.get(left.start as usize..)? != new.get(right.start as usize..)?
-        || !func.relocate_test_body(left, right)
+        || old.get(left.start as usize..) != new.get(right.start as usize..)
+        || old.get(left.start as usize..).is_none()
     {
-        return None;
+        return Err(PatchError::Unmodified);
+    }
+    if !func.relocate_test_body(left, right) {
+        return Err(PatchError::Mutated);
     }
     if let Some(expected) = after.releases {
         mir.release_tests.insert(func.name.clone(), expected);
@@ -408,7 +602,7 @@ fn patch_release(
         mir.release_tests.remove(&func.name);
     }
     let header = Span::new(id.0, before.name_span.end, left.start);
-    relocate_suffix(mir, header, right.start, Some(fid))
+    relocate_suffix(mir, header, right.start, Some(fid)).ok_or(PatchError::Mutated)
 }
 
 enum WatchMode {
@@ -428,7 +622,7 @@ struct VerifiedEdit {
 }
 
 impl VerifiedEdit {
-    fn read(inputs: &Inputs, files: Snapshot) -> Option<Self> {
+    fn read(inputs: &Inputs, files: Snapshot, retry: Option<&mut Notifications>) -> Option<Self> {
         if inputs.locked || files.len() != inputs.files.len() {
             return None;
         }
@@ -442,10 +636,15 @@ impl VerifiedEdit {
             return None;
         }
         let &(id, edition) = inputs.patchable.get(path)?;
-        let text = String::from_utf8(inputs.read(path)?).ok()?;
-        if blake3::hash(text.as_bytes()) != hash {
-            return None;
+        let bytes = inputs.read(path)?;
+        if blake3::hash(&bytes) != hash {
+            // A test watcher may have settled a partial in-place write.
+            // No program state has changed yet. Settle the entire graph once
+            // more and require a single, digest-matched leaf on that snapshot.
+            let files = retry?.settle(inputs, inputs.snapshot(), false)?;
+            return Self::read(inputs, files, None);
         }
+        let text = String::from_utf8(bytes).ok()?;
         Some(Self {
             path: path.clone(),
             files,
@@ -457,163 +656,289 @@ impl VerifiedEdit {
     }
 }
 
+// A trivia-only save moves MIR locations immediately, but may never be
+// followed by a code edit. Defer syntax relocation until the next leaf.
+// Preserve just the first pre-edit text across a burst of comment changes.
+pub(crate) struct LeafSyntax {
+    module: slime_syntax::ast::Module,
+    digest: blake3::Hash,
+    before_comments: Option<String>,
+}
+
+impl LeafSyntax {
+    fn defer_comment(&mut self, id: FileId, old: &str) {
+        if self.module.span.file == id {
+            self.before_comments.get_or_insert_with(|| old.to_owned());
+        }
+    }
+
+    fn resume(
+        mut self,
+        id: FileId,
+        edition: slime_pkg::Edition,
+        current: &str,
+    ) -> Option<slime_syntax::ast::Module> {
+        if self.module.span.file != id || self.module.edition != edition {
+            return None;
+        }
+        if blake3::hash(current.as_bytes()) == self.digest {
+            return Some(self.module);
+        }
+        let previous = self.before_comments?;
+        if blake3::hash(previous.as_bytes()) != self.digest
+            || leading_line(&previous, current).is_none()
+            || !slime_syntax::reparse_module(&mut self.module, &previous, current)
+        {
+            return None;
+        }
+        Some(self.module)
+    }
+}
+
+struct FunctionPlan {
+    fid: slime_mir::FuncId,
+    replaced: Span,
+    updated_end: u32,
+    old_messages: std::collections::BTreeMap<Span, String>,
+    replacement: slime_mir::Function,
+    messages: std::collections::BTreeMap<Span, String>,
+    module: slime_syntax::ast::Module,
+}
+
+enum LeafPlan {
+    Release {
+        fid: slime_mir::FuncId,
+        first: usize,
+        updated_end: u32,
+    },
+    Function(Box<FunctionPlan>),
+}
+
 fn patch_revision(
     inputs: &mut Inputs,
     sources: &mut slime_diagnostics::SourceMap,
     mir: &mut slime_mir::Module,
     edit: VerifiedEdit,
     mode: WatchMode,
-) -> Option<(slime_mir::FuncId, PathBuf)> {
-    if mir.contains_secrets {
-        return None;
-    }
+) -> PatchResult {
     let VerifiedEdit {
         files,
         path,
         id,
         edition,
         text: new,
-        ..
+        hash,
     } = edit;
-    let old = sources.get(id)?.source();
-    let first = old.bytes().zip(new.bytes()).position(|(a, b)| a != b)?;
-    let suffix = old.as_bytes()[first..]
-        .iter()
-        .rev()
-        .zip(new.as_bytes()[first..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let old_end = old.len() - suffix;
-    let new_end = new.len() - suffix;
-    let delta =
-        i64::from(u32::try_from(new.len()).ok()?) - i64::from(u32::try_from(old.len()).ok()?);
-    let func = mir.functions.iter_mut().find(|f| {
-        f.span.file == id.0 && f.span.start as usize <= first && f.span.end as usize >= old_end
-    })?;
-    let start = func.span.start as usize;
-    let end = func.span.end;
-    let updated_end = u32::try_from(i64::from(end) + delta).ok()?;
-    if matches!(mode, WatchMode::Test) && func.name.starts_with("__test_") {
-        let fid = func.id;
-        patch_release(mir, fid, edition, old, &new, first, updated_end)?;
-        sources.replace_source(id, new)?;
-        inputs.syntax = None;
-        inputs.files = files;
-        return Some((fid, path));
-    }
-    // Compile both versions independently. The old isolated MIR must match
-    // the linked body exactly after remapping its symbol and ID.
-    let original = old.get(start..end as usize)?;
-    let updated = new.get(start..updated_end as usize)?;
-    let before = lex(id, original);
-    let after = lex(id, updated);
-    if before.tokens.len() != after.tokens.len()
-        || before.diagnostics.has_errors()
-        || after.diagnostics.has_errors()
-    {
-        return None;
-    }
-    let mut offsets = (0, 0);
-    for (a, b) in before.tokens.iter().zip(&after.tokens) {
-        // Preserve the existing trivia-only fast path when token positions
-        // match. Otherwise require byte-identical gaps between the literals.
-        if a.has_newline_before != b.has_newline_before
-            || (a.span != b.span
-                && original.get(offsets.0..a.span.start as usize)?
-                    != updated.get(offsets.1..b.span.start as usize)?)
+    let plan = (|| -> Option<LeafPlan> {
+        if mir.contains_secrets {
+            return None;
+        }
+        let old = sources.get(id)?.source();
+        let first = old.bytes().zip(new.bytes()).position(|(a, b)| a != b)?;
+        let suffix = old.as_bytes()[first..]
+            .iter()
+            .rev()
+            .zip(new.as_bytes()[first..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_end = old.len() - suffix;
+        let new_end = new.len() - suffix;
+        let delta =
+            i64::from(u32::try_from(new.len()).ok()?) - i64::from(u32::try_from(old.len()).ok()?);
+        let func = mir.functions.iter().find(|f| {
+            f.span.file == id.0 && f.span.start as usize <= first && f.span.end as usize >= old_end
+        })?;
+        let start = func.span.start as usize;
+        let end = func.span.end;
+        let updated_end = u32::try_from(i64::from(end) + delta).ok()?;
+        if matches!(mode, WatchMode::Test) && func.name.starts_with("__test_") {
+            return Some(LeafPlan::Release {
+                fid: func.id,
+                first,
+                updated_end,
+            });
+        }
+        // Compile both versions independently. The old isolated MIR must match
+        // the linked body exactly after remapping its symbol and ID.
+        let original = old.get(start..end as usize)?;
+        let updated = new.get(start..updated_end as usize)?;
+        let before = lex(id, original);
+        let after = lex(id, updated);
+        if before.tokens.len() != after.tokens.len()
+            || before.diagnostics.has_errors()
+            || after.diagnostics.has_errors()
         {
             return None;
         }
-        offsets = (a.span.end as usize, b.span.end as usize);
-        if a.kind != b.kind
-            && !matches!((&a.kind, &b.kind),
-                (TokenKind::Int { base: x, suffix: u, .. }, TokenKind::Int { base: y, suffix: v, .. })
-                    if x == y && u == v)
+        let mut offsets = (0, 0);
+        for (a, b) in before.tokens.iter().zip(&after.tokens) {
+            // Preserve the existing trivia-only fast path when token positions
+            // match. Otherwise require byte-identical gaps between the literals.
+            if a.has_newline_before != b.has_newline_before
+                || (a.span != b.span
+                    && original.get(offsets.0..a.span.start as usize)?
+                        != updated.get(offsets.1..b.span.start as usize)?)
+            {
+                return None;
+            }
+            offsets = (a.span.end as usize, b.span.end as usize);
+            if a.kind != b.kind
+                && !matches!((&a.kind, &b.kind),
+                    (TokenKind::Int { base: x, suffix: u, .. }, TokenKind::Int { base: y, suffix: v, .. })
+                        if x == y && u == v)
+            {
+                return None;
+            }
+        }
+        let mut module = if let Some(cached) = inputs
+            .syntax
+            .take()
+            .and_then(|cache| cache.resume(id, edition, old))
+        {
+            cached
+        } else {
+            let parsed = slime_syntax::parse_with_edition(id, old, edition);
+            if parsed.diagnostics.has_errors() {
+                return None;
+            }
+            parsed.module
+        };
+        let syntax = &mut module;
+        let isolated = |module: &slime_syntax::ast::Module, item_end: u32, change_end: usize| {
+            let item = module
+                .items
+                .iter()
+                .find(|item| item.span.start == func.span.start && item.span.end == item_end)?;
+            let slime_syntax::ast::ItemKind::Fn(decl) = &item.kind else {
+                return None;
+            };
+            let body = decl.body.as_ref()?;
+            if !item.attrs.is_empty()
+                || !decl.generics.is_empty()
+                || !module.attrs.is_empty()
+                || first < body.span.start as usize
+                || change_end > body.span.end as usize
+            {
+                return None;
+            }
+            lower_closed_leaf(module, item, func)
+        };
+        let (linked, old_messages) = isolated(syntax, end, old_end)?;
+        if linked != *func
+            || old_messages
+                .iter()
+                .any(|(span, text)| mir.assertion_messages.get(span) != Some(text))
         {
             return None;
         }
-    }
-    let syntax = &mut inputs.syntax;
-    if syntax.as_ref().is_none_or(|ast| ast.span.file != id) {
-        let parsed = slime_syntax::parse_with_edition(id, old, edition);
-        if parsed.diagnostics.has_errors() {
-            return None;
-        }
-        *syntax = Some(parsed.module);
-    }
-    let syntax = syntax.as_mut()?;
-    let isolated = |module: &slime_syntax::ast::Module, item_end: u32, change_end: usize| {
-        let item = module
+        // The parser can include preceding imports up to the previous brace.
+        // The byte diff is already confined to this one function body.
+        let index = syntax
             .items
             .iter()
-            .find(|item| item.span.start == func.span.start && item.span.end == item_end)?;
-        let slime_syntax::ast::ItemKind::Fn(decl) = &item.kind else {
-            return None;
-        };
-        let body = decl.body.as_ref()?;
-        if !item.attrs.is_empty()
-            || !decl.generics.is_empty()
-            || !module.attrs.is_empty()
-            || first < body.span.start as usize
-            || change_end > body.span.end as usize
+            .position(|item| item.span.start == func.span.start)?;
+        let edit = slime_syntax::reparse_module_range(syntax, old, &new)?;
+        if !edit.old_items.contains(&index)
+            || edit.new_item_count != edit.old_items.len()
+            || edit.byte_delta != delta
         {
             return None;
         }
-        lower_closed_leaf(module, item, func)
-    };
-    let (linked, old_messages) = isolated(syntax, end, old_end)?;
-    if linked != *func
-        || old_messages
-            .iter()
-            .any(|(span, text)| mir.assertion_messages.get(span) != Some(text))
-    {
-        return None;
-    }
-    // The parser can include preceding imports up to the previous brace.
-    // The byte diff is already confined to this one function body.
-    let index = syntax
-        .items
-        .iter()
-        .position(|item| item.span.start == func.span.start)?;
-    let edit = slime_syntax::reparse_module_range(syntax, old, &new)?;
-    if !edit.old_items.contains(&index)
-        || edit.new_item_count != edit.old_items.len()
-        || edit.byte_delta != delta
-    {
-        return None;
-    }
-    let (replacement, messages) = isolated(syntax, updated_end, new_end)?;
-    if replacement.ret_ty != func.ret_ty
-        || replacement.param_count != func.param_count
-        || replacement.locals.len() != func.locals.len()
-        || replacement
-            .locals
-            .iter()
-            .zip(&func.locals)
-            .any(|(new, old)| {
-                let mut expected = old.clone();
-                expected.span = new.span;
-                *new != expected
-            })
-    {
-        return None;
-    }
-    let fid = func.id;
-    // Exclude the independently re-lowered body from suffix relocation.
-    let replaced = func.span;
-    *func = replacement;
-    for span in old_messages.keys() {
-        mir.assertion_messages.remove(span);
-    }
-    relocate_suffix(mir, replaced, updated_end, Some(fid))?;
-    for (span, text) in messages {
-        if mir.assertion_messages.insert(span, text).is_some() {
+        let (replacement, messages) = isolated(syntax, updated_end, new_end)?;
+        if replacement.ret_ty != func.ret_ty
+            || replacement.param_count != func.param_count
+            || replacement.locals.len() != func.locals.len()
+            || replacement
+                .locals
+                .iter()
+                .zip(&func.locals)
+                .any(|(new, old)| {
+                    let mut expected = old.clone();
+                    expected.span = new.span;
+                    *new != expected
+                })
+        {
             return None;
         }
+        Some(LeafPlan::Function(Box::new(FunctionPlan {
+            fid: func.id,
+            replaced: func.span,
+            updated_end,
+            old_messages,
+            replacement,
+            messages,
+            module,
+        })))
+    })();
+    let Some(plan) = plan else {
+        return PatchResult::Unmodified {
+            files,
+            transient: is_incomplete_source(id, edition, &new),
+        };
+    };
+    match plan {
+        LeafPlan::Release {
+            fid,
+            first,
+            updated_end,
+        } => {
+            let Some(old) = sources.get(id).map(|file| file.source()) else {
+                return PatchResult::Unmodified {
+                    files,
+                    transient: is_incomplete_source(id, edition, &new),
+                };
+            };
+            match patch_release(mir, fid, edition, old, &new, first, updated_end) {
+                Ok(()) => {
+                    if sources.replace_source(id, new).is_none() {
+                        return PatchResult::Mutated;
+                    }
+                    inputs.syntax = None;
+                    inputs.files = files;
+                    PatchResult::Applied(fid, path)
+                }
+                Err(PatchError::Unmodified) => PatchResult::Unmodified {
+                    files,
+                    transient: is_incomplete_source(id, edition, &new),
+                },
+                Err(PatchError::Mutated) => PatchResult::Mutated,
+            }
+        }
+        LeafPlan::Function(plan) => {
+            let FunctionPlan {
+                fid,
+                replaced,
+                updated_end,
+                old_messages,
+                replacement,
+                messages,
+                module,
+            } = *plan;
+            // Exclude the independently re-lowered body from suffix relocation.
+            mir.functions[fid.index()] = replacement;
+            for span in old_messages.keys() {
+                mir.assertion_messages.remove(span);
+            }
+            if relocate_suffix(mir, replaced, updated_end, Some(fid)).is_none() {
+                return PatchResult::Mutated;
+            }
+            for (span, text) in messages {
+                if mir.assertion_messages.insert(span, text).is_some() {
+                    return PatchResult::Mutated;
+                }
+            }
+            if sources.replace_source(id, new).is_none() {
+                return PatchResult::Mutated;
+            }
+            inputs.syntax = Some(LeafSyntax {
+                module,
+                digest: hash,
+                before_comments: None,
+            });
+            inputs.files = files;
+            PatchResult::Applied(fid, path)
+        }
     }
-    sources.replace_source(id, new)?;
-    inputs.files = files;
-    Some((fid, path))
 }
 
 #[path = "watch_repair.rs"]
@@ -655,6 +980,15 @@ struct Checked {
 #[path = "watch_signature.rs"]
 mod signature;
 
+impl Checked {
+    fn render(&self, json: bool) -> String {
+        match &self.report {
+            CheckReport::File(text) => text.clone(),
+            CheckReport::Package(package) => package.watch_report(&self.sources, json),
+        }
+    }
+}
+
 impl Revision for Checked {
     fn rejection(&self, json: bool) -> Option<String> {
         let diagnostics = self.overlay.as_ref()?.diagnostics();
@@ -668,8 +1002,10 @@ impl Revision for Checked {
     fn inputs(&self) -> &Inputs {
         &self.inputs
     }
-    fn patch(&mut self, mut files: Snapshot, watcher: Option<&mut Notifications>) -> Option<()> {
-        let mir = self.package.as_mut()?;
+    fn patch(&mut self, mut files: Snapshot, watcher: Option<&mut Notifications>) -> PatchOutcome {
+        let Some(mir) = self.package.as_mut() else {
+            return PatchOutcome::Failed;
+        };
         if let Some(overlay) = self.overlay.as_mut() {
             let edited = overlay.definition_edited(&self.inputs, &files);
             if !overlay.at_original(&files) {
@@ -683,32 +1019,49 @@ impl Revision for Checked {
                     if overlay.at_original(&self.inputs.files) {
                         self.overlay = None;
                     }
-                    return Some(());
+                    return PatchOutcome::Applied;
                 }
-                files = retry?;
+                let Some(next) = retry else {
+                    return PatchOutcome::Failed;
+                };
+                files = next;
             }
-            self.overlay
-                .take()?
-                .restore(&mut self.inputs, &mut self.sources)?;
+            let Some(overlay) = self.overlay.take() else {
+                return PatchOutcome::Failed;
+            };
+            if overlay.restore(&mut self.inputs, &mut self.sources).is_none() {
+                return PatchOutcome::Failed;
+            }
             if files == self.inputs.files {
-                return Some(());
+                return PatchOutcome::Applied;
             }
         }
-        let edit = VerifiedEdit::read(&self.inputs, files)?;
+        let Some(edit) = VerifiedEdit::read(&self.inputs, files, None) else {
+            return PatchOutcome::Failed;
+        };
         let id = edit.id;
-        let old = self.sources.get(id)?.source();
+        let Some(old) = self.sources.get(id).map(|file| file.source()) else {
+            return PatchOutcome::Failed;
+        };
         let new = edit.text.as_str();
         let leading = leading_line(old, new);
         if let Some((start, end)) = leading {
-            relocate_suffix(mir, Span::new(id.0, 0, start), end, None)?;
-            self.calls.shift(id, start, end)?;
-            self.report.shift(id, start, end)?;
+            if relocate_suffix(mir, Span::new(id.0, 0, start), end, None).is_none()
+                || self.calls.shift(id, start, end).is_none()
+                || self.report.shift(id, start, end).is_none()
+            {
+                return PatchOutcome::Failed;
+            }
         }
         if leading.is_some() || trailing_comment(id, old, new) {
-            self.sources.replace_source(id, edit.text)?;
-            self.inputs.syntax = None;
+            if let Some(cache) = self.inputs.syntax.as_mut() {
+                cache.defer_comment(id, old);
+            }
+            if self.sources.replace_source(id, edit.text).is_none() {
+                return PatchOutcome::Failed;
+            }
             self.inputs.files = edit.files;
-            return Some(());
+            return PatchOutcome::Applied;
         }
         if let Some(required) = self.calls.required_arguments(id, edit.edition, old, new, mir) {
             self.overlay = Some(signature::Overlay::new(
@@ -719,8 +1072,10 @@ impl Revision for Checked {
                 id,
                 old.to_owned(),
             ));
-            self.sources.replace_source(id, edit.text)?;
-            return Some(());
+            if self.sources.replace_source(id, edit.text).is_none() {
+                return PatchOutcome::Failed;
+            }
+            return PatchOutcome::Applied;
         }
         // Closed scalar replacements have no calls. All other call
         // spans are either before the change or in its unchanged tail.
@@ -731,20 +1086,78 @@ impl Revision for Checked {
                 .zip(new.bytes().rev())
                 .take_while(|(x, y)| x == y)
                 .count();
-            let old_end = (old.len() - suffix).try_into().ok()?;
-            let new_end = (new.len() - suffix).try_into().ok()?;
-            self.calls.shift(id, old_end, new_end)?;
-            self.report.shift(id, old_end, new_end)?;
+            let (Ok(old_end), Ok(new_end)) = (
+                (old.len() - suffix).try_into(),
+                (new.len() - suffix).try_into(),
+            ) else {
+                return PatchOutcome::Failed;
+            };
+            if self.calls.shift(id, old_end, new_end).is_none()
+                || self.report.shift(id, old_end, new_end).is_none()
+            {
+                return PatchOutcome::Failed;
+            }
         }
-        patch_revision(
+        match patch_revision(
             &mut self.inputs,
             &mut self.sources,
             mir,
             edit,
             WatchMode::Check,
-        )
-        .map(|_| ())
+        ) {
+            PatchResult::Applied(_, _) => PatchOutcome::Applied,
+            PatchResult::Unmodified { .. } | PatchResult::Mutated => PatchOutcome::Failed,
+        }
     }
+}
+
+#[cfg(test)]
+#[path = "watch_leaf_tests.rs"]
+mod leaf_tests;
+
+#[test]
+fn test_leaf_resettles_a_write_completed_between_snapshot_and_patch() {
+    use std::fs;
+    use std::io::Write;
+
+    let root = std::env::temp_dir().join(format!("slime-watch-resettle-{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).expect("fixture");
+    let root = root.canonicalize().expect("canonical package");
+    fs::write(root.join("slime.toml"), "[package]\nname = \"leaf\"\n").expect("manifest");
+    let path = root.join("src/lib.slime");
+    fs::write(&path, "pub fn price() -> i32 { 1 }").expect("initial source");
+    let mut pkg = slime_pkg::compile_package(&root, &Default::default()).expect("compile");
+    let mut inputs = Inputs::package(&pkg, false).expect("inputs");
+    let mut watcher = Notifications::new(&inputs);
+
+    // Reproduce an in-place truncate, partial save, and close after the
+    // watcher's stability scan but before the test patch reads the file.
+    let mut writer = fs::File::create(&path).expect("truncate");
+    let empty = inputs.snapshot();
+    writer.write_all(b"pub fn price() -> i32 { ").expect("prefix");
+    let partial = inputs.snapshot();
+    writer.write_all(b"2 }").expect("finish");
+    drop(writer);
+    let complete = inputs.snapshot();
+    let edit = VerifiedEdit::read(&inputs, empty, Some(&mut watcher)).expect("retry truncation");
+    assert_eq!(edit.files, complete);
+    let edit = VerifiedEdit::read(&inputs, partial.clone(), Some(&mut watcher)).expect("retry draft");
+    assert_eq!(edit.files, complete);
+
+    // A second changed input invalidates the one-file patch, even when the
+    // hint and the completed file on their own describe a supported edit.
+    let extra = root.join("src/extra.slime");
+    fs::write(&extra, "fn extra() {}").expect("second input");
+    assert!(VerifiedEdit::read(&inputs, partial, Some(&mut watcher)).is_none());
+    fs::remove_file(extra).expect("remove second input");
+    let id = edit.id;
+    assert!(matches!(
+        patch_revision(&mut inputs, &mut pkg.sources, &mut pkg.mir, edit, WatchMode::Test),
+        PatchResult::Applied(_, _)
+    ));
+    assert_eq!(pkg.sources.get(id).expect("price").source(), "pub fn price() -> i32 { 2 }");
+    assert_eq!(inputs.files, inputs.snapshot());
+    fs::remove_dir_all(root).expect("clean fixture");
 }
 
 #[test]
@@ -770,18 +1183,20 @@ fn leaf_patch_uses_verified_bytes_and_reconciliation_rejects_a_later_save() {
     let stale = inputs.snapshot();
     let verified = "pub fn price() -> i32 { 3 }";
     fs::write(&path, verified).expect("second save");
-    assert!(VerifiedEdit::read(&inputs, stale).is_none());
-    let edit = VerifiedEdit::read(&inputs, inputs.snapshot()).expect("matching digest");
+    assert!(VerifiedEdit::read(&inputs, stale, None).is_none());
+    let edit = VerifiedEdit::read(&inputs, inputs.snapshot(), None).expect("matching digest");
     let id = edit.id;
     fs::write(&path, "pub fn price() -> i32 { 4 }").expect("concurrent save");
-    patch_revision(
-        &mut inputs,
-        &mut pkg.sources,
-        &mut pkg.mir,
-        edit,
-        WatchMode::Check,
-    )
-    .expect("patch the verified revision");
+    assert!(matches!(
+        patch_revision(
+            &mut inputs,
+            &mut pkg.sources,
+            &mut pkg.mir,
+            edit,
+            WatchMode::Check,
+        ),
+        PatchResult::Applied(_, _)
+    ));
     assert_eq!(pkg.sources.get(id).expect("patched leaf").source(), verified);
     assert_ne!(inputs.files, inputs.snapshot());
 }
@@ -839,7 +1254,7 @@ fn trailing_comment(id: FileId, old: &str, new: &str) -> bool {
 
 pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: bool) -> Result<i32, String> {
     use crate::commands::{
-        file_diagnostics, read_source, render_mapped_diags, resolve_package_dir,
+        file_diagnostics, render_mapped_diags, resolve_package_dir,
     };
     use slime_pkg::{compile_package_tracking_calls, CompilePkgOptions, TargetKind};
     let compile = || {
@@ -866,7 +1281,7 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
                 report,
             })
         } else {
-            let source = read_source(file)?;
+            let source = crate::source_watch::read_watched_text(file)?;
             let edition = Manifest::source_edition(Path::new(file))?;
             let (diags, db, id) = file_diagnostics(file, &source, edition);
             let mut inputs = Inputs::single(file, &source, edition, db.verified_mir(id))?;
@@ -896,20 +1311,7 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
     };
     let mode = if stdin { Mode::Stdin } else { Mode::Check };
     run(file, json, mode, compile, |checked, _, summary| {
-        let rendered;
-        let report = match &checked.report {
-            CheckReport::File(text) => text,
-            CheckReport::Package(package) => {
-                rendered = package.watch_report(&checked.sources, json);
-                &rendered
-            }
-        };
-        if json {
-            summary.push_str(report);
-        } else {
-            eprint!("{report}");
-            println!("ok: {file} (0 errors)");
-        }
+        *summary = checked.render(json);
         Ok(0)
     })
 }

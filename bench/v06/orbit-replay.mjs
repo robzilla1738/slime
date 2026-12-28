@@ -1,7 +1,7 @@
 // Compare the actual resident replay implementations shipped in two Orbit pages.
 // node bench/v06/orbit-replay.mjs <reference dir or .html.gz> <candidate dir> <Chrome path>
 import {readFileSync} from "node:fs";
-import {spawn} from "node:child_process";
+import {chromeResult} from "../../tools/chrome-result.mjs";
 import {createServer} from "node:http";
 import {createHash} from "node:crypto";
 import {join} from "node:path";
@@ -118,7 +118,7 @@ const html = `<canvas></canvas><script type="module">
   (${measure})().then(data => JSON.stringify(data),err => JSON.stringify({error:String(err.stack || err)}))
     .then(body => fetch("/result",{method:"POST",body}));
 </script>`;
-const {resolve, reject, promise} = Promise.withResolvers();
+const {resolve, promise} = Promise.withResolvers();
 const server = createServer(async (req,res) => {
   if (req.url==="/result" && req.method==="POST") {
     let body = "";
@@ -130,14 +130,11 @@ const server = createServer(async (req,res) => {
   else res.writeHead(404).end();
 });
 await new Promise(done=>server.listen(0,"127.0.0.1",done));
-const browser = spawn(chrome,["--headless=new","--no-first-run",
+const body = await chromeResult(chrome,["--headless=new","--no-first-run",
   "--no-default-browser-check",
-  "http://127.0.0.1:"+server.address().port],{stdio:"ignore"});
-browser.once("error",reject);
-browser.once("exit",()=>reject(Error("Chrome exited before returning results")));
-const timer = setTimeout(()=>reject(Error("Chrome timeout")),120000);
-try {
-  const result = JSON.parse(await promise);
+  "http://127.0.0.1:"+server.address().port],server,promise,120000);
+{
+  const result = JSON.parse(body);
   if (result.error) throw Error(result.error);
   const median = a => {
     const sorted = a.toSorted((x,y)=>x-y);
@@ -155,9 +152,4 @@ try {
     return ratios[Math.floor(state*ratios.length/2**32)];
   }))).sort((a,b)=>a-b);
   console.log(JSON.stringify({hashes,times,medianRatio:median(ratios),ci95:[ci[249],ci[9749]],...result},null,2));
-} finally {
-  clearTimeout(timer);
-  browser.kill();
-  server.close();
-  server.closeAllConnections();
 }

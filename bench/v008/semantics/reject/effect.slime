@@ -1,0 +1,2 @@
+fn now() -> u64 { Clock.now_ns() }
+pub fn boundary() -> u64 { now() }

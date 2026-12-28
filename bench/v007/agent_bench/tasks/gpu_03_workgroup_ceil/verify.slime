@@ -1,0 +1,6 @@
+test "verify_gpu_03" {
+    assert dispatch_groups(0u32, 64u32) == 0u32
+    assert dispatch_groups(64u32, 64u32) == 1u32
+    assert dispatch_groups(65u32, 64u32) == 2u32
+    assert dispatch_groups(100003u32, 256u32) == 391u32
+}

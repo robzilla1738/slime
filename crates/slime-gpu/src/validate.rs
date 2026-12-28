@@ -28,9 +28,9 @@ pub struct BackendLimits {
     pub max_workgroup_size_z: u32,
     /// Max total invocations `x * y * z` (WebGPU baseline: 256).
     pub max_workgroup_invocations: u32,
-    /// Max `@uniform` buffer bindings per module (WebGPU baseline: 12 per stage).
+    /// Max `@uniform` buffer bindings per entry point (WebGPU baseline: 12 per stage).
     pub max_uniform_buffers: usize,
-    /// Max `@storage` buffer bindings per module (WebGPU baseline: 8 per stage).
+    /// Max `@storage` buffer bindings per entry point (WebGPU baseline: 8 per stage).
     pub max_storage_buffers: usize,
     /// Max sampled textures visible to one shader stage (WebGPU baseline: 16).
     pub max_sampled_textures: usize,
@@ -104,8 +104,41 @@ fn validate_structs(module: &GpuModule) -> Result<(), GpuError> {
     Ok(())
 }
 
+/// Entry-point resources use WGSL's static-use rule. A host override made
+/// through set_global_binding is a module-wide reservation, as are bindings
+/// on a standalone IR module with no entry point.
+fn check_binding_slot(
+    module: &GpuModule,
+    slots: &mut HashMap<(u32, u32), usize>,
+    index: usize,
+    same_scope: bool,
+) -> Result<(), GpuError> {
+    let g = &module.globals[index];
+    let Some(previous) = slots.insert((g.group, g.binding), index) else {
+        return Ok(());
+    };
+    let overridden = module.binding_overrides.contains_key(&(index as u32))
+        || module.binding_overrides.contains_key(&(previous as u32));
+    if !same_scope && !overridden {
+        return Ok(());
+    }
+    let note = if overridden { " (explicit @binding override)" } else { "" };
+    let prev = &module.globals[previous].name;
+    Err(GpuError::with_context(
+        GpuErrorKind::Validation,
+        &g.name,
+        format!(
+            "duplicate @group({}) @binding({}){note} conflicts with `{prev}`",
+            g.group, g.binding
+        ),
+    )
+    .with_span(module.global_span(crate::ir::GpuGlobalId(index as u32))
+        .or_else(|| module.global_span(crate::ir::GpuGlobalId(previous as u32)))))
+}
+
 fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
-    let mut seen_bindings: HashMap<(u32, u32), (usize, &str)> = HashMap::new();
+    let has_entries = module.functions.iter().any(|f| f.stage.is_some());
+    let mut seen_bindings = HashMap::new();
     for (gi, g) in module.globals.iter().enumerate() {
         let gspan = module.global_span(crate::ir::GpuGlobalId(gi as u32));
         if g.space == GpuAddressSpace::WorkGroup {
@@ -123,26 +156,7 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
             continue;
         }
-        if let Some((prev_idx, prev)) =
-            seen_bindings.insert((g.group, g.binding), (gi, g.name.as_str()))
-        {
-            let override_note = if module.binding_overrides.contains_key(&(gi as u32))
-                || module.binding_overrides.contains_key(&(prev_idx as u32))
-            {
-                " (explicit @binding override)"
-            } else {
-                ""
-            };
-            return Err(GpuError::with_context(
-                GpuErrorKind::Validation,
-                &g.name,
-                format!(
-                    "duplicate @group({}) @binding({}){override_note} conflicts with `{prev}`",
-                    g.group, g.binding
-                ),
-            )
-            .with_span(gspan.or_else(|| module.global_span(crate::ir::GpuGlobalId(prev_idx as u32)))));
-        }
+        check_binding_slot(module, &mut seen_bindings, gi, !has_entries)?;
         if g.space == GpuAddressSpace::Handle {
             if !matches!(g.ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
                 return Err(GpuError::with_context(
@@ -179,7 +193,11 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
         let fspan = module.func_span(GpuFuncId(index as u32));
         let mut counts = [0usize; 4];
         let mut workgroup_bytes = 0u64;
-        for gid in referenced_globals_from(module, vec![GpuFuncId(index as u32)]) {
+        let mut globals: Vec<_> = referenced_globals_from(module, vec![GpuFuncId(index as u32)])
+            .into_iter().collect();
+        globals.sort_unstable_by_key(|gid| gid.0);
+        seen_bindings.clear();
+        for gid in globals {
             let Some(g) = module.globals.get(gid.0 as usize) else { continue };
             if g.space == GpuAddressSpace::WorkGroup {
                 if function.stage != Some(GpuStage::Compute) {
@@ -195,6 +213,7 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 workgroup_bytes += u64::from(tl.size.unwrap_or(0));
                 continue;
             }
+            check_binding_slot(module, &mut seen_bindings, gid.0 as usize, true)?;
             let bucket = match g.space {
                 GpuAddressSpace::Uniform => 0,
                 GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => 1,
@@ -1057,6 +1076,7 @@ fn collect_direct_global_expr(
         GpuExpr::Field { base, .. }
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Located { expr: base, .. }
         | GpuExpr::Cast { expr: base, .. } => {
             collect_direct_global_expr(module, base, visited, reads, writes);
         }
@@ -1218,6 +1238,8 @@ fn validate_expr(
         GpuExpr::Field { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Cast { expr: base, .. } => validate_expr(module, fid, func, base, stage_mask)?,
+        GpuExpr::Located { expr, span } => validate_expr(module, fid, func, expr, stage_mask)
+            .map_err(|e| if e.span.is_some() { e } else { e.with_span(Some(*span)) })?,
         GpuExpr::Index { base, index } => {
             validate_expr(module, fid, func, base, stage_mask)?;
             validate_expr(module, fid, func, index, stage_mask)?;
@@ -1302,6 +1324,7 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::Field { base, .. }
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Located { expr: base, .. }
         | GpuExpr::Cast { expr: base, .. } => direct_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             direct_callees_expr(base, out);
@@ -1327,6 +1350,13 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Const(_)
         | GpuExpr::Barrier(_) => {}
     }
+}
+
+/// Reuse the validator's complete expression walk for impact analysis.
+pub fn direct_callees(function: &crate::ir::GpuFunction) -> Vec<GpuFuncId> {
+    let mut result = Vec::new();
+    direct_callees_stmts(&function.body, &mut result);
+    result
 }
 
 fn direct_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {

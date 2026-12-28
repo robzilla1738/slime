@@ -19,6 +19,9 @@ if [[ $# -eq 0 ]]; then
   bash tools/build_playground.sh "$out" playground.html
   SLIME_BIN="$SLIME" node apps/fluid/build.mjs target/site/fluid
   cp target/site/fluid/index.html "$out/demos/undertow.html"
+  SLIME_BIN="$SLIME" sh apps/dispatch/compute/build.sh
+  DISPATCH_OUT="$PWD/target/site/dispatch" node apps/dispatch/bundle.mjs "${DISPATCH_PROOF:-}"
+  cp target/site/dispatch/index.html "$out/demos/dispatch.html"
 fi
 
 mkdir -p "$out/art"

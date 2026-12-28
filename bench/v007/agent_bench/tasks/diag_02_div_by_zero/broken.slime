@@ -1,0 +1,4 @@
+@no_alloc
+pub fn safe_avg(total: u64, count: u64) -> u64 {
+    total / count
+}

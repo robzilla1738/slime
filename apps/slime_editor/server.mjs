@@ -1,9 +1,11 @@
 // Single-user loopback editor. The command line chooses the project once.
 // Browser requests use file indexes, never paths or compiler arguments.
+import {isUtf8} from "node:buffer";
 import {spawn} from "node:child_process";
 import {createHash, randomUUID} from "node:crypto";
 import {accessSync, constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync,
   readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from "node:fs";
+import {createRequire} from "node:module";
 import {createServer} from "node:http";
 import {basename, dirname, join, resolve} from "node:path";
 import {pathToFileURL} from "node:url";
@@ -11,7 +13,10 @@ import {gzipSync, brotliCompressSync} from "node:zlib";
 
 const here = import.meta.dirname;
 const build = resolve(here, "../../target/slime_editor");
-const slime = resolve(here, "../../target/release/slime");
+// Only the trusted local launcher can supply this private inherited channel.
+const offers = process.argv[3] === "--offer-fd3";
+const slime = offers ? resolve(process.argv[4]) : resolve(here, "../../target/release/slime");
+const transport = offers ? createRequire(import.meta.url)(join(build, "descriptor.node")) : null;
 const limit = 256 * 1024;
 const utf8 = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -50,12 +55,32 @@ function list(root, dir = "") {
   });
 }
 
-// Keep only the last published descriptor. Always reread bytes at offset zero,
-// including for a same-length edit on the same inode.
-let published;
-function readBytes(fd, size) {
+// Keep a single descriptor, including the first open after an external
+// replacement. Always reread bytes at offset zero and recheck the path.
+let resident;
+function remember(path, fd) {
+  const old = resident;
+  resident = {path, fd};
+  if (old) closeSync(old.fd);
+}
+
+function sameSnapshot(before, after) {
+  return after?.dev === before.dev && after.ino === before.ino &&
+    after.nlink === before.nlink && after.mode === before.mode &&
+    after.size === before.size && after.mtimeNs === before.mtimeNs &&
+    after.ctimeNs === before.ctimeNs;
+}
+
+// Save and open run synchronously. No borrowed bytes may outlive that
+// call or cross an await. Keep the original and replacement independent
+// through the last byte comparison, then reuse the verification space.
+const original = Buffer.allocUnsafe(limit + 1);
+const replacement = Buffer.allocUnsafe(limit);
+const verification = Buffer.allocUnsafe(limit + 1);
+
+function readBytes(fd, size, storage) {
   if (size > limit) throw new Problem(413,"This file exceeds the 256 KiB limit.");
-  const bytes = Buffer.allocUnsafe(Number(size) + 1);
+  const bytes = storage.subarray(0, Number(size) + 1);
   let used = 0;
   while (used < bytes.length) {
     const count = readSync(fd, bytes, used, bytes.length - used, used);
@@ -66,19 +91,21 @@ function readBytes(fd, size) {
   return bytes.subarray(0, used);
 }
 
-function readSource(path) {
+function readSource(path, storage = original) {
   if (realpathSync(path) !== path) throw new Problem(409, "The path changed. Start a new session.");
-  const reuse = published?.path === path && matchingEntry(path, published.fd);
+  const reuse = resident?.path === path && matchingEntry(path, resident.fd);
   if (reuse) accessSync(path, constants.R_OK);
-  const fd = reuse ? published.fd : openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const fd = reuse ? resident.fd : openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd, {bigint:true});
     if (!stat.isFile() || stat.nlink !== 1n) throw new Problem(409,"Only regular, unlinked source files can be edited.");
-    const bytes = readBytes(fd, stat.size);
-    if (!matchingEntry(path,fd)) throw new Problem(409, "File changed while reading. Reopen it.");
-    return {bytes, dev:stat.dev, ino:stat.ino, mode:stat.mode};
+    const bytes = readBytes(fd, stat.size, storage);
+    const entry = lstatSync(path, {bigint:true, throwIfNoEntry:false});
+    if (!sameSnapshot(stat,entry)) throw new Problem(409, "File changed while reading. Reopen it.");
+    if (!reuse) remember(path,fd);
+    return {bytes, stat, mode:stat.mode};
   } finally {
-    if (!reuse) closeSync(fd);
+    if (resident?.fd !== fd) closeSync(fd);
   }
 }
 
@@ -101,10 +128,15 @@ function matchingEntry(path, fd) {
 
 function save(path, previous, text) {
   const current = readSource(path);
-  const {crlf} = decodeSource(current.bytes);
+  // The common LF case only needs validation. Avoid constructing a full
+  // second JS string for the saved copy while the edit is also resident.
+  const crlf = current.bytes.includes(13);
+  if (crlf) decodeSource(current.bytes); // reject mixed or lone carriage returns
+  else if (!isUtf8(current.bytes)) throw new Problem(422, "Choose a UTF-8 file.");
   if (digest(current.bytes) !== previous) throw new Problem(409, "Changed on disk. Copy your edits before reopening this file.");
-  const bytes = Buffer.from(crlf ? text.replaceAll("\n","\r\n") : text);
-  if (bytes.length > limit) throw new Problem(413, "Save exceeds the 256 KiB limit.");
+  const output = crlf ? text.replaceAll("\n","\r\n") : text;
+  if (Buffer.byteLength(output) > limit) throw new Problem(413, "Save exceeds the 256 KiB limit.");
+  const bytes = replacement.subarray(0, replacement.write(output));
   // Keep the inode and its file watches when the verified disk bytes match.
   if (current.bytes.equals(bytes)) return {version:previous};
   // Stage beside this file so replacing it after flush is atomic.
@@ -114,22 +146,29 @@ function save(path, previous, text) {
     writeFileSync(fd,bytes);
     fchmodSync(fd,Number(current.mode & 0o777n));
     fsyncSync(fd);
-    const latest = readSource(path);
+    const latest = readSource(path, verification);
     const sameBytes = latest.bytes.equals(current.bytes);
-    if (!sameBytes || latest.dev !== current.dev || latest.ino !== current.ino || latest.mode !== current.mode) {
+    if (!sameBytes || !sameSnapshot(current.stat,latest.stat)) {
       // Preserve the validation error for changed bytes that can no longer be edited.
       if (!sameBytes) decodeSource(latest.bytes);
       throw new Problem(409, "File changed during save. Copy your edits before reopening.");
     }
     const entry = matchingEntry(stage,fd);
     if (entry?.nlink !== 1n || entry.mode !== current.mode || entry.size !== BigInt(bytes.length)
-        || !readBytes(fd, entry.size).equals(bytes)) {
+        || !readBytes(fd, entry.size, verification).equals(bytes)
+        || !sameSnapshot(entry,lstatSync(stage, {bigint:true, throwIfNoEntry:false}))) {
       throw new Problem(409, "Staging file changed during save. Copy your edits before reopening.");
     }
+    // The source can change while validating the staged bytes.
+    if (!sameSnapshot(latest.stat,lstatSync(path, {bigint:true, throwIfNoEntry:false}))) {
+      throw new Problem(409, "File changed during save. Copy your edits before reopening.");
+    }
+    // Queue before rename triggers the vnode event. A missed offer only
+    // costs an open. Even a failed rename cannot make the watcher accept
+    // bytes from a staging file that does not match the watched path.
+    transport?.offer(3,fd);
     renameSync(stage,path);
-    const old = published;
-    published = {path, fd};
-    if (old) closeSync(old.fd);
+    remember(path,fd);
   } catch (error) {
     try {
       if (matchingEntry(stage,fd)) unlinkSync(stage);
@@ -138,7 +177,7 @@ function save(path, previous, text) {
     }
     throw error;
   } finally {
-    if (published?.fd !== fd) closeSync(fd);
+    if (resident?.fd !== fd) closeSync(fd);
   }
   return {version:digest(bytes)};
 }
@@ -264,7 +303,12 @@ async function body(req) {
     if (size > limit * 6 + 1024) throw new Problem(413,"Request too large.");
     chunks.push(chunk);
   }
-  try { return JSON.parse(utf8.decode(Buffer.concat(chunks))); }
+  // Only borrow storage after the last asynchronous read. Large escaped
+  // requests still use a temporary buffer up to the existing request cap.
+  const input = size <= verification.length ? verification.subarray(0, size) : Buffer.allocUnsafe(size);
+  let offset = 0;
+  for (const chunk of chunks) offset += chunk.copy(input, offset);
+  try { return JSON.parse(utf8.decode(input)); }
   catch { throw new Problem(400,"Invalid request."); }
 }
 
@@ -310,8 +354,12 @@ function start(root) {
     const host = "127.0.0.1:" + server.address().port;
     const route = req.url;
     function send(status,bytes,type = "application/json") {
-      const zipped = gzipSync(bytes,{level:9});
-      const gzip = /\bgzip\b/.test(req.headers["accept-encoding"] ?? "");
+      // A save returns a short digest. A fresh deflater for each tiny
+      // response costs more memory and usually more wire bytes.
+      const encodings = req.headers["accept-encoding"] ?? "";
+      const gzip = /\bgzip\b/.test(encodings) &&
+        (bytes.length >= 128 || /identity|\*/i.test(encodings));
+      const zipped = measuring ? gzipSync(bytes,{level:9}) : gzip ? gzipSync(bytes,{level:1}) : null;
       res.writeHead(status,{
         "Content-Type":type, "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
         "Content-Security-Policy":"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -351,5 +399,5 @@ function start(root) {
   });
 }
 
-if (process.argv.length !== 3) throw Error("Usage: node apps/slime_editor/server.mjs <trusted project directory>");
+if (process.argv.length !== (offers ? 5 : 3)) throw Error("Usage: node apps/slime_editor/server.mjs <trusted project directory>");
 start(realpathSync(process.argv[2]));

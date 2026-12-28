@@ -1,6 +1,7 @@
 // Measure the real editor save endpoint alongside the standalone CLI watcher.
+import {sample} from "./f100/memory.mjs";
 import assert from "node:assert/strict";
-import {execFileSync, spawn} from "node:child_process";
+import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {once} from "node:events";
 import {mkdtempSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
@@ -12,10 +13,13 @@ import {digest, materialize} from "./f100/fixture.mjs";
 import {sources} from "./f100/pin.mjs";
 import {trace} from "./f100/trace.mjs";
 
-const [binary, size = "1000", rounds = "50", ...extra] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const handoff = args.at(-1) === "--handoff";
+if (handoff) args.pop();
+const [binary, size = "1000", rounds = "50", ...extra] = args;
 const n = Number(size), count = Number(rounds);
 assert(binary && [40, 1000].includes(n) && Number.isSafeInteger(count) && count > 0 && !extra.length,
-  "usage: node bench/v06/editor-save.mjs COMPILER [40|1000] [ROUNDS]");
+  "usage: node bench/v06/editor-save.mjs COMPILER [40|1000] [ROUNDS] [--handoff]");
 const bin = resolve(binary);
 const compiler = digest(readFileSync(bin));
 const server = fileURLToPath(new URL("../../apps/slime_editor/server.mjs", import.meta.url));
@@ -43,9 +47,14 @@ for (const step of [baseline, comment, fault, repair]) {
 }
 materialize(live, baseline.files);
 
+const launcher = new URL("../../apps/slime_editor/watch.mjs", import.meta.url);
+const transport = handoff ? await import(launcher) : null;
+const launcherHash = handoff ? digest(readFileSync(launcher)) : null;
+const bridge = handoff ? digest(readFileSync(transport.bridge)) : null;
+const link = transport?.channel();
 const children = [];
 function start(command, args, options) {
-  const child = spawn(command, args, {...options, stdio: ["ignore", "pipe", "inherit"]});
+  const child = spawn(command, args, {stdio: ["ignore", "pipe", "inherit"], ...options});
   children.push({child, closed: once(child, "close")});
   return createInterface({input: child.stdout})[Symbol.asyncIterator]();
 }
@@ -66,9 +75,17 @@ async function line(pending, label) {
   }
 }
 
+async function stopChildren() {
+  for (const {child} of children) child.kill();
+  await Promise.all(children.map(({closed}) => closed));
+  children.length = 0;
+}
+
 try {
   // Do not use fork(): the editor enables per-request accounting with IPC.
-  const messages = start(process.execPath, [server, live], buildOptions(live));
+  const editorOptions = buildOptions(live);
+  if (link) editorOptions.stdio = link.editor;
+  const messages = start(process.execPath, [server, live, ...(link ? ["--offer-fd3", bin] : [])], editorOptions);
   assert.match(await line(messages.next(), "editor banner"), /^Slime editor • /);
   const address = await line(messages.next(), "editor address");
   assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/$/);
@@ -95,7 +112,13 @@ try {
   }
 
   const started = performance.now();
-  const events = start(bin, ["check", ".", "--watch", "--offline", "--json"], buildOptions(live));
+  const watcherOptions = buildOptions(live);
+  if (link) {
+    watcherOptions.stdio = link.watcher;
+    watcherOptions.env.SLIME_WATCH_DESCRIPTORS = "1";
+  }
+  const events = start(bin, ["check", ".", "--watch", "--offline", "--json"], watcherOptions);
+  link?.close();
   let pending = events.next();
   let generation = 0;
   const revisions = new Map();
@@ -112,14 +135,27 @@ try {
     assert.equal(event.revision, revisions.get(step.id) ?? event.revision, step.name + " revisit");
     revisions.set(step.id, event.revision);
     assert.equal(new Set(revisions.values()).size, revisions.size, "stale watcher revision");
-    return {elapsed, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
+    // refresh_ms is a component of settle_ms. Keep both rather than
+    // summing overlapping clocks or treating the HTTP path as sequential.
+    const phases = {settle: event.settle_ms, refresh: event.refresh_ms, patch: event.patch_ms,
+      execute: event.execute_ms, reconcile: event.reconcile_ms};
+    if (event.vnode_refresh) {
+      const {changed, identity_ms, acquire_ms, register_ms} = event.vnode_refresh;
+      assert(Number.isSafeInteger(changed) && changed >= 0);
+      for (const ms of [identity_ms, acquire_ms, register_ms]) assert(Number.isFinite(ms) && ms >= 0);
+      // Only the initial refresh is timed. Acquisition is wall time, even
+      // when the watcher opens several replaced files in parallel.
+      assert(identity_ms + acquire_ms + register_ms <= phases.refresh + .001);
+      Object.assign(phases, {identity: identity_ms, acquire: acquire_ms, register: register_ms});
+    }
+    return {elapsed, phases, adopted: event.vnode_refresh?.adopted, replacements: event.vnode_refresh?.changed, incremental: !!event.incremental, wakeup: event.wakeup, revision: event.revision};
   }
 
   const initialCheck = await check(baseline, started);
   console.log(JSON.stringify({
-    compiler, editor, driver: digest(readFileSync(import.meta.filename)),
+    compiler, editor, handoff, bridge, launcherHash, driver: digest(readFileSync(import.meta.filename)),
     platform: process.platform, arch: process.arch, n, rounds: count, startRevision: baseline.id,
-    startupMs: initialCheck.elapsed,
+    startupMs: initialCheck.elapsed, startupObserved: initialCheck.revision,
   }));
   let current = baseline;
   let version = baseVersion;
@@ -148,10 +184,13 @@ try {
     }
     const ms = Math.max(response.elapsed, observed?.elapsed ?? 0);
     times[kind].push(ms);
+    // After exactly 100 changed saves the leaf has returned to baseline.
+    const processes = count >= 2500 && step === baseline && round % 25 === 0
+      ? sample({editor: children[0].child.pid, watcher: children[1].child.pid}) : undefined;
     console.log(JSON.stringify({
-      round, kind, edit: step.name, source: step.id, generation: observed ? generation : undefined,
+      round, kind, processes, edit: step.name, source: step.id, generation: observed ? generation : undefined,
       version, observed: observed?.revision, incremental: observed?.incremental, wakeup: observed?.wakeup,
-      ms, httpMs: response.elapsed, checkMs: observed?.elapsed,
+      adopted: observed?.adopted, ms, httpMs: response.elapsed, checkMs: observed?.elapsed, phasesMs: observed?.phases, refreshedPaths: observed?.replacements,
     }));
   }
 
@@ -172,6 +211,53 @@ try {
   }
   assert.equal(version, baseVersion, "source was not restored");
   assert.equal(generation, 1 + count * 4);
+  // Every timed edit type checks. Exercise a genuine diagnostic through
+  // the same atomic save endpoint, then verify recovery outside the sample.
+  const timedGenerations = generation;
+  const invalid = baseText.replace("gross + 32\n", "gross + zz\n");
+  assert.notEqual(invalid, baseText);
+  const invalidSave = await post("/save", {id, version, text: invalid});
+  assert.equal(invalidSave.status, 200);
+  assert.equal(invalidSave.body.version, digest(invalid));
+  const error = JSON.parse(await line(pending, "invalid leaf"));
+  assert.equal(error.event, "error");
+  assert.equal(error.generation, ++generation);
+  const cold = spawnSync(bin, ["check", ".", "--offline", "--json"], {
+    cwd: live, env: {...process.env, SLIME_CACHE_DIR: join(root, "invalid-cache")},
+    encoding: "utf8", timeout: 60_000,
+  });
+  assert.equal(cold.status, 1, cold.stderr);
+  const diagnostics = JSON.parse(cold.stdout);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.primary_span.file]), [["E0211", leaf]]);
+  assert.deepEqual(error.diagnostics, diagnostics);
+  pending = events.next();
+  const restored = await post("/save", {id, version: digest(invalid), text: baseText});
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.version, baseVersion);
+  await check(baseline, performance.now());
+  await stopChildren();
+
+  // The watcher includes absolute paths in its revision. Rebuild each
+  // distinct workspace at the original path with a fresh process and cache.
+  const coldRevisions = {};
+  for (const step of [fault, comment, baseline]) {
+    materialize(live, step.files);
+    const options = buildOptions(live);
+    options.env.SLIME_CACHE_DIR = join(root, "verify-" + step.name);
+    const fresh = start(bin, ["check", ".", "--watch", "--offline", "--json"], options);
+    const first = JSON.parse(await line(fresh.next(), "cold " + step.name));
+    assert.equal(first.generation, 1);
+    assert.equal(first.event, "check");
+    assert.equal(first.revision, revisions.get(step.id), "wrong revision for " + step.name);
+    coldRevisions[step.id] = first.revision;
+    await stopChildren();
+  }
+  assert.equal(Object.keys(coldRevisions).length, revisions.size);
+  assert.equal(readFileSync(join(live, leaf), "utf8"), baseText);
+  if (handoff) {
+    assert.equal(digest(readFileSync(transport.bridge)), bridge);
+    assert.equal(digest(readFileSync(launcher)), launcherHash);
+  }
   assert.equal(digest(readFileSync(bin)), compiler, "compiler changed during run");
   assert.equal(digest(readFileSync(server)), editor, "editor changed during run");
   const summary = Object.fromEntries(Object.entries(times).map(([kind, values]) => {
@@ -180,8 +266,9 @@ try {
     return [kind, {count: sorted.length, p50: q(.5), p95: q(.95), max: q(1)}];
   }));
   assert.equal(wakeups.notification + wakeups.poll, saves - repeated);
-  console.log(JSON.stringify({verified: generation, saves, repeated, staleConflicts: 1, wakeups, incremental, ...summary}));
+  console.log(JSON.stringify({verified: timedGenerations, saves, repeated, staleConflicts: 1, wakeups, incremental,
+    controls: {diagnostic: diagnostics[0].code, recovered: true, coldRevisions}, ...summary}));
 } finally {
-  for (const {child} of children) child.kill();
-  await Promise.all(children.map(({closed}) => closed));
+  link?.close();
+  await stopChildren();
 }

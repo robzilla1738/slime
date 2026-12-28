@@ -14,6 +14,8 @@ pub mod compute;
 mod conc;
 #[path = "task_failure.rs"]
 mod task_failure;
+#[path = "cap_emit.rs"]
+mod cap_emit;
 use crate::debug::DebugInfo;
 
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
@@ -182,11 +184,43 @@ pub fn emit_module_with_compute(
     sources: Option<&slime_diagnostics::SourceMap>,
     batches: &[compute::Batch],
 ) -> Result<EmittedModule, CodegenError> {
+    emit_module_with_compute_and_barriers(module, options, sources, batches, false)
+}
+
+/// Like [`emit_module_with_compute`], optionally emitting `@slime_cap_db_barrier` calls
+/// when `fault_inject` is `true` (default `false` omits all barrier symbols completely).
+pub fn emit_module_with_compute_and_barriers(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+    fault_inject: bool,
+) -> Result<EmittedModule, CodegenError> {
+    emit_module_with_record_sites(module, options, sources, batches, fault_inject, None)
+}
+
+#[path = "record_sites.rs"]
+mod record_sites;
+
+/// The recording map is independent of debug info. Regular builds pass None.
+pub fn emit_module_with_record_sites(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    batches: &[compute::Batch],
+    fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
+) -> Result<EmittedModule, CodegenError> {
+    let record_files = record_files.filter(|_| options.target == Target::Native);
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
         .iter()
         .filter_map(|name| module.func_by_name(name).map(|f| f.id))
         .collect();
+    let native_maps = options.target == Target::Native && !batches.is_empty();
+    if native_maps && options.export_aliases.is_empty() && explicit_roots.is_empty() {
+        explicit_roots = release_roots(module, &[]);
+    }
     for batch in batches {
         let f = module.func_by_name(&batch.function)
             .ok_or_else(|| CodegenError::new(format!("missing compute function {}", batch.function)))?;
@@ -216,6 +250,19 @@ pub fn emit_module_with_compute(
         }
     }
 
+    let shake = |roots: &[slime_mir::FuncId]| {
+        let mut shaken = tree_shake(module, roots).0;
+        if native_maps {
+            // The scalar tail needs its helper reachable, but an internal map
+            // such as "div" must never replace a C library symbol.
+            shaken.entry_points.retain(|id| {
+                let f = &shaken.functions[id.index()];
+                f.is_pub || !batches.iter().any(|batch| batch.function == f.name)
+                    || options.export_aliases.iter().any(|(name, _)| name == &f.name)
+            });
+        }
+        shaken
+    };
     let shaken_owned;
     let m: &Module = if options.profile == BuildProfile::Release {
         let rel_roots = release_roots(module, &explicit_roots);
@@ -229,15 +276,31 @@ pub fn emit_module_with_compute(
                 msgs.join("\n")
             )));
         }
-        shaken_owned = tree_shake(module, &rel_roots).0;
+        shaken_owned = shake(&rel_roots);
         &shaken_owned
     } else if options.tree_shake {
-        shaken_owned = tree_shake(module, &explicit_roots).0;
+        shaken_owned = shake(&explicit_roots);
         &shaken_owned
     } else {
         module
     };
 
+    let uses_tasks = conc::module_uses_tasks(m);
+    if options.target == Target::Wasm32 && uses_tasks {
+        for f in &m.functions {
+            if matches!(
+                f.intrinsic,
+                Some(
+                    slime_mir::MirIntrinsic::ChanRecvWait { .. }
+                        | slime_mir::MirIntrinsic::ChanSendWait { .. }
+                )
+            ) {
+                return Err(CodegenError::new(
+                    "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on freestanding wasm32 (use Chan.recv_state / Chan.try_send_owned instead)",
+                ));
+            }
+        }
+    }
     let uses_tables = module_uses_tables(m);
     let uses_columns = module_uses_columns(m);
     let column_loops = uses_columns
@@ -522,6 +585,10 @@ pub fn emit_module_with_compute(
     if column_loops {
         let _ = writeln!(out, "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)");
     }
+    cap_emit::emit_declarations(&mut out, m, options.target, fault_inject);
+    if let Some(files) = record_files {
+        record_sites::declare(&mut out, m, files);
+    }
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
@@ -603,47 +670,58 @@ pub fn emit_module_with_compute(
         .map(|(i, tt)| table_storage_cols(m, i as u32, &tt.elem_ty, options.target, &layouts).len().max(layouts.columns(m, i as u32, options.target).len()))
         .max()
         .unwrap_or(0);
-    let tbaa = crate::tbaa::Tbaa::new(
+    let mut tbaa = crate::tbaa::Tbaa::new(
         max_cols, uses_tables || uses_columns, column_loops, debug.as_mut(),
     );
 
-    let mut drop_tbl_ids = Vec::new();
-    let mut drop_col_ids = Vec::new();
-    if uses_tables {
-        emit_table_runtime_common(&mut out, options.trap_mode);
-        let mut used_elem_types = table_conv_types.clone();
+    let mut drop_tbl_ids = table_conv_types.clone();
+    let mut drop_col_ids = table_conv_types.clone();
+    if uses_tables || uses_columns {
         for f in &m.functions {
             for b in &f.blocks {
-                for s in &b.stmts {
-                    collect_used_table_elem_types(m, f, s, &mut used_elem_types);
+                for stmt in &b.stmts {
+                    if uses_tables {
+                        collect_used_table_elem_types(m, f, stmt, &mut drop_tbl_ids);
+                    }
+                    if uses_columns {
+                        collect_used_columns_elem_types(m, f, stmt, &mut drop_col_ids);
+                    }
                 }
             }
         }
-        used_elem_types.sort();
-        used_elem_types.dedup();
-        for etid in &used_elem_types {
+        // Even a returned container with no local Drop gets a destructor.
+        // Every nested owning buffer it visits needs its own row helpers.
+        let mut roots = drop_tbl_ids.clone();
+        roots.extend_from_slice(&drop_col_ids);
+        roots.sort_unstable();
+        roots.dedup();
+        let mut tables_seen = Vec::new();
+        let mut columns_seen = Vec::new();
+        for id in roots {
+            let row = &m.table_types[id as usize].elem_ty;
+            if m.type_needs_drop(row) {
+                collect_table_elem_types_in_ty(m, row, &mut drop_tbl_ids, &mut tables_seen);
+                collect_columns_elem_types_in_ty(m, row, &mut drop_col_ids, &mut columns_seen);
+            }
+        }
+    }
+    if uses_tables {
+        emit_table_runtime_common(&mut out, options.trap_mode);
+        drop_tbl_ids.sort_unstable();
+        drop_tbl_ids.dedup();
+        for etid in &drop_tbl_ids {
             emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &layouts, options.trap_mode)?;
         }
-        drop_tbl_ids = used_elem_types;
     }
 
     if uses_columns {
         columns::emit_common(&mut out);
-        let mut used_col_types = table_conv_types.clone();
-        for f in &m.functions {
-            for b in &f.blocks {
-                for s in &b.stmts {
-                    collect_used_columns_elem_types(m, f, s, &mut used_col_types);
-                }
-            }
-        }
-        used_col_types.sort();
-        used_col_types.dedup();
-        for etid in &used_col_types {
+        drop_col_ids.sort_unstable();
+        drop_col_ids.dedup();
+        for etid in &drop_col_ids {
             let emit_conv = table_conv_types.binary_search(etid).is_ok();
             columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv, options.trap_mode, &layouts.columns(m, *etid, options.target))?;
         }
-        drop_col_ids = used_col_types;
     }
 
     emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids, &layouts)?;
@@ -747,6 +825,9 @@ pub fn emit_module_with_compute(
                 &mut trap_table,
                 sources,
                 worker,
+                &workers,
+                fault_inject,
+                record_files,
             )?;
         }
         if let Some(start) = start {
@@ -811,9 +892,33 @@ pub fn emit_module_with_compute(
     for batch in batches {
         let func = m.func_by_name(&batch.function)
             .ok_or_else(|| CodegenError::new(format!("compute function {} unavailable in this profile", batch.function)))?;
-        compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers)
+        if native_maps && !batch.simd {
+            return Err(CodegenError::new("native compute requires a SIMD batch"));
+        }
+        let scalar_loop = native_maps.then(|| tbaa.scalar_loop(debug.as_mut()));
+        compute::append_batch(&mut out, m, options, func, &batch.symbol, &batch.buffers, scalar_loop)
             .map_err(CodegenError::new)?;
-        exported.push(batch.symbol.clone());
+        if options.target == Target::Wasm32 {
+            exported.push(batch.symbol.clone());
+        }
+        if batch.simd {
+            if !options.simd128 {
+                return Err(CodegenError::new("forced SIMD batch requires simd128"));
+            }
+            let vector = format!("{}_simd", batch.symbol);
+            let plan = compute::vector_plan(func, &batch.buffers, options.target)
+                .ok_or_else(|| CodegenError::new("unsupported SIMD batch after lowering"))?;
+            if native_maps {
+                compute::append_scalar(&mut out, &batch.symbol);
+                exported.push(format!("{}_scalar", batch.symbol));
+            }
+            compute::append_simd(&mut out, &batch.symbol, &plan, options.target);
+            exported.push(vector);
+            if native_maps {
+                compute::append_auto(&mut out, &batch.symbol);
+                exported.push(format!("{}_auto", batch.symbol));
+            }
+        }
     }
 
     if let Some(ref adapter) = options.app_adapter {
@@ -1132,7 +1237,7 @@ fn collect_table_elem_types_in_ty(
         Type::Table(etid) => {
             out.push(etid.0);
             if let Some(def) = m.table_types.get(etid.index()) {
-                if def.buffer.is_none() && m.type_needs_drop(&def.elem_ty) {
+                if m.type_needs_drop(&def.elem_ty) {
                     collect_table_elem_types_in_ty(m, &def.elem_ty, out, seen);
                 }
             }
@@ -1236,7 +1341,7 @@ fn collect_columns_elem_types_in_ty(
         }
         Type::Table(etid) => {
             if let Some(def) = m.table_types.get(etid.index()) {
-                if def.buffer.is_none() && m.type_needs_drop(&def.elem_ty) {
+                if m.type_needs_drop(&def.elem_ty) {
                     collect_columns_elem_types_in_ty(m, &def.elem_ty, out, seen);
                 }
             }
@@ -1337,33 +1442,82 @@ oom:
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
             out.push_str(&include_str!("wasm_heap.ir").replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()));
         }
-        Target::Native => {
-            let _ = writeln!(out, "declare ptr @malloc(i64)");
-            let _ = writeln!(out, "declare void @free(ptr)");
-            let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
-            let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
-            let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
-            let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
-            let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
-            let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
-            let _ = writeln!(out, "ok:");
-            let _ = writeln!(out, "  ret ptr %p");
-            let _ = writeln!(out, "oom:");
-            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(out, "  unreachable");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind #0 {{");
-            let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
-            let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
-            let _ = writeln!(out, "do_free:");
-            let _ = writeln!(out, "  call void @free(ptr %p)");
-            let _ = writeln!(out, "  br label %done");
-            let _ = writeln!(out, "done:");
-            let _ = writeln!(out, "  ret void");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out);
-        }
+        Target::Native => emit_native_allocator(out, false),
     }
+}
+
+pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
+    let _ = writeln!(out, "declare ptr @malloc(i64)");
+    let _ = writeln!(out, "declare void @free(ptr)");
+    if record {
+        out.push_str("@slime_record_heap_active = external global i8\n");
+        out.push_str("declare void @slime_runtime_record_alloc(ptr, i64)\n");
+        out.push_str("declare void @slime_runtime_record_free_release(ptr)\n");
+    }
+    let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
+    let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
+    let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
+    let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
+    let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
+    let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
+    let _ = writeln!(out, "ok:");
+    if record {
+        out.push_str("  %ra = load atomic i8, ptr @slime_record_heap_active monotonic, align 1\n");
+        out.push_str("  %rn = icmp ne i8 %ra, 0\n");
+        out.push_str("  br i1 %rn, label %rec_alloc, label %done\n");
+        out.push_str("rec_alloc:\n");
+        out.push_str("  call void @slime_runtime_record_alloc(ptr %p, i64 %bytes)\n");
+        out.push_str("  br label %done\n");
+        out.push_str("done:\n");
+    }
+    let _ = writeln!(out, "  ret ptr %p");
+    let _ = writeln!(out, "oom:");
+    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    let _ = writeln!(out, "  unreachable");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind #0 {{");
+    let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
+    let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
+    let _ = writeln!(out, "do_free:");
+    if record {
+        out.push_str("  %ra = load atomic i8, ptr @slime_record_heap_active monotonic, align 1\n");
+        out.push_str("  %rn = icmp ne i8 %ra, 0\n");
+        out.push_str("  br i1 %rn, label %rec_free, label %call_free\n");
+        out.push_str("rec_free:\n");
+        out.push_str("  call void @slime_runtime_record_free_release(ptr %p)\n");
+        out.push_str("  br label %done\n");
+        out.push_str("call_free:\n");
+    }
+    let _ = writeln!(out, "  call void @free(ptr %p)");
+    let _ = writeln!(out, "  br label %done");
+    let _ = writeln!(out, "done:");
+    let _ = writeln!(out, "  ret void");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+// Recording is selected at native link time, after the caller has obtained
+// the ordinary IR. Substitute only our own complete allocator definition.
+// Never instrument unrelated user/FFI malloc calls or report partial counts.
+pub(crate) fn recording_ir(ir: &str) -> Result<std::borrow::Cow<'_, str>, CodegenError> {
+    let has_allocator = ir.lines().any(|line| {
+        let line = line.trim_start();
+        (line.starts_with("define ") || line.starts_with("declare "))
+            && (line.contains("@__slime_alloc(") || line.contains("@__slime_free("))
+    });
+    if !has_allocator {
+        return Ok(ir.into());
+    }
+    let mut ordinary = String::new();
+    emit_native_allocator(&mut ordinary, false);
+    let (before, after) = ir.split_once(&ordinary).ok_or_else(|| {
+        CodegenError::new("cannot instrument an unrecognized native Slime allocator")
+    })?;
+    let mut result = String::with_capacity(ir.len() + 256);
+    result.push_str(before);
+    emit_native_allocator(&mut result, true);
+    result.push_str(after);
+    Ok(result.into())
 }
 
 /// Self-contained `memset`/`memcpy` for freestanding `wasm32` (`-nostdlib`).
@@ -3287,6 +3441,8 @@ struct FnEmitter<'a> {
     fast_loop_slices: std::collections::HashMap<LocalId, (String, String, String)>,
     preheader_redirects: std::collections::HashSet<(u32, u32)>,
     outline_ctx: Option<OutlineCtx>,
+    pub(crate) fault_inject: bool,
+    record_files: Option<&'a slime_diagnostics::SourceMap>,
 }
 
 struct OutlineCtx {
@@ -3353,6 +3509,8 @@ impl<'a> FnEmitter<'a> {
             fast_loop_slices: std::collections::HashMap::new(),
             preheader_redirects: std::collections::HashSet::new(),
             outline_ctx: None,
+            fault_inject: false,
+            record_files: None,
         }
     }
 
@@ -3518,6 +3676,10 @@ impl<'a> FnEmitter<'a> {
         detail: &str,
         fallback_label: &str,
     ) {
+        if self.worker.is_some() {
+            self.worker_failure(code);
+            return;
+        }
         if self.opts.trap_mode == TrapMode::TrapSite {
             let site_id = self.register_site(code, kind, detail, fallback_label);
             let _ = writeln!(
@@ -3532,6 +3694,10 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_trap(&mut self, code: TrapCode) {
+        if self.worker.is_some() {
+            self.worker_failure(code);
+            return;
+        }
         if self.opts.trap_mode == TrapMode::TrapSite {
             let detail = self
                 .m
@@ -5326,7 +5492,14 @@ impl<'a> FnEmitter<'a> {
 
                 let _ = writeln!(self.out, "{}:", l_done);
             }
-            Statement::CapabilityCall { cap, method, .. } => {
+            Statement::CapabilityCall { cap, method, args, dst, span, .. } => {
+                if self.opts.target == Target::Native {
+                    let site = cap == "Db" && (method != "barrier" || self.fault_inject)
+                        && self.begin_db_site(*span);
+                    let emitted = self.emit_native_cap_call(cap, method, args, dst.as_ref())?;
+                    if site { self.end_db_site(); }
+                    if emitted { return Ok(()); }
+                }
                 // Unresolved capability call traps cleanly with MissingCapability.
                 if self.opts.trap_mode == TrapMode::TrapSite {
                     let detail = format!("capability call `{cap}.{method}` failed");
@@ -7684,6 +7857,36 @@ impl<'a> FnEmitter<'a> {
                     }
                     arg_strs.push("ptr %worker_failed".to_owned());
                 }
+                // Release dummy owned buffers in write-only Chan out-slots before
+                // the channel runtime overwrites them via memcpy.
+                if let Some(fid) = direct_fid {
+                    let chan_out = match &self.m.functions[fid.index()].intrinsic {
+                        Some(
+                            slime_mir::MirIntrinsic::ChanRecv { elem_ty }
+                            | slime_mir::MirIntrinsic::ChanTryRecv { elem_ty }
+                            | slime_mir::MirIntrinsic::ChanRecvState { elem_ty },
+                        ) => Some((1usize, elem_ty)),
+                        Some(
+                            slime_mir::MirIntrinsic::ChanTrySendOwned { elem_ty }
+                            | slime_mir::MirIntrinsic::ChanRecvWait { elem_ty },
+                        ) => Some((2usize, elem_ty)),
+                        Some(slime_mir::MirIntrinsic::ChanSendWait { elem_ty }) => {
+                            Some((3usize, elem_ty))
+                        }
+                        _ => None,
+                    };
+                    if let Some((out_idx, elem_ty)) = chan_out {
+                        if self.m.type_needs_drop(elem_ty) {
+                            if let Some(ptr) =
+                                arg_strs.get(out_idx).and_then(|s| s.strip_prefix("ptr "))
+                            {
+                                let ptr = ptr.to_owned();
+                                let elem_ty = elem_ty.clone();
+                                self.emit_table_drops(&ptr, &elem_ty);
+                            }
+                        }
+                    }
+                }
                 let _ = writeln!(self.out, "  {assign}call {result_ty} {callee_str}({})", arg_strs.join(", "));
                 for borrow in writebacks {
                     self.transfer_borrow(&borrow, true);
@@ -7750,8 +7953,15 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            Terminator::Trap { code: TrapCode::Panic, .. } if self.worker.is_some() => {
-                self.worker_failure();
+            Terminator::Trap { code, span } if self.worker.is_some() => {
+                if *code == TrapCode::Panic {
+                    if let Some(op) = slime_mir::trap::task_status_for_trap(self.m, self.f, *span) {
+                        let (value, _) = self.eval_operand(&op)?;
+                        self.worker_failure_value(&value);
+                        return Ok(());
+                    }
+                }
+                self.worker_failure(*code);
             }
             Terminator::Trap { code, span } => {
                 if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::Panic {
@@ -8179,6 +8389,8 @@ impl<'a> FnEmitter<'a> {
             self.trap_table,
             self.sources,
         );
+        helper.fault_inject = self.fault_inject;
+        helper.record_files = self.record_files;
         helper.cloned_loop_blocks = plan.blocks.clone();
         helper.outline_ctx = Some(OutlineCtx {
             loop_blocks: plan.blocks.clone(),
@@ -8714,6 +8926,9 @@ fn emit_function(
     trap_table: &mut TrapTable,
     sources: Option<&slime_diagnostics::SourceMap>,
     worker: Option<&task_failure::Workers>,
+    all_workers: &task_failure::Workers,
+    fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -8768,7 +8983,8 @@ fn emit_function(
     };
     if let Some(intr) = &f.intrinsic {
         let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
-        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, worker);
+        let workers = IntrinsicWorkers { current: worker, all: all_workers };
+        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, workers);
         return Ok(());
     }
 
@@ -8829,6 +9045,8 @@ fn emit_function(
         sources,
     );
     em.worker = cleanup.as_ref();
+    em.fault_inject = fault_inject;
+    em.record_files = record_files;
     let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
         em.slice_dom.loop_plans.clone()
     } else {
@@ -9007,6 +9225,14 @@ fn emit_function(
     Ok(())
 }
 
+// Worker-specialized calls use the active scope. Parallel reductions must
+// also know which callbacks may enter a worker from an ordinary caller.
+#[derive(Clone, Copy)]
+struct IntrinsicWorkers<'a> {
+    current: Option<&'a task_failure::Workers>,
+    all: &'a task_failure::Workers,
+}
+
 fn emit_intrinsic_function(
     out: &mut String,
     m: &Module,
@@ -9014,12 +9240,12 @@ fn emit_intrinsic_function(
     options: &CodegenOptions,
     intr: &slime_mir::MirIntrinsic,
     ret_hdr: &str,
-    worker: Option<&task_failure::Workers>,
+    workers: IntrinsicWorkers<'_>,
 ) {
     use slime_mir::MirIntrinsic;
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
-    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr) {
+    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, workers) {
         let _ = writeln!(out, "}}\n");
         return;
     }
@@ -9185,7 +9411,7 @@ fn emit_intrinsic_function(
                 abi::method_arguments(out, m, options, f, mf_fn, vt.id.0, &mut call_args);
                 // A consumed closure must release its environment on both paths.
                 // Its caller checks the flag after this dispatch stub returns.
-                let method = if worker.is_some_and(|w| w.contains(*mf)) {
+                let method = if workers.current.is_some_and(|w| w.contains(*mf)) {
                     call_args.push("ptr %worker_failed".to_owned());
                     format!("__slime.worker.{mf}")
                 } else {

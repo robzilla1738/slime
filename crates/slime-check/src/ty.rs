@@ -52,7 +52,30 @@ pub enum IntTy {
     Usize,
 }
 
+/// Overflow behavior selected by an integer conversion method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntConversion {
+    /// Reject a value outside the destination range.
+    Checked,
+    /// Keep the low bits of the two's-complement representation.
+    Wrapping,
+    /// Clamp to the closest destination value.
+    Saturating,
+}
+
 impl IntTy {
+    /// Parse the integer conversion matrix shared by type checking and MIR lowering.
+    pub fn conversion(method: &str) -> Option<(Self, IntConversion)> {
+        let (name, mode) = if let Some(suffix) = method.strip_prefix("to_") {
+            (suffix, IntConversion::Checked)
+        } else if let Some(suffix) = method.strip_prefix("wrapping_to_") {
+            (suffix, IntConversion::Wrapping)
+        } else {
+            (method.strip_prefix("saturating_to_")?, IntConversion::Saturating)
+        };
+        Some((Self::from_suffix(name)?, mode))
+    }
+
     pub(crate) fn bits(self, pointer_width: slime_hir::PointerWidth) -> u32 {
         match self {
             IntTy::I8 | IntTy::U8 => 8,
@@ -199,6 +222,98 @@ pub struct InferVar {
     pub kind: InferKind,
 }
 
+/// Built-in `@linear` owned resource handle kinds for v0.0.7 effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandleKind {
+    /// Owned file handle under capability `Fs`.
+    File,
+    /// Owned TCP listener handle under capability `Net`.
+    TcpListener,
+    /// Owned TCP stream handle under capability `Net`.
+    TcpStream,
+    /// Owned database connection handle under capability `Db` (`!Send`).
+    DbConn,
+    /// Owned prepared statement handle under capability `Db` (`!Send`).
+    DbStmt,
+    /// Owned transaction handle under capability `Db` (`!Send`).
+    DbTx,
+    /// Owned materialized query result handle under capability `Db` (`!Send`).
+    DbRows,
+    /// Owned parsed HTTP/1.1 request handle under capability `Http`.
+    HttpReq,
+    /// Owned RFC 6455 WebSocket session handle under capability `Ws`.
+    WsSession,
+    /// Owned decoded RFC 6455 WebSocket frame handle under capability `Ws`.
+    WsFrame,
+    /// Owned TLS server context handle under capability `Tls`.
+    TlsServerCtx,
+    /// Owned TLS client context handle under capability `Tls`.
+    TlsClientCtx,
+    /// Owned established TLS stream handle under capability `Tls`.
+    TlsStream,
+}
+
+impl HandleKind {
+    /// Slime source type name matching `contracts/v007_ops.toml`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::TcpListener => "TcpListener",
+            Self::TcpStream => "TcpStream",
+            Self::DbConn => "DbConn",
+            Self::DbStmt => "DbStmt",
+            Self::DbTx => "DbTx",
+            Self::DbRows => "DbRows",
+            Self::HttpReq => "HttpReq",
+            Self::WsSession => "WsSession",
+            Self::WsFrame => "WsFrame",
+            Self::TlsServerCtx => "TlsServerCtx",
+            Self::TlsClientCtx => "TlsClientCtx",
+            Self::TlsStream => "TlsStream",
+        }
+    }
+
+    /// Required capability name.
+    pub const fn cap(self) -> &'static str {
+        match self {
+            Self::File => "Fs",
+            Self::TcpListener | Self::TcpStream => "Net",
+            Self::DbConn | Self::DbStmt | Self::DbTx | Self::DbRows => "Db",
+            Self::HttpReq => "Http",
+            Self::WsSession | Self::WsFrame => "Ws",
+            Self::TlsServerCtx | Self::TlsClientCtx | Self::TlsStream => "Tls",
+        }
+    }
+
+    /// Whether the handle is `Send` across channels/threads (per `contracts/v007_ops.toml`).
+    pub const fn is_send(self) -> bool {
+        matches!(
+            self,
+            Self::File | Self::TcpListener | Self::TcpStream | Self::HttpReq | Self::WsFrame | Self::TlsServerCtx | Self::TlsClientCtx
+        )
+    }
+
+    /// Whether `method` linearly consumes `self` (`take self`).
+    pub fn is_consuming_method(self, method: &str) -> bool {
+        matches!(
+            (self, method),
+            (Self::File, "close")
+                | (Self::TcpListener, "close")
+                | (Self::TcpStream, "close")
+                | (Self::DbConn, "close")
+                | (Self::DbStmt, "finalize")
+                | (Self::DbTx, "commit" | "rollback")
+                | (Self::DbRows, "free")
+                | (Self::HttpReq, "free")
+                | (Self::WsSession, "close")
+                | (Self::WsFrame, "free")
+                | (Self::TlsServerCtx, "free")
+                | (Self::TlsClientCtx, "free")
+                | (Self::TlsStream, "close")
+        )
+    }
+}
+
 /// Semantic type representation used throughout `slime-check`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
@@ -282,6 +397,24 @@ pub enum Ty {
     Secret(Box<Ty>),
     /// Bounded MPMC channel handle `Chan<T>`.
     Chan(Box<Ty>),
+    /// Atomic receive state `RecvState<T>` (`Item(T) | Empty | Closed`).
+    RecvState(Box<Ty>),
+    /// Owned send result `SendOwnedResult<T>` (`Ok | Full(T) | Closed(T)`).
+    SendOwnedResult(Box<Ty>),
+    /// Cancellable wait receive result `RecvWaitResult<T>` (`Item(T) | Closed | TimedOut | Cancelled`).
+    RecvWaitResult(Box<Ty>),
+    /// Cancellable wait send result `SendWaitResult<T>` (`Ok | Closed(T) | TimedOut(T) | Cancelled(T)`).
+    SendWaitResult(Box<Ty>),
+    /// `@copy` filesystem/network error enum matching `contracts/v007_ops.toml`.
+    IoError,
+    /// `@copy` database error enum matching `contracts/v007_ops.toml`.
+    DbError,
+    /// `@copy` filesystem metadata token struct.
+    FsMeta,
+    /// `@copy` IPv4 socket address struct.
+    SockAddr,
+    /// `@linear` owned effect handle (`File`, `TcpListener`, `TcpStream`, `DbConn`, `DbStmt`, `DbTx`, `DbRows`).
+    BuiltinHandle(HandleKind),
     /// Fair FIFO ticket lock protecting `T` (`Lock<T>`).
     Lock(Box<Ty>),
     /// Sequentially-consistent atomic `u64` cell.
@@ -352,6 +485,62 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// Stable I/O and database discriminants from contracts/v007_ops.toml.
+    /// Field access, constant lowering and formatting share this mapping.
+    pub fn error_variants(&self) -> &'static [(u32, &'static str)] {
+        match self {
+            Self::IoError => &[
+                (1, "NotFound"),
+                (2, "AlreadyExists"),
+                (3, "PermissionDenied"),
+                (4, "WouldBlock"),
+                (5, "ConnectionRefused"),
+                (6, "ConnectionReset"),
+                (7, "NoSpace"),
+                (8, "Io"),
+                (9, "InvalidInput"),
+                (10, "NotSupported"),
+                (11, "TimedOut"),
+                (12, "Cancelled"),
+                (13, "Eof"),
+                (14, "LimitExceeded"),
+                (15, "Closed"),
+                (16, "StaleHandle"),
+                (17, "PathEscape"),
+                (255, "Other"),
+            ],
+            Self::DbError => &[
+                (1, "Busy"),
+                (2, "Locked"),
+                (3, "Constraint"),
+                (4, "UniqueConflict"),
+                (5, "NullViolation"),
+                (6, "RangeError"),
+                (7, "NoSpace"),
+                (8, "Io"),
+                (9, "CommitUncertain"),
+                (10, "SchemaMismatch"),
+                (11, "InvalidSql"),
+                (12, "ActiveStatements"),
+                (13, "FinalizedHandle"),
+                (14, "StaleHandle"),
+                (15, "TxAlreadyClosed"),
+                (16, "Cancelled"),
+                (17, "TimedOut"),
+                (18, "PermissionDenied"),
+                (255, "Other"),
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Resolve a field on an I/O or database error type.
+    pub fn error_code(&self, field: &str) -> Option<u32> {
+        self.error_variants()
+            .iter()
+            .find_map(|&(code, name)| (name == field).then_some(code))
+    }
+
     /// Converts a built-in type symbol to its uninstantiated [`Ty`].
     pub fn from_builtin(sym: BuiltinSym, args: Vec<Ty>) -> Option<Self> {
         let arg0 = |d: Ty| args.first().cloned().unwrap_or(d);
@@ -410,6 +599,27 @@ impl Ty {
             BuiltinSym::Secret => Self::Secret(Box::new(arg0(Self::Error))),
             BuiltinSym::Stored => arg0(Self::Error),
             BuiltinSym::Chan => Self::Chan(Box::new(arg0(Self::Error))),
+            BuiltinSym::RecvState => Self::RecvState(Box::new(arg0(Self::Error))),
+            BuiltinSym::SendOwnedResult => Self::SendOwnedResult(Box::new(arg0(Self::Error))),
+            BuiltinSym::RecvWaitResult => Self::RecvWaitResult(Box::new(arg0(Self::Error))),
+            BuiltinSym::SendWaitResult => Self::SendWaitResult(Box::new(arg0(Self::Error))),
+            BuiltinSym::IoError => Self::IoError,
+            BuiltinSym::DbError => Self::DbError,
+            BuiltinSym::FsMeta => Self::FsMeta,
+            BuiltinSym::SockAddr => Self::SockAddr,
+            BuiltinSym::File => Self::BuiltinHandle(HandleKind::File),
+            BuiltinSym::TcpListener => Self::BuiltinHandle(HandleKind::TcpListener),
+            BuiltinSym::TcpStream => Self::BuiltinHandle(HandleKind::TcpStream),
+            BuiltinSym::DbConn => Self::BuiltinHandle(HandleKind::DbConn),
+            BuiltinSym::DbStmt => Self::BuiltinHandle(HandleKind::DbStmt),
+            BuiltinSym::DbTx => Self::BuiltinHandle(HandleKind::DbTx),
+            BuiltinSym::DbRows => Self::BuiltinHandle(HandleKind::DbRows),
+            BuiltinSym::HttpReq => Self::BuiltinHandle(HandleKind::HttpReq),
+            BuiltinSym::WsSession => Self::BuiltinHandle(HandleKind::WsSession),
+            BuiltinSym::WsFrame => Self::BuiltinHandle(HandleKind::WsFrame),
+            BuiltinSym::TlsServerCtx => Self::BuiltinHandle(HandleKind::TlsServerCtx),
+            BuiltinSym::TlsClientCtx => Self::BuiltinHandle(HandleKind::TlsClientCtx),
+            BuiltinSym::TlsStream => Self::BuiltinHandle(HandleKind::TlsStream),
             BuiltinSym::Lock => Self::Lock(Box::new(arg0(Self::Error))),
             BuiltinSym::AtomicU64 => Self::AtomicU64,
             BuiltinSym::AtomicBool => Self::AtomicBool,
@@ -507,6 +717,15 @@ impl Ty {
             Self::MutPtr(t) => format!("MutPtr<{}>", t.display(hir)),
             Self::Secret(t) => format!("Secret<{}>", t.display(hir)),
             Self::Chan(t) => format!("Chan<{}>", t.display(hir)),
+            Self::RecvState(t) => format!("RecvState<{}>", t.display(hir)),
+            Self::SendOwnedResult(t) => format!("SendOwnedResult<{}>", t.display(hir)),
+            Self::RecvWaitResult(t) => format!("RecvWaitResult<{}>", t.display(hir)),
+            Self::SendWaitResult(t) => format!("SendWaitResult<{}>", t.display(hir)),
+            Self::IoError => "IoError".to_owned(),
+            Self::DbError => "DbError".to_owned(),
+            Self::FsMeta => "FsMeta".to_owned(),
+            Self::SockAddr => "SockAddr".to_owned(),
+            Self::BuiltinHandle(h) => h.name().to_owned(),
             Self::Lock(t) => format!("Lock<{}>", t.display(hir)),
             Self::AtomicU64 => "AtomicU64".to_owned(),
             Self::AtomicBool => "AtomicBool".to_owned(),
@@ -595,12 +814,20 @@ impl Ty {
             | Self::ByteSpan
             | Self::StrSpan64
             | Self::FmtError
+            | Self::IoError
+            | Self::DbError
+            | Self::FsMeta
+            | Self::SockAddr
             | Self::ComptimeField
             | Self::ComptimeVariant
             | Self::Ptr(_)
             | Self::MutPtr(_)
             | Self::Error => true,
-            Self::Option(t) => t.is_copy_inner(hir, visiting),
+            Self::Option(t)
+            | Self::RecvState(t)
+            | Self::SendOwnedResult(t)
+            | Self::RecvWaitResult(t)
+            | Self::SendWaitResult(t) => t.is_copy_inner(hir, visiting),
             Self::Result(t, e) => {
                 t.is_copy_inner(hir, visiting) && e.is_copy_inner(hir, visiting)
             }
@@ -632,6 +859,7 @@ impl Ty {
             | Self::Shared(_)
             | Self::Secret(_)
             | Self::Chan(_)
+            | Self::BuiltinHandle(_)
             | Self::Lock(_)
             | Self::AtomicU64
             | Self::AtomicBool
@@ -663,7 +891,12 @@ impl Ty {
 
     fn is_linear_inner(&self, hir: &HirModule, visiting: &mut HashSet<DefId>) -> bool {
         match self {
+            Self::BuiltinHandle(_) => true,
             Self::Option(t)
+            | Self::RecvState(t)
+            | Self::SendOwnedResult(t)
+            | Self::RecvWaitResult(t)
+            | Self::SendWaitResult(t)
             | Self::VecList(t)
             | Self::Table(t)
             | Self::Columns(t)
@@ -852,6 +1085,10 @@ impl TypeCtx {
             | Ty::MutPtr(t)
             | Ty::Secret(t)
             | Ty::Chan(t)
+            | Ty::RecvState(t)
+            | Ty::SendOwnedResult(t)
+            | Ty::RecvWaitResult(t)
+            | Ty::SendWaitResult(t)
             | Ty::Lock(t)
             | Ty::Iter(t)
             | Ty::Tape(t)
@@ -936,6 +1173,10 @@ impl TypeCtx {
             (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(&a, &b),
             (Ty::Secret(a), Ty::Secret(b)) => self.unify(&a, &b),
             (Ty::Chan(a), Ty::Chan(b)) => self.unify(&a, &b),
+            (Ty::RecvState(a), Ty::RecvState(b)) => self.unify(&a, &b),
+            (Ty::SendOwnedResult(a), Ty::SendOwnedResult(b)) => self.unify(&a, &b),
+            (Ty::RecvWaitResult(a), Ty::RecvWaitResult(b)) => self.unify(&a, &b),
+            (Ty::SendWaitResult(a), Ty::SendWaitResult(b)) => self.unify(&a, &b),
             (Ty::Lock(a), Ty::Lock(b)) => self.unify(&a, &b),
             (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
@@ -1099,6 +1340,10 @@ impl TypeCtx {
             | Ty::MutPtr(t)
             | Ty::Secret(t)
             | Ty::Chan(t)
+            | Ty::RecvState(t)
+            | Ty::SendOwnedResult(t)
+            | Ty::RecvWaitResult(t)
+            | Ty::SendWaitResult(t)
             | Ty::Lock(t)
             | Ty::Iter(t)
             | Ty::Slice(t)
@@ -1164,6 +1409,10 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::MutPtr(t) => Ty::MutPtr(Box::new(subst_ty(t, args))),
         Ty::Secret(t) => Ty::Secret(Box::new(subst_ty(t, args))),
         Ty::Chan(t) => Ty::Chan(Box::new(subst_ty(t, args))),
+        Ty::RecvState(t) => Ty::RecvState(Box::new(subst_ty(t, args))),
+        Ty::SendOwnedResult(t) => Ty::SendOwnedResult(Box::new(subst_ty(t, args))),
+        Ty::RecvWaitResult(t) => Ty::RecvWaitResult(Box::new(subst_ty(t, args))),
+        Ty::SendWaitResult(t) => Ty::SendWaitResult(Box::new(subst_ty(t, args))),
         Ty::Lock(t) => Ty::Lock(Box::new(subst_ty(t, args))),
         Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
         Ty::Closure { kind, params, ret } => Ty::Closure {

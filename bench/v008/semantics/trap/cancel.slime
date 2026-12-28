@@ -1,0 +1,18 @@
+pub fn probe() -> i32 {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let ready = AtomicU64.new(0u64)
+    tasks {
+        spawn {
+            let _ = ready.fetch_add(1u64)
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Cancelled => (),
+                _ => { assert false },
+            }
+        }
+        spawn {
+            while ready.load() == 0u64 {}
+            assert false
+        }
+    }
+    0i32
+}

@@ -1,0 +1,36 @@
+pub fn db_tx_roundtrip(path: str, dl: u64) -> Result<(), DbError> uses { Db } {
+    let mut conn = Db.open(path, dl)?
+    match conn.prepare("SELECT 1") {
+        Err(e) => {
+            let _ = conn.close()
+            Err(e)
+        }
+        Ok(mut stmt) => {
+            match stmt.query(dl) {
+                Err(e) => {
+                    let _ = stmt.finalize()
+                    let _ = conn.close()
+                    Err(e)
+                }
+                Ok(rows) => {
+                    let _cols = rows.col_count()
+                    let _cnt = rows.row_count()
+                    let _ = rows.free()
+                    let _ = stmt.finalize()
+                    match conn.begin_tx(dl) {
+                        Err(e) => {
+                            let _ = conn.close()
+                            Err(e)
+                        }
+                        Ok(tx) => {
+                            let committed = tx.commit()
+                            let closed = conn.close()
+                            let _ = committed?
+                            closed
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

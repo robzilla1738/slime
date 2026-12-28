@@ -13,7 +13,7 @@ pub use app_descriptor::{
     generate_app_descriptor, validate_against_wasm_exports, AppDescriptor, InputFieldDesc,
     ObserveExport, SoaColumnDesc, APP_DESCRIPTOR_ABI_VERSION,
 };
-pub use gpu_lower::{lower_to_gpu, summarize_gpu_entries, GpuEntrySummary};
+pub use gpu_lower::{gpu_diagnostic, lower_to_gpu, summarize_gpu_entries, GpuEntrySummary};
 pub use interop_lower::{inspect_type, lower_to_interop};
 pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,
@@ -166,6 +166,10 @@ pub fn verify_mir_reusing(
             let mut diagnostic = Diagnostic::error(error.message)
                 .with_code(error.code)
                 .with_primary(location, context);
+            for (span, label) in error.secondary {
+                let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
+                diagnostic = diagnostic.with_secondary(location, label);
+            }
             diagnostic.notes = error.notes;
             diagnostic
         }).collect()

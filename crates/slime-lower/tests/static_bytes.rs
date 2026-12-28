@@ -194,3 +194,15 @@ pub fn exercise() -> bool {{
         assert_eq!((vm.alloc_count, vm.free_count), (3, 3), "{text}");
     }
 }
+
+#[test]
+fn binary_assets_do_not_relax_text_literal_validation() {
+    let mut mir = compile_to_mir("text", r#"pub fn text() -> str { "hello" }"#).expect("lower");
+    for stmt in mir.functions[0].blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
+            *bytes = vec![0xff];
+        }
+    }
+    let diagnostics = verify_all(&mut mir).expect_err("invalid UTF-8 text must fail");
+    assert!(diagnostics.iter().any(|d| d.code == "E_TYPE_MISMATCH"));
+}

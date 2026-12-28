@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "Structured concurrency, M:N fibers, actors, channels, and cancellation for Slime."
 
+[dependencies]
+slime-io = { path = "../slime-io" }
+
 [lints]
 workspace = true

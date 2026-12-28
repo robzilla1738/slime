@@ -1,0 +1,44 @@
+[contract]
+contract_version = 2
+schema_id = "native_http_sql_v1"
+schema_version = 1
+require_handle_cleanup = true
+require_all_requests = true
+require_tx_atomicity = true
+
+[response_status]
+A = 200
+B = 200
+A_retry = 200
+
+[retry_of]
+A_retry = "A"
+
+[validation_probe]
+method = "POST"
+path = "/import"
+body = "{}"
+status = 400
+
+[after_i64]
+"A.orders.7.cents" = 7
+"A.ledger.1.total" = 7
+"B.orders.11.cents" = 11
+"B.ledger.1.total" = 18
+"A_retry.ledger.1.total" = 18
+
+[expected_i64]
+"ledger.1.total" = 18
+"orders.7.cents" = 7
+"orders.11.cents" = 11
+
+[expected_row_counts]
+requests = 2
+orders = 2
+
+[identity_field]
+A_retry = "req_id"
+
+[response_body]
+A = "{\"req_id\":\"A\",\"decisions\":[1],\"total_cents\":\"7\"}"
+B = "{\"req_id\":\"B\",\"decisions\":[1],\"total_cents\":\"18\"}"

@@ -922,9 +922,14 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
             | crate::ir::MirIntrinsic::AtomicBoolSwap
             | crate::ir::MirIntrinsic::AtomicBoolDrop
             | crate::ir::MirIntrinsic::ChanNew { .. }
+            | crate::ir::MirIntrinsic::ChanNewRendezvous { .. }
             | crate::ir::MirIntrinsic::ChanSend { .. }
+            | crate::ir::MirIntrinsic::ChanTrySendOwned { .. }
             | crate::ir::MirIntrinsic::ChanRecv { .. }
             | crate::ir::MirIntrinsic::ChanTryRecv { .. }
+            | crate::ir::MirIntrinsic::ChanRecvState { .. }
+            | crate::ir::MirIntrinsic::ChanRecvWait { .. }
+            | crate::ir::MirIntrinsic::ChanSendWait { .. }
             | crate::ir::MirIntrinsic::ChanClose
             | crate::ir::MirIntrinsic::ChanDrop
             | crate::ir::MirIntrinsic::LockNew { .. }
@@ -1201,14 +1206,14 @@ fn verify_stmt(
                     *span,
                 ));
             }
-            match rvalue_type(module, func, rvalue) {
+            match rvalue_type(module, func, rvalue, *span) {
                 Ok(rhs_ty) => {
                     if rhs_ty != lhs_ty {
                         diags.push(err(
                             "E_TYPE_MISMATCH",
                             format!(
-                                "cannot assign {:?} to place of type {:?}",
-                                rhs_ty, lhs_ty
+                                "cannot assign {} to place of type {}",
+                                type_name(module, &rhs_ty), type_name(module, &lhs_ty)
                             ),
                             *span,
                         ));
@@ -1557,7 +1562,7 @@ fn verify_stmt(
             if ta != tb {
                 diags.push(err(
                     "E_TYPE_MISMATCH",
-                    format!("Swap expects matching types, got {:?} and {:?}", ta, tb),
+                    format!("Swap expects matching types, got {} and {}", type_name(module, &ta), type_name(module, &tb)),
                     *span,
                 ));
             }
@@ -1887,7 +1892,7 @@ fn check_table_handle(
     }
 }
 
-fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, String> {
+fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue, span: crate::span::Span) -> Result<Type, String> {
     match rv {
         Rvalue::Use(op) => operand_type(module, func, op),
         Rvalue::Borrow { mutable, place } => {
@@ -1906,15 +1911,15 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
         Rvalue::BinaryOp { op, lhs, rhs } => {
             let lt = operand_type(module, func, lhs)?;
             let rt = operand_type(module, func, rhs)?;
-            check_binop(*op, &lt, &rt)
+            check_binop(module, *op, &lt, &rt)
         }
         Rvalue::UnaryOp { op, operand } => {
             let t = operand_type(module, func, operand)?;
-            check_unop(*op, &t)
+            check_unop(module, *op, &t)
         }
         Rvalue::Cast { kind, operand } => {
             let t = operand_type(module, func, operand)?;
-            check_cast(*kind, &t)
+            check_cast(module, *kind, &t)
         }
         Rvalue::Aggregate { kind, operands } => match kind {
             AggregateKind::Struct(sid) => {
@@ -1934,8 +1939,8 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                     let ot = operand_type(module, func, op)?;
                     if ot != f.ty {
                         return Err(format!(
-                            "struct `{}` field {} (`{}`) expects {:?}, got {:?}",
-                            s.name, i, f.name, f.ty, ot
+                            "struct `{}` field {} (`{}`) expects {}, got {}",
+                            s.name, i, f.name, type_name(module, &f.ty), type_name(module, &ot)
                         ));
                     }
                 }
@@ -1963,8 +1968,8 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                     let ot = operand_type(module, func, op)?;
                     if ot != *expected {
                         return Err(format!(
-                            "enum `{}::{}` expects {:?}, got {:?}",
-                            e.name, v.name, expected, ot
+                            "enum `{}::{}` expects {}, got {}",
+                            e.name, v.name, type_name(module, expected), type_name(module, &ot)
                         ));
                     }
                 }
@@ -1982,8 +1987,8 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                     let ot = operand_type(module, func, op)?;
                     if ot != *elem_ty {
                         return Err(format!(
-                            "array element expects {:?}, got {:?}",
-                            elem_ty, ot
+                            "array element expects {}, got {}",
+                            type_name(module, elem_ty), type_name(module, &ot)
                         ));
                     }
                 }
@@ -2026,8 +2031,13 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
             }
         }
         Rvalue::StaticBytes(bytes) => {
-            if bytes.len() > u32::MAX as usize || std::str::from_utf8(bytes).is_err() {
-                return Err("expected valid UTF-8 within the slice length limit".into());
+            if bytes.len() > u32::MAX as usize {
+                return Err("static bytes exceed the slice length limit".into());
+            }
+            // Both str and [u8] use a slice of U32 carriers. Only embed
+            // assignments have binary provenance in the module's asset map.
+            if !module.embedded_assets.contains_key(&span) && std::str::from_utf8(bytes).is_err() {
+                return Err("expected valid UTF-8 for static text".into());
             }
             Ok(Type::Slice { mutable: false, elem: Box::new(Type::U32) })
         }
@@ -2339,7 +2349,62 @@ fn check_handle_matches(
     }
 }
 
-fn check_binop(op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
+// Keep internal slot numbers out of source-facing operand diagnostics.
+// Limit expansion because a malformed table definition may reference itself.
+fn type_name(module: &Module, ty: &Type) -> String {
+    fn label(module: &Module, ty: &Type, depth: usize) -> String {
+        if depth == 0 {
+            return "…".to_owned();
+        }
+        let nested = |ty: &Type| label(module, ty, depth - 1);
+        match ty {
+            Type::Unit => "()".to_owned(),
+            Type::Struct(id) => module
+                .structs
+                .get(id.index())
+                .map_or_else(|| "struct".to_owned(), |s| s.name.clone()),
+            Type::Enum(id) => module
+                .enums
+                .get(id.index())
+                .map_or_else(|| "enum".to_owned(), |e| e.name.clone()),
+            Type::Table(id) | Type::Columns(id) | Type::ColumnsView { elem_type: id, .. } => {
+                let Some(def) = module.table_types.get(id.index()) else {
+                    return "collection".to_owned();
+                };
+                let kind = match ty {
+                    Type::Table(_) if def.buffer.is_some() => "Vec",
+                    Type::Table(_) => "table",
+                    Type::Columns(_) => "columns",
+                    _ => "columns view",
+                };
+                format!("{kind}<{}>", nested(&def.elem_ty))
+            }
+            Type::Array(elem, n) => format!("[{}; {n}]", nested(elem)),
+            Type::Tuple(items) => format!(
+                "({})",
+                items.iter().map(nested).collect::<Vec<_>>().join(", ")
+            ),
+            Type::Slice { mutable, elem } => {
+                format!("{}[{}]", if *mutable { "mut " } else { "" }, nested(elem))
+            }
+            Type::Ref { mutable, inner } => format!(
+                "{} {}",
+                if *mutable { "mut" } else { "view" },
+                nested(inner)
+            ),
+            Type::Handle(_) => "handle".to_owned(),
+            Type::Func(_) => "fn".to_owned(),
+            _ => format!("{ty:?}").to_lowercase(),
+        }
+    }
+    label(module, ty, 8)
+}
+
+fn check_binop(module: &Module, op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
+    let mismatch = |expected: &str| Err(format!(
+        "{op:?} expects {expected}, got {} and {}",
+        type_name(module, lt), type_name(module, rt),
+    ));
     match op {
         BinOp::CheckedAdd
         | BinOp::CheckedSub
@@ -2358,96 +2423,96 @@ fn check_binop(op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
             if lt == rt && lt.is_int() {
                 Ok(lt.clone())
             } else {
-                Err(format!("{:?} expects matching integer operands, got {:?} and {:?}", op, lt, rt))
+                mismatch("matching integer operands")
             }
         }
         BinOp::Shl | BinOp::Shr => {
             if lt.is_int() && *rt == Type::U32 {
                 Ok(lt.clone())
             } else {
-                Err(format!("{:?} expects (int, U32), got {:?} and {:?}", op, lt, rt))
+                mismatch("(int, U32)")
             }
         }
         BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem | BinOp::FMin | BinOp::FMax | BinOp::FPow | BinOp::FAtan2 => {
             if lt == rt && lt.is_float() {
                 Ok(lt.clone())
             } else {
-                Err(format!("{:?} expects matching float operands, got {:?} and {:?}", op, lt, rt))
+                mismatch("matching float operands")
             }
         }
         BinOp::VecAdd | BinOp::VecSub | BinOp::VecMul | BinOp::VecDiv => {
             if lt == rt && lt.is_vec() {
                 Ok(lt.clone())
             } else {
-                Err(format!("{:?} expects matching vec operands, got {:?} and {:?}", op, lt, rt))
+                mismatch("matching vec operands")
             }
         }
         BinOp::VecScale => {
             if lt.is_vec() && *rt == Type::F32 {
                 Ok(lt.clone())
             } else {
-                Err(format!("VecScale expects (VecN, F32), got {:?} and {:?}", lt, rt))
+                mismatch("(VecN, F32)")
             }
         }
         BinOp::VecDot => {
             if lt == rt && lt.is_vec() {
                 Ok(Type::F32)
             } else {
-                Err(format!("VecDot expects matching vec operands, got {:?} and {:?}", lt, rt))
+                mismatch("matching vec operands")
             }
         }
         BinOp::VecCross => {
             if *lt == Type::Vec3 && *rt == Type::Vec3 {
                 Ok(Type::Vec3)
             } else {
-                Err(format!("VecCross expects (Vec3, Vec3), got {:?} and {:?}", lt, rt))
+                mismatch("(Vec3, Vec3)")
             }
         }
         BinOp::MatVecMul => {
             if *lt == Type::Mat4 && *rt == Type::Vec4 {
                 Ok(Type::Vec4)
             } else {
-                Err(format!("MatVecMul expects (Mat4, Vec4), got {:?} and {:?}", lt, rt))
+                mismatch("(Mat4, Vec4)")
             }
         }
         BinOp::MatMul => {
             if *lt == Type::Mat4 && *rt == Type::Mat4 {
                 Ok(Type::Mat4)
             } else {
-                Err(format!("MatMul expects (Mat4, Mat4), got {:?} and {:?}", lt, rt))
+                mismatch("(Mat4, Mat4)")
             }
         }
         BinOp::Eq | BinOp::Ne => {
             if lt == rt && lt.is_scalar_comparable() {
                 Ok(Type::Bool)
             } else {
-                Err(format!("{:?} expects matching comparable operands, got {:?} and {:?}", op, lt, rt))
+                mismatch("matching comparable operands")
             }
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             if lt == rt && lt.is_ordered_scalar() {
                 Ok(Type::Bool)
             } else {
-                Err(format!("{:?} expects matching ordered scalars, got {:?} and {:?}", op, lt, rt))
+                mismatch("matching ordered scalars")
             }
         }
         BinOp::And | BinOp::Or => {
             if *lt == Type::Bool && *rt == Type::Bool {
                 Ok(Type::Bool)
             } else {
-                Err(format!("{:?} expects (Bool, Bool), got {:?} and {:?}", op, lt, rt))
+                mismatch("(Bool, Bool)")
             }
         }
     }
 }
 
-fn check_unop(op: UnOp, t: &Type) -> Result<Type, String> {
+fn check_unop(module: &Module, op: UnOp, t: &Type) -> Result<Type, String> {
     match op {
         UnOp::CheckedNeg | UnOp::WrapNeg => {
             if t.is_signed_int() || (op == UnOp::WrapNeg && t.is_int()) {
                 Ok(t.clone())
             } else {
-                Err(format!("{:?} expects integer type, got {:?}", op, t))
+                Err(format!("{:?} expects integer type, got {}", op, type_name(module, t)))
             }
         }
         UnOp::FNeg | UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan
@@ -2455,48 +2520,48 @@ fn check_unop(op: UnOp, t: &Type) -> Result<Type, String> {
             if t.is_float() {
                 Ok(t.clone())
             } else {
-                Err(format!("{op:?} expects float, got {t:?}"))
+                Err(format!("{op:?} expects float, got {}", type_name(module, t)))
             }
         }
         UnOp::Not => {
             if *t == Type::Bool {
                 Ok(Type::Bool)
             } else {
-                Err(format!("Not expects Bool, got {:?}", t))
+                Err(format!("Not expects Bool, got {}", type_name(module, t)))
             }
         }
         UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros => {
             if t.is_unsigned_int() {
                 Ok(t.clone())
             } else {
-                Err(format!("{op:?} expects unsigned bits, got {t:?}"))
+                Err(format!("{op:?} expects unsigned bits, got {}", type_name(module, t)))
             }
         }
         UnOp::BitNot => {
             if t.is_int() {
                 Ok(t.clone())
             } else {
-                Err(format!("BitNot expects integer, got {:?}", t))
+                Err(format!("BitNot expects integer, got {}", type_name(module, t)))
             }
         }
         UnOp::VecNeg | UnOp::VecNormalize => {
             if t.is_vec() {
                 Ok(t.clone())
             } else {
-                Err(format!("{:?} expects VecN, got {:?}", op, t))
+                Err(format!("{:?} expects VecN, got {}", op, type_name(module, t)))
             }
         }
         UnOp::VecLen => {
             if t.is_vec() {
                 Ok(Type::F32)
             } else {
-                Err(format!("VecLen expects VecN, got {:?}", t))
+                Err(format!("VecLen expects VecN, got {}", type_name(module, t)))
             }
         }
     }
 }
 
-fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
+fn check_cast(module: &Module, kind: CastKind, t: &Type) -> Result<Type, String> {
     let (src, dst) = match kind {
         CastKind::I32ToI64 => (Type::I32, Type::I64),
         CastKind::I64ToI32Checked | CastKind::I64ToI32Trunc => (Type::I64, Type::I32),
@@ -2533,7 +2598,7 @@ fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
     if *t == src {
         Ok(dst)
     } else {
-        Err(format!("cast {:?} expects {:?}, got {:?}", kind, src, t))
+        Err(format!("cast {:?} expects {}, got {}", kind, type_name(module, &src), type_name(module, t)))
     }
 }
 
@@ -2620,7 +2685,7 @@ fn verify_terminator(
                         }
                     },
                     Ok(t) => {
-                        diags.push(err("E_TYPE_MISMATCH", format!("cannot call non-function {:?}", t), *span));
+                        diags.push(err("E_TYPE_MISMATCH", format!("cannot call non-function {}", type_name(module, &t)), *span));
                         return;
                     }
                     Err(m) => {
@@ -2641,7 +2706,7 @@ fn verify_terminator(
                         Ok(at) if at == *pt => {}
                         Ok(at) => diags.push(err(
                             "E_TYPE_MISMATCH",
-                            format!("call arg {} expects {:?}, got {:?}", i, pt, at),
+                            format!("call arg {} expects {}, got {}", i, type_name(module, pt), type_name(module, &at)),
                             *span,
                         )),
                         Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
@@ -2653,7 +2718,7 @@ fn verify_terminator(
                     Ok((dt, _)) if dt == sig.ret => {}
                     Ok((dt, _)) => diags.push(err(
                         "E_TYPE_MISMATCH",
-                        format!("call dst expects {:?}, callee returns {:?}", dt, sig.ret),
+                        format!("call dst expects {}, callee returns {}", type_name(module, &dt), type_name(module, &sig.ret)),
                         *span,
                     )),
                     Err(m) => diags.push(err("E_BAD_PLACE", m, *span)),
@@ -2664,10 +2729,34 @@ fn verify_terminator(
             Ok(t) if t == func.ret_ty => {}
             Ok(t) => diags.push(err(
                 "E_TYPE_MISMATCH",
-                format!("return expects {:?}, got {:?}", func.ret_ty, t),
+                format!("return expects {}, got {}", type_name(module, &func.ret_ty), type_name(module, &t)),
                 *span,
             )),
             Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
         },
+    }
+}
+
+#[cfg(test)]
+mod operand_diagnostics {
+    use super::*;
+    use crate::{Span, StructDef};
+
+    #[test]
+    fn operand_errors_name_records_and_collections() {
+        let mut module = Module::new("types");
+        let id = module.add_struct(StructDef {
+            id: StructId(0),
+            name: "Record".to_owned(),
+            fields: vec![],
+            is_copy: false,
+            is_world: false,
+            span: Span::synthetic(),
+        });
+        let element = module.add_table_type("internal", Type::Struct(id));
+        let error = check_binop(&module, BinOp::CheckedMul, &Type::Struct(id), &Type::Table(element))
+            .expect_err("unsupported operands");
+        assert!(error.contains("Record and table<Record>"), "{error}");
+        assert!(!error.contains("Id("));
     }
 }

@@ -172,6 +172,25 @@ struct FileRepair {
     repairs: Vec<repair::Repair>,
 }
 
+enum Batch {
+    Complete(Vec<FileRepair>),
+    Partial(Vec<FileRepair>),
+}
+
+fn whole_file_direction(
+    sites: &[(usize, Span)],
+    bindings: &[Binding],
+    expected: Option<bool>,
+    repairs: &[repair::Repair],
+) -> Option<bool> {
+    let supplied = !repairs.is_empty();
+    let valid_sites = (!supplied || repairs.len() == sites.len())
+        && sites
+            .iter()
+            .all(|(i, _)| matches!(bindings[*i], Binding::Missing(_)) == supplied);
+    (expected.is_none_or(|dir| dir == supplied) && valid_sites).then_some(supplied)
+}
+
 // Notifications can coalesce, arrive late, or concern an unrelated path.
 // Always compare the full snapshot, including after a timeout. A stale wake
 // must neither end the batch nor renew its deadline.
@@ -182,11 +201,17 @@ fn wait_for_change(
     deadline: Instant,
 ) -> Option<Snapshot> {
     loop {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        events.receive(inputs, remaining);
+        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            events.receive(inputs, remaining);
+        }
+        // A coalesced write can finish during validation or as the wait
+        // expires. Even an expired wait owes the caller one final snapshot.
         let files = inputs.snapshot();
         if files != *before {
             return Some(files);
+        }
+        if Instant::now() >= deadline {
+            return None;
         }
     }
 }
@@ -309,33 +334,115 @@ impl Overlay {
         &mut self,
         inputs: &mut Inputs,
         sources: &mut SourceMap,
+        files: Snapshot,
+        watcher: Option<&mut Notifications>,
+    ) -> Option<()> {
+        self.repair_batch_since(inputs, sources, files, watcher, Instant::now())
+    }
+
+    fn repair_batch_since(
+        &mut self,
+        inputs: &mut Inputs,
+        sources: &mut SourceMap,
         mut files: Snapshot,
         mut watcher: Option<&mut Notifications>,
+        mut quiet_since: Instant,
     ) -> Option<()> {
         const SINGLE_FILE: Duration = Duration::from_millis(75);
         const MULTI_FILE: Duration = Duration::from_millis(250);
         let mut callers = 0;
         let mut adding = None;
-        let mut deadline = Instant::now() + SINGLE_FILE;
+        let mut final_read = false;
+        let mut renewed = std::collections::BTreeSet::new();
+        let mut deadline = quiet_since + SINGLE_FILE;
         while files != inputs.files {
-            let Some(batch) = self.validate_batch(inputs, sources, &files) else {
-                // A file may have been truncated between hashing and reading.
-                // Retry a newer snapshot only. Never accept stale bytes.
-                if Instant::now() >= deadline {
-                    return None;
+            let batch = match self.validate_batch(inputs, sources, &files) {
+                Batch::Complete(batch) => batch,
+                Batch::Partial(valid) => {
+                    // A file may have been truncated between hashing and reading.
+                    // Retry a newer snapshot only. Never accept stale bytes.
+                    let writing = watcher.is_some() && self.short_caller(inputs, sources, &files);
+                    if writing {
+                        // A snapshot can include both newly completed callers and
+                        // another caller mid-write. Reuse validate_batch's valid
+                        // entries and renew once per whole-file caller transition
+                        // in a single consistent direction, so repeated
+                        // truncations or partial/reverse edits cannot prolong it.
+                        let mut batch_dir = adding;
+                        let mut progressed = Vec::new();
+                        let mut direction_ok = true;
+                        for entry in &valid {
+                            let Some(sites) = self.by_file.get(&entry.file) else {
+                                continue;
+                            };
+                            if renewed.contains(&entry.file) {
+                                continue;
+                            }
+                            let Some(dir) = whole_file_direction(
+                                sites,
+                                &self.bindings,
+                                batch_dir,
+                                &entry.repairs,
+                            ) else {
+                                if batch_dir.is_some()
+                                    && whole_file_direction(
+                                        sites,
+                                        &self.bindings,
+                                        None,
+                                        &entry.repairs,
+                                    )
+                                    .is_some()
+                                {
+                                    direction_ok = false;
+                                }
+                                continue;
+                            };
+                            batch_dir = Some(dir);
+                            progressed.push(entry.file);
+                        }
+                        if direction_ok && !progressed.is_empty() {
+                            renewed.extend(progressed);
+                            quiet_since = Instant::now();
+                            final_read = false;
+                            deadline = quiet_since + MULTI_FILE;
+                        } else if callers < 2 {
+                            let pending = inputs.patchable.iter().filter(|(path, (file, _))| {
+                                self.by_file.contains_key(file)
+                                    && files.get(*path) != inputs.files.get(*path)
+                            });
+                            if pending.take(2 - callers).count() + callers >= 2 {
+                                deadline = quiet_since + MULTI_FILE;
+                            }
+                        }
+                    }
+                    // Several notifications can describe the same partial save
+                    // (truncate, prefix, complete file). A retry for a prefix must
+                    // not consume the last read of the completed caller. Allow
+                    // exactly one last reconciliation once the deadline expires.
+                    if final_read {
+                        return None;
+                    }
+                    final_read = Instant::now() >= deadline;
+                    let mut latest = inputs.snapshot();
+                    if writing && !final_read && latest == files {
+                        latest = wait_for_change(inputs, &files, watcher.as_deref_mut()?, deadline)?;
+                    }
+                    if latest == files || latest == inputs.files {
+                        return None;
+                    }
+                    files = latest;
+                    continue;
                 }
-                let writing = watcher.is_some() && self.short_caller(inputs, sources, &files);
-                let mut latest = inputs.snapshot();
-                if writing && latest == files {
-                    latest = wait_for_change(inputs, &files, watcher.as_deref_mut()?, deadline)?;
-                }
-                if latest == files || latest == inputs.files {
-                    return None;
-                }
-                files = latest;
-                continue;
             };
+            let batch_files: Vec<_> = batch
+                .iter()
+                .filter(|entry| self.by_file.contains_key(&entry.file))
+                .map(|entry| entry.file)
+                .collect();
             let advanced = self.apply(sources, batch, &mut adding)?;
+            if advanced > 0 {
+                renewed.extend(batch_files);
+            }
             inputs.files = files;
             let Some(events) = watcher.as_deref_mut() else {
                 // The stdin client already specified the batch boundary.
@@ -348,7 +455,9 @@ impl Overlay {
             // second file advances the same rewrite, allow one full watcher
             // polling interval for a stalled writer. Completion never waits.
             callers += advanced;
-            deadline = Instant::now() + if callers > 1 { MULTI_FILE } else { SINGLE_FILE };
+            quiet_since = Instant::now();
+            final_read = false;
+            deadline = quiet_since + if callers > 1 { MULTI_FILE } else { SINGLE_FILE };
             // The first hint may cover only one of several completed writes.
             // Reconcile immediately, then wake on writes instead of repeatedly
             // hashing the project while the editor is idle.
@@ -406,46 +515,60 @@ impl Overlay {
 
     // Compare each edited file with the original binding sites, never with
     // a previous repair. Stage the whole batch before committing any source.
+    // On partial failure, retain already-validated files for deadline renewal.
     fn validate_batch(
         &self,
         inputs: &Inputs,
         sources: &SourceMap,
         files: &Snapshot,
-    ) -> Option<Vec<FileRepair>> {
+    ) -> Batch {
         if files.len() != inputs.files.len() {
-            return None;
+            return Batch::Partial(Vec::new());
         }
         let mut changes = Vec::new();
         for (path, expected) in files {
-            if inputs.files.get(path)? != expected {
+            let Some(previous) = inputs.files.get(path) else {
+                return Batch::Partial(Vec::new());
+            };
+            if previous != expected {
                 changes.push((path, *expected));
             }
         }
+        if changes.is_empty() {
+            return Batch::Complete(Vec::new());
+        }
         let workers = inputs.source_workers.max(1);
         let width = changes.len().div_ceil(workers).max(1);
-        std::thread::scope(|scope| {
+        let valid = std::thread::scope(|scope| {
             let validate = |batch: &[(&PathBuf, Option<blake3::Hash>)]| {
                 batch
                     .iter()
-                    .map(|(path, expected)| self.validate_file(inputs, sources, path, *expected))
-                    .collect::<Option<Vec<_>>>()
+                    .filter_map(|(path, expected)| self.validate_file(inputs, sources, path, *expected))
+                    .collect::<Vec<_>>()
             };
             let mut batches = changes.chunks(width);
-            let first = batches.next()?;
+            let first = batches.next().unwrap_or_default();
             let mut jobs = Vec::new();
+            let mut collected = Vec::new();
             for batch in batches {
-                jobs.push(
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, move || validate(batch))
-                        .ok()?,
-                );
+                match std::thread::Builder::new().spawn_scoped(scope, move || validate(batch)) {
+                    Ok(job) => jobs.push(job),
+                    Err(_) => collected.extend(validate(batch)),
+                }
             }
-            let mut result = validate(first)?;
+            collected.extend(validate(first));
             for job in jobs {
-                result.extend(job.join().ok()??);
+                if let Ok(part) = job.join() {
+                    collected.extend(part);
+                }
             }
-            Some(result)
-        })
+            collected
+        });
+        if valid.len() == changes.len() {
+            Batch::Complete(valid)
+        } else {
+            Batch::Partial(valid)
+        }
     }
 
     fn apply(
@@ -468,11 +591,11 @@ impl Overlay {
                 continue;
             };
             callers += 1;
-            let supplied = !repairs.is_empty();
-            whole_files &= *adding.get_or_insert(supplied) == supplied
-                && sites
-                    .iter()
-                    .all(|(i, _)| matches!(self.bindings[*i], Binding::Missing(_)) == supplied);
+            let direction = whole_file_direction(sites, &self.bindings, *adding, &repairs);
+            whole_files &= direction.is_some();
+            if adding.is_none() {
+                *adding = Some(!repairs.is_empty());
+            }
             let current = sources.get(file)?.source();
             self.caller_sources
                 .entry(file)
@@ -631,9 +754,19 @@ fn retry_superseded_caller_bytes_but_reject_stable_unrelated_edits() {
     // finished its write by the time the worker reads the caller.
     fs::File::create_new(&path).expect("create empty fixture");
     let stale = inputs.snapshot();
+    let mut events = Notifications::new(&inputs);
     fs::write(&path, fixed).expect("finish save");
+    // No time remains to wait for the final notification. The complete
+    // caller is already on disk, and must be returned exactly once.
+    let expired = Instant::now() - Duration::from_millis(300);
+    let finished = wait_for_change(&inputs, &stale, &mut events, expired).expect("final caller");
+    assert_eq!(finished[&path], Some(blake3::hash(fixed.as_bytes())));
+    assert!(wait_for_change(&inputs, &finished, &mut events, expired).is_none());
+    drop(events);
+    // Simulate a slow first read without sleeping or changing the deadlines.
+    let started = Instant::now() - Duration::from_millis(300);
     overlay
-        .repair_batch(&mut inputs, &mut sources, stale, None)
+        .repair_batch_since(&mut inputs, &mut sources, stale, None, started)
         .expect("retry changed digest");
     assert_eq!(inputs.files, inputs.snapshot());
     assert!(overlay.diagnostics().is_empty());
@@ -654,4 +787,193 @@ fn retry_superseded_caller_bytes_but_reject_stable_unrelated_edits() {
     assert_eq!(inputs.files[&path], Some(blake3::hash(fixed.as_bytes())));
     assert_eq!(sources.get(file).expect("unchanged caller").source(), fixed);
     fs::remove_file(path).expect("clean fixture");
+}
+
+#[test]
+fn slow_first_caller_renews_batch_window_once_while_second_is_truncated() {
+    use std::fs;
+    let edition = slime_pkg::Edition::V05;
+    let root = std::env::temp_dir().join(format!(
+        "slime-repair-renew-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    fs::create_dir(&root).expect("fixture");
+    let def_path = root.join("rates.slime");
+    let first_path = root.join("first.slime");
+    let second_path = root.join("second.slime");
+    let old_def = "pub fn f() {}";
+    let new_def = "pub fn f(x: i32) {}";
+    let old_first = "fn first() { f(); f() }";
+    let partial_first = "fn first() { f(7); f() }";
+    let new_first = "fn first() { f(7); f(8) }";
+    let old_second = "fn second() { f() }";
+    let new_second = "fn second() { f(9) }";
+    let make_overlay = |sources: &mut SourceMap| {
+        let def_id = sources.add_file("rates.slime", new_def);
+        let first_id = sources.add_file("first.slime", old_first);
+        let second_id = sources.add_file("second.slime", old_second);
+        let parsed = slime_syntax::parse_with_edition(def_id, new_def, edition);
+        let ItemKind::Fn(function) = &parsed.module.items[0].kind else {
+            panic!("missing fixture function")
+        };
+        let mut sites = Vec::new();
+        for (id, text) in [(first_id, old_first), (second_id, old_second)] {
+            for (start, _) in text.match_indices("f()") {
+                sites.push((Span::from_usize(id, start, start + 3), "f".into()));
+            }
+        }
+        let required = Required {
+            sites,
+            suffix: function.params.clone(),
+        };
+        let original = Snapshot::from([
+            (def_path.clone(), Some(blake3::hash(old_def.as_bytes()))),
+            (first_path.clone(), Some(blake3::hash(old_first.as_bytes()))),
+            (second_path.clone(), Some(blake3::hash(old_second.as_bytes()))),
+        ]);
+        let extended = blake3::hash(new_def.as_bytes());
+        let overlay = Overlay::new(required, def_path.clone(), extended, original, def_id, old_def.into());
+        let mut inputs = Inputs::default();
+        for (p, id) in [(&def_path, def_id), (&first_path, first_id), (&second_path, second_id)] {
+            inputs.patchable.insert(p.clone(), (id, edition));
+        }
+        inputs.files = Snapshot::from([
+            (def_path.clone(), Some(extended)),
+            (first_path.clone(), Some(blake3::hash(old_first.as_bytes()))),
+            (second_path.clone(), Some(blake3::hash(old_second.as_bytes()))),
+        ]);
+        (overlay, inputs, first_id, second_id)
+    };
+    let pause = |duration: Duration| {
+        #[cfg(target_os = "macos")]
+        {
+            let start = Instant::now();
+            while start.elapsed() < duration {
+                std::thread::yield_now();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        std::thread::sleep(duration);
+    };
+
+    // Negative 1: partial intra-file repair (1 of 2 calls) must not renew.
+    let mut sources = SourceMap::new();
+    let (mut overlay, mut inputs, first_id, second_id) = make_overlay(&mut sources);
+    fs::write(&def_path, new_def).expect("write def");
+    fs::write(&first_path, partial_first).expect("partial first caller");
+    fs::write(&second_path, "fn ").expect("truncate second caller");
+    let mut watcher = Notifications::new(&inputs);
+    let mixed = inputs.snapshot();
+    let expired = Instant::now() - Duration::from_millis(260);
+    std::thread::scope(|scope| {
+        let path = second_path.clone();
+        scope.spawn(move || {
+            pause(Duration::from_millis(90));
+            fs::write(path, new_second).expect("finish second caller");
+        });
+        assert!(overlay
+            .repair_batch_since(&mut inputs, &mut sources, mixed, Some(&mut watcher), expired)
+            .is_none());
+    });
+
+    // Positive: whole-file first caller renews once so a slow second caller finishes.
+    fs::write(&first_path, new_first).expect("complete first caller");
+    fs::write(&second_path, "fn ").expect("truncate second caller");
+    let mixed = inputs.snapshot();
+    let started = Instant::now() - Duration::from_millis(200);
+    std::thread::scope(|scope| {
+        let path = second_path.clone();
+        scope.spawn(move || {
+            pause(Duration::from_millis(90));
+            fs::write(path, new_second).expect("finish second caller");
+        });
+        overlay
+            .repair_batch_since(&mut inputs, &mut sources, mixed, Some(&mut watcher), started)
+            .expect("renewed window preserves both callers");
+    });
+    assert!(overlay.diagnostics().is_empty());
+    assert_eq!(sources.get(first_id).expect("first").source(), new_first);
+    assert_eq!(sources.get(second_id).expect("second").source(), new_second);
+
+    // Negative 2: mixed forward and reverse callers in one snapshot must not renew.
+    let third_path = root.join("third.slime");
+    let mut sources = SourceMap::new();
+    let def_id = sources.add_file("rates.slime", new_def);
+    let first_id = sources.add_file("first.slime", old_first);
+    let second_id = sources.add_file("second.slime", old_second);
+    let third_id = sources.add_file("third.slime", old_second);
+    let parsed = slime_syntax::parse_with_edition(def_id, new_def, edition);
+    let ItemKind::Fn(function) = &parsed.module.items[0].kind else {
+        panic!("missing fixture function")
+    };
+    let mut sites = Vec::new();
+    for (id, text) in [(first_id, old_first), (second_id, old_second), (third_id, old_second)] {
+        for (start, _) in text.match_indices("f()") {
+            sites.push((Span::from_usize(id, start, start + 3), "f".into()));
+        }
+    }
+    let extended = blake3::hash(new_def.as_bytes());
+    let original = Snapshot::from([
+        (def_path.clone(), Some(blake3::hash(old_def.as_bytes()))),
+        (first_path.clone(), Some(blake3::hash(old_first.as_bytes()))),
+        (second_path.clone(), Some(blake3::hash(old_second.as_bytes()))),
+        (third_path.clone(), Some(blake3::hash(old_second.as_bytes()))),
+    ]);
+    let mut overlay = Overlay::new(
+        Required { sites, suffix: function.params.clone() },
+        def_path.clone(),
+        extended,
+        original,
+        def_id,
+        old_def.into(),
+    );
+    let mut inputs = Inputs::default();
+    for (p, id) in [(&def_path, def_id), (&first_path, first_id), (&second_path, second_id), (&third_path, third_id)] {
+        inputs.patchable.insert(p.clone(), (id, edition));
+    }
+    inputs.files = Snapshot::from([
+        (def_path.clone(), Some(extended)),
+        (first_path.clone(), Some(blake3::hash(old_first.as_bytes()))),
+        (second_path.clone(), Some(blake3::hash(old_second.as_bytes()))),
+        (third_path.clone(), Some(blake3::hash(old_second.as_bytes()))),
+    ]);
+    fs::write(&first_path, new_first).expect("apply first caller");
+    fs::write(&second_path, old_second).expect("leave second old");
+    fs::write(&third_path, old_second).expect("leave third old");
+    let first_only = inputs.snapshot();
+    overlay
+        .repair_batch_since(&mut inputs, &mut sources, first_only, None, Instant::now())
+        .expect("apply first caller");
+    let mut watcher = Notifications::new(&inputs);
+    fs::write(&first_path, old_first).expect("reverse first caller");
+    fs::write(&third_path, new_second).expect("advance third caller");
+    fs::write(&second_path, "fn ").expect("truncate second caller");
+    let mixed = inputs.snapshot();
+    let started = Instant::now() - Duration::from_millis(200);
+    std::thread::scope(|scope| {
+        let path = second_path.clone();
+        scope.spawn(move || {
+            pause(Duration::from_millis(90));
+            fs::write(path, new_second).expect("finish second caller");
+        });
+        assert!(overlay
+            .repair_batch_since(&mut inputs, &mut sources, mixed, Some(&mut watcher), started)
+            .is_none());
+    });
+    // Negative 3: second truncation after renewal still expires when no new caller completes.
+    let mut sources = SourceMap::new();
+    let (mut overlay, mut inputs, _, _) = make_overlay(&mut sources);
+    fs::write(&first_path, new_first).expect("complete first caller");
+    fs::write(&second_path, "fn ").expect("truncate second caller");
+    let mut watcher = Notifications::new(&inputs);
+    let mixed = inputs.snapshot();
+    let started = Instant::now() - Duration::from_millis(200);
+    assert!(overlay
+        .repair_batch_since(&mut inputs, &mut sources, mixed, Some(&mut watcher), started)
+        .is_none());
+    fs::remove_dir_all(root).expect("clean fixture");
 }

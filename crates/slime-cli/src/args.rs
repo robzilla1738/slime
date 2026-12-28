@@ -1,6 +1,6 @@
 //! Zero-dependency CLI argument parsing for the `slime` toolchain binary.
 
-use crate::templates::ProjectTemplate;
+use crate::templates::{ProjectTemplate, Scaffold};
 use crate::test_plan::Mode;
 
 /// Execution backend selected for `slime run`.
@@ -47,6 +47,11 @@ pub enum BuildTarget {
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Bundle an explicit contract and a request recording.
+    KeepCase { path: String, expect: String, out: String, reduce_with: Option<String> },
+    /// Evaluate a retained case with an explicitly chosen candidate.
+    KeepSource { path: String, out: String, limit: Option<u64> },
+    TestCase { path: String, candidate: String, json: bool },
     /// Plan required CI checks without executing any job.
     Ci(crate::ci::CiArgs),
     /// Inspect a source type.
@@ -61,7 +66,7 @@ pub enum Command {
     Explain(crate::explain::ExplainArgs),
     /// Apply safe, verified machine-applicable fixes (`slime fix <path> [--plan] [--edition 0.4|0.5] [--json]`).
     Fix(crate::fix::FixArgs),
-    /// Token-budgeted semantic context slice (`slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]`).
+    /// Token-budgeted semantic context slice (`slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]`).
     Context(crate::context::ContextArgs),
     /// Embedded Slime Agent Guide (`slime guide [--section TOPIC] [--list] [--json]`).
     Guide(crate::guide::GuideArgs),
@@ -76,6 +81,10 @@ pub enum Command {
     Usage(String),
     /// Print version info.
     Version,
+    /// Mark one local registry release as unavailable for new adds.
+    Yank { name: String, version: semver::Version, registry: String },
+    /// Recover a signed dependency without changing its manifest or lock.
+    Restore { name: String },
     /// Copy a package into a client's offline cache.
     Vendor {
         /// Package source directory.
@@ -83,12 +92,12 @@ pub enum Command {
         /// Client package directory.
         client: String,
     },
-    /// `slime new <name> [--template app|game|lib]`
+    /// `slime new <name> [--template app|game|lib|service|dispatch]`
     New {
         /// Project directory and package name.
         name: String,
         /// Scaffold template kind.
-        template: ProjectTemplate,
+        template: Scaffold,
     },
     /// `slime check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]`
     Check {
@@ -114,10 +123,14 @@ pub enum Command {
         /// Emit RFC 8259 JSON report.
         json: bool,
     },
-    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--save-run [PATH]] [--no-record] [--json]`
+    /// Execute a function with explicit provider grants. See `slime run --help`.
     Run {
         record_clock: bool,
-        /// Source file path.
+        record_mode: Option<String>,
+        record_policy: Option<String>,
+        record_out: Option<String>,
+        io_cfg: crate::cap_providers::RunIoConfig,
+        /// Source file or package path.
         file: String,
         /// Optional entrypoint function name.
         func: Option<String>,
@@ -141,7 +154,9 @@ pub enum Command {
         /// Additional VM sibling dispatch orders per selected test.
         sims: usize,
         /// Substring filter for test names.
-        filter: Option<String>,
+        filter: Vec<String>,
+        max_steps: Option<u64>,
+        jobs: usize,
         /// Execution backend.
         backend: TestBackend,
         /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
@@ -175,18 +190,23 @@ pub enum Command {
         target: BuildTarget,
         /// Emit a drop-in library instead of an executable/app.
         lib: bool,
-        /// Link a live native X11 window host (`--target native --window`).
+        /// Link a live native AppKit or X11 window host (`--target native --window`).
         window: bool,
         /// Shipping profile (`--release`: strips dev/test/replay/HUD/scrubber).
         release: bool,
         /// Opt-in flight recording for `--release` builds (`0 B` linked when omitted).
         record: bool,
+        /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
+        fault_inject: bool,
         opt: Option<slime_llvm::OptLevel>,
+        codegen_units: usize,
         target_cpu: slime_llvm::TargetCpu,
         simd128: Option<bool>,
         host_allocator: bool,
         /// Emit native DWARF or a WebAssembly source map.
         debug: bool,
+        /// Retain symbol tables in native `--release` executables (for auditing).
+        no_strip: bool,
         /// Enforce `slime.lock` verification.
         locked: bool,
         /// Forbid non-local fetches.
@@ -200,6 +220,11 @@ pub enum Command {
         emit_llvm: bool,
         /// Emit Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
         emit_shaders: bool,
+        emit_glsl_es: bool,
+        /// Use Y-up with a positive-height Vulkan viewport.
+        spirv_y_up: bool,
+        /// Emit Vulkan combined image samplers.
+        spirv_combined_samplers: bool,
         emit_compute: bool,
         /// Bundle freestanding `.wasm` + WGSL + manifest + descriptor into a single `.html` app.
         bundle_html: bool,
@@ -409,12 +434,21 @@ pub enum Command {
     },
     /// `slime dap [<file.slimerun>]`
     Dap { path: Option<String> },
-    /// `slime prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]`
+    /// `slime rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]`
+    Rewind {
+        path: String,
+        request: Option<String>,
+        at: Option<String>,
+        step_back: usize,
+        json: bool,
+    },
+    /// `slime prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]`
     Prove {
         path: String,
         source: Option<String>,
         original: Option<String>,
         expect: Option<String>,
+        emit_test: Option<String>,
         continue_sim: bool,
         sims: usize,
         json: bool,
@@ -459,6 +493,40 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         return Ok(Command::Help);
     };
     let rest = &args[1..];
+    if sub == "keep" && rest.first().is_some_and(|p| p.ends_with(".slimecase")) {
+        let (opts,limit) = match rest {
+            [args @ .., flag, n] if flag == "--max-opens" =>
+                (args, Some(n.parse::<u64>().map_err(|_| "expected unsigned --max-opens")?)),
+            _ => (rest, None),
+        };
+        return match opts {
+            [path, flag, out] if flag == "--out" && out.ends_with(".slime") =>
+                Ok(Command::KeepSource { path: path.clone(), out: out.clone(), limit }),
+            _ => Err("usage: slime keep TEST.slimecase --out TEST.slime [--max-opens N]".into()),
+        };
+    }
+    if sub == "keep" && rest.windows(2).any(|p| p[0] == "--out" && p[1].ends_with(".slimecase")) {
+        let (args, reduce_with) = match rest {
+            [args @ .., flag, candidate] if flag == "--reduce-with" => (args, Some(candidate.clone())),
+            _ => (rest, None),
+        };
+        return match args {
+            [path, exp, expect, flag, out] if exp == "--expect" && flag == "--out" && path.ends_with(".slimerun") =>
+                Ok(Command::KeepCase { path: path.clone(), expect: expect.clone(), out: out.clone(), reduce_with }),
+            _ => Err("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]".into()),
+        };
+    }
+    if sub == "test" && rest.first().is_some_and(|s| s.ends_with(".slimecase") || (s.ends_with(".slime") && rest.iter().any(|o| o == "--candidate"))) {
+        let (opts, json) = match rest.split_last() {
+            Some((last, opts)) if last == "--json" => (opts, true),
+            _ => (rest, false),
+        };
+        return match opts {
+            [path, offline, flag, candidate] if offline == "--offline" && flag == "--candidate" =>
+                Ok(Command::TestCase { path: path.clone(), candidate: candidate.clone(), json }),
+            _ => Err("usage: slime test TEST.slimecase --offline --candidate PATH [--json]".into()),
+        };
+    }
 
     if matches!(rest, [flag] if flag == "-h" || flag == "--help") {
         let prefix = format!("  {sub} ");
@@ -476,6 +544,21 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "lsp" => Ok(Command::Lsp),
+        "yank" => match rest {
+            [spec, flag, registry] if flag == "--registry" => {
+                let (name, version) = spec.split_once('@').ok_or("expected name@version")?;
+                Ok(Command::Yank {
+                    name: name.to_owned(),
+                    version: version.parse().map_err(|e| format!("invalid version: {e}"))?,
+                    registry: registry.clone(),
+                })
+            }
+            _ => Err("usage: slime yank NAME@VERSION --registry DIR".into()),
+        },
+        "restore" => match rest {
+            [name] => Ok(Command::Restore { name: name.clone() }),
+            _ => Err("usage: slime restore NAME".into()),
+        },
         "vendor" => match rest {
             [source, flag, client] if flag == "--into" => Ok(Command::Vendor {
                 source: source.clone(),
@@ -518,6 +601,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "open" => parse_open(rest),
         "dap" => parse_dap(rest),
         "diff" => crate::behavior_diff::DiffArgs::parse(rest).map(Command::BehaviorDiff),
+        "rewind" => parse_rewind(rest),
         "prove" => parse_prove(rest),
         other => Err(format!("unknown subcommand `{other}` (run `slime --help`)")),
     }
@@ -525,14 +609,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
 
 fn parse_new(args: &[String]) -> Result<Command, String> {
     let mut name = None;
-    let mut template = ProjectTemplate::App;
+    let mut template = Scaffold::Project(ProjectTemplate::App);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--template" | "-t" => {
                 let raw = next_arg(args, &mut i, "--template")?;
-                template = ProjectTemplate::parse(&raw)
-                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib)"))?;
+                template = Scaffold::parse(&raw)
+                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib|service|dispatch)"))?;
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}` for `slime new`")),
             pos => {
@@ -621,8 +705,12 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut backend = RunBackend::Vm;
     let mut jit_verify = false;
     let mut save_run = None;
+    let mut record_mode: Option<String> = None;
+    let mut record_policy: Option<String> = None;
+    let mut record_out: Option<String> = None;
     let mut record_clock = false;
     let mut no_record = false;
+    let mut io_cfg = crate::cap_providers::RunIoConfig::default();
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -650,8 +738,41 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                     save_run = Some(String::new());
                 }
             }
+            "--record" => {
+                let mode = next_arg(args, &mut i, "--record")?;
+                if !matches!(mode.as_str(), "off" | "failed" | "all") {
+                    return Err(format!("invalid `--record` mode `{mode}` (expected off|failed|all)"));
+                }
+                record_mode = Some(mode);
+            }
+            "--record-policy" => record_policy = Some(next_arg(args, &mut i, "--record-policy")?),
+            "--record-out" => record_out = Some(next_arg(args, &mut i, "--record-out")?),
             "--record-clock" => record_clock = true,
             "--no-record" => no_record = true,
+            "--io-mode" => {
+                let m = next_arg(args, &mut i, "--io-mode")?;
+                io_cfg.mode = match m.as_str() {
+                    "os" => crate::cap_providers::IoMode::Os,
+                    "memory" => crate::cap_providers::IoMode::Memory,
+                    "recorded" => crate::cap_providers::IoMode::Recorded,
+                    _ => return Err(format!("invalid `--io-mode` `{m}` (expected os|memory|recorded)")),
+                };
+            }
+            "--grant-fs" => {
+                let root = next_arg(args, &mut i, "--grant-fs")?;
+                io_cfg.fs_root = Some((std::path::PathBuf::from(root), false));
+            }
+            "--grant-fs-ro" => {
+                if let Some((_, ro)) = io_cfg.fs_root.as_mut() {
+                    *ro = true;
+                } else {
+                    return Err("--grant-fs-ro requires --grant-fs <dir>".to_owned());
+                }
+            }
+            "--grant-net" => io_cfg.net_grant = Some(next_arg(args, &mut i, "--grant-net")?),
+            "--grant-db" => io_cfg.db_grant = Some(next_arg(args, &mut i, "--grant-db")?),
+            "--record-io" => io_cfg.record_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--record-io")?)),
+            "--replay-io" => io_cfg.replay_io = Some(std::path::PathBuf::from(next_arg(args, &mut i, "--replay-io")?)),
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
             pos => {
@@ -663,14 +784,39 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    // A native process only has OS providers. Silently ignoring a requested
+    // memory provider could turn a simulated write into a real one.
+    if backend == RunBackend::Native
+        && (io_cfg.mode != crate::cap_providers::IoMode::Os
+            || io_cfg.record_io.is_some()
+            || io_cfg.replay_io.is_some())
+    {
+        return Err("--backend native requires --io-mode os. Use --backend vm or jit for memory, --record-io or --replay-io".into());
+    }
+    if io_cfg.replay_io.is_some() && io_cfg.mode != crate::cap_providers::IoMode::Recorded {
+        return Err("--replay-io requires --io-mode recorded".into());
+    }
+    if io_cfg.mode == crate::cap_providers::IoMode::Recorded && io_cfg.record_io.is_some() {
+        return Err("--record-io requires --io-mode os or memory".into());
+    }
+    if io_cfg.mode != crate::cap_providers::IoMode::Recorded && io_cfg.net_grant.is_some() {
+        io_cfg.net_grant()?;
+    }
     if jit_verify && backend != RunBackend::Jit {
         return Err("--jit-verify requires --backend jit".to_owned());
     }
     if record_clock && (backend != RunBackend::Vm || no_record) {
         return Err("--record-clock requires VM recording".into());
     }
+    if record_mode.as_deref() == Some("off") && (save_run.is_some() || record_clock) {
+        return Err("--record off cannot be combined with --save-run or --record-clock".into());
+    }
     Ok(Command::Run {
         record_clock,
+        record_mode,
+        record_policy,
+        record_out,
+        io_cfg,
         file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
         func,
         args: fn_args,
@@ -682,6 +828,60 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     })
 }
 
+#[test]
+fn run_help_lists_and_demonstrates_every_parsed_option() {
+    use std::collections::BTreeSet;
+
+    let Command::Usage(help) = parse_args(&["run".into(), "--help".into()]).expect("run help") else {
+        panic!("missing run help");
+    };
+    // Discover literal flags directly from parse_run, including aliases. A
+    // second hand-maintained list could miss a new flag in both places.
+    let parser = include_str!("args.rs")
+        .split_once("fn parse_run(").expect("run parser").1
+        .split_once("\n}").expect("end of run parser").0;
+    let flags: BTreeSet<_> = parser.split('"')
+        .filter(|s| s.starts_with("--") && !s.contains(char::is_whitespace))
+        .collect();
+    assert!(!flags.is_empty());
+    let (usage, examples) = help.split_once("    Examples\n").expect("run examples");
+    let listed: BTreeSet<_> = usage.split_ascii_whitespace()
+        .map(|word| word.trim_matches(['[', ']']))
+        .filter(|word| word.starts_with("--"))
+        .collect();
+    let mut shown = BTreeSet::new();
+    for example in examples.lines().filter_map(|line| line.trim().strip_prefix("slime run ")) {
+        let args: Vec<_> = example.split_ascii_whitespace().map(String::from).collect();
+        parse_run(&args).unwrap_or_else(|e| panic!("invalid example {example}: {e}"));
+        shown.extend(example.split_ascii_whitespace().filter(|word| word.starts_with("--")));
+    }
+    assert_eq!(flags, listed, "run usage and parser disagree");
+    assert_eq!(flags, shown, "run examples and parser disagree");
+}
+
+#[test]
+fn grant_fs_resets_read_only_for_subsequent_grant() {
+    let parse = |raw: &[&str]| {
+        let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+        match parse_run(&args).expect("parse_run") {
+            Command::Run { io_cfg, .. } => io_cfg.fs_root,
+            _ => panic!("expected Command::Run"),
+        }
+    };
+    assert_eq!(
+        parse(&["app.slime", "--grant-fs", "./a", "--grant-fs-ro", "--grant-fs", "./b"]),
+        Some((std::path::PathBuf::from("./b"), false))
+    );
+    assert_eq!(
+        parse(&["app.slime", "--grant-fs", "./a", "--grant-fs-ro"]),
+        Some((std::path::PathBuf::from("./a"), true))
+    );
+    assert_eq!(
+        parse(&["app.slime", "--grant-fs", "./a", "--grant-fs", "./b", "--grant-fs-ro"]),
+        Some((std::path::PathBuf::from("./b"), true))
+    );
+}
+
 fn parse_sims(args: &[String], i: &mut usize) -> Result<usize, String> {
     let raw = next_arg(args, i, "--sims")?;
     raw.parse().map_err(|_| format!("invalid `--sims` value `{raw}`"))
@@ -689,7 +889,9 @@ fn parse_sims(args: &[String], i: &mut usize) -> Result<usize, String> {
 
 fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut file = None;
-    let mut filter = None;
+    let mut filter = Vec::new();
+    let mut max_steps = None;
+    let mut jobs = None;
     let mut backend = TestBackend::Vm;
     let mut jit_verify = false;
     let mut gpu_oracle = false;
@@ -709,7 +911,16 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--sims" => sims = parse_sims(args, &mut i)?,
-            "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
+            "--filter" => filter.push(next_arg(args, &mut i, "--filter")?),
+            "--max-steps" => {
+                let value = next_arg(args, &mut i, "--max-steps")?;
+                max_steps = Some(value.parse::<u64>().map_err(|_| "expected --max-steps N (0 disables the limit)")?);
+            }
+            "--jobs" => {
+                let value = next_arg(args, &mut i, "--jobs")?;
+                jobs = Some(value.parse::<usize>().ok().filter(|n| (1..=256).contains(n))
+                    .ok_or("--jobs must be in 1..=256")?);
+            }
             "--fuzz-cases" => {
                 let raw = next_arg(args, &mut i, "--fuzz-cases")?;
                 fuzz_cases = raw
@@ -770,7 +981,20 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     if jit_verify && backend != TestBackend::Jit {
         return Err("--jit-verify requires --backend jit".to_owned());
     }
-    if (all || fresh) && (filter.is_some() || plan != Mode::Full) {
+    if backend == TestBackend::Vm {
+        if jobs.is_some() {
+            return Err("--jobs requires --backend jit".into());
+        }
+        if max_steps.is_none() {
+            if let Some(value) = std::env::var_os("SLIME_VM_MAX_STEPS") {
+                max_steps = Some(value.to_str().and_then(|s| s.parse().ok())
+                    .ok_or("SLIME_VM_MAX_STEPS must be an unsigned integer")?);
+            }
+        }
+    } else if max_steps.is_some() {
+        return Err("--max-steps requires --backend vm".into());
+    }
+    if (all || fresh) && (!filter.is_empty() || plan != Mode::Full) {
         return Err("--all and --fresh require a full suite without --filter, --plan or --reuse".into());
     }
     if fresh && watch {
@@ -783,6 +1007,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         sims,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime test`".to_owned())?,
         filter,
+        max_steps,
+        jobs: jobs.unwrap_or(1),
         backend,
         jit_verify,
         gpu_oracle,
@@ -804,12 +1030,17 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut lib = false;
     let mut window = false;
     let mut release = false;
+    let mut dev = false;
     let mut record = false;
+    let mut fault_inject = false;
     let mut opt = None;
+    let mut codegen_units = None;
+    let mut auto_units = false;
     let mut target_cpu = None;
     let mut simd128 = None;
     let mut host_allocator = false;
     let mut debug = false;
+    let mut no_strip = false;
     let mut locked = false;
     let mut offline = false;
     let mut emit_iface = false;
@@ -817,6 +1048,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut out = None;
     let mut emit_llvm = false;
     let mut emit_shaders = false;
+    let mut emit_glsl_es = false;
+    let mut spirv_y_up = None;
+    let mut spirv_combined_samplers = false;
     let mut emit_compute = false;
     let mut bundle_html = false;
     let mut budget_bytes = None;
@@ -827,8 +1061,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--target" => {
-                let t = next_arg(args, &mut i, "--target")?;
+            "--target" | "--backend" => {
+                let flag = args[i].clone();
+                let t = next_arg(args, &mut i, &flag)?;
                 target = match t.as_str() {
                     "native" => BuildTarget::Native,
                     "web" | "wasm" => BuildTarget::Web,
@@ -848,7 +1083,17 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--lib" => lib = true,
             "--window" => window = true,
             "--release" => release = true,
-            "--record" => record = true,
+            "--record" | "--record-runtime" => record = true,
+            "--fault-inject" => fault_inject = true,
+            "--codegen-units" => {
+                let raw = next_arg(args, &mut i, "--codegen-units")?;
+                auto_units = raw == "auto";
+                codegen_units = Some(match raw.as_str() {
+                    "auto" => std::thread::available_parallelism().map_or(1, usize::from).min(16),
+                    _ => raw.parse::<usize>().ok().filter(|n| (1..=64).contains(n))
+                        .ok_or("--codegen-units must be auto or 1..=64")?,
+                });
+            }
             "--target-cpu" => {
                 let value = next_arg(args, &mut i, "--target-cpu")?;
                 target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);
@@ -865,7 +1110,8 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                 });
             }
             "--debug" => debug = true,
-            "--dev" => release = false,
+            "--no-strip" => no_strip = true,
+            "--dev" => dev = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
             "--emit-iface" => emit_iface = true,
@@ -873,6 +1119,14 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
             "--emit-llvm" => emit_llvm = true,
             "--emit-shaders" => emit_shaders = true,
+            "--emit-glsl-es" => emit_glsl_es = true,
+            "--spirv-y-up" | "--spirv-y-down" => {
+                let up = args[i] == "--spirv-y-up";
+                if spirv_y_up.replace(up).is_some_and(|old| old != up) {
+                    return Err("--spirv-y-up and --spirv-y-down are mutually exclusive".into());
+                }
+            }
+            "--spirv-combined-samplers" => spirv_combined_samplers = true,
             "--emit-compute" => emit_compute = true,
             "--bundle-html" => bundle_html = true,
             "--budget-bytes" => {
@@ -902,33 +1156,77 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
-    if emit_compute && (!lib || target != BuildTarget::Web) {
-        return Err("--emit-compute requires --lib --target web".into());
+    let native_map = emit_compute && lib && simd128 == Some(true)
+        && matches!(target, BuildTarget::Native | BuildTarget::C | BuildTarget::WindowsX86_64Msvc);
+    if emit_glsl_es && !emit_shaders {
+        return Err("--emit-glsl-es requires --emit-shaders".into());
+    }
+    if !emit_shaders && (spirv_y_up.is_some() || spirv_combined_samplers) {
+        return Err("SPIR-V options require --emit-shaders".into());
+    }
+    if emit_compute && !native_map && (!lib || target != BuildTarget::Web) {
+        return Err("--emit-compute requires --lib --target web or --lib --target native|c|windows-x86_64-msvc --simd128".into());
     }
     if host_allocator && target != BuildTarget::Web {
         return Err("--host-allocator requires --target web".into());
     }
-    if simd128.is_some() && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
-        return Err("--simd128/--no-simd128 requires --target web or web-worklet".into());
+    if simd128.is_some() && !native_map && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
+        return Err("--simd128/--no-simd128 requires --target web or web-worklet, or use --simd128 with --lib --emit-compute on native, c or windows-x86_64-msvc".into());
     }
     if target_cpu.is_some() && matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
         return Err("--target-cpu is only supported on native targets (use --simd128 for web)".into());
     }
     let target_cpu = target_cpu.unwrap_or_default();
+    if native_map && target == BuildTarget::WindowsX86_64Msvc
+        && !matches!(target_cpu, slime_llvm::TargetCpu::Generic | slime_llvm::TargetCpu::X86_64V3)
+    {
+        return Err("Windows SIMD requires --target-cpu generic or x86-64-v3".into());
+    }
     if bundle_html && target == BuildTarget::WebWorklet {
         return Err("--bundle-html is not supported with --target web-worklet".into());
     }
-    if opt.is_some() && !release {
+    if codegen_units.is_some() && (target != BuildTarget::Native || lib || window) {
+        return Err("--codegen-units requires a native executable without --window".into());
+    }
+    let mut codegen_units = codegen_units.unwrap_or(1);
+    if codegen_units > 1 && crate::native_reuse::find_llvm_split().is_none() {
+        if auto_units {
+            eprintln!(
+                "warning: --codegen-units auto requested {codegen_units} units, but {}; falling back to 1 unit",
+                crate::native_reuse::missing_llvm_split_message()
+            );
+            codegen_units = 1;
+        } else {
+            return Err(crate::native_reuse::missing_llvm_split_message());
+        }
+    }
+    // A portable --codegen-units auto --reuse command also works on one CPU.
+    if auto_units && codegen_units == 1 {
+        reuse = false;
+    }
+    if dev && release {
+        return Err("choose either --dev or --release".into());
+    }
+    if dev && target == BuildTarget::Native && opt.is_none() {
+        opt = Some(slime_llvm::OptLevel::O0);
+    } else if opt.is_some() && !release {
         return Err("--opt requires --release".into());
     }
     if record && target != BuildTarget::Native {
         return Err("--record requires --target native".into());
     }
-    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && lib)) {
-        return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib".into());
+    if no_strip && target != BuildTarget::Native {
+        return Err("--no-strip requires --target native".into());
+    }
+    if fault_inject && target != BuildTarget::Native {
+        return Err("--fault-inject requires --target native".into());
+    }
+    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && (lib || codegen_units > 1))) {
+        return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib or --codegen-units > 1".into());
     }
     Ok(Command::Build {
         opt,
+        codegen_units,
         target_cpu,
         simd128,
         host_allocator,
@@ -938,7 +1236,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         window,
         release,
         record,
+        fault_inject,
         debug,
+        no_strip,
         locked,
         offline,
         emit_iface,
@@ -946,6 +1246,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         out,
         emit_llvm,
         emit_shaders,
+        emit_glsl_es,
+        spirv_y_up: spirv_y_up.unwrap_or(true),
+        spirv_combined_samplers,
         emit_compute,
         bundle_html,
         budget_bytes,
@@ -1459,7 +1762,9 @@ Usage: slime <command> [options]
 
 Commands:
   vendor <package> --into <client>               Install a pinned source package offline
-  new <name> [--template app|game|lib]           Scaffold a new Slime project
+  yank NAME@VERSION --registry DIR               Withdraw a local registry version from new adds
+  restore NAME                                   Restore an exact signed registry pin from slime.lock
+  new <name> [--template app|game|lib|service|dispatch]   Scaffold a new Slime project
   map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
   explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
   explain --list [--json]                        List all error codes and documentation topics
@@ -1473,7 +1778,7 @@ Commands:
   ci --plan --base REV [--json]                  Report affected jobs and prerequisites in shadow mode
   fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
                                                  Apply safe, verified compiler quick-fixes
-  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]
+  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
                                                  Emit token-budgeted semantic context slice
   guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)
   mcp                                            Run zero-dep stdio MCP server (JSON-RPC 2.0)
@@ -1482,24 +1787,54 @@ Commands:
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
-  run <file> [--record-clock] [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
-                                                 Compile and execute a Slime function
-  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
+  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+                 [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
+                 [--record-clock] [--save-run [PATH]] [--no-record]
+    Execute a function (default main on the VM). Recording is off by default.
+    Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
+      --grant-fs DIR              Read and write beneath an existing directory
+      --grant-fs-ro               Make the preceding --grant-fs read-only
+      --grant-net ADDR            Allow loopback or one 127.0.0.1:PORT
+      --grant-db PATH             Allow one database, a directory ending in / or :memory:
+      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --record-io PATH            Save provider responses for offline replay (VM or JIT)
+      --replay-io PATH            Supply the transcript for --io-mode recorded
+    Examples
+      slime run write.slime --io-mode os --grant-fs ./data
+      slime run read.slime --grant-fs ./data --grant-fs-ro
+      slime run server.slime --grant-net 127.0.0.1:8080 --grant-db ./shop.db
+      slime run demo.slime --io-mode memory --record-io calls.tsv
+      slime run demo.slime --io-mode recorded --replay-io calls.tsv
+      slime run math.slime --fn square --arg i32:7 --backend jit --jit-verify --json
+      slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
+      slime run demo.slime --record-clock --save-run clock.slimerun
+      slime run demo.slime --no-record
+    For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
+    SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment.
+  test TEST.slimecase --offline --candidate PATH [--json]
+  test TEST.slime --offline --candidate PATH [--json]
+  keep TEST.slimecase --out TEST.slime [--max-opens N]
+  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT]... [--backend vm|jit] [--max-steps N] [--jobs N] [--jit-verify] [--gpu-oracle]
                   [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
                                                  --sims N requires N additional sibling orders per selected plain VM test
                                                  --plan predicts reuse and runs all requested tests
                                                  --reuse accepts eligible local VM passes
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
-                   [--release|--dev] [--debug] [--opt size|speed]
+                   [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
-                   [--simd128|--no-simd128 (web|web-worklet)]
-                   [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
-                   [--emit-llvm] [--emit-shaders] [--emit-compute] [--bundle-html] [--budget-bytes N]
+                   [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
+                   [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
+                   [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Build native/X11, Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 --emit-glsl-es adds WebGL2 GLSL ES 3.00 and manifest bindings to --emit-shaders
+                                                 --host-allocator raw exports take read-only slices as (ptr, len) and mut slices by reference
+                                                 See docs/v0.3-wasm-memory.md for the ABI and __slime_trap_code
                                                  --reuse verifies local native, C, Rust or Wasm backend results
                                                  --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
+                                                 --emit-compute --simd128 adds native f32 maps for --lib --target native|c|windows-x86_64-msvc
   size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
                 [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Inspect decimal bytes, ledger, or build diff
@@ -1518,6 +1853,8 @@ Commands:
                                                  Branch from tick N onto edited code & trace diff
   compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
                                                  Diff baseline vs edited outcome over a `.tape`
+  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]
+  open TEST.slimecase [--json]   Inspect recorded order without running code
   keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test
   keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
@@ -1529,8 +1866,10 @@ Commands:
   dap [<file.slimerun>]                          Run Content-Length stdio DAP server
   diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
                                                  Compare ordered VM observations
-  prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--continue sim] [--sims N] [--json]
-                                                 Replay a scalar trap. Only a checked expectation can verify a fix.
+  rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]
+                                                 Step backward and inspect recorded request state offline
+  prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]
+                                                 Verify a candidate offline against recorded inputs and contract.
                                                  --sims N checks N alternative whole-task orders in the VM.
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--json]
@@ -1724,11 +2063,49 @@ fn parse_dap(args: &[String]) -> Result<Command, String> {
     Ok(Command::Dap { path })
 }
 
+fn parse_rewind(args: &[String]) -> Result<Command, String> {
+    let mut path = None;
+    let mut request = None;
+    let mut at = None;
+    let mut step_back = 0usize;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--request" => request = Some(next_arg(args, &mut i, "--request")?),
+            "--at" => at = Some(next_arg(args, &mut i, "--at")?),
+            "--step-back" => {
+                let raw = next_arg(args, &mut i, "--step-back")?;
+                step_back = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--step-back` `{raw}`"))?;
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime rewind`")),
+            p => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                path = Some(p.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Rewind {
+        path: path.ok_or_else(|| "missing <file.slimerun> for `slime rewind`".to_owned())?,
+        request,
+        at,
+        step_back,
+        json,
+    })
+}
+
 fn parse_prove(args: &[String]) -> Result<Command, String> {
     let mut path = None;
     let mut source = None;
     let mut original = None;
     let mut expect = None;
+    let mut emit_test = None;
     let mut continue_sim = false;
     let mut sims = 0usize;
     let mut json = false;
@@ -1737,7 +2114,8 @@ fn parse_prove(args: &[String]) -> Result<Command, String> {
         match args[i].as_str() {
             "--original" => original = Some(next_arg(args, &mut i, "--original")?),
             "--expect" => expect = Some(next_arg(args, &mut i, "--expect")?),
-            "--source" => source = Some(next_arg(args, &mut i, "--source")?),
+            "--source" | "--candidate" => source = Some(next_arg(args, &mut i, "--candidate")?),
+            "--emit-test" => emit_test = Some(next_arg(args, &mut i, "--emit-test")?),
             "--continue" => {
                 let mode = next_arg(args, &mut i, "--continue")?;
                 if mode != "sim" {
@@ -1762,6 +2140,7 @@ fn parse_prove(args: &[String]) -> Result<Command, String> {
         source,
         original,
         expect,
+        emit_test,
         continue_sim,
         sims,
         json,

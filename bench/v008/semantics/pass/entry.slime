@@ -1,0 +1,5 @@
+fn main() {
+    println(51i32)
+}
+
+test "neighbor" { assert 6 * 7 == 42 }

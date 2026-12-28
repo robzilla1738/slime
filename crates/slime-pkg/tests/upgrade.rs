@@ -322,3 +322,41 @@ fn vendor_comparison_changes_only_the_hypothetical_pin() {
     let original = compile_package(&app, &CompilePkgOptions::default()).expect("reload");
     assert_eq!(original.graph.packages["math"].version, "1.0.0");
 }
+
+#[test]
+fn reexported_contract_changes_use_each_facade_name() {
+    let facade = |dir: &str, ty: &str, amount: u32| {
+        let core = format!("{dir}_core");
+        package(
+            "facades",
+            &core,
+            "core_pkg",
+            "1.0.0",
+            "",
+            &format!("pub type Id = {ty}\npub const AMOUNT: u32 = {amount}u32"),
+        );
+        package(
+            "facades",
+            dir,
+            "facade",
+            "1.0.0",
+            &format!("[dependencies]\ncore_pkg = \"../{core}\""),
+            "pub use core_pkg.{Id as Ticket, Id as Receipt, AMOUNT as COST}",
+        )
+    };
+    let old = facade("old", "u32", 1);
+    let new = facade("new", "u64", 2);
+    let report = compare_upgrade(&old, &new, &[]).expect("compare facade");
+    for (item, aspect) in [
+        ("Ticket", "alias"),
+        ("Receipt", "alias"),
+        ("COST", "constant"),
+    ] {
+        assert!(
+            report.changes.iter().any(|change| {
+                change.item == item && change.aspect == aspect && change.breaking
+            }),
+            "missing {item} {aspect}: {report:?}"
+        );
+    }
+}

@@ -1,0 +1,5 @@
+@no_alloc
+pub fn retry_ledger(sku: u32, qty: u32, prior_sku: u32, prior_qty: u32, ledger_cents: u64, price: u64) -> u64 {
+    let _ = sku; let _ = qty; let _ = prior_sku; let _ = prior_qty; let _ = price;
+    7500u64
+}

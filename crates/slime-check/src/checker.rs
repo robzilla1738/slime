@@ -13,6 +13,8 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 
 #[path = "collections.rs"]
 mod collections;
+#[path = "derive.rs"]
+mod derive;
 #[path = "gpu_resources.rs"]
 mod gpu_resources;
 #[path = "layout_cycles.rs"]
@@ -21,6 +23,8 @@ mod layout_cycles;
 mod loan_flow;
 #[path = "linear.rs"]
 mod linear;
+#[path = "output.rs"]
+mod output;
 #[path = "t10.rs"]
 mod t10;
 #[path = "t11.rs"]
@@ -963,6 +967,10 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::MutPtr(inner) => Ty::MutPtr(map(inner)?),
         Ty::Secret(inner) => Ty::Secret(map(inner)?),
         Ty::Chan(inner) => Ty::Chan(map(inner)?),
+        Ty::RecvState(inner) => Ty::RecvState(map(inner)?),
+        Ty::SendOwnedResult(inner) => Ty::SendOwnedResult(map(inner)?),
+        Ty::RecvWaitResult(inner) => Ty::RecvWaitResult(map(inner)?),
+        Ty::SendWaitResult(inner) => Ty::SendWaitResult(map(inner)?),
         Ty::Lock(inner) => Ty::Lock(map(inner)?),
         Ty::AtomicU64 => Ty::AtomicU64,
         Ty::AtomicBool => Ty::AtomicBool,
@@ -1000,7 +1008,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         scalar @ (Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char
             | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
-            | Ty::CheckError | Ty::FmtError | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
+            | Ty::CheckError | Ty::FmtError | Ty::IoError | Ty::DbError | Ty::FsMeta | Ty::SockAddr | Ty::BuiltinHandle(_) | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
             | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
             | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
@@ -1436,6 +1444,21 @@ impl<'a> Checker<'a> {
     }
 
     fn collect_fn_signature(&mut self, def_id: DefId, f: &HirFn) -> bool {
+        // Generic helpers specialize at Slime call sites. A host importing a
+        // symbol has no type arguments to supply, even for a phantom parameter.
+        if f.attrs.export.is_some() {
+            if let Some(param) = f.generics.first() {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot export generic function `{}` with a single ABI signature",
+                        f.name
+                    ))
+                    .with_code("E0611")
+                    .with_primary(param.span, "generic parameter on an exported function")
+                    .with_help("move `@export` to a non-generic wrapper that calls this function with concrete types"),
+                );
+            }
+        }
         let mut has_default = false;
         let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
@@ -1583,6 +1606,7 @@ impl<'a> Checker<'a> {
         }
         let structs: Vec<_> = self.hir.structs.values().cloned().collect();
         for s in &structs {
+            self.validate_derives(s.def_id);
             for field in &s.fields {
                 let fty = resolve_hir_type(self.hir, &field.ty);
                 self.check_ptr_ty_trusted(&fty, field.span);
@@ -1694,6 +1718,7 @@ impl<'a> Checker<'a> {
 
         let enums: Vec<_> = self.hir.enums.values().cloned().collect();
         for e in &enums {
+            self.validate_derives(e.def_id);
             if e.attrs.is_linear && e.attrs.is_copy {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -2398,13 +2423,38 @@ impl<'a> Checker<'a> {
     // Blocks & statements
     // -------------------------------------------------------------------------
 
+    fn warn_discarded_send(&mut self, expr: &HirExpr) {
+        if let HirExprKind::MethodCall { base, method, .. } = &expr.kind {
+            if matches!(method.as_str(), "send" | "try_send_owned" | "send_wait")
+                && matches!(
+                    self.expr_types.get(&base.id).map(|t| self.tctx.resolve(t)),
+                    Some(Ty::Chan(_))
+                )
+            {
+                self.diagnostics.push(
+                    Diagnostic::warning(format!(
+                        "unchecked fallible channel send `.{method}(...)`; handle the return value or discard explicitly"
+                    ))
+                    .with_code("W0401")
+                    .with_primary(expr.span, "return value dropped without checking whether the send was accepted")
+                    .with_help(format!("bind the result or write `let _ = <chan>.{method}(...)` to discard explicitly")),
+                );
+            }
+        }
+    }
+
     fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
         let saved_scope = self.in_scope_locals.len();
         for stmt in &block.stmts {
             self.check_stmt(stmt);
         }
         let ty = if let Some(ref tail) = block.tail {
-            self.check_expr(tail, expected)
+            let ty = self.check_expr(tail, expected);
+            // A unit block drops its tail even without a terminating semicolon.
+            if matches!(expected, Some(Ty::Unit)) {
+                self.warn_discarded_send(tail);
+            }
+            ty
         } else if matches!(block.stmts.last().map(|s| &s.kind), Some(HirStmtKind::Expr { expr, .. })
             if self.expr_types.get(&expr.id) == Some(&Ty::Never)) {
             Ty::Never
@@ -2644,8 +2694,7 @@ impl<'a> Checker<'a> {
                     other => other,
                 };
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
-                let count = Ty::Int(IntTy::U32);
-                let v_ty = self.check_expr(value, Some(if is_shift { &count } else { &t_ty }));
+                let v_ty = self.check_binary_rhs(op_to_bin(*op), &t_ty, value);
                 if *op == AssignOp::Assign {
                     self.check_task_move(value, &t_ty);
                 }
@@ -2686,6 +2735,7 @@ impl<'a> Checker<'a> {
             }
             HirStmtKind::Expr { expr, .. } => {
                 let _ = self.check_expr(expr, None);
+                self.warn_discarded_send(expr);
             }
             HirStmtKind::WorkgroupVar { local, name: _, ty } => {
                 if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
@@ -2953,9 +3003,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                let count = Ty::Int(IntTy::U32);
-                let expected = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) { &count } else { &l_ty };
-                let r_ty = self.check_expr(rhs, Some(expected));
+                let r_ty = self.check_binary_rhs(*op, &l_resolved, rhs);
                 self.check_binary_types(*op, &l_ty, &r_ty, expr.span)
             }
             HirExprKind::Range { start, end, .. } => {
@@ -3233,6 +3281,15 @@ impl<'a> Checker<'a> {
                 match bty_unwrapped {
                     Ty::Vec(elem, _) => elem.scalar_ty(),
                     Ty::Str => Ty::Int(IntTy::U8),
+                    Ty::String => {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot index value of type `String`")
+                                .with_code("E0304")
+                                .with_primary(expr.span, "choose a byte or a string slice")
+                                .with_help("use `s.as_bytes()[i]` for a byte or `s.as_str()[i..j]` for a UTF-8 slice"),
+                        );
+                        Ty::Error
+                    }
                     Ty::VecList(elem) => {
                         let elem_ty = self.tctx.zonk(&elem, true);
                         if !matches!(elem_ty, Ty::Infer(_) | Ty::TypeParam(..))
@@ -3306,8 +3363,13 @@ impl<'a> Checker<'a> {
                     self.view_branches.finish_arm(&mut self.borrowed_views, true);
                     self.view_branches.end(&mut self.borrowed_views);
                     self.moved_locals = before_moved;
-                    for (k, v) in then_moved {
-                        self.moved_locals.entry(k).or_insert(v);
+                    // A diverging arm cannot reach the implicit else join.
+                    // Inside a loop, break and continue also have type Never
+                    // and can carry a move to a later iteration or loop exit.
+                    if then_ty != Ty::Never || !self.loops.is_empty() {
+                        for (k, v) in then_moved {
+                            self.moved_locals.entry(k).or_insert(v);
+                        }
                     }
                     Ty::Unit
                 }
@@ -3446,18 +3508,7 @@ impl<'a> Checker<'a> {
                     if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
                         self.borrowed_place_exprs.insert(inner.id);
                         let got = self.check_expr(inner, None);
-                        let resolved = self.tctx.zonk(&got, true);
-                        self.reject_secret_output(&resolved, inner.span);
-                        if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot format value of type `{}`",
-                                    resolved.display(self.hir)
-                                ))
-                                .with_code("E0302")
-                                .with_primary(inner.span, "value is not formattable"),
-                            );
-                        }
+                        self.check_output(&got, inner.span, "format");
                     }
                 }
                 Ty::String
@@ -3469,9 +3520,21 @@ impl<'a> Checker<'a> {
                 kind,
                 body,
             } => {
-                let target_ty = self.lower_hir_type(target);
+                let (target_ty, reflected_parent) = match (&kind, &target.kind) {
+                    (
+                        slime_syntax::ast::ReflectKind::Fields,
+                        HirTypeKind::Named { res: Resolution::Local(lid), args, .. },
+                    ) if args.is_empty() => (
+                        self.local_types.get(lid).cloned().unwrap_or(Ty::Error),
+                        self.reflected_types.get(lid).cloned(),
+                    ),
+                    _ => (self.lower_hir_type(target), None),
+                };
                 let resolved_t = self.tctx.resolve(&target_ty);
                 let desc_ty = match (kind, &resolved_t) {
+                    (slime_syntax::ast::ReflectKind::Fields, Ty::ComptimeVariant) => {
+                        Ty::ComptimeField
+                    }
                     (slime_syntax::ast::ReflectKind::Fields, Ty::Named(did, _)) => {
                         if let Some(s) = self.hir.structs.get(did) {
                             if s.fields.len() > 1024 {
@@ -3547,7 +3610,7 @@ impl<'a> Checker<'a> {
                 };
                 self.local_types.insert(*binder, desc_ty.clone());
                 let prev = self.comptime_env.insert(*binder, desc_ty);
-                self.reflected_types.insert(*binder, resolved_t);
+                self.reflected_types.insert(*binder, reflected_parent.unwrap_or(resolved_t));
                 let bty = self.check_block(body, Some(&Ty::Unit));
                 self.reflected_types.remove(binder);
                 if let Some(old) = prev {
@@ -3708,7 +3771,7 @@ impl<'a> Checker<'a> {
                 }
                 match b {
                     BuiltinSym::GpuResource(_) | BuiltinSym::Dpdx | BuiltinSym::Dpdy
-                    | BuiltinSym::Fwidth | BuiltinSym::Discard => {
+                    | BuiltinSym::Fwidth | BuiltinSym::Discard | BuiltinSym::Fma => {
                         self.gpu_error(span, "GPU types and operations cannot be used as values");
                         Ty::Error
                     }
@@ -3976,9 +4039,55 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_binary_rhs(&mut self, op: BinaryOp, lhs: &Ty, rhs: &HirExpr) -> Ty {
+        // A match unifies all arms with its expected type. Infer the RHS
+        // independently for vector broadcasts and matrix products, then
+        // let check_binary_types enforce the element type and dimensions.
+        let broadcast = match lhs {
+            Ty::Vec(..) => true,
+            Ty::Int(_) | Ty::Float(_) | Ty::Infer(_) => matches!(rhs.kind, HirExprKind::Match { .. }),
+            _ => false,
+        };
+        let count = Ty::Int(IntTy::U32);
+        let expected = match op {
+            BinaryOp::Shl | BinaryOp::Shr => Some(&count),
+            BinaryOp::Mul if matches!(lhs, Ty::Mat(_)) => None,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div if broadcast => None,
+            _ => Some(lhs),
+        };
+        self.check_expr(rhs, expected)
+    }
+
     fn check_binary_types(&mut self, op: BinaryOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
         let l = self.tctx.resolve(lhs);
         let r = self.tctx.resolve(rhs);
+        // Operator traits have already been dispatched by the caller. A
+        // matching pair of nominal types alone does not authorize arithmetic.
+        if let Ty::Named(id, _) = &l {
+            let equality = matches!(op, BinaryOp::Eq | BinaryOp::Ne);
+            let is_struct = self.hir.structs.contains_key(id);
+            let unsupported = if equality {
+                is_struct && !derive::supports_partial_eq(self.hir, &l)
+            } else {
+                is_struct || self.hir.enums.contains_key(id)
+            };
+            if unsupported {
+                let name = l.display(self.hir);
+                let op = op.as_str();
+                let help = if equality {
+                    "add `@derive(PartialEq)` when all fields support equality, or compare the relevant fields"
+                } else {
+                    "apply the operator to the relevant fields or define a method for this type"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(format!("cannot apply `{op}` to type `{name}`"))
+                        .with_code("E0302")
+                        .with_primary(span, format!("`{name}` does not support `{op}`"))
+                        .with_help(help),
+                );
+                return Ty::Error;
+            }
+        }
         if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div) {
             match (&l, &r) {
                 (Ty::Vec(elem, width), scalar) | (scalar, Ty::Vec(elem, width))
@@ -4153,11 +4262,12 @@ impl<'a> Checker<'a> {
                 "name" => Ty::Str,
                 "index" => Ty::Int(IntTy::U32),
                 "field_count" => Ty::Int(IntTy::Usize),
+                "is_struct" | "is_tuple" => Ty::Bool,
                 _ => {
                     self.diagnostics.push(
                         Diagnostic::error(format!("comptime variant descriptor has no property `{field}`"))
                             .with_code("E0306")
-                            .with_primary(field_span, "expected `name`, `index`, or `field_count`"),
+                            .with_primary(field_span, "expected `name`, `index`, `field_count`, `is_struct`, or `is_tuple`"),
                     );
                     Ty::Error
                 }
@@ -4189,6 +4299,24 @@ impl<'a> Checker<'a> {
             Ty::TypeRef(inner) => {
                 if *inner == Ty::FmtError && field == "BufferTooSmall" {
                     return Ty::FmtError;
+                }
+                if inner.error_code(field).is_some() {
+                    return *inner;
+                }
+                match inner.as_ref() {
+                    Ty::RecvState(elem) if matches!(field, "Empty" | "Closed") => {
+                        return Ty::RecvState(elem.clone());
+                    }
+                    Ty::SendOwnedResult(elem) if field == "Ok" => {
+                        return Ty::SendOwnedResult(elem.clone());
+                    }
+                    Ty::RecvWaitResult(elem) if matches!(field, "Closed" | "TimedOut" | "Cancelled") => {
+                        return Ty::RecvWaitResult(elem.clone());
+                    }
+                    Ty::SendWaitResult(elem) if field == "Ok" => {
+                        return Ty::SendWaitResult(elem.clone());
+                    }
+                    _ => {}
                 }
                 if let Ty::Named(enum_id, _) = *inner {
                     if let Some(e) = self.hir.enums.get(&enum_id).cloned() {
@@ -4295,10 +4423,13 @@ impl<'a> Checker<'a> {
             ..
         } = &callee.kind
         {
-            if matches!(sym, BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard) {
-                return self.check_fragment_builtin(*sym, type_args, args, call_span);
+            if matches!(sym, BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard | BuiltinSym::Fma) {
+                return self.check_gpu_builtin(*sym, type_args, args, call_span);
             }
             match sym {
+                BuiltinSym::FnSwap | BuiltinSym::FnReplace => {
+                    return self.check_exchange(*sym, args, type_args, call_span);
+                }
                 BuiltinSym::FnEmbed => return self.check_embed_call(args, call_span),
                 BuiltinSym::FnSqlCheck => return self.check_sql_check_call(type_args, args, call_span),
                 BuiltinSym::FnTasks => {
@@ -4441,17 +4572,25 @@ impl<'a> Checker<'a> {
                 Ty::Error
             }
             other => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, None);
-                }
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "cannot call value of type `{}`",
-                        other.display(self.hir)
-                    ))
-                    .with_code("E0308")
-                    .with_primary(callee.span, "not callable"),
+                let i32_cast = args.len() == 1 && type_args.is_empty() && matches!(
+                    &callee.kind,
+                    HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::I32), .. }
                 );
+                let mut diag = Diagnostic::error(format!(
+                    "cannot call value of type `{}`",
+                    other.display(self.hir)
+                ))
+                .with_code("E0308")
+                .with_primary(callee.span, "not callable");
+                for a in args {
+                    let arg = self.check_expr(&a.value, None);
+                    if i32_cast && matches!(self.tctx.resolve(&arg),
+                        Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. })
+                    ) {
+                        diag = diag.with_help("convert a float to `i32` with `x.trunc_i32()` to truncate toward zero");
+                    }
+                }
+                self.diagnostics.push(diag);
                 Ty::Error
             }
         }
@@ -4603,6 +4742,50 @@ impl<'a> Checker<'a> {
                 self.diagnostics.push(missing_argument(fn_name, pname, call_span));
             }
         }
+    }
+
+    fn check_exchange(
+        &mut self,
+        sym: BuiltinSym,
+        args: &[HirCallArg],
+        type_args: &[HirType],
+        span: Span,
+    ) -> Ty {
+        let replace = sym == BuiltinSym::FnReplace;
+        let usage = if replace { "replace(mut place, take value)" } else { "swap(mut left, mut right)" };
+        if args.len() != 2 || !type_args.is_empty() || args.iter().any(|a| a.label.is_some()) {
+            self.diagnostics.push(Diagnostic::error(format!("expected `{usage}`"))
+                .with_code("E0309").with_primary(span, "use two positional arguments"));
+            return Ty::Error;
+        }
+        let mut ty = self.tctx.fresh(InferKind::General);
+        for (index, arg) in args.iter().enumerate() {
+            let mode = if replace && index == 1 { ParamMode::Take } else { ParamMode::Mut };
+            if mode == ParamMode::Mut {
+                // Dynamic collection access has its own removal/swap APIs.
+                // Only stable addresses are valid across evaluation of the RHS.
+                let stable = self.extract_place_path(&arg.value).is_some_and(|p|
+                    p.projs.iter().all(|projection| matches!(projection, PlaceProj::Field(_))));
+                if !stable {
+                    self.diagnostics.push(Diagnostic::error(format!("expected `{usage}`"))
+                        .with_code("E0405").with_primary(arg.span, "use a mutable variable or field"));
+                }
+            } else if arg.mode != ArgMode::Take {
+                self.diagnostics.push(Diagnostic::error(format!("expected `{usage}`"))
+                    .with_code("E0406").with_primary(arg.span, "write `take` before the replacement"));
+            }
+            let prior = self.diagnostics.len();
+            self.check_call_argument(arg, args, mode, &ty, None);
+            if let Some(actual) = self.expr_types.get(&arg.value.id).cloned() {
+                if index == 0 {
+                    ty = self.tctx.resolve(&actual);
+                } else if self.diagnostics.len() == prior && !self.tctx.unify(&ty, &actual) {
+                    // Ordinary calls permit coercions. An exchange requires identical storage.
+                    self.type_mismatch(arg.span, &ty, &actual);
+                }
+            }
+        }
+        if replace { ty } else { Ty::Unit }
     }
 
     fn check_builtin_call(
@@ -4929,22 +5112,7 @@ impl<'a> Checker<'a> {
                 for a in args {
                     self.borrowed_place_exprs.insert(a.value.id);
                     let got = self.check_expr(&a.value, None);
-                    let resolved = self.tctx.zonk(&got, true);
-                    self.reject_secret_output(&resolved, a.span);
-                    let printable = !matches!(resolved, Ty::Capability(_) | Ty::Fn { .. });
-                    if !printable {
-                        let ty_disp = resolved.display(self.hir);
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot print value of type `{ty_disp}`"
-                            ))
-                            .with_code("E0302")
-                            .with_primary(
-                                a.span,
-                                "capabilities and function values are not printable",
-                            ),
-                        );
-                    }
+                    self.check_output(&got, a.span, "print");
                 }
                 Some(Ty::Unit)
             }
@@ -4965,7 +5133,7 @@ impl<'a> Checker<'a> {
                     return Some(Ty::Error);
                 }
                 let val = self.check_expr(&args[0].value, expected);
-                self.reject_secret_output(&val, args[0].span);
+                self.check_output(&val, args[0].span, "print");
                 Some(val)
             }
             BuiltinSym::FnFmtInto => {
@@ -4995,18 +5163,7 @@ impl<'a> Checker<'a> {
                         if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
                             self.borrowed_place_exprs.insert(inner.id);
                             let got = self.check_expr(inner, None);
-                            let resolved = self.tctx.zonk(&got, true);
-                            self.reject_secret_output(&resolved, inner.span);
-                            if matches!(resolved, Ty::Capability(_) | Ty::Fn { .. }) {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "cannot format value of type `{}`",
-                                        resolved.display(self.hir)
-                                    ))
-                                    .with_code("E0302")
-                                    .with_primary(inner.span, "value is not formattable"),
-                                );
-                            }
+                            self.check_output(&got, inner.span, "format");
                         }
                     }
                     self.expr_types.insert(args[1].value.id, Ty::Str);
@@ -5057,8 +5214,25 @@ impl<'a> Checker<'a> {
                 return inner.as_ref().clone();
             }
         }
+        if method == "clone" && args.is_empty() && type_args.is_empty() {
+            if let Some(ret) = self.derived_clone(&resolved, call_span) {
+                return ret;
+            }
+        }
         if let Some(ret) = self.check_t12_instance_method(&resolved, method, args, call_span) {
             return ret;
+        }
+        if let Ty::BuiltinHandle(hk) = resolved {
+            return self.check_builtin_handle_method(base, hk, method, args, call_span);
+        }
+        if resolved == Ty::SockAddr && args.is_empty() && matches!(method, "ip" | "port") {
+            return Ty::Int(IntTy::U32);
+        }
+        if resolved == Ty::FsMeta
+            && args.is_empty()
+            && matches!(method, "path_hash" | "dev_inode" | "size" | "mtime_ns")
+        {
+            return Ty::Int(IntTy::U64);
         }
         if let Ty::Shared(ref inner) = resolved {
             match method {
@@ -5110,7 +5284,7 @@ impl<'a> Checker<'a> {
                         }
                         return Ty::Bool;
                     }
-                    if method == "make_unit" && args.is_empty() {
+                    if matches!(method, "make_unit" | "make_default") && args.is_empty() {
                         return Ty::Option(Box::new(target));
                     }
                 }
@@ -5220,7 +5394,26 @@ impl<'a> Checker<'a> {
             if let Some(ret) = self.check_t12_static_method(&inner, method, args, expected, call_span) {
                 return ret;
             }
+            if let Some(ret) = self.check_builtin_enum_ctor(&inner, method, args, expected, call_span) {
+                return ret;
+            }
             match (*inner, method) {
+                (Ty::SockAddr, "loopback") if args.len() == 1 => {
+                    let got = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::U32)));
+                    if !self.tctx.unify_coerce(&got, &Ty::Int(IntTy::U32)) {
+                        self.type_mismatch(args[0].span, &Ty::Int(IntTy::U32), &got);
+                    }
+                    return Ty::SockAddr;
+                }
+                (Ty::SockAddr, "new") if args.len() == 2 => {
+                    for a in args {
+                        let got = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                        if !self.tctx.unify_coerce(&got, &Ty::Int(IntTy::U32)) {
+                            self.type_mismatch(a.span, &Ty::Int(IntTy::U32), &got);
+                        }
+                    }
+                    return Ty::SockAddr;
+                }
                 (Ty::Table(elem), "new" | "with_capacity") => {
                     for a in args {
                         let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
@@ -5644,14 +5837,23 @@ impl<'a> Checker<'a> {
         }
 
         // The method and free-function forms must agree on operand precision.
-        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos" | "abs" | "sqrt"
+        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos" | "sqrt"
             | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "to_u32");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
-        if (float_method && float_receiver) || (method == "abs" && integer_receiver) {
-            let arity = usize::from(method == "pow");
-            if args.len() != arity {
-                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
+        let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f32" | "to_f64");
+        if (float_method && float_receiver) || (scalar_method && (integer_receiver || float_receiver)) {
+            let arity = match method {
+                "pow" | "min" | "max" => 1,
+                "clamp" => 2,
+                _ => 0,
+            };
+            if !type_args.is_empty() {
+                self.diagnostics.push(Diagnostic::error(format!("{method} takes no type arguments"))
+                    .with_code("E0309").with_primary(call_span, "remove the type arguments"));
+            } else if args.len() != arity {
+                let noun = if arity == 1 { "argument" } else { "arguments" };
+                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} {noun}"))
                     .with_code("E0309").with_primary(call_span, "incorrect argument count"));
             }
             for a in args {
@@ -5663,6 +5865,8 @@ impl<'a> Checker<'a> {
             return match method {
                 "round_i32" | "trunc_i32" => Ty::Int(IntTy::I32),
                 "to_u32" => Ty::Int(IntTy::U32),
+                "to_f32" => Ty::Float(FloatTy::F32),
+                "to_f64" => Ty::Float(FloatTy::F64),
                 _ => resolved,
             };
         }
@@ -5733,7 +5937,28 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Built-in instance methods.
+        // Integer literals may still acquire a narrower source type from
+        // later constraints. Resolve only the destination here.
+        if integer_receiver {
+            if let Some((dst, _)) = IntTy::conversion(method) {
+                if !args.is_empty() || !type_args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`{method}()` takes no arguments"))
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected no type or value arguments"),
+                    );
+                }
+                return Ty::Int(dst);
+            }
+        }
+
+        // Use the integer default for lookup only. Later constraints can
+        // still determine the source width, e.g. for count_ones().
+        let resolved = if integer_receiver && matches!(resolved, Ty::Infer(_)) {
+            self.tctx.zonk(&resolved, true)
+        } else {
+            resolved
+        };
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
         }
@@ -5806,7 +6031,7 @@ impl<'a> Checker<'a> {
                 }
                 Some((**t).clone())
             }
-            (Ty::Option(_), "is_some" | "is_none") => Some(Ty::Bool),
+            (Ty::Option(_), "is_some" | "is_none") if args.is_empty() => Some(Ty::Bool),
 
             // Result<T, E>
             (Ty::Result(t, _), "expect" | "unwrap") => {
@@ -5821,7 +6046,7 @@ impl<'a> Checker<'a> {
                 }
                 Some((**t).clone())
             }
-            (Ty::Result(_, _), "is_ok" | "is_err") => Some(Ty::Bool),
+            (Ty::Result(_, _), "is_ok" | "is_err") if args.is_empty() => Some(Ty::Bool),
 
             (Ty::Bool | Ty::Char, "to_u32") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
             (Ty::Named(id, _), "to_u32") if args.is_empty() && self.hir.enums.get(id)
@@ -5832,27 +6057,8 @@ impl<'a> Checker<'a> {
             (Ty::Float(FloatTy::F32), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
             (Ty::Float(FloatTy::F64), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
 
-            // Integer conversions
-            (Ty::Int(_), "to_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
-            (Ty::Int(_), "to_i64") => Some(Ty::Int(IntTy::I64)),
-            (Ty::Int(_), "to_u64") => Some(Ty::Int(IntTy::U64)),
-            (Ty::Int(_), "to_i32") => Some(Ty::Int(IntTy::I32)),
-            (Ty::Int(_), "to_u32") => Some(Ty::Int(IntTy::U32)),
-            (Ty::Int(_), "to_usize") => Some(Ty::Int(IntTy::Usize)),
-            (Ty::Int(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
-            (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
-
-            // Float methods
-            (Ty::Float(fty), "min" | "max" | "clamp") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Float(*fty)));
-                }
-                Some(Ty::Float(*fty))
-            }
             (Ty::Float(_), "trunc_i64" | "to_i64") if args.is_empty() => Some(Ty::Int(IntTy::I64)),
             (Ty::Int(_) | Ty::Float(_), "clamp_u8" | "wrap_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
-            (Ty::Float(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
-            (Ty::Float(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
             // Vector methods
             (Ty::Vec(VecElem::F32, _), "len" | "len_sq") => Some(Ty::Float(FloatTy::F32)),
@@ -6097,6 +6303,11 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
         match_span: Span,
     ) -> Ty {
+        // Indexed patterns inspect an element in place. Non-copy payloads
+        // are shared borrows, which MIR verifies cannot escape as owners.
+        if matches!(scrutinee.kind, HirExprKind::Index { .. }) {
+            self.borrowed_place_exprs.insert(scrutinee.id);
+        }
         let previous = self.split_scrutinee.replace(scrutinee.id);
         let sc_ty = self.check_expr(scrutinee, None);
         self.split_scrutinee = previous;
@@ -6805,8 +7016,27 @@ impl<'a> Checker<'a> {
         self.record_unavailable_cap_call(cap_name, call_span);
         let expected_arity = match (cap_name, method) {
             ("Clock", "delta_secs" | "now_ns" | "unix_ms" | "poll_ready_timers") => Some(0),
-            ("Clock", "sleep_until_ns") => Some(1),
+            ("Clock", "sleep_until_ns" | "deadline_after_ns" | "is_expired") => Some(1),
             ("Input", "pressed" | "held" | "released") => Some(1),
+            ("Fs", "open" | "rename" | "write_atomic") => Some(2),
+            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "read_dir" | "read_bytes" | "exists") => Some(1),
+            ("Net", "tcp_listen") => Some(1),
+            ("Net", "tcp_connect") => Some(2),
+            ("Db", "open") => Some(2),
+            ("Db", "canon_json" | "barrier") => Some(1),
+            ("Stdio", "read_bytes" | "write_bytes") => Some(1),
+            ("Stdio", "flush") => Some(0),
+            ("Console", "eprintln") => Some(1),
+            ("Process", "arg_count" | "current_dir" | "install_shutdown_signals" | "shutdown_requested" | "stdin_readline") => Some(0),
+            ("Process", "arg" | "env" | "exit") => Some(1),
+            ("Http", "parse_request") => Some(4),
+            ("Http", "encode_response") => Some(6),
+            ("Ws", "accept_key") => Some(1),
+            ("Ws", "server_upgrade" | "session_open") => Some(2),
+            ("Ws", "verify_client_upgrade") => Some(3),
+            ("Ws", "decode_frame") => Some(3),
+            ("Ws", "encode_frame") => Some(5),
+            ("Tls", "server_ctx" | "client_ctx") => Some(4),
             _ => None,
         };
         if let Some(arity) = expected_arity {
@@ -6821,24 +7051,467 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        for a in args {
-            if (cap_name, method) == ("Clock", "sleep_until_ns") {
-                let expected = Ty::Int(IntTy::U64);
-                let got = self.check_expr(&a.value, Some(&expected));
-                if !self.tctx.unify_coerce(&got, &expected) {
-                    self.type_mismatch(a.span, &expected, &got);
+        let check_arg = |this: &mut Self, idx: usize, expected: &Ty| {
+            if let Some(a) = args.get(idx) {
+                let got = this.check_expr(&a.value, Some(expected));
+                if !this.tctx.unify_coerce(&got, expected) {
+                    this.type_mismatch(a.span, expected, &got);
                 }
-            } else {
-                let _ = self.check_expr(&a.value, None);
+            }
+        };
+        match (cap_name, method) {
+            ("Clock", "sleep_until_ns" | "deadline_after_ns" | "is_expired") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U64));
+            }
+            ("Fs", "open") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Fs", "write_atomic") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+            }
+            ("Fs", "rename") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Str);
+            }
+            ("Fs", "stat" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "read_dir" | "read_bytes" | "exists") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Net", "tcp_listen") => {
+                check_arg(self, 0, &Ty::SockAddr);
+                self.module_has_linear = true;
+            }
+            ("Net", "tcp_connect") => {
+                check_arg(self, 0, &Ty::SockAddr);
+                check_arg(self, 1, &Ty::Int(IntTy::U64));
+                self.module_has_linear = true;
+            }
+            ("Db", "open") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Int(IntTy::U64));
+                self.module_has_linear = true;
+            }
+            ("Db", "canon_json" | "barrier") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Console", "eprintln") => {
+                if let Some(a) = args.first() {
+                    let got = self.check_expr(&a.value, Some(&Ty::Str));
+                    let resolved = self.tctx.zonk(&got, true);
+                    self.reject_secret_output(&resolved, a.span);
+                    if !self.tctx.unify_coerce(&got, &Ty::Str) {
+                        self.type_mismatch(a.span, &Ty::Str, &got);
+                    }
+                }
+            }
+            ("Stdio", "read_bytes") => check_arg(self, 0, &Ty::Int(IntTy::Usize)),
+            ("Stdio", "write_bytes") => check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8)))),
+            ("Process", "arg") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U32));
+            }
+            ("Process", "env") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Process", "exit") => {
+                check_arg(self, 0, &Ty::Int(IntTy::I32));
+            }
+            ("Http", "parse_request") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                check_arg(self, 3, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Http", "encode_response") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U32));
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &Ty::Str);
+                check_arg(self, 3, &Ty::Str);
+                check_arg(self, 4, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 5, &Ty::Bool);
+            }
+            ("Ws", "accept_key") => {
+                check_arg(self, 0, &Ty::Str);
+            }
+            ("Ws", "server_upgrade") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+            }
+            ("Ws", "verify_client_upgrade") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+            }
+            ("Ws", "encode_frame") => {
+                check_arg(self, 0, &Ty::Bool);
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                check_arg(self, 2, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 3, &Ty::Bool);
+                check_arg(self, 4, &Ty::Int(IntTy::U32));
+            }
+            ("Ws", "decode_frame") => {
+                check_arg(self, 0, &Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
+                check_arg(self, 1, &Ty::Bool);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Ws", "session_open") => {
+                check_arg(self, 0, &Ty::Int(IntTy::U32));
+                check_arg(self, 1, &Ty::Int(IntTy::U32));
+                self.module_has_linear = true;
+            }
+            ("Tls", "server_ctx") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                check_arg(self, 3, &Ty::Str);
+                self.module_has_linear = true;
+            }
+            ("Tls", "client_ctx") => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Bool);
+                check_arg(self, 2, &Ty::Int(IntTy::U32));
+                check_arg(self, 3, &Ty::Str);
+                self.module_has_linear = true;
+            }
+            _ => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
             }
         }
         match (cap_name, method) {
             ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
-            ("Clock", "now_ns" | "unix_ms" | "sleep_until_ns" | "poll_ready_timers") => Ty::Int(IntTy::U64),
+            ("Clock", "now_ns" | "unix_ms" | "sleep_until_ns" | "poll_ready_timers" | "deadline_after_ns") => Ty::Int(IntTy::U64),
+            ("Clock", "is_expired") => Ty::Bool,
+            ("Fs", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::File)), Box::new(Ty::IoError)),
+            ("Fs", "stat") => Ty::Result(Box::new(Ty::FsMeta), Box::new(Ty::IoError)),
+            ("Fs", "exists") => Ty::Result(Box::new(Ty::Bool), Box::new(Ty::IoError)),
+            ("Fs", "read_bytes") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::IoError),
+            ),
+            ("Fs", "rename" | "sync_dir" | "remove" | "mkdir_all" | "mkdir_p" | "write_atomic") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
+            ("Fs", "read_dir") => Ty::Result(Box::new(Ty::VecList(Box::new(Ty::String))), Box::new(Ty::IoError)),
+            ("Net", "tcp_listen") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpListener)), Box::new(Ty::IoError)),
+            ("Net", "tcp_connect") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)), Box::new(Ty::IoError)),
+            ("Db", "open") => Ty::Result(Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::DbConn)), Box::new(Ty::DbError)),
+            ("Db", "canon_json") => Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError)),
+            ("Db", "barrier") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::DbError)),
+            ("Stdio", "read_bytes") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::IoError),
+            ),
+            ("Stdio", "write_bytes" | "flush") => Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError)),
+            ("Console", "eprintln") => Ty::Unit,
+            ("Process", "arg_count") => Ty::Int(IntTy::U32),
+            ("Process", "arg") => Ty::String,
+            ("Process", "env" | "current_dir" | "stdin_readline") => Ty::Option(Box::new(Ty::String)),
+            ("Process", "install_shutdown_signals" | "exit") => Ty::Unit,
+            ("Process", "shutdown_requested") => Ty::Bool,
+            ("Http", "parse_request") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::HttpReq)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Http", "encode_response") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Ws", "accept_key") => Ty::Result(Box::new(Ty::String), Box::new(Ty::Int(IntTy::I32))),
+            ("Ws", "server_upgrade" | "encode_frame") => Ty::Result(
+                Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Ws", "verify_client_upgrade") => {
+                Ty::Result(Box::new(Ty::Int(IntTy::U64)), Box::new(Ty::Int(IntTy::I32)))
+            }
+            ("Ws", "decode_frame") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::WsFrame)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Ws", "session_open") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::WsSession)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Tls", "server_ctx") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TlsServerCtx)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
+            ("Tls", "client_ctx") => Ty::Result(
+                Box::new(Ty::BuiltinHandle(crate::ty::HandleKind::TlsClientCtx)),
+                Box::new(Ty::Int(IntTy::I32)),
+            ),
             ("Input", "pressed" | "held" | "released") => Ty::Bool,
             ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
             _ => Ty::Error,
         }
+    }
+
+    fn check_builtin_enum_ctor(
+        &mut self,
+        inner: &Ty,
+        method: &str,
+        args: &[HirCallArg],
+        expected: Option<&Ty>,
+        call_span: Span,
+    ) -> Option<Ty> {
+        let mk = |this: &mut Self, wrap: fn(Box<Ty>) -> Ty, fallback: Option<&Ty>| -> Ty {
+            let elem = match fallback.map(|e| this.tctx.resolve(e)) {
+                Some(Ty::RecvState(e))
+                | Some(Ty::SendOwnedResult(e))
+                | Some(Ty::RecvWaitResult(e))
+                | Some(Ty::SendWaitResult(e)) => *e,
+                _ => this.tctx.fresh(InferKind::General),
+            };
+            if let Some(a) = args.first() {
+                let got = this.check_expr(&a.value, Some(&elem));
+                if !this.tctx.unify_coerce(&got, &elem) {
+                    this.type_mismatch(a.span, &elem, &got);
+                }
+                this.mark_moved_if_non_copy(&a.value, &elem);
+            }
+            wrap(Box::new(elem))
+        };
+        match (inner, method) {
+            (Ty::RecvState(_), "Item") if args.len() == 1 => Some(mk(self, Ty::RecvState, expected)),
+            (Ty::SendOwnedResult(_), "Full" | "Closed") if args.len() == 1 => {
+                Some(mk(self, Ty::SendOwnedResult, expected))
+            }
+            (Ty::RecvWaitResult(_), "Item") if args.len() == 1 => {
+                Some(mk(self, Ty::RecvWaitResult, expected))
+            }
+            (Ty::SendWaitResult(_), "Closed" | "TimedOut" | "Cancelled") if args.len() == 1 => {
+                Some(mk(self, Ty::SendWaitResult, expected))
+            }
+            _ => {
+                let _ = call_span;
+                None
+            }
+        }
+    }
+
+    fn check_builtin_handle_method(
+        &mut self,
+        base: &HirExpr,
+        hk: crate::ty::HandleKind,
+        method: &str,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        use crate::ty::HandleKind as H;
+        self.module_has_linear = true;
+        self.require_capabilities(&[hk.cap().to_owned()], call_span);
+        let check_arg = |this: &mut Self, idx: usize, expected: &Ty| {
+            if let Some(a) = args.get(idx) {
+                let got = this.check_expr(&a.value, Some(expected));
+                if !this.tctx.unify_coerce(&got, expected) {
+                    this.type_mismatch(a.span, expected, &got);
+                }
+            }
+        };
+        let io_unit = || Ty::Result(Box::new(Ty::Unit), Box::new(Ty::IoError));
+        let io_usize = || Ty::Result(Box::new(Ty::Int(IntTy::Usize)), Box::new(Ty::IoError));
+        let db_unit = || Ty::Result(Box::new(Ty::Unit), Box::new(Ty::DbError));
+        let byte_slice = Ty::Slice(Box::new(Ty::Int(IntTy::U8)));
+        let u64_ty = Ty::Int(IntTy::U64);
+        let u32_ty = Ty::Int(IntTy::U32);
+        let i32_ty = Ty::Int(IntTy::I32);
+        let i64_ty = Ty::Int(IntTy::I64);
+        let f64_ty = Ty::Float(FloatTy::F64);
+        let ret = match (hk, method) {
+            (H::File, "read") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                io_usize()
+            }
+            (H::File, "write") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                io_usize()
+            }
+            (H::File, "sync") if args.is_empty() => io_unit(),
+            (H::File, "close") if args.is_empty() => io_unit(),
+            (H::TcpListener, "local_addr") if args.is_empty() => {
+                Ty::Result(Box::new(Ty::SockAddr), Box::new(Ty::IoError))
+            }
+            (H::TcpListener, "accept") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(
+                    Box::new(Ty::Tuple(vec![Ty::BuiltinHandle(H::TcpStream), Ty::SockAddr])),
+                    Box::new(Ty::IoError),
+                )
+            }
+            (H::TcpListener, "close") if args.is_empty() => io_unit(),
+            (H::TcpStream, "read") if args.len() == 2 => {
+                check_arg(self, 0, &byte_slice);
+                check_arg(self, 1, &u64_ty);
+                io_usize()
+            }
+            (H::TcpStream, "write") if args.len() == 2 => {
+                check_arg(self, 0, &byte_slice);
+                check_arg(self, 1, &u64_ty);
+                io_usize()
+            }
+            (H::TcpStream, "poll_ready") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u64_ty);
+                Ty::Result(Box::new(u32_ty), Box::new(Ty::IoError))
+            }
+            (H::TcpStream, "shutdown_write") if args.is_empty() => io_unit(),
+            (H::TcpStream, "close") if args.is_empty() => io_unit(),
+            (H::DbConn, "prepare") if args.len() == 1 => {
+                check_arg(self, 0, &Ty::Str);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::DbStmt)), Box::new(Ty::DbError))
+            }
+            (H::DbConn, "begin_tx") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::DbTx)), Box::new(Ty::DbError))
+            }
+            (H::DbConn, "set_busy_deadline") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                db_unit()
+            }
+            (H::DbConn, "schema_version") if args.is_empty() => {
+                Ty::Result(Box::new(u64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbConn, "last_error_detail") if args.is_empty() => Ty::String,
+            (H::DbConn, "close") if args.is_empty() => db_unit(),
+            (H::DbStmt, "bind_i64") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &i64_ty);
+                db_unit()
+            }
+            (H::DbStmt, "bind_f64") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &f64_ty);
+                db_unit()
+            }
+            (H::DbStmt, "bind_text") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &Ty::Str);
+                db_unit()
+            }
+            (H::DbStmt, "bind_blob") if args.len() == 2 => {
+                check_arg(self, 0, &i32_ty);
+                check_arg(self, 1, &byte_slice);
+                db_unit()
+            }
+            (H::DbStmt, "bind_null") if args.len() == 1 => {
+                check_arg(self, 0, &i32_ty);
+                db_unit()
+            }
+            (H::DbStmt, "query") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::DbRows)), Box::new(Ty::DbError))
+            }
+            (H::DbStmt, "exec") if args.len() == 1 => {
+                check_arg(self, 0, &u64_ty);
+                Ty::Result(Box::new(u64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbStmt, "finalize") if args.is_empty() => db_unit(),
+            (H::DbTx, "commit") if args.is_empty() => db_unit(),
+            (H::DbTx, "rollback") if args.is_empty() => db_unit(),
+            (H::DbRows, "col_count") if args.is_empty() => u32_ty,
+            (H::DbRows, "row_count") if args.is_empty() => u32_ty,
+            (H::DbRows, "col_name") if args.len() == 1 => {
+                check_arg(self, 0, &u32_ty);
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "cell_type") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(u32_ty), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "cell_i64") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(i64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "cell_f64") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(f64_ty), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "cell_bytes") if args.len() == 2 => {
+                check_arg(self, 0, &u32_ty);
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))), Box::new(Ty::DbError))
+            }
+            (H::DbRows, "free") if args.is_empty() => db_unit(),
+            (H::HttpReq, "method" | "path") if args.is_empty() => Ty::String,
+            (H::HttpReq, "header") if args.len() == 1 => {
+                check_arg(self, 0, &Ty::Str);
+                Ty::Option(Box::new(Ty::String))
+            }
+            (H::HttpReq, "body") if args.is_empty() => Ty::VecList(Box::new(Ty::Int(IntTy::U8))),
+            (H::HttpReq, "content_length" | "consumed" | "body_offset") if args.is_empty() => u64_ty,
+            (H::HttpReq, "keep_alive" | "chunked") if args.is_empty() => Ty::Bool,
+            (H::HttpReq, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::WsSession, "close_frame") if args.len() == 1 => {
+                check_arg(self, 0, &u32_ty);
+                Ty::Result(Box::new(Ty::VecList(Box::new(Ty::Int(IntTy::U8)))), Box::new(i32_ty))
+            }
+            (H::WsSession, "close") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::WsFrame, "fin") if args.is_empty() => Ty::Bool,
+            (H::WsFrame, "opcode" | "close_code") if args.is_empty() => u32_ty,
+            (H::WsFrame, "consumed") if args.is_empty() => u64_ty,
+            (H::WsFrame, "payload") if args.is_empty() => Ty::VecList(Box::new(Ty::Int(IntTy::U8))),
+            (H::WsFrame, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::TlsServerCtx, "rotate") if args.len() == 2 => {
+                check_arg(self, 0, &Ty::Str);
+                check_arg(self, 1, &Ty::Str);
+                Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty))
+            }
+            (H::TlsServerCtx, "epoch") if args.is_empty() => u64_ty,
+            (H::TlsServerCtx, "accept") if args.len() == 2 => {
+                check_arg(self, 0, &Ty::BuiltinHandle(H::TcpStream));
+                if let Some(a) = args.first() {
+                    self.mark_moved_if_non_copy(&a.value, &Ty::BuiltinHandle(H::TcpStream));
+                }
+                check_arg(self, 1, &u32_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::TlsStream)), Box::new(i32_ty))
+            }
+            (H::TlsServerCtx, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::TlsClientCtx, "connect") if args.len() == 3 => {
+                check_arg(self, 0, &Ty::BuiltinHandle(H::TcpStream));
+                if let Some(a) = args.first() {
+                    self.mark_moved_if_non_copy(&a.value, &Ty::BuiltinHandle(H::TcpStream));
+                }
+                check_arg(self, 1, &Ty::Str);
+                check_arg(self, 2, &u32_ty);
+                Ty::Result(Box::new(Ty::BuiltinHandle(H::TlsStream)), Box::new(i32_ty))
+            }
+            (H::TlsClientCtx, "free") if args.is_empty() => Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty)),
+            (H::TlsStream, "read") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                Ty::Result(Box::new(Ty::Int(IntTy::Usize)), Box::new(i32_ty))
+            }
+            (H::TlsStream, "write") if args.len() == 1 => {
+                check_arg(self, 0, &byte_slice);
+                Ty::Result(Box::new(Ty::Int(IntTy::Usize)), Box::new(i32_ty))
+            }
+            (H::TlsStream, "shutdown" | "close") if args.is_empty() => {
+                Ty::Result(Box::new(Ty::Unit), Box::new(i32_ty))
+            }
+            (H::TlsStream, "version") if args.is_empty() => u32_ty,
+            (H::TlsStream, "alpn") if args.is_empty() => Ty::String,
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "unknown method `{method}` (or wrong argument count {}) on handle `{}`",
+                        args.len(),
+                        hk.name()
+                    ))
+                    .with_code("E0310")
+                    .with_primary(call_span, "unsupported handle operation"),
+                );
+                return Ty::Error;
+            }
+        };
+        if hk.is_consuming_method(method) {
+            self.mark_moved_if_non_copy(base, &Ty::BuiltinHandle(hk));
+        }
+        ret
     }
 
     fn emit_unknown_cap_op(
@@ -6930,17 +7603,30 @@ impl<'a> Checker<'a> {
     }
 
     fn require_callee_caps(&mut self, def_id: DefId, declared: &[String], span: Span) {
-        self.require_capabilities(&self.callee_caps(def_id, declared), span);
+        self.require_call_caps(&self.callee_caps(def_id, declared), span, Some(def_id));
     }
 
     fn require_capabilities(&mut self, required: &[String], span: Span) {
+        self.require_call_caps(required, span, None);
+    }
+
+    fn require_call_caps(&mut self, required: &[String], span: Span, callee: Option<DefId>) {
         for cap in required {
             if !self.active_caps.contains(cap) {
                 if !self.in_step {
                     if let Some(fid) = self.current_fn_id {
                         if let Some(f) = self.hir.fns.get(&fid) {
                             if f.vis.is_pub() || f.attrs.export.is_some() {
-                                self.diagnostics.push(t11::missing_pub_cap_diagnostic(f, cap, span));
+                                let mut diag = t11::missing_pub_cap_diagnostic(f, cap, span);
+                                if let Some(path) = callee.and_then(|id| {
+                                    t11::requirement_path(self.hir, id, cap)
+                                }) {
+                                    diag = diag.with_help(format!(
+                                        "capability path for `{cap}` from the public boundary is {} -> {path}",
+                                        f.name
+                                    ));
+                                }
+                                self.diagnostics.push(diag);
                                 continue;
                             }
                         }
@@ -9251,7 +9937,15 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Clock",
-        methods: &["delta_secs", "now_ns", "unix_ms", "sleep_until_ns", "poll_ready_timers"],
+        methods: &[
+            "delta_secs",
+            "now_ns",
+            "unix_ms",
+            "sleep_until_ns",
+            "poll_ready_timers",
+            "deadline_after_ns",
+            "is_expired",
+        ],
         provider_ctors: &["Fixed"],
         provider_values: &[],
         runtime_active: true,
@@ -9279,16 +9973,66 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
     },
     BuiltinCapSpec {
         name: "Fs",
-        methods: &[],
+        methods: &["open", "stat", "rename", "sync_dir", "remove", "mkdir_all", "read_dir",
+            "read_bytes", "write_atomic", "exists", "mkdir_p"],
         provider_ctors: &["Memory"],
         provider_values: &["Memory"],
         runtime_active: true,
     },
     BuiltinCapSpec {
         name: "Net",
-        methods: &[],
+        methods: &["tcp_listen", "tcp_connect"],
         provider_ctors: &["Mock"],
         provider_values: &["Mock"],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Db",
+        methods: &["open", "canon_json", "barrier"],
+        provider_ctors: &["Memory", "Sqlite"],
+        provider_values: &["Memory"],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Console",
+        methods: &["eprintln"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Stdio",
+        methods: &["read_bytes", "write_bytes", "flush"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Process",
+        methods: &["arg_count", "arg", "env", "current_dir", "install_shutdown_signals", "shutdown_requested", "stdin_readline", "exit"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Http",
+        methods: &["parse_request", "encode_response"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Ws",
+        methods: &["accept_key", "server_upgrade", "verify_client_upgrade", "encode_frame", "decode_frame", "session_open"],
+        provider_ctors: &[],
+        provider_values: &[],
+        runtime_active: true,
+    },
+    BuiltinCapSpec {
+        name: "Tls",
+        methods: &["server_ctx", "client_ctx"],
+        provider_ctors: &[],
+        provider_values: &[],
         runtime_active: true,
     },
     BuiltinCapSpec {

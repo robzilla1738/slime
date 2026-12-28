@@ -22,7 +22,8 @@ fn contains_secret_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>)
         Ty::Secret(_) => true,
         Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
         | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t)
-        | Ty::Shared(t) | Ty::Chan(t) | Ty::Lock(t) => contains_secret_inner(hir, t, visited),
+        | Ty::Shared(t) | Ty::Chan(t) | Ty::Lock(t)
+        | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => contains_secret_inner(hir, t, visited),
         Ty::Result(a, b) | Ty::Map(a, b) => {
             contains_secret_inner(hir, a, visited) || contains_secret_inner(hir, b, visited)
         }
@@ -223,20 +224,21 @@ impl Checker<'_> {
         );
     }
 
-    /// Emits `E0332` if `ty` is or contains a redacted `Secret<T>` passed to output/formatting.
-    pub(super) fn reject_secret_output(&mut self, ty: &Ty, span: Span) {
-        let z = self.tctx.zonk(ty, true);
-        if contains_secret(self.hir, &z) {
+    /// Reports `E0332` if the resolved output type contains a redacted `Secret<T>`.
+    pub(super) fn reject_secret_output(&mut self, ty: &Ty, span: Span) -> bool {
+        if contains_secret(self.hir, ty) {
             self.diagnostics.push(
                 Diagnostic::error(format!(
                     "cannot print, log, or interpolate `Secret` value of type `{}`",
-                    z.display(self.hir)
+                    ty.display(self.hir)
                 ))
                 .with_code("E0332")
                 .with_primary(span, "redacted secret cannot enter formatted output or logs")
                 .with_help("call `.expose_secret()` explicitly only at the intended secret boundary"),
             );
+            return true;
         }
+        false
     }
 
     /// Checks `embed("relative/path")` (`T21`), rejecting absolute or escaping paths with `E0333`.
@@ -390,6 +392,10 @@ impl Checker<'_> {
             | Ty::Shared(t)
             | Ty::Secret(t)
             | Ty::Chan(t)
+            | Ty::RecvState(t)
+            | Ty::SendOwnedResult(t)
+            | Ty::RecvWaitResult(t)
+            | Ty::SendWaitResult(t)
             | Ty::Lock(t) => self.check_ptr_ty_trusted(t, span),
             Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
                 self.check_ptr_ty_trusted(a, span);

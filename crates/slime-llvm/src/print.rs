@@ -20,6 +20,7 @@ pub(super) struct PrintUsage {
     pub unsigned: bool,
     pub f32_val: bool,
     pub f64_val: bool,
+    pub eprintln: bool,
 }
 
 impl PrintUsage {
@@ -28,8 +29,8 @@ impl PrintUsage {
         for f in &m.functions {
             for b in &f.blocks {
                 for s in &b.stmts {
-                    if let Statement::Print { format, .. } = s {
-                        match format {
+                    match s {
+                        Statement::Print { format, .. } => match format {
                             PrintFormat::Empty => u.empty = true,
                             PrintFormat::Str => u.str_val = true,
                             PrintFormat::String => u.string_val = true,
@@ -38,7 +39,13 @@ impl PrintUsage {
                             PrintFormat::Unsigned => u.unsigned = true,
                             PrintFormat::F32 => u.f32_val = true,
                             PrintFormat::F64 => u.f64_val = true,
+                        },
+                        Statement::CapabilityCall { cap, method, .. }
+                            if cap == "Console" && method == "eprintln" =>
+                        {
+                            u.eprintln = true;
                         }
+                        _ => {}
                     }
                 }
             }
@@ -59,7 +66,7 @@ impl PrintUsage {
 }
 
 pub(super) fn emit_helpers(out: &mut String, usage: PrintUsage, target: Target) {
-    if !usage.any() {
+    if !usage.any() && !usage.eprintln {
         return;
     }
     let need_u64 = usage.unsigned || usage.signed || usage.f32_val || usage.f64_val;
@@ -69,6 +76,36 @@ pub(super) fn emit_helpers(out: &mut String, usage: PrintUsage, target: Target) 
     let _ = writeln!(out, "@.slime.p.nl = private unnamed_addr constant [1 x i8] c\"\\0A\", align 1");
     if target == Target::Native {
         let _ = writeln!(out, "declare i64 @write(i32, ptr, i64)");
+        if usage.eprintln {
+            let _ = writeln!(
+                out,
+                r#"
+define internal void @__slime_eprintln_raw(ptr %buf, i64 %len) nounwind #0 {{
+entry:
+  br label %loop
+loop:
+  %off = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %rem = sub i64 %len, %off
+  %more = icmp sgt i64 %rem, 0
+  br i1 %more, label %step, label %nl
+step:
+  %p = getelementptr i8, ptr %buf, i64 %off
+  %n = call i64 @write(i32 2, ptr %p, i64 %rem)
+  %ok = icmp sgt i64 %n, 0
+  br i1 %ok, label %cont, label %nl
+cont:
+  %next = add i64 %off, %n
+  br label %loop
+nl:
+  %n2 = call i64 @write(i32 2, ptr @.slime.p.nl, i64 1)
+  ret void
+}}
+"#
+            );
+        }
+        if !usage.any() {
+            return;
+        }
         let _ = writeln!(
             out,
             r#"
@@ -94,6 +131,9 @@ done:
 "#
         );
     } else {
+        if !usage.any() {
+            return;
+        }
         let _ = writeln!(
             out,
             "declare void @__slime_print_str(ptr, i32) \"wasm-import-module\"=\"env\" \"wasm-import-name\"=\"__slime_print_str\""

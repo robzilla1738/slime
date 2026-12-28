@@ -45,6 +45,12 @@ int main(void) {
 #ifdef SLIME_USE_OPENSSL
     assert(slime_tls_native_backend() == SLIME_TLS_BACKEND_OPENSSL);
     assert(slime_tls_openssl_loopback_https_test() == SLIME_TLS_OK);
+    /* Verification cannot be disabled: NULL CA + use_system_roots=false MUST fail. */
+    slime_tls_client_ctx_t *no_trust = NULL;
+    assert(slime_tls_client_ctx_create(NULL, false, 0x0304U, "http/1.1", &no_trust) == SLIME_TLS_ERR_INVAL);
+    assert(no_trust == NULL);
+    /* TLS 1.1 rejected on client & server. */
+    assert(slime_tls_client_ctx_create(NULL, true, 0x0302U, "http/1.1", &no_trust) == SLIME_TLS_ERR_INVAL);
 #else
     assert(slime_tls_openssl_loopback_https_test() == SLIME_TLS_ERR_UNSUPPORTED);
 #endif

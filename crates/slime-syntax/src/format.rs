@@ -15,8 +15,9 @@ use crate::ast::{
     TypeAliasItem, TypeExpr, TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility,
     WhereClause, WherePredicate,
 };
-use crate::{parse_with_edition, Edition};
-use slime_diagnostics::{Diagnostic, FileId};
+use crate::token::{Token, TokenKind, Trivia, TriviaKind};
+use crate::{lex, parse_with_edition, Edition};
+use slime_diagnostics::{Diagnostic, FileId, Span};
 
 /// Formats a parsed [`Module`] into canonical Slime source text.
 pub fn format_module(module: &Module) -> String {
@@ -36,13 +37,84 @@ pub fn format_source_with_edition(source: &str, edition: Edition) -> Result<Stri
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
     }
-    Ok(format_module(&parsed.module))
+    let mut f = Formatter::new(edition);
+    f.comment_offsets = parsed.tokens.iter()
+        .flat_map(|t| &t.leading_trivia)
+        .filter(|t| ordinary_comment(t))
+        .map(|t| t.span.start)
+        .collect();
+    f.fmt_module(&parsed.module);
+    if f.comment_offsets.is_empty() {
+        return Ok(f.out);
+    }
+    // Doc comments are already part of the AST. Ordinary comments live only
+    // on the lexer tokens. Never discard them if a spelling cannot be aligned.
+    Ok(restore_comments(source, &parsed.tokens, &f.out).unwrap_or_else(|| source.to_owned()))
+}
+
+fn ordinary_comment(t: &Trivia) -> bool {
+    matches!(t.kind, TriviaKind::LineComment | TriviaKind::BlockComment)
+}
+
+fn restore_comments(source: &str, tokens: &[Token], formatted: &str) -> Option<String> {
+    // Commas, semicolons and redundant grouping may change during printing.
+    // Match the remaining tokens in order, retaining trailing vs leading comments.
+    let optional = |k: &TokenKind| matches!(k,
+        TokenKind::Comma | TokenKind::Semi | TokenKind::LParen | TokenKind::RParen);
+    let printed = lex(FileId(0), formatted).tokens;
+    let mut result = String::with_capacity(formatted.len());
+    let (mut cursor, mut next, mut last_end) = (0, 0, 0);
+    for token in tokens {
+        let kind = &token.kind;
+        if !optional(kind) {
+            while optional(&printed.get(next)?.kind) {
+                next += 1;
+            }
+            if std::mem::discriminant(&printed.get(next)?.kind) != std::mem::discriminant(kind) {
+                return None;
+            }
+        }
+        let anchor = printed.get(next)?;
+        let to = anchor.span.start as usize;
+        let from = next.checked_sub(1).map_or(0, |i| printed[i].span.end as usize);
+        for comment in token.leading_trivia.iter().filter(|t| ordinary_comment(t)) {
+            let indent = formatted[..to].rsplit('\n').next()?.chars().take_while(|c| *c == ' ').count();
+            let trailing = last_end > 0 && !source[last_end..comment.span.start as usize].contains('\n');
+            let inline = comment.kind == TriviaKind::BlockComment
+                && !source[comment.span.end as usize..token.span.start as usize].contains('\n');
+            let at = if trailing { from } else { to };
+            result.push_str(formatted.get(cursor..at)?);
+            cursor = at;
+            if trailing {
+                result.push(' ');
+            } else if from == to && result.ends_with('{') {
+                // An empty block prints as {}. Leave room for its only comment.
+                result.push('\n');
+                result.push_str(&" ".repeat(indent + 4));
+            }
+            result.push_str(&comment.text);
+            if inline {
+                if !trailing || from == to { result.push(' '); }
+            } else if !trailing || !formatted[from..to].contains('\n') {
+                result.push('\n');
+                if to < formatted.len() { result.push_str(&" ".repeat(indent)); }
+            }
+            last_end = comment.span.end as usize;
+        }
+        if !optional(kind) || kind == &anchor.kind {
+            next += 1;
+        }
+        last_end = token.span.end as usize;
+    }
+    result.push_str(&formatted[cursor..]);
+    Some(result)
 }
 
 struct Formatter {
     edition: Edition,
     out: String,
     indent: usize,
+    comment_offsets: Vec<u32>,
 }
 
 impl Formatter {
@@ -51,6 +123,7 @@ impl Formatter {
             edition,
             out: String::new(),
             indent: 0,
+            comment_offsets: Vec::new(),
         }
     }
 
@@ -135,7 +208,7 @@ impl Formatter {
         self.fmt_vis(item.vis);
         match &item.kind {
             ItemKind::Mod(m) => self.fmt_mod(m),
-            ItemKind::Use(u) => self.fmt_use(u),
+            ItemKind::Use(u) => self.fmt_use(u, item.span),
             ItemKind::Fn(f) => self.fmt_fn(f),
             ItemKind::Struct(s) => self.fmt_struct(s),
             ItemKind::Enum(e) => self.fmt_enum(e),
@@ -169,12 +242,12 @@ impl Formatter {
         }
     }
 
-    fn fmt_use(&mut self, u: &UseItem) {
+    fn fmt_use(&mut self, u: &UseItem, span: Span) {
         self.out.push_str("use ");
         self.fmt_path(&u.path);
         if let Some(suffix) = &u.suffix {
             self.out.push('.');
-            self.fmt_use_suffix(suffix);
+            self.fmt_use_suffix(suffix, span);
         } else if let Some(alias) = &u.alias {
             self.out.push_str(" as ");
             self.out.push_str(&alias.name);
@@ -182,20 +255,55 @@ impl Formatter {
         self.out.push('\n');
     }
 
-    fn fmt_use_suffix(&mut self, suffix: &UseSuffix) {
+    fn fmt_use_suffix(&mut self, suffix: &UseSuffix, span: Span) {
         match suffix {
             UseSuffix::Glob(_) => self.out.push('*'),
             UseSuffix::Group(trees) => {
-                self.out.push('{');
-                for (i, tree) in trees.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.fmt_use_tree(tree);
-                }
-                self.out.push('}');
+                self.fmt_braced_list(trees.len(), false, span, |f, i| f.fmt_use_tree(&trees[i]));
             }
         }
+    }
+
+    // Render each element once, including nested lists. Keep its final
+    // indentation if any element spans lines or the compact form is too wide.
+    fn fmt_braced_list(&mut self, count: usize, padded: bool, span: Span, mut item: impl FnMut(&mut Self, usize)) {
+        const WIDTH: usize = 100;
+        self.out.push('{');
+        if count == 0 {
+            self.out.push('}');
+            return;
+        }
+        let start = self.out.len();
+        let column = self.out.rsplit('\n').next().unwrap_or_default().chars().count();
+        let mut width = column + 1 + 2 * usize::from(padded);
+        self.indent += 1;
+        for i in 0..count {
+            self.out.push('\n');
+            self.write_indent();
+            let begin = self.out.len();
+            item(self, i);
+            let text = &self.out[begin..];
+            if text.contains('\n') {
+                width = WIDTH + 1;
+            } else if width <= WIDTH {
+                width += text.chars().count() + 2 * usize::from(i > 0);
+            }
+            self.out.push(',');
+        }
+        self.indent -= 1;
+        let i = self.comment_offsets.partition_point(|&start| start < span.start);
+        if width <= WIDTH && !self.comment_offsets.get(i).is_some_and(|&start| start < span.end) {
+            let compact = self.out[start..].lines().skip(1)
+                .map(|s| s.strip_suffix(',').unwrap_or(s).trim_start()).collect::<Vec<_>>().join(", ");
+            self.out.truncate(start);
+            if padded { self.out.push(' '); }
+            self.out.push_str(&compact);
+            if padded { self.out.push(' '); }
+        } else {
+            self.out.push('\n');
+            self.write_indent();
+        }
+        self.out.push('}');
     }
 
     fn fmt_use_tree(&mut self, tree: &UseTree) {
@@ -207,7 +315,7 @@ impl Formatter {
         }
         if let Some(suffix) = &tree.suffix {
             self.out.push('.');
-            self.fmt_use_suffix(suffix);
+            self.fmt_use_suffix(suffix, tree.span);
         } else if let Some(alias) = &tree.alias {
             self.out.push_str(" as ");
             self.out.push_str(&alias.name);
@@ -934,29 +1042,19 @@ impl Formatter {
             }
             ExprKind::StructLit { path, fields, rest } => {
                 self.fmt_path(path);
-                if fields.is_empty() && rest.is_none() {
-                    self.out.push_str(" {}");
-                } else {
-                    self.out.push_str(" { ");
-                    for (i, f) in fields.iter().enumerate() {
-                        if i > 0 {
-                            self.out.push_str(", ");
+                self.out.push(' ');
+                self.fmt_braced_list(fields.len() + usize::from(rest.is_some()), true, expr.span, |f, i| {
+                    if let Some(field) = fields.get(i) {
+                        f.out.push_str(&field.name.name);
+                        if let Some(val) = &field.value {
+                            f.out.push_str(": ");
+                            f.fmt_expr(val, ExprCtx::Normal);
                         }
-                        self.out.push_str(&f.name.name);
-                        if let Some(val) = &f.value {
-                            self.out.push_str(": ");
-                            self.fmt_expr(val, ExprCtx::Normal);
-                        }
+                    } else if let Some(r) = rest {
+                        f.out.push_str("..");
+                        f.fmt_expr(r, ExprCtx::Normal);
                     }
-                    if let Some(r) = rest {
-                        if !fields.is_empty() {
-                            self.out.push_str(", ");
-                        }
-                        self.out.push_str("..");
-                        self.fmt_expr(r, ExprCtx::Normal);
-                    }
-                    self.out.push_str(" }");
-                }
+                });
             }
             ExprKind::Unary { op, expr: inner } => {
                 self.out.push_str(op.as_str());
@@ -971,7 +1069,8 @@ impl Formatter {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let (l_bp, r_bp) = op.binding_power();
-                self.fmt_child_bp(lhs, l_bp, ctx, false);
+                // Equal-precedence comparisons need parentheses on both sides.
+                self.fmt_child_bp(lhs, l_bp, ctx, op.is_comparison());
                 let _ = write!(self.out, " {} ", op.as_str());
                 self.fmt_child_bp(rhs, r_bp, ctx, true);
             }
@@ -1256,9 +1355,9 @@ impl Formatter {
         }
     }
 
-    fn fmt_child_bp(&mut self, child: &Expr, parent_bp: u8, ctx: ExprCtx, is_rhs: bool) {
+    fn fmt_child_bp(&mut self, child: &Expr, parent_bp: u8, ctx: ExprCtx, wrap_equal: bool) {
         let child_prec = expr_prec(child);
-        let need_paren = if is_rhs {
+        let need_paren = if wrap_equal {
             child_prec <= parent_bp
         } else {
             child_prec < parent_bp

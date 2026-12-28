@@ -44,12 +44,32 @@ function verify(file) {
   assert.equal(Number(archiveBytes), host.archive_bytes, "archive size differs");
   assert(host.archive_bytes > 0 && host.archive_bytes < 15 * 1024 ** 2, "archive size budget");
 
-  for (const expected of ["iso add", "particle step"]) {
-    match(new RegExp(`^test ${expected} \\.\\.\\. ok \\(\\d+(?:\\.\\d+)? ms\\)$`));
+  const installedTests = ["iso add", "particle step"];
+  if (version === "0.0.8") installedTests.push("full point excluded and ties prefer lower IDs");
+  const summaries = installedTests.map(name => {
+    const {index} = match(new RegExp(`^test ${name} \\.\\.\\. ok \\(\\d+(?:\\.\\d+)? ms\\)$`));
+    assert.match(lines[index + 1], /^test result: 1 passed; 0 failed \(\d+(?:\.\d+)? ms\)$/, name);
+    return index + 1;
+  });
+  assert.deepEqual(lines.flatMap((line, i) => line.startsWith("test result: 1 passed;") ? [i] : []),
+    summaries, "extracted toolchain test order and counts");
+  if (version === "0.0.8") {
+    const files = [
+      "manifest.json", "wgsl", "wasm", "compute.mjs", "compute.d.mts",
+      "compute.auto.mjs", "compute.auto.d.mts", "compute.workers.mjs",
+      "compute.workers.d.mts", "compute.worker.mjs", "wasm.sym",
+    ].map(suffix => "  dist/particles." + suffix);
+    const {index} = match(/^Built 11 artifact\(s\) \(release\):$/);
+    assert.deepEqual(lines.slice(index + 1, index + 1 + files.length).sort(), files.sort(),
+      "incomplete installed compute artifacts");
+    assert.equal(lines.filter(line => line.startsWith("  dist/particles.")).length, files.length);
+    match(/^ISOLATED_DISPATCH: PASS$/);
+    match(/^broken: fail — durable mismatch at points\.7\.version after reserve:/);
+    match(/^snapshot used 32 handle opens \(limit 30\)$/);
+    match(/^fixed used 30 handle opens \(limit 30\)$/);
+  } else {
+    match(/^Built 6 artifact\(s\) \(release\):$/);
   }
-  assert.equal(lines.filter(line => line.startsWith("test result: 1 passed; 0 failed (")).length, 2,
-    "extracted package and particle tests");
-  match(/^Built 6 artifact\(s\) \(release\):$/);
   match(/^  dist\/particles\.compute\.mjs$/);
   match(/^Artifact: dist\/particles\.wasm \(wasm\)$/);
   const asset = record("raw_bytes");
@@ -114,16 +134,24 @@ function verify(file) {
     assert(Number.isSafeInteger(total) && passed > 0 && total === passed + skipped, "CLAP validator test counts");
     validator = {total, passed, skipped};
   }
-  const audio = match(/^running 2 tests$/).index;
+  const audioCount = version === "0.0.8" ? 4 : 2;
+  const audio = match(new RegExp("^running " + audioCount + " tests$")).index;
   const denied = match(/^test rejects_non_no_alloc_audio_entrypoints \.\.\. ok$/).index;
-  const audioResult = match(/^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [\d.]+s$/).index;
+  const audioResult = match(/^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [\d.]+s$/);
+  assert.equal(Number(audioResult.captures[1]), audioCount);
+  if (audioCount === 4) {
+    const startup = match(/^test chrome_failure_reports_only_the_bounded_stderr_tail \.\.\. ok$/).index;
+    assert(audio < startup && startup < chrome.index);
+    const preconnect = match(/^test speculative_audio_connection_can_serve_a_later_module \.\.\. ok$/).index;
+    assert(denied < preconnect && preconnect < audioResult.index);
+  }
   assert(audio < chrome.index && lines[chrome.index + 1 + clap.length] === "ok"
-    && chrome.index < denied && denied < audioResult && audioResult < preview, "audio host-test sequence");
+    && chrome.index < denied && denied < audioResult.index && audioResult.index < preview, "audio host-test sequence");
 
   return {
     shared: {version, asset, editions, replay, w7: {...w7, public_pin_sha256}, plan_cases: plan.length},
     host: {...host, cache: {projects, slots, evicted}, chrome: {blocks, commands, max_error: maxError},
-      audio_tests: 2, clap_c_host: true, clap_validator: validator},
+      audio_tests: audioCount, clap_c_host: true, clap_validator: validator},
   };
 }
 

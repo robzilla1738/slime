@@ -1,0 +1,54 @@
+{
+  "endpoints_logs_grants": {
+    "metrics": {
+      "accepted": 8,
+      "rejected": 0,
+      "abandoned": 0,
+      "committed": 1,
+      "retried": 1,
+      "recovered": 0
+    },
+    "log_events": [
+      "committed",
+      "listening",
+      "retried",
+      "shutdown"
+    ]
+  },
+  "shutdown_under_saturation": {
+    "sigterm_exit": 0,
+    "committed_unique": 1,
+    "total_201": 1
+  },
+  "recording_overhead": {
+    "rounds": 15,
+    "default_commit_p50_ms": 0.495,
+    "default_commit_p95_ms": 10.268,
+    "default_retry_p50_ms": 0.376,
+    "record_commit_p50_ms": 0.793,
+    "record_commit_p95_ms": 9.96,
+    "record_retry_p50_ms": 0.552,
+    "default_total_ms": 457.226,
+    "record_total_ms": 542.293,
+    "relative_total_overhead_pct": 18.61,
+    "relative_commit_p50_overhead_pct": 60.2,
+    "target_le_10pct_ok": false
+  },
+  "tls_interop_and_latency": {
+    "curl_verified": true,
+    "openssl_s_client_verified": true,
+    "python_ssl_valid_ca_verified": true,
+    "python_ssl_untrusted_ca_rejected": true,
+    "python_ssl_wrong_hostname_rejected": true,
+    "tls_retry_100": {
+      "p50_ms": 1.118,
+      "p95_ms": 1.398,
+      "p99_ms": 1.536
+    },
+    "loopback_retry_100": {
+      "p50_ms": 0.274,
+      "p95_ms": 0.356,
+      "p99_ms": 0.382
+    }
+  }
+}

@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 
+#[path = "aliases.rs"]
+mod aliases;
+
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_syntax::ast::{
     Attribute, BinaryOp, Block, EnumVariantKind, Expr, ExprKind, FnItem, GenericArg, GenericParam, Item,
@@ -419,7 +422,7 @@ pub fn relower_module(
             for item in &module.items[first..new_end] {
                 if let ItemKind::Test(t) = &item.kind {
                     let new_id = DefId(defs.len() as u32);
-                    let attrs = validate_attrs(&item.attrs, false, &mut diag_tmp);
+                    let attrs = crate::attrs::validate_test_attrs(&item.attrs, &mut diag_tmp);
                     if !diag_tmp.is_empty() {
                         return Err(RelowerFallback);
                     }
@@ -491,10 +494,10 @@ pub fn relower_module(
         traits: HashMap::new(),
         impls: Vec::new(),
         capabilities: HashMap::new(),
-        type_aliases: HashMap::new(),
+        type_aliases: std::mem::take(&mut hir.type_aliases),
         consts: HashMap::new(),
         tests: Vec::new(),
-        inherent_methods: HashMap::new(),
+        inherent_methods: std::mem::take(&mut hir.inherent_methods),
         trait_impl_methods: HashMap::new(),
         all_trait_impl_methods: HashMap::new(),
         trait_impls_by_pair: HashMap::new(),
@@ -557,7 +560,7 @@ pub fn relower_module(
             ItemKind::Test(t) => {
                 let def_id = test_def_ids[test_cursor];
                 test_cursor += 1;
-                let attrs = validate_attrs(&item.attrs, false, &mut ctx.diagnostics);
+                let attrs = crate::attrs::validate_test_attrs(&item.attrs, &mut ctx.diagnostics);
                 if same_bindings {
                     new_test_meta.push((def_id, item.vis, attrs.clone(), item.span, hash_item(item)));
                 }
@@ -607,6 +610,8 @@ pub fn relower_module(
         return Err(RelowerFallback);
     }
     hir.has_secrets = ctx.has_secrets;
+    hir.type_aliases = ctx.type_aliases;
+    hir.inherent_methods = ctx.inherent_methods;
 
     if !ctx.array_const_params.is_empty()
         || !ctx.array_const_exprs.is_empty()
@@ -1172,6 +1177,7 @@ impl<'a> LowerCtx<'a> {
 
     fn register_top_level(&mut self, module: &Module) {
         for item in &module.items {
+            if matches!(item.kind, ItemKind::Test(_)) { continue; }
             let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
             let hash = hash_item(item);
             match &item.kind {
@@ -1500,8 +1506,48 @@ impl<'a> LowerCtx<'a> {
     // Pass 2: Lower all declarations, impl blocks, and bodies
     // -------------------------------------------------------------------------
 
+    // Resolve alias targets before any bodies or method owners, including
+    // forward references. Keep the HirItem in its original source order.
+    fn lower_aliases(&mut self, module: &Module) {
+        for item in &module.items {
+            let ItemKind::TypeAlias(t) = &item.kind else { continue };
+            let Some(&def_id) = self.symbols.get(&t.name.name) else { continue };
+            let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
+            apply_where_clause(&mut generics, t.where_clause.as_ref());
+            self.type_param_scopes.push(tp_map);
+            let target = t.ty.as_ref().map(|ty| self.lower_type(ty));
+            self.type_param_scopes.pop();
+            self.type_aliases.insert(
+                def_id,
+                HirTypeAlias {
+                    def_id,
+                    name: t.name.name.clone(),
+                    generics,
+                    target,
+                    namespace_parent: None,
+                    span: item.span,
+                },
+            );
+        }
+        if !self.type_aliases.is_empty() {
+            aliases::validate(&mut self.type_aliases, &mut self.diagnostics);
+        }
+    }
+
+    // An alias names its own static namespace. Receivers and trait impls
+    // still belong to the canonical type because values have no alias identity.
+    fn method_owner(&self, declared: DefId, trait_id: Option<DefId>, f: &FnItem) -> DefId {
+        if trait_id.is_some() || f.params.first().is_some_and(|p| p.is_self) {
+            self.constructor_def(declared)
+        } else {
+            declared
+        }
+    }
+
     fn lower_all(&mut self, module: &Module) {
+        self.lower_aliases(module);
         // Pre-pass: register method DefIds on impl blocks & traits so calls can forward-reference them.
+        let mut alias_members = HashMap::new();
         let mut impl_method_ids: Vec<(usize, Vec<DefId>)> = Vec::new();
         let mut trait_method_ids: HashMap<DefId, Vec<DefId>> = HashMap::new();
 
@@ -1528,13 +1574,17 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Impl(imp) => {
-                    let target_def = match &imp.target.kind {
-                        TypeKind::Path(p) => p
-                            .segments
-                            .first()
-                            .and_then(|s| self.lookup_def(s.span, &s.ident.name)),
+                    let declared = match &imp.target.kind {
+                        TypeKind::Path(p) => {
+                            let path: Vec<_> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
+                            match self.resolve_type_path(&path, p.span) {
+                                Resolution::Def(id) => Some(id),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     };
+                    let target_def = declared.map(|id| self.constructor_def(id));
                     let trait_id = imp.trait_ref.as_ref().and_then(|tr| match &tr.kind {
                         TypeKind::Path(p) => p
                             .segments
@@ -1560,7 +1610,15 @@ impl<'a> LowerCtx<'a> {
                                 ii.span,
                                 hash_item(ii),
                             );
-                            if let Some(tdef) = target_def {
+                            if let Some(owner) = declared {
+                                let tdef = self.method_owner(owner, trait_id, f);
+                                // Two declarations on the same alias conflict
+                                // even if only one takes a receiver.
+                                let prior = if trait_id.is_none() && self.type_aliases.contains_key(&owner) {
+                                    alias_members.insert((owner, f.name.name.clone()), mid)
+                                } else {
+                                    None
+                                };
                                 if let Some(tid) = trait_id {
                                     self.all_trait_impl_methods
                                         .entry((tdef, f.name.name.clone()))
@@ -1573,8 +1631,8 @@ impl<'a> LowerCtx<'a> {
                                     self.trait_impl_methods
                                         .entry((tdef, f.name.name.clone()))
                                         .or_insert((tid, mid));
-                                } else if let Some(&prev_mid) =
-                                    self.inherent_methods.get(&(tdef, f.name.name.clone()))
+                                } else if let Some(prev_mid) = prior.or_else(||
+                                    self.inherent_methods.get(&(tdef, f.name.name.clone())).copied())
                                 {
                                     let prev_span = self
                                         .defs
@@ -1753,13 +1811,14 @@ impl<'a> LowerCtx<'a> {
                     apply_where_clause(&mut impl_generics, imp.where_clause.as_ref());
                     self.type_param_scopes.push(tp_map);
                     let target = self.lower_type(&imp.target);
-                    let target_def = match &target.kind {
+                    let declared = match &target.kind {
                         HirTypeKind::Named {
                             res: Resolution::Def(d),
                             ..
                         } => Some(*d),
                         _ => None,
                     };
+                    let target_def = declared.map(|id| self.constructor_def(id));
                     let trait_id = imp.trait_ref.as_ref().and_then(|tr| {
                         let ht = self.lower_type(tr);
                         match ht.kind {
@@ -1770,7 +1829,7 @@ impl<'a> LowerCtx<'a> {
                             _ => None,
                         }
                     });
-                    self.self_type_stack.push(target_def);
+                    self.self_type_stack.push(declared);
 
                     let mids = impl_method_ids
                         .get(impl_cursor)
@@ -1789,7 +1848,7 @@ impl<'a> LowerCtx<'a> {
                                     f,
                                     ii.vis,
                                     mattrs,
-                                    target_def,
+                                    declared.map(|owner| self.method_owner(owner, trait_id, f)),
                                     trait_id,
                                     &impl_generics,
                                     ii.span,
@@ -1855,21 +1914,6 @@ impl<'a> LowerCtx<'a> {
                 }
                 ItemKind::TypeAlias(t) => {
                     if let Some(&def_id) = self.symbols.get(&t.name.name) {
-                        let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
-                        apply_where_clause(&mut generics, t.where_clause.as_ref());
-                        self.type_param_scopes.push(tp_map);
-                        let target = t.ty.as_ref().map(|ty| self.lower_type(ty));
-                        self.type_param_scopes.pop();
-                        self.type_aliases.insert(
-                            def_id,
-                            HirTypeAlias {
-                                def_id,
-                                name: t.name.name.clone(),
-                                generics,
-                                target,
-                                span: item.span,
-                            },
-                        );
                         self.items.push(HirItem::TypeAlias(def_id));
                     }
                 }
@@ -1900,7 +1944,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Test(t) => {
-                    let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+                    let attrs = crate::attrs::validate_test_attrs(&item.attrs, &mut self.diagnostics);
                     let def_id = self.alloc_def(
                         t.name.clone(),
                         DefKind::Test,
@@ -2559,6 +2603,55 @@ impl<'a> LowerCtx<'a> {
         self.symbols.get(self.names.symbol(span, name)?).copied()
     }
 
+    // Type positions retain aliases for generic substitution. Constructors,
+    // patterns and method owners need the identity of the nominal definition.
+    fn constructor_def(&self, id: DefId) -> DefId {
+        self.type_aliases.get(&id)
+            .and_then(aliases::direct_target)
+            .filter(|target| matches!(self.defs[target.0 as usize].kind, DefKind::Struct | DefKind::Enum))
+            .unwrap_or(id)
+    }
+
+    // Resolve an explicit alias qualifier before lowering its base to the
+    // canonical type. Calls without an override take the usual method path.
+    fn alias_static(&self, segments: &[String], span: Span) -> Option<DefId> {
+        if self.type_aliases.is_empty() || self.inherent_methods.is_empty() {
+            return None;
+        }
+        let (method, qualifier) = segments.split_last()?;
+        let mut id = match qualifier {
+            [name] if name == "Self" => self.self_type_stack.last().copied().flatten()?,
+            [name] if self.lookup_type_param(name).is_none() => self.lookup_def(span, name)?,
+            _ => *self.symbols.get(&self.names.qualified(span, qualifier)?)?,
+        };
+        while let Some(alias) = self.type_aliases.get(&id) {
+            if let Some(&mid) = self.inherent_methods.get(&(id, method.clone())) {
+                return Some(mid);
+            }
+            id = alias.namespace_parent?;
+        }
+        None
+    }
+
+    fn variant_path(&self, segments: &[String], span: Span) -> Option<Resolution> {
+        let (variant, owner) = segments.split_last()?;
+        let id = match owner {
+            [] => return None,
+            [name] => self.lookup_def(span, name)?,
+            _ => *self.symbols.get(&self.names.qualified(span, owner)?)?,
+        };
+        let id = self.constructor_def(id);
+        let (_, index) = self.enum_variant_ids.get(&(id, variant.clone()))?;
+        Some(Resolution::Variant(id, *index))
+    }
+
+    fn constructor_path(&self, segments: &[String], span: Span) -> Resolution {
+        match self.resolve_type_path(segments, span) {
+            Resolution::Def(id) => Resolution::Def(self.constructor_def(id)),
+            res => res,
+        }
+    }
+
     fn resolve_type_path(&self, segments: &[String], span: Span) -> Resolution {
         if segments.is_empty() {
             return Resolution::Error;
@@ -2572,9 +2665,22 @@ impl<'a> LowerCtx<'a> {
         if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
             return Resolution::Builtin(BuiltinSym::FmtError);
         }
+        if segments.len() == 2 {
+            if let Some(b) = match segments[0].as_str() {
+                "RecvState" => Some(BuiltinSym::RecvState),
+                "SendOwnedResult" => Some(BuiltinSym::SendOwnedResult),
+                "RecvWaitResult" => Some(BuiltinSym::RecvWaitResult),
+                "SendWaitResult" => Some(BuiltinSym::SendWaitResult),
+                "IoError" => Some(BuiltinSym::IoError),
+                "DbError" => Some(BuiltinSym::DbError),
+                _ => None,
+            } {
+                return Resolution::Builtin(b);
+            }
+        }
         if segments.len() == 1 {
             if first == "Self" {
-                return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
+                return Resolution::SelfType(self.self_type_stack.last().copied().flatten().map(|id| self.constructor_def(id)));
             }
             if let Some((idx, name)) = self.lookup_type_param(first) {
                 return Resolution::TypeParam(idx, name);
@@ -2585,13 +2691,9 @@ impl<'a> LowerCtx<'a> {
             if let Some(b) = BuiltinSym::from_name(first) {
                 return Resolution::Builtin(b);
             }
+        } else if let Some(variant) = self.variant_path(segments, span) {
+            return variant;
         } else if let Some(def_id) = self.lookup_def(span, first) {
-            if segments.len() == 2 {
-                if let Some(&(_, vidx)) = self.enum_variant_ids.get(&(def_id, segments[1].clone()))
-                {
-                    return Resolution::Variant(def_id, vidx);
-                }
-            }
             return Resolution::Def(def_id);
         }
         Resolution::Error
@@ -2604,11 +2706,24 @@ impl<'a> LowerCtx<'a> {
         let first = &segments[0];
         if let Some(name) = self.names.qualified(span, segments) {
             if let Some(&id) = self.symbols.get(&name) {
-                return Resolution::Def(id);
+                return Resolution::Def(self.constructor_def(id));
             }
         }
         if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
             return Resolution::Builtin(BuiltinSym::FmtError);
+        }
+        if segments.len() == 2 {
+            if let Some(b) = match segments[0].as_str() {
+                "RecvState" => Some(BuiltinSym::RecvState),
+                "SendOwnedResult" => Some(BuiltinSym::SendOwnedResult),
+                "RecvWaitResult" => Some(BuiltinSym::RecvWaitResult),
+                "SendWaitResult" => Some(BuiltinSym::SendWaitResult),
+                "IoError" => Some(BuiltinSym::IoError),
+                "DbError" => Some(BuiltinSym::DbError),
+                _ => None,
+            } {
+                return Resolution::Builtin(b);
+            }
         }
         if segments.len() == 1 {
             if let Some((depth, res)) = self.lexical(first) {
@@ -2623,25 +2738,21 @@ impl<'a> LowerCtx<'a> {
                 return res;
             }
             if first == "Self" {
-                return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
+                return Resolution::SelfType(self.self_type_stack.last().copied().flatten().map(|id| self.constructor_def(id)));
             }
             if let Some((idx, name)) = self.lookup_type_param(first) {
                 return Resolution::TypeParam(idx, name);
             }
             if let Some(def_id) = self.lookup_def(span, first) {
-                return Resolution::Def(def_id);
+                return Resolution::Def(self.constructor_def(def_id));
             }
             if let Some(b) = BuiltinSym::from_name(first) {
                 return Resolution::Builtin(b);
             }
+        } else if let Some(variant) = self.variant_path(segments, span) {
+            return variant;
         } else if let Some(def_id) = self.lookup_def(span, first) {
-            if segments.len() == 2 {
-                if let Some(&(_, vidx)) = self.enum_variant_ids.get(&(def_id, segments[1].clone()))
-                {
-                    return Resolution::Variant(def_id, vidx);
-                }
-            }
-            return Resolution::Def(def_id);
+            return Resolution::Def(self.constructor_def(def_id));
         } else if let Some(b) = BuiltinSym::from_name(first) {
             return Resolution::Builtin(b);
         }
@@ -2847,7 +2958,7 @@ impl<'a> LowerCtx<'a> {
                 let res = self.resolve_value_path(&segments, p.span);
                 self.has_secrets |= res == Resolution::Builtin(BuiltinSym::Secret);
                 self.has_shader_operations |= matches!(res, Resolution::Builtin(
-                    BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard
+                    BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard | BuiltinSym::Fma
                 ));
                 HirExprKind::Path { segments, res }
             }
@@ -2880,7 +2991,7 @@ impl<'a> LowerCtx<'a> {
             ExprKind::StructLit { path, fields, rest } => {
                 let segments: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segments, path.span);
+                let res = self.constructor_path(&segments, path.span);
                 let lowered_fields = fields
                     .iter()
                     .map(|f| {
@@ -2959,26 +3070,17 @@ impl<'a> LowerCtx<'a> {
                             if let Some(&did) = self.symbols.get(&name) {
                                 return HirExpr {
                                     id,
-                                    kind: HirExprKind::Path { segments: segs, res: Resolution::Def(did) },
+                                    kind: HirExprKind::Path { segments: segs, res: Resolution::Def(self.constructor_def(did)) },
                                     span: expr.span,
                                 };
                             }
                         }
-                    }
-                    if segs.len() == 2 && self.lexical(&segs[0]).is_none() {
-                        if let Some(enum_id) = self.lookup_def(expr.span, &segs[0]) {
-                            if let Some(&(_, vidx)) =
-                                self.enum_variant_ids.get(&(enum_id, segs[1].clone()))
-                            {
-                                return HirExpr {
-                                    id,
-                                    kind: HirExprKind::Path {
-                                        segments: segs,
-                                        res: Resolution::Variant(enum_id, vidx),
-                                    },
-                                    span: expr.span,
-                                };
-                            }
+                        if let Some(res) = self.variant_path(&segs, expr.span) {
+                            return HirExpr {
+                                id,
+                                kind: HirExprKind::Path { segments: segs, res },
+                                span: expr.span,
+                            };
                         }
                     }
                 }
@@ -2997,23 +3099,24 @@ impl<'a> LowerCtx<'a> {
                 let type_args = self.lower_generic_args(turbofish, false);
                 if let Some(segs) = expr_segments_with_field(base, &method.name) {
                     if self.lexical(&segs[0]).is_none() {
-                        if let Some(name) = self.names.qualified(expr.span, &segs) {
-                            if let Some(&did) = self.symbols.get(&name) {
-                                let callee = HirExpr {
-                                    id: self.alloc_hir_id(),
-                                    kind: HirExprKind::Path { segments: segs, res: Resolution::Def(did) },
-                                    span: base.span.merge(method.span),
-                                };
-                                return HirExpr {
-                                    id,
-                                    kind: HirExprKind::Call {
-                                        callee: Box::new(callee),
-                                        type_args,
-                                        args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
-                                    },
-                                    span: expr.span,
-                                };
-                            }
+                        let callee = self.names.qualified(expr.span, &segs)
+                            .and_then(|name| self.symbols.get(&name).copied())
+                            .or_else(|| self.alias_static(&segs, expr.span));
+                        if let Some(did) = callee {
+                            let callee = HirExpr {
+                                id: self.alloc_hir_id(),
+                                kind: HirExprKind::Path { segments: segs, res: Resolution::Def(self.constructor_def(did)) },
+                                span: base.span.merge(method.span),
+                            };
+                            return HirExpr {
+                                id,
+                                kind: HirExprKind::Call {
+                                    callee: Box::new(callee),
+                                    type_args,
+                                    args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
+                                },
+                                span: expr.span,
+                            };
                         }
                     }
                 }
@@ -3226,7 +3329,33 @@ impl<'a> LowerCtx<'a> {
                 kind,
                 body,
             } => {
-                let target_hir = self.lower_type(target);
+                let target_hir = if *kind == slime_syntax::ast::ReflectKind::Fields {
+                    if let TypeKind::Path(path) = &target.kind {
+                        if path.segments.len() == 1 && path.segments[0].generics.is_empty() {
+                            let name = &path.segments[0].ident.name;
+                            if let Some((_, Resolution::Local(lid))) = self.lexical(name) {
+                                HirType {
+                                    id: self.alloc_hir_id(),
+                                    kind: HirTypeKind::Named {
+                                        name: name.clone(),
+                                        res: Resolution::Local(lid),
+                                        args: Vec::new(),
+                                    },
+                                    attrs: ValidatedAttrs::default(),
+                                    span: target.span,
+                                }
+                            } else {
+                                self.lower_type(target)
+                            }
+                        } else {
+                            self.lower_type(target)
+                        }
+                    } else {
+                        self.lower_type(target)
+                    }
+                } else {
+                    self.lower_type(target)
+                };
                 self.push_scope();
                 let binder_lid = self.alloc_local(
                     binder.name.clone(),
@@ -3340,7 +3469,7 @@ impl<'a> LowerCtx<'a> {
             },
             PatternKind::Path(p) => {
                 let segs: Vec<String> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segs, pat.span);
+                let res = self.constructor_path(&segs, pat.span);
                 HirPatternKind::Path(res, segs)
             }
             PatternKind::EnumShorthand { name, payload } => {
@@ -3367,7 +3496,7 @@ impl<'a> LowerCtx<'a> {
             PatternKind::TupleStruct { path, fields } => {
                 let segs: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segs, pat.span);
+                let res = self.constructor_path(&segs, pat.span);
                 let h_fields = fields
                     .iter()
                     .map(|f| self.lower_pattern_inner(f, default_mut, refutable))
@@ -3385,7 +3514,7 @@ impl<'a> LowerCtx<'a> {
             } => {
                 let segs: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segs, pat.span);
+                let res = self.constructor_path(&segs, pat.span);
                 let hf = self.lower_struct_pat_fields(fields, default_mut, refutable);
                 HirPatternKind::Struct {
                     res,

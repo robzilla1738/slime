@@ -2,6 +2,8 @@
 
 Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU data hazards impossible in safe code. Pure, `@no_alloc` functions compile through **Naga 24** to **WGSL** (WebGPU), **SPIR-V 1.3** (Vulkan), **MSL 2.1** (Metal), and **HLSL SM 6.0** (Direct3D 12), sharing `@copy` structs, math helpers, and `table<T>`/`columns<T>` layouts with CPU code.
 
+For a WebGL2 host, see [GLSL ES 3.00 output and reflected binding names](../v0.0.8-webgl2.md).
+
 ---
 
 ## 1. Shader Entry Points
@@ -153,6 +155,31 @@ try {
 - Await each call before reusing the kernel or changing its arrays. The runner reuses scratch space, divides large jobs into chunks and returns GPU results through readback. A failed job can leave partial results in caller-owned output. Use `bindGPU` or `runStepsGPU` below to keep results on the device.
 - For Node or another asset loader, pass Wasm bytes or a compiled module as `wasm`, imports as `imports`, and WGSL text as `wgsl` when needed. Call `destroy()` when finished.
 
+### Choosing a backend by measured cost
+
+For host arrays, `--emit-compute` also writes a separate adaptive module and declaration file. Ship the additional module only when importing it. The original loader and explicit CPU, GPU and capability-based auto modes are unchanged.
+
+```js
+import { loadAdaptiveCompute } from "./dist/07_cpu_gpu.compute.auto.mjs"
+
+const simulation = await loadAdaptiveCompute("advance", {
+  minGpuCount: 4096,
+  maxReadbackBytes: 2 * 1024 * 1024,
+})
+try {
+  const stars = new Float32Array(100003 * 4)
+  const updated = await simulation.run(100003, stars, new Float32Array([0.25]))
+  console.log(simulation.lastDecision, updated.byteLength)
+} finally {
+  simulation.destroy()
+}
+```
+
+- The adaptive instance starts with Wasm. Small jobs and jobs whose output alone exceeds the readback ceiling stay on the CPU. The default minimum is 4,096 elements. The default ceiling imposes no effective limit.
+- In each eligible power-of-two count and step bucket, the first call measures CPU and the next tries GPU. Each successful call publishes one output. Subsequent calls track a moving average with weight 0.25 for new samples, a 10% switching margin and a drift probe every 32 observations. Timing covers uploads, dispatch, synchronization and readback. Device acquisition and shader compilation appear in total elapsed time separately from the steady estimate.
+- Use `run` or `runSteps` as above. `lastDecision` records backend, reason, prior CPU/GPU estimates (null before measurement), elapsed and kernel-path milliseconds, and readback bytes. An unavailable adapter or unsupported device limits produce an explicit CPU decision. The GPU path copies the active input spans before asynchronous work. The decision reports that cost as `snapshotBytes`. If WebGPU confirms device loss during dispatch, Slime discards the partial result and repeats the operation on Wasm using those spans. The report marks `interrupted` and leaves readback bytes null because the interrupted transfer cannot be measured. Other execution errors propagate. After recovery, call `resetDevice(replacement)` between operations to clear old timing estimates and recalibrate. Omitting the argument requests a new device when the GPU next becomes eligible. Explicit `loadCompute` instances keep their original backend semantics.
+- Use this policy only for workloads whose numerical contract permits either implementation. It cannot infer tolerance, predict unseen workloads or select a CPU SIMD width. For device-resident chains keep using the explicit GPU APIs below. [Dispatch](../../apps/dispatch/compute/README.md) measures a full resident search including its reduction.
+
 ### Keeping simulation state on the GPU
 
 To draw the results directly, give the loader your renderer's device and bind GPU buffers once. In this example `a` and `b` each hold `count` particles, with 16 bytes per particle. Initialize `a` before the first frame. Use `STORAGE | VERTEX | COPY_DST` for both buffers and `UNIFORM | COPY_DST` for the four-byte time step.
@@ -211,6 +238,14 @@ Before Naga lowering, `slime-mir` and `slime-gpu` enforce:
 3. **Legal types (`E_GPU_ILLEGAL_TYPE` / `E0510`):** `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage` slices/`gpu_buf<T>`/`gpu_columns<T>`, and opaque handles (`texture2d<f32>`, `texturecube<f32>`, `depth_texture2d`, `sampler`, `comparison_sampler`) restricted to `@binding(group, slot)` parameters (`E0330`). Rejects `String`, `Vec`, `Map`, `Set`, `table`, `columns`, `usize`/`isize`, `i64`/`u64`/`f64`, closures, and non-POD enums.
 4. **Stage interfaces:** Vertex `@location(n)` outputs must match fragment `@location(n)` inputs. Fragment-only ops (`discard`, `dpdx`/`dpdy`/`fwidth`, implicit-derivative `sample`) are rejected in vertex/compute stages and helpers reachable from them.
 5. **Backend limits:** Duplicate entry names, binding slots (`group 0..=3`, `slot 0..=999`, `E0215`), workgroup sizes, and buffer alignments validate against WebGPU baseline limits.
+
+### Resource slots and derivative diagnostics
+
+Each entry point has its own `@binding(group, slot)` assignments. Two fragment passes can use `scene` and `other` at `@binding(0, 0)` in the same module. A single entry cannot declare two resources at that slot (`E0331`) or reach both through helpers. When reusing a resource name across entries, keep its type, access and binding identical.
+
+A vertex and fragment pair in one render pipeline share a bind group layout. Give different resources different slots in that pair. To share one buffer across both stages, use the same parameter name, type, access and binding. The manifest lists the emitted WGSL entry names using each uniform, storage buffer, texture and sampler in `entries`. Hosts should select bindings for the active pipeline. Rust hosts can call `buffer_layout_for_entry(source_name, group, slot)` to resolve a reused buffer slot.
+
+`E_GPU_DIVERGENT_DERIVATIVE` highlights the offending `sample`, `dpdx`, `dpdy` or `fwidth` call, including calls inside helpers. Compute derivatives before branching. For a texture lookup that must stay in a branch, supply an explicit level with `sample_level` or calculate gradients before the branch and pass them to `sample_grad`.
 
 ---
 

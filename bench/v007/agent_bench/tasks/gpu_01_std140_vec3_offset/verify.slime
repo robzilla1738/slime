@@ -1,0 +1,6 @@
+test "verify_gpu_01" {
+    assert vec3_field_offset(0u32) == 0u32
+    assert vec3_field_offset(4u32) == 16u32
+    assert vec3_field_offset(16u32) == 16u32
+    assert vec3_field_offset(20u32) == 32u32
+}

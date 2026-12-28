@@ -1,0 +1,6 @@
+@no_alloc
+pub fn uniform_struct_size(values_len: u32, has_vec3: bool) -> u32 {
+    let arr = values_len * 16u32
+    let raw = if has_vec3 { arr + 12u32 } else { arr }
+    if raw == 0u32 { 0u32 } else { (raw + 15u32) / 16u32 * 16u32 }
+}

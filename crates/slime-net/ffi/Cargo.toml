@@ -1,0 +1,23 @@
+[package]
+name = "slime-net-ffi"
+version = "0.0.8"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "Generic versioned C ABI boundary (slime_http_v1_* / slime_ws_v1_*) wrapping safe-Rust slime-net."
+
+[workspace]
+
+[lib]
+name = "slime_net_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+slime-net = { path = ".." }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

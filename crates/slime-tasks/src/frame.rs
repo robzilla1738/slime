@@ -223,6 +223,9 @@ pub struct TaskFrame {
     pub state_tag: u32,
     /// Cooperative cancellation flag set by sibling trap or `cancel_all`.
     pub cancelled: bool,
+    /// True while a stackful cooperative fiber is suspended inside this frame
+    /// and must be resumed even on cancellation so wait queues unwind cleanly.
+    pub resumable: bool,
     /// Movable state-machine frame bytes (zero interior pointers).
     pub bytes: Box<[u8]>,
     /// Lazy cold metadata (0 heap bytes unless cancellation hooks or call sites are used).
@@ -256,6 +259,7 @@ impl TaskFrame {
             id,
             state_tag: 0,
             cancelled: false,
+            resumable: false,
             bytes,
             cold: None,
         }
@@ -267,6 +271,7 @@ impl TaskFrame {
             id,
             state_tag: 0,
             cancelled: false,
+            resumable: false,
             bytes: data.to_vec().into_boxed_slice(),
             cold: None,
         }

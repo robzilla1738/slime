@@ -1,0 +1,6 @@
+{
+  "id": "diag_01_overflow_midpoint",
+  "category": "diagnostics",
+  "title": "Integer overflow in midpoint calculation",
+  "prompt": "Fix `midpoint(a, b)` (assuming `a <= b`) so it does not overflow `u32` on large endpoints."
+}

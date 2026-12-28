@@ -4,10 +4,11 @@ version.workspace = true
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
-description = "Slime unified CPU/GPU shader IR, std140/std430 layout engine, SoA binding manifest, and Naga multi-backend emitter (WGSL, SPIR-V, MSL, HLSL)."
+description = "Slime unified CPU/GPU shader IR, std140/std430 layout engine, SoA binding manifest, and Naga multi-backend emitter (WGSL, GLSL ES, SPIR-V, MSL, HLSL)."
 
 [dependencies]
-naga = { version = "24.0", features = ["wgsl-out", "spv-out", "msl-out", "hlsl-out", "wgsl-in"] }
+naga = { version = "24.0", features = ["wgsl-out", "glsl-out", "spv-out", "msl-out", "hlsl-out", "wgsl-in"] }
+spirv = "0.3"
 
 [lints]
 workspace = true

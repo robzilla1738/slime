@@ -1,0 +1,6 @@
+@on_cancel
+fn unrelated() {}
+@linear struct Handle { id: i32 }
+pub fn f(h: Handle) {
+    tasks { spawn { let k = h } }
+}

@@ -167,9 +167,14 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     }
                 }
                 MirIntrinsic::ChanNew { elem_ty }
+                | MirIntrinsic::ChanNewRendezvous { elem_ty }
                 | MirIntrinsic::ChanSend { elem_ty }
+                | MirIntrinsic::ChanTrySendOwned { elem_ty }
                 | MirIntrinsic::ChanRecv { elem_ty }
                 | MirIntrinsic::ChanTryRecv { elem_ty }
+                | MirIntrinsic::ChanRecvState { elem_ty }
+                | MirIntrinsic::ChanRecvWait { elem_ty }
+                | MirIntrinsic::ChanSendWait { elem_ty }
                 | MirIntrinsic::LockNew { elem_ty } => {
                     mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
                 }
@@ -562,6 +567,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     let mut out = Module::new(module.name.clone());
     out.adapted_slice_elements = module.adapted_slice_elements.iter().map(remap_ty).collect();
     out.assertion_messages = module.assertion_messages.clone();
+    out.embedded_assets = module.embedded_assets.clone();
     out.budget_binary_kb = module.budget_binary_kb;
     out.budget_frame_ms = module.budget_frame_ms;
     for (&(sid, field), &width) in &module.narrow_fields {
@@ -765,9 +771,14 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     fat_struct: struct_map[fat_struct],
                 },
                 MirIntrinsic::ChanNew { elem_ty } => MirIntrinsic::ChanNew { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanNewRendezvous { elem_ty } => MirIntrinsic::ChanNewRendezvous { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::ChanSend { elem_ty } => MirIntrinsic::ChanSend { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanTrySendOwned { elem_ty } => MirIntrinsic::ChanTrySendOwned { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::ChanRecv { elem_ty } => MirIntrinsic::ChanRecv { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::ChanTryRecv { elem_ty } => MirIntrinsic::ChanTryRecv { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanRecvState { elem_ty } => MirIntrinsic::ChanRecvState { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanRecvWait { elem_ty } => MirIntrinsic::ChanRecvWait { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::ChanSendWait { elem_ty } => MirIntrinsic::ChanSendWait { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::LockNew { elem_ty } => MirIntrinsic::LockNew { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::LockWith { elem_ty, callback } => MirIntrinsic::LockWith {
                     elem_ty: remap_ty(elem_ty),

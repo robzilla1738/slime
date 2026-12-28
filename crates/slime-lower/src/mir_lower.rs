@@ -29,6 +29,8 @@ mod numeric;
 mod slices;
 #[path = "collections.rs"]
 mod collections;
+#[path = "derive.rs"]
+mod derive;
 #[path = "owned.rs"]
 mod owned;
 #[path = "comptime.rs"]
@@ -297,7 +299,15 @@ pub fn lower_to_mir_in_place_same_bindings(
     let pure = fn_index.unique_names
         && hir.traits.is_empty()
         && hir.impls.is_empty()
-        && hir.type_aliases.is_empty()
+        // Same-binding edits cannot change declarations. Plain renames
+        // resolve to an existing struct/enum map and need no extra MIR state.
+        && hir.type_aliases.values().all(|alias| {
+            alias.generics.is_empty() && matches!(
+                alias.target.as_ref().map(|ty| &ty.kind),
+                Some(HirTypeKind::Named { res: Resolution::Def(id), args, .. })
+                    if args.is_empty() && (hir.structs.contains_key(id) || hir.enums.contains_key(id))
+            )
+        })
         && hir.consts.is_empty()
         && hir.capabilities.is_empty()
         && !previous.has_linear_types()
@@ -1049,6 +1059,7 @@ struct MirLowerCtx<'a> {
     enum_instances: HashMap<(DefId, Vec<Ty>), EnumId>,
     enum_variant_fields: HashMap<(EnumId, u32), HashMap<String, usize>>,
     option_enums: HashMap<Type, EnumId>,
+    chan_enums: HashMap<(u8, Type), EnumId>,
     result_enums: HashMap<(Type, Type), EnumId>,
     table_types: HashMap<Type, (ElemTypeId, slime_mir::TableId)>,
     buffer_types: collections::BufferTypes,
@@ -1094,6 +1105,7 @@ impl<'a> MirLowerCtx<'a> {
             enum_instances: HashMap::new(),
             enum_variant_fields: HashMap::new(),
             option_enums: HashMap::new(),
+            chan_enums: HashMap::new(),
             result_enums: HashMap::new(),
             table_types: HashMap::new(),
             buffer_types: HashMap::new(),
@@ -1197,6 +1209,63 @@ impl<'a> MirLowerCtx<'a> {
     fn enum_for_expr(&mut self, id: HirId) -> Option<EnumId> {
         let Ty::Named(did, args) = self.check.expr_types.get(&id)? else { return None };
         self.enum_instance(*did, args)
+    }
+
+    pub(super) fn ensure_chan_enum(&mut self, kind: u8, inner: Type) -> EnumId {
+        let key = (kind, inner.clone());
+        if let Some(&id) = self.chan_enums.get(&key) {
+            return id;
+        }
+        let inner_copy = self.module.is_type_copy(&inner);
+        let (name, variants, is_copy) = match kind {
+            0 => (
+                format!("RecvState_{}", short_ty_name(&inner)),
+                vec![
+                    VariantDef { name: "Item".to_owned(), payload: vec![inner], span: MirSpan::synthetic() },
+                    VariantDef { name: "Empty".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                    VariantDef { name: "Closed".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                ],
+                inner_copy,
+            ),
+            1 => (
+                format!("SendOwnedResult_{}", short_ty_name(&inner)),
+                vec![
+                    VariantDef { name: "Ok".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                    VariantDef { name: "Full".to_owned(), payload: vec![inner.clone()], span: MirSpan::synthetic() },
+                    VariantDef { name: "Closed".to_owned(), payload: vec![inner], span: MirSpan::synthetic() },
+                ],
+                inner_copy,
+            ),
+            2 => (
+                format!("RecvWaitResult_{}", short_ty_name(&inner)),
+                vec![
+                    VariantDef { name: "Item".to_owned(), payload: vec![inner], span: MirSpan::synthetic() },
+                    VariantDef { name: "Closed".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                    VariantDef { name: "TimedOut".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                    VariantDef { name: "Cancelled".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                ],
+                inner_copy,
+            ),
+            _ => (
+                format!("SendWaitResult_{}", short_ty_name(&inner)),
+                vec![
+                    VariantDef { name: "Ok".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                    VariantDef { name: "Closed".to_owned(), payload: vec![inner.clone()], span: MirSpan::synthetic() },
+                    VariantDef { name: "TimedOut".to_owned(), payload: vec![inner.clone()], span: MirSpan::synthetic() },
+                    VariantDef { name: "Cancelled".to_owned(), payload: vec![inner], span: MirSpan::synthetic() },
+                ],
+                inner_copy,
+            ),
+        };
+        let id = self.module.add_enum(EnumDef {
+            id: EnumId(0),
+            name,
+            variants,
+            is_copy,
+            span: MirSpan::synthetic(),
+        });
+        self.chan_enums.insert(key, id);
+        id
     }
 
     fn ensure_option_enum(&mut self, inner: Type) -> EnumId {
@@ -1487,7 +1556,29 @@ impl<'a> MirLowerCtx<'a> {
                         Type::Handle(tid)
                     }
                     BuiltinSym::Tape | BuiltinSym::Run | BuiltinSym::Branch => Type::U64,
-                    BuiltinSym::TapeError | BuiltinSym::FmtError => Type::U32,
+                    BuiltinSym::RecvState => {
+                        let inner = args.first().map(|t| self.lower_hir_type(t)).unwrap_or(Type::Unit);
+                        Type::Enum(self.ensure_chan_enum(0, inner))
+                    }
+                    BuiltinSym::SendOwnedResult => {
+                        let inner = args.first().map(|t| self.lower_hir_type(t)).unwrap_or(Type::Unit);
+                        Type::Enum(self.ensure_chan_enum(1, inner))
+                    }
+                    BuiltinSym::RecvWaitResult => {
+                        let inner = args.first().map(|t| self.lower_hir_type(t)).unwrap_or(Type::Unit);
+                        Type::Enum(self.ensure_chan_enum(2, inner))
+                    }
+                    BuiltinSym::SendWaitResult => {
+                        let inner = args.first().map(|t| self.lower_hir_type(t)).unwrap_or(Type::Unit);
+                        Type::Enum(self.ensure_chan_enum(3, inner))
+                    }
+                    BuiltinSym::TapeError | BuiltinSym::FmtError | BuiltinSym::IoError | BuiltinSym::DbError => Type::U32,
+                    BuiltinSym::File | BuiltinSym::TcpListener | BuiltinSym::TcpStream
+                    | BuiltinSym::DbConn | BuiltinSym::DbStmt | BuiltinSym::DbTx | BuiltinSym::DbRows
+                    | BuiltinSym::HttpReq | BuiltinSym::WsSession | BuiltinSym::WsFrame
+                    | BuiltinSym::TlsServerCtx | BuiltinSym::TlsClientCtx | BuiltinSym::TlsStream => Type::U64,
+                    BuiltinSym::FsMeta => Type::Tuple(vec![Type::U64, Type::U64, Type::U64, Type::U64]),
+                    BuiltinSym::SockAddr => Type::Tuple(vec![Type::U32, Type::U32]),
                     BuiltinSym::DiffWitness => {
                         let inner = args
                             .first()
@@ -1637,6 +1728,22 @@ impl<'a> MirLowerCtx<'a> {
                 let inner = self.lower_checked_ty(t);
                 Type::Enum(self.ensure_option_enum(inner))
             }
+            Ty::RecvState(t) => {
+                let inner = self.lower_checked_ty(t);
+                Type::Enum(self.ensure_chan_enum(0, inner))
+            }
+            Ty::SendOwnedResult(t) => {
+                let inner = self.lower_checked_ty(t);
+                Type::Enum(self.ensure_chan_enum(1, inner))
+            }
+            Ty::RecvWaitResult(t) => {
+                let inner = self.lower_checked_ty(t);
+                Type::Enum(self.ensure_chan_enum(2, inner))
+            }
+            Ty::SendWaitResult(t) => {
+                let inner = self.lower_checked_ty(t);
+                Type::Enum(self.ensure_chan_enum(3, inner))
+            }
             Ty::Result(ok, err) => {
                 let ot = self.lower_checked_ty(ok);
                 let et = self.lower_checked_ty(err);
@@ -1704,7 +1811,7 @@ impl<'a> MirLowerCtx<'a> {
                 Type::Struct(self.ensure_closure_struct(p_tys, r_ty))
             }
             Ty::Iter(_) => Type::Unit,
-            Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool => Type::U64,
+            Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::BuiltinHandle(_) => Type::U64,
             Ty::Secret(inner) => {
                 self.module.contains_secrets = true;
                 self.lower_checked_ty(inner)
@@ -1747,7 +1854,9 @@ impl<'a> MirLowerCtx<'a> {
             }
             Ty::Tape(_) | Ty::Run(_, _) | Ty::Branch(_, _, _) => Type::U64,
             Ty::TapeError => Type::U32,
-            Ty::FmtError => Type::U32,
+            Ty::FmtError | Ty::IoError | Ty::DbError => Type::U32,
+            Ty::FsMeta => Type::Tuple(vec![Type::U64, Type::U64, Type::U64, Type::U64]),
+            Ty::SockAddr => Type::Tuple(vec![Type::U32, Type::U32]),
             Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj => Type::Unit,
             Ty::DiffWitness(t) => {
                 let inner = self.lower_checked_ty(t);
@@ -1888,6 +1997,14 @@ impl<'a> MirLowerCtx<'a> {
                     && !matches!(base_ty, Type::Ref { .. }))
                 || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
                     && (matches!(base_ty, Type::Struct(_))
+                        // Nominal payload enums can be inspected through a borrowed
+                        // element. Built-in Option and Result still pass their
+                        // containers by value so match can transfer an owner.
+                        || (matches!(base_ty, Type::Enum(_))
+                            && self.module.type_needs_drop(&base_ty)
+                            && (p.is_self || p.ty.as_ref().is_some_and(|t| matches!(
+                                slime_check::resolve_hir_type(self.hir, t), Ty::Named(..)
+                            ))))
                         || self.module.is_type_linear(&base_ty)
                         || p.ty.as_ref().is_some_and(|t|
                             self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
@@ -2802,6 +2919,25 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 let init_ty = ann_ty.unwrap_or_else(|| self.operand_ty(&bc.func, &init_op));
                 let init_op = self.shared_slice_operand(bc, init_op, &init_ty, span);
+                // An irrefutable pattern can inspect a borrowed enum without
+                // materializing (and consuming) the complete discriminated value.
+                if let Operand::Move(place) = &init_op {
+                    if place.projections.contains(&Projection::Deref)
+                        && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. })
+                    {
+                        if let Some(fallback) = else_branch {
+                            let fail = bc.func.add_block();
+                            self.require_pattern(bc, place.clone(), &init_ty, pattern, fail);
+                            let matched = bc.cur_block;
+                            bc.cur_block = fail;
+                            let _ = self.lower_block(bc, fallback);
+                            bc.cur_block = matched;
+                            bc.terminated = false;
+                        }
+                        self.bind_pattern_by_ref(bc, place.clone(), &init_ty, pattern, span);
+                        return;
+                    }
+                }
                 if let Some(fallback) = else_branch {
                     let tmp = bc.new_temp(init_ty.clone(), span);
                     if self.module.is_type_linear(&init_ty) {
@@ -3018,6 +3154,7 @@ impl<'a> MirLowerCtx<'a> {
         // a constant array) takes the expression path, which evaluates its own indices.
         enum Step<'a> {
             Field(u32),
+            VariantField(u32, u32),
             Index(&'a HirExpr, &'a HirExpr),
         }
         let mut steps = Vec::new();
@@ -3034,8 +3171,12 @@ impl<'a> MirLowerCtx<'a> {
                     cur = base;
                 }
                 HirExprKind::FieldProject { base, field_local, .. } => {
-                    let (idx, _) = self.resolve_comptime_proj(base, *field_local)?;
-                    steps.push((Step::Field(idx as u32), cur));
+                    let (variant_index, idx, _) = self.resolve_comptime_proj(base, *field_local)?;
+                    let step = match variant_index {
+                        Some(vi) => Step::VariantField(vi, idx as u32),
+                        None => Step::Field(idx as u32),
+                    };
+                    steps.push((step, cur));
                     cur = base;
                 }
                 HirExprKind::Index { base, index } => {
@@ -3102,6 +3243,9 @@ impl<'a> MirLowerCtx<'a> {
                     } else {
                         place = vectors::lane(place, &ty, i, bc, Self::mir_span(expr.span));
                     }
+                }
+                Step::VariantField(vi, i) => {
+                    place = place.downcast(vi).field(i);
                 }
                 Step::Index(base_expr, index) => {
                     let span = Self::mir_span(index.span);
@@ -3783,6 +3927,24 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 let l_chk = self.effective_expr_ty(lhs);
                 let r_chk = self.effective_expr_ty(rhs);
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    // Comparing against None only observes the discriminant.
+                    // Never clone, move or compare the possibly owned payload.
+                    let none = |expr: &HirExpr| matches!(expr.kind, HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::None), ..
+                    });
+                    let option = if none(rhs) && matches!(l_chk, Some(Ty::Option(_))) {
+                        Some(lhs)
+                    } else if none(lhs) && matches!(r_chk, Some(Ty::Option(_))) {
+                        Some(rhs)
+                    } else {
+                        None
+                    };
+                    if let Some(option) = option {
+                        let value = self.lower_expr(bc, option);
+                        return enum_tag_is(bc, value, u32::from(*op == BinaryOp::Ne), span);
+                    }
+                }
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                     && matches!(
                         (l_chk.as_ref(), r_chk.as_ref()),
@@ -3828,6 +3990,9 @@ impl<'a> MirLowerCtx<'a> {
                             && lty == rty
                             && matches!(lty, Type::Enum(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Slice { mutable: false, .. })
                         {
+                            if self.recursive_comparison(&lty, &mut Vec::new()) {
+                                return self.unsupported_value(span, "recursive collection equality needs a comparison function");
+                            }
                             return self.aggregate_eq(bc, l, r, &lty, *op == BinaryOp::Eq, span);
                         }
                         let b = match op {
@@ -4003,6 +4168,60 @@ impl<'a> MirLowerCtx<'a> {
                     && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(t)) if **t == Ty::FmtError)
                 {
                     return Operand::Const(ConstValue::U32(0));
+                }
+                if let Some(Ty::TypeRef(t)) = self.check.expr_types.get(&base.id) {
+                    if let Some(code) = t.error_code(field) {
+                        return Operand::Const(ConstValue::U32(code));
+                    }
+                    match t.as_ref() {
+                        Ty::RecvState(inner) if matches!(field.as_str(), "Empty" | "Closed") => {
+                            let ty = self.lower_checked_ty(inner);
+                            let eid = self.ensure_chan_enum(0, ty);
+                            let variant = if field == "Empty" { 1 } else { 2 };
+                            let tmp = bc.new_temp(Type::Enum(eid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant }, operands: Vec::new() },
+                                span,
+                            });
+                            return Operand::Move(Place::local(tmp));
+                        }
+                        Ty::SendOwnedResult(inner) if field == "Ok" => {
+                            let ty = self.lower_checked_ty(inner);
+                            let eid = self.ensure_chan_enum(1, ty);
+                            let tmp = bc.new_temp(Type::Enum(eid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                                span,
+                            });
+                            return Operand::Move(Place::local(tmp));
+                        }
+                        Ty::RecvWaitResult(inner) if matches!(field.as_str(), "Closed" | "TimedOut" | "Cancelled") => {
+                            let ty = self.lower_checked_ty(inner);
+                            let eid = self.ensure_chan_enum(2, ty);
+                            let variant = match field.as_str() { "Closed" => 1, "TimedOut" => 2, _ => 3 };
+                            let tmp = bc.new_temp(Type::Enum(eid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant }, operands: Vec::new() },
+                                span,
+                            });
+                            return Operand::Move(Place::local(tmp));
+                        }
+                        Ty::SendWaitResult(inner) if field == "Ok" => {
+                            let ty = self.lower_checked_ty(inner);
+                            let eid = self.ensure_chan_enum(3, ty);
+                            let tmp = bc.new_temp(Type::Enum(eid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                                span,
+                            });
+                            return Operand::Move(Place::local(tmp));
+                        }
+                        _ => {}
+                    }
                 }
                 let bty_chk = self
                     .check
@@ -4454,10 +4673,12 @@ impl<'a> MirLowerCtx<'a> {
     ) -> Operand {
         let sc_op = self.lower_expr(bc, scrutinee);
         let sc_ty = self.operand_ty(&bc.func, &sc_op);
-        // Matching a read-mode parameter inspects its discriminant in place.
+        // Read parameters and indexed elements stay in their original storage.
         // Only an owned scrutinee can transfer ownership into an arm.
         let (scrutinee_place, borrowed) = match sc_op {
-            Operand::Move(place) if place.projections.contains(&Projection::Deref) => (place, true),
+            Operand::Move(place) if place.projections.iter().any(|p| {
+                matches!(p, Projection::Deref | Projection::Index(_))
+            }) => (place, true),
             op => {
                 let tmp = bc.new_temp(sc_ty.clone(), span);
                 if self.module.is_type_linear(&sc_ty) {
@@ -4693,11 +4914,28 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 _ => {}
             },
-            HirPatternKind::TupleStruct { res, fields, .. } => {
+            HirPatternKind::TupleStruct { res, segments, fields, .. } => {
                 let vidx = match res {
                     Resolution::Builtin(BuiltinSym::Some) => 1u32,
                     Resolution::Builtin(BuiltinSym::None | BuiltinSym::Ok) => 0u32,
                     Resolution::Builtin(BuiltinSym::Err) => 1u32,
+                    Resolution::Builtin(
+                        BuiltinSym::RecvState
+                        | BuiltinSym::SendOwnedResult
+                        | BuiltinSym::RecvWaitResult
+                        | BuiltinSym::SendWaitResult,
+                    ) => {
+                        let Type::Enum(eid) = ty else { return };
+                        let Some(vname) = segments.get(1) else { return };
+                        let Some(pos) = self.module.enums[eid.index()]
+                            .variants
+                            .iter()
+                            .position(|v| &v.name == vname)
+                        else {
+                            return;
+                        };
+                        pos as u32
+                    }
                     Resolution::Variant(_, i) => *i as u32,
                     _ => return,
                 };
@@ -4781,8 +5019,8 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
             }
-            HirPatternKind::Or(_)
-            | HirPatternKind::Wildcard
+            HirPatternKind::Or(_) => self.bind_alternatives(bc, place, ty, pat, true, span),
+            HirPatternKind::Wildcard
             | HirPatternKind::Range { .. }
             | HirPatternKind::Literal { .. }
             | HirPatternKind::Path(..)
@@ -4815,7 +5053,7 @@ impl<'a> MirLowerCtx<'a> {
                     self.bind_pattern_mir(bc, Place::local(ml), ty, inner, span);
                 }
             }
-            HirPatternKind::Or(alts) => self.bind_alternatives(bc, place, ty, pat, alts, span),
+            HirPatternKind::Or(_) => self.bind_alternatives(bc, place, ty, pat, false, span),
             HirPatternKind::Slice(items) => {
                 if let Type::Array(elem, _) | Type::Slice { elem, .. } = ty {
                     for (i, item) in items.iter().enumerate() {
@@ -4852,12 +5090,29 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
             }
-            HirPatternKind::TupleStruct { res, fields, .. } => {
+            HirPatternKind::TupleStruct { res, segments, fields, .. } => {
                 let vidx = match res {
                     Resolution::Builtin(BuiltinSym::Some) => 1u32,
                     Resolution::Builtin(BuiltinSym::None) => 0u32,
                     Resolution::Builtin(BuiltinSym::Ok) => 0u32,
                     Resolution::Builtin(BuiltinSym::Err) => 1u32,
+                    Resolution::Builtin(
+                        BuiltinSym::RecvState
+                        | BuiltinSym::SendOwnedResult
+                        | BuiltinSym::RecvWaitResult
+                        | BuiltinSym::SendWaitResult,
+                    ) => {
+                        let Type::Enum(eid) = ty else { return };
+                        let Some(vname) = segments.get(1) else { return };
+                        let Some(pos) = self.module.enums[eid.index()]
+                            .variants
+                            .iter()
+                            .position(|v| &v.name == vname)
+                        else {
+                            return;
+                        };
+                        pos as u32
+                    }
                     Resolution::Variant(_, i) => *i as u32,
                     _ => {
                         if let Type::Enum(eid) = ty {
@@ -5498,6 +5753,28 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &callee.kind
         {
+            if matches!(sym, BuiltinSym::FnSwap | BuiltinSym::FnReplace) {
+                let Some(left) = self.place_for_access(bc, &args[0].value, true) else {
+                    return self.unsupported_value(span, "expected mutable storage");
+                };
+                if *sym == BuiltinSym::FnReplace {
+                    // Evaluate the new owner before touching the destination.
+                    // A trapping RHS leaves the old value initialized.
+                    let value = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(self.place_ty(&bc.func, &left), span);
+                    let slot = Place::local(tmp);
+                    bc.emit(Statement::Assign {
+                        place: slot.clone(), rvalue: Rvalue::Use(value), span,
+                    });
+                    bc.emit(Statement::Swap { a: left, b: slot.clone(), span });
+                    return self.read_place_op(&bc.func, slot);
+                }
+                let Some(right) = self.place_for_access(bc, &args[1].value, true) else {
+                    return self.unsupported_value(span, "expected mutable storage");
+                };
+                bc.emit(Statement::Swap { a: left, b: right, span });
+                return Operand::Const(ConstValue::Unit);
+            }
             if matches!(sym,
                 BuiltinSym::FnEmbed | BuiltinSym::FnSqlCheck | BuiltinSym::FnTasks | BuiltinSym::FnParFor | BuiltinSym::FnSpawn
             ) {
@@ -5527,7 +5804,7 @@ impl<'a> MirLowerCtx<'a> {
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign
                 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
             {
-                return self.lower_math(bc, *sym, args, span);
+                return self.lower_math(bc, *sym, &args[0].value, &args[1..], span);
             }
             match sym {
                 BuiltinSym::FnRefract => {
@@ -6140,10 +6417,28 @@ impl<'a> MirLowerCtx<'a> {
             let p = &hfn.params[i];
             // Reflection is expanded after type checking. Resolve a direct generic
             // parameter against this iteration's field before keying its callee.
-            if let (Some(declared), HirExprKind::FieldProject { base, field_local, .. }) =
-                (&p.ty, &a.value.kind)
-            {
-                if let Some((_, actual)) = self.resolve_comptime_proj(base, *field_local) {
+            if let Some(declared) = &p.ty {
+                let actual = match &a.value.kind {
+                    HirExprKind::FieldProject { base, field_local, .. } => {
+                        self.resolve_comptime_proj(base, *field_local).map(|(_, _, t)| t)
+                    }
+                    HirExprKind::MethodCall { base, method, args: margs, .. }
+                        if method == "as_view" && margs.is_empty() =>
+                    {
+                        if let HirExprKind::FieldProject { base, field_local, .. } = &base.kind {
+                            self.resolve_comptime_proj(base, *field_local).and_then(|(_, _, t)| {
+                                match t {
+                                    Ty::Option(inner) => Some(Ty::Option(Box::new(Ty::View(inner)))),
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(actual) = actual {
                     let declared = slime_check::resolve_hir_type(self.hir, declared);
                     let (mut param, mut field) = (&declared, &actual);
                     while let (Ty::VecList(p), Ty::VecList(a))
@@ -6387,6 +6682,11 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if method == "clone" && args.is_empty() {
+            if let Some(value) = self.lower_derived_clone(bc, base, span) {
+                return value;
+            }
+        }
         if let Some(value) = self.lower_secret_method(bc, base, method, args) {
             return value;
         }
@@ -7082,6 +7382,45 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     cargs.push(self.lower_expr(bc, &a.value));
                 }
+                if cap == "Clock" && matches!(method, "deadline_after_ns" | "is_expired") {
+                    let arg = self.lower_expr(bc, &args[0].value);
+                    let arg_u64 = self.coerce_u64(bc, arg, span);
+                    let now = bc.new_temp(Type::U64, span);
+                    bc.emit(Statement::CapabilityCall {
+                        cap: "Clock".to_owned(),
+                        method: "now_ns".to_owned(),
+                        args: Vec::new(),
+                        dst: Some(Place::local(now)),
+                        span,
+                    });
+                    return if method == "deadline_after_ns" {
+                        bc.value(
+                            Type::U64,
+                            Rvalue::BinaryOp { op: BinOp::SatAdd, lhs: Operand::Copy(Place::local(now)), rhs: arg_u64 },
+                            span,
+                        )
+                    } else {
+                        let not_max = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::Ne,
+                                lhs: arg_u64.clone(),
+                                rhs: Operand::Const(ConstValue::U64(u64::MAX)),
+                            },
+                            span,
+                        );
+                        let reached = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp { op: BinOp::Ge, lhs: Operand::Copy(Place::local(now)), rhs: arg_u64 },
+                            span,
+                        );
+                        bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp { op: BinOp::And, lhs: not_max, rhs: reached },
+                            span,
+                        )
+                    };
+                }
                 let ret_ty = self
                     .check
                     .expr_types
@@ -7101,9 +7440,134 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 return dst
-                    .map(|l| Operand::Copy(Place::local(l)))
+                    .map(|l| self.read_place_op(&bc.func, Place::local(l)))
                     .unwrap_or(Operand::Const(ConstValue::Unit));
             }
+        }
+
+        // SockAddr / FsMeta value helpers (`SockAddr.loopback(port)`, `SockAddr.new(ip, port)`, `.ip()`, `.port()`, `.size()`, ...).
+        if let Some(base_ty) = self
+            .check
+            .expr_types
+            .get(&base.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+        {
+            match (&base_ty, method) {
+                (Ty::TypeRef(inner), "loopback") if matches!(inner.as_ref(), Ty::SockAddr) && args.len() == 1 => {
+                    let port = self.lower_expr(bc, &args[0].value);
+                    let tmp = bc.new_temp(Type::Tuple(vec![Type::U32, Type::U32]), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Tuple,
+                            operands: vec![Operand::Const(ConstValue::U32(0x7f00_0001)), port],
+                        },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::SockAddr) && args.len() == 2 => {
+                    let ip = self.lower_expr(bc, &args[0].value);
+                    let port = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(Type::Tuple(vec![Type::U32, Type::U32]), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Tuple,
+                            operands: vec![ip, port],
+                        },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                (Ty::SockAddr, "ip" | "port") if args.is_empty() => {
+                    let idx = if method == "ip" { 0 } else { 1 };
+                    let place = self.lower_place(bc, base).unwrap_or_else(|| {
+                        let v = self.lower_expr(bc, base);
+                        let t = bc.new_temp(Type::Tuple(vec![Type::U32, Type::U32]), span);
+                        bc.emit(Statement::Assign { place: Place::local(t), rvalue: Rvalue::Use(v), span });
+                        Place::local(t)
+                    });
+                    return Operand::Copy(place.field(idx));
+                }
+                (Ty::FsMeta, "path_hash" | "dev_inode" | "size" | "mtime_ns") if args.is_empty() => {
+                    let idx = match method { "path_hash" => 0, "dev_inode" => 1, "size" => 2, _ => 3 };
+                    let place = self.lower_place(bc, base).unwrap_or_else(|| {
+                        let v = self.lower_expr(bc, base);
+                        let t = bc.new_temp(Type::Tuple(vec![Type::U64, Type::U64, Type::U64, Type::U64]), span);
+                        bc.emit(Statement::Assign { place: Place::local(t), rvalue: Rvalue::Use(v), span });
+                        Place::local(t)
+                    });
+                    return Operand::Copy(place.field(idx));
+                }
+                _ => {}
+            }
+        }
+
+        // Owned linear effect handle calls (`File.read`, `TcpStream.write`, `DbTx.commit`, `DbRows.get_i64`, ...).
+        if let Some(Ty::BuiltinHandle(hk)) = self
+            .check
+            .expr_types
+            .get(&base.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+        {
+            let h = self.lower_expr(bc, base);
+            if hk.is_consuming_method(method) {
+                t10::mark_moved_expr(bc, base);
+            }
+            let mut cargs = Vec::with_capacity(args.len() + 1);
+            cargs.push(h);
+            let consumes_arg0 = matches!(
+                (hk.name(), method),
+                ("TlsServerCtx", "accept") | ("TlsClientCtx", "connect")
+            );
+            for (index, a) in args.iter().enumerate() {
+                if consumes_arg0 && index == 0 {
+                    t10::mark_moved_expr(bc, &a.value);
+                }
+                if !consumes_arg0 || index != 0 {
+                    if let Some(place) = self.lower_place(bc, &a.value) {
+                        let pty = self.place_ty(&bc.func, &place);
+                        if !self.module.is_type_copy(&pty) {
+                            let ref_tmp = bc.new_temp(
+                                Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(pty),
+                                },
+                                span,
+                            );
+                            bc.emit(Statement::Assign {
+                                place: Place::local(ref_tmp),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: false,
+                                    place,
+                                },
+                                span,
+                            });
+                            cargs.push(Operand::Copy(Place::local(ref_tmp)));
+                            continue;
+                        }
+                    }
+                }
+                cargs.push(self.lower_expr(bc, &a.value));
+            }
+            let ret_ty = self
+                .check
+                .expr_types
+                .get(&call_hir_id)
+                .map(|t| self.lower_checked_ty(t))
+                .unwrap_or(Type::Unit);
+            let dst = (ret_ty != Type::Unit).then(|| bc.new_temp(ret_ty, span));
+            bc.emit(Statement::CapabilityCall {
+                cap: hk.cap().to_owned(),
+                method: format!("{}_{}", hk.name().to_lowercase(), method),
+                args: cargs,
+                dst: dst.map(Place::local),
+                span,
+            });
+            return dst
+                .map(|l| self.read_place_op(&bc.func, Place::local(l)))
+                .unwrap_or(Operand::Const(ConstValue::Unit));
         }
 
         // Static enum tuple variant constructor `Shape.Circle(r)` OR static user associated fn (`Arena.new(...)`, `SynthState.new(...)`).
@@ -7663,6 +8127,13 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         // Vector, wrapping, saturating, checked, math, and Option/Result instance methods.
+        // Share comparison semantics and left-to-right evaluation with the
+        // free functions, including when a later argument mutates the receiver.
+        if matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(_) | Ty::Float(_))) {
+            if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp)) = BuiltinSym::from_name(method) {
+                return self.lower_math(bc, sym, base, args, span);
+            }
+        }
         let recv = self.lower_expr(bc, base);
         let rty = self.operand_ty(&bc.func, &recv);
         if rty.is_float() && args.is_empty() {
@@ -7670,11 +8141,12 @@ impl<'a> MirLowerCtx<'a> {
                 return bc.value(rty, Rvalue::UnaryOp { op, operand: recv }, span);
             }
         }
-        let method = match (method, self.check.pointer_width) {
-            ("to_usize", PointerWidth::W32) => "to_u32",
-            ("to_usize", PointerWidth::W64) => "to_u64",
-            _ => method,
-        };
+        if rty.is_int() && args.is_empty() {
+            if let Some((dst, mode)) = IntTy::conversion(method) {
+                let target = self.lower_checked_ty(&Ty::Int(dst));
+                return numeric::integer_cast(bc, recv, rty, target, dst, mode, span);
+            }
+        }
         match (method, &rty) {
             ("to_u32", Type::F32) => return emit_cast(bc, CastKind::F32ToU32Checked, recv, Type::U32, span),
             ("to_u32", Type::F64) => return emit_cast(bc, CastKind::F64ToU32Checked, recv, Type::U32, span),
@@ -7818,24 +8290,14 @@ impl<'a> MirLowerCtx<'a> {
                     }, span));
             }
             ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, self.check.expr_types.get(&base.id), recv, span),
-            ("clamp", _) if args.len() == 2 => {
-                let lo = self.lower_expr(bc, &args[0].value);
-                let hi = self.lower_expr(bc, &args[1].value);
-                return emit_clamp(bc, rty.clone(), recv, lo, hi, span);
-            }
-            ("to_f32", Type::F32) | ("to_f64", Type::F64)
-            | ("to_i64", Type::I64) | ("to_u64", Type::U64) => return recv,
+            ("to_f32", Type::F32) | ("to_f64", Type::F64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),
             ("to_f32", Type::I64) => return emit_cast(bc, CastKind::I64ToF32, recv, Type::F32, span),
             ("to_f32", Type::U64) => return emit_cast(bc, CastKind::U64ToF32, recv, Type::F32, span),
             ("to_f64", Type::U64) => return emit_cast(bc, CastKind::U64ToF64, recv, Type::F64, span),
             ("to_f64", Type::I64) => return emit_cast(bc, CastKind::I64ToF64, recv, Type::F64, span),
             ("to_f64", Type::U32) => return emit_cast(bc, CastKind::U32ToF64, recv, Type::F64, span),
-            ("to_i32", Type::I64) => return emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span),
-            ("to_u32", Type::U64) => return emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
             ("to_i64" | "trunc_i64", Type::F64) => return emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span),
-            ("to_i64", Type::I32) => return emit_cast(bc, CastKind::I32ToI64, recv, Type::I64, span),
-            ("to_i64", Type::U32) => return emit_cast(bc, CastKind::U32ToI64, recv, Type::I64, span),
             ("trunc_i64" | "to_i64", Type::F32) => {
                 let wide = emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span);
                 return emit_cast(bc, CastKind::F64ToI64Checked, wide, Type::I64, span);
@@ -7846,53 +8308,6 @@ impl<'a> MirLowerCtx<'a> {
                 } else { recv };
                 let wide = emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span);
                 return emit_cast(bc, CastKind::I64ToI32Checked, wide, Type::I32, span);
-            }
-            ("to_u8", Type::I32 | Type::U32 | Type::I64 | Type::U64) => {
-                // Byte values use the U32 carrier in MIR. Check before returning it.
-                let carrier = match rty {
-                    Type::I64 => {
-                        let i = emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span);
-                        emit_cast(bc, CastKind::I32ToU32Checked, i, Type::U32, span)
-                    }
-                    Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span),
-                    Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
-                    _ => recv,
-                };
-                let valid = bc.new_temp(Type::Bool, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(valid),
-                    rvalue: Rvalue::BinaryOp {
-                        op: BinOp::Le,
-                        lhs: carrier.clone(),
-                        rhs: Operand::Const(ConstValue::U32(u32::from(u8::MAX))),
-                    },
-                    span,
-                });
-                bc.emit(Statement::Assert {
-                    cond: Operand::copy_local(valid),
-                    code: TrapCode::IntegerOverflow,
-                    span,
-                });
-                return carrier;
-            }
-            ("to_u64", Type::U32) => return emit_cast(bc, CastKind::U32ToU64, recv, Type::U64, span),
-            ("to_u64", Type::I32) => {
-                let u = emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span);
-                return emit_cast(bc, CastKind::U32ToU64, u, Type::U64, span);
-            }
-            ("to_i32", Type::U32) => return emit_cast(bc, CastKind::U32ToI32Checked, recv, Type::I32, span),
-            ("to_i32", Type::I32) => return recv,
-            ("to_u32", Type::I32) => return emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span),
-            ("to_u32", Type::U32) => return recv,
-            ("to_u64", Type::I64) => return emit_cast(bc, CastKind::I64ToU64Checked, recv, Type::U64, span),
-            ("to_i64", Type::U64) => return emit_cast(bc, CastKind::U64ToI64Checked, recv, Type::I64, span),
-            ("to_u32", Type::I64) => {
-                let unsigned = emit_cast(bc, CastKind::I64ToU64Checked, recv, Type::U64, span);
-                return emit_cast(bc, CastKind::U64ToU32Checked, unsigned, Type::U32, span);
-            }
-            ("to_i32", Type::U64) => {
-                let signed = emit_cast(bc, CastKind::U64ToI64Checked, recv, Type::I64, span);
-                return emit_cast(bc, CastKind::I64ToI32Checked, signed, Type::I32, span);
             }
             ("to_f32", Type::I32) => return emit_cast(bc, CastKind::I32ToF32, recv, Type::F32, span),
             ("to_f32", Type::U32) => return emit_cast(bc, CastKind::U32ToF32, recv, Type::F32, span),
@@ -7905,13 +8320,8 @@ impl<'a> MirLowerCtx<'a> {
                 return emit_cast(bc, CastKind::F32ToI32Checked, recv, Type::I32, span);
             }
             ("is_some" | "is_none" | "is_ok" | "is_err", Type::Enum(_)) if args.is_empty() => {
-                let tmp = bc.new_temp(rty, span);
-                bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(recv), span });
-                let lhs = bc.value(Type::U32, Rvalue::EnumTag(Place::local(tmp)), span);
                 let tag = u32::from(matches!(method, "is_some" | "is_err"));
-                return bc.value(Type::Bool, Rvalue::BinaryOp {
-                    lhs, op: BinOp::Eq, rhs: Operand::Const(ConstValue::U32(tag)),
-                }, span);
+                return enum_tag_is(bc, recv, tag, span);
             }
             ("unwrap_or", Type::Enum(eid)) if args.len() == 1 => {
                 let success = u32::from(matches!(self.check.expr_types.get(&base.id), Some(Ty::Option(_))));
@@ -8930,6 +9340,17 @@ fn emit_int_abs(bc: &mut BodyCtx, ty: Type, source: Option<&Ty>, x: Operand, spa
     check_source_width(bc, source, Operand::copy_local(out), span)
 }
 
+fn enum_tag_is(bc: &mut BodyCtx, value: Operand, expected: u32, span: MirSpan) -> Operand {
+    let place = match value {
+        Operand::Copy(place) | Operand::Move(place) => place,
+        _ => unreachable!("enum values are always stored in places"),
+    };
+    let lhs = bc.value(Type::U32, Rvalue::EnumTag(place), span);
+    bc.value(Type::Bool, Rvalue::BinaryOp {
+        lhs, op: BinOp::Eq, rhs: Operand::Const(ConstValue::U32(expected)),
+    }, span)
+}
+
 fn emit_clamp(bc: &mut BodyCtx, ty: Type, x: Operand, lo: Operand, hi: Operand, span: MirSpan) -> Operand {
     if ty.is_float() {
         let t1 = bc.new_temp(ty.clone(), span);
@@ -9908,6 +10329,32 @@ pub fn main() -> f32 {
             );
             assert!(matches!(outcome, InPlaceMirOutcome::Fallback(_)), "{name}");
         }
+    }
+
+    #[test]
+    fn editing_alias_constructors_reuses_the_existing_nominal_maps() {
+        let src = "@copy struct Point { x: u32 }\ntype P = Point\nfn read() -> u32 { P { x: 3u32 }.x }\n";
+        let edited = src.replace("3u32", "4u32");
+        let (h0, c0) = crate::compile_source(src).expect("initial alias source");
+        let (previous, _) = lower_to_mir_reusing_owned("m", &h0, &c0, BuildProfile::Dev, None).expect("initial MIR");
+        let index = build_mir_fn_index(&h0, &c0.shader_only, true).expect("function index");
+        let read = h0.fns.values().find(|f| f.name == "read").expect("read function");
+        let same = MirSameBindings {
+            previous,
+            definitions: &BTreeSet::new(),
+            edit_old_range: read.span.start..read.span.end,
+            byte_delta: 0,
+            unique_names: true,
+        };
+        let (hir, check) = crate::compile_source(&edited).expect("edited alias source");
+        let InPlaceMirOutcome::Updated(actual, _) =
+            lower_to_mir_in_place_same_bindings("m", &hir, &check, same, &index, &[read.def_id])
+        else {
+            panic!("unchanged nominal aliases should permit incremental lowering");
+        };
+        let (clean, _) = lower_to_mir_reusing_owned("m", &hir, &check, BuildProfile::Dev, None).expect("clean MIR");
+        assert_eq!(actual.functions, clean.functions);
+        assert_eq!(actual.structs, clean.structs);
     }
 
     #[test]

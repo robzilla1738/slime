@@ -17,8 +17,14 @@ import {basename, dirname, join} from "node:path";
 
 process.umask(0o077);
 const stages = new Map();
+let stableOpens = 0;
 const open = fs.openSync;
 fs.openSync = (path, flags, mode) => {
+  if (typeof path === "string" && basename(path) === "lib.slime" &&
+      basename(dirname(path)) === "stable" && typeof flags === "number") {
+    // One initial descriptor and one more after an external atomic save.
+    assert(++stableOpens <= 2, "unnecessary source reopen");
+  }
   if (typeof path !== "string" || flags !== "wx+" || !basename(path).startsWith(".slime-save-")) {
     return open(path, flags, mode);
   }
@@ -28,6 +34,16 @@ fs.openSync = (path, flags, mode) => {
   return fd;
 };
 
+const read = fs.readSync;
+let finalRead;
+fs.readSync = (fd, ...args) => {
+  const count = read(fd, ...args);
+  if (count && finalRead?.fd === fd) {
+    fs.chmodSync(finalRead.path, 0o640);
+    finalRead = undefined;
+  }
+  return count;
+};
 const sync = fs.fsyncSync;
 fs.fsyncSync = fd => {
   const path = stages.get(fd);
@@ -46,6 +62,10 @@ fs.fsyncSync = fd => {
     case "identity":
       fs.writeFileSync(join(dir, "replacement"), fs.readFileSync(source), {mode:0o600});
       fs.renameSync(join(dir, "replacement"), source);
+      break;
+    case "late-source":
+    case "late-stage":
+      finalRead = {fd, path: name === "late-source" ? source : path};
       break;
     case "permissions":
       fs.chmodSync(source, 0o640);
@@ -84,6 +104,7 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
   const crlf = "// first\r\n";
   const source = name => join(root, name, "lib.slime");
   const cases = [
+    "late-source", "late-stage", "large", "escaped", "endings",
     "stable", "contents", "identity", "permissions", "encoding", "sync-failure", "collision",
     "foreign-stage", "stage-only", "linked-stage", "edited-stage", "mode-stage",
   ];
@@ -166,6 +187,21 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
     assert.equal(readFileSync(file, "utf8"), "// replacement\n");
   });
 
+  for (const name of ["late-source", "late-stage"]) {
+    await t.test("rejects a mode change during final stage validation " + name, async () => {
+      const file = source(name);
+      const before = statSync(file, {bigint:true});
+      assert.deepEqual(await save(name, version(original), "// edited\n"), {
+        status:409, body:name === "late-source" ? lateConflict : stageConflict,
+      });
+      const after = statSync(file, {bigint:true});
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.mode & 0o777n, name === "late-source" ? 0o640n : 0o600n);
+      assert.equal(readFileSync(file, "utf8"), original);
+      assert.deepEqual(readdirSync(join(root, name)), ["lib.slime"]);
+    });
+  }
+
   for (const name of ["contents", "identity", "permissions", "encoding"]) {
     await t.test("preserves concurrent change to " + name, async () => {
       const file = source(name);
@@ -241,5 +277,33 @@ test("save validates both snapshots and atomically replaces source", {timeout:15
     const dir = join(root, name);
     assert.deepEqual(readdirSync(dir), ["hard-link", "lib.slime"]);
     assert.equal(readFileSync(join(dir, "hard-link"), "utf8"), "// edited\n");
+  });
+
+  await t.test("save rejects invalid on-disk encodings even with the current digest", async () => {
+    for (const data of [Buffer.from([0xc0,0x80]), Buffer.from([0xf0,0x9f]),
+                        Buffer.from("one\ntwo\r\n"), Buffer.from("one\rtwo")]) {
+      writeFileSync(source("endings"), data);
+      assert.equal((await save("endings", version(data), "new text")).status, 422);
+      assert.deepEqual(readFileSync(source("endings")), data);
+    }
+  });
+
+  await t.test("interleaved bodies, exact UTF-8 capacity and shrinking saves", async () => {
+    const full = "🟩".repeat(65536);
+    const escaped = "\t".repeat(200000);
+    for (const [name, text] of [["large",full], ["escaped",escaped]]) {
+      const bytes = Buffer.byteLength(text);
+      assert.equal(bytes, name === "large" ? project.body.limit : 200000);
+    }
+    await Promise.all([["large",full], ["escaped",escaped]].map(async ([name,text]) => {
+      assert.deepEqual(await save(name, version(original), text), {status:200,body:{version:version(text)}});
+      assert.equal(readFileSync(source(name), "utf8"), text);
+      assert.equal((await post("/open",{id:id(name)})).body.text, text);
+      assert.equal((await save(name, version(text), full+"!")).status, 413);
+      assert.equal(readFileSync(source(name), "utf8"), text);
+      const short = "// " + name;
+      assert.equal((await save(name, version(text), short)).status, 200);
+      assert.equal(readFileSync(source(name), "utf8"), short);
+    }));
   });
 });

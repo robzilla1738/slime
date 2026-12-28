@@ -103,6 +103,21 @@ impl Tbaa {
         Self { nodes, cold_true, cold_false, hdr: Some(hdr), cols: Some(cols), column_loops, col_tags }
     }
 
+    /// Keep the explicit scalar reference loop scalar at release optimization
+    /// levels, including after inlining into its public checked wrapper.
+    pub(crate) fn scalar_loop(&mut self, debug: Option<&mut DebugInfo<'_>>) -> usize {
+        let node = |id| format!(
+            r#"distinct !{{!{id}, !{{!"llvm.loop.vectorize.enable", i1 false}}, !{{!"llvm.loop.unroll.disable"}}}}"#
+        );
+        if let Some(info) = debug {
+            info.add_raw_node_with_id(node)
+        } else {
+            let id = self.nodes.len();
+            self.nodes.push(node(id));
+            id
+        }
+    }
+
     pub(crate) fn hdr_suffix(&self) -> String {
         self.hdr.map_or_else(String::new, |id| format!(", !tbaa !{id}"))
     }

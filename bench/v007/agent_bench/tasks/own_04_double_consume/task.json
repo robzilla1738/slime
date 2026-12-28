@@ -1,0 +1,7 @@
+{
+  "id": "own_04_double_consume",
+  "category": "ownership",
+  "title": "Double consumption of linear lock token",
+  "prompt": "Fix `use_lock` so the `@linear` `Lock` is consumed exactly once and returns `id + 10`.",
+  "expected_broken_code": "E0407"
+}

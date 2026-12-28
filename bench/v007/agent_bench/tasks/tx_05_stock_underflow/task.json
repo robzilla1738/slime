@@ -1,0 +1,6 @@
+{
+  "id": "tx_05_stock_underflow",
+  "category": "transaction",
+  "title": "Unguarded stock debit underflows when qty exceeds stock",
+  "prompt": "Guard `remaining_after_debit(stock, qty)` so `qty > stock` returns `stock` without trapping."
+}

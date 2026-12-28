@@ -1,0 +1,14 @@
+@linear
+pub struct Token { pub id: u32 }
+
+@no_alloc
+pub fn consume_token(take tok: Token) -> u32 {
+    let Token { id } = tok
+    id
+}
+
+@no_alloc
+pub fn finish_token(id: u32) -> u32 {
+    let tok = Token { id }
+    consume_token(take tok)
+}

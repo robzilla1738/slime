@@ -1,0 +1,90 @@
+// Check the catalogued file, TCP and SQLite operations with real OS providers.
+// Return the operation ID on a failed handle acquisition.
+fn files() -> i32 uses { Fs } {
+    assert match Fs.mkdir_all("notes") { Ok(_) => true, _ => false }
+    let f = match Fs.open("notes/a", 15u32) { Ok(x) => x, Err(_) => { return 101 } }
+    assert match f.write("a".as_bytes()) { Ok(1usize) => true, _ => false }
+    assert match f.sync() { Ok(_) => true, _ => false }
+    assert match f.close() { Ok(_) => true, _ => false }
+    assert match Fs.rename("notes/a", "notes/b") { Ok(_) => true, _ => false }
+    assert match Fs.sync_dir("notes") { Ok(_) => true, _ => false }
+    assert match Fs.stat("notes/b") { Ok(_) => true, _ => false }
+    let reader = match Fs.open("notes/b", 1u32) { Ok(x) => x, Err(_) => { return 101 } }
+    let mut buf = [0u8; 1]
+    assert match reader.read(buf.as_slice()) { Ok(1usize) => true, _ => false }
+    assert buf[0] == 97u8
+    assert match reader.close() { Ok(_) => true, _ => false }
+    assert match Fs.remove("notes/b") { Ok(_) => true, _ => false }
+    assert match Fs.mkdir_p("notes/meta") { Ok(_) => true, _ => false }
+    assert match Fs.write_atomic("notes/meta/a", "x".as_bytes()) { Ok(_) => true, _ => false }
+    assert match Fs.exists("notes/meta/a") { Ok(found) => found, Err(_) => false }
+    assert match Fs.read_bytes("notes/meta/a") { Ok(data) => data.len() == 1usize && data[0] == 120u8, Err(_) => false }
+    assert match Fs.read_dir("notes/meta") { Ok(entries) => entries.len() == 1usize, Err(_) => false }
+    0
+}
+
+fn network() -> i32 uses { Net, Clock } {
+    let deadline = Clock.deadline_after_ns(5000000000u64)
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(x) => x, Err(_) => { return 201 } }
+    let addr = match listener.local_addr() { Ok(x) => x, Err(_) => { let _ = listener.close(); return 202 } }
+    let client = match Net.tcp_connect(addr, deadline) { Ok(x) => x, Err(_) => { let _ = listener.close(); return 204 } }
+    let pair = match listener.accept(deadline) { Ok(x) => x, Err(_) => { let _ = client.close(); let _ = listener.close(); return 203 } }
+    let (server, _peer) = pair
+    assert match client.write("b".as_bytes(), deadline) { Ok(1usize) => true, _ => false }
+    assert match server.poll_ready(1u32, deadline) { Ok(events) => (events & 1u32) != 0u32, Err(_) => false }
+    let mut buf = [0u8; 1]
+    assert match server.read(buf.as_slice(), deadline) { Ok(1usize) => true, _ => false }
+    assert buf[0] == 98u8
+    assert match client.shutdown_write() { Ok(_) => true, _ => false }
+    assert match client.close() { Ok(_) => true, _ => false }
+    assert match server.close() { Ok(_) => true, _ => false }
+    assert match listener.close() { Ok(_) => true, _ => false }
+    0
+}
+
+fn database() -> i32 uses { Db } {
+    let deadline = 18446744073709551615u64
+    let conn = match Db.open(":memory:", deadline) { Ok(x) => x, Err(_) => { return 301 } }
+    assert match conn.set_busy_deadline(deadline) { Ok(_) => true, _ => false }
+    let setup = match conn.prepare("CREATE TABLE sample(n INTEGER, f REAL, t TEXT, b BLOB, z TEXT)") { Ok(x) => x, Err(_) => { let _ = conn.close(); return 303 } }
+    assert match setup.exec(deadline) { Ok(_) => true, _ => false }
+    assert match setup.finalize() { Ok(_) => true, _ => false }
+    assert match conn.schema_version() { Ok(version) => version > 0u64, Err(_) => false }
+    let tx = match conn.begin_tx(deadline) { Ok(x) => x, Err(_) => { let _ = conn.close(); return 317 } }
+    let stmt = match conn.prepare("INSERT INTO sample VALUES (?1, ?2, ?3, ?4, ?5)") { Ok(x) => x, Err(_) => { let _ = tx.rollback(); let _ = conn.close(); return 303 } }
+    assert match stmt.bind_i64(1i32, 42i64) { Ok(_) => true, _ => false }
+    assert match stmt.bind_f64(2i32, 1.5f64) { Ok(_) => true, _ => false }
+    assert match stmt.bind_text(3i32, "test") { Ok(_) => true, _ => false }
+    assert match stmt.bind_blob(4i32, "x".as_bytes()) { Ok(_) => true, _ => false }
+    assert match stmt.bind_null(5i32) { Ok(_) => true, _ => false }
+    assert match stmt.exec(deadline) { Ok(1u64) => true, _ => false }
+    assert match stmt.finalize() { Ok(_) => true, _ => false }
+    assert match tx.commit() { Ok(_) => true, _ => false }
+    let tx2 = match conn.begin_tx(deadline) { Ok(x) => x, Err(_) => { let _ = conn.close(); return 317 } }
+    let clear = match conn.prepare("DELETE FROM sample") { Ok(x) => x, Err(_) => { let _ = tx2.rollback(); let _ = conn.close(); return 303 } }
+    assert match clear.exec(deadline) { Ok(1u64) => true, _ => false }
+    assert match clear.finalize() { Ok(_) => true, _ => false }
+    assert match tx2.rollback() { Ok(_) => true, _ => false }
+    let select = match conn.prepare("SELECT n, f, t, b, z FROM sample") { Ok(x) => x, Err(_) => { let _ = conn.close(); return 303 } }
+    let rows = match select.query(deadline) { Ok(x) => x, Err(_) => { let _ = select.finalize(); let _ = conn.close(); return 309 } }
+    assert rows.col_count() == 5u32
+    assert rows.row_count() == 1u32
+    assert match rows.col_name(0u32) { Ok(name) => name.len() == 1usize, Err(_) => false }
+    assert match rows.cell_type(0u32, 4u32) { Ok(0u32) => true, _ => false }
+    assert match rows.cell_i64(0u32, 0u32) { Ok(42i64) => true, _ => false }
+    assert match rows.cell_f64(0u32, 1u32) { Ok(real) => real == 1.5f64, Err(_) => false }
+    assert match rows.cell_bytes(0u32, 2u32) { Ok(text) => text.len() == 4usize && text[0] == 116u8, Err(_) => false }
+    assert match rows.cell_bytes(0u32, 3u32) { Ok(bytes) => bytes.len() == 1usize && bytes[0] == 120u8, Err(_) => false }
+    assert match rows.free() { Ok(_) => true, _ => false }
+    assert match select.finalize() { Ok(_) => true, _ => false }
+    assert match conn.close() { Ok(_) => true, _ => false }
+    0
+}
+
+pub fn main() -> i32 uses { Fs, Net, Clock, Db } {
+    let fs = files()
+    if fs != 0 { return fs }
+    let net = network()
+    if net != 0 { return net }
+    database()
+}

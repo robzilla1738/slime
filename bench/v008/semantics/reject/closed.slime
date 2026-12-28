@@ -1,0 +1,5 @@
+pub fn double_close() -> Result<(), IoError> uses { Fs } {
+    let f = Fs.open("entry.txt", 1u32)?
+    f.close()?
+    f.close()
+}

@@ -1,0 +1,5 @@
+@no_alloc
+pub fn scale_pow2(x: u32, shift: u32) -> u64 {
+    let _ = shift
+    x.to_u64()
+}

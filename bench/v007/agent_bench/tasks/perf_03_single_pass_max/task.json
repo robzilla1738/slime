@@ -1,0 +1,6 @@
+{
+  "id": "perf_03_single_pass_max",
+  "category": "performance",
+  "title": "Redundant nested scan computes wrong step count",
+  "prompt": "Replace the quadratic scan in `max_value_with_steps` with a single-pass O(n) scan returning `(max, steps)` where `steps <= len`."
+}

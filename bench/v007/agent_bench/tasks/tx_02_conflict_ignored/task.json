@@ -1,0 +1,6 @@
+{
+  "id": "tx_02_conflict_ignored",
+  "category": "transaction",
+  "title": "Reused request ID with changed qty returns 200 instead of 409",
+  "prompt": "Fix `receipt_status` so matching `(prior_sku, prior_qty)` returns 200, changed payload returns 409, and empty prior returns 201."
+}

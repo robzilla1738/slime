@@ -19,6 +19,9 @@ struct SnapEntry {
     crc: u32,
 }
 
+/// Raw `(key, value)` entry pair returned by [`Store::scan_table`].
+pub type KeyValue = (Vec<u8>, Vec<u8>);
+
 /// Summary statistics returned from [`Store::stats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreStats {
@@ -143,7 +146,14 @@ impl<F: StoreFs> Store<F> {
                 if offset < SNAPSHOT_HEADER_LEN as u64 || end > idx_offset {
                     return Err(StoreError::Corrupt("snapshot entry out of data bounds".into()));
                 }
-                snapshot_index.insert((table, key), SnapEntry { offset, len, crc });
+                if snapshot_index
+                    .insert((table.clone(), key), SnapEntry { offset, len, crc })
+                    .is_some()
+                {
+                    return Err(StoreError::Corrupt(format!(
+                        "snapshot.cow duplicate index entry in `{table}`"
+                    )));
+                }
             }
             if !cur.is_empty() {
                 return Err(StoreError::Corrupt("trailing bytes in snapshot index".into()));
@@ -228,23 +238,76 @@ impl<F: StoreFs> Store<F> {
 
     /// Reads a committed entry from `(table, key)`, verifying per-entry CRC32C when paged from disk.
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut cur_val = None;
         let lookup = (table.to_owned(), key.to_vec());
         if let Some(ov) = self.overlay.get(&lookup) {
-            return Ok(ov.clone());
+            cur_val = ov.clone();
+        } else if let Some(entry) = self.snapshot_index.get(&lookup) {
+            let data = self
+                .fs
+                .read_range(SNAPSHOT_NAME, entry.offset, entry.len as usize)?;
+            if crc32c(&data) != entry.crc {
+                return Err(StoreError::Corrupt(format!(
+                    "CRC32C mismatch reading `{table}` entry at offset {}",
+                    entry.offset
+                )));
+            }
+            cur_val = Some(data);
         }
-        let Some(entry) = self.snapshot_index.get(&lookup) else {
-            return Ok(None);
-        };
-        let data = self
-            .fs
-            .read_range(SNAPSHOT_NAME, entry.offset, entry.len as usize)?;
-        if crc32c(&data) != entry.crc {
-            return Err(StoreError::Corrupt(format!(
-                "CRC32C mismatch reading `{table}` entry at offset {}",
-                entry.offset
+        Ok(cur_val)
+    }
+
+    /// Returns whether `(table, key)` currently exists in committed state.
+    pub fn exists(&self, table: &str, key: &[u8]) -> Result<bool, StoreError> {
+        Ok(self.get(table, key)?.is_some())
+    }
+
+    /// Returns all committed `(key, value)` entries for `table` in sorted key order.
+    pub fn scan_table(&self, table: &str) -> Result<Vec<KeyValue>, StoreError> {
+        let mut keys = std::collections::BTreeSet::new();
+        for (t, k) in self.snapshot_index.keys() {
+            if t == table {
+                keys.insert(k.clone());
+            }
+        }
+        for ((t, k), v) in &self.overlay {
+            if t == table {
+                if v.is_some() {
+                    keys.insert(k.clone());
+                } else {
+                    keys.remove(k);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(v) = self.get(table, &k)? {
+                out.push((k, v));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads the stored schema version from reserved metadata table `__slime_meta__` (`0` if unset).
+    pub fn schema_version(&self) -> Result<u64, StoreError> {
+        match self.get("__slime_meta__", b"schema_version")? {
+            None => Ok(0),
+            Some(bytes) if bytes.len() == 8 => {
+                Ok(u64::from_le_bytes(bytes.try_into().expect("8B")))
+            }
+            Some(_) => Err(StoreError::Corrupt("invalid __slime_meta__ schema_version length".into())),
+        }
+    }
+
+    /// Verifies that the stored schema version matches `expected`.
+    pub fn require_schema_version(&self, expected: u64) -> Result<(), StoreError> {
+        let actual = self.schema_version()?;
+        if actual != expected {
+            return Err(StoreError::SchemaMismatch(format!(
+                "expected schema version {expected}, got {actual}"
             )));
         }
-        Ok(Some(data))
+        Ok(())
     }
 
     /// Begins a read-your-own-writes transaction; dropping without `commit()` rolls back cleanly.
@@ -272,11 +335,14 @@ impl<F: StoreFs> Store<F> {
         if ops.is_empty() {
             return Ok(self.durable_seq);
         }
-        let next_seq = self.durable_seq + 1;
+        let next_seq = self
+            .durable_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidState("WAL sequence overflow".into()))?;
         let frame = encode_wal_frame(next_seq, ops)?;
         let prev_len = self.wal_len;
         if let Err(err) = self.fs.append(WAL_NAME, &frame) {
-            if self.fs.truncate(WAL_NAME, prev_len).is_err() {
+            if self.fs.truncate(WAL_NAME, prev_len).is_err() || self.fs.sync(WAL_NAME).is_err() {
                 self.wal_dirty = true;
             }
             return Err(err);
@@ -284,6 +350,9 @@ impl<F: StoreFs> Store<F> {
         if let Err(err) = self.fs.sync(WAL_NAME) {
             if self.fs.truncate(WAL_NAME, prev_len).is_err() || self.fs.sync(WAL_NAME).is_err() {
                 self.wal_dirty = true;
+                return Err(StoreError::CommitUncertain(format!(
+                    "sync failed ({err}) and WAL rollback truncate/sync failed; reopen and reconcile"
+                )));
             }
             return Err(err);
         }
@@ -304,6 +373,13 @@ impl<F: StoreFs> Store<F> {
             return Err(StoreError::InvalidState(
                 "WAL tail is dirty after failed rollback; reopen store to recover".into(),
             ));
+        }
+        if self.fs.exists(SNAPSHOT_NAME)
+            && self.overlay.is_empty()
+            && self.wal_len == 0
+            && self.checkpoint_seq == self.durable_seq
+        {
+            return Ok(self.checkpoint_seq);
         }
         let mut live_keys: std::collections::BTreeSet<(String, Vec<u8>)> =
             self.snapshot_index.keys().cloned().collect();
@@ -452,15 +528,58 @@ impl<F: StoreFs> Tx<'_, F> {
         self.ops.push(WalOp::Put { table, key, value });
     }
 
-    /// Stages a table row insert using a monotonic 8-byte big-endian row ID.
-    pub fn insert_row(&mut self, table: impl Into<String>, value: Vec<u8>) -> u64 {
+    /// Stages a map insert/overwrite only if `(table, key)` does not already exist in this tx or store.
+    pub fn put_if_absent(
+        &mut self,
+        table: impl Into<String>,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), StoreError> {
         let table = table.into();
-        let next = self.store.row_counters.entry(table.clone()).or_insert(0);
-        *next += 1;
-        let id = *next;
+        if self.get(&table, &key)?.is_some() {
+            return Err(StoreError::DuplicateKey(format!(
+                "key already exists in table `{table}`"
+            )));
+        }
+        self.put(table, key, value);
+        Ok(())
+    }
+
+    /// Returns whether `(table, key)` exists in transaction-local read-your-own-writes view.
+    pub fn exists(&self, table: &str, key: &[u8]) -> Result<bool, StoreError> {
+        Ok(self.get(table, key)?.is_some())
+    }
+
+    /// Atomically updates the stored schema version in `__slime_meta__`.
+    pub fn set_schema_version(&mut self, version: u64) {
+        self.put(
+            "__slime_meta__",
+            b"schema_version".to_vec(),
+            version.to_le_bytes().to_vec(),
+        );
+    }
+
+    /// Stages a table row insert using a checked monotonic 8-byte big-endian row ID.
+    pub fn try_insert_row(
+        &mut self,
+        table: impl Into<String>,
+        value: Vec<u8>,
+    ) -> Result<u64, StoreError> {
+        let table = table.into();
+        let cur = self.store.row_counters.get(&table).copied().unwrap_or(0);
+        let id = cur
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidState("row ID overflow".into()))?;
+        self.store.row_counters.insert(table.clone(), id);
         let key = id.to_be_bytes().to_vec();
         self.put(table, key, value);
-        id
+        Ok(id)
+    }
+
+    /// Stages a table row insert using a monotonic 8-byte big-endian row ID.
+    pub fn insert_row(&mut self, table: impl Into<String>, value: Vec<u8>) -> u64 {
+        self.try_insert_row(table, value)
+            .expect("row ID counter overflow")
     }
 
     /// Stages a delete visible only inside this transaction until commit.

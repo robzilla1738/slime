@@ -25,6 +25,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <pthread.h>
+#include <signal.h>
 #endif
 
 struct slime_tls_session_t {
@@ -267,7 +268,21 @@ static const char SLIME_HEALTH_REQ[] =
 static const char SLIME_HEALTH_RESP[] =
     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
 
+static pthread_once_t g_slime_tls_sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void slime_tls_ignore_sigpipe_once(void) {
+    struct sigaction old;
+    if (sigaction(SIGPIPE, NULL, &old) == 0 && old.sa_handler == SIG_DFL) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        (void)sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGPIPE, &sa, NULL);
+    }
+}
+
 static void disable_sigpipe(int fd) {
+    (void)pthread_once(&g_slime_tls_sigpipe_once, slime_tls_ignore_sigpipe_once);
 #ifdef SO_NOSIGPIPE
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
@@ -668,3 +683,533 @@ int slime_tls_openssl_loopback_https_test(void) {
     return SLIME_TLS_ERR_UNSUPPORTED;
 #endif
 }
+
+/* ========================================================================= */
+/* Production OpenSSL TLS 1.2/1.3 Server & Client API with Live Cert Rotate  */
+/* ========================================================================= */
+
+#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+
+#include <openssl/bn.h>
+#include <sys/time.h>
+
+struct slime_tls_server_ctx {
+    pthread_rwlock_t lock;
+    SSL_CTX *active;
+    uint16_t min_version;
+    unsigned char alpn_wire[128];
+    unsigned int alpn_wire_len;
+    uint64_t epoch;
+};
+
+struct slime_tls_client_ctx {
+    SSL_CTX *ctx;
+    uint16_t min_version;
+};
+
+struct slime_tls_conn {
+    SSL *ssl;
+};
+
+static int encode_alpn_csv(const char *csv, unsigned char *out, unsigned int cap, unsigned int *out_len) {
+    *out_len = 0;
+    if (!csv || csv[0] == '\0') {
+        return SLIME_TLS_OK;
+    }
+    unsigned int pos = 0;
+    const char *p = csv;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *start = p;
+        while (*p != '\0' && *p != ',' && *p != ' ') {
+            p++;
+        }
+        size_t len = (size_t)(p - start);
+        if (len == 0 || len > 31 || pos + 1 + len > cap) {
+            return SLIME_TLS_ERR_INVAL;
+        }
+        out[pos++] = (unsigned char)len;
+        memcpy(out + pos, start, len);
+        pos += (unsigned int)len;
+    }
+    *out_len = pos;
+    return SLIME_TLS_OK;
+}
+
+static int select_dynamic_alpn(
+    SSL *ssl,
+    const unsigned char **out,
+    unsigned char *outlen,
+    const unsigned char *in,
+    unsigned int inlen,
+    void *arg) {
+    (void)ssl;
+    const slime_tls_server_ctx_t *srv = (const slime_tls_server_ctx_t *)arg;
+    if (!srv || srv->alpn_wire_len == 0) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    unsigned char *selected = NULL;
+    if (SSL_select_next_proto(
+            &selected, outlen, srv->alpn_wire, srv->alpn_wire_len, in, inlen)
+        != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static void apply_socket_timeout(int fd, uint32_t timeout_ms) {
+    if (timeout_ms == 0) {
+        return;
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000U);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+}
+
+static int build_server_ssl_ctx(
+    const char *cert_pem_path,
+    const char *key_pem_path,
+    uint16_t min_version,
+    slime_tls_server_ctx_t *owner,
+    SSL_CTX **out_ssl_ctx) {
+    if (!cert_pem_path || !key_pem_path || !out_ssl_ctx) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) {
+        return SLIME_TLS_ERR_IO;
+    }
+    int ossl_min = (min_version == 0x0303U) ? TLS1_2_VERSION : TLS1_3_VERSION;
+    if (SSL_CTX_set_min_proto_version(ctx, ossl_min) != 1
+        || SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1
+        || SSL_CTX_use_certificate_chain_file(ctx, cert_pem_path) != 1
+        || SSL_CTX_use_PrivateKey_file(ctx, key_pem_path, SSL_FILETYPE_PEM) != 1) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    if (owner->alpn_wire_len > 0) {
+        SSL_CTX_set_alpn_select_cb(ctx, select_dynamic_alpn, owner);
+    }
+    *out_ssl_ctx = ctx;
+    return SLIME_TLS_OK;
+}
+
+int slime_tls_server_ctx_create(
+    const char *cert_pem_path,
+    const char *key_pem_path,
+    uint16_t min_version,
+    const char *alpn_csv,
+    slime_tls_server_ctx_t **out_ctx) {
+    if (!cert_pem_path || !key_pem_path || !out_ctx) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    if (min_version != 0 && min_version != 0x0303U && min_version != 0x0304U) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    slime_tls_server_ctx_t *srv = (slime_tls_server_ctx_t *)calloc(1, sizeof(*srv));
+    if (!srv) {
+        return SLIME_TLS_ERR_IO;
+    }
+    srv->min_version = (min_version == 0) ? 0x0304U : min_version;
+    if (encode_alpn_csv(alpn_csv, srv->alpn_wire, (unsigned int)sizeof(srv->alpn_wire), &srv->alpn_wire_len) != SLIME_TLS_OK) {
+        free(srv);
+        return SLIME_TLS_ERR_INVAL;
+    }
+    if (pthread_rwlock_init(&srv->lock, NULL) != 0) {
+        free(srv);
+        return SLIME_TLS_ERR_IO;
+    }
+    int rc = build_server_ssl_ctx(cert_pem_path, key_pem_path, srv->min_version, srv, &srv->active);
+    if (rc != SLIME_TLS_OK) {
+        pthread_rwlock_destroy(&srv->lock);
+        free(srv);
+        return rc;
+    }
+    srv->epoch = 1;
+    *out_ctx = srv;
+    return SLIME_TLS_OK;
+}
+
+int slime_tls_server_ctx_rotate(
+    slime_tls_server_ctx_t *ctx,
+    const char *cert_pem_path,
+    const char *key_pem_path) {
+    if (!ctx || !cert_pem_path || !key_pem_path) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    SSL_CTX *next = NULL;
+    int rc = build_server_ssl_ctx(cert_pem_path, key_pem_path, ctx->min_version, ctx, &next);
+    if (rc != SLIME_TLS_OK) {
+        /* Old valid SSL_CTX stays active untouched on failed rotation. */
+        return rc;
+    }
+    pthread_rwlock_wrlock(&ctx->lock);
+    SSL_CTX *old = ctx->active;
+    ctx->active = next;
+    ctx->epoch++;
+    pthread_rwlock_unlock(&ctx->lock);
+    if (old) {
+        SSL_CTX_free(old);
+    }
+    return SLIME_TLS_OK;
+}
+
+uint64_t slime_tls_server_ctx_epoch(const slime_tls_server_ctx_t *ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    pthread_rwlock_rdlock(&((slime_tls_server_ctx_t *)ctx)->lock);
+    uint64_t ep = ctx->epoch;
+    pthread_rwlock_unlock(&((slime_tls_server_ctx_t *)ctx)->lock);
+    return ep;
+}
+
+void slime_tls_server_ctx_destroy(slime_tls_server_ctx_t *ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->active) {
+        SSL_CTX_free(ctx->active);
+    }
+    pthread_rwlock_destroy(&ctx->lock);
+    free(ctx);
+}
+
+int slime_tls_client_ctx_create(
+    const char *ca_pem_path,
+    bool use_system_roots,
+    uint16_t min_version,
+    const char *alpn_csv,
+    slime_tls_client_ctx_t **out_ctx) {
+    if (!out_ctx) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    if ((!ca_pem_path || ca_pem_path[0] == '\0') && !use_system_roots) {
+        /* Explicit trust roots are mandatory; verification can never be disabled. */
+        return SLIME_TLS_ERR_INVAL;
+    }
+    if (min_version != 0 && min_version != 0x0303U && min_version != 0x0304U) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        return SLIME_TLS_ERR_IO;
+    }
+    int ossl_min = (min_version == 0x0303U) ? TLS1_2_VERSION : TLS1_3_VERSION;
+    if (SSL_CTX_set_min_proto_version(ctx, ossl_min) != 1
+        || SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_IO;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (use_system_roots && SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    if (ca_pem_path && ca_pem_path[0] != '\0'
+        && SSL_CTX_load_verify_locations(ctx, ca_pem_path, NULL) != 1) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    unsigned char wire[128];
+    unsigned int wire_len = 0;
+    if (encode_alpn_csv(alpn_csv, wire, (unsigned int)sizeof(wire), &wire_len) != SLIME_TLS_OK) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_INVAL;
+    }
+    if (wire_len > 0 && SSL_CTX_set_alpn_protos(ctx, wire, wire_len) != 0) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_INVAL;
+    }
+    slime_tls_client_ctx_t *cli = (slime_tls_client_ctx_t *)calloc(1, sizeof(*cli));
+    if (!cli) {
+        SSL_CTX_free(ctx);
+        return SLIME_TLS_ERR_IO;
+    }
+    cli->ctx = ctx;
+    cli->min_version = (min_version == 0) ? 0x0304U : min_version;
+    *out_ctx = cli;
+    return SLIME_TLS_OK;
+}
+
+void slime_tls_client_ctx_destroy(slime_tls_client_ctx_t *ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->ctx) {
+        SSL_CTX_free(ctx->ctx);
+    }
+    free(ctx);
+}
+
+int slime_tls_accept_fd(
+    slime_tls_server_ctx_t *ctx,
+    int fd,
+    uint32_t timeout_ms,
+    slime_tls_conn_t **out_conn) {
+    if (!ctx || fd < 0 || !out_conn) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    disable_sigpipe(fd);
+    apply_socket_timeout(fd, timeout_ms);
+    pthread_rwlock_rdlock(&ctx->lock);
+    SSL *ssl = SSL_new(ctx->active);
+    pthread_rwlock_unlock(&ctx->lock);
+    if (!ssl) {
+        return SLIME_TLS_ERR_IO;
+    }
+    if (SSL_set_fd(ssl, fd) != 1 || SSL_accept(ssl) != 1) {
+        SSL_free(ssl);
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    slime_tls_conn_t *conn = (slime_tls_conn_t *)calloc(1, sizeof(*conn));
+    if (!conn) {
+        SSL_free(ssl);
+        return SLIME_TLS_ERR_IO;
+    }
+    conn->ssl = ssl;
+    *out_conn = conn;
+    return SLIME_TLS_OK;
+}
+
+int slime_tls_connect_fd(
+    slime_tls_client_ctx_t *ctx,
+    int fd,
+    const char *server_name,
+    uint32_t timeout_ms,
+    slime_tls_conn_t **out_conn,
+    long *out_verify_code) {
+    if (out_verify_code) {
+        *out_verify_code = 0;
+    }
+    if (!ctx || fd < 0 || !server_name || server_name[0] == '\0' || !out_conn) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    disable_sigpipe(fd);
+    apply_socket_timeout(fd, timeout_ms);
+    SSL *ssl = SSL_new(ctx->ctx);
+    if (!ssl || SSL_set_fd(ssl, fd) != 1) {
+        if (ssl) {
+            SSL_free(ssl);
+        }
+        return SLIME_TLS_ERR_IO;
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    bool is_ip = (inet_pton(AF_INET, server_name, &v4) == 1)
+        || (inet_pton(AF_INET6, server_name, &v6) == 1);
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    if (!param) {
+        SSL_free(ssl);
+        return SLIME_TLS_ERR_IO;
+    }
+    if (is_ip) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, server_name) != 1) {
+            SSL_free(ssl);
+            return SLIME_TLS_ERR_INVAL;
+        }
+    } else {
+        if (SSL_set_tlsext_host_name(ssl, server_name) != 1) {
+            SSL_free(ssl);
+            return SLIME_TLS_ERR_INVAL;
+        }
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (X509_VERIFY_PARAM_set1_host(param, server_name, 0) != 1) {
+            SSL_free(ssl);
+            return SLIME_TLS_ERR_INVAL;
+        }
+    }
+    int hs = SSL_connect(ssl);
+    long vr = SSL_get_verify_result(ssl);
+    if (out_verify_code) {
+        *out_verify_code = vr;
+    }
+    if (hs != 1 || vr != X509_V_OK) {
+        SSL_free(ssl);
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    slime_tls_conn_t *conn = (slime_tls_conn_t *)calloc(1, sizeof(*conn));
+    if (!conn) {
+        SSL_free(ssl);
+        return SLIME_TLS_ERR_IO;
+    }
+    conn->ssl = ssl;
+    *out_conn = conn;
+    return SLIME_TLS_OK;
+}
+
+int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t *out_read) {
+    if (!conn || !out_read || (cap > 0 && !buf)) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    *out_read = 0;
+    if (cap == 0) {
+        return SLIME_TLS_OK;
+    }
+    int req = (cap > (size_t)0x7fffffffU) ? 0x7fffffff : (int)cap;
+    int n = SSL_read(conn->ssl, buf, req);
+    if (n > 0) {
+        *out_read = (size_t)n;
+        return SLIME_TLS_OK;
+    }
+    int err = SSL_get_error(conn->ssl, n);
+    if (err == SSL_ERROR_ZERO_RETURN) {
+        *out_read = 0;
+        return SLIME_TLS_OK;
+    }
+    return SLIME_TLS_ERR_IO;
+}
+
+int slime_tls_conn_write(slime_tls_conn_t *conn, const uint8_t *buf, size_t len, size_t *out_written) {
+    if (!conn || !out_written || (len > 0 && !buf)) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    *out_written = 0;
+    if (len == 0) {
+        return SLIME_TLS_OK;
+    }
+    int req = (len > (size_t)0x7fffffffU) ? 0x7fffffff : (int)len;
+    int n = SSL_write(conn->ssl, buf, req);
+    if (n > 0) {
+        *out_written = (size_t)n;
+        return SLIME_TLS_OK;
+    }
+    return SLIME_TLS_ERR_IO;
+}
+
+int slime_tls_conn_shutdown(slime_tls_conn_t *conn) {
+    if (!conn) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    (void)SSL_shutdown(conn->ssl);
+    return SLIME_TLS_OK;
+}
+
+uint16_t slime_tls_conn_version(const slime_tls_conn_t *conn) {
+    if (!conn) {
+        return 0;
+    }
+    int v = SSL_version(conn->ssl);
+    if (v == TLS1_3_VERSION) {
+        return 0x0304U;
+    }
+    if (v == TLS1_2_VERSION) {
+        return 0x0303U;
+    }
+    return (uint16_t)v;
+}
+
+int slime_tls_conn_alpn(const slime_tls_conn_t *conn, char *buf, size_t cap) {
+    if (!conn || !buf || cap == 0) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    const unsigned char *alpn = NULL;
+    unsigned int len = 0;
+    SSL_get0_alpn_selected(conn->ssl, &alpn, &len);
+    if (!alpn || len == 0) {
+        buf[0] = '\0';
+        return SLIME_TLS_OK;
+    }
+    if ((size_t)len + 1 > cap) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    memcpy(buf, alpn, len);
+    buf[len] = '\0';
+    return SLIME_TLS_OK;
+}
+
+int slime_tls_conn_peer_cert_serial_hex(const slime_tls_conn_t *conn, char *buf, size_t cap) {
+    if (!conn || !buf || cap < 2) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    X509 *cert = SSL_get1_peer_certificate(conn->ssl);
+    if (!cert) {
+        return SLIME_TLS_ERR_VERIFY;
+    }
+    const ASN1_INTEGER *serial = X509_get0_serialNumber(cert);
+    BIGNUM *bn = serial ? ASN1_INTEGER_to_BN(serial, NULL) : NULL;
+    char *hex = bn ? BN_bn2hex(bn) : NULL;
+    int rc = SLIME_TLS_ERR_IO;
+    if (hex) {
+        size_t n = strlen(hex);
+        if (n + 1 <= cap) {
+            memcpy(buf, hex, n + 1);
+            rc = SLIME_TLS_OK;
+        }
+        OPENSSL_free(hex);
+    }
+    if (bn) {
+        BN_free(bn);
+    }
+    X509_free(cert);
+    return rc;
+}
+
+void slime_tls_conn_destroy(slime_tls_conn_t *conn) {
+    if (!conn) {
+        return;
+    }
+    if (conn->ssl) {
+        SSL_free(conn->ssl);
+    }
+    free(conn);
+}
+
+#else /* !SLIME_USE_OPENSSL */
+
+int slime_tls_server_ctx_create(const char *a, const char *b, uint16_t c, const char *d, slime_tls_server_ctx_t **e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_server_ctx_rotate(slime_tls_server_ctx_t *a, const char *b, const char *c) {
+    (void)a; (void)b; (void)c;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+uint64_t slime_tls_server_ctx_epoch(const slime_tls_server_ctx_t *a) { (void)a; return 0; }
+void slime_tls_server_ctx_destroy(slime_tls_server_ctx_t *a) { (void)a; }
+int slime_tls_client_ctx_create(const char *a, bool b, uint16_t c, const char *d, slime_tls_client_ctx_t **e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+void slime_tls_client_ctx_destroy(slime_tls_client_ctx_t *a) { (void)a; }
+int slime_tls_accept_fd(slime_tls_server_ctx_t *a, int b, uint32_t c, slime_tls_conn_t **d) {
+    (void)a; (void)b; (void)c; (void)d;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_connect_fd(slime_tls_client_ctx_t *a, int b, const char *c, uint32_t d, slime_tls_conn_t **e, long *f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_conn_read(slime_tls_conn_t *a, uint8_t *b, size_t c, size_t *d) {
+    (void)a; (void)b; (void)c; (void)d;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_conn_write(slime_tls_conn_t *a, const uint8_t *b, size_t c, size_t *d) {
+    (void)a; (void)b; (void)c; (void)d;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_conn_shutdown(slime_tls_conn_t *a) { (void)a; return SLIME_TLS_ERR_UNSUPPORTED; }
+uint16_t slime_tls_conn_version(const slime_tls_conn_t *a) { (void)a; return 0; }
+int slime_tls_conn_alpn(const slime_tls_conn_t *a, char *b, size_t c) {
+    (void)a; (void)b; (void)c;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_conn_peer_cert_serial_hex(const slime_tls_conn_t *a, char *b, size_t c) {
+    (void)a; (void)b; (void)c;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+void slime_tls_conn_destroy(slime_tls_conn_t *a) { (void)a; }
+
+#endif /* SLIME_USE_OPENSSL */

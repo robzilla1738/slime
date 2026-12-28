@@ -107,7 +107,8 @@ impl PackageInterface {
         hir: &HirModule,
         public_items: &BTreeSet<String>,
     ) -> Self {
-        Self::project(name, version, targets, hir, public_items, &str::to_owned)
+        let public = public_items.iter().map(|name| (name.clone(), vec![name.clone()])).collect();
+        Self::project(name, version, targets, hir, &public, &str::to_owned)
     }
 
     /// Project every package from the same checked graph. A type declared by another
@@ -126,9 +127,12 @@ impl PackageInterface {
                 Some((owner, item)) => format!("{owner}.{item}"),
                 None => symbol.to_owned(),
             };
-            let public = pkg.public_items.iter()
-                .map(|item| graph.symbol(&pkg.name, item))
-                .collect();
+            // A definition can have several public paths through re-exports.
+            // Retain the original package identity in signature types.
+            let mut public = BTreeMap::<_, Vec<_>>::new();
+            for (path, symbol) in &pkg.public_symbols {
+                public.entry(symbol.clone()).or_default().push(path.clone());
+            }
             let interface = Self::project(
                 &pkg.name,
                 &pkg.version,
@@ -147,7 +151,7 @@ impl PackageInterface {
         version: &str,
         targets: &[TargetKind],
         hir: &HirModule,
-        public_items: &BTreeSet<String>,
+        public_items: &BTreeMap<String, Vec<String>>,
         display: &dyn Fn(&str) -> String,
     ) -> Self {
         let format_hir_ty = |ty: &slime_hir::HirType| type_label(ty, display);
@@ -155,24 +159,27 @@ impl PackageInterface {
         let mut functions = Vec::new();
         let mut fn_ids: Vec<_> = hir.fns.keys().copied().collect();
         fn_ids.sort();
-        for did in fn_ids {
+        let public_names = |symbol: &str| public_items.get(symbol).into_iter().flatten();
+        for (f, owner, path) in fn_ids.into_iter().flat_map(|did| {
             let f = &hir.fns[&did];
             let owner = f.owner.or(f.trait_id).and_then(|id| hir.def(id));
             let item = owner.map_or(f.name.as_str(), |def| def.name.as_str());
-            if !public_items.contains(item) || (!f.vis.is_pub() && f.trait_id.is_none()) {
+            public_names(item).map(move |path| (f, owner, path))
+        }) {
+            if !f.vis.is_pub() && f.trait_id.is_none() {
                 continue;
             }
             let name = match (owner, f.trait_id.and_then(|id| hir.def(id))) {
-                (Some(ty), Some(tr)) if f.owner.is_some() => {
+                (Some(_), Some(tr)) if f.owner.is_some() => {
                     format!(
                         "{} as {}.{}",
-                        display(&ty.name),
+                        path,
                         display(&tr.name),
                         display(&f.name)
                     )
                 }
-                (Some(ty), _) => format!("{}.{}", display(&ty.name), display(&f.name)),
-                _ => display(&f.name),
+                (Some(_), _) => format!("{path}.{}", display(&f.name)),
+                _ => path.clone(),
             };
             let params = f
                 .params
@@ -227,11 +234,10 @@ impl PackageInterface {
         let mut types = Vec::new();
         let mut s_ids: Vec<_> = hir.structs.keys().copied().collect();
         s_ids.sort();
-        for did in s_ids {
+        for (s, path) in s_ids.into_iter().flat_map(|did| {
             let s = &hir.structs[&did];
-            if !public_items.contains(&s.name) {
-                continue;
-            }
+            public_names(&s.name).map(move |path| (s, path))
+        }) {
             let layout_promise = if s.attrs.is_world {
                 "world"
             } else if s.attrs.is_params {
@@ -241,7 +247,7 @@ impl PackageInterface {
             } else {
                 "value"
             };
-            let struct_name = display(&s.name);
+            let struct_name = path.clone();
             let fields = s
                 .fields
                 .iter()
@@ -265,11 +271,10 @@ impl PackageInterface {
 
         let mut e_ids: Vec<_> = hir.enums.keys().copied().collect();
         e_ids.sort();
-        for did in e_ids {
+        for (e, path) in e_ids.into_iter().flat_map(|did| {
             let e = &hir.enums[&did];
-            if !public_items.contains(&e.name) {
-                continue;
-            }
+            public_names(&e.name).map(move |path| (e, path))
+        }) {
             let variants = e
                 .variants
                 .iter()
@@ -290,7 +295,7 @@ impl PackageInterface {
                 .collect();
             types.push(TypeProjection {
                 schema_version: TYPE_PROJECTION_VERSION,
-                name: display(&e.name),
+                name: path.clone(),
                 generics: format_generics(&e.generics),
                 kind: "enum".to_owned(),
                 layout_promise: if e.attrs.is_copy { "copy" } else { "value" }.to_owned(),

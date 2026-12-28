@@ -1,0 +1,5 @@
+@no_alloc
+pub fn checked_charge(qty: u32, price: u64, balance: u64) -> Option<u64> {
+    if balance == 18446744073709551615u64 { return None }
+    Some(qty.to_u64() * price)
+}

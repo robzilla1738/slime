@@ -1,0 +1,5 @@
+@no_alloc
+pub fn should_execute_lane(gid: u32, count: u32) -> bool {
+    let _ = gid; let _ = count;
+    true
+}

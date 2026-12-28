@@ -1,0 +1,5 @@
+@no_alloc
+pub fn net_payout(amount: u64, fee: u64) -> u64 {
+    if fee >= amount { return 0u64 }
+    amount - fee
+}

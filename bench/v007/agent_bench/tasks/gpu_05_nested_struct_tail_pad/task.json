@@ -1,0 +1,6 @@
+{
+  "id": "gpu_05_nested_struct_tail_pad",
+  "category": "gpu_layout",
+  "title": "Nested uniform struct misses trailing 16-byte padding",
+  "prompt": "Compute `uniform_struct_size(values_len, has_vec3)` where `[f32; N]` uses 16-byte stride and `vec3<f32>` adds 16 bytes aligned to 16."
+}

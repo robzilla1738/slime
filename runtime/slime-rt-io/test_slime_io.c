@@ -15,7 +15,7 @@ typedef struct {
 static void test_sink(void *ctx, const slime_record_event_t *ev) {
     sink_state_t *s = (sink_state_t *)ctx;
     s->count++;
-    if (ev->cap == SLIME_CAP_FS && ev->op == 1 && ev->has_meta) {
+    if (ev->cap == SLIME_CAP_FS && ev->op == SLIME_OP_FS_READ && ev->has_meta) {
         s->saw_fs_meta = 1;
         s->last_size = ev->meta.size;
     }

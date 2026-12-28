@@ -1,0 +1,4 @@
+@no_alloc
+pub fn line_total(qty: u32, price: u32) -> u64 {
+    qty * price
+}

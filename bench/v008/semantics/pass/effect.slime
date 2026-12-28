@@ -1,0 +1,8 @@
+fn read_step() -> f32 { Clock.delta_secs() }
+@no_alloc
+@export("probe")
+pub fn probe() -> i32 {
+    with { Clock.Fixed(0.25f32) } {
+        if read_step() == 0.25f32 { 25 } else { -1 }
+    }
+}

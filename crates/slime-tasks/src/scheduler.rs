@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::frame::{EventHook, RuntimeEvent, TaskError, TaskFrame, TaskId, TaskPoll, TaskTrap};
-use crate::sync::{DeadlockReport, WaitGraph, WakeFn};
+use crate::sync::{monotonic_now_ns, DeadlockReport, TimerHooks, WaitGraph, WakeFn};
 
 /// Execution policy for a [`TaskPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,9 +58,12 @@ struct ScopeState {
     tasks: Vec<TaskId>,
 }
 
+type TimerCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 struct PoolShared {
     next_task_id: AtomicU64,
     next_scope_id: AtomicU64,
+    next_timer_id: AtomicU64,
     cancel_seq: AtomicU64,
     shutdown: AtomicBool,
     queues: Vec<Mutex<VecDeque<ReadyTask>>>,
@@ -68,6 +71,8 @@ struct PoolShared {
     next_worker: AtomicU64,
     tasks: Vec<Mutex<BTreeMap<u64, TaskEntry>>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
+    timers: Mutex<BTreeMap<(u64, u64), TimerCallback>>,
+    timer_index: Mutex<std::collections::HashMap<u64, u64>>,
     notify_gen: AtomicU64,
     waiters: AtomicUsize,
     idle_workers: AtomicUsize,
@@ -118,17 +123,76 @@ impl PoolShared {
         }
     }
 
+    fn register_timer(&self, deadline_ns: u64, cb: TimerCallback) -> u64 {
+        let id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            timers.insert((deadline_ns, id), cb);
+            idx.insert(id, deadline_ns);
+        }
+        self.wake_all();
+        id
+    }
+
+    fn cancel_timer(&self, id: u64) {
+        let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(deadline_ns) = idx.remove(&id) {
+            let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            timers.remove(&(deadline_ns, id));
+        }
+    }
+
+    fn fire_expired_timers(&self, now_ns: u64) -> usize {
+        let due: Vec<(u64, TimerCallback)> = {
+            let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            while let Some((&(dl, id), _)) = timers.first_key_value() {
+                if dl > now_ns {
+                    break;
+                }
+                if let Some(cb) = timers.remove(&(dl, id)) {
+                    idx.remove(&id);
+                    due.push((id, cb));
+                }
+            }
+            due
+        };
+        let count = due.len();
+        for (_, cb) in due {
+            cb(now_ns);
+        }
+        count
+    }
+
+    fn next_wait_duration(&self) -> std::time::Duration {
+        let default = std::time::Duration::from_millis(2);
+        let next_dl = {
+            let timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            timers.first_key_value().map(|(&(dl, _), _)| dl)
+        };
+        let Some(dl) = next_dl else {
+            return default;
+        };
+        let now = monotonic_now_ns();
+        if dl <= now {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_nanos(dl - now).min(default)
+        }
+    }
+
     fn wait_for_wake(&self, seen_gen: u64, is_worker: bool) {
         self.waiters.fetch_add(1, Ordering::SeqCst);
         if is_worker {
             self.idle_workers.fetch_add(1, Ordering::SeqCst);
         }
+        let sleep_dur = self.next_wait_duration();
         let guard = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
         let stopped = is_worker && self.shutdown.load(Ordering::Acquire);
-        if !stopped && self.notify_gen.load(Ordering::SeqCst) == seen_gen {
-            let _ = self
-                .notify_cv
-                .wait_timeout(guard, std::time::Duration::from_millis(2));
+        if !stopped && !sleep_dur.is_zero() && self.notify_gen.load(Ordering::SeqCst) == seen_gen {
+            let _ = self.notify_cv.wait_timeout(guard, sleep_dur);
         } else {
             drop(guard);
         }
@@ -268,7 +332,7 @@ impl PoolShared {
             mut step,
         } = task;
 
-        let poll = if frame.cancelled || cancel_flag.load(Ordering::Acquire) {
+        let poll = if !frame.resumable && (frame.cancelled || cancel_flag.load(Ordering::Acquire)) {
             TaskPoll::Cancelled
         } else if let Some(ref mut f) = step {
             f(&mut frame)
@@ -314,12 +378,17 @@ impl PoolShared {
                 re_enqueue
             }
             TaskPoll::Completed => {
+                // Release worker captures before publishing completion. In
+                // particular, a JIT callback can hold the pool's final Arc
+                // if its parent tears the session down just after join.
+                drop(step);
                 self.finish_task(scope_id, id, frame, TaskStatus::Done, None);
                 None
             }
             TaskPoll::Cancelled => {
                 frame.cancelled = true;
                 frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
+                drop(step);
                 self.finish_task(scope_id, id, frame, TaskStatus::Cancelled, None);
                 None
             }
@@ -335,6 +404,7 @@ impl PoolShared {
                     task_id: id,
                     message: msg,
                 };
+                drop(step);
                 self.finish_task(scope_id, id, frame, TaskStatus::Trapped, Some(trap));
                 self.cancel_scope(scope_id);
                 None
@@ -397,6 +467,16 @@ impl TaskCtx {
     pub fn hook(&self) -> Option<EventHook> {
         self.shared.hook.clone()
     }
+
+    /// Return monotonic deadline timer hooks bound to this pool (zero extra OS threads).
+    pub fn timer_hooks(&self) -> TimerHooks {
+        let reg_shared = Arc::clone(&self.shared);
+        let can_shared = Arc::clone(&self.shared);
+        TimerHooks {
+            register: Arc::new(move |dl, cb| reg_shared.register_timer(dl, cb)),
+            cancel: Arc::new(move |id| can_shared.cancel_timer(id)),
+        }
+    }
 }
 
 /// Pin-free resumable task scheduler pool (work-stealing or deterministic single-thread).
@@ -418,6 +498,7 @@ impl TaskPool {
         let shared = Arc::new(PoolShared {
             next_task_id: AtomicU64::new(1),
             next_scope_id: AtomicU64::new(1),
+            next_timer_id: AtomicU64::new(1),
             cancel_seq: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             queues,
@@ -425,6 +506,8 @@ impl TaskPool {
             next_worker: AtomicU64::new(0),
             tasks,
             scopes: Mutex::new(BTreeMap::new()),
+            timers: Mutex::new(std::collections::BTreeMap::new()),
+            timer_index: Mutex::new(std::collections::HashMap::new()),
             notify_gen: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
             idle_workers: AtomicUsize::new(0),
@@ -475,6 +558,7 @@ impl TaskPool {
                             }
                             continue;
                         }
+                        s.fire_expired_timers(monotonic_now_ns());
                         let seen_gen = s.notify_gen.load(Ordering::SeqCst);
                         if let Some(task) = s.pop_task(widx) {
                             if let Some(yielded) = s.run_one_local(task) {
@@ -482,6 +566,7 @@ impl TaskPool {
                             }
                         } else {
                             s.wait_for_wake(seen_gen, true);
+                            s.fire_expired_timers(monotonic_now_ns());
                         }
                     }
                 }));
@@ -494,6 +579,22 @@ impl TaskPool {
     pub fn ctx(&self) -> TaskCtx {
         TaskCtx {
             shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Return a waker callback that re-enqueues parked tasks on this pool.
+    pub fn wake_callback(&self) -> WakeFn {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |id| shared.enqueue_wake(id))
+    }
+
+    /// Return timer hooks backed by this pool's deadline wheel.
+    pub fn timer_hooks(&self) -> TimerHooks {
+        let reg = Arc::clone(&self.shared);
+        let can = Arc::clone(&self.shared);
+        TimerHooks {
+            register: Arc::new(move |dl, cb| reg.register_timer(dl, cb)),
+            cancel: Arc::new(move |id| can.cancel_timer(id)),
         }
     }
 
@@ -522,6 +623,11 @@ impl TaskPool {
     /// Check the wait-for graph for deadlock cycles.
     pub fn detect_deadlock(&self) -> Option<DeadlockReport> {
         self.shared.wait_graph.detect_cycle()
+    }
+
+    /// Fire all registered deadline timers with `deadline_ns <= now_ns` (useful in deterministic mode).
+    pub fn fire_expired_timers(&self, now_ns: u64) -> usize {
+        self.shared.fire_expired_timers(now_ns)
     }
 
     /// Step exactly one specified runnable task in `Deterministic` replay mode.
@@ -581,8 +687,13 @@ impl Drop for TaskPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.wake_all();
+        let current = std::thread::current().id();
         for w in self.workers.drain(..) {
-            let _ = w.join();
+            // A callback can itself release the last owner. This worker
+            // retains PoolShared until it observes shutdown and exits.
+            if w.thread().id() != current {
+                let _ = w.join();
+            }
         }
     }
 }
@@ -655,6 +766,13 @@ impl TaskScope {
     /// Cooperatively cancel every unfinished task in this scope.
     pub fn cancel_all(&self) {
         self.shared.cancel_scope(self.id);
+    }
+
+    /// Return a callback that cancels all tasks in this scope from within a sibling task.
+    pub fn cancel_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let shared = Arc::clone(&self.shared);
+        let id = self.id;
+        Arc::new(move || shared.cancel_scope(id))
     }
 
     /// Inspect a finished task's final frame bytes.
@@ -744,6 +862,7 @@ impl TaskScope {
         } else {
             loop {
                 let seen_gen = self.shared.notify_gen.load(Ordering::SeqCst);
+                self.shared.fire_expired_timers(monotonic_now_ns());
                 let remaining = {
                     let scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
                     scopes.get(&self.id).map_or(0, |s| s.remaining)

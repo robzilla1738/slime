@@ -334,7 +334,7 @@ fn synthesize_one(
             span.shrink_to_start(),
             "@binding(0, 0) ",
         )],
-        "E0331" => vec![Suggestion::needs_review(
+        "E0331" if msg.contains("@workgroup_var") => vec![Suggestion::needs_review(
             "move `@workgroup_var` inside a `@gpu(compute)` function with a fixed-size type",
             span,
             snippet,
@@ -434,7 +434,7 @@ fn synthesize_one(
             "/* consume handle */ ",
         )],
         "E_MOVE_OUT_OF_BORROW" => vec![Suggestion::needs_review(
-            "borrow by read view or change the parameter to `take`",
+            "borrow by read view, accept `take`, or use `swap(mut a, mut b)` or `replace(mut a, take b)` on mutable storage",
             span,
             format!("take {snippet}"),
         )],
@@ -566,6 +566,13 @@ fn fix_syntax(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
     let start = file.clamp_offset(span.start);
     let end = file.clamp_offset(span.end).max(start);
     let snippet = &src[start..end];
+    if snippet == "static" && msg.contains("item declaration") {
+        return vec![Suggestion::needs_review(
+            "declare a compile-time constant with `const`",
+            span,
+            "const",
+        )];
+    }
 
     // Trailing-dot float literal: `let x = 1.` followed by non-digit/non-ident token.
     if start > 0 && src.as_bytes()[start - 1] == b'.' {
@@ -1291,6 +1298,7 @@ fn fix_e0309(span: Span, snippet: &str, msg: &str) -> Vec<Suggestion> {
 
 fn builtin_methods_for_type(base: &str) -> &'static [&'static str] {
     match base {
+        "vec2" | "vec3" | "vec4" => &["len", "len_sq", "dot", "normalize"],
         "Vec" => &[
             "new", "with_capacity", "push", "try_push", "pop", "len", "is_empty", "clear", "get",
             "reserve", "swap_remove", "remove", "retain_mut", "clone",

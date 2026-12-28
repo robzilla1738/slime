@@ -293,3 +293,48 @@ fn reduction_retains_approved_transitions_and_the_first_unapproved_observation()
     let replay = fixture.check(&saved, &[], 1, "needs_review");
     assert_eq!(report.get("first_review"), replay.get("first_review"));
 }
+
+#[test]
+fn impact_tracks_callers_even_when_observed_result_is_unchanged() {
+    let base = "pub fn inner() -> u32 { 1u32 }
+pub fn outer() -> u32 { inner() }";
+    let f = Fixture::new("impact", base, &base.replace("1u32", "1u32 + 0u32"));
+    let report = f.check("case v1 impact\nwatch result\nstep check outer\n", &[], 0, "equivalent_observations");
+    let impact = report.get("impact").expect("impact");
+    assert!(impact.get("affected").expect("callers").to_json_string().contains("outer"));
+    assert_eq!(impact.get("can_skip_tests"), Some(&Json::Bool(false)));
+}
+
+#[test]
+fn unchanged_observation_still_reports_record_layout_change() {
+    let base = "pub struct Point { x: u32, y: u32 }\npub fn outer() -> u32 { 7u32 }";
+    let fixture = Fixture::new("layout", base, &base.replace("y: u32", "y: u64"));
+    let report = fixture.check("case v1 layout\nwatch result\nstep check outer\n", &[], 0, "equivalent_observations");
+    let impact = report.get("impact").expect("impact");
+    let layouts = impact.get("layout_changes").expect("layouts").to_json_string();
+    assert!(layouts.contains("Point"), "{layouts}");
+    assert!(layouts.contains("\"size\":16"), "{layouts}");
+    assert!(layouts.contains("\"std430\":null"), "{layouts}");
+    assert!(impact.get("affected").expect("affected").to_json_string().contains("outer"));
+}
+
+#[test]
+fn retained_cases_preserve_target_and_reject_ambiguous_selection() {
+    let fixture = Fixture::new("web", BASE, &BASE.replace("+= n", "+= n + 1u64"));
+    let (header, rest) = OBSERVE.trim().split_once('\n').expect("case header");
+    let case = format!("{header}\ntarget web\n{rest}\n");
+    for mode in ["--prefix", "--reduce"] {
+        let path = format!("saved{mode}.case");
+        let report = fixture.check(&case, &[mode, &path], 1, "needs_review");
+        assert_eq!(report.get("target").and_then(Json::as_str), Some("web"));
+        let saved = fs::read_to_string(fixture.0.join(&path)).expect("saved case");
+        assert_eq!(saved.lines().nth(1), Some("target web"));
+        let replay = fixture.check(&saved, &[], 1, "needs_review");
+        assert_eq!(report.get("first_difference"), replay.get("first_difference"));
+    }
+    for directive in ["target web\ntarget native", "target gpu", "target web extra"] {
+        let run = fixture.run(&format!("{header}\n{directive}\n{rest}"), &[]);
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("invalid diff directive"));
+    }
+}

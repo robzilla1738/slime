@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dispatch · Slime</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' stroke='black' fill='none' stroke-width='5' stroke-dasharray='0 6.28' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <header>
+    <b><i aria-hidden="true">↗</i> Dispatch</b
+    ><span id="network">Connecting…</span>
+  </header>
+  <main>
+    <section>
+      <h1>Pickup points</h1>
+      <form id="query">
+        <label
+          >East<input
+            type="number"
+            id="x"
+            min="0"
+            max="32767"
+            value="10"
+            required
+        /></label>
+        <label
+          >North<input
+            type="number"
+            id="y"
+            min="0"
+            max="32767"
+            value="10"
+            required
+        /></label>
+        <label
+          >Radius<input
+            type="number"
+            id="radius"
+            min="0"
+            max="65535"
+            value="1"
+            required
+        /></label>
+        <button>Find nearest</button>
+      </form>
+      <article>
+        <div class="bar">
+          <b id="count">Local map</b
+          ><select id="dataset" aria-label="Data source">
+            <option value="local">Local service</option>
+            <option value="large">100,003 · synthetic</option>
+          </select>
+        </div>
+        <canvas
+          width="1080"
+          height="580"
+          aria-label="Pickup point map. Use the list below for individual locations."
+        ></canvas>
+        <div class="bar legend">
+          <span>● Available</span><span>× Full</span><span>◉ Nearest</span>
+        </div>
+      </article>
+      <article class="card" id="incident" hidden>
+        <div class="bar">
+          <h2>Replay a reservation</h2>
+          <a id="download" download="incident.slimecase">Save case</a>
+        </div>
+        <p>
+          Compare three builds on the same five requests. Switch builds to
+          inspect the same step.
+        </p>
+        <div
+          class="bar"
+          id="variants"
+          role="group"
+          aria-label="Recorded candidates"
+        ></div>
+        <strong id="outcome" role="status"></strong>
+        <p id="explanation"></p>
+        <small id="cost"></small>
+        <div class="timeline">
+          <div
+            class="step-controls"
+            role="group"
+            aria-label="Request navigation"
+          >
+            <button id="previous" type="button">Back</button>
+            <select id="operation" aria-label="Recorded request">
+              <option>1 · Reserve the slot</option>
+              <option>2 · Rival request</option>
+              <option>3 · Retry reservation</option>
+              <option>4 · Cancel reservation</option>
+              <option>5 · Repeat cancellation</option>
+            </select>
+            <button id="next" type="button">Next</button>
+          </div>
+          <div role="status" aria-atomic="true" id="observed">
+            <b id="step-status"></b>
+            <dl>
+              <div>
+                <dt>HTTP</dt>
+                <dd id="response"></dd>
+              </div>
+              <div>
+                <dt>Expected version</dt>
+                <dd id="expected"></dd>
+              </div>
+              <div>
+                <dt>Stored version</dt>
+                <dd id="actual"></dd>
+              </div>
+              <div>
+                <dt>Open slots</dt>
+                <dd id="capacity"></dd>
+              </div>
+            </dl>
+            <p id="step-note"></p>
+          </div>
+          <details>
+            <summary>Response body</summary>
+            <code id="receipt"></code>
+          </details>
+        </div>
+        <details>
+          <summary>Recorded evidence</summary>
+          <small id="hashes"></small>
+        </details>
+      </article>
+    </section>
+    <aside>
+      <h2>Reservation</h2>
+      <article class="card">
+        <strong id="winner">Searching…</strong>
+        <p id="details"></p>
+        <button id="reserve" disabled>Reserve slot</button>
+        <p role="status" id="notice"></p>
+        <button hidden id="cancel">Cancel reservation</button>
+      </article>
+      <div class="bar">
+        <h2>Execution</h2>
+        <select id="mode" aria-label="Processor">
+          <option value="auto">Automatic</option>
+          <option value="cpu">CPU</option>
+          <option value="workers">CPU workers</option>
+          <option value="gpu">GPU</option>
+        </select>
+      </div>
+      <article class="card">
+        <b id="timing">Waiting for results</b>
+        <p id="reason"></p>
+        <small id="bytes"></small>
+      </article>
+      <div class="bar">
+        <h2>Locations</h2>
+        <button id="sync">Refresh</button>
+      </div>
+      <label
+        >Find by ID<input id="filter" type="search" inputmode="numeric"
+      /></label>
+      <ul id="list"></ul>
+      <button id="more" hidden>Show more</button>
+    </aside>
+  </main>
+  <script type="module" src="client.mjs"></script>
+</html>

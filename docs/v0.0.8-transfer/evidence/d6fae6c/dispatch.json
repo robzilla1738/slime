@@ -1,0 +1,1861 @@
+{
+  "profile": {
+    "version": 1,
+    "name": "dispatch-native-large-v1",
+    "points": 100003,
+    "queries": 5,
+    "idle_seconds": 1.0,
+    "sample_seconds": 0.01,
+    "max_gap_seconds": 0.25,
+    "idle_cpu_percent": 5.0,
+    "native_download_bytes": 5242880,
+    "browser_download_bytes": 1048576,
+    "stretch": {
+      "native_download_bytes": 524288,
+      "browser_download_bytes": 262144,
+      "tree_rss_bytes": 16777216
+    },
+    "system": {
+      "Darwin": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libsqlite3.dylib"
+      ],
+      "Linux": [
+        "libc.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libpthread.so.0",
+        "libdl.so.2"
+      ]
+    }
+  },
+  "revision": "d6fae6ceaacd555e24676d834d31f893bf766aaa",
+  "dirty": false,
+  "compiler_sha256": "25c7425c629144fe269021ad060e3504cf4b0fa5ca0d4c1189aea5959bda235d",
+  "version": "slime 0.0.8",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "qualification": "local, uncontrolled host",
+  "verdict": "PASS",
+  "build": {
+    "inputs": {
+      "apps/dispatch/README.md": "fe67011109ec3a47340797ebacb7c2504df841f91d075ad0480f059c49f5d90d",
+      "apps/dispatch/bundle.mjs": "2c26e4ca209d0dd029a16d42b178f9f1740de927b8991e236823f1d4591b4eac",
+      "apps/dispatch/compute/.gitignore": "61110d4d0f97c7a07e66699031047037d49f5d27bb5ded3230306b75dfa9bceb",
+      "apps/dispatch/compute/README.md": "759945ef01e14a4cad4f41f75f6d4ddf4a2b0ea5c66034760d4d50dc3d59f40e",
+      "apps/dispatch/compute/browser.mjs": "687f692ea9024cda9917c77d7ecf0e9c3aaeefb1e5840f8a3a979169aa9e608f",
+      "apps/dispatch/compute/build.sh": "0523fd7d96eb755bb9d70a40b715aa60bbacb1d1f245ced94215608fb9554589",
+      "apps/dispatch/compute/checks.mjs": "f2b55adf2ed8a34ca79774765b35f4454105f2029ae99dd73fe198b24387e80d",
+      "apps/dispatch/compute/compare.mjs": "9e72e192d307271cd9b5363bf14263524f14d0bbf5dd510517e3c1a5902188ae",
+      "apps/dispatch/compute/first-use.md": "274c1d212a07ff5537a938ba5cef472813d98d2cbc26a28d80a8435463d05779",
+      "apps/dispatch/compute/first-use.mjs": "aea0a13c90c7feaca2c0ec380a87f2759374591da663734f90c7d29e33b5e7e3",
+      "apps/dispatch/compute/index.mjs": "128ca6e28595cb06679aa3179ebebfa965199f07b17f2b001afdd0dc527dacaf",
+      "apps/dispatch/compute/measure.mjs": "7affe99a457b74ce573ca57743d3b54a2faf4df95d8fd3a524ffdca39862798b",
+      "apps/dispatch/compute/measure.py": "eaf1451d6ac013a8b48b8c6cbb09cbce47fbaea7f83051f0dc8fccd2312d601c",
+      "apps/dispatch/compute/resource-checks.mjs": "34e7ec8b78b07e39ac69743e20fcb339202c386d9a863a37a57bcd4dde8b0b09",
+      "apps/dispatch/compute/resource-fixture.mjs": "123e15ff1ccb313d787eb08b6b737eaff45c84c451be2eeb96ba8abf0a223be0",
+      "apps/dispatch/compute/resource-report.mjs": "726fdfc90f7f70d73dc3ccfdddfabe17a11638a9459881bf0387eb453ba6a13a",
+      "apps/dispatch/compute/resource-report.test.mjs": "42fb7ad03d0bcf15a8f8217f6cc9082ddd75681183b398e649bbea557090ad5e",
+      "apps/dispatch/compute/verify.mjs": "025e35d182d6ef14a3eae3edbc0399abe9194e778337c1133383476c763d3acb",
+      "apps/dispatch/desktop/.gitignore": "99921edb369e12a35a87d768ae481f8c944573626abd4b8f3a1fe78846f30ba7",
+      "apps/dispatch/desktop/Bridge.h": "35ed64c979dc8659c35e8fdb2171f07053bea79fca207167546ab31ceeef2ae3",
+      "apps/dispatch/desktop/Checks.swift": "0accd6236b7300ef338da3e16def54218e4ef38174fe00c9d058063ea7066725",
+      "apps/dispatch/desktop/Dispatch.swift": "47b3532c7893cb23da93ee2d3bde16de6199f0193c863a7488e0f3c8fdae564d",
+      "apps/dispatch/desktop/Info.plist": "8737218111b780703f9f8ddb6a375857cc5d441fdd886e7929a701b3988f5ac2",
+      "apps/dispatch/desktop/README.md": "be58d7ada0f2d3fdd634ca661d633aa15c5e378e5765fd04841e7fa83a82cf7b",
+      "apps/dispatch/desktop/Viewer.swift": "061b2c8feee80eff21ecb55d935480322d78c70e0ebd78c1a3f32f8e391d3ab8",
+      "apps/dispatch/desktop/World.swift": "780fcbe9c3fce0bf91c8596426f1b5d7c1385ff5e6efb4ddd03dfb177bd2b57a",
+      "apps/dispatch/desktop/build.sh": "9fdd9303f924273e6bde758358b6719f5e9b316dafef763dccbe668e789d1e55",
+      "apps/dispatch/desktop/linux/README.md": "b321182bc3a0ca32920340aa0fef0ea4582a4fcb900d04f9fd9b98dd2c7e4a10",
+      "apps/dispatch/desktop/linux/build.sh": "27ad381766100f40f7e4a0357470ffd1aa30765d8a27cb29600a72830d8c03de",
+      "apps/dispatch/desktop/linux/viewer.c": "5a97de90249df71ffd4b4920d85de2827d9aaf8b60c146b8430d77cc26bc88a4",
+      "apps/dispatch/example.files": "f84bc76046e3cfed23183e6606f68b6908d1c088d3b79f4bcfb393ac9e55cb4d",
+      "apps/dispatch/incident.mjs": "b387a0ba73a0cb771ac93e53fbfc327171941071b78f316b0bde77afb94fe897",
+      "apps/dispatch/replay/README.md": "44f06ff6290ec1c06ea6aeec2665867d1ff8aa18632124cd5ce3b4ff5d2f4dbb",
+      "apps/dispatch/replay/dispatch.contract": "a7f856b6ca3c00e8eec0e559bb9009570b2732dd3b5dba67df7050c92660c4bb",
+      "apps/dispatch/replay/incident.slime": "0b976c317c93c87ee3152580d6a59c7a2eb4ed002ffcaca11b2d051eef262f77",
+      "apps/dispatch/replay/incident.slimecase": "8a90b465547c2bc68a04a2672e2f60e2739f34b6ed2cf9e23bcd66a3e90d58ad",
+      "apps/dispatch/replay/reproduce.py": "a69962458c9f322396d746cf8ac74bca81eec8cdbabef6b32117131237bf7341",
+      "apps/dispatch/run.mjs": "43fa5b60ad512827315b57eb318aed0c1e32bd10fc645a0a2b6da956a0e6bf6f",
+      "apps/dispatch/server/README.md": "1183435596f9883acd696f57ac4a021a3f1da61f0a1dd4747c66c8644fcdbef5",
+      "apps/dispatch/server/build.sh": "1f0b2accb01ebeb72334f9873655cba88e20e6a5bc5bdfa018c2d4cb820f1b0e",
+      "apps/dispatch/server/dispatch.slime": "b16f4507e2e488ff74df9de78aa9e1d954d65c8cd1a4b96852ed4f448b84e8a6",
+      "apps/dispatch/server/full_snapshot.slime": "fb979fff49fad02de4ba2ae7ac6019bd630e09f4ecaba6be45b744a7e33df70d",
+      "apps/dispatch/server/slime.lock": "03e6315a35c677083b584f415171375370b3b1886ccf2a8b5e83a4953a374b00",
+      "apps/dispatch/server/slime.toml": "05f8efb2f788f7eb43bcd5c105e0f4dc3c9f639d1721451f8823485a96a796fd",
+      "apps/dispatch/server/verify.py": "851d49fb3d8cfd4015e325d56140e87c6082db407e2109bd155725c70e06c277",
+      "apps/dispatch/start.sh": "6fdf3a2f652cf60011270e740d77da50570f443dda491512fa2c82e0344299f4",
+      "apps/dispatch/web/client.mjs": "a4041b13eda42987a5947f0bca64600b36967ea6fb5048655a6bdf4d486616f8",
+      "apps/dispatch/web/index.html": "d0456000de09ef236b808069fdc5b07cce9a1bc9a8857617c19386b91c1dd6d3",
+      "apps/dispatch/web/runner.cjs": "360e2ff6fbc7bff437a048a421b7cd6ac69e74e736ab017776f5e1d053ff571d",
+      "apps/dispatch/web/runner.test.cjs": "b1af59329eb37eec601d8833b909b2687771351e1307c71dd3539c722b4fa966",
+      "apps/dispatch/web/style.css": "285c0ae3ce4388f6305ed3d758351ba41fc535b27486bab8741bf1803a09b8af",
+      "apps/dispatch/web/test.cjs": "917fb4053c8899d9dab97ecf0f862c09b92a5af81bfe350cf752391c04dca425",
+      "link/libsqlite3.a": "8d84a79ef3faf1d199a21d7d52c70fef841fe8e3e883c95d0e62b64d81427e08",
+      "packages/dispatch_score/slime.lock": "5e4811e36f7fdb76767cabc9d2825a95fe756e80fdfecb45d6cd2670b446e1d5",
+      "packages/dispatch_score/slime.toml": "f543eade164b4cc79c096aa91afdbb7bba43275e97a3ea0a688dab00f5e3f99b",
+      "packages/dispatch_score/src/lib.slime": "7ccbc5d3fa2c3d7b580ef5d78183a495cb756a577a5dcbb9756f887bd79ea46e"
+    },
+    "unstripped": {
+      "bytes": 4867824,
+      "gzip9_bytes": 1913279,
+      "sha256": "3432165105fb2f804afdfce1664a77b0630c57decf40a23d0477ab3993fc0424"
+    },
+    "stripped": {
+      "bytes": 3039272,
+      "gzip9_bytes": 1497675,
+      "sha256": "eb64aca29b2615b91f92fb11b804c71de184c985550d917ee69f78ad422f5fc0"
+    },
+    "installed_native_bytes": 3039272,
+    "stripped_sections": [
+      {
+        "offset": 0,
+        "bytes": 792,
+        "section": "unknown"
+      },
+      {
+        "offset": 792,
+        "bytes": 32,
+        "section": "/.note.gnu.property"
+      },
+      {
+        "offset": 824,
+        "bytes": 36,
+        "section": "/.note.gnu.build-id"
+      },
+      {
+        "offset": 860,
+        "bytes": 4,
+        "section": "unknown"
+      },
+      {
+        "offset": 864,
+        "bytes": 28,
+        "section": "/.gnu.hash"
+      },
+      {
+        "offset": 892,
+        "bytes": 4,
+        "section": "unknown"
+      },
+      {
+        "offset": 896,
+        "bytes": 24,
+        "section": "/.dynsym"
+      },
+      {
+        "offset": 920,
+        "bytes": 1,
+        "section": "/.dynstr"
+      },
+      {
+        "offset": 921,
+        "bytes": 7,
+        "section": "unknown"
+      },
+      {
+        "offset": 928,
+        "bytes": 82848,
+        "section": "/.rela.dyn"
+      },
+      {
+        "offset": 83776,
+        "bytes": 1008,
+        "section": "/.rela.plt"
+      },
+      {
+        "offset": 84784,
+        "bytes": 1232,
+        "section": "unknown"
+      },
+      {
+        "offset": 86016,
+        "bytes": 23,
+        "section": "/.init"
+      },
+      {
+        "offset": 86039,
+        "bytes": 9,
+        "section": "unknown"
+      },
+      {
+        "offset": 86048,
+        "bytes": 688,
+        "section": "/.plt"
+      },
+      {
+        "offset": 86736,
+        "bytes": 8,
+        "section": "/.plt.got"
+      },
+      {
+        "offset": 86744,
+        "bytes": 40,
+        "section": "unknown"
+      },
+      {
+        "offset": 86784,
+        "bytes": 2162705,
+        "section": "/.text"
+      },
+      {
+        "offset": 2249489,
+        "bytes": 3,
+        "section": "unknown"
+      },
+      {
+        "offset": 2249492,
+        "bytes": 9,
+        "section": "/.fini"
+      },
+      {
+        "offset": 2249501,
+        "bytes": 3299,
+        "section": "unknown"
+      },
+      {
+        "offset": 2252800,
+        "bytes": 446756,
+        "section": "/.rodata"
+      },
+      {
+        "offset": 2699556,
+        "bytes": 28,
+        "section": "unknown"
+      },
+      {
+        "offset": 2699584,
+        "bytes": 96,
+        "section": "/rodata.cst32"
+      },
+      {
+        "offset": 2699680,
+        "bytes": 38316,
+        "section": "/.eh_frame_hdr"
+      },
+      {
+        "offset": 2737996,
+        "bytes": 4,
+        "section": "unknown"
+      },
+      {
+        "offset": 2738000,
+        "bytes": 232032,
+        "section": "/.eh_frame"
+      },
+      {
+        "offset": 2970032,
+        "bytes": 3185,
+        "section": "/.gcc_except_table"
+      },
+      {
+        "offset": 2973217,
+        "bytes": 3,
+        "section": "unknown"
+      },
+      {
+        "offset": 2973220,
+        "bytes": 32,
+        "section": "/.note.ABI-tag"
+      },
+      {
+        "offset": 2973252,
+        "bytes": 732,
+        "section": "unknown"
+      },
+      {
+        "offset": 2973984,
+        "bytes": 56,
+        "section": "/.tdata"
+      },
+      {
+        "offset": 2974040,
+        "bytes": 24,
+        "section": "/.init_array"
+      },
+      {
+        "offset": 2974064,
+        "bytes": 16,
+        "section": "/.fini_array"
+      },
+      {
+        "offset": 2974080,
+        "bytes": 35496,
+        "section": "/.data.rel.ro"
+      },
+      {
+        "offset": 3009576,
+        "bytes": 416,
+        "section": "/.dynamic"
+      },
+      {
+        "offset": 3009992,
+        "bytes": 520,
+        "section": "/.got"
+      },
+      {
+        "offset": 3010512,
+        "bytes": 24,
+        "section": "unknown"
+      },
+      {
+        "offset": 3010536,
+        "bytes": 360,
+        "section": "/.got.plt"
+      },
+      {
+        "offset": 3010896,
+        "bytes": 16,
+        "section": "unknown"
+      },
+      {
+        "offset": 3010912,
+        "bytes": 25924,
+        "section": "/.data"
+      },
+      {
+        "offset": 3036836,
+        "bytes": 162,
+        "section": "/.comment"
+      },
+      {
+        "offset": 3036998,
+        "bytes": 287,
+        "section": "/.shstrtab"
+      },
+      {
+        "offset": 3037285,
+        "bytes": 1987,
+        "section": "unknown"
+      }
+    ],
+    "native_dependencies": [],
+    "static_pie": {
+      "format": "linux-static-pie-v1",
+      "sha256": "eb64aca29b2615b91f92fb11b804c71de184c985550d917ee69f78ad422f5fc0"
+    },
+    "unexpected_symbols": [],
+    "symbol_inventory": {
+      "bytes": 283571,
+      "gzip9_bytes": 63470,
+      "sha256": "9d6d20ea9d3c4ec016b69fa3e274b7246f55dd23b514f60c0ac9336373672846"
+    },
+    "browser": {
+      "bytes": 82527,
+      "gzip9_bytes": 32671,
+      "sha256": "1cd1f02d76db36d26ca784c4db648161ebc7c114d330fdfcae29a85bc62b80c7"
+    },
+    "generated_build_only": {
+      "dispatch_score.compute.auto.d.mts": {
+        "bytes": 5661,
+        "gzip9_bytes": 1854,
+        "sha256": "8e2f647a65a2fa6d7453ef297fbf755e124c81ba90685b4c2b7df65ef356a220"
+      },
+      "dispatch_score.compute.auto.mjs": {
+        "bytes": 25365,
+        "gzip9_bytes": 7683,
+        "sha256": "941a730eb7be6467bb3d09a72909a438fec5e6a440bcd7f92e1b2b99573cac3a"
+      },
+      "dispatch_score.compute.d.mts": {
+        "bytes": 2011,
+        "gzip9_bytes": 820,
+        "sha256": "43f234a011a706e06c0f40a87024b0f2e455af2916a5950a2f0f251fb2bac65e"
+      },
+      "dispatch_score.compute.mjs": {
+        "bytes": 8853,
+        "gzip9_bytes": 3829,
+        "sha256": "519fca2728422342ad98991f874e47f13b140ec6b4bb2c9748550fc16e2c2d03"
+      },
+      "dispatch_score.compute.worker.mjs": {
+        "bytes": 877,
+        "gzip9_bytes": 459,
+        "sha256": "7c6ee4a0b79ad064a5adc3e5af5ccd6859185897bea2c43d8431846dfcce411c"
+      },
+      "dispatch_score.compute.workers.d.mts": {
+        "bytes": 1119,
+        "gzip9_bytes": 506,
+        "sha256": "6a1d865fdd16715d7e685721f69b557d9995a952df19fb092d9090054c60f0c1"
+      },
+      "dispatch_score.compute.workers.mjs": {
+        "bytes": 7854,
+        "gzip9_bytes": 2691,
+        "sha256": "086792d20b85e8493276c5650c3fb0f670b9684dbad13b57adca59e5154b30b0"
+      },
+      "dispatch_score.d.mts": {
+        "bytes": 3831,
+        "gzip9_bytes": 1251,
+        "sha256": "2ceaf2a4a3542703ed1c0c2667695f931df57298d20b3764f5cd8fb820dd65d8"
+      },
+      "dispatch_score.d.ts": {
+        "bytes": 3831,
+        "gzip9_bytes": 1251,
+        "sha256": "2ceaf2a4a3542703ed1c0c2667695f931df57298d20b3764f5cd8fb820dd65d8"
+      },
+      "dispatch_score.manifest.json": {
+        "bytes": 2679,
+        "gzip9_bytes": 608,
+        "sha256": "f8e33e8f4e0a3ee59ba209cdd027f40614eb4880fe4c59d593e9cc5855e033a6"
+      },
+      "dispatch_score.mjs": {
+        "bytes": 5194,
+        "gzip9_bytes": 1298,
+        "sha256": "9675ea7644b492254251ba8dc5645231547cfd36a2d73fcbdb8eafbae23ab3f4"
+      },
+      "dispatch_score.wasm": {
+        "bytes": 908,
+        "gzip9_bytes": 481,
+        "sha256": "044082b47d8c849c11c1ff3c4e6aa2e37f77989eff4c2cd0204efc4a1be454ac"
+      },
+      "dispatch_score.wasm.sym": {
+        "bytes": 224,
+        "gzip9_bytes": 177,
+        "sha256": "3a48ca1c3fddfdea83ade6b35284215d71204f027403afd97a08ec677ab6b437"
+      },
+      "dispatch_score.wgsl": {
+        "bytes": 4244,
+        "gzip9_bytes": 1093,
+        "sha256": "5958ca4d2bf3a76a20bfae6c9ca9384c5ca33604e26a9b645b3cae84abd652f3"
+      },
+      "size.json": {
+        "bytes": 123,
+        "gzip9_bytes": 119,
+        "sha256": "d8ab26d8330188f4b5fda0f08f7f942a89c6498413f4fb36fa0e96844c6bdf0a"
+      },
+      "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs": {
+        "bytes": 40720,
+        "gzip9_bytes": 10807,
+        "sha256": "383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0"
+      }
+    },
+    "kernel_before_inlining": {
+      "bytes": 14573,
+      "gzip9_bytes": 5662,
+      "sha256": "10b48d4b5ab88de09d2630cfcda46fa5b702b4c45faa24fde30cee38180d7e11"
+    },
+    "compiler_build_only": {
+      "bytes": 40434152,
+      "gzip9_bytes": 13234955,
+      "sha256": "25c7425c629144fe269021ad060e3504cf4b0fa5ca0d4c1189aea5959bda235d"
+    }
+  },
+  "run": {
+    "root_pid": 1039076,
+    "startup_ms": 67.16263799899025,
+    "ready": {
+      "t": 0.07291725100003532,
+      "members": [
+        {
+          "pid": 1039076,
+          "rss": 4493312,
+          "cpu_s": 0.05,
+          "pss": 4489216
+        }
+      ]
+    },
+    "idle": [
+      {
+        "t": 0.0010718610010371776,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.01323197599958803,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.024304575999849476,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.035445487999822944,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.04664955999942322,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.058262205000573886,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.06939689899991208,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.08037974100079737,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.0914608130005945,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.10277812400090625,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.11402789900057542,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.12517323999963992,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.13622027299970796,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.1475001170001633,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.15954009800043423,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.1742852440002025,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.18543928600047366,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.19664063699929102,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.20765522200053965,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.218672544000583,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.2297475060004217,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.24105622400020366,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.2521397510008683,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.26318556600017473,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.2743872860010015,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.28564462500071386,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.2970957340003224,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.30867072399996687,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.3200875639995502,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.33135141000093427,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.34241817200017977,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.3549335540010361,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.36662032499953057,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.3776139649999095,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.3889938180000172,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.4000291289994493,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.4113681640010327,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.4224047240004438,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.43353737399957026,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.44485784900098224,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.4570374039994931,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.46814232299948344,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.4793086930003483,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.49028690600061964,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.501349685000605,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5125020199993742,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5235506139997597,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5345710060009878,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5455841750008403,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5566008820005663,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5676076859999739,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5787593340010062,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.5897420100009185,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6007238510010211,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6118288220004615,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6229262600008951,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6339441630007059,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6457856809993245,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6568619999998191,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6678504510000494,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6788530440007889,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.6902420070000517,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7012409859999025,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7123208850007359,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7239389959995606,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7350578160003352,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.746143487000154,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7573757999998634,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7683667479996075,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7796648570001707,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.7908917730001122,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8019373749993974,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8130164750000404,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.824086468999667,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8351596289994632,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8469468010007404,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8580229929993948,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8690836639998452,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8803370730001916,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.8914425889997801,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9026468510000996,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9136658820007142,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9248989339994296,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9359072749994084,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9470951780003816,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9580752210003993,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9690605279993179,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.980084180000631,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.9910950039993622,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 1.0023103969997464,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 1.0042465000005905,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      }
+    ],
+    "active": [
+      {
+        "t": 0.0012071380006091204,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4493312,
+            "cpu_s": 0.05,
+            "pss": 4489216
+          }
+        ]
+      },
+      {
+        "t": 0.01486622099946544,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.06,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.027078893999714637,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.07,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.03895812399969145,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.09,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.05051072199967166,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.09,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.06279209300009825,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.11,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.07432247399992775,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.11,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.2110861359997216,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.11,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.22266766599932453,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.12,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.23428927799977828,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.13,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.26744763100032287,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.13,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.27892775699911,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.14,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.29048589100057143,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.15,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.33049544200002856,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.16,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.34204959599992435,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.16,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.3533113239991508,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.18,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.386883189999935,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.18,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.39914886099904834,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.2,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.41054954799983534,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.21,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.44722812899999553,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.21,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.4583560680002847,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.22,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.4696196709992364,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.23,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.489194193000003,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.24,
+            "pss": 4558848
+          }
+        ]
+      },
+      {
+        "t": 0.4905931459998101,
+        "members": [
+          {
+            "pid": 1039076,
+            "rss": 4562944,
+            "cpu_s": 0.24,
+            "pss": 4558848
+          }
+        ]
+      }
+    ],
+    "results": [
+      {
+        "request": {
+          "id": 1,
+          "point": 7,
+          "version": 0,
+          "x": 10,
+          "y": 10,
+          "radius": 65535
+        },
+        "receipt": {
+          "id": 1,
+          "point": 7,
+          "version": 1
+        },
+        "ms": 29.833354999937
+      },
+      {
+        "request": {
+          "id": 2,
+          "point": 11,
+          "version": 0,
+          "x": 10,
+          "y": 10,
+          "radius": 65535
+        },
+        "receipt": {
+          "id": 2,
+          "point": 11,
+          "version": 1
+        },
+        "ms": 29.350386999794864
+      },
+      {
+        "request": {
+          "id": 3,
+          "point": 100,
+          "version": 0,
+          "x": 0,
+          "y": 0,
+          "radius": 65535
+        },
+        "receipt": {
+          "id": 3,
+          "point": 100,
+          "version": 1
+        },
+        "ms": 28.839673999755178
+      },
+      {
+        "request": {
+          "id": 4,
+          "point": 90497,
+          "version": 0,
+          "x": 32767,
+          "y": 32767,
+          "radius": 65535
+        },
+        "receipt": {
+          "id": 4,
+          "point": 90497,
+          "version": 1
+        },
+        "ms": 28.226747999724466
+      },
+      {
+        "request": {
+          "id": 5,
+          "point": 84584,
+          "version": 0,
+          "x": 837,
+          "y": 2049,
+          "radius": 65535
+        },
+        "receipt": {
+          "id": 5,
+          "point": 84584,
+          "version": 1
+        },
+        "ms": 28.024911000102293
+      }
+    ],
+    "data": {
+      "bytes": 5722217,
+      "gzip9_bytes": 885122,
+      "sha256": "a293e0cf4165d64a6f9fc081728b63a490f7c84fab29e81edf46772749b8e5f0"
+    },
+    "storage": {
+      "dispatch.db": {
+        "bytes": 1613824,
+        "gzip9_bytes": 776289,
+        "sha256": "524e549f44379547f92bf35eb396fd633f63252b4094ef3aa45b483b403f7f97"
+      }
+    }
+  },
+  "summary": {
+    "verdict": "PASS",
+    "failures": [],
+    "stretch": {
+      "native_download_bytes": false,
+      "browser_download_bytes": true,
+      "tree_rss_bytes": true
+    },
+    "metrics": {
+      "native_download_bytes": 1497675,
+      "browser_download_bytes": 32671,
+      "tree_rss_bytes": 4562944
+    },
+    "idle": {
+      "duration_s": 1.0031746389995533,
+      "observations": 91,
+      "max_gap_ms": 14.745145999768283,
+      "cpu_percent": 0.0,
+      "process_rss_peak_bytes": 4493312,
+      "tree_rss_peak_bytes": 4493312,
+      "tree_pss_peak_bytes": 4489216
+    },
+    "active": {
+      "duration_s": 0.48938600799920096,
+      "observations": 24,
+      "max_gap_ms": 136.76366199979384,
+      "cpu_percent": 38.82415861801881,
+      "process_rss_peak_bytes": 4562944,
+      "tree_rss_peak_bytes": 4562944,
+      "tree_pss_peak_bytes": 4558848
+    },
+    "startup_to_health_ms": 67.16263799899025,
+    "startup_cpu_ms": 50.0,
+    "browser_including_points_bytes": 5754888,
+    "native_installed_including_storage_bytes": 4653096,
+    "unavailable": [
+      "allocator high-water",
+      "device memory",
+      "energy",
+      "source attribution",
+      "pinned baseline delta"
+    ]
+  }
+}

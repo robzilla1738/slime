@@ -82,6 +82,7 @@ pub fn fidelity_for_functions(
 }
 
 /// Event kind stored inside `.slimerun` task ring streams.
+/// Discriminants match `contracts/v007_ops.toml` verbatim; deleted IDs are never reused.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RunEventKind {
@@ -91,6 +92,24 @@ pub enum RunEventKind {
     FsMetaRef = 2,
     /// 4-word `@on_cancel` handler invocation.
     Cancel = 3,
+    /// v0.0.7 sanitized request arrival / admission boundary.
+    RequestStart = 4,
+    /// v0.0.7 reconstructible starting DB prestate rows/versions.
+    TxPrestate = 5,
+    /// v0.0.7 staged transaction commit intent boundary.
+    TxCommitIntent = 6,
+    /// v0.0.7 definitive durable transaction outcome boundary.
+    TxOutcome = 7,
+    /// v0.0.7 reply / receipt bytes sent boundary.
+    ResponseSent = 8,
+    /// v0.0.7 client disconnect observation.
+    ClientDisconnect = 9,
+    /// v0.0.7 explicit recording gap (ring loss, redaction, truncation, etc.).
+    RecordGap = 10,
+    /// v0.0.7 owned resource handle opened (logical generation|slot only).
+    HandleOpen = 11,
+    /// v0.0.7 owned resource handle closed (logical generation|slot only).
+    HandleClose = 12,
     /// 2-word batched channel send with Lamport/ticket sequence.
     ChanSend = 16,
     /// 2-word batched channel recv with Lamport/ticket sequence.
@@ -103,6 +122,22 @@ pub enum RunEventKind {
     AtomicLoad = 20,
     /// 2-word batched atomic store with ticket sequence.
     AtomicStore = 21,
+    /// 2-word batched channel close.
+    ChanClose = 22,
+    /// 2-word batched nonblocking owned try_send.
+    ChanTrySend = 23,
+    /// 2-word batched channel wait park.
+    ChanWait = 24,
+    /// 2-word batched channel waiter wake.
+    ChanWake = 25,
+    /// 2-word batched channel wait timeout.
+    ChanTimeout = 26,
+    /// 2-word batched channel wait cancel.
+    ChanCancel = 27,
+    /// 2-word batched cooperative task park.
+    TaskPark = 28,
+    /// 2-word batched cooperative task resume.
+    TaskResume = 29,
 }
 
 impl RunEventKind {
@@ -111,12 +146,29 @@ impl RunEventKind {
             1 => Some(Self::CapCall),
             2 => Some(Self::FsMetaRef),
             3 => Some(Self::Cancel),
+            4 => Some(Self::RequestStart),
+            5 => Some(Self::TxPrestate),
+            6 => Some(Self::TxCommitIntent),
+            7 => Some(Self::TxOutcome),
+            8 => Some(Self::ResponseSent),
+            9 => Some(Self::ClientDisconnect),
+            10 => Some(Self::RecordGap),
+            11 => Some(Self::HandleOpen),
+            12 => Some(Self::HandleClose),
             16 => Some(Self::ChanSend),
             17 => Some(Self::ChanRecv),
             18 => Some(Self::LockAcquire),
             19 => Some(Self::LockRelease),
             20 => Some(Self::AtomicLoad),
             21 => Some(Self::AtomicStore),
+            22 => Some(Self::ChanClose),
+            23 => Some(Self::ChanTrySend),
+            24 => Some(Self::ChanWait),
+            25 => Some(Self::ChanWake),
+            26 => Some(Self::ChanTimeout),
+            27 => Some(Self::ChanCancel),
+            28 => Some(Self::TaskPark),
+            29 => Some(Self::TaskResume),
             _ => None,
         }
     }
@@ -130,13 +182,60 @@ impl RunEventKind {
             Self::CapCall => "cap_call",
             Self::FsMetaRef => "fs_meta_ref",
             Self::Cancel => "cancel",
+            Self::RequestStart => "request_start",
+            Self::TxPrestate => "tx_prestate",
+            Self::TxCommitIntent => "tx_commit_intent",
+            Self::TxOutcome => "tx_outcome",
+            Self::ResponseSent => "response_sent",
+            Self::ClientDisconnect => "client_disconnect",
+            Self::RecordGap => "record_gap",
+            Self::HandleOpen => "handle_open",
+            Self::HandleClose => "handle_close",
             Self::ChanSend => "chan_send",
             Self::ChanRecv => "chan_recv",
             Self::LockAcquire => "lock_acquire",
             Self::LockRelease => "lock_release",
             Self::AtomicLoad => "atomic_load",
             Self::AtomicStore => "atomic_store",
+            Self::ChanClose => "chan_close",
+            Self::ChanTrySend => "chan_try_send",
+            Self::ChanWait => "chan_wait",
+            Self::ChanWake => "chan_wake",
+            Self::ChanTimeout => "chan_timeout",
+            Self::ChanCancel => "chan_cancel",
+            Self::TaskPark => "task_park",
+            Self::TaskResume => "task_resume",
         }
+    }
+}
+
+/// Logical resource handle encoded as `u64((generation << 32) | slot)` with `gen >= 1, slot >= 1`.
+/// Never holds raw memory addresses or OS file descriptors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LogicalHandle {
+    pub generation: u32,
+    pub slot: u32,
+}
+
+impl LogicalHandle {
+    /// Creates a validated logical handle (`generation >= 1`, `slot >= 1`).
+    pub fn new(generation: u32, slot: u32) -> Option<Self> {
+        (generation >= 1 && slot >= 1).then_some(Self { generation, slot })
+    }
+
+    /// Packs into the canonical 64-bit ABI representation from `contracts/v007_ops.toml`.
+    pub fn pack(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.slot)
+    }
+
+    /// Unpacks a canonical 64-bit handle ID, rejecting zero generation or zero slot.
+    pub fn unpack(raw: u64) -> Option<Self> {
+        Self::new((raw >> 32) as u32, (raw & 0xffff_ffff) as u32)
+    }
+
+    /// Human-readable label (`gen:slot`).
+    pub fn label(self) -> String {
+        format!("{}:{}", self.generation, self.slot)
     }
 }
 
@@ -379,6 +478,11 @@ impl TaskRing {
     /// Total words written and whether wraparound/drops occurred.
     pub fn stats(&self) -> (usize, bool, u64) {
         (self.local_cursor, self.wrapped, self.dropped)
+    }
+
+    /// Number of events lost due to bounded ring capacity.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// Resets cursors for reusing a pooled task ring across runs without reallocating.

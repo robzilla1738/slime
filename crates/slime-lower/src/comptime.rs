@@ -11,6 +11,7 @@ pub(super) enum ComptimeValue {
         ty_name: String,
         element_ty: String,
         index: usize,
+        variant_index: Option<u32>,
         attrs: Vec<String>,
         is_copy: bool,
         is_struct: bool,
@@ -24,6 +25,8 @@ pub(super) enum ComptimeValue {
         name: String,
         index: u32,
         field_count: usize,
+        is_struct: bool,
+        is_tuple: bool,
         attrs: Vec<String>,
     },
 }
@@ -53,8 +56,87 @@ impl MirLowerCtx<'_> {
         body: &HirBlock,
         span: MirSpan,
     ) -> Operand {
+        if let (
+            slime_syntax::ast::ReflectKind::Fields,
+            HirTypeKind::Named { res: Resolution::Local(parent_lid), args, .. },
+        ) = (kind, &target.kind)
+        {
+            if args.is_empty() {
+                if let Some(ComptimeValue::Variant { ty: Ty::Named(enum_did, ref enum_args), index: vi, .. }) =
+                    self.comptime_bindings.get(parent_lid).cloned()
+                {
+                    if let Some(vdef) = self
+                        .hir
+                        .enums
+                        .get(&enum_did)
+                        .and_then(|e| e.variants.get(vi as usize))
+                    {
+                        let items: Vec<ComptimeValue> = match &vdef.kind {
+                            HirVariantKind::Unit => Vec::new(),
+                            HirVariantKind::Tuple(ts) => ts
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| {
+                                    let fty = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(self.hir, t),
+                                        enum_args,
+                                    );
+                                    self.make_field_item(i.to_string(), i, Some(vi), &fty, Vec::new())
+                                })
+                                .collect(),
+                            HirVariantKind::Struct(fs) => fs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, f)| {
+                                    let fty = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(self.hir, &f.ty),
+                                        enum_args,
+                                    );
+                                    self.make_field_item(
+                                        f.name.clone(),
+                                        i,
+                                        Some(vi),
+                                        &fty,
+                                        collect_attrs(&f.attrs),
+                                    )
+                                })
+                                .collect(),
+                        };
+                        self.comptime_fuel_used = self.comptime_fuel_used.saturating_add(items.len());
+                        if self.comptime_fuel_used > COMPTIME_FUEL {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "comptime reflection exceeded fuel limit ({COMPTIME_FUEL} steps)"
+                                ))
+                                .with_code("E0313")
+                                .with_primary(target.span, "too many reflected fields/variants"),
+                            );
+                            return Operand::Const(ConstValue::Unit);
+                        }
+                        let prev = self.comptime_bindings.remove(&binder);
+                        for item in items {
+                            self.comptime_bindings.insert(binder, item);
+                            let _ = self.lower_block(bc, body);
+                            if bc.terminated {
+                                break;
+                            }
+                        }
+                        if let Some(old) = prev {
+                            self.comptime_bindings.insert(binder, old);
+                        } else {
+                            self.comptime_bindings.remove(&binder);
+                        }
+                        return Operand::Const(ConstValue::Unit);
+                    }
+                }
+            }
+        }
         let raw_target = slime_check::resolve_hir_type(self.hir, target);
         let concrete_target = slime_check::ty::subst_ty(&raw_target, &self.type_args);
+        let concrete_target = match concrete_target {
+            Ty::View(inner) | Ty::MutView(inner) => *inner,
+            other => other,
+        };
         let Ty::Named(did, ref t_args) = concrete_target else {
             self.diagnostics.push(
                 Diagnostic::error(format!(
@@ -88,29 +170,7 @@ impl MirLowerCtx<'_> {
                             &slime_check::resolve_hir_type(self.hir, &f.ty),
                             t_args,
                         );
-                        let (is_struct, is_enum) = match &fty {
-                            Ty::Named(fd, _) => (
-                                self.hir.structs.contains_key(fd),
-                                self.hir.enums.contains_key(fd),
-                            ),
-                            _ => (false, false),
-                        };
-                        ComptimeValue::Field {
-                            name: f.name.clone(),
-                            ty_name: fty.display(self.hir),
-                            element_ty: match &fty {
-                                Ty::VecList(t) | Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) => t.display(self.hir),
-                                _ => String::new(),
-                            },
-                            is_option: matches!(fty, Ty::Option(_)),
-                            is_vector: matches!(fty, Ty::VecList(_)),
-                            is_array: matches!(fty, Ty::Array(..)),
-                            is_copy: fty.is_copy(self.hir),
-                            is_struct,
-                            is_enum,
-                            index,
-                            attrs: collect_attrs(&f.attrs),
-                        }
+                        self.make_field_item(f.name.clone(), index, None, &fty, collect_attrs(&f.attrs))
                     })
                     .collect()
             }
@@ -130,16 +190,18 @@ impl MirLowerCtx<'_> {
                     .iter()
                     .enumerate()
                     .map(|(index, v)| {
-                        let field_count = match &v.kind {
-                            HirVariantKind::Unit => 0,
-                            HirVariantKind::Tuple(ts) => ts.len(),
-                            HirVariantKind::Struct(fs) => fs.len(),
+                        let (field_count, is_struct, is_tuple) = match &v.kind {
+                            HirVariantKind::Unit => (0, false, false),
+                            HirVariantKind::Tuple(ts) => (ts.len(), false, true),
+                            HirVariantKind::Struct(fs) => (fs.len(), true, false),
                         };
                         ComptimeValue::Variant {
                             ty: concrete_target.clone(),
                             name: v.name.clone(),
                             index: index as u32,
                             field_count,
+                            is_struct,
+                            is_tuple,
                             attrs: Vec::new(),
                         }
                     })
@@ -213,6 +275,8 @@ impl MirLowerCtx<'_> {
             (ComptimeValue::Field { is_option, .. }, "is_option") => Some(Operand::Const(ConstValue::Bool(is_option))),
             (ComptimeValue::Field { is_vector, .. }, "is_vector") => Some(Operand::Const(ConstValue::Bool(is_vector))),
             (ComptimeValue::Field { is_array, .. }, "is_array") => Some(Operand::Const(ConstValue::Bool(is_array))),
+            (ComptimeValue::Variant { is_struct, .. }, "is_struct") => Some(Operand::Const(ConstValue::Bool(is_struct))),
+            (ComptimeValue::Variant { is_tuple, .. }, "is_tuple") => Some(Operand::Const(ConstValue::Bool(is_tuple))),
             (ComptimeValue::Field { attrs, .. }, "attrs") => {
                 let ops: Vec<Operand> = attrs
                     .into_iter()
@@ -264,7 +328,11 @@ impl MirLowerCtx<'_> {
         match method {
             "matches" if args.len() == 1 => {
                 let value = &args[0].value;
-                if self.effective_expr_ty(value).as_ref() != Some(&ty) {
+                let val_ty = self.effective_expr_ty(value).map(|t| match t {
+                    Ty::View(inner) | Ty::MutView(inner) => *inner,
+                    other => other,
+                });
+                if val_ty.as_ref() != Some(&ty) {
                     self.diagnostics.push(
                         Diagnostic::error("variant descriptor and value must have the same enum type")
                             .with_code("E0313")
@@ -309,6 +377,299 @@ impl MirLowerCtx<'_> {
                     span,
                 });
                 Some(self.read_place_op(&bc.func, Place::local(result)))
+            }
+            "make_default" if args.is_empty() => {
+                let Type::Enum(id) = self.lower_checked_ty(&ty) else { return None };
+                let Type::Enum(option) = self.lower_checked_ty(&Ty::Option(Box::new(ty.clone()))) else { return None };
+                let mut seen = std::collections::HashSet::new();
+                let built = match &ty {
+                    Ty::Named(enum_did, enum_args) => {
+                        seen.insert(*enum_did);
+                        let field_tys: Option<Vec<Ty>> = self
+                            .hir
+                            .enums
+                            .get(enum_did)
+                            .and_then(|e| e.variants.get(index as usize))
+                            .map(|v| match &v.kind {
+                                HirVariantKind::Unit => Vec::new(),
+                                HirVariantKind::Tuple(ts) => ts
+                                    .iter()
+                                    .map(|t| {
+                                        slime_check::ty::subst_ty(
+                                            &slime_check::resolve_hir_type(self.hir, t),
+                                            enum_args,
+                                        )
+                                    })
+                                    .collect(),
+                                HirVariantKind::Struct(fs) => fs
+                                    .iter()
+                                    .map(|f| {
+                                        slime_check::ty::subst_ty(
+                                            &slime_check::resolve_hir_type(self.hir, &f.ty),
+                                            enum_args,
+                                        )
+                                    })
+                                    .collect(),
+                            });
+                        field_tys.and_then(|fts| {
+                            let mut ops = Vec::with_capacity(fts.len());
+                            for ft in &fts {
+                                ops.push(self.build_default_operand(bc, ft, span, &mut seen)?);
+                            }
+                            let val = bc.new_temp(Type::Enum(id), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(val),
+                                rvalue: Rvalue::Aggregate {
+                                    kind: AggregateKind::Enum { enum_id: id, variant: index },
+                                    operands: ops,
+                                },
+                                span,
+                            });
+                            Some(self.read_place_op(&bc.func, Place::local(val)))
+                        })
+                    }
+                    _ => None,
+                };
+                let (tag, operands) = match built {
+                    Some(v) => (1u32, vec![v]),
+                    None => (0u32, Vec::new()),
+                };
+                let result = bc.new_temp(Type::Enum(option), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(result),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum { enum_id: option, variant: tag },
+                        operands,
+                    },
+                    span,
+                });
+                Some(self.read_place_op(&bc.func, Place::local(result)))
+            }
+            _ => None,
+        }
+    }
+
+    fn make_field_item(
+        &self,
+        name: String,
+        index: usize,
+        variant_index: Option<u32>,
+        fty: &Ty,
+        attrs: Vec<String>,
+    ) -> ComptimeValue {
+        let (is_struct, is_enum) = match fty {
+            Ty::Named(fd, _) => (
+                self.hir.structs.contains_key(fd),
+                self.hir.enums.contains_key(fd),
+            ),
+            _ => (false, false),
+        };
+        ComptimeValue::Field {
+            name,
+            ty_name: fty.display(self.hir),
+            element_ty: match fty {
+                Ty::VecList(t) | Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) => t.display(self.hir),
+                _ => String::new(),
+            },
+            is_option: matches!(fty, Ty::Option(_)),
+            is_vector: matches!(fty, Ty::VecList(_)),
+            is_array: matches!(fty, Ty::Array(..)),
+            is_copy: fty.is_copy(self.hir),
+            is_struct,
+            is_enum,
+            index,
+            variant_index,
+            attrs,
+        }
+    }
+
+    pub(super) fn build_default_operand(
+        &mut self,
+        bc: &mut BodyCtx,
+        ty: &Ty,
+        span: MirSpan,
+        seen: &mut std::collections::HashSet<DefId>,
+    ) -> Option<Operand> {
+        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+        match &concrete {
+            Ty::Unit => Some(Operand::Const(ConstValue::Unit)),
+            Ty::Bool => Some(Operand::Const(ConstValue::Bool(false))),
+            Ty::Int(_) => match self.lower_checked_ty(&concrete) {
+                Type::I32 => Some(Operand::Const(ConstValue::I32(0))),
+                Type::I64 => Some(Operand::Const(ConstValue::I64(0))),
+                Type::U32 => Some(Operand::Const(ConstValue::U32(0))),
+                Type::U64 => Some(Operand::Const(ConstValue::U64(0))),
+                _ => None,
+            },
+            Ty::Float(_) => match self.lower_checked_ty(&concrete) {
+                Type::F32 => Some(Operand::Const(ConstValue::F32(0.0))),
+                Type::F64 => Some(Operand::Const(ConstValue::F64(0.0))),
+                _ => None,
+            },
+            Ty::Str => Some(bc.value(text_type(), Rvalue::StaticBytes(Vec::new()), span)),
+            Ty::String | Ty::VecList(_) => {
+                let (etid, table_id) = self.buffer_type(&concrete);
+                let tmp = bc.new_temp(Type::Table(etid), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::TableNew {
+                        table_id,
+                        capacity: Operand::Const(ConstValue::U32(0)),
+                    },
+                    span,
+                });
+                Some(Operand::move_local(tmp))
+            }
+            Ty::Option(_) => {
+                let Type::Enum(eid) = self.lower_checked_ty(&concrete) else { return None };
+                let tmp = bc.new_temp(Type::Enum(eid), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum { enum_id: eid, variant: 0 },
+                        operands: Vec::new(),
+                    },
+                    span,
+                });
+                Some(self.read_place_op(&bc.func, Place::local(tmp)))
+            }
+            Ty::Array(elem, Some(slime_check::ConstLen::Value(len))) => {
+                let m_elem = self.lower_checked_ty(elem);
+                let mut ops = Vec::with_capacity(*len);
+                for _ in 0..*len {
+                    ops.push(self.build_default_operand(bc, elem, span, seen)?);
+                }
+                let arr_len = u32::try_from(*len).ok()?;
+                let arr_ty = Type::Array(Box::new(m_elem.clone()), arr_len);
+                let tmp = bc.new_temp(arr_ty, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Array(m_elem),
+                        operands: ops,
+                    },
+                    span,
+                });
+                Some(self.read_place_op(&bc.func, Place::local(tmp)))
+            }
+            Ty::Tuple(elems) => {
+                let mut ops = Vec::with_capacity(elems.len());
+                let mut mtys = Vec::with_capacity(elems.len());
+                for e in elems {
+                    mtys.push(self.lower_checked_ty(e));
+                    ops.push(self.build_default_operand(bc, e, span, seen)?);
+                }
+                let tmp = bc.new_temp(Type::Tuple(mtys), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Aggregate { kind: AggregateKind::Tuple, operands: ops },
+                    span,
+                });
+                Some(self.read_place_op(&bc.func, Place::local(tmp)))
+            }
+            Ty::Named(did, args) => {
+                if !seen.insert(*did) {
+                    return None;
+                }
+                let result = if let Some(s) = self.hir.structs.get(did) {
+                    let field_tys: Vec<Ty> = s
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            slime_check::ty::subst_ty(
+                                &slime_check::resolve_hir_type(self.hir, &f.ty),
+                                args,
+                            )
+                        })
+                        .collect();
+                    let Type::Struct(sid) = self.lower_checked_ty(&concrete) else {
+                        seen.remove(did);
+                        return None;
+                    };
+                    let mut ops = Vec::with_capacity(field_tys.len());
+                    for ft in &field_tys {
+                        if let Some(op) = self.build_default_operand(bc, ft, span, seen) {
+                            ops.push(op);
+                        } else {
+                            seen.remove(did);
+                            return None;
+                        }
+                    }
+                    let tmp = bc.new_temp(Type::Struct(sid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Struct(sid), operands: ops },
+                        span,
+                    });
+                    Some(self.read_place_op(&bc.func, Place::local(tmp)))
+                } else if let Some(e) = self.hir.enums.get(did) {
+                    let Type::Enum(eid) = self.lower_checked_ty(&concrete) else {
+                        seen.remove(did);
+                        return None;
+                    };
+                    // Prefer a unit variant so recursive enums default cleanly.
+                    let chosen = e
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| matches!(v.kind, HirVariantKind::Unit))
+                        .map(|(i, _)| (i as u32, Vec::new()));
+                    let chosen = chosen.or_else(|| {
+                        for (i, v) in e.variants.iter().enumerate() {
+                            let fts: Vec<Ty> = match &v.kind {
+                                HirVariantKind::Unit => Vec::new(),
+                                HirVariantKind::Tuple(ts) => ts
+                                    .iter()
+                                    .map(|t| {
+                                        slime_check::ty::subst_ty(
+                                            &slime_check::resolve_hir_type(self.hir, t),
+                                            args,
+                                        )
+                                    })
+                                    .collect(),
+                                HirVariantKind::Struct(fs) => fs
+                                    .iter()
+                                    .map(|f| {
+                                        slime_check::ty::subst_ty(
+                                            &slime_check::resolve_hir_type(self.hir, &f.ty),
+                                            args,
+                                        )
+                                    })
+                                    .collect(),
+                            };
+                            let mut ops = Vec::with_capacity(fts.len());
+                            let mut ok = true;
+                            for ft in &fts {
+                                if let Some(op) = self.build_default_operand(bc, ft, span, seen) {
+                                    ops.push(op);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                return Some((i as u32, ops));
+                            }
+                        }
+                        None
+                    });
+                    chosen.map(|(vi, ops)| {
+                        let tmp = bc.new_temp(Type::Enum(eid), span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum { enum_id: eid, variant: vi },
+                                operands: ops,
+                            },
+                            span,
+                        });
+                        self.read_place_op(&bc.func, Place::local(tmp))
+                    })
+                } else {
+                    None
+                };
+                seen.remove(did);
+                result
             }
             _ => None,
         }
@@ -381,8 +742,10 @@ impl MirLowerCtx<'_> {
         &self,
         base: &HirExpr,
         field_local: slime_hir::LocalId,
-    ) -> Option<(usize, Ty)> {
-        let ComptimeValue::Field { name, .. } = self.comptime_bindings.get(&field_local)? else {
+    ) -> Option<(Option<u32>, usize, Ty)> {
+        let ComptimeValue::Field { name, index, variant_index, .. } =
+            self.comptime_bindings.get(&field_local)?
+        else {
             return None;
         };
         let raw_base = self.check.expr_types.get(&base.id)?;
@@ -394,13 +757,32 @@ impl MirLowerCtx<'_> {
         let Ty::Named(did, args) = unwrapped else {
             return None;
         };
+        if let Some(vi) = *variant_index {
+            let e = self.hir.enums.get(did)?;
+            let v = e.variants.get(vi as usize)?;
+            let fty = match &v.kind {
+                HirVariantKind::Tuple(ts) => slime_check::ty::subst_ty(
+                    &slime_check::resolve_hir_type(self.hir, ts.get(*index)?),
+                    args,
+                ),
+                HirVariantKind::Struct(fs) => {
+                    let f = fs.iter().find(|f| f.name == *name)?;
+                    slime_check::ty::subst_ty(
+                        &slime_check::resolve_hir_type(self.hir, &f.ty),
+                        args,
+                    )
+                }
+                HirVariantKind::Unit => return None,
+            };
+            return Some((Some(vi), *index, fty));
+        }
         let s = self.hir.structs.get(did)?;
         let idx = s.fields.iter().position(|f| f.name == *name)?;
         let fty = slime_check::ty::subst_ty(
             &slime_check::resolve_hir_type(self.hir, &s.fields[idx].ty),
             args,
         );
-        Some((idx, fty))
+        Some((None, idx, fty))
     }
 
     pub(super) fn lower_comptime_proj_read(
@@ -410,8 +792,12 @@ impl MirLowerCtx<'_> {
         field_local: slime_hir::LocalId,
         span: MirSpan,
     ) -> Operand {
-        let Some((idx, _)) = self.resolve_comptime_proj(base, field_local) else {
+        let Some((variant_index, idx, _)) = self.resolve_comptime_proj(base, field_local) else {
             return Operand::Const(ConstValue::Unit);
+        };
+        let project = |p: Place| match variant_index {
+            Some(vi) => p.downcast(vi).field(idx as u32),
+            None => p.field(idx as u32),
         };
         let Some(place) = self.place_for_access(bc, base, false) else {
             let val = self.lower_expr(bc, base);
@@ -422,9 +808,9 @@ impl MirLowerCtx<'_> {
                 rvalue: Rvalue::Use(val),
                 span,
             });
-            return self.read_place_op(&bc.func, Place::local(tmp).field(idx as u32));
+            return self.read_place_op(&bc.func, project(Place::local(tmp)));
         };
-        self.read_place_op(&bc.func, place.field(idx as u32))
+        self.read_place_op(&bc.func, project(place))
     }
 
     pub(super) fn eval_comptime_bool(&self, expr: &HirExpr) -> Option<bool> {
@@ -471,6 +857,8 @@ impl MirLowerCtx<'_> {
                     (ComptimeValue::Field { is_option, .. }, "is_option") => Some(*is_option),
                     (ComptimeValue::Field { is_vector, .. }, "is_vector") => Some(*is_vector),
                     (ComptimeValue::Field { is_array, .. }, "is_array") => Some(*is_array),
+                    (ComptimeValue::Variant { is_struct, .. }, "is_struct") => Some(*is_struct),
+                    (ComptimeValue::Variant { is_tuple, .. }, "is_tuple") => Some(*is_tuple),
                     _ => None,
                 }
             }
@@ -527,7 +915,7 @@ impl MirLowerCtx<'_> {
                 base, field_local, ..
             } = &expr.kind
             {
-                return self.resolve_comptime_proj(base, *field_local).map(|(_, t)| t);
+                return self.resolve_comptime_proj(base, *field_local).map(|(_, _, t)| t);
             }
         }
         Some(ty)

@@ -1,0 +1,185 @@
+{
+  "inputs": {
+    "revision": "dd99826c726bfd612b13fcaa896de17bbec8c4fc",
+    "compiler": "011dfd611e950fc9d43a7435050013103deda48a534c3954494b0540b07b4a95",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "machine": "x86_64",
+    "python": "3.12.14",
+    "clang": "Debian clang version 23.1.9 (++20261222104032+e3402e4cd501-1~exp1~20261222104045.109)",
+    "flags": [
+      "--backend",
+      "native",
+      "--release"
+    ],
+    "sources": {
+      "w5": "bb8bf7175110f9b378cbcf6749239f1a6deff3ce12f0e6e0213bb7fe70b9b64a",
+      "shop": "ba07358eadddab17e49308b5f2028151dfb94b5df0ec7fdf6e989bed86b9dee7"
+    }
+  },
+  "audits": {
+    "w5": {
+      "service": "w5",
+      "binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "report_sha256": "a1692e29331c07e8a0e5195a6232760a63cea14b20f8dbc58a3c9a88e034625a",
+      "verified_arms": 40,
+      "within_budget": false,
+      "p99_110": false
+    },
+    "shop": {
+      "service": "shop",
+      "binary_sha256": {
+        "default": "206f23144984f871dd359f0b2c3bef5fd5789c5dfa9a27bfdaa5cc053a912e17",
+        "record": "e55ce6448d6adbeb45271f7b447b790c142588e630d8a7ec9f8ce0569c87e872"
+      },
+      "report_sha256": "8f69b6df528fe388825fcde703bcb3223207349a223ee765c646a434a63ce1d2",
+      "verified_arms": 40,
+      "within_budget": false,
+      "p99_110": false
+    }
+  },
+  "rows": [
+    {
+      "service": "w5",
+      "clients": 1,
+      "throughput": {
+        "median": 0.8031577705137126,
+        "low": 0.7270850715808891,
+        "high": 1.0337507782505684
+      },
+      "p99": {
+        "median": 1.1352553470954005,
+        "low": 1.0820396249604638,
+        "high": 1.4889801369391247
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "w5",
+      "clients": 4,
+      "throughput": {
+        "median": 0.7258613009890463,
+        "low": 0.6361477666383742,
+        "high": 1.4828728094794816
+      },
+      "p99": {
+        "median": 1.6089555701932268,
+        "low": 0.4801076937148552,
+        "high": 3.005230512081264
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "w5",
+      "clients": 16,
+      "throughput": {
+        "median": 1.062883581885804,
+        "low": 0.8999754208706804,
+        "high": 1.1364760677461088
+      },
+      "p99": {
+        "median": 0.8731845094898818,
+        "low": 0.6862273294376332,
+        "high": 1.2650515710017203
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "w5",
+      "clients": 32,
+      "throughput": {
+        "median": 1.09677412316077,
+        "low": 0.9878969018597232,
+        "high": 1.2892236221477233
+      },
+      "p99": {
+        "median": 0.8575267101739078,
+        "low": 0.6026028283294306,
+        "high": 0.9298665138685831
+      },
+      "passed": true,
+      "p99_100": true,
+      "p99_110": true
+    },
+    {
+      "service": "shop",
+      "clients": 1,
+      "throughput": {
+        "median": 1.006911316649247,
+        "low": 0.5594388510680063,
+        "high": 1.1024647725204437
+      },
+      "p99": {
+        "median": 1.165570592470875,
+        "low": 0.4721842293054234,
+        "high": 2.1121565511249276
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "shop",
+      "clients": 4,
+      "throughput": {
+        "median": 0.9348200177044147,
+        "low": 0.8694326012805224,
+        "high": 1.383482408524409
+      },
+      "p99": {
+        "median": 0.8790918659436836,
+        "low": 0.6208622351605084,
+        "high": 2.3649672424820563
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "shop",
+      "clients": 16,
+      "throughput": {
+        "median": 1.0963396070372,
+        "low": 0.9556720581407128,
+        "high": 1.2220984112965765
+      },
+      "p99": {
+        "median": 0.9684436866654825,
+        "low": 0.7423921593016103,
+        "high": 1.0569777132580083
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": true
+    },
+    {
+      "service": "shop",
+      "clients": 32,
+      "throughput": {
+        "median": 1.0324748357265316,
+        "low": 1.0156344478652495,
+        "high": 1.0609166473677867
+      },
+      "p99": {
+        "median": 0.959987599310451,
+        "low": 0.7692237725582146,
+        "high": 0.9793589693010033
+      },
+      "passed": true,
+      "p99_100": true,
+      "p99_110": true
+    }
+  ],
+  "p99_limit": 1.0,
+  "passed": false,
+  "p99_100": false,
+  "p99_110": false
+}

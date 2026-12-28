@@ -75,6 +75,15 @@ impl Dep {
     }
 }
 
+/// An operation and the helper parameters controlling whether it executes.
+#[derive(Clone, Debug)]
+struct DerivativeSite {
+    condition: Dep,
+    span: Option<GpuSpan>,
+    label: String,
+    hint: &'static str,
+}
+
 #[derive(Clone, Debug, Default)]
 struct FnSummary {
     contains_barrier: bool,
@@ -82,13 +91,7 @@ struct FnSummary {
     barrier_cond: Dep,
     /// Source span of the first barrier inside this callee, if recorded.
     barrier_span: Option<GpuSpan>,
-    contains_deriv: bool,
-    /// Condition under which a derivative or implicit-LOD sample executes.
-    deriv_cond: Dep,
-    /// Source span of the first derivative/sample inside this callee, if recorded.
-    deriv_span: Option<GpuSpan>,
-    deriv_label: Option<String>,
-    deriv_hint: &'static str,
+    derivatives: Vec<DerivativeSite>,
     /// Dependency of the return value (if non-unit).
     ret_dep: Dep,
     /// Per-mutable-parameter dependency written into `*param`.
@@ -307,26 +310,11 @@ fn analyze_helper(
             analyzer.barrier_span,
         ));
     }
-    if mode == UniformityMode::Derivative && analyzer.contains_deriv && analyzer.deriv_cond.non_uniform {
-        let label = analyzer.deriv_label.as_deref().unwrap_or("derivative");
-        return Err(divergent_derivative_error(
-            &func.name,
-            &format!(
-                "{label} inside helper depends on non-uniform control flow or data; {}",
-                analyzer.deriv_hint
-            ),
-            analyzer.deriv_span.or_else(|| module.func_span(fid)),
-        ));
-    }
     Ok(FnSummary {
         contains_barrier,
         barrier_cond: analyzer.barrier_cond,
         barrier_span: analyzer.barrier_span,
-        contains_deriv: analyzer.contains_deriv,
-        deriv_cond: analyzer.deriv_cond,
-        deriv_span: analyzer.deriv_span,
-        deriv_label: analyzer.deriv_label,
-        deriv_hint: analyzer.deriv_hint,
+        derivatives: analyzer.derivatives,
         ret_dep: analyzer.ret_dep,
         mut_param_writes: analyzer.mut_param_writes,
     })
@@ -358,11 +346,8 @@ struct Analyzer<'a> {
     mode: UniformityMode,
     barrier_cond: Dep,
     barrier_span: Option<GpuSpan>,
-    contains_deriv: bool,
     deriv_cond: Dep,
-    deriv_span: Option<GpuSpan>,
-    deriv_label: Option<String>,
-    deriv_hint: &'static str,
+    derivatives: Vec<DerivativeSite>,
     mut_param_writes: HashMap<u32, Dep>,
     ret_dep: Dep,
 }
@@ -387,11 +372,8 @@ impl<'a> Analyzer<'a> {
             mode,
             barrier_cond: Dep::uniform(),
             barrier_span: None,
-            contains_deriv: false,
             deriv_cond: Dep::uniform(),
-            deriv_span: None,
-            deriv_label: None,
-            deriv_hint: DERIV_HINT,
+            derivatives: Vec::new(),
             mut_param_writes: HashMap::new(),
             ret_dep: Dep::uniform(),
         }
@@ -437,29 +419,31 @@ impl<'a> Analyzer<'a> {
         if self.mode != UniformityMode::Derivative {
             return Ok(());
         }
+        let fallback = || self.module.func_span(self.fid);
         if self.is_entry && !state.cf.is_uniform() {
             return Err(divergent_derivative_error(
                 &self.func.name,
                 &format!("{label} must execute in uniform control flow; {hint}"),
-                span,
+                span.or_else(fallback),
             ));
         }
         if !self.is_entry && state.cf.non_uniform {
             return Err(divergent_derivative_error(
                 &self.func.name,
                 &format!("{label} inside helper executes in non-uniform control flow; {hint}"),
-                span,
+                span.or_else(fallback),
             ));
         }
-        self.contains_deriv = true;
-        if self.deriv_span.is_none() {
-            self.deriv_span = span;
+        // Retain the first site for a divergent call and the first site affected
+        // by each parameter. This bounds summary size even for deep call graphs.
+        if !self.is_entry && (self.deriv_cond.merge_from(&state.cf) || self.derivatives.is_empty()) {
+            self.derivatives.push(DerivativeSite {
+                condition: state.cf.clone(),
+                span,
+                label: label.to_owned(),
+                hint,
+            });
         }
-        if self.deriv_label.is_none() {
-            self.deriv_label = Some(label.to_string());
-            self.deriv_hint = hint;
-        }
-        self.deriv_cond.merge_from(&state.cf);
         Ok(())
     }
 
@@ -684,7 +668,17 @@ impl<'a> Analyzer<'a> {
     }
 
     fn eval_expr(&mut self, expr: &GpuExpr, state: &mut FlowState) -> Result<(Dep, bool), GpuError> {
+        self.eval_at(expr, state, None)
+    }
+
+    fn eval_at(
+        &mut self,
+        expr: &GpuExpr,
+        state: &mut FlowState,
+        span: Option<GpuSpan>,
+    ) -> Result<(Dep, bool), GpuError> {
         match expr {
+            GpuExpr::Located { span, expr } => self.eval_at(expr, state, Some(*span)),
             GpuExpr::Literal(_) | GpuExpr::Const(_) => Ok((Dep::uniform(), false)),
             GpuExpr::Param(idx) => {
                 let dep = self.param_deps.get(*idx as usize).cloned().unwrap_or_else(Dep::non_uniform);
@@ -736,7 +730,6 @@ impl<'a> Analyzer<'a> {
             | GpuExpr::StructCompose { args, .. } => self.eval_list(args, state),
             GpuExpr::Math { func: math_fn, args } => {
                 if matches!(math_fn, GpuMathFn::Dpdx | GpuMathFn::Dpdy | GpuMathFn::Fwidth) {
-                    let span = self.module.func_span(self.fid);
                     self.check_derivative(state, &format!("{math_fn:?}"), DERIV_HINT, span)?;
                 }
                 self.eval_list(args, state)
@@ -774,7 +767,6 @@ impl<'a> Analyzer<'a> {
             }
             GpuExpr::Sample { mode, args, .. } => {
                 if *mode == GpuSampleMode::Auto {
-                    let span = self.module.func_span(self.fid);
                     self.check_derivative(state, "implicit-LOD sample", SAMPLE_HINT, span)?;
                 }
                 let (_, b) = self.eval_list(args, state)?;
@@ -815,24 +807,19 @@ impl<'a> Analyzer<'a> {
                     )?;
                     saw_barrier = self.mode == UniformityMode::Barrier;
                 }
-                if self.mode == UniformityMode::Derivative && summary.contains_deriv {
+                for site in &summary.derivatives {
                     let mut cond = state.cf.clone();
-                    if summary.deriv_cond.non_uniform {
-                        cond.non_uniform = true;
-                    }
-                    for &pidx in &summary.deriv_cond.params {
+                    for &pidx in &site.condition.params {
                         if let Some(ad) = arg_deps.get(pidx as usize) {
                             cond.merge_from(ad);
                         }
                     }
-                    let temp_state = FlowState::new(cond);
                     let callee_name = &self.module.functions[callee.0 as usize].name;
-                    let label = summary.deriv_label.as_deref().unwrap_or("derivative");
                     self.check_derivative(
-                        &temp_state,
-                        &format!("call to `{callee_name}` ({label})"),
-                        summary.deriv_hint,
-                        self.module.func_span(self.fid).or(summary.deriv_span),
+                        &FlowState::new(cond),
+                        &format!("call to `{callee_name}` ({})", site.label),
+                        site.hint,
+                        site.span,
                     )?;
                 }
                 for (&mut_pidx, write_dep) in &summary.mut_param_writes {
@@ -1063,6 +1050,7 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::Field { base, .. }
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Located { expr: base, .. }
         | GpuExpr::Cast { expr: base, .. } => collect_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             collect_callees_expr(base, out);

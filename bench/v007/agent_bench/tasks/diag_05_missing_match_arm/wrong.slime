@@ -1,0 +1,11 @@
+@copy
+pub enum State { Idle, Running, Closed }
+
+@no_alloc
+pub fn state_code(s: State) -> u32 {
+    match s {
+        .Idle => 1u32,
+        .Running => 2u32,
+        .Closed => 0u32,
+    }
+}

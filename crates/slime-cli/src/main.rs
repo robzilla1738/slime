@@ -7,8 +7,10 @@ mod cartridge;
 mod ci;
 mod codegen_explain;
 mod commands;
+mod jit_tests;
 mod compute;
 mod context;
+mod db_rpc;
 mod debugging;
 mod dev_host;
 mod source_watch;
@@ -26,6 +28,7 @@ mod native_reuse;
 mod native_values;
 mod native_views;
 mod program_inputs;
+mod portable_case;
 mod prop_test;
 mod replay;
 mod specializations;
@@ -51,6 +54,16 @@ fn main() {
         0
     };
     let res = match cmd {
+        Command::KeepCase { path, expect, out, reduce_with } =>
+            portable_case::keep(&path, &expect, &out, reduce_with.as_deref()),
+        Command::KeepSource { path, out, limit } => portable_case::source::export(&path, &out, limit),
+        Command::TestCase { path, candidate, json } if path.ends_with(".slime") =>
+            portable_case::source::run(&path, &candidate, json)
+                .map(|(code, text)| { println!("{text}"); code }),
+        Command::TestCase { path, candidate, json } => {
+            v05_cli::request::prove_v007_render(&path, &candidate, None, None, json)
+                .map(|(code, text)| { println!("{text}"); code })
+        }
         Command::Layout {
             file,
             name,
@@ -94,6 +107,18 @@ fn main() {
             println!("slime {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
+        Command::Yank { name, version, registry } => {
+            slime_pkg::yank_registry_version(registry.as_ref(), &name, &version).map(|()| {
+                println!("yanked {name}@{version}");
+                0
+            })
+        }
+        Command::Restore { name } => {
+            slime_pkg::restore_registry_package(std::path::Path::new("."), &name).map(|path| {
+                println!("{}", path.display());
+                0
+            })
+        }
         Command::Vendor { source, client } => {
             slime_pkg::vendor_package(source.as_ref(), client.as_ref()).map(|path| {
                 println!("{}", path.display());
@@ -115,6 +140,10 @@ fn main() {
         Command::Fmt { file, check, json } => commands::cmd_fmt(&file, check, json),
         Command::Run {
             record_clock,
+            record_mode,
+            record_policy,
+            record_out,
+            io_cfg,
             file,
             func,
             args,
@@ -125,6 +154,10 @@ fn main() {
             json,
         } => commands::cmd_run(
             record_clock,
+            record_mode.as_deref(),
+            record_policy.as_deref(),
+            record_out.as_deref(),
+            &io_cfg,
             &file,
             func.as_deref(),
             &args,
@@ -138,6 +171,8 @@ fn main() {
             sims,
             file,
             filter,
+            max_steps,
+            jobs,
             backend,
             jit_verify,
             gpu_oracle,
@@ -153,7 +188,9 @@ fn main() {
         } => commands::cmd_test(
             sims,
             &file,
-            filter.as_deref(),
+            &filter,
+            max_steps,
+            jobs,
             backend,
             jit_verify,
             gpu_oracle,
@@ -174,11 +211,14 @@ fn main() {
             window,
             release,
             record,
+            fault_inject,
             opt,
+            codegen_units,
             target_cpu,
             simd128,
             host_allocator,
             debug,
+            no_strip,
             locked,
             offline,
             emit_iface,
@@ -186,6 +226,9 @@ fn main() {
             out,
             emit_llvm,
             emit_shaders,
+            emit_glsl_es,
+            spirv_y_up,
+            spirv_combined_samplers,
             emit_compute,
             bundle_html,
             budget_bytes,
@@ -200,11 +243,14 @@ fn main() {
             window,
             release,
             record,
+            fault_inject,
             opt,
+            codegen_units,
             target_cpu,
             simd128,
             host_allocator,
             debug,
+            no_strip,
             locked,
             offline,
             emit_iface,
@@ -212,6 +258,9 @@ fn main() {
             out: out.as_deref(),
             emit_llvm,
             emit_shaders,
+            emit_glsl_es,
+            spirv_y_up,
+            spirv_combined_samplers,
             emit_compute,
             bundle_html,
             budget_bytes,
@@ -389,6 +438,7 @@ fn main() {
             baseline,
             json,
         } => v05_cli::cmd_publish(&pkg_path, dry_run, baseline.as_deref(), json),
+        Command::Open { path, json } if path.ends_with(".slimecase") => portable_case::inspect(&path, json),
         Command::Open { path, json } => v05_cli::cmd_open(&path, json),
         Command::QuerySlimerun {
             path,
@@ -404,19 +454,56 @@ fn main() {
             json,
         ),
         Command::Dap { path } => v05_cli::cmd_dap(path.as_deref()),
+        Command::Rewind {
+            path,
+            request,
+            at,
+            step_back,
+            json,
+        } => v05_cli::request::rewind_render(&path, request.as_deref(), at.as_deref(), step_back, json).map(|(code, text)| {
+            println!("{text}");
+            code
+        }),
         Command::Prove {
-            path, source, original, expect, continue_sim, sims, json,
+            path, source, original, expect, emit_test, continue_sim, sims, json,
         } => {
-            let input = v05_cli::ReplayInput {
-                path: &path,
-                source: source.as_deref(),
-                original: original.as_deref(),
-                expect: expect.as_deref(),
-            };
-            v05_cli::prove_render(input, sims.max(usize::from(continue_sim)), json).map(|(code, text)| {
-                println!("{text}");
-                code
-            })
+            if v05_cli::request::is_slimerun02_file(&path) {
+                match source.as_deref() {
+                    None => {
+                        let msg = "missing `--candidate <pkg>` for SLMRUN02 proof";
+                        if json {
+                            println!(
+                                r#"{{"schema_version":3,"command":"prove","verdict":"inconclusive","error_code":"E_INCONCLUSIVE_MISSING_INPUT","exit_code":4,"detail":"{msg}","sim_runs_passed":0}}"#
+                            );
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                        Ok(4)
+                    }
+                    Some(candidate) => v05_cli::request::prove_v007_render(
+                        &path,
+                        candidate,
+                        expect.as_deref(),
+                        emit_test.as_deref(),
+                        json,
+                    )
+                    .map(|(code, text)| {
+                        println!("{text}");
+                        code
+                    }),
+                }
+            } else {
+                let input = v05_cli::ReplayInput {
+                    path: &path,
+                    source: source.as_deref(),
+                    original: original.as_deref(),
+                    expect: expect.as_deref(),
+                };
+                v05_cli::prove_render(input, sims.max(usize::from(continue_sim)), json).map(|(code, text)| {
+                    println!("{text}");
+                    code
+                })
+            }
         }
         Command::KeepSlimerun {
             sims,

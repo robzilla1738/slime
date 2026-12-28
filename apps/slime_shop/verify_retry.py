@@ -41,7 +41,7 @@ def main():
     source.write_text(bug)
     changed = plan(code=1)
     assert not changed["passed"] and not changed["would_reuse"], changed
-    assert changed["reason"] == "behavior_or_context_changed", changed
+    assert changed["reason"] == "behavior_changed", changed
     assert any(name.endswith("has_receipt") for name in changed["dependencies"]), changed
 
     broken = work / "broken.slime"

@@ -789,3 +789,40 @@ fn optimized_library_dwarf_survives_the_client_link() {
     assert!(lines.status.success());
     assert!(String::from_utf8_lossy(&lines.stdout).contains("calc.slime"));
 }
+
+#[test]
+fn independent_record_libraries_share_a_final_link() {
+    let dir = std::env::temp_dir().join(format!("slime-record-link-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create isolated link fixture");
+    // Both modules assign function ID zero to the same internal name.
+    // Only the public C names must be distinct in the final executable.
+    for (name, record, value) in [("north", "North", 3), ("south", "South", 5)] {
+        let source = format!(
+            "@copy\npub struct {record} {{ pub x: i32 }}\n\
+             @export(\"{name}_make\")\npub fn make() -> {record} {{ {record} {{ x: {value} }} }}\n"
+        );
+        let file = format!("{name}.slime");
+        fs::write(dir.join(&file), source).expect("write source");
+        run(Command::new(env!("CARGO_BIN_EXE_slime")).current_dir(&dir).args([
+            "build", &file, "--lib", "--target", "c", "--release", "--out", name,
+        ]));
+    }
+    fs::write(
+        dir.join("client.c"),
+        r#"#include "north/north.h"
+#include "south/south.h"
+int main(void) {
+    North n = north_make();
+    South s = south_make();
+    return n.x == 3 && s.x == 5 ? 0 : 1;
+}
+"#,
+    )
+    .expect("write consumer");
+    for archives in [["north/libnorth.a", "south/libsouth.a"], ["south/libsouth.a", "north/libnorth.a"]] {
+        run(Command::new("cc").current_dir(&dir).args(["-std=c11", "client.c"])
+            .args(archives).args(["-o", "client"]));
+        run(Command::new(dir.join("client")).current_dir(&dir));
+    }
+    fs::remove_dir_all(dir).expect("clean link fixture");
+}

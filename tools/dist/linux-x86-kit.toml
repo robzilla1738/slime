@@ -1,0 +1,21 @@
+# Applied only to the SDK compiler build, never the separately staged
+# native networking archive or downstream application builds.
+[profile.release]
+opt-level = "z"
+
+# Prioritize the interactive paths in the size-constrained offline SDK.
+# Keep the VM, numeric kernels and task scheduler at release speed.
+[profile.release.package]
+slime-vm = { opt-level = 3 }
+slime-tasks = { opt-level = 3 }
+slime-math = { opt-level = 3 }
+slime-syntax = { opt-level = "s" }
+slime-check = { opt-level = "s" }
+slime-lower = { opt-level = "s" }
+slime-mir = { opt-level = "s" }
+slime-db = { opt-level = "s" }
+slime-cli = { opt-level = "z" }
+slime-debug = { opt-level = "z" }
+slime-lsp = { opt-level = "z" }
+slime-interop = { opt-level = "z" }
+slime-pkg = { opt-level = "z" }

@@ -17,6 +17,72 @@ pub struct CompileArtifact {
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
+fn find_openssl_prefix() -> Option<String> {
+    for candidate in [
+        "/opt/homebrew/opt/openssl@4",
+        "/opt/homebrew/opt/openssl",
+        "/usr/local/opt/openssl@4",
+        "/opt/homebrew/opt/openssl@3",
+        "/usr/local/opt/openssl@3",
+        "/usr",
+    ] {
+        let hdr = Path::new(candidate).join("include/openssl/ssl.h");
+        if hdr.exists() {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
+    const LIB: &str = "libslime_net_ffi.a";
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(Path::parent) {
+            let data = prefix.join("share/slime");
+            if data.is_dir() {
+                let path = data.join("lib").join(LIB);
+                return path.is_file().then_some(path).ok_or_else(|| {
+                    CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
+                });
+            }
+        }
+    }
+    // Only source builds use Cargo. Let it validate fingerprints instead of
+    // accepting any preexisting archive from a previous checkout.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../slime-net/ffi");
+    let target = root.join("target");
+    // Cargo may unlink its top-level archive alias even on a warm build.
+    // Its own lock ends when Cargo exits, before clang opens that alias.
+    // Serialize validation and snapshotting only. Concurrent linkers consume
+    // private archives and installed SDKs never need a writable library dir.
+    let staging_error = |e| CodegenError::new(format!("cannot stage slime-net-ffi: {e}"));
+    fs::create_dir_all(&target).map_err(staging_error)?;
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(target.join(".slime-ffi.lock"))
+        .map_err(staging_error)?;
+    guard.lock().map_err(staging_error)?;
+    let lib = target.join("release").join(LIB);
+    let out = Command::new("cargo")
+        .current_dir(&root)
+        .args(["build", "--offline", "--locked", "--release", "--target-dir"])
+        .arg(target)
+        .output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke cargo for slime-net-ffi: {e}")))?;
+    if !out.status.success() {
+        return Err(CodegenError::new(format!(
+            "slime-net-ffi build failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let private = staging.join(LIB);
+    fs::copy(lib, &private).map_err(staging_error)?;
+    Ok(private)
+}
+
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,6 +186,29 @@ pub fn compile_native_staged(
     extra_link_libs: &[String],
     published_path: &Path,
 ) -> Result<CompileArtifact, CodegenError> {
+    compile_native_with_units(
+        llvm_ir, out_path, options, harness_c, record_enabled, extra_link_libs, published_path, None,
+    )
+}
+
+/// Compile the staged native IR into private objects, preserving the driver's
+/// full set of target, debug and floating-point options.
+pub trait NativeUnits {
+    fn compile(&self, clang: &Command, ir: &Path, dir: &Path) -> Result<Vec<PathBuf>, CodegenError>;
+}
+
+/// Like [`compile_native_staged`], with optional parallel LLVM code generation.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_native_with_units(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+    record_enabled: bool,
+    extra_link_libs: &[String],
+    published_path: &Path,
+    units: Option<&dyn NativeUnits>,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
     }
@@ -132,7 +221,12 @@ pub fn compile_native_staged(
     } else {
         tmp.join("shim.c")
     };
-    fs::write(&ll_path, llvm_ir)
+    let staged_ir = if record_enabled {
+        crate::emit::recording_ir(llvm_ir)?
+    } else {
+        llvm_ir.into()
+    };
+    fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
     let mut shim = String::new();
@@ -188,6 +282,125 @@ pub fn compile_native_staged(
         || llvm_ir.contains("@slime_chan_")
         || llvm_ir.contains("@slime_lock_")
         || llvm_ir.contains("@slime_par_for_reduce(");
+    let uses_cap_clock = llvm_ir.contains("@slime_cap_clock_");
+    let uses_cap_fs = llvm_ir.contains("@slime_cap_fs_");
+    let uses_cap_net = llvm_ir.contains("@slime_cap_net_");
+    let uses_cap_db = llvm_ir.contains("@slime_cap_db_");
+    let uses_cap_process = llvm_ir.contains("@slime_cap_process_");
+    let uses_cap_http = llvm_ir.contains("@slime_cap_http_");
+    let uses_cap_ws = llvm_ir.contains("@slime_cap_ws_");
+    let uses_cap_tls = llvm_ir.contains("@slime_cap_tls_") || llvm_ir.contains("@slime_tls_");
+    let uses_http_ffi =
+        uses_cap_http || uses_cap_ws || llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
+    let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
+    let mut cap_cflags: Vec<String> = Vec::new();
+    let mut cap_link_args: Vec<String> = Vec::new();
+    let mut stage_c = |name: &str, content: &str| -> Result<PathBuf, CodegenError> {
+        let p = tmp.join(name);
+        fs::write(&p, content)
+            .map_err(|e| CodegenError::new(format!("failed to stage {name}: {e}")))?;
+        if name.ends_with(".c") {
+            cap_c_srcs.push(p.clone());
+        }
+        Ok(p)
+    };
+    if uses_cap_clock {
+        stage_c(
+            "slime_cap_clock.c",
+            include_str!("../../../runtime/slime-rt-io/slime_cap_clock.c"),
+        )?;
+    }
+    if uses_cap_process {
+        if ["read_bytes", "write_bytes", "flush"].iter().any(|name| llvm_ir.contains(&format!("@slime_cap_process_{name}("))) {
+            cap_cflags.push("-DSLIME_BINARY_STDIO".to_owned());
+        }
+        stage_c(
+            "slime_cap_process.c",
+            include_str!("../../../runtime/slime-rt-io/slime_cap_process.c"),
+        )?;
+        if record_enabled {
+            cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+        }
+    }
+    if uses_cap_fs {
+        stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;
+        stage_c("slime_io.c", include_str!("../../../runtime/slime-rt-io/slime_io.c"))?;
+        stage_c("slime_io_v1.h", include_str!("../../../runtime/slime-rt-io/slime_io_v1.h"))?;
+        stage_c("slime_io_v1.c", include_str!("../../../runtime/slime-rt-io/slime_io_v1.c"))?;
+        stage_c("slime_cap_fs.c", include_str!("../../../runtime/slime-rt-io/slime_cap_fs.c"))?;
+        if !record_enabled {
+            cap_cflags.push("-DSLIME_IO_NO_RECORD".to_owned());
+        }
+    }
+    if uses_cap_net {
+        if !uses_cap_fs {
+            stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;
+            stage_c("slime_io_v1.h", include_str!("../../../runtime/slime-rt-io/slime_io_v1.h"))?;
+            if !record_enabled {
+                cap_cflags.push("-DSLIME_IO_NO_RECORD".to_owned());
+            }
+        }
+        stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
+        stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
+        if record_enabled {
+            cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+        }
+    }
+    if uses_cap_http || uses_cap_ws {
+        stage_c("slime_http_v1.h", include_str!("../../../runtime/slime-rt-io/slime_http_v1.h"))?;
+        if uses_cap_http {
+            stage_c("slime_cap_http.c", include_str!("../../../runtime/slime-rt-io/slime_cap_http.c"))?;
+        }
+        if uses_cap_ws {
+            stage_c("slime_cap_ws.c", include_str!("../../../runtime/slime-rt-io/slime_cap_ws.c"))?;
+        }
+    }
+    if uses_cap_db {
+        stage_c("slime_store.h", include_str!("../../../runtime/slime-rt-store/slime_store.h"))?;
+        stage_c("slime_store.c", include_str!("../../../runtime/slime-rt-store/slime_store.c"))?;
+        stage_c("slime_cap_db.c", include_str!("../../../runtime/slime-rt-store/slime_cap_db.c"))?;
+        if record_enabled {
+            cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
+            cap_cflags.push("-DSLIME_CAP_DB_ACTIVE".to_owned());
+        }
+        if llvm_ir.contains("@slime_cap_db_barrier(") {
+            cap_cflags.push("-DSLIME_STORE_FAULT_INJECT".to_owned());
+        }
+        // An explicit archive makes Linux distribution size include SQLite
+        // even when clang finds the host shared library first.
+        if let Some(archive) = std::env::var_os("SLIME_SQLITE_ARCHIVE") {
+            let path = Path::new(&archive);
+            if !path.is_absolute() || !path.is_file() || path.extension().is_none_or(|e| e != "a") {
+                return Err(CodegenError::new(
+                    "SLIME_SQLITE_ARCHIVE must be an absolute path to a SQLite .a file",
+                ));
+            }
+            cap_link_args.push(archive.into_string().map_err(|_| {
+                CodegenError::new("SLIME_SQLITE_ARCHIVE must be a UTF-8 path")
+            })?);
+        } else {
+            cap_link_args.push("-lsqlite3".to_owned());
+        }
+    }
+    if uses_cap_tls {
+        stage_c("slime_tls.h", include_str!("../../../runtime/slime-rt-tls/slime_tls.h"))?;
+        stage_c("slime_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_tls.c"))?;
+        if llvm_ir.contains("@slime_cap_tls_") {
+            stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
+        }
+        if let Some(prefix) = find_openssl_prefix() {
+            cap_cflags.push("-DSLIME_USE_OPENSSL".to_owned());
+            cap_cflags.push(format!("-I{prefix}/include"));
+            cap_link_args.push(format!("-L{prefix}/lib"));
+            cap_link_args.push("-lssl".to_owned());
+            cap_link_args.push("-lcrypto".to_owned());
+        }
+    }
+    if uses_http_ffi {
+        let lib_path = ensure_net_ffi_staticlib(&tmp)?;
+        cap_link_args.push(lib_path.display().to_string());
+    }
+    let rt_rec_c_path = tmp.join("slime_runtime_record.c");
     if record_enabled {
         fs::write(
             tmp.join("slime_record.h"),
@@ -199,6 +412,11 @@ pub fn compile_native_staged(
             include_str!("../../../runtime/slime-rt-record/slime_record.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_record.c: {e}")))?;
+        fs::write(
+            &rt_rec_c_path,
+            include_str!("../../../runtime/slime-rt-record/slime_runtime_record.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_runtime_record.c: {e}")))?;
         fs::write(
             tmp.join("slime_checkpoint.h"),
             include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.h"),
@@ -245,38 +463,86 @@ pub fn compile_native_staged(
     if let Some(cpu_flag) = options.target_cpu.clang_flag(&options.native_triple) {
         cmd.arg(cpu_flag);
     }
-    cmd.arg("-ffp-contract=off")
-        .arg(options.opt_level.as_flag())
-        .arg("-x")
-        .arg("ir")
-        .arg(&ll_path);
+    cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
+    if let Some(units) = units {
+        let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&tmp);
+        })?;
+        cmd.args(["-x", "none"]).args(objects);
+    } else {
+        cmd.args(["-x", "ir"]).arg(&ll_path);
+    }
     if !cr_objs.is_empty() {
         cmd.arg("-x").arg("none");
         for obj in &cr_objs {
             cmd.arg(obj);
         }
     }
-    if has_shim || record_enabled || uses_tasks {
+    let has_cap_c = !cap_c_srcs.is_empty();
+    if has_shim || record_enabled || uses_tasks || has_cap_c {
         cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
         if has_shim && uses_trap_site {
             cmd.arg(&rt_c_path);
         }
+        if record_enabled || uses_tasks || has_cap_c {
+            cmd.arg("-std=c11");
+        }
+        for flag in &cap_cflags {
+            cmd.arg(flag);
+        }
         if record_enabled {
-            cmd.arg("-std=c11").arg(&rec_c_path).arg(&ckpt_c_path);
+            cmd.arg("-DSLIME_RECORD_HEAP=1")
+                .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
         }
         if uses_tasks {
-            if !record_enabled {
-                cmd.arg("-std=c11");
-            }
             cmd.arg(&tasks_c_path);
+        }
+        for src in &cap_c_srcs {
+            cmd.arg(src);
         }
         if has_shim {
             cmd.arg(&shim_path);
         }
+        cmd.arg("-x").arg("none");
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
-    if uses_tasks {
+    if options.profile == slime_mir::BuildProfile::Release {
+        let triple = options.native_triple.as_str();
+        let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
+        let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
+        if is_apple {
+            cmd.arg("-Wl,-dead_strip");
+            if record_enabled {
+                cmd.args(["-Wl,-u,_slime_record_cap", "-Wl,-u,_slime_ckpt_snapshot"]);
+            }
+            // ld64 emits N_OSO records for archive members with debug info.
+            // Their paths contain the per-link private staging directory,
+            // changing even a locked rebuild and disclosing the build path.
+            // Preserve the complete symbol table for explicit debug builds.
+            if !debug {
+                cmd.arg("-Wl,-S");
+            }
+        } else if !is_win {
+            cmd.arg("-Wl,--gc-sections");
+            if record_enabled {
+                cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
+            }
+        }
+    }
+    if uses_tasks
+        || uses_cap_db
+        || uses_cap_tls
+        || uses_cap_clock
+        || uses_cap_fs
+        || uses_cap_net
+        || uses_cap_http
+        || uses_cap_ws
+        || record_enabled
+    {
         cmd.arg("-pthread");
+    }
+    for arg in &cap_link_args {
+        cmd.arg(arg);
     }
     for lib in extra_link_libs {
         cmd.arg(format!("-l{lib}"));
@@ -298,6 +564,35 @@ pub fn compile_native_staged(
         bytes,
         debug_harness: (debug && has_shim).then_some(shim_path),
     })
+}
+
+/// Strip symbol tables from a release native executable, reporting any failure.
+pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError> {
+    let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
+    if is_win {
+        return Ok(());
+    }
+    let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
+    // Prefer Xcode's system strip on macOS so unrelated user tools on PATH cannot shadow it.
+    let tool = if is_apple && Path::new("/usr/bin/strip").is_file() {
+        "/usr/bin/strip"
+    } else {
+        "strip"
+    };
+    let output = Command::new(tool)
+        .arg(path)
+        .output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke `{tool}` on `{}`: {e}", path.display())))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CodegenError::new(format!(
+            "`{tool}` failed on `{}` ({}): {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Write a `TrapTable` sidecar file (`<artifact>.traps.json`) next to a compiled
@@ -872,6 +1167,10 @@ pub fn link_c_entries_for_cpu(
     result
 }
 
+#[cfg(all(test, unix))]
+#[path = "recorded_heap_test.rs"]
+mod recorded_heap_test;
+
 #[cfg(test)]
 mod tests {
     use super::{parse_and_maybe_strip_wasm, unique_temp_dir, WasmLinkSymbol};
@@ -954,6 +1253,26 @@ mod tests {
         assert_eq!(dbg_syms, syms);
         // Truncated section fails explicitly.
         assert!(parse_and_maybe_strip_wasm(&wasm[..wasm.len() - 1], true, Some(&mut Vec::new())).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn concurrent_http_links_have_private_archives() {
+        let build = || {
+            let staging = unique_temp_dir("slime_ffi_link");
+            let lib = super::ensure_net_ffi_staticlib(&staging).expect("build the HTTP library");
+            assert_eq!(lib.parent(), Some(staging.as_path()));
+            (staging, lib)
+        };
+        let other = thread::spawn(build);
+        let (first, a) = build();
+        let (second, b) = other.join().expect("concurrent build");
+        assert_ne!(a, b);
+        let bytes = fs::read(a).expect("read first archive after both builds");
+        assert!(bytes.starts_with(b"!<arch>\n"));
+        assert_eq!(bytes.len(), fs::metadata(b).expect("second archive").len() as usize);
+        let _ = fs::remove_dir_all(first);
+        let _ = fs::remove_dir_all(second);
     }
 
     #[test]

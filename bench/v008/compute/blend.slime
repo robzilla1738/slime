@@ -1,0 +1,4 @@
+@cpu_gpu fn blend(a:f32, b:f32) -> f32 {
+    let delta = b-a
+    a + delta*0.25f32
+}

@@ -1,0 +1,171 @@
+{
+  "schema_version": 2,
+  "release_target": "0.0.7",
+  "current_manifest_version": "0.0.7",
+  "base_main_commit": "807049b2d0d725fbf69cf81f23b4b9d7a0c89f92",
+  "gates_base_commit": "5de1d8b30783f8016cdf0e63cfb61f2b58bb03ea",
+  "qualified_commit": "6346d06ea879b2c658ed53d3e499438ebda2d901",
+  "diff_5de1d8b_to_6346d06": "bench/v03/w8/public-pin.json:13 only (packages/lens_core/slime.lock -> fe2662c54c4ad046be2ab2554194cc413017d26e2e24adeb4fc85f2cf85c0fa2)",
+  "version_check": {
+    "command": "python3 -B tools/dist/check-version.py target/release/slime",
+    "status": "pass",
+    "output": "Slime 0.0.7 matches the workspace, browser compiler and distribution manifests",
+    "hosts": [
+      "darwin/arm64",
+      "linux/x86_64"
+    ]
+  },
+  "platforms": {
+    "macos_arm64": {
+      "verified_board_seq": 154,
+      "evidence_file": "bench/v007/results/macos_arm64_sfinal.json",
+      "host": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "os": "macOS-27.2.1",
+        "cpu": "Apple M5 Max",
+        "rustc": "1.100.1",
+        "clang_llvm": "23.1.8",
+        "node": "v26.15.1",
+        "python": "3.15.3"
+      },
+      "isolation": "env -i with fresh HOME/TMPDIR outside checkout",
+      "toolchain_archive": {
+        "file": "slime-0.0.7-macos-arm64.tar.gz",
+        "bytes": 10187367,
+        "budget_bytes": 15728640,
+        "headroom_bytes": 5541273,
+        "within_budget": true,
+        "sha256": "0f008a80697e323c638e93dd69256d19f71260a2d3ece933a17c9bcc83fc829f",
+        "build_binary_sha256": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+        "installed_binary_sha256": "6ca14a2ea1ce26a52c28e4c9ba1ff2094ca770b111361c31517afae2430f07c5",
+        "files_sha256": "91ae1913271af6ae453c53ae4661e5dd814421a9cd7a2c919b9b1b59c218f7ef",
+        "verify_preview": "pass",
+        "isolated_version": "slime 0.0.7",
+        "verify_v007_tutorial": "pass (10/10 sh blocks)",
+        "single_file_server": "pass (otool: /usr/lib/libSystem.B.dylib only; deny=13; 1-byte fragmented HTTP/1.1 200 OK)",
+        "order_policy_wasm_bytes": 734,
+        "order_policy_wasm_sha256": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af"
+      },
+      "offline_sdk_kit": {
+        "file": "slime-0.0.7-6346d06ea879-macos-arm64.tar.gz",
+        "bytes": 8404874,
+        "budget_bytes": 10000000,
+        "headroom_bytes": 1595126,
+        "within_budget": true,
+        "sha256": "6adb682ee73b326a3abbbeec9534e0d3f2190fb7784130605786752abd33423b",
+        "isolated_version": "slime 0.0.7",
+        "files_sha256": "pass",
+        "slime_smoke": "pass",
+        "verify_v007_tutorial": "pass (10/10 sh blocks)",
+        "single_file_server": "pass (otool: /usr/lib/libSystem.B.dylib only; deny=13; 1-byte fragmented HTTP/1.1 200 OK)",
+        "order_policy_wasm_bytes": 734,
+        "order_policy_wasm_sha256": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af",
+        "lens_sdk_note": "W8 Lens SDK member embedding is linux-x64 only in bench/v03/w8/archive.mjs."
+      }
+    },
+    "linux_x86_64": {
+      "verified_board_seq": 157,
+      "evidence_file": "bench/v007/results/linux_x86_64_sfinal.json",
+      "host": {
+        "primary_env": "Colima slime-v007-x86 (Apple vz + Rosetta 2, linux/amd64, Ubuntu 24.04, glibc 2.39, kernel 6.8.0-117-generic x86_64)",
+        "true_x86_64_qemu_spotcheck": "Colima harness-x86-runtime (QEMU TCG x86_64)",
+        "rustc": "1.100.1",
+        "clang_llvm_lld": "23.1.8",
+        "gcc": "13.3.0",
+        "node": "v24.24.0",
+        "python": "3.12.3",
+        "chrome": "159.0.8154.112",
+        "openssl": "3.0.13",
+        "sqlite3": "3.45.1",
+        "libdeflate": "1.19"
+      },
+      "isolation": "--rm --platform linux/amd64 --network=none container with env -i, fresh HOME/TMPDIR, zero repo mount",
+      "toolchain_archive": {
+        "file": "slime-0.0.7-linux-x86_64.tar.gz",
+        "bytes": 12029151,
+        "budget_bytes": 15728640,
+        "headroom_bytes": 3699489,
+        "within_budget": true,
+        "sha256": "0f7a9723a92c5d08c81f4fe08df6d75f56cab3a5083db87dff5cf1cbb50c34e2",
+        "build_binary_sha256": "a57fb01478e26eb597f6c5e98a0999a5afba3664c8380b9b72821b40656fee2f",
+        "installed_binary_sha256": "6771c39365725be53d30f57edbd312d94ed6719886fbb450760c6d90183b73c3",
+        "files_sha256": "b0ad68b67fab0b93a1663188b77832c088354456b8795d317340ae7c93efec3f",
+        "verify_preview": "pass",
+        "isolated_version": "slime 0.0.7",
+        "sha256sums": "pass",
+        "verify_v007_tutorial": "pass (10/10 sh blocks)",
+        "single_file_server": "pass (32528 B ELF; ldd: libm.so.6, libc.so.6, /lib64/ld-linux-x86-64.so.2 only; deny=13; 1-byte fragmented HTTP/1.1 200 OK)",
+        "order_policy_wasm_bytes": 734,
+        "order_policy_wasm_sha256": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af"
+      },
+      "offline_sdk_kit": {
+        "file": "slime-0.0.7-6346d06ea879-linux-x86_64.tar.gz",
+        "bytes": 9773841,
+        "budget_bytes": 10000000,
+        "headroom_bytes": 226159,
+        "within_budget": true,
+        "sha256": "ee3fe6c535baf7da1c2de5a25ed20e99bcb9e99fa6c51d2c67343d6fb44d79b9",
+        "isolated_version": "slime 0.0.7",
+        "files_sha256": "pass",
+        "slime_smoke": "pass (incl. embedded Linux W8 Lens SDK)",
+        "verify_v007_tutorial": "pass (10/10 sh blocks)",
+        "single_file_server": "pass (32528 B ELF; ldd: libm.so.6, libc.so.6, /lib64/ld-linux-x86-64.so.2 only; deny=13; 1-byte fragmented HTTP/1.1 200 OK)",
+        "order_policy_wasm_bytes": 734,
+        "order_policy_wasm_sha256": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af"
+      }
+    }
+  },
+  "cross_os_bit_identical_wasm": {
+    "order_policy.wasm": {
+      "raw_bytes": 734,
+      "gzip9_bytes": 466,
+      "sha256": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af",
+      "macos_arm64_equals_linux_x86_64": true
+    },
+    "slime_importer.wasm": {
+      "raw_bytes": 6682,
+      "gzip9_bytes": 3025,
+      "sha256": "4492a0f863d1bc6f2f50e9bdda87f783e936765cc3cd10fa9686ce9f0be3a539",
+      "macos_arm64_equals_linux_x86_64": true
+    },
+    "orbit.wasm": {
+      "raw_bytes": 479,
+      "gzip9_bytes": 367,
+      "sha256": "bae4564ba363f54cc1bab1692b5fca284d0199e52cd724df4d49c722d70211a7",
+      "macos_arm64_equals_linux_x86_64": true
+    }
+  },
+  "required_v007_archive_files": [
+    "share/slime/runtime/slime-rt-io/slime_io_v1.c",
+    "share/slime/runtime/slime-rt-io/slime_net_v1.c",
+    "share/slime/runtime/slime-rt-record/slime_runtime_record.c",
+    "share/slime/runtime/slime-rt-store/slime_store.c",
+    "share/slime/runtime/slime-rt-tls/slime_cap_tls.c",
+    "share/slime/runtime/slime-rt-tls/slime_tls.c",
+    "share/slime/contracts/v007_ops.toml",
+    "share/slime/skills/slime/SKILL.md"
+  ],
+  "api_reference": {
+    "generator": "tools/gen_v007_api_docs.py",
+    "output": "docs/v0.0.7-api-reference.md",
+    "source": "contracts/v007_ops.toml",
+    "ops_count": 65,
+    "check_mode": "pass"
+  },
+  "tutorial_verification": {
+    "doc": "docs/v0.0.7-tutorial.md",
+    "verifier": "tools/verify_v007_tutorial.py",
+    "sh_blocks_executed": 10,
+    "macos_toolchain_clean_install": "pass",
+    "macos_kit_clean_install": "pass",
+    "linux_toolchain_clean_install": "pass",
+    "linux_kit_clean_install": "pass"
+  },
+  "limitations": [
+    "Local-only release wrap-up on local main; no GitHub push, GitHub Release upload, or live GitHub Actions workflow run was performed for 6346d06.",
+    "Linux x86-64 builds and tests ran primarily in Colima slime-v007-x86 (Apple vz + Rosetta 2), with true x86-64 QEMU TCG spot-checks in harness-x86-runtime (slime-cranelift --lib 12/12 and test_slime_tasks_v007.c clang/gcc); TSan is unsupported under container/Rosetta ASLR layout.",
+    "Windows MSVC/DXC workspace qualification, second GPU family, physical mobile devices, 2-hour endurance soak, 30-minute Studio audio soak, and full 5x30s W5 run were not completed for 0.0.7.",
+    "Process-crash survival in SQLite WAL mode does not establish physical power-loss durability."
+  ]
+}

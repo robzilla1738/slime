@@ -2221,35 +2221,16 @@ impl<'a> Parser<'a> {
             let rhs = self.parse_expr_bp(r_bp, allow_struct_lit);
 
             // Comparisons are non-associative per spec §1.5.
-            let is_cmp = matches!(
-                op,
-                BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-            );
-            if is_cmp {
-                if let Some(next_op) = self.peek_binary_op() {
-                    if matches!(
-                        next_op,
-                        BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                    ) && !(self.delim_depth == 0 && self.cur_has_newline())
-                    {
-                        let span = self.cur_span();
-                        self.error_msg(
-                            "E0108",
-                            "comparison operators cannot be chained; use `&&` or parentheses",
-                            span,
-                        );
-                    }
-                }
+            if op.is_comparison()
+                && self.peek_binary_op().is_some_and(BinaryOp::is_comparison)
+                && !(self.delim_depth == 0 && self.cur_has_newline())
+            {
+                let span = self.cur_span();
+                self.error_msg(
+                    "E0108",
+                    "comparison operators cannot be chained; use `&&` or parentheses",
+                    span,
+                );
             }
 
             let span = lhs.span.merge(rhs.span);

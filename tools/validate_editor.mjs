@@ -67,8 +67,10 @@ function main() {
   assert.ok(existsSync(resolve(EXT_DIR, pkg.contributes.grammars[0].path)));
   assert.equal(tm.scopeName, "source.slime");
 
-  // Validate JS syntax of extension.js.
-  execFileSync(process.execPath, ["--check", resolve(EXT_DIR, pkg.main)], { stdio: "inherit" });
+  for (const file of [pkg.main, "src/compare.js", "src/review.js"]) {
+    execFileSync(process.execPath, ["--check", resolve(EXT_DIR, file)], { stdio: "inherit" });
+  }
+  assert.ok(pkg.contributes.commands.some(c => c.command === "slime.reviewChange"));
 
   // Compile every regex in language-configuration.json.
   for (const [name, pat] of [

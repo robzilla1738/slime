@@ -98,7 +98,14 @@ def exercise(root):
     finally:
         live.chmod(mode)
     assert snapshot(live) == original
-    staged = snapshot(live / pending)
+    guard = receipt + ".before-v1"
+    commit = "receipt-v1"
+    committed = snapshot(live / pending)
+    staged = committed.copy()
+    seal, body = staged.pop(guard).split(b"\n", 1)
+    assert seal.decode() == sha(body)
+    staged[receipt] = staged.pop(commit)
+    assert body.splitlines()[0].decode() == sha(staged[receipt])
     verify(staged)
     for name in ("engine.h", "src/lib.rs", archive, obj):
         assert staged[name] != original[name], name
@@ -126,6 +133,7 @@ def exercise(root):
             assert b"cannot stage build output" in result.stderr, result
             assert (dest / pending).is_dir() and snapshot(dest) == before, dest
             assert snapshot(dest / pending) == staged_before, dest
+        return result.stderr
 
     counts = {}
     for phase, prior in [("initial", {}), ("replacement", original)]:
@@ -137,6 +145,48 @@ def exercise(root):
                 (dest / folder).mkdir(exist_ok=True)
             recover(dest, prior | staged)
         counts[phase] = index + 1
+
+    # A real interrupted build records prior public bytes. Check each
+    # publication boundary as well as the legacy journals exercised above.
+    for index, (public, journal, folders) in enumerate(prefixes(original, staged)):
+        dest = root / "guarded" / str(index)
+        guarded = journal | {guard: committed[guard]}
+        if receipt in guarded:
+            guarded[commit] = guarded.pop(receipt)
+        write_files(dest, public)
+        write_files(dest / pending, guarded)
+        for folder in folders:
+            (dest / folder).mkdir(exist_ok=True)
+        recover(dest, expected)
+    counts["guarded"] = index + 1
+
+    # Change a destination under an interrupted publication without changing
+    # its mtime or length. No member may be installed until recovery is safe.
+    conflicts = [receipt, archive, obj, *auxiliary]
+    for name in conflicts:
+        dest = root / "conflicts" / name.replace("/", "-")
+        write_files(dest, original)
+        write_files(dest / pending, committed)
+        path = dest / name
+        times = path.stat()
+        path.write_bytes(original[name][:-1] + bytes([original[name][-1] ^ 1]))
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        assert b"native output changed" in recover(dest)
+        path.write_bytes(original[name])
+        recover(dest, expected)
+
+    # Missing metadata cannot downgrade a new journal to legacy recovery.
+    damaged = {
+        "missing-guard": {k: v for k, v in committed.items() if k != guard},
+        "torn-guard": committed | {guard: committed[guard][:-1]},
+        "changed-receipt": committed | {commit: committed[commit] + b" "},
+        "missing-receipt": {k: v for k, v in committed.items() if k != commit},
+    }
+    for case, journal in damaged.items():
+        dest = root / case
+        write_files(dest, original)
+        write_files(dest / pending, journal)
+        recover(dest)
 
     external = root / "external"
     write_files(external, {"lib.rs": staged["src/lib.rs"]})
@@ -205,7 +255,8 @@ def exercise(root):
         assert snapshot(dest) == {name: staged[name]} and not (dest / pending).exists()
     src.write_text(new_source)
     assert build(live) == "hit" and snapshot(live) == expected
-    return {"ok": True, "journal_prefixes": sum(counts.values()), "prefixes": counts, "invalid_journals": invalid,
+    return {"ok": True, "journal_prefixes": sum(counts.values()), "prefixes": counts, "invalid_journals": [*invalid, *damaged],
+            "guarded_conflicts": conflicts,
             "protected_destinations": [*wrapper, "src", "src symlink"], "refused_targets": targets,
             "legacy_upgrade": True, "protected_legacy_members": wrapper,
             "receipt_sha256": sha(staged[receipt]), "compiler_sha256": sha(compiler.read_bytes()),

@@ -1,0 +1,7 @@
+fn clear_early(mut data: [i32; 2]) {
+    let window = data.as_slice()
+    tasks {
+        spawn { let n = window[0] }
+        data.fill(0)
+    }
+}

@@ -1,0 +1,149 @@
+{
+  "requests": [
+    "./Apex-Vela.html",
+    "./Studio.html"
+  ],
+  "apps": {
+    "racer": {
+      "sha256": "610b694e00b836325d02c794eda32760235d8c79f767a9ee9f31072271435010",
+      "raw": 706729,
+      "gzip": 234650,
+      "brotli": 186866,
+      "loadToReadyMs": 6558.200000017881,
+      "heap": {
+        "usedSize": 2523356,
+        "totalSize": 6045696,
+        "embedderHeapUsedSize": 1630992,
+        "backingStorageSize": 1077470
+      }
+    },
+    "studio": {
+      "sha256": "eb08371157ac98cc56eef8aed9c9368a5fa1caeb14bce8e73afdf2e0e5b159e6",
+      "raw": 185146,
+      "gzip": 60526,
+      "brotli": 50610,
+      "loadToReadyMs": 138.59999999403954,
+      "core": {
+        "before": -0.47999998927116394,
+        "moved": 0.3100000023841858,
+        "undone": -0.47999998927116394,
+        "redone": 0.3100000023841858,
+        "encLen": 360,
+        "decOk": 0,
+        "decBad": 4
+      },
+      "start": {
+        "backend": "WebGPU",
+        "crossOriginIsolated": false,
+        "wasmBytes": 66917,
+        "historyLen": 0,
+        "historyCursor": 0,
+        "activeVoices": 3,
+        "lastEnergy": 0.17426148056983948,
+        "frameCount": 14,
+        "audioMode": "worklet-port",
+        "gpuEpoch": 1,
+        "gpuFrameEpoch": 1,
+        "gpuStatus": "ready",
+        "gpuLossReason": null,
+        "graphicsBuffers": 7,
+        "graphicsBufferBytes": 6192,
+        "sceneWasmBytes": 196608,
+        "activeDspArtifactBytes": 0,
+        "rollbackDspArtifactBytes": 0,
+        "shaderGeneration": 0,
+        "studioGeneration": 0,
+        "audioTime": 0,
+        "audioBlocks": null,
+        "audioFault": null,
+        "droppedCommands": null
+      },
+      "audio": {
+        "waves": [
+          {
+            "wave": "Sin",
+            "gain": "0.51",
+            "energy": 0.08941876888275146
+          },
+          {
+            "wave": "Saw",
+            "gain": "0.56",
+            "energy": 0.09468326717615128
+          },
+          {
+            "wave": "Tri",
+            "gain": "0.61",
+            "energy": 0.10323526710271835
+          },
+          {
+            "wave": "Sqr",
+            "gain": "0.66",
+            "energy": 0.2056162804365158
+          }
+        ],
+        "rate": 48000,
+        "seconds": 7.946666666666666,
+        "start": {
+          "underrunDuration": 0,
+          "underrunEvents": 0,
+          "totalDuration": 0,
+          "averageLatency": 0,
+          "minimumLatency": 0,
+          "maximumLatency": 0
+        },
+        "end": {
+          "underrunDuration": 0,
+          "underrunEvents": 0,
+          "totalDuration": 6.9876000000000005,
+          "averageLatency": 0.0286,
+          "minimumLatency": 0,
+          "maximumLatency": 0.03
+        },
+        "stats": {
+          "backend": "WebGPU",
+          "crossOriginIsolated": false,
+          "wasmBytes": 66917,
+          "historyLen": 0,
+          "historyCursor": 0,
+          "activeVoices": 3,
+          "lastEnergy": 0.2056162804365158,
+          "frameCount": 497,
+          "audioMode": "worklet-port",
+          "gpuEpoch": 1,
+          "gpuFrameEpoch": 1,
+          "gpuStatus": "ready",
+          "gpuLossReason": null,
+          "graphicsBuffers": 7,
+          "graphicsBufferBytes": 6192,
+          "sceneWasmBytes": 196608,
+          "activeDspArtifactBytes": 0,
+          "rollbackDspArtifactBytes": 0,
+          "shaderGeneration": 0,
+          "studioGeneration": 0,
+          "audioTime": 7.946666666666666,
+          "audioBlocks": null,
+          "audioFault": null,
+          "droppedCommands": null
+        },
+        "callback": {
+          "count": 2980,
+          "deadlineUs": 2666.6666666666665,
+          "p50Us": 10,
+          "p95Us": 31,
+          "p99Us": 41,
+          "maxUs": 654,
+          "minMarginUs": 2012.6666666666665,
+          "overruns": 0
+        },
+        "underruns": 0
+      },
+      "heap": {
+        "usedSize": 3908440,
+        "totalSize": 6569984,
+        "embedderHeapUsedSize": 6467176,
+        "backingStorageSize": 1492249
+      }
+    }
+  },
+  "browser": "Chrome/159.0.8154.113"
+}

@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "version": "0.0.7",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "os": "macOS-27.2.1",
+    "node": "v26.15.1",
+    "python": "3.15.3",
+    "sqlite": "3.55.0",
+    "load_note": "Host had residual background daemon load (~10.6-14.3 load1, including Microsoft Defender wdavdaemon ~86% CPU and corespotlightd ~45% CPU) after stopping two orphaned pre-d08f713 relay_server processes (PIDs 8057, 8160)."
+  },
+  "shop_native": {
+    "binary_raw_bytes": 508728,
+    "binary_stripped_bytes": 392976,
+    "binary_stripped_gzip9_bytes": 177184,
+    "peak_rss_32_clients_bytes": 3227648,
+    "peak_rss_32_clients_mib": 3.078,
+    "launch_and_first_commit_ms": { "samples": 100, "p50": 12.015, "p95": 19.157, "p99": 28.339 },
+    "warm_commit_ms": { "samples": 1000, "p50": 0.375, "p95": 3.187, "p99": 9.569 },
+    "warm_retry_ms": { "samples": 1000, "p50": 0.267, "p95": 2.479, "p99": 7.415 },
+    "dylibs": ["/usr/lib/libSystem.B.dylib", "/usr/lib/libsqlite3.dylib"],
+    "forbidden_symbols_leaked": [],
+    "target_checks": {
+      "download_compressed_le_5mib": true,
+      "download_compressed_stretch_le_2mib": true,
+      "peak_rss_32_le_64mib": true,
+      "peak_rss_32_stretch_le_32mib": true,
+      "cold_launch_p95_le_50ms": true,
+      "cold_launch_p95_stretch_le_20ms": true,
+      "warm_commit_p95_le_5ms": true,
+      "warm_retry_p95_le_2ms": false
+    },
+    "recording_overhead": {
+      "rounds": 15,
+      "default_commit_p50_ms": 0.433,
+      "record_commit_p50_ms": 0.487,
+      "commit_p50_overhead_pct": 12.47,
+      "total_overhead_pct": -46.17,
+      "note": "Total elapsed was skewed by a 19.17 ms tail spike in default_commit_p95_ms under host load; commit p50 overhead (+12.47%) honestly exceeds the <=10% target."
+    },
+    "tls_vs_loopback_retry_100_ms": {
+      "tls": { "p50": 8.842, "p95": 18.659, "p99": 22.851 },
+      "loopback": { "p50": 0.262, "p95": 13.741, "p99": 18.022 }
+    },
+    "evidence_path": "bench/v007/shop/scorecard_slime_native.json"
+  },
+  "shop_prove_warm": {
+    "samples": 20,
+    "p50_ms": 5.94,
+    "p95_ms": 7.74,
+    "p99_ms": 7.75,
+    "target_le_1000ms": true,
+    "stretch_le_250ms": true
+  },
+  "order_service_w5_native": {
+    "binary_raw_bytes": 776840,
+    "binary_stripped_bytes": 654888,
+    "binary_stripped_gzip9_bytes": 271214,
+    "dylibs": ["/usr/lib/libSystem.B.dylib", "/usr/lib/libsqlite3.dylib"],
+    "forbidden_symbols_leaked": [],
+    "linked_net_ffi_unused_ws": false,
+    "soak_30s": {
+      "ok": 79074,
+      "overload_or_abort": 222,
+      "unexpected": 0,
+      "rss_w1_bytes": 20758528,
+      "rss_w2_bytes": 20774912,
+      "growth_pct": 0.08,
+      "fd_start": 29,
+      "fd_final": 12
+    },
+    "paired_bench_profile": "pilot (2s warmup / 5s steady, 16 cells, 0 unexpected errors; full 5x30s quiet-host qualification still open)",
+    "evidence_path": "bench/v007/w5/v007_slime_native_evidence.json"
+  },
+  "relay_ws_native": {
+    "binary_raw_bytes": 506792,
+    "binary_stripped_bytes": 387528,
+    "binary_stripped_gzip9_bytes": 175492,
+    "dylibs": ["/usr/lib/libSystem.B.dylib"],
+    "forbidden_symbols_leaked": [],
+    "evidence_path": "bench/v007/relay_evidence.json"
+  },
+  "f100_editor": {
+    "n_lines": 1000,
+    "rounds": 20,
+    "save_disk_ms": {
+      "comment": { "count": 40, "p50": 47.296, "p95": 72.072, "max": 87.843 },
+      "leaf": { "count": 40, "p50": 48.398, "p95": 84.201, "max": 91.660 },
+      "identical": { "count": 20, "p50": 1.517, "p95": 1.900, "max": 2.213 },
+      "note": "Disk save p95 misses 20 ms / 30 ms gates on this host due to EDR open(2)/write(2) scanning (wdavdaemon ~86% CPU)."
+    },
+    "buffer_in_memory_ms": {
+      "all": { "count": 140, "reused": 140, "p50": 8.615, "p95": 11.472, "max": 28.247 },
+      "comment": { "count": 40, "p50": 8.789, "p95": 11.472, "max": 18.503 },
+      "identical": { "count": 20, "p50": 3.779, "p95": 5.021, "max": 5.955 },
+      "leaf": { "count": 40, "p50": 8.614, "p95": 11.472, "max": 28.247 },
+      "type_break": { "count": 20, "p50": 9.035, "p95": 12.393, "max": 12.852 },
+      "type_repair": { "count": 20, "p50": 8.870, "p95": 10.911, "max": 11.003 }
+    },
+    "buffer_combined_ms": {
+      "all": { "count": 140, "reused": 140, "p50": 7.423, "p95": 8.375, "max": 10.750 },
+      "comment": { "count": 40, "p50": 7.447, "p95": 8.392, "max": 9.655 },
+      "identical": { "count": 20, "p50": 2.844, "p95": 3.360, "max": 3.829 },
+      "leaf": { "count": 40, "p50": 7.450, "p95": 8.154, "max": 8.510 },
+      "type_break": { "count": 20, "p50": 7.532, "p95": 8.375, "max": 8.468 },
+      "type_repair": { "count": 20, "p50": 7.505, "p95": 9.004, "max": 10.750 }
+    }
+  }
+}

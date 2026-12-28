@@ -1,0 +1,6 @@
+{
+  "id": "tx_04_zero_qty_accepted",
+  "category": "transaction",
+  "title": "Zero ID or quantity passes request validation",
+  "prompt": "Return 400 when `id == 0u32` or `qty == 0u32` in `validate_order`."
+}

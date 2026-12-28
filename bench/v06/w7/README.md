@@ -271,3 +271,16 @@ node bench/v06/w7/recovery-report.mjs target/reference.jsonl target/interrupted.
 The interrupted run pins both source timestamps. At the private fault and its revert, it blocks library installation after the journal commits. A link attempt must reject the pending library and preserve the preceding executable. After library recovery the [test injector](interrupt-link.py) kills the Python driver immediately after a real file replacement. The private fault stops after the link record is installed and requires a new link. The revert stops after the executable is installed and requires a verified hit.
 
 On each host the [report](recovery-report.mjs) matched all 24 executable hashes and probes to the uninterrupted reference across 1k, 10k and 50k cases. Six API breaks preserved the previous executable. All 12 interrupted sequences recovered, split evenly between relinks and hits. All 24 unchanged repeats passed. These runs include deliberate failures and retries. Keep them separate from latency estimates and from the [10,000-edit C fixture](../selection/native-campaign/README.md).
+
+### Conflict during library recovery
+
+Run these focused checks as an ordinary user. They use temporary projects and require a filesystem that enforces directory write permissions.
+
+```fish
+python3 -B bench/v06/w7/link-check.py target/debug/slime --publication
+python3 -B bench/v06/selection/rust-publication.py target/debug/slime
+```
+
+The C++ check edits the public header while a replacement library is pending. Recovery must preserve the edit, and the host must refuse to relink while the preceding executable still runs. Restoring the header lets the build finish, reuse the client object, and link the new behavior. The Rust check also covers interruptions between individual file installations, conflicting destination edits and malformed journals.
+
+New library journals record fingerprints of the preceding files, including permissions on Unix. Recovery checks them before replacing pending destinations. If an edit conflicts, restore the preceding file and its permissions or build in another output directory. Older journals retain their original recovery checks. These tests cover process interruption with cooperating readers. Direct readers that ignore the publication lock and pending journal can still see a partial installation.

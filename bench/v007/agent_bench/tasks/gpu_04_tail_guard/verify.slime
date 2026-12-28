@@ -1,0 +1,6 @@
+test "verify_gpu_04" {
+    assert should_execute_lane(0u32, 100003u32)
+    assert should_execute_lane(100002u32, 100003u32)
+    assert !should_execute_lane(100003u32, 100003u32)
+    assert !should_execute_lane(0u32, 0u32)
+}

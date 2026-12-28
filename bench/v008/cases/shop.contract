@@ -1,0 +1,43 @@
+[contract]
+contract_version = 2
+schema_id = "native_http_sql_v1"
+schema_version = 1
+require_all_requests = true
+require_handle_cleanup = true
+require_tx_atomicity = true
+invariants = ["stock >= 0"]
+
+[response_status]
+A = 201
+B = 201
+A_retry = 201
+
+[retry_of]
+A_retry = "A"
+
+[validation_probe]
+method = "POST"
+path = "/orders"
+body = "{\"id\":99999,\"sku\":101,\"qty\":9999}"
+status = 409
+
+[expected_i64]
+"balance.1.stock" = 5
+"balance.1.reserved" = 0
+"balance.1.ledger" = 7500
+
+[expected_row_counts]
+"receipts" = 2
+
+[after_i64]
+"A.balance.1.stock" = 7
+"A.balance.1.ledger" = 4500
+"B.balance.1.stock" = 5
+"A_retry.balance.1.ledger" = 7500
+
+[identity_field]
+A_retry = "id"
+
+[response_body]
+A = "{\"order\":{\"id\":1,\"sku\":101,\"qty\":3},\"amount\":4500,\"balance\":{\"stock\":7,\"reserved\":0,\"ledger\":4500}}"
+B = "{\"order\":{\"id\":2,\"sku\":101,\"qty\":2},\"amount\":3000,\"balance\":{\"stock\":5,\"reserved\":0,\"ledger\":7500}}"

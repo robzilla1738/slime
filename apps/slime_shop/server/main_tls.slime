@@ -1,0 +1,497 @@
+//! Standalone native Slime Shop HTTPS (TLS 1.2/1.3) server (v0.0.7).
+//!
+//! Opt-in TLS build (`apps/slime_shop/build_native.sh <out> tls`). Default
+//! loopback HTTP (`main.slime`) does NOT reference `Tls` or link OpenSSL.
+
+@copy
+struct Order {
+    id: u32,
+    sku: u32,
+    qty: u32,
+}
+
+@copy
+struct Metrics {
+    accepted: u64,
+    rejected: u64,
+    abandoned: u64,
+    committed: u64,
+    retried: u64,
+    recovered: u64,
+    tx_seq: u64,
+    trace_seq: u64,
+}
+
+struct HttpReply {
+    status: u32,
+    body: Vec<u8>,
+}
+
+const SKU_CATALOG: u32 = 101u32
+const PRICE_CENTS: i64 = 1500i64
+const MAX_HEADER_COUNT: u32 = 32u32
+const MAX_HEADER_BYTES: u32 = 8192u32
+const MAX_BODY_BYTES: u32 = 4096u32
+const DEFAULT_TIMEOUT_NS: u64 = 3000000000u64
+const ACCEPT_IDLE_NS: u64 = 50000000u64
+const MAX_DL: u64 = 18446744073709551615u64
+const HTTP_ERR_INCOMPLETE: i32 = -1i32
+const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
+const HTTP_ERR_BODY_LIMIT: i32 = -4i32
+
+fn push_u64_dec(mut out: String, val: u64) {
+    if val == 0u64 { out.push_str("0"); return }
+    let mut digits: Vec<u8> = Vec.new()
+    let mut n = val
+    while n > 0u64 {
+        digits.push(48u8 + (n % 10u64).to_u32().to_u8())
+        n = n / 10u64
+    }
+    let mut i = digits.len()
+    while i > 0usize {
+        i = i - 1usize
+        let _ = out.push_scalar(digits[i].to_u32())
+    }
+}
+
+fn push_i64_dec(mut out: String, val: i64) {
+    if val < 0i64 {
+        out.push_str("-")
+        let mag = (0i64 - (val + 1i64)).to_u64() + 1u64
+        push_u64_dec(mut out, mag)
+        return
+    }
+    push_u64_dec(mut out, val.to_u64())
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() { out.push(b[i]); i = i + 1usize }
+    out
+}
+
+fn err_reply(status: u32) -> HttpReply {
+    let mut s = String.new()
+    s.push_str("{\"status\":")
+    push_u64_dec(mut s, status.to_u64())
+    s.push_str("}")
+    HttpReply { status, body: str_to_bytes(s.as_str()) }
+}
+
+fn parse_u32_str(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return None }
+    let mut acc: u64 = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return None }
+        i = i + 1usize
+    }
+    Some(acc.to_u32())
+}
+
+fn is_ws(ch: u8) -> bool { ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 }
+
+fn skip_ws(b: [u8], pos: usize) -> usize {
+    let mut i = pos
+    while i < b.len() && is_ws(b[i]) { i = i + 1usize }
+    i
+}
+
+fn ascii_eq_slice(b: [u8], start: usize, end: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if end < start || (end - start) != lb.len() { return false }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[start + i] != lb[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn parse_order_strict(b: [u8]) -> Option<Order> {
+    let mut i = skip_ws(b, 0usize)
+    if i >= b.len() || b[i] != 123u8 { return None }
+    i = skip_ws(b, i + 1usize)
+    if i >= b.len() || b[i] == 125u8 { return None }
+    let mut seen_id = false
+    let mut seen_sku = false
+    let mut seen_qty = false
+    let mut order_id: u32 = 0u32
+    let mut order_sku: u32 = 0u32
+    let mut order_qty: u32 = 0u32
+    let mut more = true
+    while more {
+        if i >= b.len() || b[i] != 34u8 { return None }
+        let kstart = i + 1usize
+        i = kstart
+        while i < b.len() && b[i] != 34u8 {
+            if b[i] == 92u8 || b[i] < 32u8 { return None }
+            i = i + 1usize
+        }
+        if i >= b.len() { return None }
+        let kend = i
+        i = skip_ws(b, i + 1usize)
+        if i >= b.len() || b[i] != 58u8 { return None }
+        i = skip_ws(b, i + 1usize)
+        if i >= b.len() || b[i] < 48u8 || b[i] > 57u8 { return None }
+        let mut val: u64 = 0u64
+        if b[i] == 48u8 {
+            i = i + 1usize
+            if i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { return None }
+        } else {
+            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+                val = val * 10u64 + (b[i] - 48u8).to_u64()
+                if val > 4294967295u64 { return None }
+                i = i + 1usize
+            }
+        }
+        if i < b.len() && (b[i] == 46u8 || b[i] == 101u8 || b[i] == 69u8) { return None }
+        if ascii_eq_slice(b, kstart, kend, "id") {
+            if seen_id { return None }; seen_id = true; order_id = val.to_u32()
+        } else if ascii_eq_slice(b, kstart, kend, "sku") {
+            if seen_sku { return None }; seen_sku = true; order_sku = val.to_u32()
+        } else if ascii_eq_slice(b, kstart, kend, "qty") {
+            if seen_qty { return None }; seen_qty = true; order_qty = val.to_u32()
+        } else { return None }
+        i = skip_ws(b, i)
+        if i >= b.len() { return None }
+        if b[i] == 44u8 { i = skip_ws(b, i + 1usize) }
+        else if b[i] == 125u8 { i = skip_ws(b, i + 1usize); more = false }
+        else { return None }
+    }
+    if i != b.len() || !seen_id || !seen_sku || !seen_qty || order_id == 0u32 || order_qty == 0u32 { return None }
+    Some(Order { id: order_id, sku: order_sku, qty: order_qty })
+}
+
+fn status_reason(status: u32) -> str {
+    if status == 200u32 { return "OK" }
+    if status == 201u32 { return "Created" }
+    if status == 400u32 { return "Bad Request" }
+    if status == 404u32 { return "Not Found" }
+    if status == 405u32 { return "Method Not Allowed" }
+    if status == 409u32 { return "Conflict" }
+    if status == 413u32 { return "Payload Too Large" }
+    if status == 503u32 { return "Service Unavailable" }
+    if status == 504u32 { return "Gateway Timeout" }
+    "Error"
+}
+
+fn receipt_json(order_id: u32, sku: u32, qty: u32, amount: i64, stock: i64, reserved: i64, ledger: i64) -> String {
+    let mut s = String.new()
+    s.push_str("{\"order\":{\"id\":")
+    push_u64_dec(mut s, order_id.to_u64())
+    s.push_str(",\"sku\":")
+    push_u64_dec(mut s, sku.to_u64())
+    s.push_str(",\"qty\":")
+    push_u64_dec(mut s, qty.to_u64())
+    s.push_str("},\"amount\":")
+    push_i64_dec(mut s, amount)
+    s.push_str(",\"balance\":{\"stock\":")
+    push_i64_dec(mut s, stock)
+    s.push_str(",\"reserved\":")
+    push_i64_dec(mut s, reserved)
+    s.push_str(",\"ledger\":")
+    push_i64_dec(mut s, ledger)
+    s.push_str("}}")
+    s
+}
+
+fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let res = stmt.exec(dl)
+            let _ = stmt.finalize()
+            match res { Ok(_) => true, Err(_) => false }
+        }
+        Err(_) => false,
+    }
+}
+
+fn init_schema(conn: DbConn, dl: u64) -> bool uses { Db } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return false } }
+    let ok1 = exec_sql(conn, "CREATE TABLE IF NOT EXISTS balance(singleton INTEGER PRIMARY KEY CHECK(singleton=1), stock INTEGER NOT NULL CHECK(stock>=0), reserved INTEGER NOT NULL CHECK(reserved>=0), ledger INTEGER NOT NULL CHECK(ledger>=0))", dl)
+    let ok2 = if ok1 { exec_sql(conn, "CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY CHECK(id>0), sku INTEGER NOT NULL, qty INTEGER NOT NULL CHECK(qty>0), response BLOB NOT NULL)", dl) } else { false }
+    let ok3 = if ok2 { exec_sql(conn, "INSERT OR IGNORE INTO balance VALUES (1, 10, 0, 0)", dl) } else { false }
+    if ok3 { match tx.commit() { Ok(_) => true, Err(_) => false } }
+    else { let _ = tx.rollback(); false }
+}
+
+fn apply_checkout_tls_in_tx(conn: DbConn, order: Order, dl: u64, mut m: Metrics) -> (bool, HttpReply, String) uses { Db, Clock } {
+    let mut has_prior = false
+    let mut prior_sku = 0i64
+    let mut prior_qty = 0i64
+    let mut prior_resp: Vec<u8> = Vec.new()
+    let mut ok = true
+    match conn.prepare("SELECT sku, qty, response FROM receipts WHERE id=?") {
+        Ok(sp) => {
+            match sp.bind_i64(1i32, order.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            if !ok { let _ = sp.finalize(); return (false, err_reply(503u32), String.new()) }
+            match sp.query(dl) {
+                Ok(rp) => {
+                    if rp.row_count() == 1u32 {
+                        has_prior = true
+                        match rp.cell_i64(0u32, 0u32) { Ok(v) => { prior_sku = v }, Err(_) => { ok = false } }
+                        match rp.cell_i64(0u32, 1u32) { Ok(v) => { prior_qty = v }, Err(_) => { ok = false } }
+                        match rp.cell_bytes(0u32, 2u32) { Ok(v) => { prior_resp = v }, Err(_) => { ok = false } }
+                    }
+                    let _ = rp.free()
+                }
+                Err(_) => { ok = false }
+            }
+            let _ = sp.finalize()
+        }
+        Err(_) => { ok = false }
+    }
+    if !ok { return (false, err_reply(503u32), String.new()) }
+    if has_prior {
+        if prior_sku == order.sku.to_u64().to_i64() && prior_qty == order.qty.to_u64().to_i64() {
+            m.retried = m.retried + 1u64
+            return (false, HttpReply { status: 201u32, body: prior_resp }, String.new())
+        }
+        return (false, err_reply(409u32), String.new())
+    }
+    let mut stock = 0i64
+    let mut reserved = 0i64
+    let mut ledger = 0i64
+    match conn.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton=1") {
+        Ok(sb) => {
+            match sb.query(dl) {
+                Ok(rb) => {
+                    if rb.row_count() == 1u32 {
+                        match rb.cell_i64(0u32, 0u32) { Ok(v) => { stock = v }, Err(_) => { ok = false } }
+                        match rb.cell_i64(0u32, 1u32) { Ok(v) => { reserved = v }, Err(_) => { ok = false } }
+                        match rb.cell_i64(0u32, 2u32) { Ok(v) => { ledger = v }, Err(_) => { ok = false } }
+                    } else { ok = false }
+                    let _ = rb.free()
+                }
+                Err(_) => { ok = false }
+            }
+            let _ = sb.finalize()
+        }
+        Err(_) => { ok = false }
+    }
+    let qty_i64 = order.qty.to_u64().to_i64()
+    if !ok || order.sku != SKU_CATALOG || qty_i64 > stock {
+        return (false, err_reply(if ok { 409u32 } else { 503u32 }), String.new())
+    }
+    let charge = qty_i64 * PRICE_CENTS
+    let new_stock = stock - qty_i64
+    let new_ledger = ledger + charge
+    let receipt = receipt_json(order.id, order.sku, order.qty, charge, new_stock, reserved, new_ledger)
+    match conn.prepare("INSERT INTO receipts (id, sku, qty, response) VALUES (?, ?, ?, ?)") {
+        Ok(ins) => {
+            match ins.bind_i64(1i32, order.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(2i32, order.sku.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(3i32, qty_i64) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_blob(4i32, receipt.as_bytes()) { Ok(_) => {}, Err(_) => { ok = false } }
+            if ok {
+                match ins.exec(dl) { Ok(n) => { ok = n == 1u64 }, Err(_) => { ok = false } }
+            }
+            let _ = ins.finalize()
+        }
+        Err(_) => { ok = false }
+    }
+    if ok {
+        match conn.prepare("UPDATE balance SET stock=?, reserved=?, ledger=? WHERE singleton=1") {
+            Ok(upd) => {
+                match upd.bind_i64(1i32, new_stock) { Ok(_) => {}, Err(_) => { ok = false } }
+                match upd.bind_i64(2i32, reserved) { Ok(_) => {}, Err(_) => { ok = false } }
+                match upd.bind_i64(3i32, new_ledger) { Ok(_) => {}, Err(_) => { ok = false } }
+                if ok {
+                    match upd.exec(dl) { Ok(n) => { ok = n == 1u64 }, Err(_) => { ok = false } }
+                }
+                let _ = upd.finalize()
+            }
+            Err(_) => { ok = false }
+        }
+    }
+    if !ok { return (false, err_reply(503u32), String.new()) }
+    if Clock.is_expired(dl) { return (false, err_reply(504u32), String.new()) }
+    (true, err_reply(201u32), receipt)
+}
+
+fn checkout_tx(conn: DbConn, order: Order, dl: u64, mut m: Metrics) -> HttpReply uses { Db, Clock } {
+    m.tx_seq = m.tx_seq + 1u64
+    let tx = match conn.begin_tx(dl) {
+        Ok(t) => t,
+        Err(_) => { return err_reply(if Clock.is_expired(dl) { 504u32 } else { 503u32 }) }
+    }
+    let (should_commit, reply, receipt) = apply_checkout_tls_in_tx(conn, order, dl, mut m)
+    if should_commit {
+        match tx.commit() {
+            Ok(_) => { m.committed = m.committed + 1u64; HttpReply { status: 201u32, body: str_to_bytes(receipt.as_str()) } }
+            Err(_) => err_reply(if Clock.is_expired(dl) { 504u32 } else { 503u32 }),
+        }
+    } else {
+        let _ = tx.rollback()
+        reply
+    }
+}
+
+fn route_tls(conn: DbConn, method: str, path: str, body: [u8], chunked: bool, dl: u64, mut m: Metrics) -> HttpReply uses { Db, Clock } {
+    if chunked { return err_reply(400u32) }
+    if path == "/health" {
+        if method != "GET" { return err_reply(405u32) }
+        return HttpReply { status: 200u32, body: str_to_bytes("{\"ok\":true}") }
+    }
+    if path == "/ready" {
+        if method != "GET" { return err_reply(405u32) }
+        return HttpReply { status: 200u32, body: str_to_bytes("{\"ready\":true}") }
+    }
+    if path != "/checkout" && path != "/orders" { return err_reply(404u32) }
+    if method != "POST" { return err_reply(405u32) }
+    match parse_order_strict(body) {
+        Some(o) => checkout_tx(conn, o, dl, mut m),
+        None => err_reply(400u32),
+    }
+}
+
+fn handle_tls_conn(conn: DbConn, take tls_in: TlsStream, mut m: Metrics) uses { Db, Tls, Http, Clock } {
+    let mut tls = tls_in
+    let dl = Clock.deadline_after_ns(DEFAULT_TIMEOUT_NS)
+    let mut raw: Vec<u8> = Vec.new()
+    let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize()
+    let mut responded = false
+    let mut reply = err_reply(400u32)
+    let mut more = true
+    while more {
+        if Clock.is_expired(dl) {
+            reply = err_reply(504u32); responded = true; more = false
+        } else {
+            let mut chunk = [0u8; 4096]
+            match tls.read(chunk.as_slice()) {
+                Ok(0usize) => { more = false }
+                Ok(n) => {
+                    let mut k = 0usize
+                    while k < n { raw.push(chunk[k]); k = k + 1usize }
+                    if raw.len() > max_raw {
+                        reply = err_reply(413u32); responded = true; more = false
+                    } else {
+                        match Http.parse_request(raw.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+                            Ok(req) => {
+                                let method = req.method()
+                                let path = req.path()
+                                let chunked = req.chunked()
+                                let body = req.body()
+                                let _ = req.free()
+                                reply = route_tls(conn, method.as_str(), path.as_str(), body.as_slice(), chunked, dl, mut m)
+                                responded = true; more = false
+                            }
+                            Err(code) => {
+                                if code == HTTP_ERR_INCOMPLETE {
+                                    // Read remaining TLS record bytes.
+                                } else if code == HTTP_ERR_BODY_LIMIT || code == HTTP_ERR_HEADER_LIMIT {
+                                    reply = err_reply(413u32); responded = true; more = false
+                                } else {
+                                    reply = err_reply(400u32); responded = true; more = false
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => { more = false }
+            }
+        }
+    }
+    if responded {
+        match Http.encode_response(reply.status, status_reason(reply.status), "application/json", "", reply.body.as_slice(), false) {
+            Ok(resp) => { let _ = tls.write(resp.as_slice()) }
+            Err(_) => {}
+        }
+    }
+    let _ = tls.shutdown()
+    let _ = tls.close()
+}
+
+fn serve() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
+    Process.install_shutdown_signals()
+    let argc = Process.arg_count()
+    let mut db_path = String.new()
+    let mut cert_path = String.new()
+    let mut key_path = String.new()
+    let mut port = 0u32
+    let mut i = 1u32
+    while i < argc {
+        let flag = Process.arg(i)
+        if flag == "--db" && i + 1u32 < argc { db_path = Process.arg(i + 1u32); i = i + 2u32 }
+        else if flag == "--tls-cert" && i + 1u32 < argc { cert_path = Process.arg(i + 1u32); i = i + 2u32 }
+        else if flag == "--tls-key" && i + 1u32 < argc { key_path = Process.arg(i + 1u32); i = i + 2u32 }
+        else if flag == "--tls-ca" && i + 1u32 < argc { i = i + 2u32 }
+        else if flag == "--port" && i + 1u32 < argc {
+            match parse_u32_str(Process.arg(i + 1u32).as_str()) {
+                Some(p) if p <= 65535u32 => { port = p }
+                _ => { return 2i32 }
+            }
+            i = i + 2u32
+        } else if (flag == "--timeout" || flag == "--stop" || flag == "--recovery-stop") && i + 1u32 < argc {
+            i = i + 2u32
+        } else { return 2i32 }
+    }
+    if db_path.len() == 0usize || cert_path.len() == 0usize || key_path.len() == 0usize {
+        return 2i32
+    }
+    let conn = match Db.open(db_path.as_str(), MAX_DL) {
+        Ok(c) => c,
+        Err(e) => { return if e == DbError.PermissionDenied { 13i32 } else { 10i32 } }
+    }
+    let ok = init_schema(conn, MAX_DL)
+    let rc = if ok {
+        match Tls.server_ctx(cert_path.as_str(), key_path.as_str(), 0x0303u32, "http/1.1") {
+            Ok(tls_ctx) => {
+                let lrc = match Net.tcp_listen(SockAddr.loopback(port)) {
+                    Ok(listener) => {
+                        let irc = match listener.local_addr() {
+                            Ok(local) => {
+                                println(local.port())
+                                Console.eprintln("{\"event\":\"listening\",\"tls\":true}")
+                                let mut m = Metrics { accepted: 0u64, rejected: 0u64, abandoned: 0u64, committed: 0u64, retried: 0u64, recovered: 0u64, tx_seq: 0u64, trace_seq: 0u64 }
+                                let mut running = true
+                                while running && !Process.shutdown_requested() {
+                                    match listener.accept(Clock.deadline_after_ns(ACCEPT_IDLE_NS)) {
+                                        Ok(pair) => {
+                                            let (tcp, _peer) = pair
+                                            m.accepted = m.accepted + 1u64
+                                            match tls_ctx.accept(tcp, 3000u32) {
+                                                Ok(tls) => { handle_tls_conn(conn, take tls, mut m) }
+                                                Err(_) => { m.abandoned = m.abandoned + 1u64 }
+                                            }
+                                        }
+                                        Err(e) => { if e != IoError.TimedOut { running = false } }
+                                    }
+                                }
+                                Console.eprintln("{\"event\":\"shutdown\",\"tls\":true}")
+                                0i32
+                            }
+                            Err(_) => 14i32,
+                        }
+                        let _ = listener.close()
+                        irc
+                    }
+                    Err(e) => if e == IoError.PermissionDenied { 13i32 } else { 12i32 },
+                }
+                let _ = tls_ctx.free()
+                lrc
+            }
+            Err(_) => 16i32,
+        }
+    } else { 11i32 }
+    let _ = conn.close()
+    rc
+}
+
+// Native main prints an i32 result. Set a failing process status only
+// after serve has released the resources it acquired during startup.
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
+    let status = serve()
+    if status == 2i32 {
+        Console.eprintln("{\"event\":\"usage_error\",\"detail\":\"usage: slime_shop_tls --db <path> --tls-cert <pem> --tls-key <pem> [--port <u16>]\"}")
+    }
+    if status != 0i32 { Process.exit(status) }
+    status
+}

@@ -1,0 +1,6 @@
+{
+  "id": "gpu_02_std140_array_stride",
+  "category": "gpu_layout",
+  "title": "Uniform [f32; 4] array stride uses 4 instead of 16 bytes",
+  "prompt": "Fix `uniform_f32_array_byte_offset(base, index)` to use the std140 16-byte array element stride."
+}

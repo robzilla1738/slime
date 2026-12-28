@@ -1,0 +1,5 @@
+@no_alloc
+pub fn sum_pair(a: u32, b: u32) -> u32 {
+    let _ = b
+    a
+}

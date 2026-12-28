@@ -1,0 +1,382 @@
+{
+  "compiler": "8c3bef66678db3540bf9195e4e77e2ed3e386d43510fd7a44eefb5ceda8a56f8",
+  "platform": "linux",
+  "arch": "x64",
+  "test": {
+    "latencyMs": {
+      "count": 10000,
+      "p50": 21.947434000001522,
+      "p95": 33.16469499999948,
+      "max": 219.1442059999972,
+      "p99": 57.78671400001622,
+      "limitMs": 250,
+      "overLimit": 0,
+      "slowest": [
+        {
+          "i": 9317,
+          "ms": 219.1442059999972,
+          "writeMs": 0.26722499998868443,
+          "wakeup": "notification",
+          "revision": "0aae1c17b187230bf650cb39d5a7c2398cda5abd09b8f66a98ff235218f2ce62",
+          "generation": 9318,
+          "settle": 4.023,
+          "patch": 5.098,
+          "execute": 202.756,
+          "run": 202.339,
+          "reconcile": 2.187,
+          "incremental": true,
+          "executed": 1,
+          "reused": 999,
+          "failed": 1
+        },
+        {
+          "i": 4323,
+          "ms": 194.84878500000923,
+          "writeMs": 0.2493560000002617,
+          "wakeup": "notification",
+          "revision": "0aae1c17b187230bf650cb39d5a7c2398cda5abd09b8f66a98ff235218f2ce62",
+          "generation": 4324,
+          "settle": 117.382,
+          "patch": 9.138,
+          "execute": 15.536,
+          "run": 15.244,
+          "reconcile": 28.454,
+          "incremental": true,
+          "executed": 1,
+          "reused": 999,
+          "failed": 1
+        },
+        {
+          "i": 9506,
+          "ms": 153.3692340000125,
+          "writeMs": 0.3975290000089444,
+          "wakeup": "notification",
+          "revision": "d48bd2e65e329598266582e4eb52d8da0231ffc63cf85f99bd1361540f16d709",
+          "generation": 9507,
+          "settle": 3.758,
+          "patch": 4.922,
+          "execute": 138.639,
+          "run": 138.227,
+          "reconcile": 1.933,
+          "incremental": true,
+          "executed": 1,
+          "reused": 999,
+          "failed": 0
+        },
+        {
+          "i": 9507,
+          "ms": 147.43430699998862,
+          "writeMs": 0.39593200001399964,
+          "wakeup": "notification",
+          "revision": "0aae1c17b187230bf650cb39d5a7c2398cda5abd09b8f66a98ff235218f2ce62",
+          "generation": 9508,
+          "settle": 3.767,
+          "patch": 5.176,
+          "execute": 133.393,
+          "run": 133.116,
+          "reconcile": 1.562,
+          "incremental": true,
+          "executed": 1,
+          "reused": 999,
+          "failed": 1
+        },
+        {
+          "i": 1961,
+          "ms": 121.35254200000054,
+          "writeMs": 0.35242400000424823,
+          "wakeup": "notification",
+          "revision": "0aae1c17b187230bf650cb39d5a7c2398cda5abd09b8f66a98ff235218f2ce62",
+          "generation": 1962,
+          "settle": 3.505,
+          "patch": 6.308,
+          "execute": 104.376,
+          "run": 102.484,
+          "reconcile": 2.758,
+          "incremental": true,
+          "executed": 1,
+          "reused": 999,
+          "failed": 1
+        }
+      ]
+    },
+    "memory": {
+      "earlyKiB": 236212,
+      "lateKiB": 236188,
+      "growth": -0.0001016036441839896,
+      "peakKiB": 236244
+    },
+    "processes": {
+      "watcher": {
+        "earlyKiB": 236212,
+        "lateKiB": 236188,
+        "growth": -0.0001016036441839896,
+        "peakKiB": 236244,
+        "highWaterKiB": 280820
+      },
+      "combined": {
+        "earlyKiB": 236212,
+        "lateKiB": 236188,
+        "growth": -0.0001016036441839896,
+        "peakKiB": 236244
+      }
+    },
+    "withinBudget": true
+  },
+  "save": {
+    "comment": {
+      "count": 5000,
+      "p50": 6.326478999999381,
+      "p95": 10.600985999999466,
+      "max": 85.52393399999892,
+      "p99": 14.365151999998488,
+      "limitMs": 20,
+      "overLimit": 26,
+      "slowest": [
+        {
+          "round": 88,
+          "kind": "comment",
+          "edit": "baseline",
+          "source": "bca94b783f099f6604b8ee314e1aa711f02032a2c406628f60b5296c7f3cf6fb",
+          "generation": 353,
+          "version": "887ded283c16cab7bb74d032aca7bc6d58d485bd6bb59b88d9b88c4c240b0d23",
+          "observed": "be91ef02892576a6bf328afe53c48fce61179f6e0aad4b0ec52bfec869d043cc",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 85.52393399999892,
+          "httpMs": 81.38365499999964,
+          "checkMs": 85.52393399999892,
+          "phasesMs": {
+            "settle": 1.723,
+            "refresh": 1.233,
+            "patch": 1.458,
+            "execute": 0.007,
+            "reconcile": 1.367
+          }
+        },
+        {
+          "round": 1748,
+          "kind": "comment",
+          "edit": "comment",
+          "source": "3f5e2eebc750de863475eedcfdf5beccb70434c6996c603398a552b1e5dd6950",
+          "generation": 6990,
+          "version": "c1e7395d2efd5029b85f32efd67d9782d2a7dbd99bdad64553bbe3e0472c3886",
+          "observed": "4a934aa6602db8fdc3b655efb886b920785f29ee6fa3eeb0cdd7cb20f77fca16",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 46.74316899999394,
+          "httpMs": 40.351951999997254,
+          "checkMs": 46.74316899999394,
+          "phasesMs": {
+            "settle": 1.573,
+            "refresh": 0.323,
+            "patch": 5.919,
+            "execute": 0.005,
+            "reconcile": 2.007
+          }
+        },
+        {
+          "round": 1036,
+          "kind": "comment",
+          "edit": "comment",
+          "source": "3f5e2eebc750de863475eedcfdf5beccb70434c6996c603398a552b1e5dd6950",
+          "generation": 4142,
+          "version": "c1e7395d2efd5029b85f32efd67d9782d2a7dbd99bdad64553bbe3e0472c3886",
+          "observed": "4a934aa6602db8fdc3b655efb886b920785f29ee6fa3eeb0cdd7cb20f77fca16",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 44.38820300000225,
+          "httpMs": 34.96561400000064,
+          "checkMs": 44.38820300000225,
+          "phasesMs": {
+            "settle": 2.793,
+            "refresh": 1.811,
+            "patch": 6.324,
+            "execute": 0.03,
+            "reconcile": 2.306
+          }
+        },
+        {
+          "round": 797,
+          "kind": "comment",
+          "edit": "baseline",
+          "source": "bca94b783f099f6604b8ee314e1aa711f02032a2c406628f60b5296c7f3cf6fb",
+          "generation": 3189,
+          "version": "887ded283c16cab7bb74d032aca7bc6d58d485bd6bb59b88d9b88c4c240b0d23",
+          "observed": "be91ef02892576a6bf328afe53c48fce61179f6e0aad4b0ec52bfec869d043cc",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 44.14275400000042,
+          "httpMs": 39.002488999998604,
+          "checkMs": 44.14275400000042,
+          "phasesMs": {
+            "settle": 0.508,
+            "refresh": 0.168,
+            "patch": 1.633,
+            "execute": 0.004,
+            "reconcile": 3.289
+          }
+        },
+        {
+          "round": 104,
+          "kind": "comment",
+          "edit": "baseline",
+          "source": "bca94b783f099f6604b8ee314e1aa711f02032a2c406628f60b5296c7f3cf6fb",
+          "generation": 417,
+          "version": "887ded283c16cab7bb74d032aca7bc6d58d485bd6bb59b88d9b88c4c240b0d23",
+          "observed": "be91ef02892576a6bf328afe53c48fce61179f6e0aad4b0ec52bfec869d043cc",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 39.12950599999931,
+          "httpMs": 28.79818299999897,
+          "checkMs": 39.12950599999931,
+          "phasesMs": {
+            "settle": 2.621,
+            "refresh": 1.651,
+            "patch": 6.537,
+            "execute": 0.03,
+            "reconcile": 1.749
+          }
+        }
+      ]
+    },
+    "leaf": {
+      "count": 5000,
+      "p50": 6.545970000006491,
+      "p95": 11.092287999999826,
+      "max": 104.99692299999879,
+      "p99": 16.266447999994853,
+      "limitMs": 30,
+      "overLimit": 17,
+      "slowest": [
+        {
+          "round": 1873,
+          "kind": "leaf",
+          "edit": "private-fault",
+          "source": "829fc9fbe2fc8a2876ab9a83f72e536668c09496e69ea523e580280b514b94dc",
+          "generation": 7491,
+          "version": "0e78227605fff33fb57781fc15c279983904ed7a4b9c6d9dfd86e74dfc83fcde",
+          "observed": "1a322335fd2916ad511afc5d370b9f55dd14efb79092a7acf67973d4355db3ed",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 104.99692299999879,
+          "httpMs": 97.88033200000064,
+          "checkMs": 104.99692299999879,
+          "phasesMs": {
+            "settle": 94.73,
+            "refresh": 94.304,
+            "patch": 4.156,
+            "execute": 0.005,
+            "reconcile": 2.177
+          }
+        },
+        {
+          "round": 38,
+          "kind": "leaf",
+          "edit": "private-repair",
+          "source": "3f5e2eebc750de863475eedcfdf5beccb70434c6996c603398a552b1e5dd6950",
+          "generation": 152,
+          "version": "c1e7395d2efd5029b85f32efd67d9782d2a7dbd99bdad64553bbe3e0472c3886",
+          "observed": "4a934aa6602db8fdc3b655efb886b920785f29ee6fa3eeb0cdd7cb20f77fca16",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 67.14887200000157,
+          "httpMs": 7.4624020000010205,
+          "checkMs": 67.14887200000157,
+          "phasesMs": {
+            "settle": 0.529,
+            "refresh": 0.249,
+            "patch": 1.478,
+            "execute": 0.003,
+            "reconcile": 58.744
+          }
+        },
+        {
+          "round": 91,
+          "kind": "leaf",
+          "edit": "private-fault",
+          "source": "829fc9fbe2fc8a2876ab9a83f72e536668c09496e69ea523e580280b514b94dc",
+          "generation": 363,
+          "version": "0e78227605fff33fb57781fc15c279983904ed7a4b9c6d9dfd86e74dfc83fcde",
+          "observed": "1a322335fd2916ad511afc5d370b9f55dd14efb79092a7acf67973d4355db3ed",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 62.34094499999992,
+          "httpMs": 15.298257000000376,
+          "checkMs": 62.34094499999992,
+          "phasesMs": {
+            "settle": 52.455,
+            "refresh": 52.055,
+            "patch": 1.579,
+            "execute": 0.004,
+            "reconcile": 1.504
+          }
+        },
+        {
+          "round": 1748,
+          "kind": "leaf",
+          "edit": "private-fault",
+          "source": "829fc9fbe2fc8a2876ab9a83f72e536668c09496e69ea523e580280b514b94dc",
+          "generation": 6991,
+          "version": "0e78227605fff33fb57781fc15c279983904ed7a4b9c6d9dfd86e74dfc83fcde",
+          "observed": "1a322335fd2916ad511afc5d370b9f55dd14efb79092a7acf67973d4355db3ed",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 54.85302799999772,
+          "httpMs": 47.79799400000047,
+          "checkMs": 54.85302799999772,
+          "phasesMs": {
+            "settle": 0.666,
+            "refresh": 0.385,
+            "patch": 1.39,
+            "execute": 0.003,
+            "reconcile": 15.504
+          }
+        },
+        {
+          "round": 911,
+          "kind": "leaf",
+          "edit": "private-repair",
+          "source": "3f5e2eebc750de863475eedcfdf5beccb70434c6996c603398a552b1e5dd6950",
+          "generation": 3644,
+          "version": "c1e7395d2efd5029b85f32efd67d9782d2a7dbd99bdad64553bbe3e0472c3886",
+          "observed": "4a934aa6602db8fdc3b655efb886b920785f29ee6fa3eeb0cdd7cb20f77fca16",
+          "incremental": true,
+          "wakeup": "notification",
+          "ms": 45.80160000000615,
+          "httpMs": 38.72948600000382,
+          "checkMs": 45.80160000000615,
+          "phasesMs": {
+            "settle": 4.876,
+            "refresh": 2.247,
+            "patch": 8.66,
+            "execute": 0.047,
+            "reconcile": 2.578
+          }
+        }
+      ]
+    },
+    "processes": {
+      "editor": {
+        "earlyKiB": 60072,
+        "lateKiB": 77132,
+        "growth": 0.2839925422825942,
+        "peakKiB": 82964,
+        "highWaterKiB": 82964
+      },
+      "watcher": {
+        "earlyKiB": 240764,
+        "lateKiB": 240756,
+        "growth": -0.00003322755893742091,
+        "peakKiB": 240768,
+        "highWaterKiB": 285968
+      },
+      "combined": {
+        "earlyKiB": 300836,
+        "lateKiB": 317888,
+        "growth": 0.056682046031725,
+        "peakKiB": 323720
+      }
+    },
+    "withinBudget": true
+  }
+}

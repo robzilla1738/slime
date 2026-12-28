@@ -15,8 +15,8 @@ pub mod ws;
 pub use crypto::{base64_encode, sha1, sha256, sha256_hex};
 pub use hpack::{HpackDecoder, HpackEncoder, HpackError};
 pub use http1::{
-    decode_chunked, encode_chunked, Http1Config, Http1ConnPool, Http1Error, Http1Request,
-    Http1Response, Reply, ReplyStatus,
+    decode_chunked, encode_chunked, Http1Config, Http1ConnPool, Http1ConnReader, Http1Error,
+    Http1Request, Http1Response, OwnedHttp1Request, Reply, ReplyStatus,
 };
 pub use http2::{
     H2Connection, H2Error, H2ErrorCode, H2Event, H2Frame, H2FrameHeader, H2FrameType, H2Stream,
@@ -28,11 +28,14 @@ pub use rpc::{
 };
 pub use tls::{
     decode_https_records, decode_https_request, decode_https_response, decode_tls_record,
-    encode_https_request, encode_https_response, encode_tls_record, negotiate_alpn, AlpnState,
-    TlsConfig, TlsContentType, TlsError, TlsRecord, TlsSession, TLS_LEGACY_VERSION_1_0,
-    TLS_LEGACY_VERSION_1_2, TLS_MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TLS_REC_ALERT,
-    TLS_REC_APPDATA, TLS_REC_HANDSHAKE, TLS_VERSION_1_2, TLS_VERSION_1_3,
+    encode_https_request, encode_https_response, encode_tls_record, negotiate_alpn,
+    verify_hostname, AlpnState, TlsConfig, TlsContentType, TlsError, TlsRecord, TlsRotationEpoch,
+    TlsSession, TlsTrustConfig, TlsVerifyError, TLS_LEGACY_VERSION_1_0, TLS_LEGACY_VERSION_1_2,
+    TLS_MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TLS_REC_ALERT, TLS_REC_APPDATA, TLS_REC_HANDSHAKE,
+    TLS_VERSION_1_2, TLS_VERSION_1_3,
 };
 pub use ws::{
-    ws_accept_key, WsCloseCode, WsConfig, WsError, WsFrame, WsMessage, WsOpcode, WsReassembler,
+    ws_accept_key, ws_build_client_handshake, ws_build_server_handshake_response,
+    ws_parse_server_handshake, ws_verify_client_handshake_response, WsCloseCode, WsConfig,
+    WsError, WsFlowControl, WsFrame, WsMessage, WsOpcode, WsReassembler, WsSession, WsSessionState,
 };

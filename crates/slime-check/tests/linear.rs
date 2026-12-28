@@ -492,3 +492,24 @@ fn verifier_regression_cases() {
         ),
     );
 }
+
+#[test]
+fn conditional_return_only_consumes_the_exiting_path() {
+    assert_ok("rollback exits, other path commits", &format!("{TX_PRELUDE}{}", r#"
+fn decide(stop: bool) -> i64 {
+    let tx = Tx.begin(7i64)
+    if stop {
+        let _ = tx.rollback()
+        return 0i64
+    }
+    match tx.commit() { Ok(id) => id, Err(_) => -1i64 }
+}
+"#));
+    assert_err_code("conditional move reaches the join", &format!("{TX_PRELUDE}{}", r#"
+fn decide(stop: bool) -> i64 {
+    let tx = Tx.begin(7i64)
+    if stop { let _ = tx.rollback() }
+    tx.rollback()
+}
+"#), "E0407");
+}

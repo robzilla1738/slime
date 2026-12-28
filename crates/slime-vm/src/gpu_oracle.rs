@@ -1146,8 +1146,11 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
         params: &[OracleValue],
         locals: &HashMap<u32, OracleValue>,
     ) -> Result<OracleValue, OracleError> {
-        self.tick()?;
+        if !matches!(expr, GpuExpr::Located { .. }) {
+            self.tick()?;
+        }
         match expr {
+            GpuExpr::Located { expr, .. } => self.eval(expr, params, locals),
             GpuExpr::Literal(lit) => Ok(literal_to_value(*lit)),
             GpuExpr::Const(cid) => {
                 let c = self
@@ -2017,6 +2020,7 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
             }
             _ => Err(OracleError::Execution("invalid clamp args".into())),
         },
+        Fma => Ok(OracleValue::F32(args[0].as_f32()?.mul_add(args[1].as_f32()?, args[2].as_f32()?))),
         Pow => Ok(OracleValue::F32(args[0].as_f32()?.powf(args[1].as_f32()?))),
         Atan2 => Ok(OracleValue::F32(args[0].as_f32()?.atan2(args[1].as_f32()?))),
         Step => {

@@ -1,0 +1,16 @@
+# Opt-in recording policy for Slime Shop (default recording is OFF).
+# Secrets, credentials, cookies, and payment fields are redacted before persistence.
+[record]
+mode = "all"
+capture_unrelated = false
+allow_share = false
+target_requests = ["A", "B", "A_retry"]
+
+[limits]
+max_ring_events = 64
+max_bytes = 262144
+max_retained = 8
+
+[redaction]
+allow_fields = ["request_id", "order_key", "sku", "qty", "unit_cents", "is_retry"]
+deny_fields = ["authorization", "cookie", "set-cookie", "password", "api_key", "token", "card_number", "cvv", "internal_note"]

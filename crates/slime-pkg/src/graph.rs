@@ -52,6 +52,8 @@ pub struct ResolvedPackage {
     pub deps: BTreeMap<String, String>,
     /// Publicly exported top-level item names declared in this package.
     pub public_items: BTreeSet<String>,
+    /// Public path to canonical symbol, including transitive re-exports.
+    pub(crate) public_symbols: BTreeMap<String, String>,
     /// Private top-level item names declared in this package.
     pub private_items: BTreeSet<String>,
     /// Parsed `use` import declarations in this package.
@@ -77,6 +79,16 @@ impl ResolvedPackage {
     /// hidden directory, a symlink or target still needs its own traversal.
     pub fn visit_source_roots<'a>(
         roots: impl IntoIterator<Item = &'a Path>,
+        visit: impl FnMut(&'a Path, Result<Vec<PathBuf>, String>),
+    ) {
+        Self::visit_source_roots_with(roots, |_| None, visit)
+    }
+
+    /// Use a resident directory reader when available. Returning None at
+    /// any directory falls back to ordinary filesystem enumeration.
+    pub fn visit_source_roots_with<'a>(
+        roots: impl IntoIterator<Item = &'a Path>,
+        mut list: impl FnMut(&Path) -> Option<Vec<(std::ffi::OsString, crate::SourceKind)>>,
         mut visit: impl FnMut(&'a Path, Result<Vec<PathBuf>, String>),
     ) {
         let mut pending: BTreeSet<_> = roots.into_iter().collect();
@@ -87,7 +99,7 @@ impl ResolvedPackage {
                 if let Some(&nested) = pending.get(dir) {
                     covered.push(nested);
                 }
-            });
+            }, &mut list);
             visit(root, result.map(|()| {
                 for nested in covered {
                     pending.remove(nested);
@@ -127,6 +139,8 @@ pub struct PackageGraph {
     pub packages: BTreeMap<String, ResolvedPackage>,
     /// Dependency-first topological order (`deps` appear before dependents).
     pub topo_order: Vec<String>,
+    /// Non-fatal manifest diagnostics (such as unknown `slime.toml` keys).
+    pub warnings: Vec<Diagnostic>,
 }
 
 impl PackageGraph {
@@ -282,6 +296,7 @@ pub(crate) fn load_graph(
     let mut packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
     let mut path_to_name: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut diagnostics = Vec::new();
+    let mut warnings = Vec::new();
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     let resolver = Resolver {
@@ -297,6 +312,7 @@ pub(crate) fn load_graph(
         &mut path_to_name,
         &mut edges,
         &mut diagnostics,
+        &mut warnings,
     )?;
 
     if !diagnostics.is_empty() {
@@ -323,7 +339,7 @@ pub(crate) fn load_graph(
     // Compute deterministic topological order (dependencies before dependents).
     let topo_order = topo_sort(&edges);
 
-    Ok(PackageGraph {target, root_name, packages, topo_order})
+    Ok(PackageGraph {target, root_name, packages, topo_order, warnings})
 }
 
 struct Resolver<'a> {
@@ -340,6 +356,7 @@ fn load_recursive(
     path_to_name: &mut BTreeMap<PathBuf, String>,
     edges: &mut BTreeMap<String, Vec<String>>,
     diagnostics: &mut Vec<Diagnostic>,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<String, Vec<Diagnostic>> {
     let target = resolver.target;
     // Diamond unification: if canonical path is already loaded, reuse it immediately!
@@ -351,8 +368,11 @@ fn load_recursive(
     let manifest_source = fs::read_to_string(&manifest_path).map_err(|e| {
         vec![Diagnostic::error(format!("cannot read {}: {e}", manifest_path.display())).with_code("E0201")]
     })?;
-    let manifest = Manifest::parse(&manifest_source)
+    let (manifest, manifest_warnings) = Manifest::parse_with_warnings(&manifest_source)
         .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
+    for message in manifest_warnings {
+        warnings.push(Diagnostic::warning(format!("{}: {message}", manifest_path.display())));
+    }
     let meta = manifest.package.clone().ok_or_else(|| {
         vec![Diagnostic::error(format!(
             "{} is a virtual workspace manifest without `[package]`",
@@ -425,6 +445,7 @@ fn load_recursive(
         deps: BTreeMap::new(),
         sources: sources.into(),
         public_items: BTreeSet::new(),
+        public_symbols: BTreeMap::new(),
         private_items: BTreeSet::new(),
         imports: Vec::new(),
     };
@@ -465,6 +486,7 @@ fn load_recursive(
             path_to_name,
             edges,
             diagnostics,
+            warnings,
         ) {
             Ok(n) => n,
             Err(mut sub) => {
@@ -648,7 +670,7 @@ pub fn find_shortest_cycle(edges: &BTreeMap<String, Vec<String>>) -> Option<Vec<
     best
 }
 
-fn topo_sort(edges: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+pub(crate) fn topo_sort(edges: &BTreeMap<String, Vec<String>>) -> Vec<String> {
     let mut visited = BTreeSet::new();
     let mut order = Vec::new();
     for node in edges.keys() {

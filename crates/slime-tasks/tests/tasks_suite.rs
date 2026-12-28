@@ -508,3 +508,22 @@ fn finished_frames_live_only_as_long_as_the_scope() {
         }
     }
 }
+
+#[test]
+fn final_pool_owner_can_be_released_by_its_worker() {
+    for threads in [1, 4] {
+        let pool = Arc::new(TaskPool::new(ScheduleMode::WorkStealing { threads }, None));
+        let mut scope = pool.scope();
+        let mut owner = Some(pool);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(0, |_| {}, Box::new(move |_| {
+            let pool = owner.take().expect("only one poll");
+            // Report a self-join panic to the test without leaving an unfinished scope.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pool)));
+            tx.send(outcome.is_ok()).expect("test receiver");
+            TaskPoll::Completed
+        }));
+        scope.join_all().expect("last worker finished");
+        assert!(rx.recv().expect("pool release"), "worker joined itself");
+    }
+}

@@ -1,0 +1,774 @@
+{
+  "s_final": "6346d06ea879b2c658ed53d3e499438ebda2d901",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "rustc": "1.100.1",
+    "clang_llvm": "23.1.8",
+    "node": "v26.15.1"
+  },
+  "slime_version": "slime 0.0.7",
+  "check_version_py": "pass",
+  "binaries_sha256": {
+    "/tmp/v007-final-bins/slime": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+    "/tmp/v007-final-bins/shop_default/slime_shop": "a096f82e07f83237a4160baee488a83e51c2b2d975de12aeeac1a4dcd6d2c533",
+    "/tmp/v007-final-bins/shop_fault/slime_shop": "67f97b934bad43b68d2fb6182c3be0544af7d4dd63503e859aeadf3a34abadd3",
+    "/tmp/v007-final-bins/shop_record/slime_shop": "c9e0a3b4b12f0875745312dfdcf7ddc59b0a783fae502fe871722b1eb0980eb9",
+    "/tmp/v007-final-bins/shop_tls/slime_shop": "61da7ec4d8cb8b7703e8cc8617abb114a701ec9f7cbbff3be7f5dd1ca84496f1",
+    "/tmp/v007-final-bins/shop_clib/shop.so": "8d4210660d5606b3e737a50c624b68b481f8373e0389248c6c1a8cbaa8eda49c",
+    "/tmp/v007-final-bins/rust_shop/rust_shop": "625393f15173868c1c35d7c530f2178ca873ae71d89cd9eab57cd39d707f7898",
+    "/tmp/v007-final-bins/slime_order/slime_order": "7f6db3d7c807d45c21655311367a13b36d467082b02c1953d49b83afb8378dc3",
+    "/tmp/v007-final-bins/rust_order/rust_order": "a03621471e693ea13cddc57c9291165cb1c444667ec6d49fb060edbfb04402a7",
+    "/tmp/v007-final-bins/relay/relay_server": "03becc12008586591a8d249f29cc428a166512f44ed0a02c7707ff25ade8043d",
+    "/tmp/v007-final-bins/wasm/order_policy/order_policy.wasm": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af",
+    "/tmp/v007-final-bins/wasm/slime_importer/slime_importer.wasm": "4492a0f863d1bc6f2f50e9bdda87f783e936765cc3cd10fa9686ce9f0be3a539",
+    "/tmp/v007-final-bins/wasm/rust_importer.wasm": "2cf4e8711bbc498e1118efd086107ad21791b542a0709853aa51fa7fddc96a75",
+    "/tmp/v007-final-bins/wasm/orbit.wasm": "bae4564ba363f54cc1bab1692b5fca284d0199e52cd724df4d49c722d70211a7"
+  },
+  "wasm_digests": {
+    "order_policy.wasm": {
+      "raw_bytes": 734,
+      "sha256": "60742d3effbe2c7bec11d5ace787986f7d0574549dd1402ee314885fca1b89af"
+    },
+    "slime_importer.wasm": {
+      "raw_bytes": 6682,
+      "sha256": "4492a0f863d1bc6f2f50e9bdda87f783e936765cc3cd10fa9686ce9f0be3a539"
+    },
+    "rust_importer.wasm": {
+      "raw_bytes": 1191,
+      "sha256": "2cf4e8711bbc498e1118efd086107ad21791b542a0709853aa51fa7fddc96a75"
+    },
+    "orbit.wasm": {
+      "raw_bytes": 479,
+      "sha256": "bae4564ba363f54cc1bab1692b5fca284d0199e52cd724df4d49c722d70211a7"
+    }
+  },
+  "workspace_tests": {
+    "passed": 1086,
+    "failed": 1,
+    "ignored": 9,
+    "sole_failure": "slime-cli::v02_e2e::v02_asteroids_dual_target_release_and_rule_change (Linux X11/xvfb-run)"
+  },
+  "slime_wasm_tests": {
+    "passed": 10,
+    "failed": 0,
+    "ignored": 0
+  },
+  "gpu_tests": {
+    "shader_suite_passed": 13,
+    "t22_gpu_core_passed": 52,
+    "cpu_gpu_map_passed": 11,
+    "geometry_map": {
+      "cpu": {
+        "backend": "cpu",
+        "counts": [
+          0,
+          1,
+          16,
+          17,
+          18,
+          35,
+          513
+        ],
+        "rows": 600,
+        "steps": 3,
+        "coverage": {
+          "negative": 948,
+          "nonnegative": 852,
+          "lane0": 902,
+          "lane1": 898
+        }
+      },
+      "gpu": {
+        "backend": "gpu",
+        "counts": [
+          0,
+          1,
+          16,
+          17,
+          18,
+          35,
+          513
+        ],
+        "rows": 600,
+        "steps": 3,
+        "coverage": {
+          "negative": 948,
+          "nonnegative": 852,
+          "lane0": 902,
+          "lane1": 898
+        },
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "isFallbackAdapter": false
+        }
+      },
+      "uniformCpu": {
+        "backend": "cpu",
+        "counts": [
+          0,
+          1,
+          16,
+          17,
+          18,
+          35,
+          513
+        ],
+        "rows": 600,
+        "paramsBytes": 80,
+        "nestedBytes": 240
+      },
+      "uniformGpu": {
+        "backend": "gpu",
+        "counts": [
+          0,
+          1,
+          16,
+          17,
+          18,
+          35,
+          513
+        ],
+        "rows": 600,
+        "paramsBytes": 80,
+        "nestedBytes": 240,
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "isFallbackAdapter": false
+        }
+      }
+    }
+  },
+  "key_v007_tests": {
+    "v007_proof_matrix_e2e": 1,
+    "v007_server_surface": 5,
+    "v007_merge3_path": 7,
+    "t14_native_record_link": 2,
+    "contracts_v007_sync": 3,
+    "v007_request_replay": 6
+  },
+  "showcase_sizes": {
+    "compiler": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+    "node": "v26.15.1",
+    "apps": {
+      "Orbit": {
+        "limit": 50000,
+        "client": {
+          "raw": 31139,
+          "gzip": 12110,
+          "referenceGzip": 12132,
+          "brotli": 10793,
+          "files": [
+            {
+              "file": "Orbit.html",
+              "sha256": "188c445d3563a12c9612b7d3c5505c517b09f713ad0a16589e7dc19e1ae21439",
+              "raw": 31139,
+              "referenceGzip": 12132,
+              "gzip": 12110,
+              "brotli": 10793
+            }
+          ]
+        }
+      },
+      "Undertow": {
+        "limit": 30000,
+        "client": {
+          "raw": 44178,
+          "gzip": 15351,
+          "referenceGzip": 15365,
+          "brotli": 13343,
+          "files": [
+            {
+              "file": "Undertow.html",
+              "sha256": "e6df80f7a2b900fabe5427dbafeb797755cc6a054868b812d579f7d12842fb95",
+              "raw": 44178,
+              "referenceGzip": 15365,
+              "gzip": 15351,
+              "brotli": 13343
+            }
+          ]
+        }
+      },
+      "Atlas": {
+        "limit": 500000,
+        "client": {
+          "raw": 58532,
+          "gzip": 24656,
+          "referenceGzip": 24721,
+          "brotli": 21674,
+          "files": [
+            {
+              "file": "Atlas.html",
+              "sha256": "bb88d403add858777a9982538ecf15d8bb76f2d4f9dbbb2ca318ee7fb90a9239",
+              "raw": 58532,
+              "referenceGzip": 24721,
+              "gzip": 24656,
+              "brotli": 21674
+            }
+          ]
+        }
+      },
+      "Apex-Vela": {
+        "limit": 250000,
+        "client": {
+          "raw": 706729,
+          "gzip": 234650,
+          "referenceGzip": 236307,
+          "brotli": 186866,
+          "files": [
+            {
+              "file": "Apex-Vela.html",
+              "sha256": "610b694e00b836325d02c794eda32760235d8c79f767a9ee9f31072271435010",
+              "raw": 706729,
+              "referenceGzip": 236307,
+              "gzip": 234650,
+              "brotli": 186866
+            }
+          ]
+        }
+      },
+      "Studio": {
+        "limit": 100000,
+        "client": {
+          "raw": 185146,
+          "gzip": 60526,
+          "referenceGzip": 60968,
+          "brotli": 50610,
+          "files": [
+            {
+              "file": "Studio.html",
+              "sha256": "eb08371157ac98cc56eef8aed9c9368a5fa1caeb14bce8e73afdf2e0e5b159e6",
+              "raw": 185146,
+              "referenceGzip": 60968,
+              "gzip": 60526,
+              "brotli": 50610
+            }
+          ]
+        }
+      },
+      "Relay": {
+        "limit": 200000,
+        "client": {
+          "raw": 12885,
+          "gzip": 5476,
+          "referenceGzip": 5483,
+          "brotli": 4758,
+          "files": [
+            {
+              "file": "index.html",
+              "sha256": "5ecbab66c32879efff2864880bce3f25e7d7a35563d7290cb459902b71788980",
+              "raw": 3953,
+              "referenceGzip": 1495,
+              "gzip": 1495,
+              "brotli": 1214
+            },
+            {
+              "file": "client.mjs",
+              "sha256": "044bf1282d4877d5c690e2431007a6d5bab2ce8aecd28ff32ebac099e130066c",
+              "raw": 7227,
+              "referenceGzip": 3036,
+              "gzip": 3029,
+              "brotli": 2699
+            },
+            {
+              "file": "engine.mjs",
+              "sha256": "bb830e3d62d4c1d9e96ca3012c40b92f4a16b6a9583f78fc017aa09dd4d6d6f9",
+              "raw": 418,
+              "referenceGzip": 281,
+              "gzip": 281,
+              "brotli": 234
+            },
+            {
+              "file": "relay.wasm",
+              "sha256": "a14beb50574ec3d2d6d6129492b88d5aad6fc6733c231bea52fa7347c229211a",
+              "raw": 1287,
+              "referenceGzip": 671,
+              "gzip": 671,
+              "brotli": 611
+            }
+          ]
+        },
+        "server": {
+          "raw": 7011,
+          "gzip": 3012,
+          "referenceGzip": 3015,
+          "brotli": 2665,
+          "files": [
+            {
+              "file": "server.mjs",
+              "sha256": "ae3390bb451d901762479cd662bc4a61491396b829be865f6bff418ab63548ba",
+              "raw": 5306,
+              "referenceGzip": 2063,
+              "gzip": 2060,
+              "brotli": 1820
+            },
+            {
+              "file": "engine.mjs",
+              "sha256": "bb830e3d62d4c1d9e96ca3012c40b92f4a16b6a9583f78fc017aa09dd4d6d6f9",
+              "raw": 418,
+              "referenceGzip": 281,
+              "gzip": 281,
+              "brotli": 234
+            },
+            {
+              "file": "relay.wasm",
+              "sha256": "a14beb50574ec3d2d6d6129492b88d5aad6fc6733c231bea52fa7347c229211a",
+              "raw": 1287,
+              "referenceGzip": 671,
+              "gzip": 671,
+              "brotli": 611
+            }
+          ]
+        }
+      },
+      "Editor": {
+        "limit": 300000,
+        "client": {
+          "raw": 77563,
+          "gzip": 23937,
+          "referenceGzip": 23963,
+          "brotli": 20678,
+          "files": [
+            {
+              "file": "index.html",
+              "sha256": "be4f2d47305881fd9c407ed77093a2d0e85b8420084e2ce1a3707f38242a8804",
+              "raw": 4350,
+              "referenceGzip": 1632,
+              "gzip": 1631,
+              "brotli": 1299
+            },
+            {
+              "file": "app.mjs",
+              "sha256": "00b409431a2f107207766009c066b2d6b5e69c8b5c748611bebafcd62826736d",
+              "raw": 12755,
+              "referenceGzip": 4219,
+              "gzip": 4213,
+              "brotli": 3667
+            },
+            {
+              "file": "editor.css",
+              "sha256": "e8f14d17e174a60262b70971826a4633985cbfc96cd442f55e1051a0188abbd1",
+              "raw": 7009,
+              "referenceGzip": 2497,
+              "gzip": 2496,
+              "brotli": 2134
+            },
+            {
+              "file": "highlight.wasm",
+              "sha256": "3273a36ab31671bab038f89a7c9b2c68fa59ec0a9b041840d9b1ae0506d4d1dd",
+              "raw": 8925,
+              "referenceGzip": 3555,
+              "gzip": 3543,
+              "brotli": 2934
+            },
+            {
+              "file": "highlight.mjs",
+              "sha256": "b428aa71e7fffe873fb2ab315d02e37a7e9a66b45454f5d5f3c3bbd44c8dcb60",
+              "raw": 3804,
+              "referenceGzip": 1246,
+              "gzip": 1247,
+              "brotli": 1090
+            },
+            {
+              "file": "slime_host.383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0.mjs",
+              "sha256": "383ad35402b0d3e9787d035cb10090cb752e2b49f5c7cd61fa03c8be37680cc0",
+              "raw": 40720,
+              "referenceGzip": 10814,
+              "gzip": 10807,
+              "brotli": 9554
+            }
+          ]
+        },
+        "server": {
+          "raw": 15778,
+          "gzip": 5771,
+          "referenceGzip": 5783,
+          "brotli": 5046,
+          "files": [
+            {
+              "file": "server.mjs",
+              "sha256": "340391ecfe399ea8c596407f570769e646e68ee8954bb5e7b03aa7f674b24200",
+              "raw": 15778,
+              "referenceGzip": 5783,
+              "gzip": 5771,
+              "brotli": 5046
+            }
+          ]
+        }
+      }
+    },
+    "editorCompilerRaw": 28909248,
+    "zlib": "1.2.12",
+    "scope": "Per-file compressed assets. gzip uses host zlib level 9. referenceGzip uses Slime miniz_oxide level 9. Relay and Editor require Node. Editor requires Slime. Project documents, dynamic service traffic and protocol headers are separate."
+  },
+  "showcase_offline": {
+    "requests": [
+      "./Apex-Vela.html",
+      "./Studio.html"
+    ],
+    "apps": {
+      "racer": {
+        "sha256": "610b694e00b836325d02c794eda32760235d8c79f767a9ee9f31072271435010",
+        "raw": 706729,
+        "gzip": 234650,
+        "brotli": 186866,
+        "loadToReadyMs": 7718.100000023842,
+        "heap": {
+          "usedSize": 2284024,
+          "totalSize": 6307840,
+          "embedderHeapUsedSize": 1493520,
+          "backingStorageSize": 1077472
+        }
+      },
+      "studio": {
+        "sha256": "eb08371157ac98cc56eef8aed9c9368a5fa1caeb14bce8e73afdf2e0e5b159e6",
+        "raw": 185146,
+        "gzip": 60526,
+        "brotli": 50610,
+        "loadToReadyMs": 139.4000000357628,
+        "core": {
+          "before": -0.47999998927116394,
+          "moved": 0.3100000023841858,
+          "undone": -0.47999998927116394,
+          "redone": 0.3100000023841858,
+          "encLen": 360,
+          "decOk": 0,
+          "decBad": 4
+        },
+        "start": {
+          "backend": "WebGPU",
+          "crossOriginIsolated": false,
+          "wasmBytes": 66917,
+          "historyLen": 0,
+          "historyCursor": 0,
+          "activeVoices": 3,
+          "lastEnergy": 0.167641282081604,
+          "frameCount": 15,
+          "audioMode": "worklet-port",
+          "gpuEpoch": 1,
+          "gpuFrameEpoch": 1,
+          "gpuStatus": "ready",
+          "gpuLossReason": null,
+          "graphicsBuffers": 7,
+          "graphicsBufferBytes": 6192,
+          "sceneWasmBytes": 196608,
+          "activeDspArtifactBytes": 0,
+          "rollbackDspArtifactBytes": 0,
+          "shaderGeneration": 0,
+          "studioGeneration": 0,
+          "audioTime": 0,
+          "audioBlocks": null,
+          "audioFault": null,
+          "droppedCommands": null
+        },
+        "audio": {
+          "waves": [
+            {
+              "wave": "Sin",
+              "gain": "0.51",
+              "energy": 0.10074570775032043
+            },
+            {
+              "wave": "Saw",
+              "gain": "0.56",
+              "energy": 0.09468326717615128
+            },
+            {
+              "wave": "Tri",
+              "gain": "0.61",
+              "energy": 0.10323526710271835
+            },
+            {
+              "wave": "Sqr",
+              "gain": "0.66",
+              "energy": 0.2056162804365158
+            }
+          ],
+          "rate": 48000,
+          "seconds": 7.941333333333334,
+          "start": {
+            "underrunDuration": 0,
+            "underrunEvents": 0,
+            "totalDuration": 0,
+            "averageLatency": 0,
+            "minimumLatency": 0,
+            "maximumLatency": 0
+          },
+          "end": {
+            "underrunDuration": 0,
+            "underrunEvents": 0,
+            "totalDuration": 6.9929,
+            "averageLatency": 0.0286,
+            "minimumLatency": 0,
+            "maximumLatency": 0.03
+          },
+          "stats": {
+            "backend": "WebGPU",
+            "crossOriginIsolated": false,
+            "wasmBytes": 66917,
+            "historyLen": 0,
+            "historyCursor": 0,
+            "activeVoices": 3,
+            "lastEnergy": 0.2056162804365158,
+            "frameCount": 497,
+            "audioMode": "worklet-port",
+            "gpuEpoch": 1,
+            "gpuFrameEpoch": 1,
+            "gpuStatus": "ready",
+            "gpuLossReason": null,
+            "graphicsBuffers": 7,
+            "graphicsBufferBytes": 6192,
+            "sceneWasmBytes": 196608,
+            "activeDspArtifactBytes": 0,
+            "rollbackDspArtifactBytes": 0,
+            "shaderGeneration": 0,
+            "studioGeneration": 0,
+            "audioTime": 7.941333333333334,
+            "audioBlocks": null,
+            "audioFault": null,
+            "droppedCommands": null
+          },
+          "callback": {
+            "count": 2978,
+            "deadlineUs": 2666.6666666666665,
+            "p50Us": 6,
+            "p95Us": 19,
+            "p99Us": 26,
+            "maxUs": 615,
+            "minMarginUs": 2051.6666666666665,
+            "overruns": 0
+          },
+          "underruns": 0
+        },
+        "heap": {
+          "usedSize": 3677740,
+          "totalSize": 6832128,
+          "embedderHeapUsedSize": 6203456,
+          "backingStorageSize": 1492253
+        }
+      }
+    },
+    "browser": "Chrome/159.0.8154.113"
+  },
+  "orbit_telemetry": {
+    "ok": true,
+    "adapter": {
+      "vendor": "apple",
+      "architecture": "metal-3",
+      "isFallbackAdapter": false
+    },
+    "residentStats": {
+      "activeParticles": 100003,
+      "workgroupSize": 64,
+      "lastWorkgroupLanes": 35,
+      "backend": "gpu",
+      "hasGpu": true,
+      "fallbackReason": null,
+      "paused": true,
+      "loggedSteps": 65,
+      "cpuDispatches": 0,
+      "dispatches": 65,
+      "allocations": 7,
+      "bytesUploaded": 1602128,
+      "bytesReadBack": 0,
+      "syncs": 65,
+      "extraCopies": 0,
+      "frameSamples": 65,
+      "frameMs": {
+        "p50": 1.800000011920929,
+        "p95": 2.099999964237213,
+        "p99": 5.600000023841858
+      }
+    },
+    "steadyAllocations": 7,
+    "staleCheck": {
+      "selfDiff": 0,
+      "stepDiff": 0.009937834460288286,
+      "tailDiff": 0.009595155715942383,
+      "len": 400012
+    },
+    "handoff": {
+      "beforeCompare": "Match \u00b7 100,003 stars \u00b7 max \u0394 5.96e-8",
+      "afterCompare": "Match \u00b7 100,003 stars \u00b7 max \u0394 5.96e-8",
+      "cpuMoved": 0.03973543271422386,
+      "gpuMovedAfterCpu": 0.039735982194542885
+    },
+    "finalStats": {
+      "activeParticles": 100003,
+      "workgroupSize": 64,
+      "lastWorkgroupLanes": 35,
+      "backend": "gpu",
+      "hasGpu": true,
+      "fallbackReason": null,
+      "paused": true,
+      "loggedSteps": 0,
+      "cpuDispatches": 4,
+      "dispatches": 86,
+      "allocations": 7,
+      "bytesUploaded": 8003056,
+      "bytesReadBack": 3200096,
+      "syncs": 92,
+      "extraCopies": 0,
+      "frameSamples": 90,
+      "frameMs": {
+        "p50": 1.899999976158142,
+        "p95": 2.600000023841858,
+        "p99": 5.600000023841858
+      }
+    }
+  },
+  "orbit_verify_site": "pass",
+  "conformance": {
+    "ok": true,
+    "compiler": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+    "seed": "0x20260007",
+    "batches": 32,
+    "fnsPerBatch": 320,
+    "generatedPrograms": 10240,
+    "curatedChecks": 60,
+    "backendExecutions": 41200,
+    "categories": {
+      "higher_order_generics": 1707,
+      "numeric_edges": 1707,
+      "aliases": 1707,
+      "field_loans": 1707,
+      "slices": 1706,
+      "owned_returns": 1706
+    },
+    "elapsedMs": 47759,
+    "failures": []
+  },
+  "replay": {
+    "programs_py": "pass",
+    "qualify_py": "55 verified repairs, 110 rejected patches, 18 historical guards",
+    "check_captures": "pass",
+    "test_qualification_py": "3/3 pass",
+    "verify_retry_py": "pass",
+    "diff_run_py": "pass",
+    "shop_demo_run_demo_py": "pass (native faulty capture -> rewind A_retry tx_outcome ledger=12000 -> prove rejects broken/patch1, accepts patch2 -> emitted retry_regression.py broken=1 patch1=1 patch2=0)"
+  },
+  "agent_bench_self_test": "30 tasks, 30 broken failed, 30 wrong rejected, 0 false accepts, 30 fixed passed, 0 errors",
+  "check_order_service_sh": "39/39 pass",
+  "retire_arm64": {
+    "mixed": {
+      "compiler": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+      "driver": "48af7dc056edfcd7eef539707880ff4fe78aaedff70ba57868ab3f4ce20e0385",
+      "source": "45d3029aa3e6636c2ca078ee6e88b434cf11b8f42059f8a19a176074f35ffb85",
+      "oracle": "f899e5e12a41fd0f4be73a2c434389dd155ae721594f08d8233ced7010e116ad",
+      "cpu": "apple-m1",
+      "archive": "77e477eeec8f63cb69864491d3af7b850b27d027654c824a3d5e4f7bfd3ad4f5",
+      "cases": 11388,
+      "passes": 34164,
+      "handleChecks": 36468956,
+      "densePairs": 18702463,
+      "evenChunks": 3439,
+      "oddChunks": 3561,
+      "shortEven": 34
+    },
+    "irregular": {
+      "compiler": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+      "driver": "d5c80b36ae037da35d8dddd9811b3027c796057d62f8c5169922843ec80a5d8b",
+      "cpu": "apple-m1",
+      "archive": "2628cb9adbeb378482929b5a0a318345af4302cec5a3e85f612342cbc2eff52d",
+      "inputs": "2a88fe2ee56688839eb278d45f039c669dc710bb5f84b1c91a3fa457e79d7d63",
+      "irregular": 4160,
+      "cases": 7201,
+      "passes": 21603,
+      "rows": 1388364
+    },
+    "projected": {
+      "compiler": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+      "driver": "379fd6ecafeb0fa746c71eaa4c1887b1373d1f8010e6e823a0637b46e573b827",
+      "cpu": "apple-m1",
+      "baseline": false,
+      "archive": "5b9ef9a2b5064ef2a0960b2ef5961ca05f2e5fc987504108348cd363d6d51232",
+      "cases": 3924,
+      "passes": 11772,
+      "survivors": 5179439,
+      "negativeZero": 9131,
+      "positiveZero": 1348462,
+      "nan": 44700,
+      "infinite": 36486
+    }
+  },
+  "selection_10k": {
+    "compiler": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+    "outcomeDigest": "1c44d26b0961ecc647d324248156440fcafb7a40c42f32e0e192077270917438",
+    "baselines": 4,
+    "distinctInputs": 8001,
+    "transitions": 10000,
+    "valid": 8804,
+    "compileErrors": 1200,
+    "failingRevisions": 5600,
+    "failedTests": 6800,
+    "executed": 15762,
+    "reused": 52270,
+    "incremental": 400
+  },
+  "selection_interrupted": {
+    "afterKill": [
+      2,
+      0
+    ],
+    "afterTruncation": 2,
+    "detectedFailures": 1,
+    "afterRepair": 1
+  },
+  "watch_10k": {
+    "n": 1000,
+    "count": 10000,
+    "median": 25.316792000001442,
+    "p95": 47.379375000004075,
+    "max": 369.0382080000127,
+    "earlyKiB": 363984,
+    "lateKiB": 327984,
+    "growth": -0.09890544639324805,
+    "peakKiB": 373504,
+    "peakMiB": 364.75,
+    "lateMiB": 320.3,
+    "writeMs": {
+      "p50": 0.36,
+      "p95": 0.63
+    },
+    "settleMs": {
+      "p50": 5.13,
+      "p95": 13.18
+    },
+    "patchMs": {
+      "p50": 4.05,
+      "p95": 6.28
+    },
+    "executeMs": {
+      "p50": 12.7,
+      "p95": 15.93
+    },
+    "reconcileMs": {
+      "p50": 1.89,
+      "p95": 5.79
+    }
+  },
+  "archives": {
+    "toolchain": {
+      "path": "/tmp/v007-final-archives/macos/toolchain/slime-0.0.7-macos-arm64.tar.gz",
+      "bytes": 10187367,
+      "budget_bytes": 15728640,
+      "within_budget": true,
+      "sha256": "0f008a80697e323c638e93dd69256d19f71260a2d3ece933a17c9bcc83fc829f",
+      "build_sha256": "6c1b55b37df242ef8f2fbb39befbf9d43460d02e24448d5e61a13122fa105917",
+      "installed_sha256": "6ca14a2ea1ce26a52c28e4c9ba1ff2094ca770b111361c31517afae2430f07c5",
+      "files_sha256": "91ae1913271af6ae453c53ae4661e5dd814421a9cd7a2c919b9b1b59c218f7ef",
+      "verify_preview": "pass"
+    },
+    "kit": {
+      "path": "/tmp/v007-final-archives/macos/kit/slime-0.0.7-6346d06ea879-macos-arm64.tar.gz",
+      "bytes": 8404874,
+      "budget_bytes": 10000000,
+      "within_budget": true,
+      "sha256": "6adb682ee73b326a3abbbeec9534e0d3f2190fb7784130605786752abd33423b",
+      "slime_smoke": "pass"
+    }
+  },
+  "gates_base_commit": "5de1d8b30783f8016cdf0e63cfb61f2b58bb03ea (6346d06 changes only bench/v03/w8/public-pin.json:13; target/release/slime sha256 unchanged 6c1b55b3...)"
+}

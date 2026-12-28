@@ -5,7 +5,7 @@
 //!    - `--target native --window --release --budget-bytes 1000000`
 //!    - Proves < 1,000,000 B decimal raw size for BOTH targets, ZERO dev/tape/scrub/HUD
 //!      code in `--release` web HTML, distinct compiled state + distinct playfield pixel
-//!      hashes on two distinct inputs in BOTH live X11 native (under `xvfb-run`) and
+//!      hashes on two distinct inputs in BOTH live AppKit or X11 (under `xvfb-run`) and
 //!      compiled `wasm32` via `slime_app_release.mjs`, cross-target numeric parity,
 //!      byte ledger + size diff + strict decimal budget failure, AND a zero-host-edit
 //!      Slime rule change producing predictable delta on BOTH targets!
@@ -124,11 +124,15 @@ fn run_web_asteroids_node(wasm: &Path, desc: &Path, input_bits: u32, frames: u32
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn run_native_x11(bin: &Path, input_bits: u32, frames: u32) -> String {
-    let out = Command::new("xvfb-run")
-        .args([
-            "-a",
-            bin.to_str().expect("utf8"),
+fn run_native_window(bin: &Path, input_bits: u32, frames: u32) -> String {
+    let mut host = if cfg!(target_os = "macos") {
+        Command::new(bin)
+    } else {
+        let mut xvfb = Command::new("xvfb-run");
+        xvfb.arg("-a").arg(bin);
+        xvfb
+    };
+    let out = host.args([
             "--input-bits",
             &input_bits.to_string(),
             "--frames",
@@ -136,13 +140,42 @@ fn run_native_x11(bin: &Path, input_bits: u32, frames: u32) -> String {
             "--json-report",
         ])
         .output()
-        .expect("xvfb-run native asteroids");
+        .expect("run native window asteroids");
     assert!(
         out.status.success(),
-        "xvfb-run failed: {}",
+        "native window failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    let report = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let expected = if cfg!(target_os = "macos") { "appkit" } else { "x11" };
+    assert_eq!(parse_json_py(&report, "d['backend']"), expected);
+    assert_eq!(parse_json_py(&report, "d['presented']"), frames.to_string());
+    assert_eq!(parse_json_py(&report, "d['frames']"), frames.to_string());
+    report
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn appkit_input_resize_and_display_readback() {
+    let tmp = unique_tmp("appkit");
+    let app = tmp.join("window");
+    let build = Command::new("clang")
+        .current_dir(repo_root())
+        .args([
+            "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iruntime/slime-rt-native",
+            "runtime/slime-rt-c/slime_rt.c",
+            "runtime/slime-rt-native/slime_native_host.c",
+            "runtime/slime-rt-native/slime_window_appkit.m",
+            "crates/slime-cli/tests/window_appkit.m",
+            "-framework", "AppKit", "-o",
+        ])
+        .arg(&app)
+        .output()
+        .expect("build AppKit probe");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(&app).output().expect("run AppKit probe");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]
@@ -176,7 +209,7 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
         assert!(!html.contains(forbidden), "--release HTML leaked dev artifact: {forbidden}");
     }
 
-    // 2. Build Native Linux x86-64 --window --release (< 1,000,000 B decimal!).
+    // 2. Build native AppKit or X11 --window --release (< 1,000,000 B decimal!).
     let bn = Command::new(slime_bin())
         .args([
             "build", src_path.to_str().expect("utf8"),
@@ -185,23 +218,23 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
             "--out", nat_dir.to_str().expect("utf8"),
         ])
         .output()
-        .expect("build native x11 asteroids");
+        .expect("build native window asteroids");
     assert!(
         bn.status.success(),
-        "native X11 build failed:\n{}\n{}",
+        "native window build failed:\n{}\n{}",
         String::from_utf8_lossy(&bn.stdout),
         String::from_utf8_lossy(&bn.stderr)
     );
     let nat_bin = nat_dir.join("main");
     let nat_bytes = fs::metadata(&nat_bin).expect("nat meta").len();
-    assert!(nat_bytes < 1_000_000, "native X11 binary exceeds 1 MB decimal: {nat_bytes} B");
+    assert!(nat_bytes < 1_000_000, "native window binary exceeds 1 MB decimal: {nat_bytes} B");
 
     // 3. Execute BOTH targets on two distinct input sequences (bits=13 vs bits=0, 20 frames).
     let wasm_path = web_dir.join("main.wasm");
     let desc_path = web_dir.join("main.descriptor.json");
 
-    let nat_a = run_native_x11(&nat_bin, 13, 20);
-    let nat_b = run_native_x11(&nat_bin, 0, 20);
+    let nat_a = run_native_window(&nat_bin, 13, 20);
+    let nat_b = run_native_window(&nat_bin, 0, 20);
     let web_a = run_web_asteroids_node(&wasm_path, &desc_path, 13, 20);
     let web_b = run_web_asteroids_node(&wasm_path, &desc_path, 0, 20);
 
@@ -212,9 +245,11 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
     let wx_b: f64 = parse_json_py(&web_b, "d['ship_x']").parse().expect("f64");
     assert!((nx_a - nx_b).abs() > 1.0, "native inputs must move ship: {nx_a} vs {nx_b}");
     assert!((wx_a - wx_b).abs() > 1.0, "web inputs must move ship: {wx_a} vs {wx_b}");
-    assert_ne!(parse_json_py(&nat_a, "d['fb_hash']"), parse_json_py(&nat_b, "d['fb_hash']"));
+    // AppKit and X11 must draw the same playfield for each input.
+    // Compare the shared raster buffer before host display scaling.
+    assert_eq!(parse_json_py(&nat_a, "d['fb_hash']"), "0xe2fa7f66abd8e9de");
+    assert_eq!(parse_json_py(&nat_b, "d['fb_hash']"), "0xece8239ae52deaad");
     assert_ne!(parse_json_py(&web_a, "d['hash']"), parse_json_py(&web_b, "d['hash']"));
-    assert_eq!(parse_json_py(&nat_a, "d['backend']"), "x11");
     assert_eq!(parse_json_py(&web_a, "d['backend']"), "canvas2d");
 
     // Cross-target numeric parity within declared tolerance!
@@ -269,7 +304,7 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
         .status
         .success());
 
-    let nat_fast = run_native_x11(&nat2.join("asteroids_fast"), 13, 20);
+    let nat_fast = run_native_window(&nat2.join("asteroids_fast"), 13, 20);
     let web_fast = run_web_asteroids_node(&web2.join("asteroids_fast.wasm"), &web2.join("asteroids_fast.descriptor.json"), 13, 20);
     let nx_fast: f64 = parse_json_py(&nat_fast, "d['ship_x']").parse().expect("f64");
     let wx_fast: f64 = parse_json_py(&web_fast, "d['ship_x']").parse().expect("f64");

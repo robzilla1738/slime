@@ -5,11 +5,31 @@ data="${1:?expected share/slime directory}"
 shopt -s nullglob
 for dir in runtime/slime-rt-{c,native,io,tasks,record,checkpoint,store,app,tls}; do
   mkdir -p "$data/$dir"
-  cp "$dir"/*.{h,c,hpp} "$data/$dir/"
+  cp "$dir"/*.{h,c,hpp,m} "$data/$dir/"
 done
 
 clap=runtime/slime-rt-clap
-mkdir -p "$data/$clap" "$data/skills/slime"
+mkdir -p "$data/$clap" "$data/skills/slime" "$data/contracts"
 cp "$clap"/{slime_clap_shim.c,slime_clap_hotswap.h,LICENSE.clap} "$data/$clap/"
 cp -R "$clap/include" "$data/$clap/"
 cp skills/slime/SKILL.md "$data/skills/slime/"
+cp contracts/v007_ops.toml "$data/contracts/"
+
+# The installed example and slime new use the same explicit file list.
+while IFS= read -r file; do
+  mkdir -p "$data/$(dirname "$file")"
+  cp "$file" "$data/$file"
+done < apps/dispatch/example.files
+
+# Native HTTP and WebSocket programs link this host archive offline.
+ffi=crates/slime-net/ffi
+cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$ffi/target"
+mkdir -p "$data/lib"
+archive=libslime_net_ffi.a
+if [[ "$(uname -s)" == Darwin ]]; then
+  # Darwin strip rewrites ar member dates and owner IDs on each invocation.
+  # Keep identical runtime payloads byte-comparable across compiler profiles.
+  ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$ffi/target/release/$archive"
+else
+  strip --strip-debug --discard-locals -o "$data/lib/$archive" "$ffi/target/release/$archive"
+fi

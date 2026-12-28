@@ -154,6 +154,12 @@ fn run_4_backends_i32_opts(
                 let rt = rt_tasks_dir();
                 cmd.arg("-std=c11").arg("-I").arg(&rt).arg(rt.join("slime_tasks.c")).arg("-lpthread");
             }
+            if ir.llvm_ir.contains("@slime_cap_clock_") {
+                if !link_rt_c {
+                    cmd.arg("-std=c11");
+                }
+                cmd.arg(rt_tasks_dir().join("../slime-rt-io/slime_cap_clock.c"));
+            }
             cmd.args(["-lm", "-o"]).arg(&bin);
             let b = cmd.output().expect("clang asan");
             assert!(b.status.success(), "{label} ASan build failed:\n{}", String::from_utf8_lossy(&b.stderr));
@@ -1851,4 +1857,72 @@ pub fn replace_slice() -> i32 {
         ],
         false,
     );
+}
+
+#[test]
+fn fixed_clock_extended_factories_mut_views_swaps_loans_and_carriers() {
+    let source = r#"
+struct Ops {
+    read: fn(i32) -> f32 uses { Clock },
+    scale: fn(i32) -> f32 uses { Clock },
+}
+struct Carrier {
+    tag: String,
+    read: fn(i32) -> f32 uses { Clock },
+}
+fn full(x: i32) -> f32 uses { Clock } { Clock.delta_secs() }
+fn half(x: i32) -> f32 uses { Clock } { Clock.delta_secs() * 0.5f32 }
+pub fn pub_factory(flag: bool) -> Ops {
+    if flag { Ops { read: full, scale: half } }
+    else { Ops { read: half, scale: full } }
+}
+fn make_a(mut calls: i32) -> Ops {
+    calls += 1i32
+    Ops { read: full, scale: half }
+}
+fn make_b(mut calls: i32) -> Ops {
+    calls += 1i32
+    Ops { read: half, scale: full }
+}
+fn make_carrier(flag: bool) -> Carrier {
+    Carrier {
+        tag: String.from("ok"),
+        read: if flag { full } else { half },
+    }
+}
+fn mutate_ops(mut ops: Ops) {
+    ops.read = half
+}
+fn swap_ops(mut a: Ops, mut b: Ops) {
+    let tmp = a.read
+    a.read = b.read
+    b.read = tmp
+}
+pub fn result() -> i32 {
+    let mut calls = 0i32
+    let p_ops = pub_factory(true)
+    let factory = make_a
+    let mut i_ops = factory(mut calls)
+    let carrier = make_carrier(true)
+    let mut other = make_b(mut calls)
+    swap_ops(mut i_ops, mut other)
+    let a = with { Clock.Fixed(0.5f32) } {
+        (p_ops.read)(1i32) + (i_ops.read)(1i32) + (carrier.read)(1i32)
+    }
+    let b = with { Clock.Fixed(0.25f32) } {
+        (other.read)(1i32)
+    }
+    mutate_ops(mut other)
+    let c = with { Clock.Fixed(1.0f32) } {
+        (other.read)(1i32)
+    }
+    if calls != 2i32 { return 10i32 }
+    if a != 1.25f32 { return 20i32 }
+    if b != 0.25f32 { return 30i32 }
+    if c != 0.5f32 { return 40i32 }
+    if carrier.tag != "ok" { return 50i32 }
+    42i32
+}
+"#;
+    run_4_backends_i32("fixed_clock_extended", source, &[("result", 42)], false);
 }

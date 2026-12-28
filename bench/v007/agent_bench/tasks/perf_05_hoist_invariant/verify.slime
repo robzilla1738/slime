@@ -1,0 +1,5 @@
+test "verify_perf_05" {
+    let xs = [1u32, 2u32, 3u32, 4u32]
+    let r = prefix_total_steps(xs)
+    assert r.total == 20u64 && r.steps == 4u32
+}

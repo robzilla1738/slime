@@ -168,6 +168,48 @@ pub enum BuiltinSym {
     Stored,
     /// `Chan<T>` bounded MPMC channel handle.
     Chan,
+    /// `RecvState<T>` (`Item(T) | Empty | Closed`).
+    RecvState,
+    /// `SendOwnedResult<T>` (`Ok | Full(T) | Closed(T)`).
+    SendOwnedResult,
+    /// `RecvWaitResult<T>` (`Item(T) | Closed | TimedOut | Cancelled`).
+    RecvWaitResult,
+    /// `SendWaitResult<T>` (`Ok | Closed(T) | TimedOut(T) | Cancelled(T)`).
+    SendWaitResult,
+    /// `IoError` (`@copy` filesystem/network error enum).
+    IoError,
+    /// `DbError` (`@copy` database error enum).
+    DbError,
+    /// `FsMeta` (`@copy` filesystem metadata token struct).
+    FsMeta,
+    /// `SockAddr` (`@copy` IPv4 socket address struct).
+    SockAddr,
+    /// `@linear` owned file handle.
+    File,
+    /// `@linear` owned TCP listener handle.
+    TcpListener,
+    /// `@linear` owned TCP stream handle.
+    TcpStream,
+    /// `@linear` owned database connection handle (`!Send`).
+    DbConn,
+    /// `@linear` owned prepared statement handle (`!Send`).
+    DbStmt,
+    /// `@linear` owned database transaction handle (`!Send`).
+    DbTx,
+    /// `@linear` owned query result rows handle (`!Send`).
+    DbRows,
+    /// `HttpReq` parsed HTTP/1.1 request handle.
+    HttpReq,
+    /// `WsSession` RFC 6455 WebSocket session handle.
+    WsSession,
+    /// `WsFrame` decoded RFC 6455 WebSocket frame handle.
+    WsFrame,
+    /// `TlsServerCtx` TLS server context handle.
+    TlsServerCtx,
+    /// `TlsClientCtx` TLS client context handle.
+    TlsClientCtx,
+    /// `TlsStream` established TLS stream handle.
+    TlsStream,
     /// `Lock<T>` fair FIFO ticket lock handle.
     Lock,
     /// `AtomicU64` sequentially-consistent atomic counter.
@@ -238,10 +280,28 @@ pub enum BuiltinSym {
     CapEnv,
     /// `Args`
     CapArgs,
+    /// `Db`
+    CapDb,
+    /// `Console`
+    CapConsole,
+    /// `Stdio`
+    CapStdio,
+    /// `Process`
+    CapProcess,
+    /// `Http`
+    CapHttp,
+    /// `Ws`
+    CapWs,
+    /// `Tls`
+    CapTls,
 
     // Built-in math & simulation prelude functions
     /// `min(a, b)`
     FnMin,
+    /// Exchange two mutable places.
+    FnSwap,
+    /// Put an owned value into a mutable place and return its old value.
+    FnReplace,
     /// `max(a, b)`
     FnMax,
     /// `clamp(x, lo, hi)`
@@ -314,6 +374,8 @@ pub enum BuiltinSym {
     FnDbg,
     /// `fmt_into(mut buf: [u8], format_str) -> Result<str, FmtError>` (`@no_alloc`)
     FnFmtInto,
+    /// GPU fused multiply-add.
+    Fma,
 }
 
 impl BuiltinSym {
@@ -356,6 +418,7 @@ impl BuiltinSym {
             "dpdx" => Self::Dpdx,
             "dpdy" => Self::Dpdy,
             "fwidth" => Self::Fwidth,
+            "fma" => Self::Fma,
             "discard" => Self::Discard,
             "Range" => Self::Range,
             "Option" => Self::Option,
@@ -382,6 +445,27 @@ impl BuiltinSym {
             "MutPtr" => Self::MutPtr,
             "Secret" => Self::Secret,
             "Chan" => Self::Chan,
+            "RecvState" => Self::RecvState,
+            "SendOwnedResult" => Self::SendOwnedResult,
+            "RecvWaitResult" => Self::RecvWaitResult,
+            "SendWaitResult" => Self::SendWaitResult,
+            "IoError" => Self::IoError,
+            "DbError" => Self::DbError,
+            "FsMeta" => Self::FsMeta,
+            "SockAddr" => Self::SockAddr,
+            "File" => Self::File,
+            "TcpListener" => Self::TcpListener,
+            "TcpStream" => Self::TcpStream,
+            "DbConn" => Self::DbConn,
+            "DbStmt" => Self::DbStmt,
+            "DbTx" => Self::DbTx,
+            "DbRows" => Self::DbRows,
+            "HttpReq" => Self::HttpReq,
+            "WsSession" => Self::WsSession,
+            "WsFrame" => Self::WsFrame,
+            "TlsServerCtx" => Self::TlsServerCtx,
+            "TlsClientCtx" => Self::TlsClientCtx,
+            "TlsStream" => Self::TlsStream,
             "Lock" => Self::Lock,
             "AtomicU64" => Self::AtomicU64,
             "AtomicBool" => Self::AtomicBool,
@@ -416,7 +500,16 @@ impl BuiltinSym {
             "Random" => Self::CapRandom,
             "Env" => Self::CapEnv,
             "Args" => Self::CapArgs,
+            "Db" => Self::CapDb,
+            "Console" => Self::CapConsole,
+            "Stdio" => Self::CapStdio,
+            "Process" => Self::CapProcess,
+            "Http" => Self::CapHttp,
+            "Ws" => Self::CapWs,
+            "Tls" => Self::CapTls,
             "min" => Self::FnMin,
+            "swap" => Self::FnSwap,
+            "replace" => Self::FnReplace,
             "max" => Self::FnMax,
             "clamp" => Self::FnClamp,
             "abs" => Self::FnAbs,
@@ -470,6 +563,13 @@ impl BuiltinSym {
             Self::CapRandom => Some("Random"),
             Self::CapEnv => Some("Env"),
             Self::CapArgs => Some("Args"),
+            Self::CapDb => Some("Db"),
+            Self::CapConsole => Some("Console"),
+            Self::CapStdio => Some("Stdio"),
+            Self::CapProcess => Some("Process"),
+            Self::CapHttp => Some("Http"),
+            Self::CapWs => Some("Ws"),
+            Self::CapTls => Some("Tls"),
             _ => None,
         }
     }
@@ -978,6 +1078,8 @@ pub struct HirTypeAlias {
     pub generics: Vec<HirGenericParam>,
     /// Target type.
     pub target: Option<HirType>,
+    /// Immediate alias qualifier retained when a rename chain is compressed.
+    pub namespace_parent: Option<DefId>,
     /// Span.
     pub span: Span,
 }

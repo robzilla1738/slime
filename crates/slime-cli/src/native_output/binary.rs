@@ -17,7 +17,7 @@ fn invalid() -> io::Error {
     io::Error::other("invalid binary publication journal")
 }
 
-fn fingerprint(path: &Path) -> io::Result<String> {
+pub(super) fn fingerprint(path: &Path) -> io::Result<String> {
     if !regular(path)? {
         return Ok("-".into());
     }

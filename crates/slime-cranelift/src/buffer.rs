@@ -399,17 +399,22 @@ pub(super) fn is_buffer(module: &Module, table_id: u32) -> bool {
         .is_some_and(|tt| tt.buffer.is_some())
 }
 
-pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
+pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, mutable: u32, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         if let Err(st) = host.shadow_check_write(out, 16) {
             return st;
         }
-        let Some(buffer) = host.buffers.get_mut(&handle) else {
+        let view = if mutable != 0 {
+            host.buffers.get_mut(&handle).map(|b| (b.data.as_mut_ptr() as u64, b.len))
+        } else {
+            host.read_buffer(handle).map(|b| (b.data.as_bytes().as_ptr() as u64, b.len))
+        };
+        let Some((ptr, len)) = view else {
             return err_code(TrapCode::StaleHandle);
         };
         with_bytes_mut(out, 16, |header| {
-            header[..8].copy_from_slice(&(buffer.data.as_mut_ptr() as u64).to_ne_bytes());
-            header[8..].copy_from_slice(&u64::from(buffer.len).to_ne_bytes());
+            header[..8].copy_from_slice(&ptr.to_ne_bytes());
+            header[8..].copy_from_slice(&u64::from(len).to_ne_bytes());
             ok()
         })
         .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -588,13 +593,16 @@ mod tests {
     fn failed_buffer_table_new_does_not_drift_alloc_count_or_handles() {
         let mut m = Module::new("buf_oom_test");
         let big_tt = ElemTypeId(0);
-        // 2 GiB stride * u32::MAX capacity exceeds isize::MAX so reservation
-        // fails immediately without touching gigabytes of host RAM.
+        // A 2 GiB stride times u32::MAX is still below isize::MAX on 64-bit
+        // hosts. One more u64 forces a layout error before any host allocation.
+        let oversized = Type::Array(Box::new(Type::U64), (1 << 28) + 1);
+        let stride = u64::from(array_elem_stride(&m, &oversized).expect("array stride"));
+        assert!(stride * u64::from(u32::MAX) > isize::MAX as u64);
         m.table_types.push(TableTypeDef {
             buffer: Some(BufferLayout { narrow_bits: None }),
             id: big_tt,
             name: "huge_buf".into(),
-            elem_ty: Type::Array(Box::new(Type::U64), 1 << 28),
+            elem_ty: oversized,
         });
         m.tables.push(TableDef {
             id: TableId(0),

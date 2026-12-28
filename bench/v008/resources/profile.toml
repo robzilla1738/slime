@@ -1,0 +1,19 @@
+version = 1
+name = "dispatch-native-large-v1"
+points = 100003
+queries = 5
+idle_seconds = 1.0
+sample_seconds = 0.01
+max_gap_seconds = 0.25
+idle_cpu_percent = 5.0
+native_download_bytes = 5242880
+browser_download_bytes = 1048576
+
+[stretch]
+native_download_bytes = 524288
+browser_download_bytes = 262144
+tree_rss_bytes = 16777216
+
+[system]
+Darwin = ["/usr/lib/libSystem.B.dylib", "/usr/lib/libsqlite3.dylib"]
+Linux = ["libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.so.0", "libdl.so.2"]

@@ -7,12 +7,14 @@
 //!   `rt_allocs == 0` proof (verified active allocator probe), `slime.hotswap` live vtable swap,
 //!   macOS Mach-O deps & symbol hygiene, Windows COFF `0 B` ledger, and official `clap-validator`.
 
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, Read, Write};
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -533,7 +535,7 @@ console.log("SIMD128_PARITY_OK");
     // Official clap-validator verification when installed in /tmp or PATH.
     let validator = ["/tmp/clap-validator/clap-validator", "clap-validator"]
         .into_iter()
-        .find(|p| Path::new(p).is_file() || Command::new(p).arg("--version").output().is_ok());
+        .find(|p| Path::new(p).is_file() || Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()));
     if let Some(cv) = validator {
         let out = run_ok(
             Command::new(cv).args(["validate"]).arg(&clap_bundle),
@@ -561,6 +563,169 @@ console.log("SIMD128_PARITY_OK");
         );
         println!("CLAP_VALIDATOR_SUMMARY: {}", plain.lines().last().unwrap_or(""));
     }
+}
+
+// Chromium can open several connections before choosing which one carries
+// the next module fetch. Never expire an idle socket ahead of the page's
+// deadline, and never let a partial header block the other connections.
+#[derive(Default)]
+struct AudioConnections {
+    pending: Vec<(TcpStream, Vec<u8>)>,
+}
+
+impl AudioConnections {
+    fn next_request(&mut self, listener: &TcpListener) -> std::io::Result<Option<(TcpStream, String)>> {
+        use std::io::ErrorKind::WouldBlock;
+        const MAX_HEADER: usize = 16384;
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true)?;
+                self.pending.push((stream, Vec::new()));
+            }
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let mut index = 0;
+        let mut buf = [0u8; 4096];
+        while index < self.pending.len() {
+            let (stream, request) = &mut self.pending[index];
+            match stream.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let (stream, request) = self.pending.swap_remove(index);
+                        stream.set_nonblocking(false)?;
+                        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        let path = String::from_utf8_lossy(&request)
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+                        return Ok(Some((stream, path)));
+                    }
+                    if request.len() < MAX_HEADER {
+                        index += 1;
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == WouldBlock => {
+                    index += 1;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(e) => return Err(e),
+            }
+            self.pending.swap_remove(index);
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn speculative_audio_connection_can_serve_a_later_module() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local audio listener");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let addr = listener.local_addr().expect("get bound address");
+    let mut connections = AudioConnections::default();
+    let mut speculative = TcpStream::connect(addr).expect("preconnect");
+    assert!(connections.next_request(&listener).expect("check preconnect").is_none());
+    let mut page = TcpStream::connect(addr).expect("connect for page");
+    page.write_all(b"GET / HTTP/1.1\r\n\r\n").expect("request page");
+    let mut next = || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((_, path)) = connections.next_request(&listener).expect("read request") {
+                break path;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(next(), "/");
+    speculative.write_all(b"GET /slime_worklet.mjs HTTP/1.1\r\n\r\n").expect("request module");
+    assert_eq!(next(), "/slime_worklet.mjs");
+}
+
+const STDERR_LIMIT: usize = 8192;
+
+struct AudioBrowser {
+    child: Child,
+    tail: Arc<Mutex<VecDeque<u8>>>,
+    drained: mpsc::Receiver<std::io::Result<()>>,
+}
+
+impl AudioBrowser {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch headless Chrome");
+        let mut stderr = child.stderr.take().expect("piped Chrome stderr");
+        let (done, drained) = mpsc::channel();
+        let browser = Self {
+            child,
+            tail: Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_LIMIT))),
+            drained,
+        };
+        let tail = Arc::clone(&browser.tail);
+        // Drain concurrently even during blocking HTTP writes. A verbose
+        // Chrome process can otherwise fill its pipe and stall the page.
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            let result = loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        let mut bytes = tail.lock().expect("Chrome stderr");
+                        let discard = (bytes.len() + n).saturating_sub(STDERR_LIMIT);
+                        bytes.drain(..discard);
+                        bytes.extend(&buffer[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                }
+            };
+            let _ = done.send(result);
+        });
+        browser
+    }
+
+    fn stderr_tail(&self) -> String {
+        // Chrome helpers may inherit stderr. Never wait indefinitely for EOF.
+        let note = match self.drained.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(())) => String::new(),
+            Ok(Err(error)) => format!(" (read failed: {error})"),
+            Err(error) => format!(" (partial: {error})"),
+        };
+        let mut bytes = self.tail.lock().expect("Chrome stderr");
+        let text = String::from_utf8_lossy(bytes.make_contiguous());
+        format!("Chrome stderr tail{note}\n{text}")
+    }
+}
+
+impl Drop for AudioBrowser {
+    fn drop(&mut self) {
+        // Also reap the browser if serving a fixture panics.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn chrome_failure_reports_only_the_bounded_stderr_tail() {
+    let mut browser = AudioBrowser::start(Command::new("node").args([
+        "-e",
+        "process.stderr.write('old-marker' + 'x'.repeat(524288) + 'startup-failed'); process.exitCode = 17",
+    ]));
+    assert_eq!(
+        browser.child.wait().expect("wait for launcher").code(),
+        Some(17)
+    );
+    let report = browser.stderr_tail();
+    assert!(report.ends_with("startup-failed"));
+    assert!(!report.contains("old-marker"));
+    assert_eq!(report.split_once('\n').expect("tail").1.len(), STDERR_LIMIT);
 }
 
 fn verify_chrome_audioworklet(chrome_bin: &str, worklet_dir: &Path) {
@@ -612,7 +777,7 @@ await fetch('/result/' + encodeURIComponent(document.getElementById('out').textC
     if cfg!(target_os = "macos") {
         browser.env_remove("HOME");
     }
-    let mut chrome = browser
+    browser
         .args([
             "--headless=new",
             "--no-first-run",
@@ -621,47 +786,33 @@ await fetch('/result/' + encodeURIComponent(document.getElementById('out').textC
             "--autoplay-policy=no-user-gesture-required",
         ])
         .arg(format!("--user-data-dir={}", worklet_dir.join("chrome-profile").display()))
-        .arg(format!("http://127.0.0.1:{port}/"))
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("launch headless Chrome");
+        .arg(format!("http://127.0.0.1:{port}/"));
+    let mut chrome = AudioBrowser::start(&mut browser);
 
     // Dumping the DOM can finish before OfflineAudioContext renders. Wait
     // for the page to send its measured result, including explicit failures.
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut connections = AudioConnections::default();
     let result = loop {
-        if let Some(status) = chrome.try_wait().expect("poll Chrome") {
-            panic!("Chrome exited before reporting audio results: {status}");
+        if let Some(status) = chrome.child.try_wait().expect("poll Chrome") {
+            break format!("Chrome exited before reporting audio results: {status}");
         }
         if Instant::now() >= deadline {
             break "timeout".to_owned();
         }
-        let (mut stream, _) = match listener.accept() {
-            Ok(conn) => conn,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+        let (mut stream, path) = match connections.next_request(&listener) {
+            Ok(Some(request)) => request,
+            Ok(None) => {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
             Err(err) => break err.to_string(),
         };
-        // A speculative connection may sit idle while another fetch is pending.
-        stream.set_read_timeout(Some(Duration::from_secs(1))).expect("read timeout");
-        let mut line = String::new();
-        let mut reader = std::io::BufReader::new(&stream).take(16384);
-        if reader.read_line(&mut line).is_err() {
-            continue;
-        }
-        let mut header = String::new();
-        while let Ok(n) = reader.read_line(&mut header) {
-            if n == 0 || header == "\r\n" { break; }
-            header.clear();
-        }
-        let path = line.split_whitespace().nth(1).unwrap_or("");
         if let Some(outcome) = path.strip_prefix("/result/") {
             let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
             break outcome.to_owned();
         }
-        let (file, mime) = match path {
+        let (file, mime) = match path.as_str() {
             "/" => ("index.html", "text/html"),
             "/slime_worklet.mjs" | "/dsp_cartridge.worklet.mjs" => (&path[1..], "text/javascript"),
             "/dsp_cartridge.wasm" => (&path[1..], "application/wasm"),
@@ -675,11 +826,17 @@ await fetch('/result/' + encodeURIComponent(document.getElementById('out').textC
             "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        let _ = stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body));
+        if let Err(err) = stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body)) {
+            break format!("audio fixture {file} failed to send: {err}");
+        }
     };
-    let _ = chrome.kill();
-    chrome.wait().expect("reap Chrome");
-    assert!(result.starts_with("CHROME_AUDIO_OK%3Ablocks%3D"), "Chrome AudioWorklet: {result}");
+    let _ = chrome.child.kill();
+    chrome.child.wait().expect("reap Chrome");
+    assert!(
+        result.starts_with("CHROME_AUDIO_OK%3Ablocks%3D"),
+        "Chrome AudioWorklet ({chrome_bin}): {result}\n{}",
+        chrome.stderr_tail()
+    );
     println!("{}", result.replace("%3A", ":").replace("%3D", "="));
 }
 

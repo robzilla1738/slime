@@ -2,7 +2,149 @@
 use super::{check_graph, LinkedSource, Manifest, PackageGraph, TargetKind};
 use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
 use slime_hir::HirModule;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DiskStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    nlink: u64,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl DiskStamp {
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let stamp = Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            nlink: meta.nlink(),
+            mode: meta.mode(),
+        };
+        // Require sub-second timestamps so rapid same-size edits never alias.
+        (stamp.mtime_nsec != 0 || stamp.ctime_nsec != 0).then_some(stamp)
+    }
+}
+
+#[cfg(unix)]
+struct DiskWatch {
+    root: PathBuf,
+    entry: PathBuf,
+    overlay_is_file: bool,
+    files: Vec<(PathBuf, DiskStamp)>,
+    members: BTreeSet<PathBuf>,
+    aliases: Vec<(PathBuf, PathBuf)>,
+    roots: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl DiskWatch {
+    fn capture(graph: &PackageGraph, entry: &Path) -> Option<Self> {
+        let root = graph.packages.get(&graph.root_name)?.root.clone();
+        let mut files = Vec::new();
+        let mut members = BTreeSet::new();
+        let mut aliases = Vec::new();
+        let mut roots = Vec::with_capacity(graph.packages.len());
+        for pkg in graph.packages.values() {
+            roots.push(pkg.root.clone());
+            let manifest = pkg.root.join("slime.toml");
+            files.push((manifest.clone(), DiskStamp::read(&manifest)?));
+            for alias in &pkg.resolution_aliases {
+                aliases.push((alias.clone(), pkg.root.clone()));
+            }
+            members.insert(pkg.entry_file.clone());
+            if pkg.entry_file != entry {
+                files.push((pkg.entry_file.clone(), DiskStamp::read(&pkg.entry_file)?));
+            }
+            for src in pkg.sources.keys() {
+                members.insert(src.clone());
+                if src != entry {
+                    files.push((src.clone(), DiskStamp::read(src)?));
+                }
+            }
+        }
+        Some(Self {
+            root,
+            entry: entry.to_owned(),
+            overlay_is_file: DiskStamp::read(entry).is_some(),
+            files,
+            members,
+            aliases,
+            roots,
+        })
+    }
+
+    fn matches(&self, path: &Path, target: TargetKind, graph_target: TargetKind) -> bool {
+        if target != graph_target || path != self.entry {
+            return false;
+        }
+        // Reject if a closer manifest appeared between the buffer and package root.
+        let Some(mut dir) = path.parent() else {
+            return false;
+        };
+        while dir != self.root {
+            if dir.join("slime.toml").exists() {
+                return false;
+            }
+            let Some(parent) = dir.parent() else {
+                return false;
+            };
+            dir = parent;
+        }
+        // Accept an edited/saved overlay file only while it remains a regular file
+        // (matching `load_graph`'s non-symlink source checks).
+        if DiskStamp::read(path).is_some() != self.overlay_is_file {
+            return false;
+        }
+        if !self
+            .aliases
+            .iter()
+            .all(|(alias, root)| std::fs::canonicalize(alias).is_ok_and(|p| p == *root))
+        {
+            return false;
+        }
+        if !self
+            .files
+            .iter()
+            .all(|(file, expected)| DiskStamp::read(file) == Some(*expected))
+        {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        let mut ok = true;
+        crate::ResolvedPackage::visit_source_roots(
+            self.roots.iter().map(PathBuf::as_path),
+            |root, result| {
+                match result {
+                    Ok(paths) if std::fs::canonicalize(root).is_ok_and(|p| p == root) => {
+                        for p in paths {
+                            seen.insert(p);
+                        }
+                    }
+                    _ => ok = false,
+                }
+            },
+        );
+        ok && seen == self.members
+    }
+}
 
 /// One immutable, fully checked revision. Edits are always relative to this
 /// revision, never to a partially checked or rejected change.
@@ -15,6 +157,8 @@ struct Clean {
     graph: PackageGraph,
     hir: HirModule,
     file: FileId,
+    #[cfg(unix)]
+    disk: Option<DiskWatch>,
 }
 
 /// Package diagnostics and the source positions for its outline.
@@ -190,6 +334,25 @@ impl BufferSession {
             }
         };
         let path = canonical.as_path();
+        #[cfg(unix)]
+        if self.clean.as_ref().is_some_and(|clean| {
+            clean
+                .disk
+                .as_ref()
+                .is_some_and(|disk| disk.matches(path, target, clean.graph.target))
+        }) {
+            if let Some((edit, diagnostics)) = self.clean.as_ref()?.reuse(text) {
+                let outline = BufferOutline {
+                    edit,
+                    reused: true,
+                    ..self.clean.as_ref()?.outline()
+                };
+                return Some(BufferReport {
+                    diagnostics,
+                    outline: Some(outline),
+                });
+            }
+        }
         let (root, manifest) = match Manifest::for_source(path) {
             Ok(owner) => owner?,
             Err(error) => {
@@ -242,6 +405,8 @@ impl BufferSession {
                     && checked.hir.diagnostics.is_empty() =>
             {
                 let clean = self.clean.insert(Clean {
+                    #[cfg(unix)]
+                    disk: DiskWatch::capture(&graph, path),
                     graph,
                     hir: checked.hir,
                     file: active?,

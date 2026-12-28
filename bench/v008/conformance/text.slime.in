@@ -1,0 +1,24 @@
+fn transfer(take text: String) -> String { text }
+
+@export("scalar")
+pub fn scalar(x: i32) -> i64 {
+    let mut value = String.from("discard🪐")
+    value.clear()
+    value.push_str("PREFIX")
+    let accepted = value.push_scalar(x.to_u32())
+    value.push_str("SUFFIX")
+    let result = transfer(take value)
+    let text = result.as_str()
+    let bytes = text.as_bytes()
+    let mut tag = if accepted { 1i32 } else { 0i32 }
+    if text == "PREFIXSUFFIX" { tag += 2 }
+    if text == "OTHERSUFFIX" { tag += 4 }
+    if text == "PREFIX中SUFFIX" { tag += 8 }
+    let mut score = tag.to_i64() * 256i64 + text.len().to_i64()
+    let inserted = bytes[LEFTusize..bytes.len()-RIGHTusize]
+    for i in 0usize..4usize {
+        score = score * 256i64
+        if i < inserted.len() { score += inserted[i].to_i64() }
+    }
+    score
+}

@@ -44,8 +44,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             binutils build-essential curl gnupg lsb-release \
-            libgtk-3-dev libx11-dev xvfb \
-            libsqlite3-dev pkg-config spirv-tools
+            libgtk-3-dev libx11-dev xvfb at-spi2-core dbus-daemon \
+            sqlite3 libsqlite3-dev pkg-config spirv-tools openssl libssl-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
@@ -75,6 +75,21 @@ jobs:
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Run full CI suite
         run: bash tools/ci.sh
+      - name: Run Dispatch online and from a local file in sandboxed Chrome
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/dispatch-browser.XXXXXX")"
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version
+          npm install --prefix "$work" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          cargo build --release --locked -p slime-cli
+          bash apps/dispatch/server/build.sh
+          bash apps/dispatch/compute/build.sh
+          python3 -B apps/dispatch/replay/reproduce.py --slime target/release/slime --report "$work/incident.json"
+          node apps/dispatch/bundle.mjs "$work/incident.json"
+          NODE_PATH="$work/node_modules" SLIME_TEST_CHROME="$chrome" node apps/dispatch/web/test.cjs --incident
+          target/release/slime build tools/slimefall/resources/typed.slime --lib --target web --release --emit-shaders --emit-glsl-es --out "$work/webgl2"
+          NODE_PATH="$work/node_modules" SLIME_TEST_CHROME="$chrome" node tools/slimefall/resources/webgl2.cjs "$work/webgl2"
       - name: Build the Linux showcase and enforce client budgets
         env:
           SLIME_DIST_OUT: ${{ env.SLIME_SOURCE_CAMPAIGN == 'full' && 'dist/toolchain' || '' }}
@@ -85,6 +100,7 @@ jobs:
           python3 -B tools/dist/check-version.py target/release/slime
           bash tools/dist/package_toolchain.sh --verify-preview > "$log" || { cat "$log"; exit 1; }
           node bench/v06/conformance/verify-preview.mjs "$log"
+          bash bench/v008/qualify.sh "$SLIME_SOURCE_CAMPAIGN"
           node bench/v06/conformance/edition-warnings.mjs target/release/slime
           node tools/build_showcase.mjs
           node --test apps/slime_editor/save.test.mjs apps/slime_editor/diagnostics.test.mjs
@@ -193,6 +209,24 @@ jobs:
           cp target/showcase/sizes.json target/wasm-determinism/
           cp "$tmp/out_a/order_policy.wasm" target/wasm-determinism/order_policy.wasm
           echo "$sha_a" > target/wasm-determinism/order_policy.wasm.sha256
+          python3 -B bench/v008/verify/cold_wasm.py build target/release/slime target/wasm-determinism/cold
+          cmp target/wasm-determinism/order_policy.wasm target/wasm-determinism/cold/order_policy.wasm
+      - name: Check the native Dispatch viewer
+        run: xvfb-run -a dbus-run-session -- sh apps/dispatch/desktop/linux/build.sh --test
+      - name: Preserve short-load evidence even on failure
+        if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: w5-short-linux
+          path: |
+            target/qualification-full.*/order/load.*
+            target/qualification-full.*/order/load.json.imports/*
+            target/qualification-full.*/order/writes.log
+            target/qualification-full.*/order/protocol.log
+            target/qualification-full.*/order/slime_order
+            target/qualification-full.*/shop-*/writes.log
+            target/qualification-full.*/launch-failures/**
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-linux
@@ -221,11 +255,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install LLVM 23 and LLD
+      - name: Install LLVM 23, LLD and OpenSSL 3
         run: |
-          brew install llvm@23 lld
-          echo "/opt/homebrew/opt/llvm@23/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
+          brew install llvm@23 lld openssl@3 pkgconf
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
+          printf '%s\n' "$openssl_bin" /opt/homebrew/opt/llvm@23/bin /opt/homebrew/opt/lld/bin >> "$GITHUB_PATH"
           llvm_version="$(/opt/homebrew/opt/llvm@23/bin/llc --version)"
           lld_version="$(/opt/homebrew/opt/lld/bin/wasm-ld --version)"
           head -n 2 <<< "$llvm_version"
@@ -278,6 +313,11 @@ jobs:
           node tools/build_showcase.mjs
           node --test apps/slime_editor/save.test.mjs apps/slime_editor/diagnostics.test.mjs
           node bench/v06/editor-save.mjs target/release/slime 40 2
+          node apps/slime_editor/build-descriptor.mjs
+          node bench/v008/editor/descriptor.test.mjs target/release/slime
+          node bench/v06/editor-save.mjs target/release/slime 40 2 --handoff > target/editor-handoff.jsonl
+          node bench/v008/editor/verify-save.mjs target/release/slime target/editor-handoff.jsonl --require-handoff
+          node bench/v008/editor/verify-save.test.mjs target/release/slime target/editor-handoff.jsonl
           node bench/v06/editor-buffer.mjs target/release/slime 40 2
           node bench/v06/editor-buffer.mjs target/release/slime 40 2 --combined
           node bench/v06/selection/asset-watch.mjs target/release/slime
@@ -332,14 +372,15 @@ jobs:
           python3 -B tools/dist/check-version.py target/release/slime
           bash tools/dist/package_toolchain.sh --verify-preview > "$log" || { cat "$log"; exit 1; }
           node bench/v06/conformance/verify-preview.mjs "$log"
+          bash bench/v008/qualify.sh "$SLIME_SOURCE_CAMPAIGN"
           node bench/v06/conformance/edition-warnings.mjs target/release/slime
           node --test bench/v06/showcase/race-contract.test.mjs
           target/release/slime test apps/relay/relay.slime
           target/release/slime test apps/slime_editor/highlight.slime
-      - name: Workspace tests (excluding Linux-only X11 test)
+      - name: Workspace tests including native AppKit and web parity
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: cargo test --workspace --no-fail-fast -- --skip v02_asteroids_dual_target_release_and_rule_change
+        run: cargo test --workspace --no-fail-fast
       - name: Check and test slime-wasm and wasm32 lowering
         run: |
           cargo check -p slime-lower --target wasm32-unknown-unknown
@@ -405,9 +446,27 @@ jobs:
           cp target/showcase/sizes.json target/wasm-determinism/
           cp "$tmp/out_a/order_policy.wasm" target/wasm-determinism/order_policy.wasm
           echo "$sha_a" > target/wasm-determinism/order_policy.wasm.sha256
+          python3 -B bench/v008/verify/cold_wasm.py build target/release/slime target/wasm-determinism/cold
+          cmp target/wasm-determinism/order_policy.wasm target/wasm-determinism/cold/order_policy.wasm
       - name: Retain the tested demo pack for release
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
         run: cp target/showcase/Slime-offline-demos.zip dist/
+      - name: Check the native Dispatch viewer
+        run: sh apps/dispatch/desktop/build.sh --test
+      - name: Preserve short-load evidence even on failure
+        if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: w5-short-macos
+          path: |
+            target/qualification-full.*/order/load.*
+            target/qualification-full.*/order/load.json.imports/*
+            target/qualification-full.*/order/writes.log
+            target/qualification-full.*/order/protocol.log
+            target/qualification-full.*/order/slime_order
+            target/qualification-full.*/shop-*/writes.log
+            target/qualification-full.*/launch-failures/**
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-macos
@@ -561,6 +620,8 @@ jobs:
           echo "macOS: $macos_sha"
           test "$linux_sha" = "$macos_sha"
           cmp wasm-linux/order_policy.wasm wasm-macos/order_policy.wasm
+      - name: Compare cold policy, importer and Orbit modules byte for byte
+        run: python3 -B bench/v008/verify/cold_wasm.py compare wasm-linux/cold wasm-macos/cold
       - name: Compare application digests and portable gzip sizes
         run: |
           python3 -B bench/v06/showcase/test_compare.py
@@ -578,6 +639,36 @@ jobs:
         with:
           node-version: 24
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Verify Windows installer with an offline ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fixture = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString("N"))
+          $destination = Join-Path $fixture "install"
+          $payload = Join-Path $fixture "bin"
+          New-Item -ItemType Directory -Path $payload -Force | Out-Null
+          Set-Content "$payload/slime.exe" "fixture"
+          $zip = Join-Path $fixture "slime-0.0.8-windows-x86_64.zip"
+          Compress-Archive -LiteralPath $payload -DestinationPath $zip
+          (Get-FileHash $zip).Hash | Set-Content "$zip.sha256"
+          function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $OutFile) {
+            Copy-Item -LiteralPath (Join-Path $fixture ([IO.Path]::GetFileName($Uri))) -Destination $OutFile
+          }
+          $options = @{InstallDir = $destination; NoPath = $true}
+          try {
+            & ./tools/dist/install.ps1 @options
+            throw "Expected unavailable target diagnostic"
+          } catch {
+            if ($_.Exception.Message -notlike "*no official windows-x86_64*") { throw }
+          }
+          & ./tools/dist/install.ps1 @options -BaseUrl "https://fixture.invalid"
+          try {
+            & ./tools/dist/install.ps1 @options -BaseUrl "https://fixture.invalid"
+            throw "Overwrite was allowed"
+          } catch {
+            if ($_.Exception.Message -notlike "*Refusing to overwrite*") { throw }
+          }
+          if ((Get-Content "$destination/bin/slime.exe") -ne "fixture") { throw "Install changed" }
       - name: Install LLVM
         run: |
           choco install -y llvm

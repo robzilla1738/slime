@@ -1419,12 +1419,46 @@ impl<'a> LinearChecker<'a> {
                 }
             }
         }
+        if let Ty::BuiltinHandle(hk) = base_ty {
+            if hk.is_consuming_method(method) {
+                return (ParamMode::Take, ParamModes::List(Vec::new()));
+            }
+            let recv = if matches!(
+                (*hk, method),
+                (crate::ty::HandleKind::File, "write" | "sync")
+                    | (crate::ty::HandleKind::TcpStream, "read" | "write" | "shutdown_write")
+                    | (crate::ty::HandleKind::DbConn, "begin_tx" | "set_busy_deadline")
+                    | (
+                        crate::ty::HandleKind::DbStmt,
+                        "bind_i64" | "bind_f64" | "bind_text" | "bind_blob" | "bind_null" | "query" | "exec"
+                    )
+                    | (crate::ty::HandleKind::TlsServerCtx, "rotate")
+                    | (crate::ty::HandleKind::TlsStream, "read" | "write" | "shutdown")
+            ) {
+                ParamMode::Mut
+            } else {
+                ParamMode::Read
+            };
+            let arg_modes = match (*hk, method) {
+                (crate::ty::HandleKind::TlsServerCtx, "accept") => {
+                    vec![ParamMode::Take, ParamMode::Read]
+                }
+                (crate::ty::HandleKind::TlsClientCtx, "connect") => {
+                    vec![ParamMode::Take, ParamMode::Read, ParamMode::Read]
+                }
+                _ => Vec::new(),
+            };
+            return (recv, ParamModes::List(arg_modes));
+        }
         // Built-in container mutating/consuming methods.
         if matches!(method, "into_table" | "into_columns") {
             return (ParamMode::Take, ParamModes::List(Vec::new()));
         }
         if matches!(method, "push" | "try_push" | "set" | "set_at" | "insert") {
             return (ParamMode::Mut, ParamModes::AllTake);
+        }
+        if matches!(method, "send" | "try_send_owned" | "send_wait") && matches!(base_ty, Ty::Chan(_)) {
+            return (ParamMode::Read, ParamModes::List(vec![ParamMode::Take]));
         }
         (ParamMode::Read, ParamModes::List(Vec::new()))
     }

@@ -1,0 +1,12 @@
+@export("probe")
+pub fn probe() -> i32 {
+    let mut data = [20i32, 22i32]
+    let window = data.as_slice()
+    let sum = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _ = sum.fetch_add(window[0].to_u64()); return }
+        spawn { let _ = sum.fetch_add(window[1].to_u64()) }
+    }
+    data.fill(0)
+    sum.load().to_i32() + data[0]
+}

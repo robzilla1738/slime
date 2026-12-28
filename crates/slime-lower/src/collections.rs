@@ -727,6 +727,32 @@ impl MirLowerCtx<'_> {
         (etid, tid)
     }
 
+    pub(super) fn clone_buffer(
+        &self,
+        b: &mut BodyCtx,
+        source: Place,
+        id: ElemTypeId,
+        out: LocalId,
+        span: MirSpan,
+    ) {
+        let storage = &self.module.table_types[id.index()];
+        let elem = storage.elem_ty.clone();
+        let key = (elem.clone(), storage.buffer.as_ref().and_then(|layout| layout.narrow_bits));
+        let table_id = self.buffer_types[&key].1;
+        let n = b.value(Type::U32, Rvalue::TableLen { table: source.clone() }, span);
+        b.emit(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::TableNew { table_id, capacity: n.clone() },
+            span,
+        });
+        let view = self.buffer_view(b, source, false, span);
+        let rows = Rows { at: Place::local(out), elem, table_id };
+        b.dense_loop(n, span, |b, i| {
+            let value = self.clone_place(b, Place::local(view).index(i), &rows.elem, span);
+            rows.push(b, value, span);
+        });
+    }
+
     pub(super) fn buffer_view(
         &self,
         b: &mut BodyCtx,
@@ -734,7 +760,8 @@ impl MirLowerCtx<'_> {
         mutable: bool,
         span: MirSpan,
     ) -> LocalId {
-        let Type::Table(id) = self.place_ty(&b.func, &table) else {
+        let (table, ty) = self.storage_place(&b.func, table);
+        let Type::Table(id) = ty else {
             unreachable!("checked buffer")
         };
         let tt = &self.module.table_types[id.index()];
@@ -758,16 +785,13 @@ impl MirLowerCtx<'_> {
         mutable: bool,
         s: MirSpan,
     ) -> Place {
-        let mut place = self.slice_source(b, expr, s);
+        let place = self.slice_source(b, expr, s);
         let eff = self.effective_expr_ty(expr);
         let inner_ty = match eff.as_ref() {
             Some(Ty::View(inner) | Ty::MutView(inner)) => Some(inner.as_ref()),
             other => other,
         };
         if matches!(inner_ty, Some(Ty::VecList(_) | Ty::String)) {
-            if matches!(self.place_ty(&b.func, &place), Type::Ref { .. }) {
-                place = place.deref();
-            }
             Place::local(self.buffer_view(b, place, mutable, s))
         } else {
             place
@@ -1032,7 +1056,7 @@ impl MirLowerCtx<'_> {
     pub(super) fn lower_map_index_place(
         &mut self,
         b: &mut BodyCtx,
-        mut map_place: Place,
+        map_place: Place,
         map_ty: &Ty,
         index: &HirExpr,
         mutable: bool,
@@ -1042,9 +1066,7 @@ impl MirLowerCtx<'_> {
             Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
             other => other,
         };
-        if matches!(self.place_ty(&b.func, &map_place), Type::Ref { .. }) {
-            map_place = map_place.deref();
-        }
+        let (map_place, _) = self.storage_place(&b.func, map_place);
         let text_key = matches!(map_ty, Ty::Map(k, _) if is_text_ty(k));
         let row = self.index_row(map_ty);
         let map = OrderedIndex::new(self, map_place, row, text_key);
@@ -1251,10 +1273,8 @@ impl MirLowerCtx<'_> {
                         other => other,
                     };
                     let text_key = matches!(&map_ty, Ty::Map(k, _) if is_text_ty(k));
-                    let mut map_place = self.materialize_place(b, map_expr, true, s);
-                    if matches!(self.place_ty(&b.func, &map_place), Type::Ref { .. }) {
-                        map_place = map_place.deref();
-                    }
+                    let map_place = self.materialize_place(b, map_expr, true, s);
+                    let (map_place, _) = self.storage_place(&b.func, map_place);
                     let row = self.index_row(&map_ty);
                     let map = OrderedIndex::new(self, map_place, row, text_key);
                     if text_key {
@@ -1362,10 +1382,8 @@ impl MirLowerCtx<'_> {
                 | "swap_remove"
                 | "as_mut_slice"
         );
-        let mut at = self.materialize_place(b, base, is_write, s);
-        if matches!(self.place_ty(&b.func, &at), Type::Ref { .. }) {
-            at = at.deref();
-        }
+        let at = self.materialize_place(b, base, is_write, s);
+        let (at, _) = self.storage_place(&b.func, at);
         let map = if matches!(source, Ty::Map(..) | Ty::Set(_)) {
             let text_key = match &source {
                 Ty::Map(k, _) | Ty::Set(k) => is_text_ty(k),
@@ -1541,9 +1559,11 @@ impl MirLowerCtx<'_> {
                     rows.take_remove(this, b, i, true, s)
                 })
             }
-            "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut" if map.is_none() => {
+            "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut"
+            | "remove" | "swap_remove" if map.is_none() => {
                 let is_mut = matches!(method, "get_mut" | "first_mut" | "last_mut");
-                let by_ref = is_mut || !self.module.is_type_copy(&rows.elem);
+                let remove = matches!(method, "remove" | "swap_remove");
+                let by_ref = is_mut || (!remove && !self.module.is_type_copy(&rows.elem));
                 let payload = if by_ref {
                     Type::Ref {
                         mutable: is_mut,
@@ -1576,7 +1596,7 @@ impl MirLowerCtx<'_> {
                             },
                             s,
                         );
-                        (non_empty, b.word_op(BinOp::CheckedSub, len, word(1), s))
+                        (non_empty, len)
                     }
                     _ => {
                         let i = self.collection_arg(b, &args[0].value, s);
@@ -1595,16 +1615,21 @@ impl MirLowerCtx<'_> {
                             },
                             s,
                         );
-                        let idx = if wide {
-                            emit_cast(b, CastKind::U64ToU32Checked, i, Type::U32, s)
-                        } else {
-                            i
-                        };
-                        (ok, idx)
+                        (ok, i)
                     }
                 };
                 self.maybe_row(b, payload.clone(), present, s, |this, b| {
-                    if by_ref {
+                    // Narrow and subtract only in the in-bounds branch.
+                    let target_idx = if matches!(method, "last" | "last_mut") {
+                        b.word_op(BinOp::CheckedSub, target_idx, word(1), s)
+                    } else if this.operand_ty(&b.func, &target_idx) == Type::U64 {
+                        emit_cast(b, CastKind::U64ToU32Checked, target_idx, Type::U32, s)
+                    } else {
+                        target_idx
+                    };
+                    if remove {
+                        rows.take_remove(this, b, target_idx, method == "swap_remove", s)
+                    } else if by_ref {
                         let view = this.buffer_view(b, rows.at.clone(), is_mut, s);
                         let idx_tmp = b.new_temp(Type::U32, s);
                         b.emit(Statement::Assign {

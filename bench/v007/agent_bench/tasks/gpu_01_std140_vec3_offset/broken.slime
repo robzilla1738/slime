@@ -1,0 +1,4 @@
+@no_alloc
+pub fn vec3_field_offset(prev_end: u32) -> u32 {
+    (prev_end + 3u32) & (~3u32)
+}

@@ -1,0 +1,6 @@
+{
+  "id": "own_06_rollback_conservation",
+  "category": "ownership",
+  "title": "Rollback consumes reservation without restoring stock",
+  "prompt": "Fix `cancel_reservation` so consuming the `@linear` `Res` decrements `reserved` AND adds `qty` back to `stock`."
+}

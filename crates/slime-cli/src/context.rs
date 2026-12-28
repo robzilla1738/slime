@@ -1,5 +1,7 @@
 //! Token-budgeted semantic context slicer (`slime context`).
 
+mod facts;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,7 @@ pub(crate) struct ContextArgs {
     pub path: Option<String>,
     pub tokens: usize,
     pub json: bool,
+    pub compile_target: Option<TargetKind>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +37,8 @@ struct ItemSlice {
     byte_start: usize,
     byte_end: usize,
     signature: String,
+    attributes: Vec<String>,
+    docs: Vec<String>,
     source: String,
 }
 
@@ -52,6 +57,15 @@ pub(crate) struct ContextReport {
     pub callers: Vec<String>,
     pub callees: Vec<String>,
     pub snippet: String,
+    api: Option<slime_lsp::json::JsonValue>,
+}
+
+pub(crate) fn parse_target(raw: &str) -> Result<TargetKind, String> {
+    match raw {
+        "native" => Ok(TargetKind::Native),
+        "web" => Ok(TargetKind::Web),
+        _ => Err("expected compile target native or web".to_owned()),
+    }
 }
 
 impl ContextArgs {
@@ -60,10 +74,18 @@ impl ContextArgs {
         let mut path = None;
         let mut tokens = DEFAULT_TOKEN_BUDGET;
         let mut json = false;
+        let mut compile_target = None;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
                 "--json" => json = true,
+                "--target" => {
+                    if compile_target.is_some() {
+                        return Err("duplicate --target".to_owned());
+                    }
+                    i += 1;
+                    compile_target = Some(parse_target(args.get(i).ok_or("missing --target value")?)?);
+                }
                 "--path" => {
                     i += 1;
                     path = Some(
@@ -96,7 +118,7 @@ impl ContextArgs {
             i += 1;
         }
         let target = target.ok_or_else(|| {
-            "usage: slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]"
+            "usage: slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]"
                 .to_owned()
         })?;
         Ok(Self {
@@ -104,11 +126,12 @@ impl ContextArgs {
             path,
             tokens,
             json,
+            compile_target,
         })
     }
 
     pub(crate) fn run(self) -> Result<i32, String> {
-        let report = gather_context(&self.target, self.path.as_deref(), self.tokens)?;
+        let report = gather_context(&self.target, self.path.as_deref(), self.tokens, self.compile_target)?;
         if self.json {
             println!("{}", render_json(&report));
         } else {
@@ -130,10 +153,18 @@ fn parse_file_line(target: &str) -> Option<(&str, usize)> {
     (line >= 1).then_some((file, line))
 }
 
-fn load_into_db(path: &str) -> Result<(SlimeDb, Vec<FileId>), String> {
+fn load_into_db(path: &str, compile_target: Option<TargetKind>) -> Result<(SlimeDb, Vec<FileId>), String> {
     let mut db = SlimeDb::new();
     let mut fids = Vec::new();
-    if resolve_package_dir(path).is_some_and(|dir| db.load_workspace(&dir, TargetKind::Native).is_ok()) {
+    let target = compile_target.unwrap_or_default();
+    if let Some(dir) = resolve_package_dir(path) {
+        if let Err(errors) = db.load_workspace(&dir, target) {
+            if compile_target.is_some() {
+                let reasons = errors.iter().map(|d| d.message.as_str()).collect::<Vec<_>>();
+                return Err(format!("could not load {} graph for {path}: {}", target.as_str(), reasons.join(", ")));
+            }
+            db = SlimeDb::new();
+        }
         if let Some(ws) = db.workspace() {
             for pkg in ws.packages.values() {
                 let key = pkg
@@ -147,6 +178,9 @@ fn load_into_db(path: &str) -> Result<(SlimeDb, Vec<FileId>), String> {
                 }
             }
         }
+        if compile_target.is_some() && fids.is_empty() {
+            return Err(format!("no loaded sources for {} target", target.as_str()));
+        }
         if !fids.is_empty() {
             return Ok((db, fids));
         }
@@ -156,7 +190,7 @@ fn load_into_db(path: &str) -> Result<(SlimeDb, Vec<FileId>), String> {
         let label = file.display().to_string();
         let src = read_source(&label)?;
         let edition = slime_pkg::Manifest::source_edition(&file)?;
-        let rep = db.set_file_with_edition(label, &src, TargetKind::Native, edition);
+        let rep = db.set_file_with_edition(label, &src, target, edition);
         fids.push(rep.file);
     }
     Ok((db, fids))
@@ -203,6 +237,18 @@ fn collect_item(
         .trim()
         .to_owned();
 
+    // Slice the parsed body boundary. Braces in uses clauses, attributes
+    // and generic constraints are part of the signature.
+    let sig = if let ItemKind::Fn(f) = &item.kind {
+        let start = item.attrs.last().map_or(byte_start, |a| sf.clamp_offset(a.span.end));
+        let end = f.body.as_ref().map_or(byte_end, |b| sf.clamp_offset(b.span.start));
+        sf.source().get(start..end).unwrap_or_default().trim().to_owned()
+    } else {
+        sig
+    };
+    let attributes = item.attrs.iter().map(|a| {
+        sf.source()[sf.clamp_offset(a.span.start)..sf.clamp_offset(a.span.end)].to_owned()
+    }).collect();
     let (name, key) = match &item.kind {
         ItemKind::Fn(f) => {
             let n = if let Some(o) = owner {
@@ -246,6 +292,8 @@ fn collect_item(
         byte_start,
         byte_end,
         signature: sig,
+        attributes,
+        docs: item.docs.clone(),
         source: full,
     });
 }
@@ -374,6 +422,7 @@ pub(crate) fn gather_context(
     target: &str,
     path_opt: Option<&str>,
     token_budget: usize,
+    compile_target: Option<TargetKind>,
 ) -> Result<ContextReport, String> {
     let file_line = parse_file_line(target);
     let load_path = if let Some(p) = path_opt {
@@ -393,13 +442,15 @@ pub(crate) fn gather_context(
         ".".to_owned()
     };
 
-    let (db, fids) = load_into_db(&load_path)?;
+    let (db, fids) = load_into_db(&load_path, compile_target)?;
     let items = collect_items(&db, &fids);
     if items.is_empty() {
         return Err(format!("no Slime declarations found under `{load_path}`"));
     }
 
-    let chosen = if let Some((req_file, line)) = file_line {
+    let chosen = if compile_target.is_some() {
+        facts::choose(&items, &db, target.trim(), file_line, &load_path)?
+    } else if let Some((req_file, line)) = file_line {
         let req_canon = PathBuf::from(req_file)
             .canonicalize()
             .ok();
@@ -428,11 +479,17 @@ pub(crate) fn gather_context(
             .ok_or_else(|| format!("symbol `{q}` not found under `{load_path}`"))?
     };
 
-    let by_key: BTreeMap<&str, &ItemSlice> = items.iter().map(|it| (it.key.as_str(), it)).collect();
+    let by_key: BTreeMap<&str, &ItemSlice> = items.iter().filter(|it| compile_target.is_none() || it.file == chosen.file).map(|it| (it.key.as_str(), it)).collect();
 
     // (a) Active diagnostics overlapping the chosen item (+ safe fixes).
-    let mut diags = db.diagnostics(chosen.file);
-    diags.extend(db.cross_pkg_diagnostics_for_file(chosen.file));
+    let linked = compile_target.and_then(|_| db.linked_entry(chosen.file));
+    let diags = if let Some(entry) = &linked {
+        entry.diagnostics.clone()
+    } else {
+        let mut diags = db.diagnostics(chosen.file);
+        diags.extend(db.cross_pkg_diagnostics_for_file(chosen.file));
+        diags
+    };
     let active: Vec<_> = diags
         .iter()
         .filter(|d| {
@@ -488,8 +545,9 @@ pub(crate) fn gather_context(
         }
     }
 
-    // Also find cross-file callers matching `chosen.key`.
-    for &fid in &fids {
+    // Schema 1 also offers cross-file name matches. Those cannot establish
+    // identity when multiple packages provide a same-named declaration.
+    for &fid in fids.iter().filter(|_| compile_target.is_none()) {
         if fid == chosen.file {
             continue;
         }
@@ -528,6 +586,19 @@ pub(crate) fn gather_context(
         remaining -= cost;
         kept_diags.push(line);
     }
+    // Never truncate a signature or an authored example into a different
+    // program. An explicit null indicates that the whole record did not fit.
+    let api = compile_target.map(|kind| {
+        let facts = facts::describe(&db, &fids, chosen, &items, kind, linked.as_ref());
+        let cost = estimate_tokens(&facts.to_json_string()) + 1;
+        if cost <= remaining {
+            remaining -= cost;
+            facts
+        } else {
+            truncated = true;
+            slime_lsp::json::JsonValue::Null
+        }
+    });
     let definition = truncate_to_tokens(&chosen.source, remaining);
     truncated |= definition.len() < chosen.source.len();
     remaining -= estimate_tokens(&definition);
@@ -571,7 +642,9 @@ pub(crate) fn gather_context(
     }
 
     let snip_tokens = estimate_tokens(&snippet) + 2;
-    let kept_snippet = if used + snip_tokens <= token_budget {
+    let kept_snippet = if compile_target.is_some() {
+        String::new()
+    } else if used + snip_tokens <= token_budget {
         used += snip_tokens;
         snippet
     } else {
@@ -593,6 +666,7 @@ pub(crate) fn gather_context(
         callers: kept_callers,
         callees: kept_callees,
         snippet: kept_snippet,
+        api,
     })
 }
 
@@ -607,6 +681,9 @@ pub(crate) fn render_human(r: &ContextReport) -> String {
         if r.truncated { ", truncated" } else { "" },
         r.definition
     );
+    if let Some(api) = &r.api {
+        out.push_str(&facts::render(api));
+    }
     if !r.diagnostics.is_empty() {
         out.push_str("\nDiagnostics:\n");
         for (index, d) in r.diagnostics.iter().enumerate() {
@@ -650,8 +727,10 @@ pub(crate) fn render_json(r: &ContextReport) -> String {
             .collect::<Vec<_>>()
             .join(",")
     };
+    let schema = if r.api.is_some() { 2 } else { 1 };
+    let api = r.api.as_ref().map(|v| format!(r#","api":{}"#, v.to_json_string())).unwrap_or_default();
     format!(
-        r#"{{"schema_version":1,"target":"{}","file":"{}","line":{},"token_budget":{},"estimated_tokens":{},"truncated":{},"definition":"{}","diagnostics":[{}],"diagnostic_sites":[{}],"referenced_types":[{}],"callers":[{}],"callees":[{}],"snippet":"{}"}}"#,
+        r#"{{"schema_version":{schema},"target":"{}","file":"{}","line":{},"token_budget":{},"estimated_tokens":{},"truncated":{},"definition":"{}","diagnostics":[{}],"diagnostic_sites":[{}],"referenced_types":[{}],"callers":[{}],"callees":[{}],"snippet":"{}"{api}}}"#,
         json_escape(&r.target),
         json_escape(&r.file),
         r.line,

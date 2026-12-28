@@ -1,0 +1,5 @@
+test "verify_gpu_05" {
+    assert uniform_struct_size(4u32, true) == 80u32
+    assert uniform_struct_size(4u32, false) == 64u32
+    assert uniform_struct_size(0u32, true) == 16u32
+}

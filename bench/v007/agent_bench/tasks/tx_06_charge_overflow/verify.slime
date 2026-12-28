@@ -1,0 +1,5 @@
+test "verify_tx_06" {
+    assert checked_charge(3u32, 1500u64, 0u64) == Some(4500u64)
+    assert checked_charge(2u32, 10u64, 18446744073709551600u64) == None
+    assert checked_charge(1u32, 0u64, 18446744073709551615u64) == Some(0u64)
+}

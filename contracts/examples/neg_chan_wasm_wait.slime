@@ -1,0 +1,8 @@
+@export("wait_once")
+pub fn wait_once() -> i32 {
+    let ch: Chan<i32> = Chan.bounded(1usize)
+    match ch.recv_wait(0u64) {
+        RecvWaitResult.Item(v) => v,
+        _ => 0i32,
+    }
+}

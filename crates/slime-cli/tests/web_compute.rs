@@ -14,6 +14,13 @@ fn success(command: &mut Command) {
 }
 
 #[test]
+fn chrome_result_handles_launch_failures() {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/chrome-result.test.mjs");
+    success(Command::new("node").arg("--test").arg(tests));
+}
+
+#[test]
 fn compute_loader_is_opt_in_and_preserves_library_exports() {
     let dir = std::env::temp_dir().join(format!("slime-compute-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("compute test directory");
@@ -107,6 +114,16 @@ pub fn scale(x: f32, y: f32) -> f32 { x * y }
     let declarations = fs::read_to_string(dir.join("maps.compute.d.mts")).expect("declarations");
     assert!(declarations.contains("\"adjust\"") && declarations.contains("\"scale\""));
     assert!(declarations.contains("runStepsGPU"));
+    if std::env::var_os("SLIME_TEST_CHROME").is_some() {
+        success(Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&dir)
+            .args(["build", "maps.slime", "--lib", "--target", "web", "--release",
+                "--emit-compute", "--simd128", "--out", "vector"]));
+    }
+    fs::write(dir.join("workers.mjs"), include_str!("web_workers.mjs")).expect("worker tests");
+    success(Command::new("node").current_dir(&dir).arg("workers.mjs"));
+    fs::write(dir.join("chrome-result.mjs"), include_str!("../../../tools/chrome-result.mjs"))
+        .expect("write browser launcher");
     fs::write(dir.join("check.mjs"), include_str!("web_compute.mjs")).expect("write JS test");
     success(Command::new("node").current_dir(&dir).arg("check.mjs"));
 }
@@ -119,4 +136,30 @@ fn reject_non_web_compute() {
         .expect("invoke build");
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--lib --target web"));
+}
+
+#[test]
+fn explicit_simd_runs_vector_body_and_scalar_tail() {
+    let dir = std::env::temp_dir().join(format!("slime-vector-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("SIMD test directory");
+    fs::write(
+        dir.join("pair.slime"),
+        r#"
+@cpu_gpu fn plus(x:f32, y:f32) -> f32 { x+y }
+@cpu_gpu fn minus(x:f32, y:f32) -> f32 { x-y }
+@cpu_gpu fn times(x:f32, y:f32) -> f32 { x*y }
+@cpu_gpu fn quotient(x:f32, y:f32) -> f32 { x/y }
+@cpu_gpu fn gain(x:f32, @uniform y:f32) -> f32 { x*y }
+@cpu_gpu fn chain(x:f32, y:f32) -> f32 { x*y+x }
+"#,
+    )
+    .expect("write SIMD source");
+    for (flag, folder) in [("--simd128", "vector"), ("--no-simd128", "ordinary")] {
+        success(Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&dir)
+            .args(["build", "pair.slime", "--lib", "--target", "web", "--release",
+                "--emit-compute", flag, "--out", folder]));
+    }
+    fs::write(dir.join("simd.mjs"), include_str!("web_simd.mjs")).expect("write SIMD runner");
+    success(Command::new("node").current_dir(&dir).arg("simd.mjs"));
 }

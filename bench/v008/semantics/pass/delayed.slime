@@ -1,0 +1,31 @@
+@export("probe")
+pub fn probe() -> i32 {
+    let ch: Chan<u64> = Chan.rendezvous()
+    let ready = AtomicU64.new(0u64)
+    let value = AtomicU64.new(0u64)
+    tasks {
+        spawn {
+            match ch.recv_state() {
+                RecvState.Empty => (),
+                _ => { assert false },
+            }
+            let _ = ready.fetch_add(1u64)
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(v) => { let _ = value.fetch_add(v) },
+                _ => { assert false },
+            }
+        }
+        spawn {
+            while ready.load() == 0u64 {}
+            match ch.send_wait(13u64, 18446744073709551615u64) {
+                SendWaitResult.Ok => (),
+                _ => { assert false },
+            }
+            ch.close()
+        }
+    }
+    match ch.recv_state() {
+        RecvState.Closed => value.load().to_i32(),
+        _ => -1i32,
+    }
+}

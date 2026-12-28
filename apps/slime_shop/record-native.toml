@@ -1,0 +1,14 @@
+# Only for the synthetic native Shop trials. Includes all requests and
+# shared SQLite state. Keep the output private. Portable runs use record.toml.
+[record]
+mode = "all"
+
+[limits]
+# Native frames include startup, SQL reads and individual transaction events.
+# The overhead trial records 20 exchanges in one process.
+max_ring_events = 320
+max_bytes = 262144
+max_retained = 8
+
+[redaction]
+deny_fields = ["authorization", "cookie", "set-cookie", "password", "api_key", "token", "card_number", "cvv", "internal_note"]

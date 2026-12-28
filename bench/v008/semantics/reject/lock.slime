@@ -1,0 +1,5 @@
+fn allocating() -> i64 { String.from("hello").len().to_i64() }
+@no_alloc
+pub fn process(lk: Lock<i32>) -> i64 {
+    lk.with(|mut v| { allocating() })
+}

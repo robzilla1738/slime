@@ -1,0 +1,87 @@
+{
+  "scope": "Local compiler, services, recording, growth, saturation, F100 and Dispatch resources",
+  "inputs": {
+    "revision": "3f28d5127c9bc4d80e8d82bfb2f20784f8a18d37",
+    "compiler": "8c3bef66678db3540bf9195e4e77e2ed3e386d43510fd7a44eefb5ceda8a56f8",
+    "host": "Linux-6.18.64-x86_64-with-glibc2.41"
+  },
+  "checks": {
+    "qualification": {
+      "status": "missing"
+    },
+    "recording": {
+      "status": "fail",
+      "matrix": "e7e3f7bf6ff3847d9cd67630be953c4e07500d9d51f82f230220c49f6e40cc4b",
+      "calibration": {
+        "null_passes": 0,
+        "slowdown_failures": 20,
+        "passed": false
+      },
+      "w5_binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "misses": [
+        [
+          "w5",
+          1
+        ],
+        [
+          "w5",
+          4
+        ],
+        [
+          "w5",
+          16
+        ],
+        [
+          "w5",
+          32
+        ],
+        [
+          "shop",
+          1
+        ],
+        [
+          "shop",
+          4
+        ],
+        [
+          "shop",
+          16
+        ],
+        [
+          "shop",
+          32
+        ]
+      ]
+    },
+    "growth": {
+      "status": "pass",
+      "report": "5b3cbdb64a7b2dbb8a80fd68a47f530305947cd11499cfb03eb75c2e7122af9d",
+      "w5_binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "latency_ratio": 0.7307895003294841,
+      "saturated_rps_ratio": 0.9433229924446513
+    },
+    "editor": {
+      "status": "pass",
+      "within": {
+        "test": true,
+        "save": true
+      },
+      "files": {
+        "watch.jsonl": "15ab676bb151904e80794c4c8c5a2a2bdd24c133a04f799e9428d4d870955778",
+        "saves.jsonl": "9e799e8f90df77954b8742cf3ccac7a4773a05dc1e51029daaa252663267bc62"
+      }
+    },
+    "resources": {
+      "status": "pass",
+      "report": "ea5ed53477b2cb3a008018bbb9a0a6d65f81842d738968b6ccb6d99c3b53432a",
+      "failures": []
+    }
+  },
+  "release_authorized": false
+}

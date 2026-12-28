@@ -1,6 +1,5 @@
 //! Ordered, projection-scoped comparison of two independently compiled VM sessions.
-use crate::commands::{compile_verified_mir, parse_typed_arg, read_source, resolve_package_dir};
-use slime_diagnostics::SourceMap;
+use crate::commands::{module_stem, parse_typed_arg, read_source, resolve_package_dir};
 use slime_lower::BuildProfile;
 use slime_lsp::json::JsonValue as Json;
 use slime_mir::{Module, Type};
@@ -76,6 +75,7 @@ struct Step<'a> {
 
 #[derive(Clone)]
 struct Case<'a> {
+    target: TargetKind,
     name: &'a str,
     init: Option<&'a str>,
     watch: &'a [&'a str],
@@ -96,14 +96,22 @@ impl<'a> Case<'a> {
         if !identifier(name) {
             return Err("invalid case name".into());
         }
+        // Select dependencies and pointer width before resolving either side.
+        // Older cases without the directive keep native semantics.
+        let (target, directives) = match rows.get(1).map(Vec::as_slice) {
+            Some(["target", "web"]) => (TargetKind::Web, &rows[2..]),
+            Some(["target", "native"]) => (TargetKind::Native, &rows[2..]),
+            _ => (TargetKind::Native, &rows[1..]),
+        };
         let mut case = Self {
+            target,
             name,
             init: None,
             watch: &[],
             steps: vec![],
             accepted: BTreeMap::new(),
         };
-        for line in &rows[1..] {
+        for line in directives {
             match line.as_slice() {
                 ["init", function]
                     if case.init.is_none() && case.steps.is_empty() && identifier(function) =>
@@ -161,6 +169,9 @@ impl<'a> Case<'a> {
 
     fn prefix(&self, count: usize) -> String {
         let mut text = format!("case v1 {}\n", self.name);
+        if self.target == TargetKind::Web {
+            text.push_str("target web\n");
+        }
         if let Some(init) = self.init {
             text.push_str(&format!("init {init}\n"));
         }
@@ -182,20 +193,23 @@ impl<'a> Case<'a> {
     }
 }
 
+mod consumers;
+mod impact;
+mod shaders;
 mod regression;
 use crate::program_inputs::Source;
 
-fn load(path: &str) -> Result<(Module, String, Source), String> {
+fn load(path: &str, target: TargetKind, context: &mut consumers::Context) -> Result<(Module, String, Source), String> {
     if let Some(dir) = resolve_package_dir(path) {
         let pkg = compile_package_with_sources(
             &dir,
             &CompilePkgOptions {
-                target: TargetKind::Native,
+                target,
                 profile: BuildProfile::Dev,
                 locked: false,
                 offline: true,
             },
-            &mut SourceMap::new(),
+            &mut context.files,
         )
         .map_err(|errors| {
             errors
@@ -204,6 +218,8 @@ fn load(path: &str) -> Result<(Module, String, Source), String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
+        context.bind(&pkg);
+        context.gpu = pkg.gpu;
         let hash = blake3::hash(&crate::program_inputs::identity(
             &pkg.mir,
             pkg.lockfile.to_toml().as_bytes(),
@@ -211,9 +227,23 @@ fn load(path: &str) -> Result<(Module, String, Source), String> {
         Ok((pkg.mir, hash.to_string(), Source::Package(pkg.graph)))
     } else {
         let text = read_source(path)?;
-        let mir = compile_verified_mir(path, &text)?;
+        let edition = slime_pkg::Manifest::source_edition(std::path::Path::new(path))?;
+        let render = |errors: Vec<slime_diagnostics::Diagnostic>| {
+            crate::commands::render_diags(path, &text, &errors, false)
+        };
+        let (hir, check) = slime_lower::compile_source_for_target_with_edition(
+            &text, target.pointer_width(), edition,
+        ).map_err(render)?;
+        let name = module_stem(path);
+        let mut mir = slime_lower::lower_to_mir_with_profile(&name, &hir, &check, BuildProfile::Dev)
+            .map_err(render)?;
+        slime_lower::verify_mir(&mut mir).map_err(render)?;
+        if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
+            context.gpu = Some(slime_lower::lower_to_gpu(&name, &hir, &check).map_err(render)?);
+        }
+        context.files.add_file("input.slime", text.clone());
         let hash = blake3::hash(&crate::program_inputs::identity(&mir, text.as_bytes()));
-        Ok((mir, hash.to_string(), Source::File(path.to_owned(), text)))
+        Ok((mir, hash.to_string(), Source::File(path.to_owned(), text, target)))
     }
 }
 
@@ -559,8 +589,10 @@ impl DiffArgs {
             .map(|l| l.split_whitespace().collect())
             .collect::<Vec<_>>();
         let case = Case::parse(&rows)?;
-        let (base, base_hash, original) = load(&self.base)?;
-        let (candidate, candidate_hash, proposed) = load(&self.candidate)?;
+        let mut original_files = consumers::Context::default();
+        let mut proposed_files = consumers::Context::default();
+        let (base, base_hash, original) = load(&self.base, case.target, &mut original_files)?;
+        let (candidate, candidate_hash, proposed) = load(&self.candidate, case.target, &mut proposed_files)?;
         let mut report = Report::default();
         report.missing = report.compare(&case, &base, &candidate).err();
         let (verdict, code) = report.verdict();
@@ -618,6 +650,11 @@ impl DiffArgs {
             ("case", text(case.name)),
             ("verdict", text(verdict)),
             ("backend", text("vm")),
+            ("target", text(case.target.as_str())),
+            (
+                "impact",
+                impact::report(&base, &candidate, &original_files, &proposed_files, &case),
+            ),
             ("baseline_blake3", text(&base_hash)),
             ("candidate_blake3", text(&candidate_hash)),
             (
@@ -664,6 +701,9 @@ impl DiffArgs {
             case.steps.len(),
             report.differences
         )];
+        if case.target == TargetKind::Web {
+            lines.push("web target graph evaluated in the VM".into());
+        }
         for (label, observation) in [("first", &report.first), ("review", &report.review)] {
             if let Some(o) = observation {
                 if label == "review" && report.first.as_ref() == Some(o) {
@@ -676,6 +716,35 @@ impl DiffArgs {
                     field("projection"),
                     field("before"),
                     field("after")
+                ));
+            }
+        }
+        if let Some(assets) = result
+            .get("impact")
+            .and_then(|i| i.get("inputs_after"))
+            .and_then(|i| i.get("embedded"))
+            .and_then(Json::as_array)
+        {
+            let changed = assets.iter()
+                .filter(|row| row.get("comparison").and_then(Json::as_str) == Some("changed"))
+                .count();
+            if changed > 0 {
+                lines.push(format!("Changed embedded inputs  {changed}"));
+            }
+        }
+        if let Some(roots) = result
+            .get("impact")
+            .and_then(|i| i.get("allocations"))
+            .and_then(Json::as_array)
+        {
+            lines.extend(roots.iter().filter_map(impact::allocation_change));
+        }
+        if let Some(side) = result.get("impact").and_then(|impact| impact.get("abi_consumers")).and_then(|abi| abi.get("after")) {
+            if let Some(calls) = side.get("direct_calls").and_then(Json::as_array) {
+                let users = side.get("changed_layout_users").and_then(Json::as_array).map_or(0, <[_]>::len);
+                lines.push(format!(
+                    "Candidate package graph  {} cross-package call sites  {users} changed record uses  external consumers unknown",
+                    calls.len()
                 ));
             }
         }

@@ -1,0 +1,5 @@
+fn f(mut s: String) -> bool {
+    let text = s.as_str()
+    s.clear()
+    text == "green"
+}

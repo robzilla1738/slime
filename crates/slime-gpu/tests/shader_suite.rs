@@ -1627,3 +1627,113 @@ fn validator_enforces_fragment_only_ops_duplicate_entries_and_handle_positions()
     });
     assert!(validate_gpu_module(&bad_local, &BackendLimits::default()).is_err());
 }
+
+#[test]
+fn structured_uniform_layout_pack_unpack_and_mat2_ranges() {
+    let mut m = GpuModule::new("uniform_pack_test");
+    let inner = m.add_struct(GpuStructDef {
+        name: "Tail".into(),
+        is_copy: true,
+        fields: vec![GpuStructField {
+            name: "s".into(),
+            ty: GpuType::f32(),
+            binding: None,
+        }],
+    });
+    let params = m.add_struct(GpuStructDef {
+        name: "Params".into(),
+        is_copy: true,
+        fields: vec![
+            GpuStructField {
+                name: "values".into(),
+                ty: GpuType::array(GpuType::f32(), 4),
+                binding: None,
+            },
+            GpuStructField {
+                name: "axis".into(),
+                ty: GpuType::vec3(),
+                binding: None,
+            },
+            GpuStructField {
+                name: "xform".into(),
+                ty: GpuType::mat2(),
+                binding: None,
+            },
+            GpuStructField {
+                name: "tail".into(),
+                ty: GpuType::Struct(inner),
+                binding: None,
+            },
+        ],
+    });
+    let u = m.add_global(GpuGlobalVar {
+        name: "u".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::Uniform,
+        ty: GpuType::Struct(params),
+        source_table: None,
+        source_column: None,
+    });
+    let out = m.add_global(GpuGlobalVar {
+        name: "out_buf".into(),
+        group: 0,
+        binding: 1,
+        space: GpuAddressSpace::StorageReadWrite,
+        ty: GpuType::runtime_array(GpuType::f32()),
+        source_table: None,
+        source_column: None,
+    });
+    m.add_function(GpuFunction {
+        name: "main_cs".into(),
+        params: vec![GpuParam {
+            mutable: false,
+            name: "gid".into(),
+            ty: GpuType::vec3u(),
+            binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+        }],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([1, 1, 1]),
+        body: vec![GpuStmt::Assign {
+            target: GpuPlace::global(out).index(GpuExpr::Swizzle {
+                base: Box::new(GpuExpr::Param(0)),
+                components: vec![0],
+            }),
+            value: GpuExpr::Binary {
+                op: GpuBinaryOp::Add,
+                lhs: Box::new(GpuExpr::Index {
+                    base: Box::new(GpuExpr::Field {
+                        base: Box::new(GpuExpr::Global(u)),
+                        index: 0,
+                    }),
+                    index: Box::new(GpuExpr::Literal(GpuLiteral::U32(3))),
+                }),
+                rhs: Box::new(GpuExpr::Field {
+                    base: Box::new(GpuExpr::Field {
+                        base: Box::new(GpuExpr::Global(u)),
+                        index: 3,
+                    }),
+                    index: 0,
+                }),
+            },
+        }],
+    });
+    let bundle = compile_gpu_module(&m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("structured uniform compile");
+    let layout = bundle.buffer_layout(0, 0).expect("canonical layout");
+    assert_eq!(layout.byte_size, 128);
+    assert_eq!(layout.align, 16);
+    assert_eq!(layout.packed_size, 48);
+    // values: 0,16,32,48; axis: 64..76; mat2 cols: 80..88, 96..104; tail.s: 112..116
+    assert_eq!(
+        layout.live_ranges,
+        [0..4, 16..20, 32..36, 48..52, 64..76, 80..88, 96..104, 112..116]
+    );
+    assert_eq!(bundle.element_ranges(0, 0).expect("first element ranges"), layout.live_ranges);
+    let packed: Vec<u8> = (1u32..=12).flat_map(|v| (v as f32).to_ne_bytes()).collect();
+    let gpu = layout.pack(&packed).expect("pack fixture");
+    assert_eq!(gpu.len(), 128);
+    assert_eq!(layout.unpack(&gpu).expect("unpack GPU layout"), packed);
+    assert_eq!(bundle.shaders.spirv_words[0], 0x0723_0203);
+}

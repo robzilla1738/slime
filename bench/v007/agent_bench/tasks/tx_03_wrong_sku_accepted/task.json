@@ -1,0 +1,6 @@
+{
+  "id": "tx_03_wrong_sku_accepted",
+  "category": "transaction",
+  "title": "Unknown SKU accepted by checkout guard",
+  "prompt": "Reject any SKU other than `101u32` with status 409 before checking stock."
+}

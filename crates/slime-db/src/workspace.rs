@@ -93,6 +93,14 @@ pub struct LoadedPackage {
     pub cross_diagnostics: Vec<Diagnostic>,
 }
 
+impl LoadedPackage {
+    /// Digest of the manifest and all source files at workspace load time.
+    /// Include live overlay contents separately in any cache key.
+    pub fn snapshot_digest(&self) -> &str {
+        &self.snapshot.sha256
+    }
+}
+
 /// Multi-package workspace graph stored inside [`SlimeDb`].
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceState {
@@ -267,14 +275,13 @@ impl SlimeDb {
         text: impl Into<String>,
     ) -> PackageUpdateReport {
         let key = canonical_path_string(path);
-        let text = text.into();
         let target = self.workspace.as_ref().map(|ws| ws.target).unwrap_or_default();
         let package = self.workspace.as_ref().and_then(|ws| {
             let name = ws.path_to_pkg.get(&key)?;
             Some((name.clone(), ws.packages[name].snapshot.edition()))
         });
         let edition = package.as_ref().map(|(_, edition)| *edition).unwrap_or_default();
-        let file_report = self.set_file_with_edition(key.clone(), &text, target, edition);
+        let file_report = self.set_file_with_edition(key.clone(), text, target, edition);
         let fid = file_report.file;
 
         let Some((pkg_name, _)) = package else {
@@ -291,18 +298,12 @@ impl SlimeDb {
             };
         };
 
-        // Fast path: trivia-only or pure private-body edit on an already-clean
-        // package cannot alter `public_items`, `private_items`, `imports`, or
-        // public projections — skip redundant `slime-pkg` re-parsing and
-        // `compute_package_projections`!
-        let (prev_clean, pkg_deps, cached_imports) = match self
-            .workspace
-            .as_ref()
-            .and_then(|w| w.packages.get(&pkg_name))
-        {
-            Some(p) => (p.cross_diagnostics.is_empty(), p.deps.clone(), p.imports.clone()),
-            None => (false, BTreeMap::new(), Vec::new()),
-        };
+        // Borrow the package tables throughout analysis. Private edits and
+        // trivia need neither an owned import graph nor a second source copy.
+        let pkg = &self.workspace.as_ref().expect("tracked workspace").packages[&pkg_name];
+        let prev_clean = pkg.cross_diagnostics.is_empty();
+        let pkg_deps = &pkg.deps;
+        let cached_imports = &pkg.imports;
         let file_clean_for_skip = self.diagnostics(fid).is_empty()
             || (!file_report.check_skipped
                 && self
@@ -318,10 +319,7 @@ impl SlimeDb {
             && file_clean_for_skip
             && (file_report.check_skipped
                 || file_report.changed_bodies.iter().all(|k| {
-                    self.workspace
-                        .as_ref()
-                        .and_then(|w| w.packages.get(&pkg_name))
-                        .is_some_and(|p| !p.public_items.contains(k.strip_prefix("fn:").unwrap_or(k)))
+                    !pkg.public_items.contains(k.strip_prefix("fn:").unwrap_or(k))
                 }));
         if can_skip_pkg_resolve {
             let new_body_hash = self.file_combined_hash(fid).unwrap_or(DefHash(0));
@@ -331,7 +329,7 @@ impl SlimeDb {
                 .then(|| self.last_reparse_items(fid))
                 .flatten();
             let updated_items = if let Some((start, end)) = incremental_item_range {
-                self.collect_item_range_dep_projections(fid, &pkg_deps, &cached_imports, start..end)
+                self.collect_item_range_dep_projections(fid, pkg_deps, cached_imports, start..end)
             } else {
                 None
             };
@@ -339,7 +337,7 @@ impl SlimeDb {
                 && !cached_imports.is_empty()
                 && updated_items.is_none()
             {
-                Some(self.collect_dep_projections(fid, &pkg_deps, &cached_imports))
+                Some(self.collect_dep_projections(fid, pkg_deps, cached_imports))
             } else {
                 None
             };
@@ -440,20 +438,19 @@ impl SlimeDb {
             });
         let OverlayBindings { public_items, private_items, imports, diagnostics } =
             if can_skip_resolve_bindings {
-                let pkg = &self.workspace.as_ref().expect("tracked").packages[&pkg_name];
                 OverlayBindings {
                     public_items: pkg.public_items.clone(),
                     private_items: pkg.private_items.clone(),
-                    imports: cached_imports,
+                    imports: cached_imports.clone(),
                     diagnostics: Vec::new(),
                 }
             } else {
-                self.resolve_bindings(&pkg_name, fid, &text)
+                self.resolve_bindings(&pkg_name, fid, self.source(fid).expect("updated overlay"))
             };
         let (new_pub_hash, new_projections, new_exposed_types, new_body_hash) =
             self.compute_pkg_hashes(target, fid, &public_items);
         let (used_dep_projections, base_dep_projections, item_dep_projections, glob_imports) =
-            self.collect_dep_projections(fid, &pkg_deps, &imports);
+            self.collect_dep_projections(fid, pkg_deps, &imports);
 
         let single_file_pkg = self
             .syntax_ast(fid)
@@ -575,6 +572,22 @@ impl SlimeDb {
     /// Returns the loaded [`WorkspaceState`], if any.
     pub fn workspace(&self) -> Option<&WorkspaceState> {
         self.workspace.as_ref()
+    }
+
+    /// File-local analysis cannot type imported functions. Run the same
+    /// resolver as a package build, using live entry texts for all packages.
+    pub fn linked_entry(&self, file: FileId) -> Option<slime_pkg::LinkedEntry> {
+        let ws = self.workspace()?;
+        let name = ws.path_to_pkg.get(self.file_path(file)?)?;
+        let package = ws.packages.get(name)?;
+        if package.single_file_pkg && package.deps.is_empty() && self.check_result(file)?.embed_requests.is_empty() {
+            return None;
+        }
+        slime_pkg::check_linked_entry(name, file, ws.target, |dep| {
+            let pkg = ws.packages.get(dep)?;
+            let id = self.file_id(&canonical_path_string(&pkg.entry_file))?;
+            Some((&pkg.snapshot, self.source(id)?))
+        })
     }
 
     /// Returns combined diagnostics across every package in the loaded workspace.

@@ -162,17 +162,45 @@ impl Manifest {
 
     /// Loads and validates `slime.toml` from `manifest_path`.
     pub fn load(manifest_path: &Path) -> Result<Self, String> {
+        Self::load_with_warnings(manifest_path).map(|(manifest, _)| manifest)
+    }
+
+    /// Loads and validates `slime.toml`, returning any warnings (such as unknown keys).
+    pub fn load_with_warnings(manifest_path: &Path) -> Result<(Self, Vec<String>), String> {
         let text = fs::read_to_string(manifest_path)
             .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-        Self::parse(&text)
+        Self::parse_with_warnings(&text)
     }
 
     /// Parses and validates a `slime.toml` manifest string.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with_warnings(text).map(|(manifest, _)| manifest)
+    }
+
+    /// Parses and validates a `slime.toml` manifest string, returning any warnings.
+    pub fn parse_with_warnings(text: &str) -> Result<(Self, Vec<String>), String> {
         let root = parse_toml(text)?;
         let mut m = Self::default();
+        let mut warnings = Vec::new();
+        warn_unknown_keys(
+            &root,
+            &[
+                "workspace",
+                "package",
+                "dependencies",
+                "target",
+                "lib",
+                "bin",
+                "test",
+                "resources",
+                "native",
+            ],
+            "slime.toml",
+            &mut warnings,
+        );
 
         if let Some(ws) = root.get("workspace").and_then(TomlValue::as_table) {
+            warn_unknown_keys(ws, &["members"], "[workspace]", &mut warnings);
             if let Some(members) = ws.get("members").and_then(TomlValue::as_array) {
                 for item in members {
                     let s = item
@@ -184,6 +212,15 @@ impl Manifest {
         }
 
         if let Some(pkg) = root.get("package").and_then(TomlValue::as_table) {
+            // `entry` is accepted as a legacy key still present in existing manifests.
+            warn_unknown_keys(
+                pkg,
+                &[
+                    "name", "version", "edition", "slime", "targets", "trusted", "links", "entry",
+                ],
+                "[package]",
+                &mut warnings,
+            );
             let name = pkg
                 .get("name")
                 .and_then(TomlValue::as_str)
@@ -191,6 +228,12 @@ impl Manifest {
                 .to_owned();
             if !is_valid_pkg_ident(&name) {
                 return Err(format!("invalid package name `{name}`"));
+            }
+            if let Some(value) = pkg.get("slime") {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| format!("package `{name}` `slime` version must be a string"))?;
+                check_min_compiler_version(&name, raw)?;
             }
             let version = match pkg.get("version") {
                 Some(value) => value
@@ -274,8 +317,12 @@ impl Manifest {
             });
         }
 
+        if let Some(native) = root.get("native").and_then(TomlValue::as_table) {
+            warn_unknown_keys(native, &["link"], "[native]", &mut warnings);
+        }
+
         if let Some(deps) = root.get("dependencies").and_then(TomlValue::as_table) {
-            m.dependencies = parse_dep_table(deps)?;
+            m.dependencies = parse_dep_table(deps, "[dependencies]", &mut warnings)?;
         }
 
         if let Some(targets) = root.get("target").and_then(TomlValue::as_table) {
@@ -289,17 +336,24 @@ impl Manifest {
                         ));
                     }
                 };
-                if let Some(tdeps) = tval
-                    .as_table()
-                    .and_then(|t| t.get("dependencies"))
-                    .and_then(TomlValue::as_table)
-                {
-                    m.target_dependencies.insert(kind, parse_dep_table(tdeps)?);
+                if let Some(ttbl) = tval.as_table() {
+                    warn_unknown_keys(
+                        ttbl,
+                        &["dependencies"],
+                        &format!("[target.{tname}]"),
+                        &mut warnings,
+                    );
+                    if let Some(tdeps) = ttbl.get("dependencies").and_then(TomlValue::as_table) {
+                        let scope = format!("[target.{tname}.dependencies]");
+                        m.target_dependencies
+                            .insert(kind, parse_dep_table(tdeps, &scope, &mut warnings)?);
+                    }
                 }
             }
         }
 
         if let Some(lib) = root.get("lib").and_then(TomlValue::as_table) {
+            warn_unknown_keys(lib, &["path"], "[lib]", &mut warnings);
             let p = lib
                 .get("path")
                 .and_then(TomlValue::as_str)
@@ -314,6 +368,7 @@ impl Manifest {
                 let tbl = b
                     .as_table()
                     .ok_or_else(|| "[[bin]] entries must be tables".to_owned())?;
+                warn_unknown_keys(tbl, &["name", "path"], "[[bin]]", &mut warnings);
                 let name = tbl
                     .get("name")
                     .and_then(TomlValue::as_str)
@@ -335,6 +390,7 @@ impl Manifest {
                 let tbl = t
                     .as_table()
                     .ok_or_else(|| "[[test]] entries must be tables".to_owned())?;
+                warn_unknown_keys(tbl, &["name", "path"], "[[test]]", &mut warnings);
                 let name = tbl
                     .get("name")
                     .and_then(TomlValue::as_str)
@@ -364,7 +420,7 @@ impl Manifest {
             return Err("slime.toml must declare `[package]` or `[workspace]`".to_owned());
         }
 
-        Ok(m)
+        Ok((m, warnings))
     }
 
     /// Returns all dependencies active for `target` (common + target-specific).
@@ -397,7 +453,45 @@ impl Manifest {
     }
 }
 
-fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String, DepSpec>, String> {
+fn warn_unknown_keys(
+    table: &BTreeMap<String, TomlValue>,
+    allowed: &[&str],
+    section: &str,
+    warnings: &mut Vec<String>,
+) {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            warnings.push(format!("unknown key `{key}` in {section} of slime.toml"));
+        }
+    }
+}
+
+fn check_min_compiler_version(pkg_name: &str, raw: &str) -> Result<(), String> {
+    let current_str = env!("CARGO_PKG_VERSION");
+    let current = semver::Version::parse(current_str)
+        .map_err(|e| format!("invalid compiler version `{current_str}`: {e}"))?;
+    // A bare version like `"0.0.8"` or `"9.9.9"` specifies a minimum version, not a caret range.
+    let satisfied = if let Ok(min) = semver::Version::parse(raw) {
+        current >= min
+    } else {
+        let req = semver::VersionReq::parse(raw).map_err(|e| {
+            format!("invalid `slime` version requirement `{raw}` for package `{pkg_name}`: {e}")
+        })?;
+        req.matches(&current)
+    };
+    if !satisfied {
+        return Err(format!(
+            "package `{pkg_name}` requires Slime {raw} (current compiler is {current_str})"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_dep_table(
+    tbl: &BTreeMap<String, TomlValue>,
+    section: &str,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, DepSpec>, String> {
     let mut out = BTreeMap::new();
     for (name, val) in tbl {
         if !is_valid_pkg_ident(name) {
@@ -412,6 +506,21 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
                 allow_trusted: false,
             },
             TomlValue::Table(sub) => {
+                warn_unknown_keys(
+                    sub,
+                    &[
+                        "path",
+                        "vendor",
+                        "git",
+                        "rev",
+                        "registry",
+                        "version",
+                        "capabilities",
+                        "allow_trusted",
+                    ],
+                    &format!("{section}.{name}"),
+                    warnings,
+                );
                 let path = sub.get("path").and_then(TomlValue::as_str);
                 let vendor = sub.get("vendor").and_then(TomlValue::as_str);
                 let git = sub.get("git").and_then(TomlValue::as_str);

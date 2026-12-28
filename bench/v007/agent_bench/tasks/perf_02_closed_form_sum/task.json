@@ -1,0 +1,6 @@
+{
+  "id": "perf_02_closed_form_sum",
+  "category": "performance",
+  "title": "Linear loop where closed-form O(1) sum works",
+  "prompt": "Fix `tri_sum(n)` so it returns `n * (n + 1) / 2` in O(1) and handles large `n` without looping (the buggy version uses an off-by-one loop and wrong result)."
+}

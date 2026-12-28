@@ -143,12 +143,39 @@ rm -f relocated_web/slime.lock
 "$slime" build relocated_web --offline --locked --target web --release --out wasm_a
 "$slime" build relocated_web --offline --locked --target web --release --out wasm_b
 test "$(hash_file wasm_a/invoice_app.wasm)" = "$(hash_file wasm_b/invoice_app.wasm)"
-# Also verify a locked web build rejects a native lockfile.
-if "$slime" build relocated_v1 --offline --locked --target web --release --out wasm_mismatch >target_mismatch.log 2>&1; then
+# With a target-independent dependency graph the compiler emits one
+# multi-target lock. Check both builds use it without changing the file.
+grep -Fx 'targets = ["native", "web"]' relocated_v1/slime.lock >/dev/null
+"$slime" build relocated_v1 --offline --locked --target web --release --out wasm_shared
+test "$(hash_file wasm_a/invoice_app.wasm)" = "$(hash_file wasm_shared/invoice_app.wasm)"
+test "$(hash_file invoice_app/slime.lock)" = "$(hash_file relocated_v1/slime.lock)"
+
+# Force target-specific resolution with matching pins. This isolates
+# the wrong-target error from a missing package or a changed version.
+cp -R invoice_app target_specific
+python3 - <<'PYTHON'
+from pathlib import Path
+path = Path("target_specific/slime.toml")
+text = path.read_text()
+deps = text[text.index("[dependencies]"):text.index("[[bin]]")]
+scoped = "".join(deps.replace("[dependencies]", f"[target.{target}.dependencies]")
+                 for target in ("native", "web"))
+path.write_text(text.replace(deps, scoped))
+PYTHON
+"$slime" build target_specific --offline --target native --release --out native_specific
+grep -Fx 'target = "native"' target_specific/slime.lock >/dev/null
+native_lock=$(hash_file target_specific/slime.lock)
+if "$slime" build target_specific --offline --locked --target web --release --out wasm_mismatch >target_mismatch.log 2>&1; then
     echo "FAIL: locked web build accepted a native lockfile" >&2
     exit 1
 fi
 grep -F E0221 target_mismatch.log >/dev/null
+grep -F "lockfile target mismatch" target_mismatch.log >/dev/null
+test "$native_lock" = "$(hash_file target_specific/slime.lock)"
+"$slime" build target_specific --offline --target web --release --out wasm_specific
+grep -Fx 'target = "web"' target_specific/slime.lock >/dev/null
+"$slime" build target_specific --offline --locked --target web --release --out wasm_specific_locked
+test "$(hash_file wasm_specific/invoice_app.wasm)" = "$(hash_file wasm_specific_locked/invoice_app.wasm)"
 
 # 5. Compatible upgrade check (read-only: manifest & lockfile unchanged).
 manifest_before=$(hash_file invoice_app/slime.toml)

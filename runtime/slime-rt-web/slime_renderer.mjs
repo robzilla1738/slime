@@ -83,6 +83,20 @@ const packedFields = new Map([
   ["color", [4, 4]], ["life", [null, 1]],
 ]);
 
+// The same slot may back different resources in different pipelines. Older
+// manifests omit entry lists, so keep their module-wide binding behavior.
+function drawBuffers(opts) {
+  const { manifest, descriptor } = opts;
+  const entry = (stage, name) => name ?? manifest?.entry_points?.find(e => e.stage === stage)?.shader_name;
+  const vertex = entry("vertex", opts.vertexEntry ?? descriptor?.vertex_shader_entry);
+  const fragment = entry("fragment", opts.fragmentEntry ?? descriptor?.fragment_shader_entry);
+  const active = b => !b.entries || b.entries.includes(vertex) || b.entries.includes(fragment);
+  return {
+    uniforms: (manifest?.uniforms ?? []).filter(active),
+    storage: (manifest?.storage_columns ?? []).filter(active),
+  };
+}
+
 export function drawBindings(host, opts) {
   if (opts.getDrawBindings) return opts.getDrawBindings(host);
   const desc = opts.descriptor;
@@ -90,18 +104,19 @@ export function drawBindings(host, opts) {
   const packed = desc?.render_buffer_export;
   const count = read(desc?.render_count_export ?? "get_count") ?? 0;
   const columns = {};
-  for (const spec of [...(opts.manifest?.vertex_columns ?? []), ...(opts.manifest?.storage_columns ?? [])]) {
+  const buffers = drawBuffers(opts);
+  for (const spec of [...(opts.manifest?.vertex_columns ?? []), ...buffers.storage]) {
     const name = spec.column_name ?? spec.name;
     const ptr = read(`get_${name}_ptr`);
     if (ptr !== undefined) columns[name] = { ptr };
   }
   const uniforms = {};
-  for (const u of opts.manifest?.uniforms ?? []) {
+  for (const u of buffers.uniforms) {
     uniforms[u.name] = read(`get_${u.name}_ptr`);
     if (u.struct_layout?.name === "Camera") uniforms[u.name] ??= read("get_camera_ptr");
   }
   return {
-    count, packedPtr: read(packed), uniformPtr: opts.manifest?.uniforms?.length === 1 ? read("get_camera_ptr") : undefined, uniforms,
+    count, packedPtr: read(packed), uniformPtr: buffers.uniforms.length === 1 ? read("get_camera_ptr") : undefined, uniforms,
     posPtr: read("get_pos_ptr"), colorPtr: read("get_color_ptr"), columns, dirtyColumns: opts.dirtyColumns,
   };
 }
@@ -191,8 +206,9 @@ async function buildRenderer(gpu, opts) {
     }
     return slot;
   };
-  for (const u of manifest.uniforms ?? []) addSlot(u, U.UNIFORM ?? 64, 0, "uniform");
-  for (const c of manifest.storage_columns ?? []) {
+  const bindings = drawBuffers(opts);
+  for (const u of bindings.uniforms) addSlot(u, U.UNIFORM ?? 64, 0, "uniform");
+  for (const c of bindings.storage) {
     if (c.referenced) addSlot(c, U.STORAGE ?? 128, c.elem_stride, c.read_write ? "storage" : "read-only-storage");
   }
   const vertices = (manifest.vertex_columns ?? [])

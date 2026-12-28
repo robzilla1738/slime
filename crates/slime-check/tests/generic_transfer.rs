@@ -496,3 +496,42 @@ pub fn result() -> f32 { local(7i32) }";
         None,
     );
 }
+
+#[test]
+fn explicit_export_requires_a_concrete_function_even_without_callers() {
+    expect(
+        "@export(\"probe\") pub fn probe<T>(x: T) -> T { x }",
+        Some(("E0611", "T")),
+    );
+    expect(
+        "@export fn phantom<const N: usize>(x: i32) -> i32 { x }",
+        Some(("E0611", "const N: usize")),
+    );
+    expect(
+        "pub fn id<T>(x: T) -> T { x } @export fn probe(x: i32) -> i32 { id(x) }",
+        None,
+    );
+}
+
+#[test]
+fn a_unit_tail_drops_the_send_result_but_forwarding_it_does_not() {
+    let src = r#"
+fn drop_owned(ch: Chan<i32>) { ch.try_send_owned(1i32) }
+fn drop_bool(ch: Chan<i32>) { ch.send(2i32); }
+fn forward(ch: Chan<i32>) -> bool { ch.send(3i32) }
+fn explicit(ch: Chan<i32>) { let _ = ch.send(4i32) }
+"#;
+    let result = checked(src, PointerWidth::W64);
+    assert!(!result.diagnostics.has_errors());
+    let warnings: Vec<_> = result
+        .diagnostics
+        .as_slice()
+        .iter()
+        .filter(|d| d.code.map(|c| c.as_str()) == Some("W0401"))
+        .map(|d| {
+            let span = d.primary_span().expect("discarded call");
+            &src[span.start as usize..span.end as usize]
+        })
+        .collect();
+    assert_eq!(warnings, ["ch.try_send_owned(1i32)", "ch.send(2i32)"]);
+}

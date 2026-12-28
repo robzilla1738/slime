@@ -189,6 +189,12 @@ pub struct AllocationReport {
 /// Deterministic bounded/stack alternative recommendation for an allocation kind.
 pub fn suggested_alternative_for(alloc_kind: &str) -> &'static str {
     match alloc_kind {
+        "ForeignCall" => {
+            "Call the foreign function outside the allocation-free path and pass its result as a value."
+        }
+        "ProviderCall" => {
+            "Read the provider outside the allocation-free path and pass its result as a value."
+        }
         "TableInsert" => {
             "Preallocate with table.<T>.with_capacity(N) outside the hot loop and use table.try_insert(val) (returns Result<Id<T>, T> without growing)."
         }

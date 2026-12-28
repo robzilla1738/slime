@@ -9,17 +9,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc;
-use std::time::Duration;
-#[cfg(not(target_os = "macos"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) type Snapshot = BTreeMap<PathBuf, Option<blake3::Hash>>;
-pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(3);
+pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1);
+const TRUNCATE_SETTLE_TIME: Duration = Duration::from_millis(12);
+const GRAPH_SETTLE_TIME: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct Inputs {
     pub(crate) files: Snapshot,
     pub(crate) source_workers: usize,
+    #[cfg(target_os = "macos")]
+    directories: macos::Directories,
+    #[cfg(target_os = "macos")]
+    vnode_readers: macos::VnodeReaders,
     #[cfg(unix)]
     handles: BTreeMap<PathBuf, std::sync::Mutex<Arc<SourceHandle>>>,
     assets: BTreeMap<PathBuf, slime_check::EmbedRequest>,
@@ -32,7 +36,7 @@ pub(crate) struct Inputs {
     aliases: Vec<(PathBuf, Arc<Path>)>,
     pub(crate) locked: bool,
     // Bound resident syntax storage to the most recently edited source.
-    pub(crate) syntax: Option<slime_syntax::ast::Module>,
+    pub(crate) syntax: Option<crate::test_watch::LeafSyntax>,
 }
 
 #[cfg(unix)]
@@ -43,11 +47,21 @@ struct SourceHandle {
 
 #[cfg(unix)]
 impl SourceHandle {
+    fn renew(slot: &mut Arc<Self>, path: &Path, current: (u64, u64)) -> Option<Arc<Self>> {
+        if slot.identity != current {
+            let replacement = Self::open(path)?;
+            if replacement.identity != current {
+                return None;
+            }
+            *slot = Arc::new(replacement);
+        }
+        Some(Arc::clone(slot))
+    }
+
     fn open(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let file = fs::File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        meta.is_file().then_some(Self {
+        let (file, meta) = open_source(path).ok()?;
+        Some(Self {
             file,
             identity: (meta.dev(), meta.ino()),
         })
@@ -71,8 +85,58 @@ impl std::io::Read for SourceReader<'_> {
     }
 }
 
+fn open_source(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    // A path can become a pipe between notification and open. Do not
+    // wait for a writer just to discover it is no longer a source.
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        fs::File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok((file, meta))
+}
+
+// Single-file recompilation must use the same nonblocking open as the
+// wakeup path. The initial and recovery snapshots check the bytes again.
+pub(crate) fn read_watched_text(file: &str) -> Result<String, String> {
+    open_source(Path::new(file))
+        .and_then(|(source, _)| std::io::read_to_string(source))
+        .map_err(|e| format!("failed to read `{file}`: {e}"))
+}
+
+// Files beyond the resident reader budget and resolved assets must also
+// reject a descriptor that lost its path during a slow open or read.
+fn read_current<T>(path: &Path, read: impl FnOnce(&fs::File, u64) -> Option<T>) -> Option<T> {
+    let (file, meta) = open_source(path).ok()?;
+    let result = read(&file, meta.len())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if identity(path) != Some((meta.dev(), meta.ino())) {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn read_source(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    read_current(path, |mut file, len| {
+        let mut bytes = Vec::with_capacity(len.min(4 * 1024 * 1024) as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    })
+}
+
 fn digest(path: &Path) -> Option<blake3::Hash> {
-    hash_reader(fs::File::open(path).ok()?)
+    read_current(path, |file, _| hash_reader(file))
 }
 
 fn hash_reader(reader: impl std::io::Read) -> Option<blake3::Hash> {
@@ -210,6 +274,10 @@ impl Inputs {
         if let Some(mir) = mir {
             inputs.add_assets(mir)?;
         }
+        // Single-file checks share the same descriptor and inode validation
+        // as package checks, including after atomic saves.
+        #[cfg(unix)]
+        inputs.open_sources();
         Ok(inputs)
     }
 
@@ -239,24 +307,25 @@ impl Inputs {
     #[cfg(unix)]
     fn resident(&self, path: &Path) -> Option<(Arc<SourceHandle>, u64)> {
         use std::os::unix::fs::MetadataExt;
-        let mut handle = self.handles.get(path)?.lock().ok()?;
+        let Some(slot) = self.handles.get(path) else {
+            #[cfg(target_os = "macos")]
+            if let Some(handle) = self.vnode_readers.get(path) {
+                let meta = fs::metadata(path).ok()?;
+                return (handle.identity == (meta.dev(), meta.ino())).then_some((handle, meta.len()));
+            }
+            return None;
+        };
+        let mut handle = slot.lock().ok()?;
         let meta = fs::metadata(path).ok()?;
         let current = (meta.dev(), meta.ino());
-        if handle.identity != current {
-            let replacement = SourceHandle::open(path)?;
-            if replacement.identity != current {
-                return None;
-            }
-            *handle = Arc::new(replacement);
-        }
         // Release the slot before positional I/O. Readers verify the path
         // again after reading, even when a newer scan has renewed this slot.
-        Some((Arc::clone(&handle), meta.len()))
+        Some((SourceHandle::renew(&mut handle, path, current)?, meta.len()))
     }
 
     pub(crate) fn read(&self, path: &Path) -> Option<Vec<u8>> {
         if let Some(request) = self.assets.get(path) {
-            return fs::read(request.resolve().ok()?).ok();
+            return read_source(&request.resolve().ok()?);
         }
         #[cfg(unix)]
         if let Some((handle, len)) = self.resident(path) {
@@ -271,7 +340,7 @@ impl Inputs {
                 return Some(bytes);
             }
         }
-        fs::read(path).ok()
+        read_source(path)
     }
 
     // Lock digests must describe the program under test. Reuse the exact
@@ -355,6 +424,34 @@ impl Inputs {
         files
     }
 
+    fn settle_time(&self, files: &Snapshot) -> Duration {
+        // The manifest and its new entry are published by separate renames.
+        // Either can arrive first. Confirm the entire graph after a quiet
+        // interval even if a move left the number of paths unchanged.
+        if files.len() != self.files.len() {
+            return GRAPH_SETTLE_TIME;
+        }
+        let empty = Some(blake3::hash(b""));
+        let mut interval = SETTLE_TIME;
+        for ((path, hash), (previous, old)) in files.iter().zip(&self.files) {
+            if path != previous {
+                return GRAPH_SETTLE_TIME;
+            }
+            if hash == old {
+                continue;
+            }
+            if hash.is_none() || path.ends_with("slime.toml") {
+                return GRAPH_SETTLE_TIME;
+            }
+            // In-place saves can briefly expose an empty source. A persistent
+            // truncation must still reach the compiler.
+            if *hash == empty && self.patchable.contains_key(path) {
+                interval = TRUNCATE_SETTLE_TIME;
+            }
+        }
+        interval
+    }
+
     pub(crate) fn snapshot(&self) -> Snapshot {
         let mut files = self.tracked_files();
         let mut remaining: HashMap<&Path, &Path> = self
@@ -362,8 +459,13 @@ impl Inputs {
             .iter()
             .map(|(path, root)| (path.as_path(), root.as_ref()))
             .collect();
-        slime_pkg::ResolvedPackage::visit_source_roots(
+        #[cfg(target_os = "macos")]
+        let list = |path: &Path| self.directories.read(path, self.files.len());
+        #[cfg(not(target_os = "macos"))]
+        let list = |_: &Path| None;
+        slime_pkg::ResolvedPackage::visit_source_roots_with(
             self.roots.values().map(PathBuf::as_path),
+            list,
             |root, result| match result {
                 // Descendant directories were reached without following
                 // symlinks. Only the starting directory needs resolution.
@@ -417,10 +519,77 @@ pub(crate) fn revision(files: &Snapshot) -> blake3::Hash {
     hash.finalize()
 }
 
+#[derive(Default)]
+pub(crate) struct Refresh {
+    pub elapsed: Duration,
+    pub vnodes: Option<VnodeRefresh>,
+}
+
+#[derive(Default)]
+pub(crate) struct VnodeRefresh {
+    pub changed: usize,
+    pub adopted: usize,
+    pub identity: Duration,
+    pub acquire: Duration,
+    pub register: Duration,
+}
+
+// A check can prepare an in-memory patch during the quiet interval. It
+// must still rearm the path and compare bytes before using that patch.
+pub(crate) struct PendingCheck {
+    path: PathBuf,
+    hash: blake3::Hash,
+    observed: Instant,
+}
+
+impl PendingCheck {
+    fn from_hint(inputs: &Inputs, path: PathBuf) -> Option<Self> {
+        if inputs.locked || !inputs.patchable.contains_key(&path) {
+            return None;
+        }
+        let hash = inputs.fingerprint(&path)?;
+        // A truncate followed by a write may span two notifications.
+        // Let the complete-snapshot path settle an empty intermediate file.
+        if hash == blake3::hash(b"") {
+            return None;
+        }
+        (inputs.files.get(&path) != Some(&Some(hash))).then(|| Self {
+            path,
+            hash,
+            observed: Instant::now(),
+        })
+    }
+
+    pub(crate) fn confirm(self, watcher: &mut Notifications, inputs: &Inputs) -> bool {
+        let mut observed = self.observed;
+        let mut hash = Some(self.hash);
+        loop {
+            if let Some(remaining) = SETTLE_TIME.checked_sub(observed.elapsed()) {
+                std::thread::sleep(remaining);
+            }
+            watcher.refresh(inputs);
+            let next = inputs.fingerprint(&self.path);
+            if next == hash {
+                // A signature repair can consume a newer, complete caller
+                // after waking on its truncated draft. Validate the bytes
+                // the patch actually used, never the original notification.
+                return next.is_some() && inputs.files.get(&self.path) == Some(&next);
+            }
+            // An atomic replacement can supersede the patch without another
+            // wakeup. Demand two stable reads of the replacement as well.
+            observed = Instant::now();
+            hash = next;
+        }
+    }
+}
+
 pub(crate) struct Change {
+    pub pending: Option<PendingCheck>,
     pub files: Snapshot,
     pub wakeup: &'static str,
     pub settle_ms: f64,
+    // Subset of settle_ms spent rearming paths after the wakeup, before hashing.
+    pub refresh: Refresh,
 }
 
 #[cfg(target_os = "macos")]
@@ -429,10 +598,106 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::Notifications;
 
+const NOTIFICATION_POLL: Duration = Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const WRITE_CLOSE_WAIT: Duration = Duration::from_millis(75);
+#[cfg(target_os = "linux")]
+const EMPTY_CLOSE_WAIT: Duration = Duration::from_millis(1000);
+
+// Linux reports IN_MODIFY for truncation and for each partial write.
+// A close can arrive while the one-slot notification channel is full.
+// Keep its state separately so a slow in-place save can finish before
+// we choose between a leaf patch and recompiling the entire package.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WriteState {
+    active: std::collections::BTreeSet<PathBuf>,
+    // Monotonic per-path close counter so an empty snapshot observed on a poll
+    // before notify delivers IN_MODIFY still waits for the matching close.
+    closed: BTreeMap<PathBuf, u64>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Writes {
+    state: std::sync::Mutex<WriteState>,
+    closed: std::sync::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+impl Writes {
+    fn observe(&self, event: &notify::Event) {
+        use notify::event::{AccessKind, AccessMode, ModifyKind};
+        match event.kind {
+            EventKind::Modify(ModifyKind::Data(_)) => {
+                self.state
+                    .lock()
+                    .expect("write paths")
+                    .active
+                    .extend(event.paths.iter().cloned());
+            }
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Name(_)) => {
+                let mut state = self.state.lock().expect("write paths");
+                for path in &event.paths {
+                    state.active.remove(path);
+                    let count = state.closed.entry(path.clone()).or_default();
+                    *count = count.wrapping_add(1);
+                }
+                self.closed.notify_all();
+            }
+            _ => {}
+        }
+    }
+
+    fn closed_snapshot(&self) -> BTreeMap<PathBuf, u64> {
+        self.state.lock().expect("write paths").closed.clone()
+    }
+
+    fn settle(&self, timeout: Duration, affected: impl Fn(&Path) -> bool) {
+        // Editors may retain a writable descriptor indefinitely. A lost
+        // close or a writer that stays open must never block the next check.
+        let state = self.state.lock().expect("write paths");
+        let (mut state, _) = self
+            .closed
+            .wait_timeout_while(state, timeout, |s| {
+                s.active.iter().any(|path| affected(path))
+            })
+            .expect("write close");
+        state.active.retain(|path| !affected(path));
+    }
+
+    fn settle_empty(
+        &self,
+        timeout: Duration,
+        before_closed: &BTreeMap<PathBuf, u64>,
+        targets: &[PathBuf],
+        affected: impl Fn(&Path) -> bool,
+    ) {
+        // Wait for every changed active writer as well as a close on each
+        // truncated file, even if a poll raced ahead of IN_MODIFY.
+        let state = self.state.lock().expect("write paths");
+        let (mut state, _) = self
+            .closed
+            .wait_timeout_while(state, timeout, |s| {
+                s.active.iter().any(|path| affected(path))
+                    || targets.iter().any(|path| {
+                        s.closed.get(path).copied().unwrap_or(0)
+                            == before_closed.get(path).copied().unwrap_or(0)
+                    })
+            })
+            .expect("write close");
+        state.active.retain(|path| !affected(path));
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct Notifications {
     watcher: Option<notify::RecommendedWatcher>,
     events: mpsc::Receiver<Option<PathBuf>>,
+    #[cfg(target_os = "linux")]
+    writes: Arc<Writes>,
     #[cfg(unix)]
     detached: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
     #[cfg(unix)]
@@ -447,7 +712,15 @@ impl Notifications {
         let detached = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
         #[cfg(unix)]
         let pending = detached.clone();
+        #[cfg(target_os = "linux")]
+        let writes = Arc::new(Writes::default());
+        #[cfg(target_os = "linux")]
+        let progress = writes.clone();
         let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+            #[cfg(target_os = "linux")]
+            if let Ok(event) = &e {
+                progress.observe(event);
+            }
             // A rename can detach the subscription even if the same inode
             // returns. Preserve each affected path across coalesced wakeups.
             #[cfg(unix)]
@@ -474,6 +747,8 @@ impl Notifications {
         let mut notifications = Self {
             watcher,
             events,
+            #[cfg(target_os = "linux")]
+            writes,
             #[cfg(unix)]
             detached,
             #[cfg(unix)]
@@ -504,7 +779,11 @@ impl Notifications {
             // Release the mutex before calling into the event thread.
             let detached = std::mem::take(&mut *self.detached.lock().expect("watch paths"));
             for (path, watched) in &mut self.identities {
-                let current = identity(path);
+                use std::os::unix::fs::MetadataExt;
+                let current = fs::metadata(path)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map(|m| (m.dev(), m.ino()));
                 if *watched == current && !detached.contains(path) {
                     continue;
                 }
@@ -522,7 +801,7 @@ impl Notifications {
         &mut self,
         inputs: &Inputs,
         timeout: Duration,
-    ) -> (&'static str, Option<PathBuf>, Instant) {
+    ) -> (&'static str, Option<PathBuf>, Instant, Refresh) {
         // A notification without a usable path still woke the watcher.
         let (wakeup, hint) = if self.watcher.is_some() {
             match self.events.recv_timeout(timeout) {
@@ -539,7 +818,7 @@ impl Notifications {
         };
         let detected = Instant::now();
         self.refresh(inputs);
-        (wakeup, hint, detected)
+        (wakeup, hint, detected, Refresh { elapsed: detected.elapsed(), vnodes: None })
     }
 
     #[cfg(all(test, unix))]
@@ -561,23 +840,73 @@ impl Notifications {
                 .filter(|(p, v)| inputs.files.get(*p) != Some(*v));
             if let Some((path, Some(hash))) = delta.next() {
                 if inputs.patchable.contains_key(path) && delta.next().is_none() {
-                    return inputs
-                        .read(path)
-                        .is_some_and(|bytes| blake3::hash(&bytes) == *hash);
+                    return inputs.fingerprint(path) == Some(*hash);
                 }
             }
         }
         inputs.snapshot() == *before
     }
 
-    fn settle(&mut self, inputs: &Inputs, mut files: Snapshot, check_only: bool) -> Option<Snapshot> {
+    pub(crate) fn settle(
+        &mut self,
+        inputs: &Inputs,
+        files: Snapshot,
+        check_only: bool,
+    ) -> Option<Snapshot> {
+        #[cfg(target_os = "linux")]
+        let before_closed = self.writes.closed_snapshot();
+        #[cfg(not(target_os = "linux"))]
+        let before_closed = ();
+        self.settle_from(inputs, files, check_only, before_closed)
+    }
+
+    fn settle_from(
+        &mut self,
+        inputs: &Inputs,
+        mut files: Snapshot,
+        check_only: bool,
+        #[cfg(target_os = "linux")] mut before_closed: BTreeMap<PathBuf, u64>,
+        #[cfg(not(target_os = "linux"))] _before_closed: (),
+    ) -> Option<Snapshot> {
         while files != inputs.files {
-            std::thread::sleep(SETTLE_TIME);
+            let interval = inputs.settle_time(&files);
+            std::thread::sleep(interval);
+            // Polls have no hint, and another path's notification can occupy
+            // the one-slot channel. Check writes that started during the scan
+            // too, sharing one timeout across all changed paths.
+            #[cfg(target_os = "linux")]
+            {
+                if !check_only && interval == TRUNCATE_SETTLE_TIME {
+                    let empty = Some(blake3::hash(b""));
+                    let targets: Vec<PathBuf> = files
+                        .iter()
+                        .filter(|&(path, hash)| {
+                            *hash == empty
+                                && inputs.files.get(path) != Some(hash)
+                                && inputs.patchable.contains_key(path)
+                        })
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    self.writes.settle_empty(
+                        EMPTY_CLOSE_WAIT - interval,
+                        &before_closed,
+                        &targets,
+                        |path| files.get(path) != inputs.files.get(path),
+                    );
+                } else {
+                    self.writes
+                        .settle(WRITE_CLOSE_WAIT, |path| files.get(path) != inputs.files.get(path));
+                }
+            }
             if self.stable(inputs, &files, check_only) {
                 return Some(files);
             }
             // We already observed another edit. Its notification may have
             // coalesced with this one, so rescan before blocking again.
+            #[cfg(target_os = "linux")]
+            {
+                before_closed = self.writes.closed_snapshot();
+            }
             files = inputs.snapshot();
         }
         None
@@ -585,27 +914,41 @@ impl Notifications {
 
     pub(crate) fn wait(&mut self, inputs: &Inputs, check_only: bool) -> Change {
         loop {
-            let timeout = if self.watcher.is_some() { 250 } else { 120 };
-            let (wakeup, hint, detected) = self.receive(inputs, Duration::from_millis(timeout));
-            // Only diagnostics may speculate on a single path. The caller
-            // reconciles every input before publishing and discards the
-            // speculative program if another edit landed or an event was lost.
-            let before = hint
-                .filter(|path| check_only && inputs.patchable.contains_key(path))
-                .and_then(|path| {
-                    let hash = blake3::hash(&inputs.read(&path)?);
-                    if inputs.files.get(&path) == Some(&Some(hash)) {
-                        return None;
-                    }
-                    let mut files = inputs.files.clone();
-                    files.insert(path, Some(hash));
-                    Some(files)
-                })
-                .unwrap_or_else(|| inputs.snapshot());
-            if let Some(files) = self.settle(inputs, before, check_only) {
+            let timeout = if self.watcher.is_some() {
+                NOTIFICATION_POLL
+            } else {
+                Duration::from_millis(120)
+            };
+            let (wakeup, hint, detected, refresh) = self.receive(inputs, timeout);
+            // Only diagnostics may speculate on one source. Tests and live
+            // reload always settle the complete snapshot before execution.
+            let check = hint.filter(|_| check_only).and_then(|path| {
+                #[cfg(target_os = "linux")]
+                self.writes.settle(WRITE_CLOSE_WAIT, |active| active == path);
+                PendingCheck::from_hint(inputs, path)
+            });
+            if let Some(check) = check {
+                let mut files = inputs.files.clone();
+                files.insert(check.path.clone(), Some(check.hash));
                 return Change {
+                    pending: Some(check),
                     files,
                     wakeup,
+                    refresh,
+                    settle_ms: detected.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            #[cfg(target_os = "linux")]
+            let before_closed = self.writes.closed_snapshot();
+            #[cfg(not(target_os = "linux"))]
+            let before_closed = ();
+            let before = inputs.snapshot();
+            if let Some(files) = self.settle_from(inputs, before, check_only, before_closed) {
+                return Change {
+                    pending: None,
+                    files,
+                    wakeup,
+                    refresh,
                     settle_ms: detected.elapsed().as_secs_f64() * 1000.0,
                 };
             }
@@ -617,6 +960,28 @@ impl Notifications {
 pub(crate) fn identity(file: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(file).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[test]
+fn package_publication_settles_in_either_order() {
+    let mut inputs = Inputs::default();
+    let manifest = PathBuf::from("pricing/slime.toml");
+    let source = PathBuf::from("pricing/lib.slime");
+    let bytes = Some(blake3::hash(b"fn price() {}"));
+    inputs.files.insert(manifest.clone(), Some(blake3::hash(b"lib.slime")));
+    inputs.files.insert(source.clone(), bytes);
+    let mut changed = inputs.files.clone();
+    changed.insert(source.clone(), Some(blake3::hash(b"fn price() { }")));
+    assert_eq!(inputs.settle_time(&changed), SETTLE_TIME);
+    changed.insert(source.clone(), None);
+    assert_eq!(inputs.settle_time(&changed), GRAPH_SETTLE_TIME);
+    changed.remove(&source);
+    assert_eq!(inputs.settle_time(&changed), GRAPH_SETTLE_TIME);
+    changed.insert("pricing/published.slime".into(), bytes);
+    assert_eq!(inputs.settle_time(&changed), GRAPH_SETTLE_TIME);
+    let mut first = inputs.files.clone();
+    first.insert(manifest, Some(blake3::hash(b"published.slime")));
+    assert_eq!(inputs.settle_time(&first), GRAPH_SETTLE_TIME);
 }
 
 #[test]
@@ -638,9 +1003,132 @@ fn a_superseded_wakeup_settles_without_another_event() {
             Some(&complete)
         );
     }
+    // A transient zero-length write must go through full settling.
+    // If it persists, it is still a real revision.
+    fs::write(&path, "").expect("truncate");
+    let truncated = inputs.snapshot();
+    assert!(PendingCheck::from_hint(&inputs, path.clone()).is_none());
+    let observed = Instant::now();
+    assert_eq!(
+        watcher.settle(&inputs, truncated.clone(), false),
+        Some(truncated.clone())
+    );
+    assert!(observed.elapsed() >= TRUNCATE_SETTLE_TIME);
+    fs::write(&path, "complete").expect("finish delayed write");
+    assert_eq!(
+        watcher.settle(&inputs, truncated, true).as_ref(),
+        Some(&complete)
+    );
     fs::write(&path, "original").expect("undo edit");
     assert_eq!(watcher.settle(&inputs, partial, true), None);
     fs::remove_file(path).expect("clean fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn polling_settles_a_changed_writer_without_consuming_unrelated_writes() {
+    use notify::event::{DataChange, ModifyKind};
+
+    let path = std::env::temp_dir().join(format!("slime-poll-save-{}.slime", std::process::id()));
+    fs::write(&path, "// original").expect("original");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    let other = path.with_extension("unrelated");
+    // Simulate a poll after IN_MODIFY with no hint. Withhold CLOSE_WRITE
+    // to exercise the bounded timeout without relying on kernel scheduling.
+    let mut watcher = Notifications::new(&Inputs::default());
+    fs::write(&path, "// replacement").expect("edit");
+    let event = notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+        .add_path(path.clone())
+        .add_path(other.clone());
+    watcher.writes.observe(&event);
+    let changed = inputs.snapshot();
+    assert_eq!(watcher.settle(&inputs, changed.clone(), false), Some(changed));
+    let active = watcher.writes.state.lock().expect("write paths");
+    assert_eq!(active.active.iter().collect::<Vec<_>>(), vec![&other]);
+    fs::remove_file(path).expect("clean fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn poll_before_modify_waits_for_delayed_close_on_empty_source() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("slime-poll-empty-{}.slime", std::process::id()));
+    fs::write(&path, "// original").expect("original");
+    let inputs = Inputs::single(
+        path.to_str().expect("source path"),
+        "// original",
+        Manifest::source_edition(&path).expect("source edition"),
+        None,
+    )
+    .expect("single-file inputs");
+    let mut watcher = Notifications::new(&inputs);
+    let before_closed = watcher.writes.closed_snapshot();
+    let mut writer = fs::File::create(&path).expect("truncate");
+    let empty = inputs.snapshot();
+    assert_eq!(empty[&path], Some(blake3::hash(b"")));
+    // Simulate a poll snapshotting zero bytes before notify delivers IN_MODIFY.
+    watcher.writes.state.lock().expect("write paths").active.clear();
+    let mut expected = inputs.files.clone();
+    expected.insert(path.clone(), Some(blake3::hash(b"// finished")));
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Exceed NOTIFICATION_POLL (250 ms) to verify EMPTY_CLOSE_WAIT.
+            std::thread::sleep(Duration::from_millis(300));
+            writer.write_all(b"// finished").expect("finish write");
+        });
+        assert_eq!(
+            watcher.settle_from(&inputs, empty, false, before_closed),
+            Some(expected)
+        );
+    });
+    fs::remove_file(path).expect("clean fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_place_save_waits_for_close_before_testing_a_partial_file() {
+    use std::io::Write;
+    let source = std::env::temp_dir().join(format!("slime-in-place-{}.slime", std::process::id()));
+    fs::write(&source, "// original").expect("original");
+    let inputs = Inputs::single(
+        source.to_str().expect("source path"),
+        "// original",
+        Manifest::source_edition(&source).expect("source edition"),
+        None,
+    )
+    .expect("single-file inputs");
+    let mut watcher = Notifications::new(&inputs);
+    let mut writer = fs::File::create(&source).expect("truncate");
+    writer.write_all(b"// partial").expect("first part");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            writer.write_all(b" completed").expect("second part");
+        });
+        let change = watcher.wait(&inputs, false);
+        assert_eq!(
+            change.files[&source],
+            Some(blake3::hash(b"// partial completed"))
+        );
+    });
+    // A truncate can outlive the normal close wait, even for a tiny leaf.
+    // A transient empty digest must not force a full package rebuild.
+    let mut slow = fs::File::create(&source).expect("truncate before a stalled save");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(130));
+            slow.write_all(b"// delayed").expect("finish stalled write");
+        });
+        let change = watcher.wait(&inputs, false);
+        assert_eq!(change.files[&source], Some(blake3::hash(b"// delayed")));
+    });
+    // A descriptor left open still delivers the new bytes.
+    let mut writer = fs::File::create(&source).expect("reopen");
+    writer.write_all(b"// retained").expect("retained edit");
+    let change = watcher.wait(&inputs, false);
+    assert_eq!(change.files[&source], Some(blake3::hash(b"// retained")));
+    fs::remove_file(source).expect("remove");
 }
 
 #[cfg(unix)]
@@ -658,9 +1146,13 @@ fn identical_atomic_save_keeps_the_next_edit_subscribed() {
     let source = root.join("main.slime");
     let stage = root.join("stage");
     fs::write(&source, "// original").expect("original");
-    let mut inputs = Inputs::default();
-    inputs.track(source.clone());
-    inputs.open_sources();
+    let mut inputs = Inputs::single(
+        source.to_str().expect("source path"),
+        "// original",
+        Manifest::source_edition(&source).expect("source edition"),
+        None,
+    )
+    .expect("single-file inputs");
     let (old, _) = inputs.resident(&source).expect("original handle");
     let mut watcher = Notifications::new(&inputs);
     let original = identity(&source);
@@ -917,4 +1409,106 @@ fn parallel_snapshot_matches_disk_across_replacements_and_membership_changes() {
     fs::write(&manifest, "[package]\n# changed\n").expect("manifest edit");
     expected.insert(manifest, Some(blake3::hash(b"[package]\n# changed\n")));
     compare(&mut inputs, &expected);
+
+    // Replace the directory itself while its old file and directory handles
+    // remain live. No pre-existing name changed contents. Only a fresh
+    // enumeration of the new directory can observe this extra module.
+    let current = root.join("pkg2");
+    let old = root.join(".old-pkg2");
+    fs::rename(&current, &old).expect("detach old package");
+    fs::create_dir_all(current.join("src")).expect("replacement directory");
+    for file in ["lib.slime", "slime.toml"] {
+        fs::copy(old.join(file), current.join(file)).expect("same bytes");
+    }
+    let new = current.join("src/new.slime");
+    fs::write(&new, "// new module").expect("nested source");
+    expected.insert(new.clone(), Some(blake3::hash(b"// new module")));
+    compare(&mut inputs, &expected);
+    fs::rename(&new, current.join(".hidden.slime")).expect("hide module");
+    expected.remove(&new);
+    compare(&mut inputs, &expected);
+}
+
+#[test]
+fn speculative_check_rejects_a_superseded_patch_and_rearms_the_new_path() {
+    let root = std::env::temp_dir().join(format!("slime-watch-gap-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let path = root.join("leaf.slime");
+    let next = root.join("pending");
+    fs::write(&path, "original").expect("initial source");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    inputs.patchable.insert(path.clone(), (FileId(0), Edition::V05));
+    #[cfg(unix)]
+    inputs.open_sources();
+    let mut watcher = Notifications::new(&inputs);
+    assert!(PendingCheck::from_hint(&inputs, path.clone()).is_none());
+    fs::write(&path, "draft").expect("first write");
+    let draft = PendingCheck::from_hint(&inputs, path.clone()).expect("changed bytes");
+    inputs.files.insert(path.clone(), Some(draft.hash));
+    fs::write(&next, "final").expect("second write");
+    fs::rename(&next, &path).expect("replace during patch");
+    assert!(!draft.confirm(&mut watcher, &inputs));
+    #[cfg(unix)]
+    assert_eq!(watcher.watched_identity(&path), identity(&path));
+    let current = PendingCheck::from_hint(&inputs, path.clone()).expect("current source");
+    let observed = current.observed;
+    inputs.files.insert(path.clone(), Some(current.hash));
+    assert!(current.confirm(&mut watcher, &inputs));
+    assert!(observed.elapsed() >= SETTLE_TIME);
+    fs::write(&path, "next").expect("locked edit");
+    inputs.locked = true;
+    assert!(PendingCheck::from_hint(&inputs, path).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_cannot_block_watch_refresh_or_fallback_reads() {
+    let root = std::env::temp_dir().join(format!("slime-watch-pipe-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let path = root.join("main.slime");
+    let stage = root.join("pending");
+    fs::write(&path, "original").expect("initial source");
+    let mut inputs = Inputs::default();
+    inputs.track(path.clone());
+    inputs.open_sources();
+    let mut watcher = Notifications::new(&inputs);
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&stage)
+        .status()
+        .expect("mkfifo")
+        .success());
+    fs::rename(&stage, &path).expect("replace source");
+    watcher.refresh(&inputs);
+    assert!(watcher.watched_identity(&path).is_none());
+    assert!(read_watched_text(path.to_str().expect("fixture path")).is_err());
+    assert!(inputs.read(&path).is_none());
+    assert!(inputs.fingerprint(&path).is_none());
+    fs::write(&stage, "restored").expect("restore source");
+    fs::rename(&stage, &path).expect("replace pipe");
+    watcher.refresh(&inputs);
+    assert_eq!(watcher.watched_identity(&path), identity(&path));
+    assert_eq!(inputs.read(&path).as_deref(), Some(b"restored".as_slice()));
+}
+
+#[cfg(unix)]
+#[test]
+fn uncached_read_rejects_an_atomic_replacement_before_returning() {
+    let root = std::env::temp_dir().join(format!("slime-watch-read-{}", std::process::id()));
+    fs::create_dir(&root).expect("exclusive fixture");
+    let source = root.join("main.slime");
+    let stage = root.join("stage");
+    fs::write(&source, "old").expect("original");
+    fs::write(&stage, "new").expect("stage");
+    let stale = read_current(&source, |file, len| {
+        assert_eq!(len, 3);
+        fs::rename(&stage, &source).expect("save during read");
+        let hash = hash_reader(file)?;
+        assert_eq!(hash, blake3::hash(b"old"));
+        Some(hash)
+    });
+    assert!(stale.is_none());
+    assert_eq!(read_source(&source).as_deref(), Some(b"new".as_slice()));
+    assert_eq!(digest(&source), Some(blake3::hash(b"new")));
+    fs::remove_dir_all(root).expect("clean fixture");
 }

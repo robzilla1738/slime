@@ -1,5 +1,7 @@
 //! One verified local result per native library. The compiler and target
 //! toolchain are part of the key. No MIR or environment values go to disk.
+mod units;
+pub(crate) use units::{find_llvm_split, missing_llvm_split_message, Units};
 mod wasm;
 pub(crate) use wasm::WasmBackend;
 
@@ -210,6 +212,9 @@ impl Slot {
             req.emit_llvm,
             req.emit_iface,
             req.emit_shaders,
+            req.emit_glsl_es,
+            req.spirv_y_up,
+            req.spirv_combined_samplers,
             adapters,
         )
             .hash(&mut key);

@@ -1,0 +1,18 @@
+@export("probe")
+pub fn probe() -> i32 {
+    let ch: Chan<i32> = Chan.bounded(2usize)
+    match ch.recv_state() {
+        RecvState.Empty => (),
+        _ => { return -1 },
+    }
+    assert ch.send(3i32)
+    assert ch.send(7i32)
+    ch.close()
+    match ch.try_send_owned(9i32) {
+        SendOwnedResult.Closed(v) => { assert v == 9 },
+        _ => { return -2 },
+    }
+    let a = match ch.recv_state() { RecvState.Item(n) => n, _ => -3 }
+    let b = match ch.recv_state() { RecvState.Item(n) => n, _ => -4 }
+    match ch.recv_state() { RecvState.Closed => 10 * a + b, _ => -5 }
+}

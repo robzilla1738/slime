@@ -197,6 +197,59 @@ function toVsSymbols(items) {
 let activeClient = null;
 
 async function activate(context) {
+  context.subscriptions.push(vscode.commands.registerCommand("slime.reviewChange", async () => {
+    if (!vscode.workspace.isTrusted) return;
+    try {
+      await require("./review").review(vscode);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand("slime.inspectCase", async () => {
+    if (!vscode.workspace.isTrusted) return;
+    const [fixture] = await vscode.window.showOpenDialog({
+      title: "Inspect recorded events without executing a program",
+      filters: { Slime: ["slimecase"] }, canSelectMany: false, canSelectFiles: true
+    }) || [];
+    if (!fixture || fixture.scheme !== "file") return;
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
+    try {
+      const content = await require("./compare").inspect(command, fixture.fsPath);
+      const doc = await vscode.workspace.openTextDocument({ language: "json", content });
+      await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand("slime.compareCase", async () => {
+    const editor = vscode.window.activeTextEditor;
+    if (!vscode.workspace.isTrusted || editor?.document.languageId !== "slime") return;
+    const candidate = editor.document;
+    if (candidate.isDirty || candidate.uri.scheme !== "file") {
+      return vscode.window.showWarningMessage("Save the Slime file to disk before comparing.");
+    }
+    const choose = (title, ext) => vscode.window.showOpenDialog({
+      title, filters: { Slime: [ext] }, canSelectMany: false, canSelectFiles: true
+    });
+    const [base] = await choose("Select the original Slime file", "slime") || [];
+    if (!base) return;
+    const [fixture] = await choose("Select an ordered observation case", "case") || [];
+    if (!fixture || candidate.isDirty) return;
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
+    const version = candidate.version;
+    try {
+      const report = await require("./compare").compare(command, base.fsPath, candidate.uri.fsPath, fixture.fsPath);
+      if (candidate.isDirty || candidate.version !== version) {
+        return vscode.window.showWarningMessage("Candidate changed during comparison. Run again.");
+      }
+      const doc = await vscode.workspace.openTextDocument({
+        language: "json", content: JSON.stringify(report, null, 2)
+      });
+      await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
   const cfg = vscode.workspace.getConfiguration("slime");
   if (!cfg.get("lsp.enabled", true)) return;
 

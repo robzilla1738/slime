@@ -7,34 +7,39 @@ host. Neither script publishes a release.
 
 | Script | Source and contents | Hosts | Compressed archive limit |
 |---|---|---|---:|
-| `package_toolchain.sh` | Uses the current checkout and normally reuses an existing `target/release/slime`. Stages the CLI, runtime sources, Slime skill, license and `SHA256SUMS` for extraction checks. Set `SLIME_DIST_OUT` to retain the verified archive and checksum. | Linux x86-64 and ARM64, macOS x86-64 and ARM64 | Fewer than 15,728,640 bytes (15 MiB) |
+| `package_toolchain.sh` | Runs a locked release build and stages the exact executable Cargo reports, including with a custom target directory. Stages the CLI, runtime sources, Slime skill, license and `SHA256SUMS` for extraction checks. Set `SLIME_DIST_OUT` to retain the verified archive and checksum. | Linux x86-64 and ARM64, macOS x86-64 and ARM64 | Fewer than 15,728,640 bytes (15 MiB) |
 | `package-kit.sh` | Builds from a clean committed `HEAD` with `git archive` and Cargo `--locked --offline`. The filename includes the compiler version and abbreviated commit, and the kit records the full commit. Adds the standard library, examples, sample packages, docs, tools, notices and `files.sha256`. Linux also gets the Lens embedding SDK. Writes the archive and its `.sha256` sidecar to `dist/` after the extracted smoke test. | Linux x86-64 with glibc, macOS ARM64 | Fewer than 10,000,000 bytes (10 MB decimal) |
 
 ## Prerequisites
 
 - Use Rust and Cargo suitable for the checkout (`slime-cli` declares Rust
-  1.98 or newer) and LLVM/Clang 23 with LLD 23. Put `clang`, `clang++` and
-  `wasm-ld` on `PATH`. Have Bash, Git, tar/gzip, a SHA-256 utility, `ar`
-  and `strip`. Use Node 24 for the checks and Python 3 for kit packaging
-  and smoke tests.
+  1.98 or newer). For native macOS executables and Metal shaders, Apple Clang
+  (for example Xcode Clang 21) and the system tools suffice. LLVM/Clang 23 with
+  LLD 23 (`clang`, `clang++`, `wasm-ld`, `llvm-split`) are used for
+  WebAssembly builds (`wasm-ld`), parallel native `--codegen-units`
+  (`llvm-split`), and deterministic cross-OS release builds. Have Bash, Git,
+  tar/gzip, a SHA-256 utility, `ar` and `strip`. Use Node 24 for the checks
+  and Python 3 for kit packaging and smoke tests.
 - On Debian or Ubuntu Linux, provide `build-essential` and `binutils` for
   the native tools and libc/C++ headers. The LLVM packages used by CI are
   `llvm-23`, `clang-23`, `lld-23` and `libclang-rt-23-dev`. Put
   `/usr/lib/llvm-23/bin` first on `PATH` so the unversioned tools resolve
   to that installation.
-- For the Linux kit, install `libdeflate-dev`. The script builds the
-  gzip encoder with `cc -std=c11` and `-ldeflate`, and verifies the gzip
-  round trip before extraction. It also enables fat LTO and one codegen
-  unit for the Rust release compiler while retaining unwinding and the
-  compiler backends. [Linux kit overrides](linux-kit.toml) optimize the
-  CLI and support crates for size. Slime program optimization levels
-  stay unchanged. Both platforms group identical files in the tar stream
+- For the offline SDK kit (Linux and macOS), `package-kit.sh` enables fat
+  LTO and one codegen unit for the Rust release compiler while retaining
+  unwinding and the compiler backends. [Kit overrides](linux-kit.toml)
+  optimize the CLI and support crates for size. Slime program optimization
+  levels stay unchanged. On Linux, install `libdeflate-dev` for the gzip
+  encoder built with `cc -std=c11` and `-ldeflate` (round-trip verified
+  before extraction). Both platforms group identical files in the tar stream
   for compression and keep independent copies with their own manifest entries.
-- On macOS, install the Xcode Command Line Tools for the SDK, system
-  linker, `strip` and `codesign`. Put LLVM 23 and LLD 23 before the
-  Xcode tools on `PATH`. CI installs Homebrew `llvm@23` and `lld`
-  and checks both major versions. The Mac kit uses the usual Cargo
-  release profile, Python gzip and ad hoc signing.
+- On macOS, install the Xcode Command Line Tools for the SDK, Apple Clang
+  (sufficient for native macOS builds and Metal shaders), system linker,
+  `strip` and `codesign`. For WebAssembly (`wasm-ld`), parallel
+  `--codegen-units` (`llvm-split`), or matching CI's deterministic release
+  builds, install Homebrew `llvm@23` and `lld` and put them before the Xcode
+  tools on `PATH` (CI checks both major versions). The Mac kit uses Python
+  gzip and ad hoc signing (no `libdeflate` required).
 
 ## Build and check
 
@@ -48,11 +53,37 @@ bash tools/dist/package_toolchain.sh --verify
 `--verify` extracts the archive, checks its hashes, then runs the guide
 and package smoke test in a temporary directory with an isolated home.
 `--verify-compute` adds a WebAssembly compute build and exercises its CPU
-binding in Node. `--verify-preview` rebuilds the CLI and adds compiler
+binding in Node. `--verify-preview` adds compiler
 identity, test-plan, edition, replay, native reuse and audio cartridge
 checks. Preview needs Chrome or Chromium at one of the paths detected by
 the audio test and a C/C++ toolchain. These checks use the host tools and
 local fixtures.
+
+The optional `--compact` toolchain uses the SDK compiler profile on
+macOS ARM64 and Linux x86-64. It builds offline under a separate
+`compact` target directory, retains all backends and uses the same
+runtime staging and extracted tests. The archive must be under
+10,000,000 bytes. Standard packaging keeps the normal release profile.
+The flags on the compiler build do not change how Slime optimizes your
+application. Compiler performance should be measured separately.
+
+Use separate output directories because the installer expects the same
+filename for both profiles. Run these from the same source revision.
+
+```fish
+env SLIME_DIST_OUT=dist/standard bash tools/dist/package_toolchain.sh --verify-preview
+env SLIME_DIST_OUT=dist/compact bash tools/dist/package_toolchain.sh --compact --verify-preview
+python3 -B tools/dist/compare_toolchains.py --checkout . dist/standard/slime-*.tar.gz dist/compact/slime-*.tar.gz
+```
+
+The comparison reads both archives without executing them. It checks
+the checksum sidecars, manifests, modes and identical runtime payloads.
+The compiler and its manifest may differ. With `--checkout .` it also checks
+the workspace version and matches the mode and content of each staged
+Dispatch file against `apps/dispatch/example.files` and its source. This
+catches equally stale examples in both profiles. Omit this option only for
+a payload comparison independent of a checkout. Use the preview checks above
+for behavior. On Linux the compact build also needs `libdeflate-dev`.
 
 To retain the archive for `tools/dist/install.sh`, set `SLIME_DIST_OUT` to
 an output directory. The script writes `slime-<version>-<target>.tar.gz`

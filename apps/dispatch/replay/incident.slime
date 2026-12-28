@@ -1,0 +1,7 @@
+// Slime retained test v1
+// Companion SHA-256 8a90b465547c2bc68a04a2672e2f60e2739f34b6ed2cf9e23bcd66a3e90d58ad
+// Run with slime test <file> --offline --candidate <path>
+test "retained requests" {
+    assert contract_passed()
+    assert handle_opens() <= 30u64
+}

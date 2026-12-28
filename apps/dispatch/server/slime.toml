@@ -1,0 +1,11 @@
+[package]
+name = "dispatch"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+dispatch_score = { path = "../../../packages/dispatch_score", capabilities = [] }
+
+[[bin]]
+name = "dispatch"
+path = "dispatch.slime"

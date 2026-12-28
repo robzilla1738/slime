@@ -1,0 +1,11 @@
+struct Row { item: i32, stock: i32, cost: i32 }
+fn make_adder(k: i32) -> Fn(i32) -> i32 { |x| x + k }
+
+@export("probe")
+pub fn probe() -> i32 {
+    let mut rows: Map<u32, Row> = Map.new()
+    rows.insert(8u32, Row { item: 2, stock: 3, cost: 7 })
+    let row = rows.remove(8u32).unwrap()
+    let add = make_adder(row.item)
+    add(row.stock * row.cost)
+}

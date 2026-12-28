@@ -11,6 +11,21 @@ Slime achieves compile-time memory safety with **zero garbage collection**, **ze
 - **Move by default:** Assigning or moving `String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, `columns<T>`, or structs/enums containing them transfers ownership and invalidates the source (`E0407` on reuse).
 - **`@copy` (opt-in POD):** Valid only when every field is `Copy` (`E0401` otherwise). Scalars, math vectors/matrices, `bool`, `char`, `()`, and `Id<T>` are implicitly `Copy`.
 
+#### Explicit cloning and comparison
+
+`@derive(Clone)` gives a struct or enum a borrowing `.clone()` method. The new value owns fresh storage for its strings and vectors, including nested payloads. A vector can also be cloned directly when its elements support cloning. `@derive(PartialEq)` compares fields and active variant payloads by value through `==` and `!=`. Both operands remain usable.
+
+```slime
+@derive(Clone, PartialEq)
+struct Label { bytes: Vec<u8> }
+
+fn duplicate(label: Label) -> Label {
+    label.clone()
+}
+```
+
+A derive supports copyable fields, `String`, `Vec`, tuples, `Option`, `Result`, and nested declarations with the same derive. The checker rejects recursive definitions, linear resources, and opaque owners such as atomics. Cloning owned buffers allocates storage and is subject to the usual allocation checks.
+
 ### 1.2 Parameter Passing Modes
 | Signature | Call Site (free `fn`) | Semantics |
 | :--- | :--- | :--- |
@@ -216,6 +231,9 @@ fn inspect(a: String, b: String, mut c: String) -> bool {
 ```
 
 ### 1.3 Non-`Copy` `Vec<T>` Place Indexing
+
+`Vec.remove(i)` returns `Some(element)` and shifts later rows left in order. `Vec.swap_remove(i)` returns the same owned element and fills its slot from the last row in constant time. Both take a `usize` index, require exclusive mutable access, and return `None` without changing the vector when the index is out of range. A match on an indexed element borrows its non-copy payloads. To keep one independently, remove the element or clone it.
+
 - Non-`Copy` `Vec<T>` elements may be indexed in place to read `Copy` fields (`v[i].age`, `v[i].meta.score`), borrow fields or elements (`v[i].name.len()`, `v[i].name.as_str()`, `v[i].name == "alice"`, `println(v[i].name)`, `greet(v[i])`), and mutate in place (`v[i].age = 31`, `v[i].name = String.from("bob")`, `v[i].children.push(...)`), with deterministic `BOUNDS` traps on out-of-range indices.
 - Moving out a whole non-`Copy` element (`let p = v[i]`, `take v[i]`) or a non-`Copy` field (`let s = v[i].name`) fails with `E0401`. An escaping borrow that outlives its owner fails with `E0409`.
 - For a non-`Copy` element, `get` returns an optional shared view. `get_mut` provides an optional exclusive view. The vector owns the elements throughout iteration. Reading a scalar field copies that field. Structural mutation must wait until the last use of an outstanding element view.

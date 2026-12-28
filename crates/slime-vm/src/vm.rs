@@ -199,32 +199,78 @@ impl Releases {
     }
 }
 
-type LiteralPool<'m> = Option<Arc<HashMap<&'m [u8], Arc<[u8]>>>>;
+type LiteralPool = Option<Arc<std::collections::HashSet<Arc<[u8]>>>>;
 
-/// Read-only data compiled once for a group of isolated VM invocations.
-/// The borrowed module pins the exact revision used for the literal pool.
-pub struct VmImage<'m> {
-    module: &'m Module,
-    literals: LiteralPool<'m>,
-    step: Option<FuncId>,
+fn requires_parking(function: &slime_mir::Function) -> bool {
+    matches!(
+        function.intrinsic,
+        Some(MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. })
+    )
 }
 
-impl<'m> VmImage<'m> {
-    pub fn new(module: &'m Module) -> Self {
-        let mut pool = HashMap::new();
+fn parked_task_error() -> VmError {
+    VmError::Runtime(
+        "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
+    )
+}
+
+/// Cached `VmImage` metadata (`StaticBytes` literal set, first `is_step`
+/// `FuncId`, and `requires_parking`). Valid only for the module it was built
+/// from, or after leaf-only patches that preserve all three invariants.
+#[derive(Clone)]
+pub struct VmImageCache {
+    literals: LiteralPool,
+    step: Option<FuncId>,
+    needs_parking: bool,
+}
+
+impl VmImageCache {
+    pub fn new(module: &Module) -> Self {
+        let mut pool = std::collections::HashSet::new();
         let mut step = None;
+        let mut needs_parking = false;
         for function in &module.functions {
+            needs_parking |= requires_parking(function);
             if step.is_none() && function.is_step {
                 step = Some(function.id);
             }
             for stmt in function.blocks.iter().flat_map(|b| &b.stmts) {
                 if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
-                    pool.entry(bytes.as_slice()).or_insert_with(|| Arc::from(bytes.as_slice()));
+                    if !pool.contains(bytes.as_slice()) {
+                        pool.insert(Arc::from(bytes.as_slice()));
+                    }
                 }
             }
         }
         let literals = (!pool.is_empty()).then(|| Arc::new(pool));
-        Self { module, literals, step }
+        Self { literals, step, needs_parking }
+    }
+}
+
+/// Read-only data compiled once for a group of isolated VM invocations.
+pub struct VmImage<'m> {
+    module: &'m Module,
+    literals: LiteralPool,
+    step: Option<FuncId>,
+    needs_parking: bool,
+}
+
+impl<'m> VmImage<'m> {
+    pub fn new(module: &'m Module) -> Self {
+        Self::from_cache(module, &VmImageCache::new(module))
+    }
+
+    /// Bind `cache` to `module`. Callers must guarantee `cache` matches
+    /// `module`'s `StaticBytes` literals, first `is_step` function, and
+    /// parking-intrinsic presence; otherwise `Vm::call` may return stale
+    /// metadata or panic on a missing literal.
+    pub fn from_cache(module: &'m Module, cache: &VmImageCache) -> Self {
+        Self {
+            module,
+            literals: cache.literals.clone(),
+            step: cache.step,
+            needs_parking: cache.needs_parking,
+        }
     }
 
     pub fn module(&self) -> &'m Module {
@@ -244,6 +290,10 @@ impl<'m> VmImage<'m> {
 /// Deterministic MIR Reference Oracle interpreter.
 pub struct Vm<'m> {
     pub module: &'m Module,
+    // The public module reference can be replaced. Only reuse preflight for
+    // the exact immutable module checked when constructing the image.
+    checked_module: &'m Module,
+    needs_parking: bool,
     pub config: VmConfig,
     pub globals: Vec<Value>,
     pub tick: u64,
@@ -253,7 +303,7 @@ pub struct Vm<'m> {
     pub drop_count: u64,
     collection_trace: Option<Box<CollectionTrace>>,
     frames: Vec<Frame>,
-    literals: LiteralPool<'m>,
+    literals: LiteralPool,
     temp_cells: HashMap<u64, Value>,
     next_temp_id: u64,
     heap_cells: HashMap<u64, Value>,
@@ -293,6 +343,8 @@ impl<'m> Vm<'m> {
         let globals = module.globals.iter().map(|g| const_to_value(&g.init)).collect();
         Self {
             literals: image.literals.clone(),
+            checked_module: module,
+            needs_parking: image.needs_parking,
             module,
             config,
             globals,
@@ -1035,6 +1087,13 @@ impl<'m> Vm<'m> {
                 self.chans.insert(id, VmChan { cap, closed: false, buf: VecDeque::with_capacity(cap.min(64)) });
                 Ok(Value::U64(id))
             }
+            MirIntrinsic::ChanNewRendezvous { .. } => {
+                let id = self.next_sync_id;
+                self.next_sync_id += 1;
+                self.alloc_count += 1;
+                self.chans.insert(id, VmChan { cap: 0, closed: false, buf: VecDeque::new() });
+                Ok(Value::U64(id))
+            }
             MirIntrinsic::ChanSend { .. } => {
                 let h = arg_u64(&args, 0, "ChanSend")?;
                 let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanSend expects item".into()))?;
@@ -1049,6 +1108,26 @@ impl<'m> Vm<'m> {
                 }
                 ch.buf.push_back(item);
                 Ok(Value::Bool(true))
+            }
+            MirIntrinsic::ChanTrySendOwned { .. } => {
+                let h = arg_u64(&args, 0, "ChanTrySendOwned")?;
+                let item = args.get(1).cloned().ok_or_else(|| VmError::Runtime("ChanTrySendOwned expects item".into()))?;
+                let Some(Value::Ref(rej_rt)) = args.get(2).cloned() else {
+                    return Err(VmError::Runtime("ChanTrySendOwned expects &mut T out_rejected".into()));
+                };
+                let Some(ch) = self.chans.get_mut(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                if ch.closed {
+                    self.write_ref_simple(&rej_rt, item, span)?;
+                    return Ok(Value::I32(-1));
+                }
+                if ch.buf.len() >= ch.cap {
+                    self.write_ref_simple(&rej_rt, item, span)?;
+                    return Ok(Value::I32(0));
+                }
+                ch.buf.push_back(item);
+                Ok(Value::I32(1))
             }
             MirIntrinsic::ChanRecv { .. } => {
                 let h = arg_u64(&args, 0, "ChanRecv")?;
@@ -1065,7 +1144,7 @@ impl<'m> Vm<'m> {
                     Ok(Value::Bool(false))
                 }
             }
-            MirIntrinsic::ChanTryRecv { .. } => {
+            MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanRecvState { .. } => {
                 let h = arg_u64(&args, 0, "ChanTryRecv")?;
                 let Some(Value::Ref(rt)) = args.get(1).cloned() else {
                     return Err(VmError::Runtime("ChanTryRecv expects &mut T".into()));
@@ -1081,6 +1160,9 @@ impl<'m> Vm<'m> {
                 } else {
                     Ok(Value::I32(0))
                 }
+            }
+            MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } => {
+                Err(parked_task_error())
             }
             MirIntrinsic::ChanClose => {
                 let h = arg_u64(&args, 0, "ChanClose")?;
@@ -1514,6 +1596,13 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         mut tracer: Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
+        if !std::ptr::eq(self.module, self.checked_module) {
+            self.needs_parking = self.module.functions.iter().any(requires_parking);
+            self.checked_module = self.module;
+        }
+        if self.needs_parking {
+            return Err(parked_task_error());
+        }
         self.call_with_tracer_ref(func_id, args, caps, &mut tracer)
     }
 
@@ -2015,15 +2104,97 @@ impl<'m> Vm<'m> {
                 for a in args {
                     eval_args.push(self.eval_operand(frame_idx, a, *span)?);
                 }
-                let res = caps.call_in_task(self.task_id, cap, method, &eval_args);
+                let slice_target = if (cap == "Fs" && method == "file_read")
+                    || (cap == "Net" && method == "tcpstream_read")
+                {
+                    match eval_args.get(1) {
+                        Some(Value::Slice { target, start, len }) => {
+                            Some((target.clone(), *start, *len))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let (call_method, call_args) = if let Some((_, _, cap_len)) = &slice_target {
+                    let mut cargs = vec![eval_args[0].clone(), Value::U64(*cap_len as u64)];
+                    if cap == "Net" {
+                        if let Some(dl) = eval_args.get(2) {
+                            cargs.push(dl.clone());
+                        }
+                    }
+                    let mname = if cap == "Fs" { "file_read_into" } else { "tcpstream_read_into" };
+                    (mname, cargs)
+                } else {
+                    let mut norm_args = Vec::with_capacity(eval_args.len());
+                    for v in &eval_args {
+                        match v {
+                            Value::Slice { .. } => {
+                                let bytes = self.read_str_bytes(v, *span)?;
+                                norm_args.push(Value::Array(
+                                    bytes.into_iter().map(|b| Value::U32(u32::from(b))).collect(),
+                                ));
+                            }
+                            _ => norm_args.push(v.clone()),
+                        }
+                    }
+                    (method.as_str(), norm_args)
+                };
+                let res = caps.call_in_task(self.task_id, cap, call_method, &call_args);
                 if let Some(hook) = tracer.as_deref_mut() {
-                    hook.on_capability_in_task(self.task_id, cap, method, &eval_args, res.as_ref().map_err(|code| *code));
+                    hook.on_capability_in_task(self.task_id, cap, method, &call_args, res.as_ref().map_err(|code| *code));
                 }
-                let res = res.map_err(|code| {
+                let mut res = res.map_err(|code| {
                     let msg = format!("capability call `{}.{}` failed", cap, method);
                     self.record_trap(code, TrapOperandKind::None, 0, 0, &msg, *span)
                 })?;
+                if let Some((target, start, cap_len)) = slice_target {
+                    if let Value::Enum { id, variant: 0, ref payload } = res {
+                        let bytes: Vec<u8> = match payload.first() {
+                            Some(Value::Array(items)) => items
+                                .iter()
+                                .filter_map(|v| match v {
+                                    Value::U32(b) => Some(*b as u8),
+                                    _ => None,
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        let n = bytes.len().min(cap_len);
+                        self.mutate_target(&target, *span, |root, steps| {
+                            let base = step_mut(root, steps, *span)?;
+                            match base {
+                                Value::Table(tbl) => {
+                                    for (i, &b) in bytes[..n].iter().enumerate() {
+                                        if let Err(code) = tbl.write_row(start + i, Value::U32(u32::from(b))) {
+                                            return Err(VmError::Trap {
+                                                code,
+                                                message: "read buffer write failed".into(),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                Value::Array(items) => {
+                                    for (i, &b) in bytes[..n].iter().enumerate() {
+                                        if let Some(slot) = items.get_mut(start + i) {
+                                            *slot = Value::U32(u32::from(b));
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                _ => Err(VmError::Runtime("read buffer must be byte array/table".into())),
+                            }
+                        })?;
+                        res = Value::Enum { id, variant: 0, payload: vec![Value::U64(n as u64)] };
+                    }
+                }
                 if let Some(d) = dst {
+                    let func = &self.module.functions[self.frames[frame_idx].func_id.index()];
+                    if let Ok((dst_ty, _)) = slime_mir::place_type(self.module, func, d) {
+                        crate::caps::normalize_cap_value(self.module, &dst_ty, &mut res);
+                    }
                     self.write_place(frame_idx, d, res, *span, tracer)?;
                 }
             }
@@ -2431,7 +2602,12 @@ impl<'m> Vm<'m> {
             }
             Rvalue::StaticBytes(bytes) => Ok(Value::Slice {
                 target: RefTarget::StaticBytes {
-                    bytes: self.literals.as_ref().expect("module literal pool")[bytes.as_slice()].clone(),
+                    bytes: self
+                        .literals
+                        .as_ref()
+                        .and_then(|pool| pool.get(bytes.as_slice()))
+                        .expect("module literal pool")
+                        .clone(),
                     steps: Vec::new(),
                 },
                 start: 0,
@@ -4435,5 +4611,86 @@ mod tests {
             assert_eq!(vm.temp_cells.len(), 1);
             assert_eq!(vm.temp_cells.get(&saved), Some(&Value::I32(99)));
         }
+    }
+
+    #[test]
+    fn vm_image_cache_reuses_literals_step_and_parking_metadata() {
+        let span = slime_mir::Span::default();
+        let mut module = Module::new("cache");
+        let mut first = Function::new("lit_a", Type::U64, span);
+        let a_local = first.add_local(
+            "s",
+            Type::Slice {
+                mutable: false,
+                elem: Box::new(Type::U32),
+            },
+            false,
+            span,
+        );
+        let a_entry = first.add_block();
+        first.block_mut(a_entry).push(Statement::Assign {
+            place: Place::local(a_local),
+            rvalue: Rvalue::StaticBytes(b"abc".to_vec()),
+            span,
+        });
+        first.block_mut(a_entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::U64(3)),
+            span,
+        });
+        let a_id = module.add_function(first);
+
+        let mut second = Function::new("step_fn", Type::Unit, span);
+        second.is_step = true;
+        let b_local = second.add_local(
+            "s",
+            Type::Slice {
+                mutable: false,
+                elem: Box::new(Type::U32),
+            },
+            false,
+            span,
+        );
+        let b_entry = second.add_block();
+        second.block_mut(b_entry).push(Statement::Assign {
+            place: Place::local(b_local),
+            rvalue: Rvalue::StaticBytes(b"abc".to_vec()),
+            span,
+        });
+        second.block_mut(b_entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span,
+        });
+        let step_id = module.add_function(second);
+
+        let cache = VmImageCache::new(&module);
+        assert_eq!(cache.literals.as_ref().map(|p| p.len()), Some(1));
+        assert_eq!(cache.step, Some(step_id));
+        assert!(!cache.needs_parking);
+
+        let image = VmImage::from_cache(&module, &cache);
+        assert_eq!(image.default_step(), Some(step_id));
+        let mut vm = image.instantiate();
+        assert_eq!(
+            vm.call(a_id, Vec::new(), &mut NullCapabilities, None)
+                .expect("cached literal call"),
+            Value::U64(3)
+        );
+
+        let mut parked = Module::new("parked");
+        let mut wait_fn = Function::new("wait_fn", Type::Unit, span);
+        wait_fn.intrinsic = Some(MirIntrinsic::ChanRecvWait { elem_ty: Type::I32 });
+        let wait_entry = wait_fn.add_block();
+        wait_fn.block_mut(wait_entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span,
+        });
+        let wait_id = parked.add_function(wait_fn);
+        let parked_cache = VmImageCache::new(&parked);
+        assert!(parked_cache.needs_parking);
+        let mut parked_vm = VmImage::from_cache(&parked, &parked_cache).instantiate();
+        assert!(matches!(
+            parked_vm.call(wait_id, Vec::new(), &mut NullCapabilities, None),
+            Err(VmError::Runtime(msg)) if msg.contains("parked-task resumption")
+        ));
     }
 }

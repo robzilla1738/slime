@@ -1,0 +1,202 @@
+// Loopback cash register. Each decimal X-Request-Id is one purchase key.
+// The wire format is the canonical object {"cents":N} with positive u32 N.
+const FOREVER: u64 = 18446744073709551615u64
+
+struct Response { status: u32, body: String }
+
+fn bad(status: u32) -> Response {
+    Response { status, body: String.from("{}") }
+}
+
+fn positive(bytes: [u8]) -> i64 {
+    if bytes.len() == 0usize || bytes.len() > 10usize || bytes[0] == 48u8 { return 0i64 }
+    let mut n = 0i64
+    let mut i = 0usize
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return 0i64 }
+        n = n * 10i64 + (b - 48u8).to_u64().to_i64()
+        i += 1usize
+    }
+    if n > 4294967295i64 { 0i64 } else { n }
+}
+
+fn price(bytes: [u8]) -> i64 {
+    let prefix = "{\"cents\":".as_bytes()
+    if bytes.len() < prefix.len() + 2usize || bytes[bytes.len()-1usize] != 125u8 { return 0i64 }
+    let mut i = 0usize
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] { return 0i64 }
+        i += 1usize
+    }
+    positive(bytes[i..bytes.len()-1usize])
+}
+
+fn decimal(mut text: String, n: i64) {
+    if n >= 10i64 { decimal(mut text, n / 10i64) }
+    let _ = text.push_scalar(48u32 + (n % 10i64).to_u64().to_u32())
+}
+
+fn receipt(id: i64, cents: i64) -> Response {
+    let mut body = String.from("{\"purchase\":")
+    decimal(mut body, id)
+    body.push_str(",\"cents\":")
+    decimal(mut body, cents)
+    body.push_str("}")
+    Response { status: 201u32, body }
+}
+
+fn setup(db: DbConn) -> bool uses { Db } {
+    let stmt = match db.prepare("CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY,cents INTEGER NOT NULL CHECK(cents>0))") {
+        Ok(s) => s, Err(_) => { return false }
+    }
+    let ok = match stmt.exec(FOREVER) { Ok(_) => true, Err(_) => false }
+    let _ = stmt.finalize()
+    ok
+}
+
+fn record_purchase(db: DbConn, id: i64, cents: i64, dl: u64) -> Response uses { Db } {
+    let find = match db.prepare("SELECT id,cents FROM purchases WHERE id=?") {
+        Ok(s) => s, Err(_) => { return bad(503u32) }
+    }
+    let mut found = -1i64
+    let mut amount = -1i64
+    match find.bind_i64(1i32, id) {
+        Ok(_) => {
+            match find.query(dl) {
+                Ok(rows) => {
+                    if rows.row_count() == 0u32 {
+                        found = 0i64
+                    } else {
+                        found = match rows.cell_i64(0u32,0u32) { Ok(n) => n, Err(_) => -1i64 }
+                        amount = match rows.cell_i64(0u32,1u32) { Ok(n) => n, Err(_) => -1i64 }
+                    }
+                    let _ = rows.free()
+                }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = find.finalize()
+    if found < 0i64 || (found > 0i64 && amount <= 0i64) { return bad(503u32) }
+    if found > 0i64 {
+        if amount != cents { return bad(409u32) }
+        return receipt(found, amount)
+    }
+    let create = match db.prepare("INSERT INTO purchases(id,cents) VALUES(?,?)") {
+        Ok(s) => s, Err(_) => { return bad(503u32) }
+    }
+    let first = match create.bind_i64(1i32,id) { Ok(_) => true, Err(_) => false }
+    let second = match create.bind_i64(2i32,cents) { Ok(_) => true, Err(_) => false }
+    let mut written = false
+    if first && second {
+        written = match create.exec(dl) { Ok(n) => n == 1u64, Err(_) => false }
+    }
+    let _ = create.finalize()
+    if written { receipt(id, cents) } else { bad(503u32) }
+}
+
+fn checkout(db: DbConn, id: i64, cents: i64, dl: u64) -> Response uses { Db } {
+    if id == 0i64 || cents == 0i64 { return bad(400u32) }
+    let tx = match db.begin_tx(dl) { Ok(t) => t, Err(_) => { return bad(503u32) } }
+    let result = record_purchase(db, id, cents, dl)
+    if result.status != 201u32 {
+        let _ = tx.rollback()
+        result
+    } else {
+        match tx.commit() { Ok(_) => result, Err(_) => bad(503u32) }
+    }
+}
+
+fn receive(db: DbConn, mut client: TcpStream, dl: u64) -> Response uses { Db, Net, Http } {
+    let mut message: Vec<u8> = Vec.new()
+    while message.len() < 4128usize {
+        let mut chunk = [0u8; 1024]
+        let n = match client.read(chunk.as_slice(), dl) {
+            Ok(n) => n, Err(_) => { return bad(400u32) }
+        }
+        if n == 0usize { return bad(400u32) }
+        let mut i = 0usize
+        while i < n { message.push(chunk[i]); i += 1usize }
+        match Http.parse_request(message.as_slice(), 24u32, 4096u32, 32u32) {
+            Ok(req) => {
+                let method = req.method()
+                let path = req.path()
+                let id = match req.header("x-request-id") {
+                    Some(v) => positive(v.as_str().as_bytes()), None => 0i64
+                }
+                let chunked = match req.header("transfer-encoding") { Some(_) => true, None => false }
+                let body = req.body()
+                let _ = req.free()
+                if chunked || method.as_str() != "POST" || path.as_str() != "/purchases" { return bad(400u32) }
+                return checkout(db, id, price(body.as_slice()), dl)
+            }
+            Err(e) => { if e != -1i32 { return bad(400u32) } }
+        }
+    }
+    bad(400u32)
+}
+
+fn send(mut client: TcpStream, reply: Response, dl: u64) uses { Net, Http } {
+    let reason = if reply.status == 201u32 { "Created" } else if reply.status == 409u32 { "Conflict" } else if reply.status == 400u32 { "Bad Request" } else { "Service Unavailable" }
+    match Http.encode_response(reply.status, reason, "application/json", "", reply.body.as_str().as_bytes(), false) {
+        Ok(raw) => {
+            let bytes = raw.as_slice()
+            let mut pos = 0usize
+            while pos < bytes.len() {
+                match client.write(bytes[pos..bytes.len()], dl) {
+                    Ok(0usize) => { return }
+                    Ok(n) => { pos += n }
+                    Err(_) => { return }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn serve(db: DbConn, listener: TcpListener) uses { Net, Clock, Process, Db, Http } {
+    while !Process.shutdown_requested() {
+        match listener.accept(Clock.deadline_after_ns(50000000u64)) {
+            Ok(pair) => {
+                let (socket, _peer) = pair
+                let mut client = socket
+                let dl = Clock.deadline_after_ns(3000000000u64)
+                let reply = receive(db, mut client, dl)
+                send(mut client, reply, dl)
+                let _ = client.shutdown_write()
+                let _ = client.close()
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+pub fn main() -> i32 uses { Net, Clock, Process, Db, Http, Console } {
+    Process.install_shutdown_signals()
+    if Process.arg_count() != 5u32 { return 2i32 }
+    let a = Process.arg(1u32)
+    let b = Process.arg(3u32)
+    if a.as_str() != "--db" || b.as_str() != "--port" { return 2i32 }
+    let path = Process.arg(2u32)
+    let value = Process.arg(4u32)
+    let port = positive(value.as_str().as_bytes())
+    if port > 65535i64 || (port == 0i64 && value.as_str() != "0") { return 2i32 }
+    let db = match Db.open(path.as_str(), FOREVER) { Ok(d) => d, Err(_) => { return 3i32 } }
+    let mut exit = 4i32
+    if setup(db) {
+        match Net.tcp_listen(SockAddr.loopback(port.to_u64().to_u32())) {
+            Ok(listener) => {
+                match listener.local_addr() {
+                    Ok(addr) => { println(addr.port()); serve(db, listener); exit = 0i32 }
+                    Err(_) => {}
+                }
+                let _ = listener.close()
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = db.close()
+    exit
+}

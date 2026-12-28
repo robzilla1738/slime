@@ -504,3 +504,75 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn local_yank_denies_new_adds_but_preserves_exact_signed_recovery() {
+    use slime_pkg::{restore_registry_package, yank_registry_version};
+
+    let base = tmp_dir("registry_yank");
+    let registry = base.join("registry");
+    let package = registry.join("math");
+    let index = registry.join("index/math.json");
+    let version = semver::Version::new(1, 0, 0);
+    write_pkg(&package, "math", "1.0.0", "", "pub fn answer() -> i32 { 42 }");
+    let digest = hash_package_dir(&package).expect("digest");
+    let key = Ed25519Keypair::from_seed([49; 32]);
+    let pk = key.public_key_hex();
+    let signature = key.sign_package("math", "1.0.0", &digest);
+    let entry = format!(
+        r#"[{{"version":"1.0.0","path":"math","sha256":"{digest}","ed25519_pubkey":"{pk}","ed25519_sig":"{signature}"}}]"#
+    );
+    fs::create_dir_all(registry.join("index")).expect("index");
+    fs::write(&index, &entry).expect("version");
+    let request = AddRequest::Registry {
+        registry: registry.clone(),
+        name: "math".into(),
+        version: version.clone(),
+        trusted_pubkey_hex: Some(pk),
+    };
+    let client = base.join("client");
+    let consumer = "use math.answer\npub fn read() -> i32 { answer() }";
+    write_pkg(&client, "client", "1.0.0", "", consumer);
+    add_package(&client, &request, TargetKind::Native).expect("first install");
+    let manifest = fs::read(client.join("slime.toml")).expect("pinned manifest");
+    let lock = fs::read(client.join("slime.lock")).expect("signed lock");
+    assert!(yank_registry_version(&registry, "math", &semver::Version::new(2, 0, 0)).is_err());
+    assert!(yank_registry_version(&registry, "../math", &version).is_err());
+    for _ in 0..2 {
+        yank_registry_version(&registry, "math", &version).expect("idempotent yank");
+    }
+    assert_eq!(fs::read_to_string(&index).expect("preserved index"), entry);
+    assert_eq!(hash_package_dir(&package).expect("preserved source"), digest);
+    let options = CompilePkgOptions { locked: true, offline: true, ..Default::default() };
+    compile_package(&client, &options).expect("signed client remains buildable");
+    let rebuilt = compile_package(&client, &CompilePkgOptions::default()).expect("ordinary rebuild");
+    assert_eq!(rebuilt.lockfile, Lockfile::load(&client.join("slime.lock")).expect("signed lock"));
+    let fresh = base.join("fresh");
+    write_pkg(&fresh, "client", "1.0.0", "", consumer);
+    let rejected = add_package(&fresh, &request, TargetKind::Native).expect_err("new resolution");
+    assert!(rejected.contains("yanked"), "{rejected}");
+    assert!(!fresh.join(".slime").exists());
+    fs::write(fresh.join("slime.toml"), &manifest).expect("copy declaration");
+    assert!(restore_registry_package(&fresh, "math").is_err());
+    let mut altered = Lockfile::load(&client.join("slime.lock")).expect("read lock");
+    let pin = altered.packages.iter_mut().find(|p| p.name == "math").expect("math");
+    pin.ed25519_sig = Some("00".repeat(64));
+    altered.save(&fresh.join("slime.lock")).expect("different signature");
+    assert!(restore_registry_package(&fresh, "math").expect_err("mismatch").contains("signed lock mismatch"));
+    assert!(!fresh.join(".slime").exists());
+    fs::write(fresh.join("slime.lock"), &lock).expect("copy signed lock");
+    restore_registry_package(&fresh, "math").expect("rehydrate missing cache");
+    compile_package(&fresh, &options).expect("recovered client");
+    assert_eq!(fs::read(fresh.join("slime.toml")).expect("manifest"), manifest);
+    assert_eq!(fs::read(fresh.join("slime.lock")).expect("lock"), lock);
+    let mut stripped = Lockfile::load(&fresh.join("slime.lock")).expect("signed lock");
+    for package in &mut stripped.packages {
+        package.ed25519_pubkey = None;
+        package.ed25519_sig = None;
+    }
+    stripped.save(&fresh.join("slime.lock")).expect("unsigned lock");
+    for opts in [options, CompilePkgOptions::default()] {
+        let errors = compile_package(&fresh, &opts).expect_err("unsigned cache must fail");
+        assert!(errors.iter().any(|e| e.message.contains("signed lock entry")));
+    }
+}

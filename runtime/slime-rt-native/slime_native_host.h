@@ -90,6 +90,22 @@ void     slime_fb_free(SlimeFrameBuffer *fb);
 void     slime_fb_clear(SlimeFrameBuffer *fb, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void     slime_fb_blend_pixel(SlimeFrameBuffer *fb, int32_t x, int32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void     slime_fb_fill_rect(SlimeFrameBuffer *fb, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+/* Shared software rasterizer for live and headless hosts. */
+void slime_fb_fill_triangle(
+    SlimeFrameBuffer *fb,
+    float x0, float y0,
+    float x1, float y1,
+    float x2, float y2,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a
+);
+void slime_fb_draw_text(
+    SlimeFrameBuffer *fb,
+    int32_t x, int32_t y,
+    const char *text,
+    uint32_t scale,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a
+);
+
 void     slime_fb_draw_circle(SlimeFrameBuffer *fb, float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void     slime_fb_draw_soa_particles(
     SlimeFrameBuffer *fb,

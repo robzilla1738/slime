@@ -21,6 +21,47 @@ In `TokenBucket.try_take`, change `now_ms > self.last_ms` to `now_ms > true`. Se
 - The outline and diagnostics refer to the active buffer. Slime LSP checks it against the project loaded from disk. The results cover that file and do not run tests or certify the entire package.
 - Opening a different file or reopening the current one asks before discarding edits. The browser keeps up to 200 undo steps in memory for a single open file.
 
+### External saves and competing edits
+
+The editor keeps one file descriptor for the last source read or saved. It checks the path and read permission before reusing it, then reads the bytes again. Replacing the file from another editor changes the descriptor on the next read. Saving a stale version still returns HTTP 409.
+
+The service checks the original and staged file metadata again after reading the staged bytes. A detected change stops the save before rename. This narrows the race with another writer. The checks and rename are separate filesystem operations, so use a single writer when coordinating edits.
+
+After building the web bindings, run `node --test apps/slime_editor/save.test.mjs` to exercise replacement, descriptor reuse and conflicts during the final read. The [standalone disk benchmark](../../bench/v008/editor/README.md#f100-disk-saves) includes the time spent by a separate watcher opening the replacement.
+
+## Pair the editor with a disk watcher on macOS
+
+For a trusted local package, you can run the editor and an independent
+`slime check --watch` together. Build the compiler and web bindings above
+first. Use Node 24 with its development headers and a C compiler.
+
+```fish
+node apps/slime_editor/build-descriptor.mjs
+node apps/slime_editor/watch.mjs packages/rate_limiter
+```
+
+The launcher prints the editor URL to stderr and newline-delimited disk
+check results to stdout. Open the URL, save an edit and look for
+`vnode_refresh.adopted` in the next check. One means the watcher used an
+open file from the editor. Zero means it did not. An unchanged save
+doesn't require another disk generation. Ctrl+C stops both processes.
+An optional second argument selects a trusted compiler for both processes.
+
+The editor offers an open file over a private Unix socket immediately
+before atomic rename. No filenames, bytes or check results are sent over
+that socket. The watcher accepts only a matching, readable, single-link
+regular file for a known source. It reads from offset zero without moving
+the editor's cursor, checks the path again and reconciles the project.
+If an offer is stale, missing or unusable, normal disk checks continue.
+
+The watcher receives a duplicate of the editor's read/write descriptor
+and uses it only for positional reads and notifications. Run both
+processes as the same user with a trusted compiler. The browser never
+receives this descriptor. The normal server and other editors require
+no native add-on. Their independent disk checks still reopen changed files.
+See the [F100 comparison](../../bench/v008/editor/README.md#compare-macos-descriptor-handoff)
+for the workload and limitations.
+
 ## Verify
 
 ```fish

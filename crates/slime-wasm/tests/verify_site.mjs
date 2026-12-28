@@ -88,6 +88,7 @@ const pending = new Map();
 const consoleErrors = [];
 const pageErrors = [];
 const failedRequests = [];
+const serviceRequests = [];
 
 function createCdp(url) {
   const ws = new WebSocket(url);
@@ -102,6 +103,8 @@ function createCdp(url) {
       pageErrors.push(msg.params.exceptionDetails?.text || JSON.stringify(msg.params));
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
       consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description ?? "").join(" "));
+    } else if (msg.method === "Network.requestWillBeSent" && msg.params.request.url.startsWith("http://127.0.0.1:8791/")) {
+      serviceRequests.push(msg.params.request.url);
     } else if (msg.method === "Network.responseReceived" && msg.params.response.status >= 400) {
       failedRequests.push(`${msg.params.response.status} ${msg.params.response.url}`);
     }
@@ -160,8 +163,36 @@ try {
   if (playgroundUrl !== baseUrl) {
     await waitFor(cdp, `document.querySelector("h1 img")?.naturalWidth > 0`, 10000, "Slime wordmark");
     const install = await evalJs(cdp, `document.querySelector("#install .setup p")?.textContent`);
-    assert.match(install, /v0\.0\.6 development release/);
+    assert.match(install, /v0\.0\.8 development preview/);
+    const warning = await evalJs(cdp, 'document.querySelector(".hero .warning")?.innerText');
+    assert.match(warning, /Very early preview .*v0\.0\.8 in development/);
+    assert.match(warning, /can generate incorrect code/);
     await saveShot(cdp, "00-home.png");
+    const dispatchLink = `document.querySelector('.gallery a[href="demos/dispatch.html"]')`;
+    for (const width of [1440, 390]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width === 390 });
+      await evalJs(cdp, "scrollTo({top:0,behavior:'instant'})");
+      if (width === 390) await saveShot(cdp, "00-home-mobile.png");
+      await evalJs(cdp, `${dispatchLink}.scrollIntoView({block:'center',behavior:'instant'})`);
+      await waitFor(cdp, "document.querySelector('.preview img')?.naturalWidth > 0", 5000, "showcase image");
+      assert.equal(await evalJs(cdp, 'document.documentElement.scrollWidth <= innerWidth'), true, `Home overflow at ${width}px`);
+      await saveShot(cdp, `00-showcase-${width}.png`);
+    }
+    await evalJs(cdp, `${dispatchLink}.click()`);
+    await waitFor(cdp, 'document.querySelector("#winner")?.textContent.startsWith("Point #")', 15000, "Dispatch simulation");
+    assert.equal(await evalJs(cdp, 'document.querySelector("#network").textContent'), "Simulation · read only");
+    assert.equal(await evalJs(cdp, 'document.querySelector("#count").textContent.replace(/[^0-9]/g,"")'), "100003");
+    assert.equal(await evalJs(cdp, '["dataset","reserve","cancel"].every(id => document.getElementById(id).disabled)'), true);
+    await evalJs(cdp, `for (const [id, n] of [["x",10],["y",10],["radius",1]]) document.getElementById(id).value = n;
+      document.getElementById("query").requestSubmit()`);
+    await waitFor(cdp, 'document.querySelector("#winner").textContent === "Point #7"', 10000, "Dispatch tie by lowest eligible ID");
+    assert.equal(await evalJs(cdp, 'document.documentElement.scrollWidth <= innerWidth'), true, "Dispatch overflow");
+    await saveShot(cdp, "00-dispatch-mobile.png");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await saveShot(cdp, "00-dispatch.png");
+    assert.deepEqual(serviceRequests, [], "The public Dispatch bundle contacted a local service");
+    await cdp.send("Page.navigate", { url: baseUrl });
+    await waitFor(cdp, 'document.querySelector(".actions a")', 10000, "home restored");
     await evalJs(cdp, `document.querySelector('.actions a[href="playground.html"]').click()`);
   }
 
@@ -238,8 +269,8 @@ try {
     typeCount: document.querySelectorAll("#code-highlight .tok-type").length,
     highlightMatches: document.getElementById("code-highlight").textContent === (document.getElementById("code-input").value.endsWith("\\n") ? document.getElementById("code-input").value + "\\n" : document.getElementById("code-input").value),
   })`);
-  assert.equal(chromeMeta.version, "v0.0.6 dev", `Unexpected version badge: ${chromeMeta.version}`);
-  assert.match(chromeMeta.description, /v0\.0\.6 development release/);
+  assert.equal(chromeMeta.version, "v0.0.8 preview", `Unexpected version badge: ${chromeMeta.version}`);
+  assert.match(chromeMeta.description, /v0\.0\.8 .*very early development preview/);
   assert.ok(chromeMeta.links.length >= 4, `Expected GitHub/Spec/SKILL.md links, got ${JSON.stringify(chromeMeta.links)}`);
   assert.ok(chromeMeta.kwCount > 0 && chromeMeta.attrCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
   assert.equal(chromeMeta.highlightMatches, true, "Syntax highlight text drifted from textarea value");
@@ -477,7 +508,7 @@ try {
   assert.deepEqual(pageErrors, [], `Page errors: ${JSON.stringify(pageErrors)}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${JSON.stringify(consoleErrors)}`);
   if (orbit) console.log("PASS Orbit offline, backend controls, comparison availability, fallback and mobile layouts");
-  else console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, v0.0.6 development release labels + Rewind & Prove + edition 0.5 presets + E0404 + shaders + ledger + live demos + mobile widths verified.");
+  else console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, v0.0.8 preview labels + Rewind & Prove + edition 0.5 presets + E0404 + shaders + ledger + live demos + mobile widths verified.");
 } catch (err) {
   console.error(err);
   process.exitCode = 1;

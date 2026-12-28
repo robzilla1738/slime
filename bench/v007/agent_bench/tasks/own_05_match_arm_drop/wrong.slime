@@ -1,0 +1,16 @@
+@linear
+pub struct Tx { pub amount: u64 }
+
+@no_alloc
+fn commit(take tx: Tx) -> u64 { let Tx { amount } = tx; amount }
+@no_alloc
+fn rollback(take tx: Tx) -> u64 { let Tx { amount: _ } = tx; 0u64 }
+
+@no_alloc
+pub fn run_tx(amount: u64, code: u32) -> u64 {
+    let tx = Tx { amount }
+    match code {
+        0u32 => commit(take tx),
+        _ => commit(take tx),
+    }
+}

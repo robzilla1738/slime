@@ -1,0 +1,8 @@
+@copy
+pub struct MaxOut { pub value: u32, pub steps: u32 }
+
+@no_alloc
+pub fn max_value_with_steps(xs: [u32]) -> MaxOut {
+    let _ = xs
+    MaxOut { value: 9u32, steps: 0u32 }
+}

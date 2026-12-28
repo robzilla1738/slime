@@ -69,10 +69,12 @@ impl Plan {
         Read::by_ref(&mut store)
             .take(LIMIT + 1)
             .read_to_end(&mut data)?;
-        // Invalidate before executing. A killed runner cannot resurrect an older pass.
+        // Truncate before executing so a killed runner leaves an empty slot and
+        // cannot resurrect an older pass. This is a disposable local cache:
+        // process crashes observe the truncation in the page cache, and torn
+        // writes fail the BLAKE3 checksum on read and fall back to cold runs.
         store.set_len(0)?;
         store.rewind()?;
-        store.sync_data()?;
         static BUILD: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
         let build = if let Some(build) = BUILD.get() {
             *build
@@ -101,10 +103,10 @@ impl Plan {
         })
     }
 
-    pub fn decide(&mut self, module: &Module, fid: FuncId, name: &str) -> Decision {
+    pub fn decide(&mut self, module: &Module, fid: FuncId, name: &str, max_steps: u64) -> Decision {
         let id = blake3::keyed_hash(&self.workspace, name.as_bytes()).to_string();
         let mut dependencies = std::mem::take(&mut self.spare);
-        let result = self.fingerprint(module, fid, name, &mut dependencies);
+        let result = self.fingerprint(module, fid, name, max_steps, &mut dependencies);
         // Blocked tests can leave a partially traversed graph. Restore the
         // marks here, even if the decision is never recorded.
         for dependency in &dependencies {
@@ -151,7 +153,7 @@ impl Plan {
         self.store
             .write_all(blake3::hash(data.as_bytes()).as_bytes())?;
         self.store.write_all(data.as_bytes())?;
-        self.store.sync_data()
+        Ok(())
     }
 }
 
@@ -253,6 +255,7 @@ impl Plan {
         m: &Module,
         fid: FuncId,
         name: &str,
+        max_steps: u64,
         deps: &mut Vec<FuncId>,
     ) -> Result<String, &'static str> {
         if m.contains_secrets {
@@ -266,6 +269,7 @@ impl Plan {
         }
         let mut h = blake3::Hasher::new();
         h.update(self.context.as_bytes());
+        h.update(&max_steps.to_le_bytes());
         // Release expectations live outside the MIR body. Changing only the
         // fixture must invalidate this test even when every callee is reused.
         if let Some(expected) = m.release_tests.get(name) {

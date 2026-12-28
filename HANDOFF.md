@@ -1,10 +1,12 @@
 # Slime contributor handoff
 
-**Next release → [v0.0.7 checklist and reproduction steps](docs/v0.0.7-handoff.md).** Keep the replay regression checks in the release suite. The notes below describe the v0.0.6 preview and historical architecture.
+**0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) covers setup, checks, remaining work and release blockers. See also the [0.0.7 checklist](docs/v0.0.7-handoff.md).
 
-The CLI reports `slime 0.0.6`. The compiler numbering reset preserves existing language editions and application versions. Older releases can sort higher, so verify the installed binary with `slime --version`. See the [installation notes](docs/v0.0.6-release.md#upgrading-a-project) for projects that pin the compiler in `slime.lock`.
+## Historical 0.0.6 notes
 
-## Current preview
+The 0.0.6 CLI reports `slime 0.0.6`. The compiler numbering reset preserves existing language editions and application versions. Older releases can sort higher, so verify the installed binary with `slime --version`. See the [installation notes](docs/v0.0.6-release.md#upgrading-a-project) for projects that pin the compiler in `slime.lock`.
+
+## 0.0.6 preview
 
 - The editor checks unsaved buffers against their owning package. The [editor results](docs/v0.6-report.md#checking-the-active-editor-buffer) distinguish the active file from downstream workspace checks.
 - [Native library reuse](docs/v0.6-report.md#native-libraries-for-c-and-rust) and [publication recovery](docs/v0.6-report.md#binary-publication-recovery) have separate coverage. Review the [worker failure boundaries](docs/v0.6-report.md#failed-joins-inside-native-task-callees) before relying on cleanup across foreign calls.

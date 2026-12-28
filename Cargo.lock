@@ -355,6 +355,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -492,6 +502,12 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "log"
@@ -662,6 +678,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags 2.13.2",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -746,11 +775,11 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slime-app"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-check"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
  "slime-gpu",
@@ -760,12 +789,13 @@ dependencies = [
 
 [[package]]
 name = "slime-cli"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "gimli",
  "nix",
  "notify",
+ "rustix",
  "semver",
  "slime-app",
  "slime-check",
@@ -785,11 +815,12 @@ dependencies = [
  "slime-replay",
  "slime-syntax",
  "slime-vm",
+ "spirv",
 ]
 
 [[package]]
 name = "slime-cranelift"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -805,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "slime-db"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -820,25 +851,26 @@ dependencies = [
 
 [[package]]
 name = "slime-debug"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-replay",
 ]
 
 [[package]]
 name = "slime-diagnostics"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-gpu"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "naga",
+ "spirv",
 ]
 
 [[package]]
 name = "slime-hir"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
  "slime-stdlib",
@@ -847,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "slime-interop"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "flate2",
  "slime-diagnostics",
@@ -857,11 +889,11 @@ dependencies = [
 
 [[package]]
 name = "slime-io"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-llvm"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
  "slime-mir",
@@ -870,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "slime-lower"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-check",
  "slime-cranelift",
@@ -887,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "slime-lsp"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-db",
  "slime-diagnostics",
@@ -897,19 +929,19 @@ dependencies = [
 
 [[package]]
 name = "slime-math"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-mir"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-net"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-pkg"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "semver",
  "sha2",
@@ -926,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "slime-replay"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-llvm",
  "slime-mir",
@@ -935,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "slime-stdlib"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -949,22 +981,25 @@ dependencies = [
 
 [[package]]
 name = "slime-store"
-version = "0.0.6"
+version = "0.0.8"
 
 [[package]]
 name = "slime-syntax"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-diagnostics",
 ]
 
 [[package]]
 name = "slime-tasks"
-version = "0.0.6"
+version = "0.0.8"
+dependencies = [
+ "slime-io",
+]
 
 [[package]]
 name = "slime-vm"
-version = "0.0.6"
+version = "0.0.8"
 dependencies = [
  "slime-gpu",
  "slime-math",

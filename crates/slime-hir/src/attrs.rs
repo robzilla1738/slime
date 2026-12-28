@@ -41,6 +41,8 @@ pub struct BudgetAttr {
 pub struct ValidatedAttrs {
     /// `@copy` opt-in POD marker.
     pub is_copy: bool,
+    /// Per-test VM execution budget. Zero explicitly disables the limit.
+    pub max_steps: Option<u64>,
     /// `@linear` opt-in must-consume resource marker.
     pub is_linear: bool,
     /// `@world` closed state-graph marker.
@@ -91,26 +93,47 @@ pub fn validate_attrs(
     is_module: bool,
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
-    validate_for_site(attrs, is_module, false, diagnostics)
+    validate_for_site(attrs, is_module, false, false, diagnostics)
+}
+
+pub(crate) fn validate_test_attrs(attrs: &[Attribute], diagnostics: &mut DiagnosticBag) -> ValidatedAttrs {
+    validate_for_site(attrs, false, false, true, diagnostics)
 }
 
 pub(crate) fn validate_param_attrs(
     attrs: &[Attribute],
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
-    validate_for_site(attrs, false, true, diagnostics)
+    validate_for_site(attrs, false, true, false, diagnostics)
 }
 
 fn validate_for_site(
     attrs: &[Attribute],
     is_module: bool,
     is_param: bool,
+    is_test: bool,
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
     let mut out = ValidatedAttrs::default();
 
     for attr in attrs {
         match attr.name.name.as_str() {
+            "max_steps" => {
+                let limit = match attr.args.as_slice() {
+                    [arg] if arg.name.is_none() => match &arg.value.kind {
+                        ExprKind::Literal(Literal::Int { text, base, suffix: None }) =>
+                            u64::from_str_radix(&text.replace('_', ""), base.radix()).ok(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if !is_test || out.max_steps.is_some() || limit.is_none() {
+                    diagnostics.push(Diagnostic::error("expected one @max_steps(N) on a test")
+                        .with_code("E0200").with_primary(attr.span, "use a single unsigned integer budget"));
+                } else {
+                    out.max_steps = limit;
+                }
+            }
             "copy" => {
                 require_no_args(attr, diagnostics);
                 out.is_copy = true;

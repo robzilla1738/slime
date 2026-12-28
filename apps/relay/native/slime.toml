@@ -1,0 +1,8 @@
+[package]
+name = "relay_native"
+version = "0.1.0"
+edition = "2026"
+
+[[bin]]
+name = "relay_server"
+path = "src/main.slime"

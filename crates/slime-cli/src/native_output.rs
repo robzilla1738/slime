@@ -3,6 +3,7 @@
 //! install the new link inputs and commit the receipt last. A reader spanning
 //! multiple builds must verify its own copies against one receipt.
 mod binary;
+mod previous;
 mod rust_wrapper;
 
 use crate::commands::json_escape;
@@ -356,9 +357,11 @@ impl BuildOutput {
             if plan.wrapper == Wrapper::Included {
                 fs::create_dir(ready.join("src"))?;
             }
-            for name in names.iter().chain([&receipt]) {
+            for name in &names {
                 fs::rename(self.stage.join(name), ready.join(name))?;
             }
+            fs::rename(self.stage.join(&receipt), ready.join(previous::RECEIPT))?;
+            plan.guard(&body)?;
         }
         if let Some((path, lock)) = lock {
             lock.save(path).map_err(io::Error::other)?;
@@ -371,7 +374,7 @@ impl BuildOutput {
             plan.pending = work.join("pending");
             fs::rename(&ready, &plan.pending)?;
             on_commit(body.as_bytes());
-            plan.finish()?;
+            plan.finish(previous::RECEIPT)?;
         }
         names.push(receipt);
         *artifacts = names
@@ -458,11 +461,12 @@ impl<'a> Publication<'a> {
         })
     }
 
-    fn finish(&self) -> io::Result<()> {
+    fn finish(&self, staged_receipt: &str) -> io::Result<()> {
         // Withhold link inputs while replacing headers. If interrupted, a
         // missing source in pending means that move already succeeded.
         for name in [&self.receipt, &self.archive, &self.object] {
-            if regular(&self.pending.join(name))? && regular(&self.root.join(name))? {
+            let source = if name == &self.receipt { staged_receipt } else { name };
+            if regular(&self.pending.join(source))? && regular(&self.root.join(name))? {
                 fs::remove_file(self.root.join(name))?;
             }
         }
@@ -494,10 +498,13 @@ impl<'a> Publication<'a> {
             fs::remove_dir(self.pending.join("src"))?;
         }
         for name in [&self.object, &self.archive, &self.receipt] {
-            let source = self.pending.join(name);
+            let source = self.pending.join(if name == &self.receipt { staged_receipt } else { name });
             if regular(&source)? {
                 fs::rename(source, self.root.join(name))?;
             }
+        }
+        if staged_receipt == previous::RECEIPT {
+            self.clear_guard()?;
         }
         fs::remove_dir(&self.pending)
     }
@@ -536,24 +543,38 @@ fn recover(root: &Path, work: &Path) -> io::Result<()> {
     if files.is_empty() && !source_dir {
         return fs::remove_dir(pending);
     }
-    let receipt = files
-        .iter()
-        .find(|n| n.ends_with(".slime-native.json"))
+    let guard = files.iter().find_map(|name| name.strip_suffix(previous::SUFFIX));
+    let receipt = guard
+        .or_else(|| files.iter().find(|n| n.ends_with(".slime-native.json")).map(String::as_str))
         .ok_or_else(invalid)?;
-    let stem = receipt
-        .strip_suffix(".slime-native.json")
-        .ok_or_else(invalid)?;
-    let path = pending.join(receipt);
+    let stem = receipt.strip_suffix(".slime-native.json").ok_or_else(invalid)?;
+    let staged = if guard.is_some() { previous::RECEIPT } else { receipt };
+    // Only guard removal and directory cleanup can follow the final rename.
+    let installed = guard.is_some() && !files.iter().any(|file| file == staged);
+    if installed && (files.len() != 1 || source_dir) {
+        return Err(invalid());
+    }
+    let path = if installed { root.join(receipt) } else { pending.join(staged) };
     if !regular(&path)? {
         return Err(invalid());
     }
-    let names = verified_files(root, &pending, stem, &fs::read_to_string(path)?)?;
-    if files.iter().any(|file| file != receipt && !names.contains(file))
-        || (source_dir && !names.iter().any(|name| name == rust_wrapper::SOURCE))
+    let body = fs::read_to_string(path)?;
+    let names = verified_files(root, &pending, stem, &body)?;
+    if files.iter().any(|file| {
+        file != staged && file.strip_suffix(previous::SUFFIX) != Some(receipt) && !names.contains(file)
+    }) || (source_dir && !names.iter().any(|name| name == rust_wrapper::SOURCE))
     {
         return Err(invalid());
     }
-    Publication::new(root, &pending, receipt, names)?.finish()
+    let plan = Publication::new(root, &pending, receipt, names)?;
+    if guard.is_some() {
+        plan.validate_guard(&body)?;
+        if installed {
+            plan.clear_guard()?;
+            return fs::remove_dir(pending);
+        }
+    }
+    plan.finish(staged)
 }
 
 // Both journal recovery and exact local reuse verify every member. During

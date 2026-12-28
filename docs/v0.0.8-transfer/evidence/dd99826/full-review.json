@@ -1,0 +1,81 @@
+{
+  "scope": "Local compiler, services, recording, growth, saturation, F100 and Dispatch resources",
+  "inputs": {
+    "revision": "dd99826c726bfd612b13fcaa896de17bbec8c4fc",
+    "compiler": "011dfd611e950fc9d43a7435050013103deda48a534c3954494b0540b07b4a95",
+    "host": "Linux-6.18.64-x86_64-with-glibc2.41"
+  },
+  "checks": {
+    "qualification": {
+      "status": "pass",
+      "mode": "full",
+      "receipt": "c1cb5eef0ef77722ed4ab203c6ec8a507f5fc86be820a3e1711a77db56de437f"
+    },
+    "recording": {
+      "status": "fail",
+      "matrix": "adaf6aeba562643b6b6c8a21db516776ad7966a7ed13e290aab23ad29ac49277",
+      "calibration": {
+        "null_passes": 0,
+        "slowdown_failures": 20,
+        "passed": false
+      },
+      "w5_binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "misses": [
+        [
+          "w5",
+          1
+        ],
+        [
+          "w5",
+          4
+        ],
+        [
+          "w5",
+          16
+        ],
+        [
+          "shop",
+          1
+        ],
+        [
+          "shop",
+          4
+        ],
+        [
+          "shop",
+          16
+        ]
+      ]
+    },
+    "growth": {
+      "status": "pass",
+      "report": "4d07934cad5278f1ed6b403814b7d35c90d56993b6131ce60d51b5091788376c",
+      "w5_binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "latency_ratio": 0.7126946689921829,
+      "saturated_rps_ratio": 0.9492951713518154
+    },
+    "editor": {
+      "status": "pass",
+      "within": {
+        "test": true,
+        "save": true
+      },
+      "files": {
+        "watch.jsonl": "28888be5c451c49a7e826c4d7cf714ee791bb58c03298ddd542fac69ad6be061",
+        "saves.jsonl": "abb5982518600f574eb4ba7ffaddd9edb4e0c65e897dca83b8d29bc8d18ae7da"
+      }
+    },
+    "resources": {
+      "status": "pass",
+      "report": "5eba5883c6f09d782cc7c57c415f7536cc97b01eca874e4a1bd9131e8e2d8d3a",
+      "failures": []
+    }
+  },
+  "release_authorized": false
+}

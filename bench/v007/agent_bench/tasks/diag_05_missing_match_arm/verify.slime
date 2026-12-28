@@ -1,0 +1,5 @@
+test "verify_diag_05" {
+    assert state_code(.Idle) == 1u32
+    assert state_code(.Running) == 2u32
+    assert state_code(.Closed) == 3u32
+}

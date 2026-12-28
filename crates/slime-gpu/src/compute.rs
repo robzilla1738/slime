@@ -1,101 +1,63 @@
-//! Map GPU buffer bytes to the packed, four-byte fields used by Wasm kernels.
+//! Map GPU buffer bytes to the packed, four-byte fields used by Wasm kernels,
+//! reading directly from the canonical `BindingManifest::buffer_layouts`.
 use std::ops::Range;
 
-use naga::{ArraySize, Handle, Module, Type, TypeInner};
-
-use crate::CompiledGpuBundle;
+use crate::{CompiledGpuBundle, UniformLayout};
 
 impl CompiledGpuBundle {
-    /// Live byte ranges of a single argument or result, in source field order.
-    /// Read Naga's actual offsets, including nested record and array padding.
-    pub fn element_ranges(&self, group: u32, slot: u32) -> Result<Vec<Range<u32>>, String> {
-        let module = &self.shaders.naga_module;
-        let (_, global) = module
-            .global_variables
+    /// Canonical buffer layout description shared by CPU packing and shader emission.
+    pub fn buffer_layout(&self, group: u32, slot: u32) -> Result<&UniformLayout, String> {
+        if self
+            .manifest
+            .aliased_buffer_layouts
+            .contains_key(&(group, slot))
+        {
+            return Err(format!(
+                "binding {group}:{slot} requires a shader entry point"
+            ));
+        }
+        self.manifest
+            .buffer_layouts
+            .get(&(group, slot))
+            .ok_or_else(|| format!("missing shader binding {group}:{slot}"))
+    }
+
+    /// Resolve a buffer by the source entry name, including slots reused by other entries.
+    pub fn buffer_layout_for_entry(
+        &self,
+        entry: &str,
+        group: u32,
+        slot: u32,
+    ) -> Result<&UniformLayout, String> {
+        let missing = || format!("missing shader binding {group}:{slot} for `{entry}`");
+        if let Some(layouts) = self.manifest.aliased_buffer_layouts.get(&(group, slot)) {
+            return layouts.get(entry).ok_or_else(missing);
+        }
+        let emitted = &self
+            .manifest
+            .entry_points
             .iter()
-            .find(|(_, g)| {
-                g.binding
-                    .as_ref()
-                    .is_some_and(|b| b.group == group && b.binding == slot)
-            })
-            .ok_or_else(|| format!("missing shader binding {group}:{slot}"))?;
-        let ty = match module.types[global.ty].inner {
-            TypeInner::Array {
-                base,
-                size: ArraySize::Dynamic,
-                ..
-            } => base,
-            _ => global.ty,
-        };
-        let mut ranges = Vec::new();
-        collect(module, ty, 0, &mut ranges)?;
-        Ok(ranges)
+            .find(|e| e.source_name == entry)
+            .ok_or_else(missing)?
+            .shader_name;
+        let used = self
+            .manifest
+            .uniforms
+            .iter()
+            .any(|u| u.group == group && u.binding == slot && u.entries.contains(emitted))
+            || self
+                .manifest
+                .storage_columns
+                .iter()
+                .any(|s| s.group == group && s.binding == slot && s.entries.contains(emitted));
+        if !used {
+            return Err(missing());
+        }
+        self.buffer_layout(group, slot)
     }
-}
 
-fn collect(
-    module: &Module,
-    ty: Handle<Type>,
-    start: u32,
-    ranges: &mut Vec<Range<u32>>,
-) -> Result<(), String> {
-    let size = match &module.types[ty].inner {
-        TypeInner::Scalar(s) => u32::from(s.width),
-        TypeInner::Vector { size, scalar } => *size as u32 * u32::from(scalar.width),
-        TypeInner::Matrix {
-            columns,
-            rows,
-            scalar,
-        } => {
-            let size = *rows as u32 * u32::from(scalar.width);
-            let stride = size.next_power_of_two();
-            for i in 0..*columns as u32 {
-                let offset = start + i * stride;
-                append(ranges, offset..offset + size);
-            }
-            return Ok(());
-        }
-        TypeInner::Struct { members, .. } => {
-            for member in members {
-                collect(module, member.ty, start + member.offset, ranges)?;
-            }
-            return Ok(());
-        }
-        TypeInner::Array {
-            base,
-            size: ArraySize::Constant(count),
-            stride,
-        } => {
-            let mut fields = Vec::new();
-            collect(module, *base, 0, &mut fields)?;
-            if fields.len() == 1 && fields[0] == (0..*stride) {
-                count.get() * stride
-            } else {
-                // Each discontinuity needs a separate transfer in the batch adapter.
-                if fields.len().saturating_mul(count.get() as usize) > 4096 {
-                    return Err("too many discontinuities in padded compute array".into());
-                }
-                for i in 0..count.get() {
-                    let offset = start + i * stride;
-                    for field in &fields {
-                        append(ranges, offset + field.start..offset + field.end);
-                    }
-                }
-                return Ok(());
-            }
-        }
-        _ => return Err("unsupported pointwise element layout".into()),
-    };
-    append(ranges, start..start + size);
-    Ok(())
-}
-
-fn append(ranges: &mut Vec<Range<u32>>, range: Range<u32>) {
-    if let Some(last) = ranges.last_mut() {
-        if last.end == range.start {
-            last.end = range.end;
-            return;
-        }
+    /// Live byte ranges of a single argument or result, in source field order.
+    pub fn element_ranges(&self, group: u32, slot: u32) -> Result<Vec<Range<u32>>, String> {
+        Ok(self.buffer_layout(group, slot)?.live_ranges.clone())
     }
-    ranges.push(range);
 }

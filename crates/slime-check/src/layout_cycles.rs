@@ -27,7 +27,8 @@ fn walk(ty: &Ty, storage: Storage, uses: &Uses, visit: &mut dyn FnMut(&Ty, Stora
                 child(arg, uses.get(&(*id, index)).copied().unwrap_or_default());
             }
         }
-        Ty::Option(t) | Ty::Array(t, _) | Ty::Range(t) | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Iter(t) => child(t, storage),
+        Ty::Option(t) | Ty::Array(t, _) | Ty::Range(t) | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Iter(t)
+        | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => child(t, storage),
         Ty::Shared(t) | Ty::Ptr(t) | Ty::MutPtr(t) | Ty::Chan(t) | Ty::Lock(t) => child(t, Indirect),
         Ty::Secret(t) => child(t, storage),
         Ty::Tuple(fields) => fields.iter().for_each(|t| child(t, storage)),

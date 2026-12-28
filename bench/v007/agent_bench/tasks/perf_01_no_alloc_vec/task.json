@@ -1,0 +1,7 @@
+{
+  "id": "perf_01_no_alloc_vec",
+  "category": "performance",
+  "title": "Allocation inside @no_alloc hot path",
+  "prompt": "Eliminate the heap allocation inside `@no_alloc fn sum_pair(a, b)` so it compiles and returns `a + b`.",
+  "expected_broken_code": "E_ALLOC_IN_NO_ALLOC"
+}

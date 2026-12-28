@@ -1,0 +1,5 @@
+pub fn bad_fixed() -> u64 {
+    with { Clock.Fixed(0) } {
+        Clock.now_ns()
+    }
+}

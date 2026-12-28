@@ -38,17 +38,14 @@ target="${CARGO_TARGET_DIR:-$work/target}"
 cd "$work"
 find crates -type f -exec touch {} +
 encoder=
-build=(cargo build --target-dir "$target" --release --locked --offline -p slime-cli)
+# The compiler dominates the kit. Optimize across crates only for this
+# distribution build, keeping unwind support and all backends enabled.
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 if [[ "$platform" == "linux-x86_64" ]]; then
-  # The compiler dominates the kit. Optimize across crates only for this
-  # distribution build, keeping unwind support and all backends enabled.
-  export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-  build+=(--config tools/dist/linux-kit.toml)
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
 fi
-"${build[@]}"
-compiler="$target/release/slime"
+compiler="$(CARGO_TARGET_DIR="$target" bash tools/dist/build-compiler.sh compact "$platform")"
 version="$("$compiler" --version | awk '{print $2}')"
 name="slime-$version-${rev:0:12}-$platform"
 root="$work/$name"
@@ -109,86 +106,12 @@ else
   echo "Note: skipping W8 Lens SDK member embedding on $platform (bench/v03/w8/archive.mjs pins linux-x64)."
 fi
 
-python3 - "$root" "$epoch" "$work/$name.tar.gz" "$encoder" <<'PY'
-import gzip, hashlib, os, pathlib, shutil, subprocess, sys, tarfile
-
-root = pathlib.Path(sys.argv[1])
-epoch = int(sys.argv[2])
-archive_path = pathlib.Path(sys.argv[3])
-prefix = root.name
-
-files = sorted(
-    p for p in root.rglob("*")
-    if p.is_file() and p.name != "files.sha256"
-)
-manifest = root / "files.sha256"
-first_copy = {}
-order = {}
-with manifest.open("w", newline="\n") as fh:
-    for p in files:
-        digest = hashlib.sha256(p.read_bytes()).hexdigest()
-        order[p] = first_copy.setdefault(digest, p)
-        rel = "./" + p.relative_to(root).as_posix()
-        fh.write(f"{digest}  {rel}\n")
-
-# Keep copies of the same source (e.g. the bundled package's std) within
-# DEFLATE's 32 KiB window. Each remains an independently editable file.
-all_entries = sorted(root.rglob("*"), key=lambda p: (not p.is_dir(), order.get(p, p), p))
-tar_path = archive_path.with_suffix("")
-with tarfile.open(tar_path, mode="w", format=tarfile.GNU_FORMAT) as tf:
-    def add_path(p, arcname):
-        st = p.lstat()
-        info = tarfile.TarInfo(arcname)
-        info.uid = 0
-        info.gid = 0
-        info.uname = ""
-        info.gname = ""
-        info.mtime = epoch
-        if p.is_dir():
-            info.type = tarfile.DIRTYPE
-            info.mode = 0o755
-            tf.addfile(info)
-        elif p.is_symlink():
-            info.type = tarfile.SYMTYPE
-            info.linkname = os.readlink(p)
-            info.mode = 0o777
-            tf.addfile(info)
-        else:
-            info.type = tarfile.REGTYPE
-            info.mode = 0o755 if (st.st_mode & 0o111) else 0o644
-            info.size = st.st_size
-            with p.open("rb") as fh:
-                tf.addfile(info, fh)
-    add_path(root, prefix)
-    for p in all_entries:
-        add_path(p, f"{prefix}/{p.relative_to(root).as_posix()}")
-encoder = sys.argv[4]
-if encoder:
-    subprocess.run([encoder, tar_path, archive_path], check=True)
-else:
-    with tar_path.open("rb") as src, archive_path.open("wb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
-            shutil.copyfileobj(src, gz)
-
-with tar_path.open("rb") as src, gzip.open(archive_path, "rb") as gz:
-    while True:
-        block = src.read(1 << 20)
-        if gz.read(1 << 20) != block:
-            raise SystemExit("offline kit failed gzip round trip")
-        if not block:
-            break
-
-digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-(archive_path.parent / f"{archive_path.name}.sha256").write_text(f"{digest}  {archive_path.name}\n")
-size = archive_path.stat().st_size
-print(f"Built {archive_path} ({size} bytes, sha256={digest})")
-if size >= 10_000_000:
-    raise SystemExit(f"ERROR: offline kit exceeds 10 MB decimal budget: {size} bytes")
-PY
+python3 -B tools/dist/pack_archive.py sdk "$root" "$epoch" "$work/$name.tar.gz" "$encoder"
 
 check="$(mktemp -d "${TMPDIR:-/tmp}/slime-kit-check.XXXXXX")"
 trap 'rm -rf "$work" "$check"' EXIT
 tar xzf "$work/$name.tar.gz" -C "$check"
 "$check/$name/bin/slime-smoke"
+bash tools/dist/verify-dispatch.sh "$check/$name/bin/slime"
 cp "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" "$out/"
 echo "$out/$name.tar.gz"

@@ -52,6 +52,8 @@ pub struct MirDiagnostic {
     pub span: Span,
     pub func: Option<String>,
     pub notes: Vec<String>,
+    /// Related source locations retained until a source map is available.
+    pub secondary: Vec<(Span, String)>,
 }
 
 impl MirDiagnostic {
@@ -63,11 +65,19 @@ impl MirDiagnostic {
             span,
             func: None,
             notes: Vec::new(),
+            secondary: Vec::new(),
         }
     }
 
     pub fn with_func(mut self, func: impl Into<String>) -> Self {
         self.func = Some(func.into());
+        self
+    }
+
+    pub fn with_secondary(mut self, span: Span, label: impl Into<String>) -> Self {
+        if !span.is_synthetic() {
+            self.secondary.push((span, label.into()));
+        }
         self
     }
 
@@ -88,6 +98,9 @@ impl fmt::Display for MirDiagnostic {
             write!(f, " (in fn `{}`)", func)?;
         }
         write!(f, " at {}", self.span)?;
+        for (span, label) in &self.secondary {
+            write!(f, "\n  {label} at {span}")?;
+        }
         for note in &self.notes {
             write!(f, "\n  note: {}", note)?;
         }

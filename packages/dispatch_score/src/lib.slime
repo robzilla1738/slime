@@ -1,0 +1,50 @@
+// Unsigned coordinates in 0..32767. Invalid ranks reserve distance u32::MAX.
+@copy
+pub struct Point {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub capacity: u32,
+    pub closed: u32,
+}
+
+@copy
+pub struct Rank {
+    pub distance: u32,
+    pub id: u32,
+}
+
+@cpu_gpu
+pub fn score(p: Point, @uniform query: Query) -> Rank {
+    let dx = max(p.x, query.x) - min(p.x, query.x)
+    let dy = max(p.y, query.y) - min(p.y, query.y)
+    let d = dx * dx + dy * dy
+    let valid = p.x <= 32767u32 && p.y <= 32767u32 && query.x <= 32767u32 && query.y <= 32767u32
+    let eligible = valid && p.closed == 0u32 && p.capacity > 0u32 && d <= query.radiusSquared
+    let distance = if eligible { d } else { 4294967295u32 }
+    let id = if eligible { p.id } else { 0u32 }
+    Rank { distance: distance, id: id }
+}
+
+@cpu_gpu
+pub fn best(a: Rank, b: Rank) -> Rank {
+    let better = b.distance < a.distance || (b.distance == a.distance && b.id < a.id)
+    let id = if better { b.id } else { a.id }
+    Rank { distance: min(a.distance, b.distance), id: id }
+}
+
+test "full point excluded and ties prefer lower IDs" {
+    let q = Query { x: 10u32, y: 10u32, radiusSquared: 1u32 }
+    let a = score(Point { id: 11u32, x: 11u32, y: 10u32, capacity: 1u32, closed: 0u32 }, q)
+    let b = score(Point { id: 7u32, x: 9u32, y: 10u32, capacity: 1u32, closed: 0u32 }, q)
+    let c = score(Point { id: 3u32, x: 10u32, y: 10u32, capacity: 0u32, closed: 0u32 }, q)
+    assert best(best(a, b), c).id == 7u32
+    assert best(b, a).id == 7u32
+}
+
+@copy
+pub struct Query {
+    pub x: u32,
+    pub y: u32,
+    pub radiusSquared: u32,
+}

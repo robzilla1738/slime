@@ -15,6 +15,7 @@
 *.tape
 /dist/
 .DS_Store
+__pycache__/
 node_modules/
 
 # Local CLI replay recordings can include project paths and program inputs.

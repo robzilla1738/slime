@@ -1,0 +1,4 @@
+test "verify_own_04" {
+    assert use_lock(5u32) == 15u32
+    assert use_lock(0u32) == 10u32
+}

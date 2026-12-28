@@ -5,9 +5,9 @@ description: Write, inspect, fix, test, verify, and package Slime (.slime) v0.5 
 
 # Slime Agent Guide (v0.5)
 
-Slime is a zero-GC, lifetime-free, data-oriented systems language for native executables, freestanding `wasm32`, Naga-compiled GPU shaders, real-time `@no_alloc` audio, and multi-host Engine Cartridges.
+Slime targets native, freestanding `wasm32`, GPU shaders, real-time `@no_alloc` audio and Engine Cartridges without GC or lifetime annotations.
 
-`tools/check_docs_codeblocks.sh` checks every Slime example, including exact error codes.
+`tools/check_docs_codeblocks.sh` checks examples and error codes.
 
 ## 1. Core Syntax & Edition 0.5 Rules
 
@@ -22,7 +22,7 @@ Slime is a zero-GC, lifetime-free, data-oriented systems language for native exe
 - **Parameter modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move).
 - **Returned views & zero-copy (`T05`/`T07`):** `view T`/`mut T` (auto-tied or `from a, b`), `view struct Name { ... }` (`mut` views rejected `E0405`), `Vec<Token> from src`, `StrSpan`/`ByteSpan` (8 B), `StrSpan64` (16 B), `span_of`/`slice`, and `Owned.parse(take raw, |src| ...)` (no view-bearing `Err` or unverified captures, `E0409`).
 - **Edition 0.5 text & interpolation (`T08`):** under `edition = "0.5"`, `"{x:.1}"`/`:x`/`:X`/`:b` (`{{`/`}}` escapes) evaluates to owned `String` (`E0301` if assigned to `str`); v0.4 bare `{ident}` warns `W0101` (`slime fix <path> --edition 0.5`). `@no_alloc` `fmt_into(mut buf: [u8], fmt) -> Result<str, FmtError>` ties `Ok(str)` loan to `buf`. `print`/`println` format any value universally; `dbg(expr)` is dev-only (`E_RELEASE_DEV_CAP` in `--release`). UTF-8 `str`/`String` methods: `starts_with`, `ends_with`, `contains`, `find`, `split`, `split_once`, `lines`, `trim*`, `replace`, `chars`, `bytes`, `to_string`, `parse.<T>()`, `str == String`.
-- **Effects (`uses`/`with`).** `Fs`, `Net` and `Random` have host providers but no built-in Slime methods. Never invent file or socket calls. Tests get `Console` by default. Use `Clock.Fixed` for deterministic frame deltas.
+- **Effects**. Declare `uses { Fs }` for rooted `Fs.read_bytes`, `write_atomic`, `exists`, `mkdir_p` or `uses { Stdio }` for `Stdio.read_bytes(n)`, `write_bytes`, `flush`. Handle `IoError`. Tests get `Console`. Use `Clock.Fixed` for deterministic deltas.
 - **Single error channel:** `Result<T, E>`, `Option<T>`, postfix `?` (`E0313` on mismatch). `match` must be exhaustive (`E0312`).
 - **Refinements:** put `where` before `= default` (`gain: f32 where self >= 0.0 = 1.0`). Non-bool predicate is `E0501`.
 
@@ -137,7 +137,7 @@ test "table handles and pair_mut" {
 - **Const generics & `comptime` (`T09`):** `[T; N + 1]` / `[T; N * 2]` (`E0320` overflow/div0); `comptime for f in T.fields` (`f.name`, `f.ty`, `f.attrs`, `f.has_attr("...")`, `val.(f)`, `mut val.(f)`) and `T.variants` (`1024`/loop fuel).
 - **Dynamic dispatch & `Shared<T>` (`T10`):** borrowed `dyn Trait` (non-`Copy` view, no `Vec<dyn Trait>`), owned `Box<dyn Trait>`, acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, rejects interior mutability/`FnOnce`/`dyn Trait` `E0330`), stored `Fn`/`FnMut`/`FnOnce` closures, operator traits (`Add`/`Sub`/`Mul`/`Div`/`Neg`/`Index`), `From` on `?`, fused `iter().filter().map().fold()` loops, struct update `User { age: 32, ..prev }`. `@no_alloc` (`E0331`) / `@gpu` (`E0510`) reject `Shared`/`Box<dyn>`/stored closures.
 - **Containers:** `Vec<Node<T>>` / `table<Node<T>>` / `columns<Node<T>>` / `Map<K, Node<T>>` (`E0408` value cycle); `v[i].field` in-place indexing; `Map<K, V>`/`.entry()`/`map[k]`/`Option<view V>`/zero-alloc `str` lookup; `let f = |x| ...` capturing closures (`E0409` on escape).
-- **Concurrency, FFI, secrets, persistence & assets (`T11`–`T14`, `T20`–`T21`):** private helpers infer `uses`, `pub fn` requires explicit `uses` (`E0315` autofix), `with { Cap: [dyn] provider }`; contextual `tasks { spawn { ... } }` (borrows outer `str`/`[T]`/`Shared<T>`/`Atomic*`/`Chan<T>`, LIFO `@on_cancel`), `par for` (`Range`/`[T]`/`Vec<T>`/`[T; N]`), `Chan<T>`, `Lock<T>` (`.with(|mut x| ...)`), `AtomicU64`/`AtomicBool`; `Secret<T>` (`.expose_secret()`, rejected in output/interpolation `E0332`); `extern "c" fn` + `Ptr<T>`/`MutPtr<T>` gated to `trusted = true` (`E0221`); `stored table<T>`/`stored Map<K, V>`, `sql_check.<T>("...")` (`E0334`), `embed("path")` (`E0333`).
+- **Concurrency, FFI, secrets, persistence & assets (`T11`–`T14`, `T20`–`T21`):** private helpers infer `uses`, `pub fn` requires explicit `uses` (`E0315` autofix), `with { Cap: [dyn] provider }`; contextual `tasks { spawn { ... } }` (borrows outer `str`/`[T]`/`Shared<T>`/`Atomic*`/`Chan<T>`, LIFO `@on_cancel`), `par for` (`Range`/`[T]`/`Vec<T>`/`[T; N]`), `Chan<T>`, `Lock<T>` (`.with(|mut x| ...)`), `AtomicU64`/`AtomicBool`; `Secret<T>` (`.expose_secret()`, rejected in output/interpolation `E0332`); `extern "c" fn` + `Ptr<T>`/`MutPtr<T>` gated to `trusted = true` (`E0221`); `stored table<T>`/`stored Map<K, V>`, `sql_check.<T>("...")` (`E0334`), `embed("shader.spv")` reads package-relative raw `[u8]` at compile time, including NUL and non-UTF-8 bytes (`E0333` for bad paths).
 
 ```slime,run
 @copy
@@ -288,7 +288,7 @@ fn copy_buf(@builtin(global_invocation_id) gid: vec3u, @storage(read) src: gpu_b
 fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } { Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf) }
 ```
 
-For a pointwise map in the v0.0.6 compiler, mark a pure function returning one value per record with `@cpu_gpu`. Mark broadcast inputs `@uniform`. See `examples/07_cpu_gpu.slime`. Build with `--lib --target web --release --emit-compute`. Load the generated compute module with `loadCompute("advance",{backend:"auto"})`. Inspect the backend and fallbackReason. Use disjoint buffers for runInto, or bindGPU for resident GPU data. Check both backends on a non-multiple of the workgroup width.
+For pointwise maps use `@cpu_gpu` on a pure function returning one value per record. Mark broadcasts `@uniform`. See `examples/07_cpu_gpu.slime`. Build with `--lib --target web --release --emit-compute`. Load the generated compute module with `loadCompute("advance",{backend:"auto"})`. Inspect the backend and fallbackReason. Use disjoint buffers for runInto, or bindGPU for resident GPU data. Check both backends on a non-multiple of the workgroup width.
 
 ## 9. Standard Library (`std/`, 22 Modules)
 

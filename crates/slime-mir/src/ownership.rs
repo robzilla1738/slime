@@ -1538,7 +1538,15 @@ fn check_stmt(
                     check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
                     if destination.is_some() {
                         let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan).collect();
-                        if inherited.is_empty() {
+                        // A shared slice is a copyable (pointer, length) header. A
+                        // subrange keeps its original storage loans below. For
+                        // external or static storage there may be no local loan
+                        // at all. Rebinding the header cannot mutate that storage.
+                        let shared_header = !*mutable && matches!(
+                            place_type(module, func, source),
+                            Ok((Type::Slice { mutable: false, .. }, _))
+                        );
+                        if inherited.is_empty() && !shared_header {
                             new_borrows.push(ActiveBorrow {
                                 borrower: place.local,
                                 borrower_path: Vec::new(),
@@ -2048,6 +2056,12 @@ fn check_stmt(
             check_place_initialized(func, b, state, *span, diags);
             check_write_exclusivity(func, a, state, *span, diags);
             check_write_exclusivity(func, b, state, *span, diags);
+            if (a.projections.contains(&Projection::Deref) || b.projections.contains(&Projection::Deref))
+                && place_type(module, func, a).is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+            {
+                diags.push(err("E_ALIAS_CONFLICT", "cannot exchange borrowed views through an inout parameter".into(), *span));
+                return;
+            }
             if !a.projections.contains(&Projection::Deref) && !b.projections.contains(&Projection::Deref) {
                 // Both sides must snapshot the original loans before either side changes.
                 let contents = |place: &Place| {
@@ -2450,7 +2464,7 @@ fn check_borrow_exclusivity(
                     span,
                 )
                 .with_func(&func.name)
-                .with_note(format!("previous borrow created at {}", brw.span)),
+                .with_secondary(brw.span, "previous borrow created here"),
             );
         }
     }
@@ -2487,7 +2501,7 @@ fn check_read_exclusivity(
                     span,
                 )
                 .with_func(&func.name)
-                .with_note(format!("mutable borrow created at {}", brw.span)),
+                .with_secondary(brw.span, "mutable borrow created here"),
             );
         }
     }
@@ -2515,7 +2529,7 @@ fn check_write_exclusivity(
                     span,
                 )
                 .with_func(&func.name)
-                .with_note(format!("borrow created at {}", brw.span)),
+                .with_secondary(brw.span, "borrow created here"),
             );
         }
     }

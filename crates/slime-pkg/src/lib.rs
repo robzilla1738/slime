@@ -17,7 +17,7 @@ mod trust;
 mod upgrade;
 mod vendor;
 
-pub use add::{add_package, AddRequest, AddResult};
+pub use add::{add_package, restore_registry_package, yank_registry_version, AddRequest, AddResult};
 pub use ed25519::{
     decode_hex_exact, ed25519_verify, encode_hex, package_signature_message, sha512,
     verify_package_signature, Ed25519Keypair,
@@ -28,13 +28,14 @@ pub use trust::{
 };
 pub use vendor::vendor_package;
 
+pub use compile::linked::{check_linked_entry, LinkedEntry};
 pub use compile::buffer::{check_buffer, BufferSession, BufferReport, BufferOutline};
 pub use compile::{compile_package_tracking_calls, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
 pub use graph::{
     find_shortest_cycle, parse_use_lines, resolve_package_graph, scan_top_level_visibility,
     ImportDecl, PackageGraph, ResolvedPackage,
 };
-pub use hash::{hash_package_dir, hash_package_sources, sha256, sha256_hex, sha256_reader};
+pub use hash::{SourceKind, hash_package_dir, hash_package_sources, sha256, sha256_hex, sha256_reader};
 pub use iface::{
     IfaceFn, PackageInterface, ProjectionField, ProjectionVariant, TypeProjection,
     PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,

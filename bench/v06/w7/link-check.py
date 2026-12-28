@@ -52,18 +52,24 @@ exec {shlex.quote(shutil.which("c++"))} "$@"
         sp.run(["ar", "rcs", path, obj], check=True)
         return path
 
-    def library(n):
+    def library(n, failure=None):
         src.write_text(f"pub fn value() -> i32 {{ {n} }}")
-        sp.run([compiler, "build", src, "--lib", "--release", "--target", "native", "-o", out],
-               cwd=root, check=True, stdout=sp.DEVNULL)
+        result = sp.run([compiler, "build", src, "--lib", "--release", "--target", "native", "-o", out],
+                        cwd=root, capture_output=True, timeout=60)
+        assert result.returncode == int(failure is not None), result
+        if failure is not None:
+            assert failure in result.stderr, result
+
+    def link():
+        return sp.run([sys.executable, "-B", tools / "native_host.py", "lens", out, "--reuse-link"],
+                      cwd=root, capture_output=True, env=env, timeout=60)
 
     checks = []
 
     def run(label, status, answer, object_hit=True):
         before = calls.stat().st_size
         initial = exe.stat().st_mtime_ns if exe.exists() else None
-        result = sp.run([sys.executable, "-B", tools / "native_host.py", "lens", out, "--reuse-link"],
-                        cwd=root, capture_output=True, env=env, timeout=60)
+        result = link()
         assert result.returncode == 0, result.stderr
         info = json.loads(result.stdout)
         assert info["link_reuse"] == status and info["reused"] == object_hit, (label, info)
@@ -107,6 +113,39 @@ exec {shlex.quote(shutil.which("c++"))} "$@"
     cli.write_text(cli.read_text().replace("value() +", "2 * value() +"))
     run("consumer edit", "miss", 25, False)
     run("consumer stable", "hit", 25)
+    if sys.argv[2:] == ["--publication"]:
+        # Fail after the journal commits, then edit the old public header.
+        # Keep the previous executable usable until an operator restores
+        # the conflicting bytes and publication completes.
+        header = out / "lens_core.h"
+        old_header = header.read_bytes()
+        previous = (exe.read_bytes(), record.read_bytes(), calls.read_bytes())
+        mode = out.stat().st_mode & 0o777
+        out.chmod(0o555)
+        try:
+            library(13, b"cannot publish native library")
+        finally:
+            out.chmod(mode)
+        assert (out / ".slime-native/pending").is_dir()
+
+        def blocked():
+            result = link()
+            assert result.returncode == 1 and b"unfinished publication" in result.stderr, result
+            assert previous == (exe.read_bytes(), record.read_bytes(), calls.read_bytes())
+            assert sp.run([exe], timeout=10).returncode == 25
+
+        blocked()
+        changed = old_header[:-1] + bytes([old_header[-1] ^ 1])
+        header.write_bytes(changed)
+        library(13, b"native output changed")
+        assert header.read_bytes() == changed
+        blocked()
+        checks.append("publication conflict preserves client")
+        header.write_bytes(old_header)
+        library(13)
+        run("publication recovered", "miss", 29)
+        run("recovered executable stable", "hit", 29)
+
     print(json.dumps(dict(checks=checks, links=len(calls.read_text().splitlines()),
                           compiler=hashlib.sha256(compiler.read_bytes()).hexdigest(),
                           driver=hashlib.sha256((tools / "native_link.py").read_bytes()).hexdigest())))

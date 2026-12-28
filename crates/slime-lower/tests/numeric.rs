@@ -22,6 +22,10 @@ const SOURCE: &str = r#"
     pub fn byte(x: i8, k: u32) -> i8 { x.rotate_right(k) }
     pub fn narrow(x: i8) -> u32 { x.count_ones() + x.leading_zeros() + x.trailing_zeros() }
     pub fn truncate(x: i32) -> u32 { x.wrap_u8().to_u32() + x.clamp_u8().to_u32() }
+    pub fn cast_wrap(x: u64) -> i32 { x.wrapping_to_i16().to_i32() }
+    pub fn cast_clamp(x: i64) -> u32 { x.saturating_to_u16().to_u32() }
+    pub fn cast_checked(x: i64) -> i32 { x.to_i8().to_i32() }
+    pub fn cast_pointer(x: u64) -> i64 { x.saturating_to_isize().to_i64() }
     pub fn smaller(x: i64) -> u32 {
         match u8.try_from(x) { Some(n) => n.to_u32(), None => 256u32 }
     }
@@ -124,7 +128,17 @@ extern float from_bits32(uint32_t);
 extern double from_bits64(uint64_t);
 extern uint32_t roundtrip32(uint32_t);
 extern uint64_t roundtrip64(uint64_t);
+extern int32_t cast_wrap(uint64_t);
+extern uint32_t cast_clamp(int64_t);
+extern int32_t cast_checked(int64_t);
+extern int64_t cast_pointer(uint64_t);
 int main(void) {
+    assert(cast_wrap(UINT64_MAX) == -1);
+    assert(cast_wrap(0x8000) == INT16_MIN);
+    assert(cast_clamp(INT64_MIN) == 0);
+    assert(cast_clamp(INT64_MAX) == UINT16_MAX);
+    assert(cast_checked(INT8_MIN) == INT8_MIN);
+    assert(cast_pointer(UINT64_MAX) == INT64_MAX);
     uint32_t fcases[] = {0u, 0x80000000u, 1u, 0x007fffffu, 0x7f800000u, 0xff800000u, 0x7fc00015u, 0xffc00042u, 0x3fc00000u};
     for (int i = 0; i < 9; i++) {
         uint32_t got = 0;
@@ -197,6 +211,13 @@ int main(void) {
                 assert.equal(e.narrow(0),16);
                 assert.equal(e.roll(1n<<63n,65),1n);
                 assert.equal(e.truncate(300),299);
+                assert.equal(e.cast_wrap(-1n), -1);
+                assert.equal(e.cast_wrap(0x8000n), -32768);
+                assert.equal(e.cast_clamp(-1n), 0);
+                assert.equal(e.cast_clamp(1n << 62n), 65535);
+                assert.equal(e.cast_checked(-128n), -128);
+                assert.throws(() => e.cast_checked(128n), WebAssembly.RuntimeError);
+                assert.equal(e.cast_pointer(-1n), 2147483647n);
                 assert.equal(e.smaller(-1n),256);
                 assert.equal(e.smaller(255n),255);
                 assert.equal(e.fits(1n<<63n),0);

@@ -1,0 +1,1 @@
+fn label(a: String, b: String) -> str from a { b.as_str() }

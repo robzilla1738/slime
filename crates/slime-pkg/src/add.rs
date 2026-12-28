@@ -93,7 +93,7 @@ pub fn add_package(
             name,
             version,
             trusted_pubkey_hex,
-        } => install_from_registry(client, registry, name, version, trusted_pubkey_hex.as_deref())?,
+        } => install_from_registry(client, registry, name, version, trusted_pubkey_hex.as_deref(), None)?,
     };
 
     let updated_manifest = upsert_dependency_toml(&orig_manifest, &pkg_name, &dep_toml)?;
@@ -264,6 +264,60 @@ fn install_from_git(
     result
 }
 
+fn registry_entry(registry: &Path, name: &str, version: &semver::Version) -> Result<IndexEntry, String> {
+    if !is_valid_pkg_ident(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    let index_path = registry.join("index").join(format!("{name}.json"));
+    let index_text = fs::read_to_string(&index_path)
+        .map_err(|e| format!("failed to read registry index {}: {e}", index_path.display()))?;
+    let ver_str = version.to_string();
+    let mut entries = parse_index_json(&index_text)?.into_iter().filter(|e| e.version == ver_str);
+    let entry = entries.next().ok_or_else(|| format!("package `{name}@{version}` not found in registry index"))?;
+    if entries.next().is_some() {
+        return Err(format!("ambiguous registry index for `{name}@{version}`"));
+    }
+    Ok(entry)
+}
+
+fn yank_marker(registry: &Path, name: &str, version: &semver::Version) -> PathBuf {
+    registry.join("index").join(format!("{name}@{version}.yanked"))
+}
+
+/// Withdraw one exact version from a local static index. The empty marker is
+/// published by one exclusive create, without rewriting the index or sources.
+pub fn yank_registry_version(registry: &Path, name: &str, version: &semver::Version) -> Result<(), String> {
+    let index = registry.join("index");
+    if !fs::symlink_metadata(&index).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("expected local registry index directory at {}", index.display()));
+    }
+    registry_entry(registry, name, version)?;
+    let marker = yank_marker(registry, name, version);
+    match fs::File::create_new(&marker) {
+        Ok(file) => file.sync_all().map_err(|e| format!("syncing {}: {e}", marker.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+            && fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() == 0) => Ok(()),
+        Err(e) => Err(format!("cannot mark {}: {e}", marker.display())),
+    }
+}
+
+/// Rehydrate an exact signed dependency from a local registry. Never change
+/// the client's dependency declarations, grants or lockfile.
+pub fn restore_registry_package(client: &Path, name: &str) -> Result<PathBuf, String> {
+    let manifest = Manifest::load(&client.join("slime.toml"))?;
+    let Some(crate::DepSource::Registry { registry, version }) =
+        manifest.dependencies.get(name).map(|dep| &dep.source)
+    else {
+        return Err(format!("expected direct registry dependency `{name}` in slime.toml"));
+    };
+    let lock = Lockfile::load(&client.join("slime.lock"))?;
+    let pin = lock.packages.iter().find(|p| p.name == name)
+        .ok_or_else(|| format!("missing signed lock entry for `{name}`"))?;
+    let registry = client.join(registry);
+    let (_, _, _, vendor, ..) = install_from_registry(client, &registry, name, version, None, Some(pin))?;
+    Ok(vendor)
+}
+
 #[allow(clippy::type_complexity)]
 fn install_from_registry(
     client: &Path,
@@ -271,20 +325,27 @@ fn install_from_registry(
     name: &str,
     version: &semver::Version,
     trusted_pubkey_hex: Option<&str>,
+    locked: Option<&crate::LockedPackage>,
 ) -> Result<(String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String), String> {
-    if !is_valid_pkg_ident(name) {
-        return Err(format!("invalid package name `{name}`"));
-    }
-    let index_path = registry.join("index").join(format!("{name}.json"));
-    let index_text = fs::read_to_string(&index_path)
-        .map_err(|e| format!("failed to read registry index {}: {e}", index_path.display()))?;
-    let entries = parse_index_json(&index_text)?;
+    let entry = registry_entry(registry, name, version)?;
     let ver_str = version.to_string();
-    let entry = entries
-        .into_iter()
-        .find(|e| e.version == ver_str)
-        .ok_or_else(|| format!("package `{name}@{ver_str}` not found in registry index"))?;
-
+    if let Some(pin) = locked {
+        if pin.version != ver_str || pin.source != format!("path:{ver_str}")
+            || pin.git_rev.is_some() || pin.sha256 != entry.sha256.to_ascii_lowercase()
+            || pin.ed25519_pubkey.as_deref() != Some(&entry.ed25519_pubkey.to_ascii_lowercase())
+            || pin.ed25519_sig.as_deref() != Some(&entry.ed25519_sig.to_ascii_lowercase())
+        {
+            return Err(format!("signed lock mismatch for `{name}@{version}`; refusing restore"));
+        }
+    } else {
+        match fs::symlink_metadata(yank_marker(registry, name, version)) {
+            Ok(_) => return Err(format!(
+                "registry version `{name}@{version}` was yanked. Select another version or use `slime restore {name}` with an existing signed lock."
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot read yank status for `{name}@{version}`: {e}")),
+        }
+    }
     let rel = Path::new(&entry.path);
     if rel.is_absolute()
         || rel.components().any(|c| {

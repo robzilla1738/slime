@@ -1,0 +1,34 @@
+// Replay-only deliberate allocation regression. Appended by reproduce.py.
+fn points(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
+    let stmt = match conn.prepare("SELECT id,x,y,capacity,version FROM points ORDER BY id") {
+        Ok(s) => s,
+        Err(_) => { return err_reply(503u32) }
+    }
+    let result = stmt.query(dl)
+    let _ = stmt.finalize()
+    let rows = match result { Ok(r) => r, Err(_) => { return err_reply(503u32) } }
+    let mut json = String.from("{\"points\":[")
+    let mut i = 0u32
+    let mut ok = true
+    while i < rows.row_count() && ok {
+        if i > 0u32 { json.push_str(",") }
+        let mut col = 0u32
+        while col < 5u32 {
+            let v = cell(rows, i, col)
+            if v < 0i64 { ok = false; break }
+            if col == 0u32 { json.push_str("{\"id\":") }
+            if col == 1u32 { json.push_str(",\"x\":") }
+            if col == 2u32 { json.push_str(",\"y\":") }
+            if col == 3u32 { json.push_str(",\"capacity\":") }
+            if col == 4u32 { json.push_str(",\"version\":") }
+            push_u64_dec(mut json, v.to_u64())
+            col = col + 1u32
+        }
+        json.push_str("}")
+        i = i + 1u32
+    }
+    let _ = rows.free()
+    if !ok { return err_reply(503u32) }
+    json.push_str("]}")
+    HttpReply { status: 200u32, body: str_to_bytes(json.as_str()) }
+}

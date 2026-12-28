@@ -1,0 +1,4 @@
+fn increment() {
+    let mut total = 0u64
+    par for i in 0usize..8usize { total += 1u64 }
+}

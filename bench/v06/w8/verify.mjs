@@ -8,7 +8,8 @@ const read = path => readFileSync(new URL(path, root));
 const json = path => JSON.parse(read(path));
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const prior = "055b99cd12067c7306999b0c153e669794203db79786b303aa920295bc69835c";
-const current = "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362";
+const archived = "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362";
+const current = "f77305c8f5a8d3aa23d2a907923997bc25be92d2fee65eb9e3cd97ddad4742b0";
 const runtime = "runtime/slime-rt-web/slime_host.mjs";
 const lock = "packages/lens_core/slime.lock";
 const fixture = "bench/v03/w8/";
@@ -22,11 +23,21 @@ function pin(path, id) {
 }
 
 const old = pin(fixture + "pins/" + prior + ".json", prior);
+const release = pin(fixture + "pins/" + archived + ".json", archived);
 const live = pin(fixture + "public-pin.json", current);
 for (const [path, expected] of Object.entries(live)) assert.equal(hash(read(path)), expected, path);
-assert.deepEqual(Object.keys(old), Object.keys(live));
+assert.deepEqual(Object.keys(old), Object.keys(release));
+assert.deepEqual(Object.keys(release), Object.keys(live));
+assert.deepEqual(Object.keys(live).filter(path => release[path] !== live[path]), [lock]);
 assert.deepEqual(Object.keys(live).filter(path => old[path] !== live[path]), [runtime, lock]);
-assert.equal(hash(read(lock).toString().replace("slime-0.0.6", "slime-0.4.0")), old[lock]);
+// Validate the exact legacy lock bytes against both archived inventories.
+// The current lock declares both targets, while the old locks declared one.
+const legacy = read(lock).toString().replace(
+  'toolchain = "slime-0.0.8"\ntargets = ["native", "web"]',
+  'toolchain = "slime-0.0.6"\ntarget = "native"',
+);
+assert.equal(hash(legacy), release[lock]);
+assert.equal(hash(legacy.replace("slime-0.0.6", "slime-0.4.0")), old[lock]);
 
 const contract = json("bench/v03/contracts/manifest.json").contracts.W8;
 assert.equal(contract.sha256, live[contract.file]);
@@ -42,13 +53,13 @@ function check(name, checksum) {
   assert.equal(report.schema, "w8-scripted-1");
   assert.equal(report.origin.mode, "development");
   assert.equal(report.human_result, null);
-  assert.equal(report.public_pin_sha256, historical ? prior : current);
+  assert.equal(report.public_pin_sha256, historical ? prior : archived);
   assert.equal(report.submission_sha256, submission);
   assert.match(report.origin.revision, /^[0-9a-f]{40}$/);
   assert.match(report.origin.compiler_sha256, /^[0-9a-f]{64}$/);
   assert.match(report.archive_sha256, /^[0-9a-f]{64}$/);
   assert(Number.isSafeInteger(report.archive_bytes) && report.archive_bytes > 0);
-  const host = "slime_host." + (historical ? old : live)[runtime] + ".mjs";
+  const host = "slime_host." + (historical ? old : release)[runtime] + ".mjs";
   const {["liblens_core.a"]:native, ["lib.wasm"]:wasm, ...shared} = report.delivered;
   assert(Number.isSafeInteger(native) && native > 0);
   assert.equal(wasm, historical ? 29418 : 28296);
@@ -87,7 +98,7 @@ const installed = json("bench/v06/w8/linux-installed.json");
 assert.deepEqual(installed.passed, linux.passed);
 assert.deepEqual(installed.delivered, linux.delivered);
 assert.equal(installed.submission_sha256, submission);
-assert.equal(installed.public_pin_sha256, current);
+assert.equal(installed.public_pin_sha256, archived);
 assert.equal(installed.human_result, null);
 for (const host of ["mac", "linux"]) {
   const kit = json(`bench/v06/w8/${host}-identity.json`);

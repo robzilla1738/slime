@@ -159,3 +159,23 @@ fn common_nodes_stay_compact() {
     assert!(size_of::<Stmt>() <= 320);
     assert!(size_of::<HirStmt>() <= 304);
 }
+
+#[test]
+fn relower_preserves_alias_static_override_after_body_edit() {
+    // The parser needs a function boundary (origin) after the impl block
+    // to isolate the edited entry body for incremental lowering.
+    let base = "\
+struct Point { x: u32 }
+impl Point { fn make(n: u32) -> Point { Point { x: n } } }
+type P = Point
+impl P { fn make(n: u32) -> P { Point.make(n + 1u32) } }
+fn origin() -> Point { Point.make(0u32) }
+fn entry() -> P { P.make(3u32) }
+";
+    assert!(apply_and_check(
+        base,
+        &base.replace("P.make(3u32)", "P.make(4u32)"),
+        PointerWidth::W64,
+        "alias static body edit",
+    ));
+}

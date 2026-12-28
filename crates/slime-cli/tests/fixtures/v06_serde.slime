@@ -4,7 +4,22 @@ struct Item { qty: u32, price: f64 }
 struct Receipt { id: String, item: Item, tax: f32 }
 enum Status { Open, Closed }
 enum Payload { Count(u32) }
-struct Unsupported { payload: Payload }
+struct Supported { payload: Payload }
+enum Event {
+    Ping,
+    Move(i32, i32),
+    Resize { w: u32, h: u32 },
+    Note(String, Vec<u32>),
+    Nested(Option<Item>),
+}
+struct Envelope {
+    event: Event,
+    events: Vec<Event>,
+    opt_event: Option<Event>,
+    opt_item: Option<Item>,
+    opt_nums: Option<Vec<u8>>,
+    matrix: Vec<Vec<Event>>,
+}
 struct Cart { status: Status, units: Vec<u8>, flags: [bool; 2], discount: Option<i32>, tags: Vec<String>, note: Option<String>, history: Vec<Status> }
 @copy
 struct SqlId { id: u32 }
@@ -18,6 +33,10 @@ struct Batch {
     groups: Vec<Vec<Vec<u32>>>,
 }
 
+impl JsonRecord for Item {
+    fn new_record() -> Self { Item { qty: 0u32, price: 0.0f64 } }
+}
+
 impl JsonRecord for Line {
     fn new_record() -> Self { Line { sku: String.new(), qty: 0u32, price: 0.0f64 } }
 }
@@ -26,6 +45,83 @@ impl JsonRecord for Batch {
     fn new_record() -> Self {
         Batch { lines: Vec.new(), bins: Vec.new(), names: Vec.new(), groups: Vec.new() }
     }
+}
+
+fn verify_enums_and_limits() -> i32 {
+    let supported = Supported { payload: Payload.Count(2u32) }
+    let Ok(s_enc) = try_json_encode_struct(supported) else { return 35 }
+    if s_enc != "{\"payload\":{\"Count\":[2]}}" { return 36 }
+    let mut s_dec = Supported { payload: Payload.Count(0u32) }
+    let Ok(_) = try_json_decode_struct(s_enc.as_str(), mut s_dec) else { return 37 }
+    if json_encode_struct(s_dec) != s_enc { return 38 }
+    let mut events: Vec<Event> = Vec.new()
+    events.push(Event.Ping)
+    events.push(Event.Move(10i32, -5i32))
+    events.push(Event.Resize { w: 800u32, h: 600u32 })
+    let mut nums: Vec<u32> = Vec.new()
+    nums.push(7u32)
+    nums.push(9u32)
+    events.push(Event.Note(String.from("hi\"\\"), nums))
+    events.push(Event.Nested(Some(Item { qty: 3u32, price: 2.5 })))
+    let mut row0: Vec<Event> = Vec.new()
+    row0.push(Event.Ping)
+    row0.push(Event.Move(1i32, 2i32))
+    let mut matrix: Vec<Vec<Event>> = Vec.new()
+    matrix.push(row0)
+    let mut opt_nums: Vec<u8> = Vec.new()
+    opt_nums.push(4u8)
+    let env = Envelope {
+        event: Event.Resize { w: 640u32, h: 480u32 },
+        events,
+        opt_event: Some(Event.Move(-1i32, 8i32)),
+        opt_item: Some(Item { qty: 5u32, price: 1.5 }),
+        opt_nums: Some(opt_nums),
+        matrix,
+    }
+    let Ok(env_wire) = try_json_encode_struct(env) else { return 39 }
+    let mut env_dec = Envelope {
+        event: Event.Ping,
+        events: Vec.new(),
+        opt_event: None,
+        opt_item: None,
+        opt_nums: None,
+        matrix: Vec.new(),
+    }
+    let Ok(_) = try_json_decode_struct(env_wire.as_str(), mut env_dec) else { return 40 }
+    if json_encode_struct(env_dec) != env_wire { return 41 }
+    // Malformed payload-bearing enum inputs must fail and roll back cleanly.
+    let bad_envs = [
+        "{\"payload\":{\"Move\":[1]}}",
+        "{\"payload\":{\"Count\":[1,2]}}",
+        "{\"payload\":{\"Count\":[1,]}}",
+        "{\"payload\":{\"Count\":[1],\"extra\":0}}",
+        "{\"payload\":\"Count\"}",
+        "{\"payload\":{\"Count\":2}}",
+    ]
+    for i in 0usize..bad_envs.len() {
+        if let Ok(_) = try_json_decode_struct(bad_envs[i], mut s_dec) { return 42 }
+        if json_encode_struct(s_dec) != s_enc { return 43 }
+    }
+    // Struct variant missing/duplicate/unknown fields must fail and roll back.
+    let bad_events = [
+        "{\"event\":{\"Resize\":{\"w\":1}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
+        "{\"event\":{\"Resize\":{\"w\":1,\"w\":2,\"h\":3}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
+        "{\"event\":{\"Resize\":{\"w\":1,\"h\":2,\"z\":3}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
+        "{\"event\":{\"Missing\":[]},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
+    ]
+    for i in 0usize..bad_events.len() {
+        if let Ok(_) = try_json_decode_struct(bad_events[i], mut env_dec) { return 44 }
+        if json_encode_struct(env_dec) != env_wire { return 45 }
+    }
+    // Depth limit guard on deeply nested arrays.
+    let mut deep = String.from("{\"bins\":")
+    for _ in 0usize..70usize { deep.push_str("[") }
+    for _ in 0usize..70usize { deep.push_str("]") }
+    deep.push_str("}")
+    let mut b = Batch { lines: Vec.new(), bins: Vec.new(), names: Vec.new(), groups: Vec.new() }
+    let Err(derr) = try_json_decode_struct(deep.as_str(), mut b) else { return 46 }
+    match derr.kind { JsonDecodeKind.DepthLimit => (), _ => { return 47 } }
+    0
 }
 
 fn verify_batch() -> i32 {
@@ -73,7 +169,7 @@ pub fn verify_json() -> i32 {
         if !rejects(invalid[i], mut item) { return 5 }
         if item.qty != 7u32 || item.price != 3.5f64 { return 6 }
     }
-    let unsupported = Unsupported { payload: Payload.Count(2u32) }
+    let unsupported = Item { qty: 1u32, price: 1.0f64 / 0.0f64 }
     if let Ok(_) = try_json_encode_struct(unsupported) { return 7 }
     let mut text = String.from("ok")
     if text.push_scalar(55296u32) || text.push_scalar(1114112u32) || text != "ok" { return 8 }
@@ -100,7 +196,9 @@ pub fn verify_json() -> i32 {
     let mut id = SqlId { id: 0u32 }
     let Ok(row) = sql_scan_row(["42"], mut id) else { return 24 }
     if row.id != 42u32 || id.id != 42u32 { return 25 }
-    verify_batch()
+    let rc = verify_batch()
+    if rc != 0 { return rc }
+    verify_enums_and_limits()
 }
 
 pub fn main() {

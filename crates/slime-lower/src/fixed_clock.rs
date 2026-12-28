@@ -143,7 +143,7 @@ pub(super) fn reserve_callback_slot(module: &Module, function: &mut Function) {
     fn contains_callback(module: &Module, ty: &Type, seen: &mut BTreeSet<StructId>) -> bool {
         match ty {
             Type::Func(_) => true,
-            Type::Array(inner, _) | Type::Ref { mutable: false, inner } =>
+            Type::Array(inner, _) | Type::Ref { inner, .. } =>
                 contains_callback(module, inner, seen),
             Type::Tuple(fields) => fields.iter().any(|t| contains_callback(module, t, seen)),
             Type::Struct(id) if seen.insert(*id) => module.structs[id.index()].fields.iter()
@@ -189,11 +189,13 @@ fn route(place: &Place, tail: &[u32]) -> Option<Route> {
     Some(fields)
 }
 
-fn indexed(local: LocalId, original: &Place) -> Place {
+fn indexed(local: LocalId, original: &Place, keep_deref: bool) -> Place {
     let mut place = Place::local(local);
     for part in &original.projections {
-        if let Projection::Index(index) = part {
-            place = place.index(*index);
+        match part {
+            Projection::Index(index) => place = place.index(*index),
+            Projection::Deref if keep_deref => place = place.deref(),
+            _ => {}
         }
     }
     place
@@ -206,7 +208,14 @@ fn fixed_type(module: &mut Module, ty: &Type, fields: &[u32]) -> Option<Type> {
             sig.params.push(Type::F32);
             Some(Type::Func(module.intern_sig(sig)))
         }
-        (Type::Ref { mutable: false, inner }, _) => fixed_type(module, inner, fields),
+        (Type::Ref { mutable, inner }, _) => {
+            let fixed = fixed_type(module, inner, fields)?;
+            if *mutable {
+                Some(Type::Ref { mutable: true, inner: Box::new(fixed) })
+            } else {
+                Some(fixed)
+            }
+        }
         (Type::Array(element, length), _) =>
             Some(Type::Array(Box::new(fixed_type(module, element, fields)?), *length)),
         (Type::Tuple(types), [i, tail @ ..]) => fixed_type(module, types.get(*i as usize)?, tail),
@@ -231,13 +240,15 @@ fn inputs<'a>(value: &'a Rvalue, fields: &'a [u32]) -> Option<(&'a [Operand], &'
 }
 
 fn candidate(f: &Function, id: LocalId) -> bool {
-    matches!(f.locals[id.index()].ty, Type::Func(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Ref { mutable: false, .. })
+    matches!(f.locals[id.index()].ty, Type::Func(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Ref { .. })
 }
 
 enum Source {
     Write(BlockId, usize),
+    Swap(Place, Place, MirSpan),
     Argument(Node),
     Return(FuncId, MirSpan),
+    IndirectReturn(LocalId, MirSpan),
     Unsupported(Place, MirSpan),
 }
 
@@ -248,11 +259,16 @@ struct ClockFlow {
     needed: HashMap<Node, BTreeSet<Route>>,
     targets: HashMap<FuncId, FuncId>,
     returns: std::collections::BTreeMap<FuncId, BTreeSet<Route>>,
+    // Indirect factory locals that must carry a paired-return shadow pointer.
+    factory_pending: Vec<(Node, Route)>,
+    factory_needed: HashMap<Node, BTreeSet<Route>>,
+    factory_targets: HashMap<(FuncId, Route), FuncId>,
+    factory_ids: HashMap<FuncId, Vec<(Route, FuncId)>>,
+    // Forward edges for mutable borrows/params so mutations inside callees update caller shadows.
+    forward: HashMap<Node, Vec<(Route, Node, Route)>>,
 }
 
 impl ClockFlow {
-    // A mutable view can replace a pointer without a visible assignment to
-    // its owner. Block only the affected field when such a view is created.
     fn unsupported(&mut self, f: &Function, p: &Place, span: MirSpan) {
         if candidate(f, p.local) {
             self.incoming.entry((f.id, p.local)).or_default()
@@ -265,9 +281,16 @@ impl ClockFlow {
             for (i, stmt) in block.stmts.iter().enumerate() {
                 match stmt {
                     Statement::Assign { place, rvalue, span } => {
-                        if let Rvalue::Borrow { mutable: true, place: p }
-                            | Rvalue::Subslice { mutable: true, place: p, .. } = rvalue {
+                        if let Rvalue::Subslice { mutable: true, place: p, .. } = rvalue {
                             self.unsupported(f, p, *span);
+                        }
+                        if let Rvalue::Borrow { mutable: true, place: p } = rvalue {
+                            if place.is_plain_local() && candidate(f, place.local) && candidate(f, p.local) {
+                                if let Some(prefix) = route(p, &[]) {
+                                    let entry = self.forward.entry((f.id, p.local)).or_default();
+                                    entry.push((prefix, (f.id, place.local), Vec::new()));
+                                }
+                            }
                         }
                         if candidate(f, place.local) {
                             let dst = (f.id, place.local);
@@ -278,8 +301,15 @@ impl ClockFlow {
                         }
                     }
                     Statement::Swap { a, b, span } => {
-                        self.unsupported(f, a, *span);
-                        self.unsupported(f, b, *span);
+                        if candidate(f, a.local) && candidate(f, b.local) {
+                            self.incoming.entry((f.id, a.local)).or_default()
+                                .push(Source::Swap(a.clone(), b.clone(), *span));
+                            self.incoming.entry((f.id, b.local)).or_default()
+                                .push(Source::Swap(b.clone(), a.clone(), *span));
+                        } else {
+                            self.unsupported(f, a, *span);
+                            self.unsupported(f, b, *span);
+                        }
                     }
                     _ => {}
                 }
@@ -290,6 +320,12 @@ impl ClockFlow {
                         Operand::FuncRef(id) if p.is_plain_local() && candidate(f, p.local) => {
                             self.incoming.entry((f.id, p.local)).or_default()
                                 .push(Source::Return(*id, *span));
+                        }
+                        Operand::Copy(cp) | Operand::Move(cp)
+                            if cp.is_plain_local() && p.is_plain_local() && candidate(f, p.local) =>
+                        {
+                            self.incoming.entry((f.id, p.local)).or_default()
+                                .push(Source::IndirectReturn(cp.local, *span));
                         }
                         _ => self.unsupported(f, p, *span),
                     }
@@ -302,6 +338,12 @@ impl ClockFlow {
                             if let Some(routes) = self.needed.get(&param) {
                                 // A new specialization called an already traced helper.
                                 self.pending.extend(routes.iter().map(|path| (source, path.clone())));
+                            }
+                            if matches!(f.locals[arg.index()].ty, Type::Ref { mutable: true, .. }) {
+                                self.forward.entry(source).or_default().push((Vec::new(), param, Vec::new()));
+                                if let Some(routes) = self.needed.get(&source) {
+                                    self.pending.extend(routes.iter().map(|path| (param, path.clone())));
+                                }
                             }
                             // A later specialization may demand another field.
                             self.incoming.entry(param).or_default().push(Source::Argument(source));
@@ -320,67 +362,138 @@ impl ClockFlow {
             }
             indexed = ctx.module.functions.len();
             let mut targets = Vec::new();
-            while let Some((dst, fields)) = self.pending.pop() {
-                if !self.needed.entry(dst).or_default().insert(fields.clone()) {
-                    continue;
-                }
-                let f = &ctx.module.functions[dst.0.index()];
-                if dst.1.index() < f.param_count && f.is_pub {
-                    return Err(f.locals[dst.1.index()].span);
-                }
-                for source in self.incoming.get(&dst).into_iter().flatten() {
-                    match source {
-                        Source::Argument(src) => self.pending.push((*src, fields.clone())),
-                        Source::Return(id, span) => {
-                            let callee = &ctx.module.functions[id.index()];
-                            if callee.is_pub || callee.blocks.is_empty()
-                                || callee.return_loan_mut_mask != 0 || callee.return_loan_shared_mask != 0
-                                || ctx.module.type_needs_drop(&callee.ret_ty)
-                                || ctx.module.is_type_linear(&callee.ret_ty)
-                            {
-                                return Err(*span);
+            let mut factory_sources = Vec::new();
+            while !self.pending.is_empty() || !self.factory_pending.is_empty() {
+                while let Some((dst, fields)) = self.pending.pop() {
+                    if !self.needed.entry(dst).or_default().insert(fields.clone()) {
+                        continue;
+                    }
+                    let f = &ctx.module.functions[dst.0.index()];
+                    if dst.1.index() < f.param_count && f.is_pub {
+                        return Err(f.locals[dst.1.index()].span);
+                    }
+                    if let Some(edges) = self.forward.get(&dst) {
+                        for (src_prefix, target_node, dst_prefix) in edges {
+                            if let Some(tail) = fields.strip_prefix(src_prefix.as_slice()) {
+                                let mut next = dst_prefix.clone();
+                                next.extend_from_slice(tail);
+                                self.pending.push((*target_node, next));
                             }
-                            if !self.returns.entry(*id).or_default().insert(fields.clone()) {
-                                continue;
+                        }
+                    }
+                    for source in self.incoming.get(&dst).into_iter().flatten() {
+                        match source {
+                            Source::Argument(src) => self.pending.push((*src, fields.clone())),
+                            Source::Swap(me, other, span) => {
+                                let prefix = route(me, &[]).ok_or(*span)?;
+                                if let Some(tail) = fields.strip_prefix(prefix.as_slice()) {
+                                    let other_route = route(other, tail).ok_or(*span)?;
+                                    self.pending.push(((f.id, other.local), other_route));
+                                    // Ensure both sides carry the shadow across the swap.
+                                    self.pending.push((dst, fields.clone()));
+                                }
                             }
-                            for block in &callee.blocks {
-                                if let Terminator::Return { value, span } = &block.terminator {
+                            Source::Return(id, span) => {
+                                let callee = &ctx.module.functions[id.index()];
+                                if callee.blocks.is_empty() {
+                                    return Err(*span);
+                                }
+                                if !self.returns.entry(*id).or_default().insert(fields.clone()) {
+                                    continue;
+                                }
+                                for block in &callee.blocks {
+                                    if let Terminator::Return { value, span } = &block.terminator {
+                                        match value {
+                                            Operand::FuncRef(target) => targets.push(*target),
+                                            Operand::Copy(p) | Operand::Move(p) =>
+                                                self.pending.push(((*id, p.local), route(p, &fields).ok_or(*span)?)),
+                                            _ => return Err(*span),
+                                        }
+                                    }
+                                }
+                            }
+                            Source::IndirectReturn(fac_local, _span) => {
+                                self.factory_pending.push(((f.id, *fac_local), fields.clone()));
+                            }
+                            Source::Unsupported(place, span) => {
+                                if fields.starts_with(&route(place, &[]).ok_or(*span)?) {
+                                    return Err(*span);
+                                }
+                            }
+                            Source::Write(block, i) => {
+                                let Statement::Assign { place, rvalue, span } =
+                                    &f.blocks[block.index()].stmts[*i] else { unreachable!() };
+                                let prefix = route(place, &[]).ok_or(*span)?;
+                                let Some(tail) = fields.strip_prefix(prefix.as_slice()) else { continue };
+                                if let Rvalue::Borrow { place: p, .. } = rvalue {
+                                    self.pending.push(((f.id, p.local), route(p, tail).ok_or(*span)?));
+                                    continue;
+                                }
+                                let (values, rest) = inputs(rvalue, tail).ok_or(*span)?;
+                                for value in values {
                                     match value {
-                                        Operand::FuncRef(target) => targets.push(*target),
+                                        Operand::FuncRef(id) => targets.push(*id),
                                         Operand::Copy(p) | Operand::Move(p) =>
-                                            self.pending.push(((*id, p.local), route(p, &fields).ok_or(*span)?)),
+                                            self.pending.push(((f.id, p.local), route(p, rest).ok_or(*span)?)),
                                         _ => return Err(*span),
                                     }
                                 }
                             }
                         }
-                        Source::Unsupported(place, span) => {
-                            if fields.starts_with(&route(place, &[]).ok_or(*span)?) {
-                                return Err(*span);
+                    }
+                }
+                while let Some((fac, ret_route)) = self.factory_pending.pop() {
+                    if !self.factory_needed.entry(fac).or_default().insert(ret_route.clone()) {
+                        continue;
+                    }
+                    let f = &ctx.module.functions[fac.0.index()];
+                    if fac.1.index() < f.param_count && f.is_pub {
+                        return Err(f.locals[fac.1.index()].span);
+                    }
+                    for source in self.incoming.get(&fac).into_iter().flatten() {
+                        match source {
+                            Source::Argument(src) => self.factory_pending.push((*src, ret_route.clone())),
+                            Source::Swap(_, other, _) => {
+                                self.factory_pending.push(((f.id, other.local), ret_route.clone()));
                             }
-                        }
-                        Source::Write(block, i) => {
-                            let Statement::Assign { place, rvalue, span } =
-                                &f.blocks[block.index()].stmts[*i] else { unreachable!() };
-                            let prefix = route(place, &[]).ok_or(*span)?;
-                            let Some(tail) = fields.strip_prefix(prefix.as_slice()) else { continue };
-                            if let Rvalue::Borrow { mutable: false, place: p } = rvalue {
-                                self.pending.push(((f.id, p.local), route(p, tail).ok_or(*span)?));
-                                continue;
-                            }
-                            let (values, rest) = inputs(rvalue, tail).ok_or(*span)?;
-                            for value in values {
-                                match value {
-                                    Operand::FuncRef(id) => targets.push(*id),
-                                    Operand::Copy(p) | Operand::Move(p) =>
-                                        self.pending.push(((f.id, p.local), route(p, rest).ok_or(*span)?)),
-                                    _ => return Err(*span),
+                            Source::Write(block, i) => {
+                                let Statement::Assign { rvalue, span, .. } =
+                                    &f.blocks[block.index()].stmts[*i] else { unreachable!() };
+                                let (values, _) = inputs(rvalue, &[]).ok_or(*span)?;
+                                for value in values {
+                                    match value {
+                                        Operand::FuncRef(id) => {
+                                            let callee = &ctx.module.functions[id.index()];
+                                            if callee.blocks.is_empty() {
+                                                return Err(*span);
+                                            }
+                                            if self.returns.entry(*id).or_default().insert(ret_route.clone()) {
+                                                for cb in &callee.blocks {
+                                                    if let Terminator::Return { value: rv, span: rspan } = &cb.terminator {
+                                                        match rv {
+                                                            Operand::FuncRef(target) => targets.push(*target),
+                                                            Operand::Copy(p) | Operand::Move(p) =>
+                                                                self.pending.push(((*id, p.local), route(p, &ret_route).ok_or(*rspan)?)),
+                                                            _ => return Err(*rspan),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            factory_sources.push((*id, ret_route.clone()));
+                                        }
+                                        Operand::Copy(p) | Operand::Move(p) => {
+                                            self.factory_pending.push(((f.id, p.local), ret_route.clone()));
+                                        }
+                                        _ => return Err(*span),
+                                    }
                                 }
                             }
+                            _ => return Err(f.locals[fac.1.index()].span),
                         }
                     }
                 }
             }
+            let _ = factory_sources;
             for id in targets {
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.targets.entry(id) {
                     let fixed = ctx.rebind_clock_callback(id).ok_or(ctx.module.functions[id.index()].span)?;
@@ -426,7 +539,7 @@ impl CallbackArgs {
             }
             Statement::Assign {
                 place: Place::local(id),
-                rvalue: Rvalue::Use(Operand::Copy(source)),
+                rvalue: Rvalue::Use(Operand::Move(source)),
                 span: f.span,
             }
         });
@@ -441,7 +554,13 @@ impl CallbackArgs {
         for (index, path) in &self.routes {
             let arg = args.get(*index).and_then(local).ok_or(span)?;
             let fixed = shadows.get(&(f.id, arg)).and_then(|fields| fields.get(path));
-            operands.push(Operand::copy_local(*fixed.ok_or(span)?));
+            let local_id = *fixed.ok_or(span)?;
+            let op = if matches!(f.locals[local_id.index()].ty, Type::Ref { mutable: true, .. }) {
+                Operand::move_local(local_id)
+            } else {
+                Operand::copy_local(local_id)
+            };
+            operands.push(op);
         }
         let value = if operands.len() == 1 {
             operands.pop().ok_or(span)?
@@ -452,7 +571,7 @@ impl CallbackArgs {
                 rvalue: Rvalue::Aggregate { kind: AggregateKind::Tuple, operands },
                 span,
             });
-            Operand::copy_local(bundle)
+            Operand::move_local(bundle)
         };
         let Terminator::Call { args, .. } = &mut f.block_mut(block).terminator else { unreachable!() };
         args.push(value);
@@ -461,12 +580,13 @@ impl CallbackArgs {
 }
 
 impl ClockFlow {
-    fn shadow_operand(&self, shadows: &Shadows, caller: FuncId, value: &Operand, fields: &[u32]) -> Option<Operand> {
+    fn shadow_operand(&self, shadows: &Shadows, module: &Module, caller: FuncId, value: &Operand, fields: &[u32]) -> Option<Operand> {
         match value {
             Operand::FuncRef(id) => Some(Operand::FuncRef(*self.targets.get(id)?)),
             Operand::Copy(p) | Operand::Move(p) => {
                 let src = shadows.get(&(caller, p.local))?.get(&route(p, fields)?)?;
-                Some(Operand::Copy(indexed(*src, p)))
+                let keep_deref = matches!(module.functions[caller.index()].locals[src.index()].ty, Type::Ref { mutable: true, .. });
+                Some(Operand::Copy(indexed(*src, p, keep_deref)))
             }
             _ => None,
         }
@@ -475,24 +595,31 @@ impl ClockFlow {
     fn shadow_value(
         &self,
         shadows: &Shadows,
+        module: &Module,
         caller: FuncId,
         rvalue: &Rvalue,
         tail: &[u32],
         dest: &Place,
-        ty: &Type,
     ) -> Option<Rvalue> {
         // A shared borrow freezes the selected callbacks for its lifetime.
-        // Copy just those pointers, using the already evaluated indices.
-        if let Rvalue::Borrow { mutable: false, place } = rvalue {
+        // A mutable borrow reborrows the shadow slot so writes update the owner.
+        if let Rvalue::Borrow { mutable, place } = rvalue {
             let src = shadows.get(&(caller, place.local))?.get(&route(place, tail)?)?;
-            return Some(Rvalue::Use(Operand::Copy(indexed(*src, place))));
+            let src_mut = matches!(module.functions[caller.index()].locals[src.index()].ty, Type::Ref { mutable: true, .. });
+            if *mutable {
+                return Some(Rvalue::Borrow {
+                    mutable: true,
+                    place: indexed(*src, place, src_mut),
+                });
+            }
+            return Some(Rvalue::Use(Operand::Copy(indexed(*src, place, src_mut))));
         }
         let (values, rest) = inputs(rvalue, tail)?;
-        let shadow = |value: &Operand| self.shadow_operand(shadows, caller, value, rest);
+        let shadow = |value: &Operand| self.shadow_operand(shadows, module, caller, value, rest);
         if !matches!(rvalue, Rvalue::Aggregate { kind: AggregateKind::Array(_), .. }) {
             return Some(Rvalue::Use(shadow(values.first()?)?));
         }
-        let mut array = ty;
+        let mut array = &module.functions[caller.index()].locals[dest.local.index()].ty;
         for _ in &dest.projections {
             let Type::Array(element, _) = array else { return None };
             array = element;
@@ -507,17 +634,23 @@ impl ClockFlow {
     // Keep the original ABI for host calls and function values. Only a call
     // needing a fixed target uses the paired variant. It executes the helper
     // once and receives both values along the same control-flow edge.
-    fn pair_returns(&self, module: &mut Module, shadows: &Shadows) -> Result<(), MirSpan> {
+    fn pair_returns(&mut self, module: &mut Module, shadows: &Shadows) -> Result<(), MirSpan> {
         if self.returns.is_empty() {
             return Ok(());
         }
         let mut variants = HashMap::new();
         let mut owners = HashMap::new();
-        for (&id, routes) in &self.returns {
+        let return_entries: Vec<(FuncId, BTreeSet<Route>)> = self
+            .returns
+            .iter()
+            .map(|(&id, routes)| (id, routes.clone()))
+            .collect();
+        for (id, routes) in return_entries {
             let mut f = module.functions[id.index()].clone();
+            f.is_pub = false;
             f.name = format!("__clock_result_{}_{}", id.0, f.name);
             let mut types = vec![f.ret_ty.clone()];
-            for route in routes {
+            for route in &routes {
                 types.push(fixed_type(module, &f.ret_ty, route).ok_or(f.span)?);
             }
             f.ret_ty = Type::Tuple(types);
@@ -525,8 +658,16 @@ impl ClockFlow {
             for block in &mut f.blocks {
                 let Terminator::Return { value, span } = &mut block.terminator else { continue };
                 let mut operands = vec![value.clone()];
-                for fields in routes {
-                    let fixed = self.shadow_operand(shadows, id, value, fields).ok_or(*span)?;
+                for fields in &routes {
+                    let fixed = match value {
+                        Operand::FuncRef(target) => Operand::FuncRef(*self.targets.get(target).ok_or(*span)?),
+                        Operand::Copy(p) | Operand::Move(p) => {
+                            let src = shadows.get(&(id, p.local)).and_then(|m| m.get(&route(p, fields)?)).ok_or(*span)?;
+                            let keep_deref = matches!(f.locals[src.index()].ty, Type::Ref { mutable: true, .. });
+                            Operand::Copy(indexed(*src, p, keep_deref))
+                        }
+                        _ => return Err(*span),
+                    };
                     operands.push(fixed);
                 }
                 block.stmts.push(Statement::Assign {
@@ -540,45 +681,163 @@ impl ClockFlow {
             let variant = module.add_function(f);
             variants.insert(id, (variant, ty));
             owners.insert(variant, id);
+            for route in &routes {
+                self.factory_targets.insert((id, route.clone()), variant);
+                self.factory_ids.entry(id).or_default().push((route.clone(), variant));
+            }
         }
-        for f in &mut module.functions {
-            let owner = owners.get(&f.id).copied().unwrap_or(f.id);
-            for i in 0..f.blocks.len() {
-                let Terminator::Call {
-                    callee: Operand::FuncRef(id), dst: Some(dst), next, span, ..
-                } = &f.blocks[i].terminator else { continue };
-                if !dst.is_plain_local() { continue; }
-                let Some((variant, ty)) = variants.get(id) else { continue };
-                let Some(fields) = shadows.get(&(owner, dst.local)) else { continue };
-                let span = *span;
-                let mut outputs = vec![(dst.clone(), 0)];
-                for (j, path) in self.returns[id].iter().enumerate() {
-                    if let Some(&local) = fields.get(path) {
-                        outputs.push((Place::local(local), j as u32 + 1));
+        // Rewrite indirect factory locals to hold the paired-return variant pointer.
+        let mut fac_shadows = HashMap::<(FuncId, LocalId, Route), LocalId>::new();
+        for i in 0..module.functions.len() {
+            let fid = module.functions[i].id;
+            let entries: Vec<(LocalId, Route)> = self
+                .factory_needed
+                .iter()
+                .filter(|((f, _), _)| *f == fid)
+                .flat_map(|((_, l), routes)| routes.iter().cloned().map(|r| (*l, r)))
+                .collect();
+            for (fl, r) in entries {
+                let Some(orig_ty) = module.functions[i].locals.get(fl.index()).map(|d| d.ty.clone()) else { continue };
+                let Type::Func(sig_id) = orig_ty else { continue };
+                let ret_ty = module.func_sigs[sig_id.index()].ret.clone();
+                let mut sig = module.func_sigs[sig_id.index()].clone();
+                let mut ret_types = vec![ret_ty.clone()];
+                let Some(all_routes) = self.returns.values().find(|_| false).cloned().or_else(|| Some(std::iter::once(r.clone()).collect())) else { continue };
+                let _ = all_routes;
+                let fixed_r = fixed_type(module, &ret_ty, &r).ok_or(module.functions[i].locals[fl.index()].span)?;
+                ret_types.push(fixed_r);
+                sig.ret = Type::Tuple(ret_types);
+                let new_sig = module.intern_sig(sig);
+                let span = module.functions[i].locals[fl.index()].span;
+                let sh = module.functions[i].add_local(SLOT, Type::Func(new_sig), false, span);
+                fac_shadows.insert((fid, fl, r), sh);
+            }
+        }
+        for i in 0..module.functions.len() {
+            let fid = module.functions[i].id;
+            for block in &mut module.functions[i].blocks {
+                let stmts = std::mem::take(&mut block.stmts);
+                let mut new_stmts = Vec::with_capacity(stmts.len());
+                for stmt in stmts {
+                    if let Statement::Assign { place, rvalue, span } = &stmt {
+                        if place.is_plain_local() {
+                            let keys: Vec<(Route, LocalId)> = fac_shadows
+                                .iter()
+                                .filter(|((f, l, _), _)| *f == fid && *l == place.local)
+                                .map(|((_, _, r), &sh)| (r.clone(), sh))
+                                .collect();
+                            for (r, sh) in keys {
+                                match rvalue {
+                                    Rvalue::Use(Operand::FuncRef(target)) => {
+                                        if let Some(&variant) = self.factory_targets.get(&(*target, r.clone())) {
+                                            new_stmts.push(Statement::Assign {
+                                                place: Place::local(sh),
+                                                rvalue: Rvalue::Use(Operand::FuncRef(variant)),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
+                                        if let Some(&src_sh) = fac_shadows.get(&(fid, src.local, r)) {
+                                            new_stmts.push(Statement::Assign {
+                                                place: Place::local(sh),
+                                                rvalue: Rvalue::Use(Operand::copy_local(src_sh)),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
+                    new_stmts.push(stmt);
                 }
-                let next = *next;
-                let result = f.add_local(RESULT, ty.clone(), false, span);
-                let edge = f.add_block();
-                let unpack = f.block_mut(edge);
-                for (place, index) in outputs {
+                block.stmts = new_stmts;
+            }
+        }
+        for i in 0..module.functions.len() {
+            let owner = owners.get(&module.functions[i].id).copied().unwrap_or(module.functions[i].id);
+            let block_count = module.functions[i].blocks.len();
+            for bi in 0..block_count {
+                let term = module.functions[i].blocks[bi].terminator.clone();
+                if let Terminator::Call {
+                    callee: Operand::FuncRef(id), dst: Some(dst), next, span, ..
+                } = &term
+                {
+                    if !dst.is_plain_local() { continue; }
+                    let Some((variant, ty)) = variants.get(id) else { continue };
+                    let Some(fields) = shadows.get(&(owner, dst.local)) else { continue };
+                    let span = *span;
+                    let mut outputs = vec![(dst.clone(), 0)];
+                    for (j, path) in self.returns[id].iter().enumerate() {
+                        if let Some(&local) = fields.get(path) {
+                            outputs.push((Place::local(local), j as u32 + 1));
+                        }
+                    }
+                    let next = *next;
+                    let result = module.functions[i].add_local(RESULT, ty.clone(), false, span);
+                    let edge = module.functions[i].add_block();
+                    let unpack = module.functions[i].block_mut(edge);
+                    for (place, index) in outputs {
+                        unpack.stmts.push(Statement::Assign {
+                            place,
+                            rvalue: Rvalue::Use(Operand::Move(Place::local(result).field(index))),
+                            span,
+                        });
+                    }
+                    unpack.set_term(Terminator::Goto(next));
+                    let Terminator::Call { callee, dst, next, .. } = &mut module.functions[i].blocks[bi].terminator else { unreachable!() };
+                    *callee = Operand::FuncRef(*variant);
+                    *dst = Some(Place::local(result));
+                    *next = edge;
+                } else if let Terminator::Call {
+                    callee: Operand::Copy(cp) | Operand::Move(cp), dst: Some(dst), next, span, ..
+                } = &term
+                {
+                    if !cp.is_plain_local() || !dst.is_plain_local() { continue; }
+                    let Some(fields) = shadows.get(&(owner, dst.local)) else { continue };
+                    let matched: Vec<(Route, LocalId, LocalId)> = fields
+                        .iter()
+                        .filter_map(|(r, &dst_sh)| {
+                            let &f_sh = fac_shadows.get(&(owner, cp.local, r.clone()))?;
+                            Some((r.clone(), dst_sh, f_sh))
+                        })
+                        .collect();
+                    let Some((_, dst_sh, f_sh)) = matched.first().cloned() else { continue };
+                    if matched.len() != 1 {
+                        return Err(*span);
+                    }
+                    let f_ty = module.functions[i].locals[f_sh.index()].ty.clone();
+                    let Type::Func(sig_id) = f_ty else { continue };
+                    let ret_ty = module.func_sigs[sig_id.index()].ret.clone();
+                    let span = *span;
+                    let next = *next;
+                    let result = module.functions[i].add_local(RESULT, ret_ty, false, span);
+                    let edge = module.functions[i].add_block();
+                    let unpack = module.functions[i].block_mut(edge);
                     unpack.stmts.push(Statement::Assign {
-                        place,
-                        rvalue: Rvalue::Use(Operand::Move(Place::local(result).field(index))),
+                        place: dst.clone(),
+                        rvalue: Rvalue::Use(Operand::Move(Place::local(result).field(0))),
                         span,
                     });
+                    unpack.stmts.push(Statement::Assign {
+                        place: Place::local(dst_sh),
+                        rvalue: Rvalue::Use(Operand::Move(Place::local(result).field(1))),
+                        span,
+                    });
+                    unpack.set_term(Terminator::Goto(next));
+                    let Terminator::Call { callee, dst, next, .. } = &mut module.functions[i].blocks[bi].terminator else { unreachable!() };
+                    *callee = Operand::copy_local(f_sh);
+                    *dst = Some(Place::local(result));
+                    *next = edge;
                 }
-                unpack.set_term(Terminator::Goto(next));
-                let Terminator::Call { callee, dst, next, .. } = &mut f.blocks[i].terminator else { unreachable!() };
-                *callee = Operand::FuncRef(*variant);
-                *dst = Some(Place::local(result));
-                *next = edge;
             }
         }
         Ok(())
     }
 
-    fn rewrite(&self, module: &mut Module) -> Result<(), MirSpan> {
+    fn rewrite(&mut self, module: &mut Module) -> Result<(), MirSpan> {
         let mut shadows = Shadows::new();
         let mut extra = HashMap::new();
         for i in 0..module.functions.len() {
@@ -601,7 +860,8 @@ impl ClockFlow {
                         f.locals[j].ty = ty;
                         key.1
                     } else {
-                        f.add_local(SLOT, ty, true, span)
+                        let is_copy = !matches!(ty, Type::Ref { mutable: true, .. });
+                        f.add_local(SLOT, ty, is_copy, span)
                     };
                     if j < params {
                         routes_needed.push((j, fields.clone()));
@@ -614,21 +874,48 @@ impl ClockFlow {
                 extra.insert(id, CallbackArgs::bind(&mut module.functions[i], routes_needed, locals)?);
             }
         }
-        for f in &mut module.functions {
-            for i in 0..f.blocks.len() {
-                let block = &f.blocks[i];
-                if let Terminator::Call { callee: Operand::FuncRef(id), .. } = &block.terminator {
+        for fi in 0..module.functions.len() {
+            let fid = module.functions[fi].id;
+            let block_count = module.functions[fi].blocks.len();
+            for i in 0..block_count {
+                if let Terminator::Call { callee: Operand::FuncRef(id), .. } = &module.functions[fi].blocks[i].terminator {
                     if let Some(callbacks) = extra.get(id) {
-                        callbacks.append(f, block.id, &shadows)?;
+                        callbacks.append(&mut module.functions[fi], BlockId(i as u32), &shadows)?;
                     }
                 }
-                let block = &mut f.blocks[i];
-                for stmt in std::mem::take(&mut block.stmts) {
+                let stmts = std::mem::take(&mut module.functions[fi].blocks[i].stmts);
+                let mut new_stmts = Vec::with_capacity(stmts.len());
+                for stmt in stmts {
+                    if let Statement::Swap { a, b, span } = &stmt {
+                        let mut swapped = BTreeSet::new();
+                        if let Some(a_routes) = shadows.get(&(fid, a.local)) {
+                            let pa = route(a, &[]).ok_or(*span)?;
+                            let pb = route(b, &[]).ok_or(*span)?;
+                            if let Some(b_routes) = shadows.get(&(fid, b.local)) {
+                                for (fa, &sa) in a_routes {
+                                    let Some(tail) = fa.strip_prefix(pa.as_slice()) else { continue };
+                                    let mut fb = pb.clone();
+                                    fb.extend_from_slice(tail);
+                                    if let Some(&sb) = b_routes.get(&fb) {
+                                        if swapped.insert((sa, sb)) {
+                                            let ka = matches!(module.functions[fi].locals[sa.index()].ty, Type::Ref { mutable: true, .. });
+                                            let kb = matches!(module.functions[fi].locals[sb.index()].ty, Type::Ref { mutable: true, .. });
+                                            new_stmts.push(Statement::Swap {
+                                                a: indexed(sa, a, ka),
+                                                b: indexed(sb, b, kb),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        new_stmts.push(stmt);
+                        continue;
+                    }
                     if let Statement::Assign { place, rvalue, span } = &stmt {
-                        let routes = shadows.get(&(f.id, place.local));
+                        let routes = shadows.get(&(fid, place.local));
                         if let Rvalue::Use(Operand::FuncRef(id)) = rvalue {
-                            // A pointer's signature cannot acquire extra callback
-                            // environment arguments after its indirect callers were lowered.
                             if extra.contains_key(id) || (routes.is_some()
                                 && self.targets.get(id).is_some_and(|fixed| extra.contains_key(fixed)))
                             {
@@ -639,19 +926,22 @@ impl ClockFlow {
                             let prefix = route(place, &[]).ok_or(*span)?;
                             for (fields, &dst) in routes {
                                 let Some(tail) = fields.strip_prefix(prefix.as_slice()) else { continue };
-                                let dest = indexed(dst, place);
+                                let dst_ty = &module.functions[fi].locals[dst.index()].ty;
+                                let keep_deref = matches!(dst_ty, Type::Ref { mutable: true, .. });
+                                let dest = indexed(dst, place, keep_deref);
                                 let value = self.shadow_value(
-                                    &shadows, f.id, rvalue, tail, &dest, &f.locals[dst.index()].ty,
+                                    &shadows, module, fid, rvalue, tail, &dest,
                                 ).ok_or(*span)?;
-                                block.stmts.push(Statement::Assign { place: dest, rvalue: value, span: *span });
+                                new_stmts.push(Statement::Assign { place: dest, rvalue: value, span: *span });
                             }
-                            if f.locals[place.local.index()].name == TARGET {
+                            if module.functions[fi].locals[place.local.index()].name == TARGET {
                                 continue;
                             }
                         }
                     }
-                    block.stmts.push(stmt);
+                    new_stmts.push(stmt);
                 }
+                module.functions[fi].blocks[i].stmts = new_stmts;
             }
         }
         self.pair_returns(module, &shadows)

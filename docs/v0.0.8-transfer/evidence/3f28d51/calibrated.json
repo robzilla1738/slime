@@ -1,0 +1,235 @@
+{
+  "inputs": {
+    "revision": "3f28d5127c9bc4d80e8d82bfb2f20784f8a18d37",
+    "compiler": "8c3bef66678db3540bf9195e4e77e2ed3e386d43510fd7a44eefb5ceda8a56f8",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "machine": "x86_64",
+    "python": "3.12.14",
+    "clang": "Debian clang version 23.1.9 (++20261222104032+e3402e4cd501-1~exp1~20261222104045.109)",
+    "flags": [
+      "--backend",
+      "native",
+      "--release"
+    ],
+    "sources": {
+      "w5": "bb8bf7175110f9b378cbcf6749239f1a6deff3ce12f0e6e0213bb7fe70b9b64a",
+      "shop": "ba07358eadddab17e49308b5f2028151dfb94b5df0ec7fdf6e989bed86b9dee7"
+    }
+  },
+  "audits": {
+    "w5": {
+      "service": "w5",
+      "binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "report_sha256": "ad22d25991833d64688f2059c45dc127eb0a6b474912dec795eee0e9777a4630",
+      "verified_arms": 40,
+      "within_budget": false,
+      "p99_110": false
+    },
+    "shop": {
+      "service": "shop",
+      "binary_sha256": {
+        "default": "206f23144984f871dd359f0b2c3bef5fd5789c5dfa9a27bfdaa5cc053a912e17",
+        "record": "e55ce6448d6adbeb45271f7b447b790c142588e630d8a7ec9f8ce0569c87e872"
+      },
+      "report_sha256": "85433e9a9a1104f561d875025654ce43baab146c5a1eb2d44a891063117230a6",
+      "verified_arms": 40,
+      "within_budget": false,
+      "p99_110": false
+    }
+  },
+  "rows": [
+    {
+      "service": "w5",
+      "clients": 1,
+      "throughput": {
+        "median": 0.9430363521902292,
+        "low": 0.6752133230659959,
+        "high": 0.9662762574762862
+      },
+      "p99": {
+        "median": 1.0658488997029965,
+        "low": 0.6042601357547848,
+        "high": 2.3570879715412363
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "w5",
+      "clients": 4,
+      "throughput": {
+        "median": 0.9565465313023039,
+        "low": 0.6353916937927053,
+        "high": 2.5830840901380943
+      },
+      "p99": {
+        "median": 0.8516899657917053,
+        "low": 0.42255550984943485,
+        "high": 2.840363607908281
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "w5",
+      "clients": 16,
+      "throughput": {
+        "median": 0.9121824555537386,
+        "low": 0.8204663410007685,
+        "high": 1.1641766791576877
+      },
+      "p99": {
+        "median": 0.9476694110823817,
+        "low": 0.3099244580002111,
+        "high": 3.3122169303365654
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "w5",
+      "clients": 32,
+      "throughput": {
+        "median": 1.0367047276159096,
+        "low": 0.9650926150221465,
+        "high": 1.1219944580984296
+      },
+      "p99": {
+        "median": 0.8498361075175046,
+        "low": 0.7987058440483729,
+        "high": 1.0309570089597773
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": true
+    },
+    {
+      "service": "shop",
+      "clients": 1,
+      "throughput": {
+        "median": 0.7881025736975779,
+        "low": 0.55837029374092,
+        "high": 0.8666108483108443
+      },
+      "p99": {
+        "median": 1.7013889746280635,
+        "low": 1.2988129244760545,
+        "high": 1.9500009272825058
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "shop",
+      "clients": 4,
+      "throughput": {
+        "median": 1.1163806690841231,
+        "low": 0.761346152842079,
+        "high": 1.4438299342517782
+      },
+      "p99": {
+        "median": 1.0517878539274275,
+        "low": 0.768770549607554,
+        "high": 1.315013437093255
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "shop",
+      "clients": 16,
+      "throughput": {
+        "median": 0.9437071916853322,
+        "low": 0.8811197913546672,
+        "high": 1.0016368437025496
+      },
+      "p99": {
+        "median": 1.2829427706747747,
+        "low": 1.005819430591246,
+        "high": 1.446613744085745
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    },
+    {
+      "service": "shop",
+      "clients": 32,
+      "throughput": {
+        "median": 0.9381987176769475,
+        "low": 0.9056591728853821,
+        "high": 1.0212011795956242
+      },
+      "p99": {
+        "median": 1.1001801184359612,
+        "low": 0.9253728972534144,
+        "high": 1.1766285219396027
+      },
+      "passed": false,
+      "p99_100": false,
+      "p99_110": false
+    }
+  ],
+  "p99_limit": 1.0,
+  "passed": false,
+  "p99_100": false,
+  "p99_110": false,
+  "controls": {
+    "inputs": {
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "python": "3.12.14",
+      "binary_sha256": {
+        "w5": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "shop": "206f23144984f871dd359f0b2c3bef5fd5789c5dfa9a27bfdaa5cc053a912e17"
+      },
+      "runs": 20,
+      "pairs": 5,
+      "ladder": [
+        1,
+        4,
+        16,
+        32
+      ],
+      "loads": {
+        "w5": {
+          "warmup": 32,
+          "measured": 1000
+        },
+        "shop": {
+          "warmup": 100,
+          "measured": 1000
+        }
+      }
+    },
+    "delays_ns": {
+      "w5-c1": 164067,
+      "w5-c4": 375006,
+      "w5-c16": 990566,
+      "w5-c32": 1846806,
+      "shop-c1": 18709,
+      "shop-c4": 134644,
+      "shop-c16": 625127,
+      "shop-c32": 1383552
+    },
+    "log_sha256": "abaada7ccdaaf7b014d24812d5269f2e93e190466a546e13919d98303cce6e1d",
+    "verified_arms": 3208,
+    "p99_100": {
+      "null_passes": 0,
+      "slowdown_failures": 20,
+      "passed": false
+    },
+    "p99_110": {
+      "null_passes": 0,
+      "slowdown_failures": 20,
+      "passed": false
+    }
+  }
+}

@@ -46,7 +46,8 @@ fn hero() {
     external()
     print(r##"</a><a class="button" href="#install">Install"##)
     icon("M10 2v15M3 10l7 7 7-7")
-    print(r##"</a></div></div>
+    print(r##"</a></div>
+    <small class="warning">Very early preview · v0.0.8 in development<br>Slime can generate incorrect code.</small></div>
     <div class="rail"><a class="explore" href="#language">"##)
     icon("M10 1v18M3 12l7 7 7-7")
     print(r#"Explore</a><label class="motion"><input type="checkbox" aria-label="Pause motion"><span>Pause</span><span>Play</span>"#)
@@ -73,7 +74,10 @@ fn demo(file: str, image: str, name: str, kind: str) {
 
 fn showcase() {
     println(r#"<section id="showcase" aria-labelledby="built"><div class="gallery">
-    <h2 class="reveal" id="built">Built with Slime</h2><div class="projects">"#)
+    <div class="showcase-heading reveal"><h2 id="built">Built with Slime</h2>
+    <a class="line" href="demos/dispatch.html">Try Dispatch · Read-only simulation"#)
+    external()
+    println(r#"</a></div><div class="projects">"#)
     demo("apex_vela", "apex", "Apex Vela", "3D racing")
     demo("undertow", "undertow", "Undertow", "Fluid simulation")
     demo("studio", "studio", "Studio", "Audio synthesis")
@@ -84,7 +88,7 @@ fn install() {
     print(r#"<section id="install" aria-labelledby="build"><div class="layout"><div class="signature reveal">"#)
     logo()
     print(r#"</div><div class="setup reveal"><h2 id="build">Install Slime</h2>
-    <p>Build the v0.0.6 development release from source with Rust and LLVM.</p>
+    <p>Build the v0.0.8 development preview with Rust and LLVM 23. Expect breaking changes.</p>
     <pre tabindex="0" aria-label="Build commands"><code>git clone https://github.com/robzilla1738/slime
 cd slime
 cargo install --locked --path crates/slime-cli</code></pre>
@@ -131,6 +135,7 @@ fn sections() {
     code b,code em,code strong{color:#324997;font:inherit}
     code em,code strong{color:#006445}
     .gallery{padding:clamp(84px,10vw,182px) 0}
+    .showcase-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
     .projects{margin-top:clamp(44px,5.6vw,96px);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2vw}
     .project{display:block}
     .preview{width:100%;aspect-ratio:1280/774;overflow:hidden;background:#101417}
@@ -216,6 +221,7 @@ fn typography() {
     h1 img{filter:url(#ink)}
     .identity p{margin:clamp(24px,4svh,50px) 24px 0;font:400 clamp(23px,2.04vw,38px)/1.22 var(--serif);
       letter-spacing:-.032em;text-wrap:balance}
+    .warning{font-size:14px;line-height:1.5;margin:20px var(--gutter) 0}
     .actions{display:flex;align-items:center;gap:12px;margin-top:clamp(28px,4.6svh,58px)}
     .button{height:52px;padding:0 24px;border:1px solid #13131380;border-radius:60px;justify-content:center;
       gap:18px;font-size:16px;transition:background-color .3s,color .3s,border-color .3s}
