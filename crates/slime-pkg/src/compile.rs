@@ -17,7 +17,8 @@ use slime_gpu::GpuModule;
 use slime_hir::HirModule;
 use slime_interop::ExportModule;
 use slime_lower::{
-    lower_to_gpu, lower_to_interop, lower_to_mir_with_profile, BuildProfile,
+    lower_exports_to_interop, lower_to_gpu, lower_to_interop, lower_to_mir_with_profile,
+    BuildProfile,
 };
 use slime_mir::Module as MirModule;
 
@@ -26,6 +27,16 @@ use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile_for_target, Lockfile};
 use crate::manifest::{Manifest, TargetKind};
 use crate::trust::verify_package_permissions;
+
+/// Controls which root functions must satisfy foreign C/WASM ABI rules (`E0611`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AbiExports {
+    /// Export and ABI-check only functions annotated with `@export`.
+    #[default]
+    ExplicitOnly,
+    /// Export `@export` functions, or fall back to all `pub` non-`@gpu` functions.
+    PublicFallback,
+}
 
 /// Options controlling [`compile_package`] and [`compile_workspace`].
 #[derive(Clone, Debug, Default)]
@@ -38,6 +49,8 @@ pub struct CompilePkgOptions {
     pub locked: bool,
     /// If `true`, forbid non-local fetches (local cache/path only).
     pub offline: bool,
+    /// Controls which root functions cross the foreign ABI boundary.
+    pub abi_exports: AbiExports,
 }
 
 /// Complete output of compiling a local multi-package Slime graph.
@@ -116,6 +129,7 @@ impl PackageGraph {
             profile: BuildProfile::Dev,
             locked: false,
             offline: true,
+            abi_exports: AbiExports::ExplicitOnly,
         };
         compile_graph(self, linked, &options, &sources).map(|pkg| pkg.mir)
     }
@@ -217,7 +231,11 @@ fn compile_graph_inner(
     } else {
         None
     };
-    let interop = lower_to_interop(&graph.root_name, &hir, &check).map_err(present)?;
+    let interop = match options.abi_exports {
+        AbiExports::ExplicitOnly => lower_exports_to_interop(&graph.root_name, &hir, &check),
+        AbiExports::PublicFallback => lower_to_interop(&graph.root_name, &hir, &check),
+    }
+    .map_err(present)?;
 
     Ok(CompiledPackage {
         graph,

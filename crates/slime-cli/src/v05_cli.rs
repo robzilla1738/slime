@@ -70,6 +70,7 @@ pub(crate) fn gpu_cost_render(target: &str, json: bool) -> Result<String, String
                 profile: BuildProfile::Dev,
                 locked: false,
                 offline: true,
+                ..Default::default()
             },
             &mut sources,
         )
@@ -601,6 +602,7 @@ pub(crate) fn cmd_publish(
             profile: BuildProfile::Dev,
             locked: false,
             offline: true,
+            ..Default::default()
         },
         &mut sources,
     )
@@ -1090,6 +1092,7 @@ impl Revision {
                     profile: BuildProfile::Dev,
                     locked: false,
                     offline: true,
+                    ..Default::default()
                 },
                 &mut SourceMap::new(),
             )

@@ -14,7 +14,7 @@ pub use app_descriptor::{
     ObserveExport, SoaColumnDesc, APP_DESCRIPTOR_ABI_VERSION,
 };
 pub use gpu_lower::{gpu_diagnostic, lower_to_gpu, summarize_gpu_entries, GpuEntrySummary};
-pub use interop_lower::{inspect_type, lower_to_interop};
+pub use interop_lower::{inspect_type, lower_exports_to_interop, lower_to_interop};
 pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,
     lower_to_mir_reusing, lower_to_mir_reusing_owned, lower_to_mir_reusing_same_bindings,

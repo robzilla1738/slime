@@ -13,6 +13,11 @@ use slime_interop::{
 };
 use slime_syntax::ast::{ParamMode, Visibility};
 
+enum ExportScope {
+    ExplicitOnly,
+    PublicFallback,
+}
+
 /// Lowers `@export` functions (or all `pub` non-`@gpu` functions if none carry `@export`),
 /// their transitively referenced structs/enums, and module `@!budget(...)` constraints into
 /// a validated [`ExportModule`].
@@ -21,16 +26,32 @@ pub fn lower_to_interop(
     hir: &HirModule,
     _check: &CheckResult,
 ) -> Result<ExportModule, Vec<Diagnostic>> {
-    lower_abi(name, hir, None)
+    lower_abi(name, hir, None, ExportScope::PublicFallback)
+}
+
+/// Lowers only explicitly `@export`-annotated functions (plus their transitively referenced
+/// types and module `@!budget(...)` constraints), leaving ordinary `pub` Slime items free
+/// to use non-C-ABI types such as `Vec`.
+pub fn lower_exports_to_interop(
+    name: &str,
+    hir: &HirModule,
+    _check: &CheckResult,
+) -> Result<ExportModule, Vec<Diagnostic>> {
+    lower_abi(name, hir, None, ExportScope::ExplicitOnly)
 }
 
 /// Project one named type through the same ABI lowerer, including private types
 /// which are not reachable from any exported function.
 pub fn inspect_type(name: &str, hir: &HirModule, item: DefId) -> Result<ExportModule, Vec<Diagnostic>> {
-    lower_abi(name, hir, Some(item))
+    lower_abi(name, hir, Some(item), ExportScope::PublicFallback)
 }
 
-fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportModule, Vec<Diagnostic>> {
+fn lower_abi(
+    name: &str,
+    hir: &HirModule,
+    item: Option<DefId>,
+    scope: ExportScope,
+) -> Result<ExportModule, Vec<Diagnostic>> {
     let mut lower = InteropLowerer {
         hir,
         module: ExportModule::new(name),
@@ -77,10 +98,10 @@ fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportM
         if f.attrs.gpu_stage.is_some() || f.owner.is_some() || f.trait_id.is_some() {
             continue;
         }
-        let selected = if has_explicit_exports {
-            f.attrs.export.is_some()
-        } else {
-            matches!(f.vis, Visibility::Public(_))
+        let selected = match scope {
+            ExportScope::ExplicitOnly => f.attrs.export.is_some(),
+            ExportScope::PublicFallback if has_explicit_exports => f.attrs.export.is_some(),
+            ExportScope::PublicFallback => matches!(f.vis, Visibility::Public(_)),
         };
         if !selected || !f.generics.is_empty() {
             continue;

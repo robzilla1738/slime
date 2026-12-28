@@ -330,6 +330,7 @@ fn check_compatibility(
             profile: BuildProfile::Dev,
             locked: false,
             offline: true,
+            ..Default::default()
         };
         let mut sources = SourceMap::new();
         return match compile_package_with_sources(dir, &opts, &mut sources) {

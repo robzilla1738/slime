@@ -208,6 +208,7 @@ fn load(path: &str, target: TargetKind, context: &mut consumers::Context) -> Res
                 profile: BuildProfile::Dev,
                 locked: false,
                 offline: true,
+                ..Default::default()
             },
             &mut context.files,
         )
