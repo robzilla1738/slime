@@ -52,7 +52,12 @@ class MatrixTests(unittest.TestCase):
     def test_control_timeout_identifies_arm_and_stage_without_retrying(self):
         def fixture(directory, service, binary, record, clients, delay_ns, client="c", **load):
             if directory.name.startswith("pilot-"):
-                return dict(samples_ns=[100])
+                directory.mkdir()
+                data = dict(samples_ns=[100], elapsed_ns=100, rps=1e9/100, shutdown_ns=1, p99_ns=100)
+                (directory / "service.db").write_bytes(b"db")
+                (directory / "observed.jsonl").write_text('["",200,""]\n' * 12)
+                controls.save(directory / "metrics.json", data)
+                return data
 
             def submit(_connection, index):
                 if index:
@@ -62,7 +67,8 @@ class MatrixTests(unittest.TestCase):
 
         with (TemporaryDirectory() as temp, patch("socket.create_connection") as create,
               patch.multiple(controls, SOURCES={"shop": ""}, LADDER=(1,),
-                             trial=fixture, request_counts=lambda _: (1, 1))):
+                             trial=fixture, request_counts=lambda _: (1, 1)),
+              patch("record_perf_verify.check_receipts")):
             root = Path(temp) / "controls"
             binary = Path(temp) / "default"
             binary.write_bytes(b"default")
@@ -247,7 +253,7 @@ class CalibrationTests(unittest.TestCase):
                     arm_metrics(directory, plan, 1, False, delay_ns=100)
 
     def test_calibration_binds_pilots_logs_samples_and_default_binary(self):
-        # Miniature timing fixtures exercise the complete evidence layout.
+        # Miniature timing fixtures exercise the complete evidence layout and pruning.
         index = 0
 
         def fixture(directory, service, binary, record, clients, delay_ns, **load):
@@ -260,6 +266,10 @@ class CalibrationTests(unittest.TestCase):
                         shutdown_ns=1, p99_ns=elapsed)
             if delay_ns:
                 data["delays_ns"] = [delay_ns]
+            (directory / "service.db").write_bytes(b"db")
+            (directory / "service.db-wal").write_bytes(b"wal")
+            (directory / "service.db-shm").write_bytes(b"shm")
+            (directory / "service.stderr").write_text("ok\n")
             (directory / "observed.jsonl").write_text('["",200,""]\n')
             controls.save(directory / "metrics.json", data)
             return data
@@ -274,13 +284,29 @@ class CalibrationTests(unittest.TestCase):
             binaries = {"w5": binary}
             summary = controls.calibrate(root, binaries, True)
             self.assertEqual(summary["verified_arms"], 5)
+            # Passing control arms prune bulky DB/observed files while keeping metrics and stderr.
+            arm_dir = root / "r01-null-w5-c1-p1-default"
+            for name in controls.EPHEMERAL_ARTIFACTS:
+                self.assertFalse((arm_dir / name).exists())
+            self.assertTrue((arm_dir / "metrics.json").is_file())
+            self.assertTrue((arm_dir / "service.stderr").is_file())
             self.assertEqual(summary, controls.calibrate(root, binaries, False))
+            # Half-pruned arm (e.g. stray WAL or observed.jsonl) fails verification.
+            (arm_dir / "service.db-wal").write_bytes(b"wal")
+            with self.assertRaises(ValueError):
+                controls.calibrate(root, binaries, False)
+            (arm_dir / "service.db-wal").unlink()
+            # Tampering with metrics.json, arms.jsonl, delays, controls or binary fails verification.
+            bad_arms_line = json.loads((root / "arms.jsonl").read_text().splitlines()[0])
+            bad_arms_line["verified_receipts"] = 99
+            bad_arms = (json.dumps(bad_arms_line) + "\n"
+                        + "\n".join((root / "arms.jsonl").read_text().splitlines()[1:]) + "\n").encode()
             for path, replacement in [
                 (root / "delays_ns.json", b'{"w5-c1": 1}'),
                 (root / "arms.jsonl", b"{}\n"),
+                (root / "arms.jsonl", bad_arms),
                 (root / "controls.json", b"{}"),
-                (root / "r01-null-w5-c1-p1-default/metrics.json",
-                 (root / "pilot-w5-c1/metrics.json").read_bytes()),
+                (arm_dir / "metrics.json", (root / "pilot-w5-c1/metrics.json").read_bytes()),
                 (binary, b"changed"),
                 (binary, b"SLIME_RECORD_OUT"),
             ]:
@@ -289,6 +315,33 @@ class CalibrationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     controls.calibrate(root, binaries, False)
                 path.write_bytes(original)
+
+            # Failed control verification retains full service.db and observed.jsonl untouched.
+            fail_root = Path(temp) / "controls-fail"
+            with patch("record_perf_verify.check_receipts", side_effect=ValueError("bad db")):
+                with self.assertRaisesRegex(ValueError, "bad db"):
+                    controls.calibrate(fail_root, binaries, True)
+            self.assertTrue((fail_root / "pilot-w5-c1" / "service.db").is_file())
+            self.assertTrue((fail_root / "pilot-w5-c1" / "observed.jsonl").is_file())
+
+            # Legacy unpruned control layout (no artifacts/verified_receipts in arms.jsonl) still verifies.
+            legacy_root = Path(temp) / "controls-legacy"
+            controls.campaign(legacy_root, binaries, True)
+            legacy_entries = []
+            for line in (legacy_root / "arms.jsonl").read_text().splitlines():
+                entry = json.loads(line)
+                entry.pop("artifacts")
+                entry.pop("verified_receipts")
+                legacy_entries.append(json.dumps(entry))
+                d = legacy_root / entry["arm"]
+                (d / "service.db").write_bytes(b"db")
+                (d / "observed.jsonl").write_text('["",200,""]\n')
+            (legacy_root / "arms.jsonl").write_text("\n".join(legacy_entries) + "\n")
+            legacy_summary = controls.campaign(legacy_root, binaries, False)
+            self.assertEqual(legacy_summary["verified_arms"], 5)
+            (legacy_root / "pilot-w5-c1" / "service.db").unlink()
+            with self.assertRaises(ValueError):
+                controls.campaign(legacy_root, binaries, False)
 
 
 class StatsTests(unittest.TestCase):

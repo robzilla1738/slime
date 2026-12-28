@@ -83,18 +83,21 @@ def check_archive(directory, service, exchanges):
     return info
 
 
-def arm_metrics(directory, plan, clients, record, *, delay_ns=0):
+def arm_metrics(directory, plan, clients, record, *, delay_ns=0, verify_receipts=True):
     metrics = read(directory / "metrics.json")
     timing(metrics, plan["measured"], clients)
-    exchanges = []
-    for line in (directory / "observed.jsonl").read_bytes().splitlines():
-        body, status, reply = decode(line)
-        require(type(status) is int, "invalid HTTP status")
-        exchanges.append((body.encode(), status, reply.encode()))
-    service = plan["service"]
-    seeds = OPENING_STOCK if service == "shop" else 0
-    require(len(exchanges) == seeds + plan["warmup"] + plan["measured"], "receipt count")
-    check_receipts(directory / "service.db", service, exchanges)
+    if verify_receipts:
+        exchanges = []
+        for line in (directory / "observed.jsonl").read_bytes().splitlines():
+            body, status, reply = decode(line)
+            require(type(status) is int, "invalid HTTP status")
+            exchanges.append((body.encode(), status, reply.encode()))
+        service = plan["service"]
+        seeds = OPENING_STOCK if service == "shop" else 0
+        require(len(exchanges) == seeds + plan["warmup"] + plan["measured"], "receipt count")
+        check_receipts(directory / "service.db", service, exchanges)
+    else:
+        require(not record, "cannot skip receipts on recorded arm")
     expected = {k: metrics[k] for k in ("elapsed_ns", "rps", "p99_ns", "shutdown_ns")}
     if delay_ns:
         delays = metrics.pop("delays_ns")

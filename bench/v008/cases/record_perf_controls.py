@@ -8,13 +8,25 @@ import subprocess
 import sys
 
 from record_perf import (
-    LADDER, LOAD_CLIENT_SRC, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial,
+    LADDER, LOAD_CLIENT_SRC, OPENING_STOCK, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial,
 )
 from record_perf_audit import require
 from record_perf_verify import arm_metrics, canonical, decode, digest, read, same, save
 
 RUNS = 20
 CONTROLS = ("null", "delay")
+EPHEMERAL_ARTIFACTS = ("service.db", "service.db-wal", "service.db-shm", "observed.jsonl")
+HEX_DIGEST = set("0123456789abcdef")
+
+
+def _artifact_digests(directory):
+    return {name: digest(directory / name) for name in EPHEMERAL_ARTIFACTS if (directory / name).is_file()}
+
+
+def _valid_digests(digests):
+    return (isinstance(digests, dict)
+            and {"service.db", "observed.jsonl"} <= digests.keys() <= set(EPHEMERAL_ARTIFACTS)
+            and all(isinstance(v, str) and len(v) == 64 and set(v) <= HEX_DIGEST for v in digests.values()))
 
 
 def inputs(binaries, client="c"):
@@ -93,24 +105,55 @@ def campaign(root, binaries, measure, client="c"):
     def arm(name, service, clients, delay_ns=0):
         directory = root / name
         load = config["loads"][service]
+        plan = dict(service=service, **load)
+        expected_receipts = (OPENING_STOCK if service == "shop" else 0) + load["warmup"] + load["measured"]
         if measure:
             same(digest(binaries[service]), config["binary_sha256"][service], "control binary")
             try:
-                data = trial(directory, service, binaries[service], False, client=client,
-                             clients=clients, delay_ns=delay_ns, **load)
+                trial(directory, service, binaries[service], False, client=client,
+                      clients=clients, delay_ns=delay_ns, **load)
             except (WorkerFailure, ValueError) as exc:
                 raise ValueError(f"arm={name} {exc}") from exc
-        else:
-            arm_metrics(directory, dict(service=service, **load), clients, False, delay_ns=delay_ns)
+            # Verify receipts, DB integrity and metrics before pruning bulky control artifacts.
+            arm_metrics(directory, plan, clients, False, delay_ns=delay_ns, verify_receipts=True)
             data = read(directory / "metrics.json")
+            digests = _artifact_digests(directory)
+            require(_valid_digests(digests), f"missing control artifacts at {name}")
+            sample_hash = sha256(canonical(data["samples_ns"])).hexdigest()
+            require(sample_hash not in samples_seen, f"reused measurements at {name}")
+            samples_seen.add(sample_hash)
+            entry = dict(arm=name, delay_ns=delay_ns,
+                         metrics_sha256=sha256(canonical(data)).hexdigest(),
+                         verified_receipts=expected_receipts, artifacts=digests)
+            print(json.dumps(entry), file=log, flush=True)
+            for fname in EPHEMERAL_ARTIFACTS:
+                (directory / fname).unlink(missing_ok=True)
+            return data
+        saved_entry = decode(log.readline())
+        present = {fname for fname in EPHEMERAL_ARTIFACTS if (directory / fname).exists()}
+        if present:
+            require({"service.db", "observed.jsonl"} <= present, f"incomplete control artifacts for {name}")
+            arm_metrics(directory, plan, clients, False, delay_ns=delay_ns, verify_receipts=True)
+            data = read(directory / "metrics.json")
+            entry = dict(arm=name, delay_ns=delay_ns, metrics_sha256=sha256(canonical(data)).hexdigest())
+            if "artifacts" in saved_entry:
+                entry["verified_receipts"] = expected_receipts
+                entry["artifacts"] = _artifact_digests(directory)
+        else:
+            # Pruned passing control arm: keep all raw samples/delays and verify provenance digests.
+            require("artifacts" in saved_entry and _valid_digests(saved_entry["artifacts"])
+                    and saved_entry.get("verified_receipts") == expected_receipts,
+                    f"missing control artifacts for {name}")
+            arm_metrics(directory, plan, clients, False, delay_ns=delay_ns, verify_receipts=False)
+            data = read(directory / "metrics.json")
+            entry = dict(arm=name, delay_ns=delay_ns,
+                         metrics_sha256=sha256(canonical(data)).hexdigest(),
+                         verified_receipts=expected_receipts,
+                         artifacts=saved_entry["artifacts"])
         sample_hash = sha256(canonical(data["samples_ns"])).hexdigest()
         require(sample_hash not in samples_seen, f"reused measurements at {name}")
         samples_seen.add(sample_hash)
-        entry = dict(arm=name, delay_ns=delay_ns, metrics_sha256=sha256(canonical(data)).hexdigest())
-        if measure:
-            print(json.dumps(entry), file=log, flush=True)
-        else:
-            same(decode(log.readline()), entry, f"control log for {name}")
+        same(saved_entry, entry, f"control log for {name}")
         return data
 
     with (root / "arms.jsonl").open("x" if measure else "r") as log:
