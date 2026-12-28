@@ -1,0 +1,14 @@
+pub fn main() uses { Env } {
+    let app = match Env.get("SLIME_EXAM_APP") {
+        Some(v) => v,
+        None => String.from("default_app"),
+    }
+    let missing = match Env.get("SLIME_EXAM_MISSING") {
+        Some(v) => v,
+        None => String.from("fallback"),
+    }
+    print("app=")
+    println(app)
+    print("missing=")
+    println(missing)
+}

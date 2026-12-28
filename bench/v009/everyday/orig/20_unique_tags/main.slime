@@ -1,0 +1,32 @@
+pub fn main() {
+    let raw = ["rust", "slime", " Go ", "rust", "c", "slime", "go", "zig", "  c  "]
+    let mut seen: Set<String> = Set.new()
+    let mut unique: Vec<String> = Vec.new()
+    let mut dups = 0i32
+
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase()
+        if seen.contains(norm.as_str()) {
+            dups += 1
+        } else {
+            seen.insert(String.from(norm.as_str()))
+            unique.push(norm)
+        }
+    }
+
+    for i in 1usize..unique.len() {
+        let mut j = i
+        while j > 0usize && unique[j - 1usize].as_str() > unique[j].as_str() {
+            unique.swap(j - 1usize, j)
+            j -= 1usize
+        }
+    }
+
+    print("unique=")
+    println(unique.len())
+    print("dups=")
+    println(dups)
+    for i in 0usize..unique.len() {
+        println(unique[i])
+    }
+}

@@ -1,0 +1,22 @@
+use std.serde.json_decode_struct
+
+struct ApiUser {
+    id: i32,
+    name: String,
+    active: bool,
+    score: f64,
+}
+
+fn parse_user(body: str) -> Result<ApiUser, FmtError> {
+    let mut user = ApiUser { id: 0, name: String.new(), active: false, score: 0.0f64 }
+    json_decode_struct(body, mut user)?
+    Ok(user)
+}
+
+pub fn main() {
+    let payload = "{\"id\":42,\"name\":\"Ada\",\"active\":true,\"score\":98.5}"
+    match parse_user(payload) {
+        Ok(u) => println("id={u.id} name={u.name} active={u.active} score={u.score:.1}"),
+        Err(e) => println("err={e}"),
+    }
+}

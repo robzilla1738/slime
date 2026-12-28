@@ -1,0 +1,22 @@
+struct Todo {
+    title: String,
+    done: bool,
+}
+
+pub fn main() {
+    let mut list: Vec<Todo> = Vec.new()
+    list.push(Todo { title: String.from("buy milk"), done: false })
+    list.push(Todo { title: String.from("write tests"), done: false })
+    list.push(Todo { title: String.from("ship release"), done: false })
+
+    list[1usize].done = true
+    let _ = list.remove(0usize)
+
+    let mut open = 0
+    for i in 0usize..list.len() {
+        let mark = if list[i].done { "x" } else { " " }
+        if !list[i].done { open += 1 }
+        println("[{mark}] {list[i].title}")
+    }
+    println("open={open} total={list.len()}")
+}

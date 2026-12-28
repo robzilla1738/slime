@@ -1,0 +1,32 @@
+pub fn main() uses { Fs } {
+    let bytes = match Fs.read_bytes("sample.txt") {
+        Ok(b) => b,
+        Err(e) => {
+            println("read_err={e}")
+            return
+        }
+    }
+    let text = match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => {
+            println("utf8_err")
+            return
+        }
+    }
+    let mut lines = 0usize
+    let mut words = 0usize
+    let mut counts: Map<String, i32> = Map.new()
+
+    for line in text.lines() {
+        lines += 1usize
+        for w in line.split(" ") {
+            let clean = w.trim()
+            if clean.len() == 0usize { continue }
+            words += 1usize
+            let prev = match counts.get(clean) { Some(c) => c, None => 0 }
+            counts.insert(String.from(clean), prev + 1)
+        }
+    }
+    let the_count = match counts.get("the") { Some(c) => c, None => 0 }
+    println("lines={lines} words={words} unique={counts.len()} the={the_count}")
+}
