@@ -105,6 +105,7 @@ impl<'a> Case<'a> {
                     | BuiltinSym::SendOwnedResult
                     | BuiltinSym::RecvWaitResult
                     | BuiltinSym::SendWaitResult
+                    | BuiltinSym::WaitEvent
                     | BuiltinSym::IoError
                     | BuiltinSym::DbError),
                 ) = res
@@ -291,6 +292,12 @@ impl<'a> Matrix<'a, '_> {
                 Case::positional(Tag::Builtin(B::SendWaitResult), "Closed", [*t.clone()]),
                 Case::positional(Tag::Builtin(B::SendWaitResult), "TimedOut", [*t.clone()]),
                 Case::positional(Tag::Builtin(B::SendWaitResult), "Cancelled", [*t.clone()]),
+            ],
+            Ty::WaitEvent(t) => vec![
+                Case::positional(Tag::Builtin(B::WaitEvent), "Visitor", [Ty::BuiltinHandle(crate::ty::HandleKind::TcpStream)]),
+                Case::positional(Tag::Builtin(B::WaitEvent), "Ready", [Ty::VecList(Box::new(Ty::Int(crate::ty::IntTy::Usize)))]),
+                Case::positional(Tag::Builtin(B::WaitEvent), "Message", [*t.clone()]),
+                Case::unit(Tag::Builtin(B::WaitEvent), "TimeUp"),
             ],
             Ty::IoError => [
                 "NotFound", "AlreadyExists", "PermissionDenied", "WouldBlock",

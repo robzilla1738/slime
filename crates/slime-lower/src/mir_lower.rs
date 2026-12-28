@@ -1262,7 +1262,7 @@ impl<'a> MirLowerCtx<'a> {
                 ],
                 inner_copy,
             ),
-            _ => (
+            3 => (
                 format!("SendWaitResult_{}", short_ty_name(&inner)),
                 vec![
                     VariantDef { name: "Ok".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
@@ -1272,6 +1272,20 @@ impl<'a> MirLowerCtx<'a> {
                 ],
                 inner_copy,
             ),
+            _ => {
+                let usize_ty = self.lower_checked_ty(&Ty::Int(IntTy::Usize));
+                let (ready_etid, _) = self.buffer_for_elem(usize_ty);
+                (
+                    format!("WaitEvent_{}", short_ty_name(&inner)),
+                    vec![
+                        VariantDef { name: "Visitor".to_owned(), payload: vec![Type::U64], span: MirSpan::synthetic() },
+                        VariantDef { name: "Ready".to_owned(), payload: vec![Type::Table(ready_etid)], span: MirSpan::synthetic() },
+                        VariantDef { name: "Message".to_owned(), payload: vec![inner], span: MirSpan::synthetic() },
+                        VariantDef { name: "TimeUp".to_owned(), payload: Vec::new(), span: MirSpan::synthetic() },
+                    ],
+                    false,
+                )
+            }
         };
         let id = self.module.add_enum(EnumDef {
             id: EnumId(0),
@@ -1588,6 +1602,10 @@ impl<'a> MirLowerCtx<'a> {
                         let inner = args.first().map(|t| self.lower_hir_type(t)).unwrap_or(Type::Unit);
                         Type::Enum(self.ensure_chan_enum(3, inner))
                     }
+                    BuiltinSym::WaitEvent => {
+                        let inner = args.first().map(|t| self.lower_hir_type(t)).unwrap_or(Type::Unit);
+                        Type::Enum(self.ensure_chan_enum(4, inner))
+                    }
                     BuiltinSym::TapeError | BuiltinSym::FmtError | BuiltinSym::IoError | BuiltinSym::DbError => Type::U32,
                     BuiltinSym::File | BuiltinSym::TcpListener | BuiltinSym::TcpStream
                     | BuiltinSym::DbConn | BuiltinSym::DbStmt | BuiltinSym::DbTx | BuiltinSym::DbRows
@@ -1760,6 +1778,10 @@ impl<'a> MirLowerCtx<'a> {
             Ty::SendWaitResult(t) => {
                 let inner = self.lower_checked_ty(t);
                 Type::Enum(self.ensure_chan_enum(3, inner))
+            }
+            Ty::WaitEvent(t) => {
+                let inner = self.lower_checked_ty(t);
+                Type::Enum(self.ensure_chan_enum(4, inner))
             }
             Ty::Result(ok, err) => {
                 let ot = self.lower_checked_ty(ok);
@@ -4308,6 +4330,17 @@ impl<'a> MirLowerCtx<'a> {
                             });
                             return Operand::Move(Place::local(tmp));
                         }
+                        Ty::WaitEvent(inner) if field == "TimeUp" => {
+                            let ty = self.lower_checked_ty(inner);
+                            let eid = self.ensure_chan_enum(4, ty);
+                            let tmp = bc.new_temp(Type::Enum(eid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 3 }, operands: Vec::new() },
+                                span,
+                            });
+                            return Operand::Move(Place::local(tmp));
+                        }
                         _ => {}
                     }
                 }
@@ -5035,7 +5068,8 @@ impl<'a> MirLowerCtx<'a> {
                         BuiltinSym::RecvState
                         | BuiltinSym::SendOwnedResult
                         | BuiltinSym::RecvWaitResult
-                        | BuiltinSym::SendWaitResult,
+                        | BuiltinSym::SendWaitResult
+                        | BuiltinSym::WaitEvent,
                     ) => {
                         let Type::Enum(eid) = ty else { return };
                         let Some(vname) = segments.get(1) else { return };
@@ -5237,7 +5271,8 @@ impl<'a> MirLowerCtx<'a> {
                         BuiltinSym::RecvState
                         | BuiltinSym::SendOwnedResult
                         | BuiltinSym::RecvWaitResult
-                        | BuiltinSym::SendWaitResult,
+                        | BuiltinSym::SendWaitResult
+                        | BuiltinSym::WaitEvent,
                     ) => {
                         let Type::Enum(eid) = ty else { return };
                         let Some(vname) = segments.get(1) else { return };
@@ -7738,6 +7773,9 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     }
                     cargs.push(self.lower_expr(bc, &a.value));
+                }
+                if cap == "Net" && method == "wait" && args.len() == 4 {
+                    return self.lower_net_wait(bc, args, span);
                 }
                 if cap == "Clock" && matches!(method, "deadline_after_ns" | "is_expired") {
                     let arg = self.lower_expr(bc, &args[0].value);

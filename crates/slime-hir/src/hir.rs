@@ -178,6 +178,8 @@ pub enum BuiltinSym {
     RecvWaitResult,
     /// `SendWaitResult<T>` (`Ok | Closed(T) | TimedOut(T) | Cancelled(T)`).
     SendWaitResult,
+    /// `WaitEvent<T>` (`Visitor(TcpStream) | Ready(Vec<usize>) | Message(T) | TimeUp`).
+    WaitEvent,
     /// `IoError` (`@copy` filesystem/network error enum).
     IoError,
     /// `DbError` (`@copy` database error enum).
@@ -466,6 +468,7 @@ impl BuiltinSym {
             "SendOwnedResult" => Self::SendOwnedResult,
             "RecvWaitResult" => Self::RecvWaitResult,
             "SendWaitResult" => Self::SendWaitResult,
+            "WaitEvent" => Self::WaitEvent,
             "IoError" => Self::IoError,
             "DbError" => Self::DbError,
             "FsMeta" => Self::FsMeta,

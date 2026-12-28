@@ -8,11 +8,47 @@
 #include "slime_io_v1.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+typedef struct {
+    slime_net_v1_t *net;
+    uint64_t listener;
+    uint64_t srv;
+    uint64_t cli;
+    int iters;
+} wait_ctx_t;
+
+static void *concurrent_wait_worker(void *arg) {
+    wait_ctx_t *ctx = (wait_ctx_t *)arg;
+    for (int i = 0; i < ctx->iters; i++) {
+        uint8_t byte = (uint8_t)(i & 0xff);
+        size_t nw = 0, nr = 0;
+        uint64_t dl = slime_io_v1_clock_deadline_after_ns(slime_io_v1_clock_now_ns(), 2000000000ULL);
+        assert(slime_net_v1_tcp_write(ctx->net, ctx->cli, &byte, 1, dl, &nw) == SLIME_IO_OK && nw == 1);
+        uint32_t kind = 0;
+        uint64_t stream_out = 0;
+        uint64_t ready_idx[2] = {0};
+        size_t ready_n = 0;
+        slime_io_err_t rc = slime_net_v1_wait(
+            ctx->net, ctx->listener, &ctx->srv, 1, NULL, dl,
+            &kind, &stream_out, ready_idx, 2, &ready_n, NULL);
+        assert(rc == SLIME_IO_OK && kind == SLIME_WAIT_READY && ready_n == 1 && ready_idx[0] == 0);
+        uint8_t got = 0;
+        assert(slime_net_v1_tcp_read(ctx->net, ctx->srv, &got, 1, dl, &nr) == SLIME_IO_OK && nr == 1 && got == byte);
+        /* Also exercise concurrent timeout path (exercises wait_prio/cur_seen_gen overlap if unguarded). */
+        uint64_t short_dl = slime_io_v1_clock_deadline_after_ns(slime_io_v1_clock_now_ns(), 1000000ULL);
+        rc = slime_net_v1_wait(
+            ctx->net, ctx->listener, &ctx->srv, 1, NULL, short_dl,
+            &kind, &stream_out, ready_idx, 2, &ready_n, NULL);
+        assert(rc == SLIME_IO_OK && kind == SLIME_WAIT_TIME_UP);
+    }
+    return NULL;
+}
 
 int main(void) {
     /* 1. Denied ambient Fs/Net by default */
@@ -143,6 +179,36 @@ int main(void) {
     assert(slime_net_v1_listener_close(net, lid) == SLIME_IO_OK);
     assert(slime_net_v1_live_listeners(net) == 0 && slime_net_v1_live_streams(net) == 0);
     slime_net_v1_destroy(net);
+
+    /* 4. Concurrent slime_net_v1_wait stress (2 threads sharing one slime_net_v1_t). */
+    slime_net_v1_t *cnet = NULL;
+    assert(slime_net_v1_create_loopback(8, &cnet) == SLIME_IO_OK);
+    uint64_t lid_a = 0, lid_b = 0;
+    slime_sockaddr_t ba = { {0, 0, 0, 0}, 0 }, bb = { {0, 0, 0, 0}, 0 };
+    uint64_t cdl = slime_io_v1_clock_deadline_after_ns(slime_io_v1_clock_now_ns(), 5000000000ULL);
+    assert(slime_net_v1_tcp_listen(cnet, laddr, &lid_a, &ba) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_listen(cnet, laddr, &lid_b, &bb) == SLIME_IO_OK);
+    uint64_t cli_a = 0, srv_a = 0, cli_b = 0, srv_b = 0;
+    assert(slime_net_v1_tcp_connect(cnet, ba, cdl, &cli_a) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_accept(cnet, lid_a, cdl, &srv_a, NULL) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_connect(cnet, bb, cdl, &cli_b) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_accept(cnet, lid_b, cdl, &srv_b, NULL) == SLIME_IO_OK);
+    wait_ctx_t ctx_a = { cnet, lid_a, srv_a, cli_a, 200 };
+    wait_ctx_t ctx_b = { cnet, lid_b, srv_b, cli_b, 200 };
+    pthread_t ta, tb;
+    assert(pthread_create(&ta, NULL, concurrent_wait_worker, &ctx_a) == 0);
+    assert(pthread_create(&tb, NULL, concurrent_wait_worker, &ctx_b) == 0);
+    assert(pthread_join(ta, NULL) == 0);
+    assert(pthread_join(tb, NULL) == 0);
+    assert(slime_net_v1_tcp_close(cnet, cli_a) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_close(cnet, srv_a) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_close(cnet, cli_b) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_close(cnet, srv_b) == SLIME_IO_OK);
+    assert(slime_net_v1_listener_close(cnet, lid_a) == SLIME_IO_OK);
+    assert(slime_net_v1_listener_close(cnet, lid_b) == SLIME_IO_OK);
+    assert(slime_net_v1_live_listeners(cnet) == 0 && slime_net_v1_live_streams(cnet) == 0);
+    slime_net_v1_destroy(cnet);
+    printf("[c11] slime_net_v1 concurrent 2-thread wait stress: PASS\n");
 
     printf("ALL runtime/slime-rt-io v1 conformance tests passed.\n");
     return 0;

@@ -4172,6 +4172,24 @@ fn compile_intrinsic_stub(
             let st = call_helper(&mut fb, jit, Helper::ChanRecvWait, &[ctx_ptr, h, dl, dst_ptr, sz_v, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
+        MirIntrinsic::NetWait { elem_ty } => {
+            let sz = type_size_abi(mir_module, elem_ty)?;
+            let listener = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let conns_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 8);
+            let chan = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 16);
+            let dl = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 24);
+            let out_stream = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 32);
+            let out_ready = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 40);
+            let out_msg = fb.ins().load(ptr_ty, MemFlagsData::new(), args_ptr, 48);
+            let sz_v = fb.ins().iconst(types::I32, i64::from(sz));
+            let st = call_helper(
+                &mut fb,
+                jit,
+                Helper::NetWait,
+                &[ctx_ptr, listener, conns_ptr, chan, dl, out_stream, out_ready, out_msg, sz_v, ret_ptr],
+            )?;
+            emit_stub_check_status(&mut fb, st);
+        }
         MirIntrinsic::ChanSendWait { elem_ty } => {
             let sz = type_size_abi(mir_module, elem_ty)?;
             let h = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);

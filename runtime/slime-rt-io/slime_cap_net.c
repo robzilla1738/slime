@@ -171,3 +171,38 @@ extern int slime_net_v1_internal_stream_fd(slime_net_v1_t *net, uint64_t stream)
 int slime_cap_net_internal_stream_fd(uint64_t h) {
     return slime_net_v1_internal_stream_fd(cap_net(), h);
 }
+
+uint32_t slime_cap_net_wait(
+    uint64_t listener,
+    const uint64_t *conns,
+    uint64_t conn_count,
+    void *chan,
+    int (*chan_wake_fd)(void *),
+    void (*chan_wake_arm)(void *),
+    void (*chan_wake_disarm)(void *),
+    int (*chan_try_recv)(void *, void *),
+    uint64_t deadline_ns,
+    uint32_t *out_kind,
+    uint64_t *out_stream,
+    uint64_t *out_ready_indices,
+    uint64_t ready_cap,
+    uint64_t *out_ready_count,
+    void *out_msg) {
+    slime_wait_chan_t wchan = {
+        chan, chan_wake_fd, chan_wake_arm, chan_wake_disarm, chan_try_recv
+    };
+    size_t ready_n = 0;
+    slime_io_err_t rc = slime_net_v1_wait(
+        cap_net(), listener, conns, (size_t)conn_count,
+        (chan && chan_try_recv) ? &wchan : NULL,
+        deadline_ns, out_kind, out_stream,
+        out_ready_indices, (size_t)ready_cap, &ready_n, out_msg);
+    if (out_ready_count) *out_ready_count = (uint64_t)ready_n;
+#ifdef SLIME_STORE_RECORDING
+    if (rc == SLIME_IO_OK && out_kind && *out_kind == SLIME_WAIT_VISITOR && out_stream &&
+        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) {
+        slime_runtime_record_net_accept(*out_stream);
+    }
+#endif
+    return (uint32_t)rc;
+}

@@ -139,6 +139,7 @@ runtime_api! {
     ChanRecvState => chan_recv_state(ptr, I64, ptr, I32, ptr) -> I32,
     ChanRecvWait => chan_recv_wait(ptr, I64, I64, ptr, I32, ptr) -> I32,
     ChanSendWait => chan_send_wait(ptr, I64, ptr, I32, I64, ptr, ptr) -> I32,
+    NetWait => net_wait(ptr, I64, ptr, I64, I64, ptr, ptr, ptr, I32, ptr) -> I32,
     ChanClose => chan_close(ptr, I64) -> I32,
     ChanDrop => chan_drop(ptr, I64) -> I32,
     LockNew => lock_new(ptr, ptr, I32, ptr) -> I32,

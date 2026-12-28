@@ -1164,6 +1164,120 @@ impl<'m> Vm<'m> {
             MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } => {
                 Err(parked_task_error())
             }
+            MirIntrinsic::NetWait { .. } => {
+                let listener = arg_u64(&args, 0, "NetWait")?;
+                let Some(Value::Ref(conns_rt)) = args.get(1).cloned() else {
+                    return Err(VmError::Runtime("NetWait expects &Vec<TcpStream>".into()));
+                };
+                let chan_h = arg_u64(&args, 2, "NetWait")?;
+                let deadline_ns = arg_u64(&args, 3, "NetWait")?;
+                let Some(Value::Ref(out_stream_rt)) = args.get(4).cloned() else {
+                    return Err(VmError::Runtime("NetWait expects &mut u64".into()));
+                };
+                let Some(Value::Ref(out_ready_rt)) = args.get(5).cloned() else {
+                    return Err(VmError::Runtime("NetWait expects &mut Vec<usize>".into()));
+                };
+                let Some(Value::Ref(out_msg_rt)) = args.get(6).cloned() else {
+                    return Err(VmError::Runtime("NetWait expects &mut T".into()));
+                };
+                let conns_val = self.read_ref_target(&conns_rt, span)?;
+                let mut stream_handles = Vec::new();
+                if let Value::Table(tbl) = conns_val {
+                    for i in 0..tbl.len() {
+                        if let Ok(Value::U64(sh)) = tbl.get_at(i) {
+                            stream_handles.push(sh);
+                        }
+                    }
+                }
+                let mut chan_open = true;
+                loop {
+                    if chan_open {
+                        let Some(ch) = self.chans.get_mut(&chan_h) else {
+                            return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, chan_h, 0, "Chan dropped", span));
+                        };
+                        if let Some(val) = ch.buf.pop_front() {
+                            self.write_ref_simple(&out_msg_rt, val, span)?;
+                            return Ok(Value::U32(2));
+                        }
+                        if ch.closed {
+                            chan_open = false;
+                        }
+                    }
+                    if listener != 0 {
+                        match caps.call_in_task(self.task_id, "Net", "tcplistener_accept", &[Value::U64(listener), Value::U64(0)]) {
+                            Ok(Value::Enum { variant: 0, payload, .. }) => {
+                                if let Some(Value::Tuple(items)) = payload.first() {
+                                    if let Some(Value::U64(sh)) = items.first() {
+                                        self.write_ref_simple(&out_stream_rt, Value::U64(*sh), span)?;
+                                        return Ok(Value::U32(0));
+                                    }
+                                }
+                            }
+                            Ok(Value::Enum { variant: 1, payload, .. }) => {
+                                if let Some(Value::U32(code)) = payload.first() {
+                                    if *code == 3 {
+                                        return Err(self.record_trap(TrapCode::MissingCapability, TrapOperandKind::None, 0, 0, "Net.wait denied", span));
+                                    }
+                                    if *code == 16 {
+                                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, listener, 0, "listener closed", span));
+                                    }
+                                }
+                            }
+                            Err(code) => {
+                                return Err(self.record_trap(code, TrapOperandKind::None, 0, 0, "Net.wait denied", span));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut ready = Vec::new();
+                    for (i, &sh) in stream_handles.iter().enumerate() {
+                        match caps.call_in_task(self.task_id, "Net", "tcpstream_poll_ready", &[Value::U64(sh), Value::U32(1 | 8), Value::U64(0)]) {
+                            Ok(Value::Enum { variant: 0, payload, .. }) => {
+                                if let Some(Value::U32(ev)) = payload.first() {
+                                    if *ev != 0 {
+                                        ready.push(i as u64);
+                                    }
+                                }
+                            }
+                            Err(code) => {
+                                return Err(self.record_trap(code, TrapOperandKind::None, 0, 0, "Net.wait denied", span));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !ready.is_empty() {
+                        self.mutate_target(&out_ready_rt, span, |slot, steps| {
+                            if steps.is_empty() {
+                                if let Value::Table(ref mut tbl) = slot {
+                                    for idx in ready {
+                                        let _ = tbl.insert(Value::U64(idx));
+                                    }
+                                }
+                                Ok(())
+                            } else {
+                                Err(VmError::Runtime("nested projection ref write unsupported in NetWait".into()))
+                            }
+                        })?;
+                        return Ok(Value::U32(1));
+                    }
+                    if deadline_ns == 0 {
+                        return Ok(Value::U32(3));
+                    }
+                    let now = match caps.call_in_task(self.task_id, "Clock", "now_ns", &[]) {
+                        Ok(Value::U64(ns)) => ns,
+                        _ => 0,
+                    };
+                    if deadline_ns != u64::MAX && now >= deadline_ns {
+                        return Ok(Value::U32(3));
+                    }
+                    let sleep_dur = if deadline_ns == u64::MAX {
+                        std::time::Duration::from_micros(500)
+                    } else {
+                        std::time::Duration::from_nanos((deadline_ns - now).min(500_000))
+                    };
+                    std::thread::sleep(sleep_dur);
+                }
+            }
             MirIntrinsic::ChanClose => {
                 let h = arg_u64(&args, 0, "ChanClose")?;
                 let Some(ch) = self.chans.get_mut(&h) else {

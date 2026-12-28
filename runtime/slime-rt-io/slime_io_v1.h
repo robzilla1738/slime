@@ -149,6 +149,34 @@ slime_io_err_t slime_net_v1_tcp_reset(slime_net_v1_t *net, uint64_t stream);
 slime_io_err_t slime_net_v1_tcp_close(slime_net_v1_t *net, uint64_t stream);
 slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listener);
 
+/* Multiplexed reactor wait for Net.wait (listener + conns + optional channel + deadline). */
+#define SLIME_WAIT_VISITOR 0u
+#define SLIME_WAIT_READY   1u
+#define SLIME_WAIT_MESSAGE 2u
+#define SLIME_WAIT_TIME_UP 3u
+
+typedef struct {
+    void *chan;
+    int (*wake_fd)(void *chan);
+    void (*wake_arm)(void *chan);
+    void (*wake_disarm)(void *chan);
+    int (*try_recv)(void *chan, void *out_msg);
+} slime_wait_chan_t;
+
+slime_io_err_t slime_net_v1_wait(
+    slime_net_v1_t *net,
+    uint64_t listener,
+    const uint64_t *conns,
+    size_t conn_count,
+    const slime_wait_chan_t *chan,
+    uint64_t deadline_ns,
+    uint32_t *out_kind,
+    uint64_t *out_stream,
+    uint64_t *out_ready_indices,
+    size_t ready_cap,
+    size_t *out_ready_count,
+    void *out_msg);
+
 #ifdef __cplusplus
 }
 #endif

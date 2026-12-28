@@ -800,6 +800,7 @@ impl JitHostState {
             ("slime_rt_chan_recv", conc::rt_chan_recv as *const u8),
             ("slime_rt_chan_try_recv", conc::rt_chan_try_recv as *const u8),
             ("slime_rt_chan_recv_state", conc::rt_chan_recv_state as *const u8),
+            ("slime_rt_net_wait", conc::rt_net_wait as *const u8),
             ("slime_rt_chan_recv_wait", conc::rt_chan_recv_wait as *const u8),
             ("slime_rt_chan_send_wait", conc::rt_chan_send_wait as *const u8),
             ("slime_rt_chan_close", conc::rt_chan_close as *const u8),
