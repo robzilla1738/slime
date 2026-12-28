@@ -3113,7 +3113,12 @@ impl<'a> Checker<'a> {
                                                 ))
                                                 .with_code("E0313")
                                                 .with_primary(expr.span, "incompatible error type")
-                                                .with_help("implement `trait From` for the target error type"),
+                                                .with_help(format!(
+                                                    "implement `From` for `{}` with `fn from(e: {}) -> {}`",
+                                                    rz.display(self.hir),
+                                                    ez.display(self.hir),
+                                                    rz.display(self.hir),
+                                                )),
                                             );
                                         }
                                     }
@@ -5764,9 +5769,19 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 }
-                _ => {
+                (other, m) => {
                     for a in args {
                         let _ = self.check_expr(&a.value, None);
+                    }
+                    if !matches!(other, Ty::Error | Ty::Infer(_)) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "no associated function `{m}` found for type `{}`",
+                                other.display(self.hir)
+                            ))
+                            .with_code("E0310")
+                            .with_primary(method_span, "unknown associated function"),
+                        );
                     }
                     return Ty::Error;
                 }

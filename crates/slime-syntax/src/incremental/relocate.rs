@@ -6,8 +6,12 @@ use slime_diagnostics::Span;
 
 use crate::ast::*;
 
-pub(super) trait Relocate {
+pub(crate) trait Relocate {
     fn shift(&mut self, delta: i64);
+}
+
+pub(crate) fn shift_expr(expr: &mut Expr, delta: i64) {
+    expr.shift(delta);
 }
 
 impl Relocate for Span {

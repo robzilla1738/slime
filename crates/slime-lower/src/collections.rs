@@ -1255,6 +1255,9 @@ impl MirLowerCtx<'_> {
             ) {
                 return None;
             }
+            if !matches!(method, "new" | "with_capacity" | "from") {
+                return None;
+            }
             let ty = self.check.expr_types.get(&id)?.clone();
             return Some(self.collection_new(b, &ty, method, args, s));
         }

@@ -1162,7 +1162,19 @@ impl<'a> Parser<'a> {
             } else {
                 Visibility::Private
             };
-            if let Some(name) = self.expect_ident(" for struct field") {
+            let name = self.expect_ident(" for struct field").or_else(|| {
+                let span = self.cur_span();
+                let word = self
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                    .filter(|w| TokenKind::keyword(w).is_some())?;
+                matches!(self.peek_at(1).map(|t| &t.kind), Some(TokenKind::Colon)).then(|| {
+                    let word = word.to_owned();
+                    let tok = self.bump();
+                    Ident::new(word, tok.span)
+                })
+            });
+            if let Some(name) = name {
                 let _ = self.expect(&TokenKind::Colon, " after field name");
                 let ty = self.parse_type();
                 let refinement = if self.eat(&TokenKind::Where).is_some() {
@@ -2771,7 +2783,25 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => {
-                self.error_expected("expression");
+                let starts_new_line = matches!(
+                    self.cur_kind(),
+                    TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash
+                ) && self
+                    .source
+                    .get(self.prev_span().end as usize..self.cur_span().start as usize)
+                    .is_some_and(|gap| gap.contains('\n'));
+                if starts_new_line {
+                    let found = self.cur_kind().describe();
+                    let span = self.cur_span();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("expected expression, found {found}"))
+                            .with_code("E0101")
+                            .with_primary(span, "expected expression")
+                            .with_help("put the operator at the end of the previous line to continue the expression"),
+                    );
+                } else {
+                    self.error_expected("expression");
+                }
                 if !matches!(
                     self.cur_kind(),
                     TokenKind::RBrace
@@ -3377,8 +3407,8 @@ impl<'a> Parser<'a> {
                         };
                     };
                     let inner = &value[expr_start..end_idx];
-                    let (expr_src, spec) = split_format_expr_and_spec(inner);
-                    let expr_src = expr_src.trim();
+                    let (raw_expr_src, spec) = split_format_expr_and_spec(inner);
+                    let expr_src = raw_expr_src.trim();
                     if expr_src.is_empty() {
                         self.diagnostics.push(
                             Diagnostic::error("empty `{}` placeholder in format string")
@@ -3411,7 +3441,15 @@ impl<'a> Parser<'a> {
                             self.diagnostics.push(d.with_primary(span, "in format string placeholder"));
                         }
                     }
-                    expr.span = span;
+                    let trimmed_ws = raw_expr_src.len() - raw_expr_src.trim_start().len();
+                    let delta = i64::from(
+                        span.start
+                            .saturating_add(1)
+                            .saturating_add(expr_start as u32)
+                            .saturating_add(trimmed_ws as u32)
+                            .min(span.end),
+                    );
+                    crate::incremental::relocate::shift_expr(&mut expr, delta);
                     has_expr = true;
                     parts.push(FormatPart::Expr {
                         expr: Box::new(expr),

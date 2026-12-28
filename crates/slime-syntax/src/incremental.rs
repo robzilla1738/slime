@@ -1,6 +1,6 @@
 //! Reparse an edit delimited by complete brace-terminated declarations.
 
-mod relocate;
+pub(crate) mod relocate;
 
 use slime_diagnostics::Diagnostic;
 

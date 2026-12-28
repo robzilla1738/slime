@@ -27,7 +27,13 @@ impl<'a> MirLowerCtx<'a> {
                 .map(|t| slime_check::resolve_hir_type(self.hir, t))
                 .unwrap_or(Ty::Unit);
             param_is_mut_ptr.push(matches!(chk, Ty::MutPtr(_)));
-            params.push(self.lower_checked_ty(&chk));
+            let mty = match self.lower_checked_ty(&chk) {
+                Type::Slice { elem, .. } if p.mode == slime_syntax::ast::ParamMode::Mut => {
+                    Type::Slice { mutable: true, elem }
+                }
+                other => other,
+            };
+            params.push(mty);
         }
         let ret = hfn
             .ret

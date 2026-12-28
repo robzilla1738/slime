@@ -314,6 +314,20 @@ fn synthesize_one(
         // Cloning a write target would redirect the write to a temporary.
         // The paired use diagnostic can instead snapshot a string at its origin.
         "E0404" if msg.contains("holds an active") => Vec::new(),
+        "E0404" if msg.contains("overlaps with argument") => vec![Suggestion::needs_review(
+            "bind the value you are reading to a `let` variable before the call",
+            span,
+            snippet,
+        )],
+        "E_ALIAS_CONFLICT"
+            if msg.contains("cannot read") || msg.contains("cannot take shared borrow") =>
+        {
+            vec![Suggestion::needs_review(
+                "bind the value you are reading to a `let` variable before the call",
+                span,
+                snippet,
+            )]
+        }
         "E0404" | "E_ALIAS_CONFLICT" => clone_suggestion(
             "copy or clone the overlapping argument, or separate the accesses sequentially",
             span,
@@ -801,10 +815,20 @@ fn fix_e0209(span: Span, snippet: &str) -> Vec<Suggestion> {
 }
 
 fn fix_e0211(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<Suggestion> {
+    if msg.starts_with("ambiguous import") {
+        return Vec::new();
+    }
     let Some(raw_name) = extract_first_backtick(msg) else {
         return Vec::new();
     };
     let name = raw_name.rsplit('.').next().unwrap_or(raw_name);
+    if name == "length" {
+        return vec![Suggestion::needs_review(
+            "use `.len()` as a method instead of `length(...)`",
+            span,
+            file.slice(span),
+        )];
+    }
     let src = file.source();
 
     // Exact case-insensitive match to well-known builtins (`True` -> `true`, `string` -> `String`).
