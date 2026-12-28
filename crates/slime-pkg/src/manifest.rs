@@ -152,12 +152,12 @@ impl Manifest {
         Ok(None)
     }
 
-    /// Loose files retain the original 0.4 grammar.
+    /// Standalone files outside any package use Edition 0.5.
     pub fn source_edition(path: &Path) -> Result<Edition, String> {
         Ok(Self::for_source(path)?
             .and_then(|(_, manifest)| manifest.package)
             .map(|pkg| pkg.edition)
-            .unwrap_or_default())
+            .unwrap_or(Edition::V05))
     }
 
     /// Loads and validates `slime.toml` from `manifest_path`.
@@ -244,7 +244,12 @@ impl Manifest {
                 None => semver::Version::new(0, 1, 0),
             };
             let edition = match pkg.get("edition") {
-                None => Edition::V04,
+                None => {
+                    warnings.push(format!(
+                        "package `{name}` has no `edition` field; defaulting to `0.4` (add `edition = \"0.5\"` for current defaults)"
+                    ));
+                    Edition::V04
+                }
                 Some(value) => {
                     let raw = value
                         .as_str()

@@ -44,13 +44,8 @@ impl ProjectTemplate {
     /// Generate `slime.toml` contents.
     pub fn manifest(self, name: &str) -> String {
         let entry = self.entry_file();
-        let kind = match self {
-            Self::App | Self::Service => "app",
-            Self::Game => "game",
-            Self::Lib => "lib",
-        };
         format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nkind = \"{kind}\"\nentry = \"{entry}\"\n"
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"0.5\"\nentry = \"{entry}\"\n"
         )
     }
 
