@@ -1,11 +1,14 @@
 """Unit tests for the pinned 0.0.7 -> 0.0.8 shop-v007.slimerun rewind comparison."""
 from copy import deepcopy
+import json
+import struct
 import sys
 from pathlib import Path
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify import assert_shop_v007_rewind_match, assert_w5_v008_reverse_rewind_match
+from verify import assert_shop_v007_rewind_match, assert_w5_v008_reverse_rewind_match, tape_has_deltas
 
 
 def sample_reports():
@@ -101,6 +104,29 @@ class W5ReverseRewindCompareTests(unittest.TestCase):
             mutate(p, c)
             with self.subTest(case=idx), self.assertRaises(AssertionError):
                 assert_w5_v008_reverse_rewind_match(p, c)
+
+    def _write_tape(self, path, frames):
+        header = b"{}"
+        out = bytearray(b"SLMRUN02")
+        out += struct.pack("<IQ", len(header), 0)
+        out += header
+        for seq, frame in enumerate(frames, 1):
+            body = json.dumps(frame).encode()
+            out += struct.pack("<IQHQ", len(body), seq, 1, 0)
+            out += body
+        path.write_bytes(bytes(out))
+
+    def test_tape_has_deltas_parses_db_frames_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tape = Path(tmp) / "t.slimerun"
+            self._write_tape(tape, [
+                dict(kind_name="RequestStart", payload=dict(body='{"delta_version":1}')),
+            ])
+            self.assertFalse(tape_has_deltas(tape))
+            self._write_tape(tape, [
+                dict(kind_name="TxPrestate", payload=dict(tables=[dict(delta_version=1)])),
+            ])
+            self.assertTrue(tape_has_deltas(tape))
 
 
 if __name__ == "__main__":

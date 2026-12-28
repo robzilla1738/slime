@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -209,6 +210,31 @@ def assert_shop_v007_rewind_match(previous_report, current_report):
     assert curr_copy == prev_copy, (curr_copy, prev_copy)
 
 
+def tape_has_deltas(tape):
+    """Parse SLMRUN02 frame JSONs to detect SLMP v2 row-delta snapshots."""
+    raw = Path(tape).read_bytes()
+    if len(raw) < 20 or raw[:8] != b"SLMRUN02":
+        raise ValueError(f"invalid SLMRUN02 archive: {tape}")
+    hlen = struct.unpack_from("<I", raw, 8)[0]
+    pos = 20 + hlen
+    if pos > len(raw):
+        raise ValueError(f"truncated SLMRUN02 header: {tape}")
+    while pos < len(raw):
+        if pos + 22 > len(raw):
+            raise ValueError(f"truncated SLMRUN02 frame header: {tape}")
+        flen = struct.unpack_from("<I", raw, pos)[0]
+        end = pos + 22 + flen
+        if end > len(raw):
+            raise ValueError(f"truncated SLMRUN02 frame body: {tape}")
+        event = json.loads(raw[pos + 22:end])
+        if event.get("kind_name") in ("TxPrestate", "TxCommitIntent"):
+            for table in event.get("payload", {}).get("tables", ()):
+                if isinstance(table, dict) and table.get("delta_version") == 1:
+                    return True
+        pos = end
+    return False
+
+
 def assert_w5_v008_reverse_rewind_match(previous_report, current_report, *, has_deltas=True):
     """Compare 0.0.7 vs 0.0.8 rewind on a 0.0.8 W5 tape.
 
@@ -284,7 +310,7 @@ def verify_services(previous, current, work):
 
     faulty = w5.build(current, work, True)
     tape = w5.capture(faulty, work, True)
-    has_deltas = b'"delta_version":1' in tape.read_bytes()
+    has_deltas = tape_has_deltas(tape)
     report = compare_rewind(
         previous, current, tape, "--request", "A_retry", "--at", "commit",
         compare=lambda p, c: assert_w5_v008_reverse_rewind_match(p, c, has_deltas=has_deltas),
