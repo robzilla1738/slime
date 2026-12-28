@@ -390,6 +390,106 @@ fn format_value(val: &Value) -> String {
     }
 }
 
+fn format_mir_value_for_main(mir: &MirModule, ty: &MirType, val: &Value, depth: u32) -> String {
+    if depth > 4 {
+        return "...".to_owned();
+    }
+    match (ty, val) {
+        (MirType::Unit, _) | (_, Value::Unit) => "()".to_owned(),
+        (_, Value::Bool(b)) => b.to_string(),
+        (_, Value::I32(n)) => n.to_string(),
+        (_, Value::I64(n)) => n.to_string(),
+        (_, Value::U32(n)) => n.to_string(),
+        (_, Value::U64(n)) => n.to_string(),
+        (_, Value::F32(f)) => format!("{f}"),
+        (_, Value::F64(f)) => format!("{f}"),
+        (MirType::Table(etid), Value::Table(tbl))
+            if slime_llvm::result_main::is_byte_table(mir, *etid) =>
+        {
+            let mut bytes = Vec::with_capacity(tbl.len() as usize);
+            for i in 0..(tbl.len() as usize) {
+                if let Value::U32(b) = tbl.read_row(i) {
+                    bytes.push(b as u8);
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        (
+            MirType::Slice { elem, .. },
+            Value::Slice {
+                target: slime_vm::RefTarget::StaticBytes { bytes, .. },
+                start,
+                len,
+            },
+        ) if **elem == MirType::U32 => {
+            let end = start.saturating_add(*len).min(bytes.len());
+            let slice = bytes.get((*start).min(end)..end).unwrap_or(&[]);
+            String::from_utf8_lossy(slice).into_owned()
+        }
+        (MirType::Enum(eid), Value::Enum { variant, payload, .. }) => {
+            let def = &mir.enums[eid.index()];
+            let ename = slime_llvm::result_main::short_type_name(&def.name);
+            let Some(vdef) = def.variants.get(*variant as usize) else {
+                return ename.to_owned();
+            };
+            if vdef.payload.is_empty() {
+                format!("{ename}.{}", vdef.name)
+            } else {
+                let args: Vec<String> = vdef
+                    .payload
+                    .iter()
+                    .zip(payload.iter())
+                    .map(|(pty, pv)| format_mir_value_for_main(mir, pty, pv, depth + 1))
+                    .collect();
+                format!("{ename}.{}({})", vdef.name, args.join(", "))
+            }
+        }
+        (MirType::Struct(sid), Value::Struct { fields, .. }) => {
+            let def = &mir.structs[sid.index()];
+            let sname = slime_llvm::result_main::short_type_name(&def.name);
+            if def.fields.is_empty() {
+                sname.to_owned()
+            } else {
+                let parts: Vec<String> = def
+                    .fields
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(fdef, fv)| {
+                        format!(
+                            "{}: {}",
+                            fdef.name,
+                            format_mir_value_for_main(mir, &fdef.ty, fv, depth + 1)
+                        )
+                    })
+                    .collect();
+                format!("{sname} {{ {} }}", parts.join(", "))
+            }
+        }
+        (MirType::Tuple(elems), Value::Tuple(items)) => {
+            let parts: Vec<String> = elems
+                .iter()
+                .zip(items.iter())
+                .map(|(ety, iv)| format_mir_value_for_main(mir, ety, iv, depth + 1))
+                .collect();
+            format!("({})", parts.join(", "))
+        }
+        _ => "<value>".to_owned(),
+    }
+}
+
+fn build_result_main_harness(split_result: bool) -> String {
+    let helpers = slime_llvm::result_main::c_format_helpers_extern(split_result);
+    if split_result {
+        format!(
+            "#include <stdint.h>\n#include <stdio.h>\n{helpers}extern int32_t __slime_result_main(void);\nint main(int argc, char **argv) {{\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"w\") : NULL;\n  if (!rf) return 2;\n  __slime_cli_ok_fp = rf;\n  int32_t rc = __slime_result_main();\n  fclose(rf);\n  return (int)rc;\n}}\n"
+        )
+    } else {
+        format!(
+            "#include <stdint.h>\n#include <stdio.h>\n{helpers}extern int32_t __slime_result_main(void);\nint main(void) {{\n  return (int)__slime_result_main();\n}}\n"
+        )
+    }
+}
+
 pub(crate) fn value_to_json(val: &Value) -> String {
     match val {
         Value::Unit => "null".to_owned(),
@@ -558,6 +658,12 @@ fn inject_native_runtime_init(harness: String, llvm_ir: &str, record: bool) -> S
         let repl = "  int __slime_ret = (int)(__slime_user_main());\n  fprintf(stdout, \"%d\\n\", __slime_ret);\n  slime_runtime_record_finish(__slime_ret != 0);\n";
         if updated.contains(orig) {
             updated = updated.replace(orig, repl);
+        } else {
+            let r_orig = "  return (int)__slime_result_main();\n";
+            let r_repl = "  int __slime_ret = (int)__slime_result_main();\n  slime_runtime_record_finish(__slime_ret != 0);\n  return __slime_ret;\n";
+            if updated.contains(r_orig) {
+                updated = updated.replace(r_orig, r_repl);
+            }
         }
     }
     updated
@@ -1038,6 +1144,41 @@ pub fn cmd_run(
         }
         Ok(())
     };
+    let result_eid = if target_name == "main" {
+        slime_llvm::result_main::result_enum_id(&mir, &ret_ty)
+    } else {
+        None
+    };
+    let result_ok_is_unit = result_eid
+        .map(|eid| slime_llvm::result_main::result_ok_type(&mir, eid) == MirType::Unit)
+        .unwrap_or(false);
+    let handle_main_result = |v: &Value, printed: &str| -> Result<Option<i32>, String> {
+        let Some(eid) = result_eid else { return Ok(None) };
+        if json || binary_stdout {
+            return Ok(None);
+        }
+        let Value::Enum { variant, payload, .. } = v else { return Ok(None) };
+        if !printed.is_empty() {
+            print!("{printed}");
+        }
+        if *variant == 1 {
+            let err_ty = slime_llvm::result_main::result_err_type(&mir, eid);
+            let msg = if let Some(pv) = payload.first() {
+                format_mir_value_for_main(&mir, &err_ty, pv, 0)
+            } else {
+                "()".to_owned()
+            };
+            eprintln!("error: {msg}");
+            return Ok(Some(1));
+        }
+        let ok_ty = slime_llvm::result_main::result_ok_type(&mir, eid);
+        if ok_ty != MirType::Unit {
+            if let Some(pv) = payload.first() {
+                println!("{}", format_mir_value_for_main(&mir, &ok_ty, pv, 0));
+            }
+        }
+        Ok(Some(0))
+    };
     let start = Instant::now();
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
@@ -1053,6 +1194,9 @@ pub fn cmd_run(
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
                     let stdout = vm.take_stdout();
+                    if let Some(code) = handle_main_result(&v, &stdout)? {
+                        return Ok(code);
+                    }
                     if legacy_trace_enabled {
                         if let Some(save_raw) = save_run {
                             let save_override = Some(save_raw).filter(|s| !s.is_empty());
@@ -1164,7 +1308,11 @@ pub fn cmd_run(
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
-                    ("jit", format_value(&v), value_to_json(&v), session.take_stdout())
+                    let stdout = session.take_stdout();
+                    if let Some(code) = handle_main_result(&v, &stdout)? {
+                        return Ok(code);
+                    }
+                    ("jit", format_value(&v), value_to_json(&v), stdout)
                 }
                 Err(e) => {
                     let stdout = session.take_stdout();
@@ -1176,12 +1324,14 @@ pub fn cmd_run(
             }
         }
         RunBackend::Native => {
+            let use_result_wrapper = result_eid.is_some() && !json && !binary_stdout;
             let opts = CodegenOptions {
                 target: Target::Native,
                 opt_level: OptLevel::O3,
                 // The native harness calls this exact function, including a
                 // private entry that the module's tests and exports never use.
                 wasm_exports: vec![target_name.clone()],
+                result_main: use_result_wrapper.then_some(!result_ok_is_unit),
                 ..CodegenOptions::default()
             };
             let emitted = slime_llvm::emit::emit_module_with_trap_sources(&mir, &opts, None, Some(&sources))
@@ -1194,8 +1344,16 @@ pub fn cmd_run(
             } else {
                 emitted.llvm_ir
             };
-            let split_result = has_print && ret_ty != MirType::Unit;
-            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result, false)?;
+            let split_result = if use_result_wrapper {
+                has_print && !result_ok_is_unit
+            } else {
+                has_print && ret_ty != MirType::Unit
+            };
+            let harness = if use_result_wrapper {
+                build_result_main_harness(split_result)
+            } else {
+                build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result, false)?
+            };
             let harness = inject_native_runtime_init(harness, &ir_owned, false);
             let bin = std::env::temp_dir().join(format!(
                 "slime_run_{}_{}",
@@ -1234,6 +1392,10 @@ pub fn cmd_run(
                 if !json && !stdout.is_empty() {
                     print!("{stdout}");
                 }
+                if use_result_wrapper && code == 1 && !out.stderr.is_empty() {
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), &out.stderr);
+                    return Ok(1);
+                }
                 if code >= 100 {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !stderr.trim().is_empty() {
@@ -1254,6 +1416,17 @@ pub fn cmd_run(
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), &out.stderr);
             }
             let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+            if use_result_wrapper {
+                if !raw.is_empty() {
+                    print!("{raw}");
+                }
+                if let Some(res_txt) = result_raw.filter(|_| !result_ok_is_unit) {
+                    if !res_txt.is_empty() {
+                        print!("{res_txt}");
+                    }
+                }
+                return Ok(0);
+            }
             if has_print && ret_ty == MirType::Unit {
                 ("native", "()".to_owned(), "null".to_owned(), raw)
             } else {
@@ -3008,6 +3181,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             if mir.func_by_name("main").is_some() {
                 wasm_exports.push("main".to_owned());
             }
+            let build_is_result_main = mir
+                .func_by_name("main")
+                .is_some_and(|f| f.param_count == 0 && slime_llvm::result_main::result_enum_id(&mir, &f.ret_ty).is_some());
             let opts = CodegenOptions {
                 target: Target::Native,
                 target_cpu: req.target_cpu,
@@ -3017,6 +3193,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 wasm_exports,
                 export_aliases,
                 app_adapter,
+                result_main: build_is_result_main.then_some(false),
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;
@@ -3151,14 +3328,18 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                                     .any(|s| matches!(s, slime_mir::Statement::Print { .. }))
                             })
                         });
-                        (
-                            rename_llvm_main(&emitted.llvm_ir),
-                            build_native_harness(
-                                "__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print, false,
-                                main_fn.needs.contains("Stdio")
-                                    && emitted.llvm_ir.contains("@slime_cap_process_write_bytes("),
-                            )?,
-                        )
+                        if build_is_result_main {
+                            (rename_llvm_main(&emitted.llvm_ir), build_result_main_harness(false))
+                        } else {
+                            (
+                                rename_llvm_main(&emitted.llvm_ir),
+                                build_native_harness(
+                                    "__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print, false,
+                                    main_fn.needs.contains("Stdio")
+                                        && emitted.llvm_ir.contains("@slime_cap_process_write_bytes("),
+                                )?,
+                            )
+                        }
                     } else if main_fn.ret_ty == MirType::I32
                         && main_fn.param_locals().iter().map(|p| &p.ty)
                             .eq([&MirType::I32, &MirType::U64])

@@ -23,7 +23,7 @@ use slime_vm::{CapabilityProvider, NullCapabilities, Value};
 use crate::callback::CallbackFrame;
 use crate::layout::{
     array_elem_stride, encode_direct_arg, is_direct_arg_type, marshal_value, type_size_abi,
-    unmarshal_value, unmarshal_value_with_cols, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF,
+    unmarshal_value, unmarshal_value_with_slices, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF,
     NATIVE_SLICE_SIZE,
 };
 use crate::lower::RuntimeImports;
@@ -255,34 +255,30 @@ impl CodeEpoch {
     // Recover a literal by matching its address against this pinned generation.
     // Never dereference a returned pointer or leak JIT storage to the host.
     fn decode_result(&self, host: &JitHostState, ty: &Type, raw: &[u8]) -> Result<Value, TrapCode> {
-        if !matches!(ty, Type::Slice { mutable: false, elem } if **elem == Type::U32) {
-            return unmarshal_value_with_cols(
-                &self.module,
-                ty,
-                raw,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            );
-        }
-        let word = |offset: u32| {
-            let start = offset as usize;
-            let bytes = raw.get(start..start + 8).ok_or(TrapCode::OutOfBounds)?;
-            Ok::<_, TrapCode>(u64::from_ne_bytes(bytes.try_into().map_err(|_| TrapCode::OutOfBounds)?) as usize)
-        };
-        let ptr = word(NATIVE_SLICE_PTR_OFF)?;
-        let len = word(NATIVE_SLICE_LEN_OFF)?;
-        for (base, bytes) in self.modules.iter().flat_map(|m| &m.literals) {
-            let Some(offset) = ptr.checked_sub(*base) else { continue; };
-            let start = offset / 4;
-            if offset % 4 == 0 && start <= bytes.len() && len <= bytes.len() - start {
-                return Ok(Value::Slice {
-                    target: slime_vm::RefTarget::StaticBytes { bytes: Arc::clone(bytes), steps: Vec::new() },
-                    start,
-                    len,
-                });
+        let fetch_slice = |ptr: u64, len: u64| -> Option<Value> {
+            let ptr = ptr as usize;
+            let len = len as usize;
+            for (base, bytes) in self.modules.iter().flat_map(|m| &m.literals) {
+                let Some(offset) = ptr.checked_sub(*base) else { continue };
+                let start = offset / 4;
+                if offset % 4 == 0 && start <= bytes.len() && len <= bytes.len() - start {
+                    return Some(Value::Slice {
+                        target: slime_vm::RefTarget::StaticBytes { bytes: Arc::clone(bytes), steps: Vec::new() },
+                        start,
+                        len,
+                    });
+                }
             }
-        }
-        Err(TrapCode::OutOfBounds)
+            None
+        };
+        unmarshal_value_with_slices(
+            &self.module,
+            ty,
+            raw,
+            &|id| host.fetch_table(id),
+            &|id| host.fetch_columns(id),
+            &fetch_slice,
+        )
     }
 }
 

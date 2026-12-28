@@ -6,6 +6,7 @@ pub mod cgu;
 mod debug;
 pub mod driver;
 pub mod emit;
+pub mod result_main;
 mod slice_dom;
 pub mod target;
 mod tbaa;

@@ -503,7 +503,7 @@ pub fn unmarshal_value(
     src: &[u8],
     fetch_table: &impl Fn(u64) -> Option<slime_vm::TableInstance>,
 ) -> Result<Value, TrapCode> {
-    unmarshal_value_with_cols(module, ty, src, fetch_table, &|_| None)
+    unmarshal_value_with_slices(module, ty, src, fetch_table, &|_| None, &|_, _| None)
 }
 
 pub(crate) fn unmarshal_value_with_cols(
@@ -512,6 +512,17 @@ pub(crate) fn unmarshal_value_with_cols(
     src: &[u8],
     fetch_table: &impl Fn(u64) -> Option<slime_vm::TableInstance>,
     fetch_columns: &impl Fn(u64) -> Option<slime_vm::ColumnsInstance>,
+) -> Result<Value, TrapCode> {
+    unmarshal_value_with_slices(module, ty, src, fetch_table, fetch_columns, &|_, _| None)
+}
+
+pub(crate) fn unmarshal_value_with_slices(
+    module: &Module,
+    ty: &Type,
+    src: &[u8],
+    fetch_table: &impl Fn(u64) -> Option<slime_vm::TableInstance>,
+    fetch_columns: &impl Fn(u64) -> Option<slime_vm::ColumnsInstance>,
+    fetch_slice: &impl Fn(u64, u64) -> Option<Value>,
 ) -> Result<Value, TrapCode> {
     match ty {
         Type::Unit => Ok(Value::Unit),
@@ -565,7 +576,7 @@ pub(crate) fn unmarshal_value_with_cols(
                 let start = fl.offset as usize;
                 let end = start + fl.size as usize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                fields.push(unmarshal_value_with_cols(module, &fd.ty, slice, fetch_table, fetch_columns)?);
+                fields.push(unmarshal_value_with_slices(module, &fd.ty, slice, fetch_table, fetch_columns, fetch_slice)?);
             }
             Ok(Value::Struct { id: *sid, fields })
         }
@@ -587,7 +598,7 @@ pub(crate) fn unmarshal_value_with_cols(
                 let start = off as usize;
                 let end = start + psize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                payload.push(unmarshal_value_with_cols(module, pty, slice, fetch_table, fetch_columns)?);
+                payload.push(unmarshal_value_with_slices(module, pty, slice, fetch_table, fetch_columns, fetch_slice)?);
             }
             Ok(Value::Enum {
                 id: *eid,
@@ -604,7 +615,7 @@ pub(crate) fn unmarshal_value_with_cols(
                 let start = off as usize;
                 let end = start + s as usize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                vals.push(unmarshal_value_with_cols(module, ety, slice, fetch_table, fetch_columns)?);
+                vals.push(unmarshal_value_with_slices(module, ety, slice, fetch_table, fetch_columns, fetch_slice)?);
                 off = off.checked_add(s).ok_or(TrapCode::OutOfMemory)?;
             }
             Ok(Value::Tuple(vals))
@@ -617,9 +628,14 @@ pub(crate) fn unmarshal_value_with_cols(
                 let start = i * stride;
                 let end = start + esize;
                 let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
-                vals.push(unmarshal_value_with_cols(module, elem, slice, fetch_table, fetch_columns)?);
+                vals.push(unmarshal_value_with_slices(module, elem, slice, fetch_table, fetch_columns, fetch_slice)?);
             }
             Ok(Value::Array(vals))
+        }
+        Type::Slice { mutable: false, elem } if **elem == Type::U32 => {
+            let ptr = read_u64(src, NATIVE_SLICE_PTR_OFF as usize)?;
+            let len = read_u64(src, NATIVE_SLICE_LEN_OFF as usize)?;
+            fetch_slice(ptr, len).ok_or(TrapCode::OutOfBounds)
         }
         Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } => Err(TrapCode::Panic),
     }
