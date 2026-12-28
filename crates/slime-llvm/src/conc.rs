@@ -879,7 +879,10 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  ret {ret_hdr} %p3");
                 let _ = writeln!(out, "go:");
                 let _ = writeln!(out, "  %lf0 = icmp eq i64 %p2, 0");
-                let _ = writeln!(out, "  %lf = select i1 %lf0, i64 1, i64 %p2");
+                let _ = writeln!(out, "  %lm1 = sub i64 %p1, 1");
+                let _ = writeln!(out, "  %lq = lshr i64 %lm1, 8");
+                let _ = writeln!(out, "  %lauto = add i64 %lq, 1");
+                let _ = writeln!(out, "  %lf = select i1 %lf0, i64 %lauto, i64 %p2");
                 let _ = writeln!(
                     out,
                     "  call void @__slime_pf_rec_{}(i64 0, i64 %p1, i64 %lf, ptr %idp, i64 %p4, ptr %outp)",

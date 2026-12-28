@@ -9,11 +9,13 @@
 #include <assert.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 static uint64_t f64_bits(double v) {
     uint64_t b = 0;
@@ -104,6 +106,57 @@ static void dot_merge(const void *l, const void *r, void *out, void *u) {
     memcpy(&b, r, sizeof(b));
     double s = a + b;
     memcpy(out, &s, sizeof(s));
+}
+
+typedef struct auto_par_ctx_t {
+    _Atomic int in_flight;
+    _Atomic int max_in_flight;
+    uint64_t sleep_ns;
+} auto_par_ctx_t;
+
+static void auto_par_leaf(size_t start, size_t end, void *out, void *u) {
+    auto_par_ctx_t *ctx = (auto_par_ctx_t *)u;
+    int cur = atomic_fetch_add(&ctx->in_flight, 1) + 1;
+    int prev = atomic_load(&ctx->max_in_flight);
+    while (cur > prev && !atomic_compare_exchange_weak(&ctx->max_in_flight, &prev, cur)) {
+    }
+    if (ctx->sleep_ns > 0) {
+        struct timespec req = { 0, (long)ctx->sleep_ns };
+        nanosleep(&req, NULL);
+    }
+    double sum = 0.0;
+    for (size_t i = start; i < end; i++) {
+        sum += 1.0 / ((double)i + 1.0);
+    }
+    memcpy(out, &sum, sizeof(sum));
+    atomic_fetch_sub(&ctx->in_flight, 1);
+}
+
+static void test_par_for_auto_threads_and_leaf(void) {
+    const double id = 0.0;
+    const size_t thread_counts[4] = { 0, 1, 2, 4 };
+    uint64_t ref_bits = 0;
+    for (size_t k = 0; k < 4; k++) {
+        auto_par_ctx_t ctx;
+        atomic_init(&ctx.in_flight, 0);
+        atomic_init(&ctx.max_in_flight, 0);
+        ctx.sleep_ns = thread_counts[k] == 0 ? 80000000ULL : 0ULL;
+        double out = 0.0;
+        assert(slime_par_for_reduce(
+            thread_counts[k], 4, 0, sizeof(double), &out, &id, auto_par_leaf, dot_merge, &ctx));
+        uint64_t b = f64_bits(out);
+        if (k == 0) {
+            ref_bits = b;
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpu >= 2) {
+                assert(atomic_load(&ctx.max_in_flight) >= 2);
+            }
+        } else {
+            assert(b == ref_bits);
+        }
+    }
+    printf("[c11] par_for_reduce auto threads/leaf (len=4) bit-exact: 0x%016llx\n",
+           (unsigned long long)ref_bits);
 }
 
 static void test_par_for_bit_exact(void) {
@@ -513,6 +566,7 @@ int main(void) {
     test_cancel_with_borrow();
     test_100k_parked();
     test_par_for_bit_exact();
+    test_par_for_auto_threads_and_leaf();
     test_cancel_unwind();
     run_deadlock_case(2);
     run_deadlock_case(4);
