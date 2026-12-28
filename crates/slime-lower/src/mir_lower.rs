@@ -1096,6 +1096,7 @@ struct MirLowerCtx<'a> {
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
     extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,
     embed_root: Option<std::path::PathBuf>,
+    in_std_fn: bool,
 }
 
 impl<'a> MirLowerCtx<'a> {
@@ -1143,6 +1144,7 @@ impl<'a> MirLowerCtx<'a> {
             math_stubs: HashMap::new(),
             extern_call_stubs: HashMap::new(),
             embed_root: None,
+            in_std_fn: false,
         }
     }
 
@@ -2496,6 +2498,7 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn lower_fn_body(&mut self, hfn: &HirFn, fid: FuncId, body: &HirBlock) {
+        let prev_in_std = std::mem::replace(&mut self.in_std_fn, hfn.from_std);
         self.comptime_fuel_used = 0;
         let mut func = self.module.functions[fid.index()].clone();
         fixed_clock::reserve_callback_slot(&self.module, &mut func);
@@ -2559,6 +2562,7 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         self.module.functions[fid.index()] = bc.func;
+        self.in_std_fn = prev_in_std;
     }
 
     fn lower_block(&mut self, bc: &mut BodyCtx, block: &HirBlock) -> Option<Operand> {
@@ -8751,6 +8755,16 @@ impl<'a> MirLowerCtx<'a> {
                     }, span));
             }
             ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, self.check.expr_types.get(&base.id), recv, span),
+            ("to_char", Type::U32) => return recv,
+            ("to_string", Type::F32 | Type::F64) => {
+                if let Some(ty) = self.effective_expr_ty(base) {
+                    let inner = match ty {
+                        Ty::View(t) | Ty::MutView(t) => *t,
+                        t => t,
+                    };
+                    return self.lower_display_value(bc, recv, rty, &inner, span);
+                }
+            }
             ("to_f32", Type::F32) | ("to_f64", Type::F64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),
             ("to_f32", Type::I64) => return emit_cast(bc, CastKind::I64ToF32, recv, Type::F32, span),
@@ -9030,9 +9044,11 @@ impl<'a> MirLowerCtx<'a> {
         bc.func.id = id;
         self.specializations.insert(key, id);
         let outer_args = std::mem::replace(&mut self.type_args, type_args);
+        let outer_in_std = std::mem::replace(&mut self.in_std_fn, hfn.from_std);
         let tail_op = hfn.body.as_ref().and_then(|b| {
             self.lower_block_coerced(&mut bc, b, (ret_ty != Type::Unit).then_some(&ret_ty))
         });
+        self.in_std_fn = outer_in_std;
         let concrete_args = std::mem::replace(&mut self.type_args, outer_args);
         if !bc.terminated {
             let val = if ret_ty == Type::Unit {

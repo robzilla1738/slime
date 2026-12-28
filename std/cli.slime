@@ -1,6 +1,6 @@
 //! Layer 2 (Collections) typed CLI flag parser built on `comptime for f in T.fields` (`T09`).
 
-pub fn parse_flags<T>(args: [str], mut out: T) -> Result<T, FmtError> {
+pub fn parse_flags_into<T>(args: [str], mut out: T) -> Result<(), FmtError> {
     let mut i = 0usize
     while i < args.len() {
         let arg = args[i]
@@ -27,7 +27,12 @@ pub fn parse_flags<T>(args: [str], mut out: T) -> Result<T, FmtError> {
         }
         i += 1usize
     }
-    Ok(out)
+    Ok(())
+}
+
+pub fn parse_flags<T>(args: [str], mut out: T) -> Result<T, FmtError> {
+    parse_flags_into(args, mut out)?
+    Ok(out.clone())
 }
 
 struct CliCfg {

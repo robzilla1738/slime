@@ -515,6 +515,7 @@ impl Unit<'_> {
                 };
                 let std_id = parsed.module.span.file;
                 self.linker.std_files.insert(std_id);
+                self.linker.scopes.mark_std_file(std_id);
                 if parsed.diagnostics.has_errors() {
                     self.linker.diagnostics.extend(parsed.diagnostics.into_vec());
                     return;

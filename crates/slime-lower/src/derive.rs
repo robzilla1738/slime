@@ -17,13 +17,11 @@ impl MirLowerCtx<'_> {
         match inner {
             Ty::VecList(_) | Ty::String => {}
             Ty::Named(id, _)
-                if self
-                    .hir
-                    .def(*id)?
-                    .attrs
-                    .derives
-                    .iter()
-                    .any(|d| d == "Clone") => {}
+                if {
+                    let def = self.hir.def(*id)?;
+                    (self.in_std_fn && !def.attrs.is_linear)
+                        || def.attrs.derives.iter().any(|d| d == "Clone")
+                } => {}
             t if t.is_copy(self.hir) => {}
             _ => return None,
         }

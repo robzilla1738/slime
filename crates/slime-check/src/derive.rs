@@ -10,8 +10,9 @@ fn check_shape(
     derive: &str,
     stack: &mut HashSet<DefId>,
     declaration: bool,
+    require_derive: bool,
 ) -> Result<(), Ty> {
-    let mut child = |t: &Ty| check_shape(hir, t, derive, stack, declaration);
+    let mut child = |t: &Ty| check_shape(hir, t, derive, stack, declaration, require_derive);
     match ty {
         Ty::String => Ok(()),
         Ty::TypeParam(..) if declaration => Ok(()),
@@ -21,14 +22,14 @@ fn check_shape(
         Ty::Named(id, args) if !ty.is_copy(hir) => {
             let def = hir.def(*id).ok_or_else(|| ty.clone())?;
             if def.attrs.is_linear
-                || !def.attrs.derives.iter().any(|d| d == derive)
+                || (require_derive && !def.attrs.derives.iter().any(|d| d == derive))
                 || !stack.insert(*id)
             {
                 return Err(ty.clone());
             }
             let mut field = |t: &HirType| {
                 let ty = subst_ty(&resolve_hir_type(hir, t), args);
-                check_shape(hir, &ty, derive, stack, declaration)
+                check_shape(hir, &ty, derive, stack, declaration, require_derive)
             };
             let result = if let Some(s) = hir.structs.get(id) {
                 s.fields.iter().try_for_each(|f| field(&f.ty))
@@ -50,7 +51,7 @@ fn check_shape(
 }
 
 pub(super) fn supports_partial_eq(hir: &HirModule, ty: &Ty) -> bool {
-    check_shape(hir, ty, "PartialEq", &mut HashSet::new(), true).is_ok()
+    check_shape(hir, ty, "PartialEq", &mut HashSet::new(), true, true).is_ok()
 }
 
 impl Checker<'_> {
@@ -65,6 +66,7 @@ impl Checker<'_> {
                 &Ty::Named(id, vec![]),
                 name,
                 &mut HashSet::new(),
+                true,
                 true,
             ) {
                 self.diagnostics.push(
@@ -82,20 +84,25 @@ impl Checker<'_> {
             Ty::View(t) | Ty::MutView(t) => t.as_ref(),
             t => t,
         };
+        let in_std = self
+            .current_fn_id
+            .and_then(|id| self.hir.fns.get(&id))
+            .is_some_and(|f| f.from_std);
         match ty {
             Ty::VecList(_) | Ty::String => {}
             Ty::Named(id, _)
-                if self
-                    .hir
-                    .def(*id)?
-                    .attrs
-                    .derives
-                    .iter()
-                    .any(|d| d == "Clone") => {}
+                if in_std
+                    || self
+                        .hir
+                        .def(*id)?
+                        .attrs
+                        .derives
+                        .iter()
+                        .any(|d| d == "Clone") => {}
             _ => return None,
         }
         let ty = self.tctx.zonk(ty, true);
-        if let Err(bad) = check_shape(self.hir, &ty, "Clone", &mut HashSet::new(), false) {
+        if let Err(bad) = check_shape(self.hir, &ty, "Clone", &mut HashSet::new(), false, !in_std) {
             self.diagnostics.push(
                 Diagnostic::error(format!("cannot clone `{}`", ty.display(self.hir)))
                     .with_code("E0310")

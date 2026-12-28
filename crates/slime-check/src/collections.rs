@@ -200,8 +200,11 @@ impl Checker<'_> {
             Ty::String if method == "as_bytes" => {
                 (vec![], Ty::Slice(Box::new(Ty::Int(IntTy::U8))), false)
             }
+            Ty::String if method == "push" => (vec![Ty::Char], Ty::Unit, true),
             Ty::String if method == "push_scalar" => (vec![u32_ty], Ty::Bool, true),
             Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
+            Ty::Int(IntTy::U8) if method == "to_char" => (vec![], Ty::Char, false),
+            Ty::Float(_) if method == "to_string" => (vec![], Ty::String, false),
             Ty::MapEntry(_, v) => match method {
                 "or_insert" => (vec![*v.clone()], Ty::MutView(v.clone()), false),
                 "or_insert_with" => (
@@ -269,15 +272,20 @@ impl Checker<'_> {
                     .with_primary(span, "incorrect argument count"),
             );
         }
+        let allow_string_from_arg = matches!(inner_receiver, Ty::TypeRef(ty) if **ty == Ty::String)
+            && method == "from";
         let allow_str_lookup = matches!(
             inner_receiver,
             Ty::Map(k, _) | Ty::Set(k) if self.tctx.resolve(k) == Ty::String
         ) && matches!(method, "get" | "get_mut" | "entry" | "contains_key" | "contains" | "remove" | "swap_remove");
         for (idx, (a, want)) in args.iter().zip(params).enumerate() {
-            let got = self.check_expr(&a.value, if allow_str_lookup && idx == 0 { None } else { Some(&want) });
-            let ok = if allow_str_lookup && idx == 0 {
+            let open_arg = (allow_str_lookup || allow_string_from_arg) && idx == 0;
+            let got = self.check_expr(&a.value, (!open_arg).then_some(&want));
+            let ok = if open_arg {
                 let rg = self.tctx.resolve(&got);
                 matches!(rg, Ty::String | Ty::Str | Ty::Error | Ty::Never)
+                    || (allow_string_from_arg
+                        && matches!(rg, Ty::View(inner) | Ty::MutView(inner) if self.tctx.resolve(inner.as_ref()) == Ty::String))
                     || self.tctx.unify_coerce(&got, &want)
             } else {
                 self.tctx.unify_coerce(&got, &want)

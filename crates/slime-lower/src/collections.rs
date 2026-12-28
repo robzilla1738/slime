@@ -1527,6 +1527,11 @@ impl MirLowerCtx<'_> {
                 let view = self.buffer_view(b, rows.at, method == "split_at_mut", s);
                 self.lower_checked_slice_access(b, Place::local(view), rows.elem, method, &args[0].value, s)
             }
+            "push" if matches!(source, Ty::String) => {
+                let scalar = self.lower_expr(b, &args[0].value);
+                let _ = self.append_scalar(b, rows.at, rows.table_id, scalar, s);
+                unit
+            }
             "push_scalar" => {
                 let scalar = self.lower_expr(b, &args[0].value);
                 self.append_scalar(b, rows.at, rows.table_id, scalar, s)

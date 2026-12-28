@@ -207,7 +207,6 @@ fn every_builtin_example_runs_on_every_claimed_target() {
         ("Window", "size"),
         ("Audio", "play"),
         ("Input", "axis"),
-        ("i32", "to_string"),
         ("f32", "to_i32"),
         ("Vec", "try_push"),
         ("table", "stats"),
