@@ -812,6 +812,33 @@ fn manifest_parses_editions_and_defaults_to_v04() {
 }
 
 #[test]
+fn manifest_validates_min_compiler_version_and_reports_unknown_keys() {
+    use slime_pkg::Manifest;
+
+    let ok_exact = Manifest::parse("[package]\nname = \"demo\"\nslime = \"0.0.8\"\n");
+    assert!(ok_exact.is_ok(), "{ok_exact:?}");
+    let ok_req = Manifest::parse("[package]\nname = \"demo\"\nslime = \">=0.0.8\"\n");
+    assert!(ok_req.is_ok(), "{ok_req:?}");
+    let too_new = Manifest::parse("[package]\nname = \"demo\"\nslime = \"9.9.9\"\n")
+        .expect_err("reject newer required compiler");
+    assert!(too_new.contains("9.9.9") && too_new.contains("0.0.8"), "got {too_new}");
+    let bad_req = Manifest::parse("[package]\nname = \"demo\"\nslime = \"nope\"\n")
+        .expect_err("reject invalid compiler version");
+    assert!(bad_req.contains("invalid `slime`"), "got {bad_req}");
+
+    let (_, warnings) = Manifest::parse_with_warnings(
+        "[package]\nname = \"demo\"\nentry = \"src/main.slime\"\nunknown_pkg = 1\n\
+         [dependencies]\nhelper = { path = \"../helper\", bogon = true }\n\
+         [extra]\nfoo = \"bar\"\n",
+    )
+    .expect("unknown keys warn rather than fail");
+    assert!(warnings.iter().any(|w| w.contains("unknown_pkg")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("bogon")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("extra")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("entry")), "{warnings:?}");
+}
+
+#[test]
 fn package_interface_records_return_loan_bitmasks_and_from_sources() {
     use std::collections::BTreeSet;
     use slime_hir::{lower_module, ModuleId};

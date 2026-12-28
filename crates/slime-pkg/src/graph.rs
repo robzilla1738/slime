@@ -139,6 +139,8 @@ pub struct PackageGraph {
     pub packages: BTreeMap<String, ResolvedPackage>,
     /// Dependency-first topological order (`deps` appear before dependents).
     pub topo_order: Vec<String>,
+    /// Non-fatal manifest diagnostics (such as unknown `slime.toml` keys).
+    pub warnings: Vec<Diagnostic>,
 }
 
 impl PackageGraph {
@@ -294,6 +296,7 @@ pub(crate) fn load_graph(
     let mut packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
     let mut path_to_name: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut diagnostics = Vec::new();
+    let mut warnings = Vec::new();
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     let resolver = Resolver {
@@ -309,6 +312,7 @@ pub(crate) fn load_graph(
         &mut path_to_name,
         &mut edges,
         &mut diagnostics,
+        &mut warnings,
     )?;
 
     if !diagnostics.is_empty() {
@@ -335,7 +339,7 @@ pub(crate) fn load_graph(
     // Compute deterministic topological order (dependencies before dependents).
     let topo_order = topo_sort(&edges);
 
-    Ok(PackageGraph {target, root_name, packages, topo_order})
+    Ok(PackageGraph {target, root_name, packages, topo_order, warnings})
 }
 
 struct Resolver<'a> {
@@ -352,6 +356,7 @@ fn load_recursive(
     path_to_name: &mut BTreeMap<PathBuf, String>,
     edges: &mut BTreeMap<String, Vec<String>>,
     diagnostics: &mut Vec<Diagnostic>,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<String, Vec<Diagnostic>> {
     let target = resolver.target;
     // Diamond unification: if canonical path is already loaded, reuse it immediately!
@@ -363,8 +368,11 @@ fn load_recursive(
     let manifest_source = fs::read_to_string(&manifest_path).map_err(|e| {
         vec![Diagnostic::error(format!("cannot read {}: {e}", manifest_path.display())).with_code("E0201")]
     })?;
-    let manifest = Manifest::parse(&manifest_source)
+    let (manifest, manifest_warnings) = Manifest::parse_with_warnings(&manifest_source)
         .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
+    for message in manifest_warnings {
+        warnings.push(Diagnostic::warning(format!("{}: {message}", manifest_path.display())));
+    }
     let meta = manifest.package.clone().ok_or_else(|| {
         vec![Diagnostic::error(format!(
             "{} is a virtual workspace manifest without `[package]`",
@@ -478,6 +486,7 @@ fn load_recursive(
             path_to_name,
             edges,
             diagnostics,
+            warnings,
         ) {
             Ok(n) => n,
             Err(mut sub) => {

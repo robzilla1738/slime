@@ -356,8 +356,13 @@ fn verify_lockfile_inner(
             ));
         }
         if act.sha256 != exp.sha256 {
+            let reason = if act.source.starts_with("path:") && act.source == exp.source {
+                "local path dependency modified since `slime.lock` was generated"
+            } else {
+                "corrupt or modified source/cache"
+            };
             errors.push(format!(
-                "package `{name}` content hash mismatch (corrupt or modified source/cache): lock expects `{}`, got `{}`",
+                "package `{name}` content hash mismatch ({reason}): lock expects `{}`, got `{}`",
                 exp.sha256, act.sha256
             ));
         }

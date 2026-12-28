@@ -51,6 +51,7 @@ pub fn check_linked_entry<'a>(
         root_name: root.to_owned(),
         packages,
         topo_order: topo_sort(&edges),
+        warnings: Vec::new(),
     };
     let mut sources = SourceMap::new();
     let result = LinkedSource::resolve(&mut graph, &mut sources)
