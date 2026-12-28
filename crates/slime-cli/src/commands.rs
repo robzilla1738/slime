@@ -26,7 +26,7 @@ use slime_interop::size_report::{
     format_size_table_with_checks,
 };
 use slime_llvm::driver::{compile_native_with_units, NativeUnits};
-use slime_llvm::{compile_native, CodegenOptions, OptLevel, Target};
+use slime_llvm::{CodegenOptions, OptLevel, Target};
 use slime_lower::{
     compile_source_with_edition, compile_to_mir_for_target_with_edition, BuildProfile,
 };
@@ -939,7 +939,7 @@ pub fn cmd_run(
     json: bool,
 ) -> Result<i32, String> {
     let mut sources = SourceMap::new();
-    let (lockfile, mir, _loaded_libs, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (lockfile, mir, loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
@@ -952,15 +952,19 @@ pub fn cmd_run(
             &mut sources,
         )
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
+        let links = crate::ffi_links::collect_trusted_links(&pkg.graph)?;
+        #[cfg(unix)]
+        let libs = crate::ffi_links::preload_trusted_links_with_paths(&pkg.graph)?;
+        #[cfg(not(unix))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         let bytes = pkg.lockfile.to_toml().into_bytes();
-        (Some(pkg.lockfile), pkg.mir, libs, bytes)
+        (Some(pkg.lockfile), pkg.mir, libs, links, bytes)
     } else {
         let source = read_source(file)?;
         let mir = compile_verified_mir(file, &source)?;
         let bytes = source.as_bytes().to_vec();
         sources.add_file(file, source);
-        (None, mir, Vec::new(), bytes)
+        (None, mir, Vec::new(), Vec::new(), bytes)
     };
     let explicit_record_mode = match record_mode_opt {
         Some(raw) => Some(slime_replay::policy::RecordMode::parse(raw)?),
@@ -1034,6 +1038,8 @@ pub fn cmd_run(
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
+            #[cfg(unix)]
+            crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &loaded_libs)?;
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(io_cfg)?;
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
@@ -1146,8 +1152,11 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
+            let mut mir_jit = mir.clone();
+            #[cfg(unix)]
+            crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &loaded_libs);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(io_cfg)?;
-            let mut session = LiveSession::new(mir.clone(), jit_opts).map_err(|e| e.to_string())?;
+            let mut session = LiveSession::new(mir_jit, jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
@@ -1194,7 +1203,7 @@ pub fn cmd_run(
                 module_stem(file),
                 std::process::id()
             ));
-            let _ = compile_native(&ir_owned, &bin, &opts, Some(&harness))
+            let _ = slime_llvm::driver::compile_native_with_links(&ir_owned, &bin, &opts, Some(&harness), false, &native_links)
                 .map_err(|e| e.to_string())?;
             let mut proc = ProcessCommand::new(&bin);
             proc.stdin(std::process::Stdio::inherit());
@@ -1456,7 +1465,7 @@ pub(crate) struct TestProgram {
     ast_names: Vec<(String, Option<u64>)>,
     pub(crate) gpu: Option<slime_gpu::GpuModule>,
     #[cfg(unix)]
-    _loaded_libs: Vec<slime_cranelift::trampoline::DynamicLib>,
+    _loaded_libs: Vec<(String, std::sync::Arc<slime_cranelift::trampoline::DynamicLib>)>,
     #[cfg(not(unix))]
     _loaded_libs: Vec<()>,
 }
@@ -1518,6 +1527,9 @@ fn compile_tests(
         if !pkg.graph.warnings.is_empty() {
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
         }
+        #[cfg(unix)]
+        let libs = crate::ffi_links::preload_trusted_links_with_paths(&pkg.graph)?;
+        #[cfg(not(unix))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         if watch {
             inputs = crate::source_watch::Inputs::package(&pkg, locked)?;
@@ -1575,8 +1587,8 @@ fn run_tests(
     total_start: Instant,
     summary: &mut String,
 ) -> Result<i32, String> {
-    let TestProgram { bodies, vm_cache, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, .. } = program;
-    let (ast_names, mir, sources, lockfile) = (&*ast_names, &*mir, &*sources, &*lockfile);
+    let TestProgram { bodies, vm_cache, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, _loaded_libs } = program;
+    let (ast_names, mir, sources, lockfile, loaded_libs) = (&*ast_names, &*mir, &*sources, &*lockfile, &*_loaded_libs);
     let mut tests = Vec::new();
     let mut budgets = Vec::new();
     for f in &mir.functions {
@@ -1668,7 +1680,18 @@ fn run_tests(
     let jit_compile_ms = std::cell::Cell::new(None);
     let jit = std::cell::LazyCell::new(|| {
         let start = Instant::now();
-        let compiled = crate::jit_tests::compile(mir, &tests, jit_opts);
+        let compiled = {
+            #[cfg(unix)]
+            {
+                let mut mir_jit = mir.clone();
+                crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, loaded_libs);
+                crate::jit_tests::compile(&mir_jit, &tests, jit_opts)
+            }
+            #[cfg(not(unix))]
+            {
+                crate::jit_tests::compile(mir, &tests, jit_opts)
+            }
+        };
         jit_compile_ms.set(Some(start.elapsed().as_secs_f64() * 1000.0));
         compiled
     });
@@ -1732,6 +1755,10 @@ fn run_tests(
             let mut simulation = (sims > 0).then(|| crate::v05_cli::Exploration::new(sims));
             let msg = {
                 let mut vm = image.instantiate();
+                #[cfg(unix)]
+                if let Err(e) = crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, loaded_libs) {
+                    return Err(e);
+                }
                 vm.config.max_steps = max_steps;
                 if releases.is_some() || simulation.is_some() {
                     vm.trace_collections();

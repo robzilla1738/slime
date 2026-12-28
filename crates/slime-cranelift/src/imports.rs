@@ -150,6 +150,8 @@ runtime_api! {
     TaskSpawn => task_spawn(ptr, I64, I32, I32, I64, ptr) -> I32,
     TaskScopeJoin => task_scope_join(ptr, I64, ptr) -> I32,
     ParForReduce => par_for_reduce(ptr, I64, I64, I64, ptr, I32, I32, I32, I64, ptr) -> I32,
+    ExternPackSlice => extern_pack_slice(ptr, ptr, I32, ptr, ptr) -> I32,
+    ExternUnpackSlice => extern_unpack_slice(ptr, I64, ptr, I32, I32) -> I32,
 }
 
 /// Imported runtime helper function IDs owned by a single JIT module.

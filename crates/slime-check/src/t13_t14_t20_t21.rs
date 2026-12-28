@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use slime_diagnostics::{Diagnostic, Span};
-use slime_hir::{DefId, HirCallArg, HirExprKind, HirModule};
-use slime_syntax::ast::Literal;
+use slime_hir::{DefId, HirCallArg, HirExprKind, HirId, HirModule};
+use slime_syntax::ast::{ArgMode, Literal};
 
-use crate::checker::{resolve_hir_type, Checker};
-use crate::ty::{subst_ty, IntTy, Ty};
+use crate::checker::{missing_argument, resolve_hir_type, Checker, ExternLend, FnSigInfo};
+use crate::ty::{subst_ty, FloatTy, IntTy, Ty, TypeCtx};
 
 /// Returns `true` if `ty` is or transitively contains a redacted `Secret<T>` value.
 pub(super) fn contains_secret(hir: &HirModule, ty: &Ty) -> bool {
@@ -414,5 +414,201 @@ impl Checker<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Type-checks a call to a trusted `extern "c"` function, allowing scoped single-call
+    /// buffer/slice/scalar lending into `Ptr<T>` and `MutPtr<T>` parameters.
+    pub(super) fn check_extern_call_against_sig(
+        &mut self,
+        call_id: HirId,
+        fn_name: &str,
+        sig: &FnSigInfo,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) {
+        let params = &sig.params;
+        let mut pos_idx = 0usize;
+        let mut satisfied = vec![false; params.len()];
+        for arg in args {
+            let slot = if let Some(ref label) = arg.label {
+                params.iter().position(|(n, _, _, _, _)| n == label)
+            } else {
+                let s = pos_idx;
+                pos_idx += 1;
+                Some(s)
+            };
+            let Some(idx) = slot.filter(|&i| i < params.len()) else {
+                let _ = self.check_expr(&arg.value, None);
+                self.diagnostics.push(
+                    Diagnostic::error(format!("unexpected argument passed to `{fn_name}`"))
+                        .with_code("E0309")
+                        .with_primary(arg.span, "no matching parameter"),
+                );
+                continue;
+            };
+            if satisfied[idx] {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("parameter `{}` of `{fn_name}` was supplied more than once", params[idx].0))
+                        .with_code("E0309")
+                        .with_primary(arg.span, "duplicate call argument"),
+                );
+            }
+            satisfied[idx] = true;
+            let (ref pname, pmode, ref pty, _, _) = params[idx];
+            if !matches!(self.tctx.resolve(pty), Ty::Ptr(_) | Ty::MutPtr(_)) {
+                self.check_call_argument(arg, args, pmode, pty, Some((fn_name, pname)));
+                continue;
+            }
+            let ptr_ty = self.tctx.resolve(pty);
+            let mutable = matches!(ptr_ty, Ty::MutPtr(_));
+            if mutable {
+                self.mut_access_exprs.insert(arg.value.id);
+            } else {
+                self.borrowed_place_exprs.insert(arg.value.id);
+            }
+            let got = self.check_expr(&arg.value, None);
+            let got_res = self.tctx.resolve(&got);
+            if let Some(lend) = resolve_extern_lend(&self.tctx, &ptr_ty, &got_res) {
+                if mutable {
+                    if arg.mode != ArgMode::Mut {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "parameter `{pname}` of `{fn_name}` is `MutPtr`; write `mut` at the call site"
+                            ))
+                            .with_code("E0406")
+                            .with_primary(arg.span, "missing `mut` at call site"),
+                        );
+                    }
+                    if let Some(root) = self.place_root_local(&arg.value) {
+                        let root_ty = self.local_types.get(&root).map(|t| self.tctx.resolve(t));
+                        if let Some(linfo) = self.hir.local(root) {
+                            let is_read_view = matches!(root_ty, Some(Ty::View(_)));
+                            let is_mut_view = matches!(root_ty, Some(Ty::MutView(_)));
+                            if is_read_view || self.is_shared_view(&arg.value) || (!linfo.is_mut && !is_mut_view) {
+                                let msg = if is_read_view {
+                                    format!("cannot pass read-only view `{}` as `mut`", linfo.name)
+                                } else {
+                                    format!("cannot pass immutable binding `{}` as `mut`", linfo.name)
+                                };
+                                self.diagnostics.push(
+                                    Diagnostic::error(msg)
+                                        .with_code("E0405")
+                                        .with_primary(arg.span, "binding is not mutable"),
+                                );
+                            }
+                        }
+                        let proj = self.expr_projected_fields(&arg.value);
+                        self.invalidate_place_views(root, &arg.value, proj.as_deref(), arg.span);
+                    } else if matches!(lend, ExternLend::ScalarRef { .. })
+                        || !matches!(arg.value.kind, HirExprKind::MethodCall { .. } | HirExprKind::Index { .. })
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error("mutable C pointer argument requires writable storage")
+                                .with_code("E0405")
+                                .with_primary(arg.span, "expected a mutable variable, buffer, or slice"),
+                        );
+                    }
+                }
+                self.extern_lends.insert((call_id, idx), lend);
+            } else if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
+                self.type_mismatch(arg.span, pty, &got);
+            }
+        }
+        for (i, (pname, _, _, has_default, _)) in params.iter().enumerate() {
+            if !satisfied[i] && !*has_default {
+                self.diagnostics.push(missing_argument(fn_name, pname, call_span));
+            }
+        }
+    }
+}
+
+fn is_c_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool
+            | Ty::Int(
+                IntTy::I8
+                    | IntTy::U8
+                    | IntTy::I16
+                    | IntTy::U16
+                    | IntTy::I32
+                    | IntTy::U32
+                    | IntTy::I64
+                    | IntTy::U64
+                    | IntTy::Isize
+                    | IntTy::Usize
+            )
+            | Ty::Float(FloatTy::F32 | FloatTy::F64)
+    )
+}
+
+fn c_elem_compat(ptr_inner: &Ty, elem: &Ty) -> bool {
+    ptr_inner == elem
+        || matches!(
+            (ptr_inner, elem),
+            (Ty::Int(IntTy::U8 | IntTy::I8), Ty::Int(IntTy::U8 | IntTy::I8))
+        )
+}
+
+fn narrow_bits_for(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Int(IntTy::U8 | IntTy::I8) => Some(8),
+        Ty::Int(IntTy::U16 | IntTy::I16) => Some(16),
+        _ => None,
+    }
+}
+
+fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLend> {
+    let (mutable, raw_inner) = match ptr_ty {
+        Ty::Ptr(t) => (false, t.as_ref()),
+        Ty::MutPtr(t) => (true, t.as_ref()),
+        _ => return None,
+    };
+    let inner = tctx.resolve(raw_inner);
+    if !is_c_scalar(&inner) {
+        return None;
+    }
+    if matches!(got, Ty::Ptr(_) | Ty::MutPtr(_)) {
+        return None;
+    }
+    let (is_read_view, bare) = match got {
+        Ty::View(t) => (true, tctx.resolve(t)),
+        Ty::MutView(t) => (false, tctx.resolve(t)),
+        other => (false, other.clone()),
+    };
+    if mutable && is_read_view {
+        return None;
+    }
+    match &bare {
+        Ty::VecList(e) | Ty::Slice(e) | Ty::Array(e, _) => {
+            let elem = tctx.resolve(e);
+            if is_c_scalar(&elem) && c_elem_compat(&inner, &elem) {
+                return Some(ExternLend::Slice {
+                    mutable,
+                    narrow_bits: narrow_bits_for(&elem),
+                    elem,
+                });
+            }
+            None
+        }
+        Ty::String if matches!(inner, Ty::Int(IntTy::U8 | IntTy::I8)) => Some(ExternLend::Slice {
+            mutable,
+            elem: Ty::Int(IntTy::U8),
+            narrow_bits: Some(8),
+        }),
+        Ty::Str if !mutable && matches!(inner, Ty::Int(IntTy::U8 | IntTy::I8)) => {
+            Some(ExternLend::Slice {
+                mutable: false,
+                elem: Ty::Int(IntTy::U8),
+                narrow_bits: Some(8),
+            })
+        }
+        other if is_c_scalar(other) && c_elem_compat(&inner, other) => {
+            Some(ExternLend::ScalarRef {
+                mutable,
+                elem: inner,
+            })
+        }
+        _ => None,
     }
 }

@@ -906,6 +906,7 @@ fn make_error_outcome(
         inferred_caps: Default::default(),
         transfers: Default::default(),
         try_from_impls: None,
+        extern_lends: None,
     };
     let mut bad_hir_diags = DiagnosticBag::new();
     bad_hir_diags.extend(bad_hir.diagnostics.as_slice().iter().cloned());

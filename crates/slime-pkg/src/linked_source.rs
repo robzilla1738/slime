@@ -366,7 +366,11 @@ impl Unit<'_> {
             } else if let ItemKind::Extern(ext) = &item.kind {
                 for sub in &ext.items {
                     if let ItemKind::Fn(f) = &sub.kind {
-                        names.insert(f.name.name.clone(), f.name.name.clone());
+                        let fname = f.name.name.clone();
+                        if sub.vis.is_pub() {
+                            exports.insert(fname.clone(), fname.clone());
+                        }
+                        names.insert(fname.clone(), fname);
                     }
                 }
             }

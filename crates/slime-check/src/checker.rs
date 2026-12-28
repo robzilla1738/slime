@@ -273,6 +273,27 @@ impl EmbedRequest {
     }
 }
 
+/// Scoped single-call lend from a Slime buffer, slice, or scalar place to an `extern "c"` pointer parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternLend {
+    /// Lend a `Vec<T>`, `[T]`, `Array<T, N>`, `String`, or `str` as a pointer for one C call.
+    Slice {
+        /// True when lending into `MutPtr<T>` (requires `mut` at call site and writeback).
+        mutable: bool,
+        /// Element type passed to C.
+        elem: Ty,
+        /// Packed element width (`Some(8)` / `Some(16)`) for narrow byte/halfword buffers.
+        narrow_bits: Option<u32>,
+    },
+    /// Lend a scalar place (`T` / `mut T`) as a pointer for one C call.
+    ScalarRef {
+        /// True when lending into `MutPtr<T>` (requires `mut` at call site and writeback).
+        mutable: bool,
+        /// Scalar pointee type.
+        elem: Ty,
+    },
+}
+
 /// Output of checking an [`HirModule`].
 #[derive(Clone, Debug)]
 pub struct CheckResult {
@@ -301,6 +322,8 @@ pub struct CheckResult {
     pub coerced_string_literals: Option<Box<HashSet<HirId>>>,
     /// `From::from` impl `DefId` resolved for automatic error conversion on `?`, keyed by `Try` expr ID.
     pub try_from_impls: Option<Box<HashMap<HirId, DefId>>>,
+    /// Scoped single-call buffer/slice/scalar lends at trusted `extern "c"` call sites.
+    pub extern_lends: Option<Box<HashMap<(HirId, usize), ExternLend>>>,
 }
 
 impl CheckResult {
@@ -1295,6 +1318,7 @@ struct Checker<'a> {
     /// Active `comptime for` descriptor bindings in lexical scope.
     comptime_env: HashMap<LocalId, Ty>,
     reflected_types: HashMap<LocalId, Ty>,
+    extern_lends: HashMap<(HirId, usize), ExternLend>,
 }
 
 impl<'a> Checker<'a> {
@@ -1367,6 +1391,7 @@ impl<'a> Checker<'a> {
             coerced_string_literals: HashSet::new(),
             comptime_env: HashMap::new(),
             reflected_types: HashMap::new(),
+            extern_lends: HashMap::new(),
         }
     }
 
@@ -1419,6 +1444,8 @@ impl<'a> Checker<'a> {
                 .then(|| Box::new(self.coerced_string_literals)),
             try_from_impls: (!self.try_from_impls.is_empty())
                 .then(|| Box::new(self.try_from_impls)),
+            extern_lends: (!self.extern_lends.is_empty())
+                .then(|| Box::new(self.extern_lends)),
         }
     }
 
@@ -4523,7 +4550,13 @@ impl<'a> Checker<'a> {
                     [name] => std::borrow::Cow::Borrowed(name.as_str()),
                     _ => std::borrow::Cow::Owned(segments.join(".")),
                 };
-                self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
+                if self.is_trusted
+                    && self.hir.def(*def_id).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn)
+                {
+                    self.check_extern_call_against_sig(call_id, &fn_name, &sig, args, call_span);
+                } else {
+                    self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
+                }
                 // Record after argument checking so nested calls retain
                 // the exact diagnostic order of a clean check.
                 if let Some(index) = &mut self.calls {

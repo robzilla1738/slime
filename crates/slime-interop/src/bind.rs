@@ -66,6 +66,9 @@ pub struct BindOptions {
     pub link_lib: Option<String>,
     /// Include declarations originating in transitively included system headers.
     pub allow_system_decls: bool,
+    /// Emit `src/raw.slime` plus safe `pub fn` wrapper functions in `src/lib.slime`
+    /// so untrusted consumers using `allow_trusted = true` never touch `Ptr<T>`/`MutPtr<T>`.
+    pub emit_safe_wrappers: bool,
 }
 
 impl BindOptions {
@@ -86,6 +89,7 @@ impl BindOptions {
             target_abi: TargetAbi::NATIVE64,
             link_lib: None,
             allow_system_decls: false,
+            emit_safe_wrappers: false,
         }
     }
 }
@@ -434,8 +438,16 @@ pub fn bind_header_to_package(opts: &BindOptions) -> Result<BoundResult, BindErr
     fs::create_dir_all(&src_dir).map_err(|e| BindError::Io(e.to_string()))?;
     fs::write(opts.out_dir.join("slime.toml"), &result.manifest_toml)
         .map_err(|e| BindError::Io(e.to_string()))?;
-    fs::write(src_dir.join("lib.slime"), &result.slime_source)
-        .map_err(|e| BindError::Io(e.to_string()))?;
+    if opts.emit_safe_wrappers {
+        fs::write(src_dir.join("raw.slime"), &result.slime_source)
+            .map_err(|e| BindError::Io(e.to_string()))?;
+        let wrapper = emit_safe_wrapper_source(&result.header);
+        fs::write(src_dir.join("lib.slime"), wrapper)
+            .map_err(|e| BindError::Io(e.to_string()))?;
+    } else {
+        fs::write(src_dir.join("lib.slime"), &result.slime_source)
+            .map_err(|e| BindError::Io(e.to_string()))?;
+    }
     Ok(result)
 }
 
@@ -770,6 +782,60 @@ pub fn parse_clang_ast_json(
     for st in structs_map.values_mut() {
         if !st.is_opaque {
             compute_struct_layout(st, &layout_snapshot, &raw_typedefs, target_abi);
+        }
+    }
+
+    // Pull in transitively included typedefs referenced by bound declarations (e.g. `Bytef`,
+    // `uLongf` from `zconf.h`) so both `raw.slime` and safe wrappers resolve them accurately.
+    let enum_names: BTreeSet<String> = enums_list.iter().map(|e| e.name.clone()).collect();
+    let mut worklist: Vec<String> = Vec::new();
+    let collect_named = |ty: &CType, out: &mut Vec<String>| {
+        let mut stack = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                CType::Named(n) => out.push(n.clone()),
+                CType::Ptr { pointee, .. } => stack.push(pointee),
+                CType::Array { elem, .. } => stack.push(elem),
+                _ => {}
+            }
+        }
+    };
+    for f in funcs_map.values() {
+        for p in &f.params {
+            collect_named(&p.ty, &mut worklist);
+        }
+        collect_named(&f.ret, &mut worklist);
+    }
+    for st in structs_map.values() {
+        for field in &st.fields {
+            collect_named(&field.ty, &mut worklist);
+        }
+    }
+    for td in &typedef_list {
+        collect_named(&td.target, &mut worklist);
+    }
+    let mut seen_refs: BTreeSet<String> = BTreeSet::new();
+    while let Some(name) = worklist.pop() {
+        if !seen_refs.insert(name.clone())
+            || structs_map.contains_key(&name)
+            || enum_names.contains(&name)
+            || typedefs_map.contains_key(&name)
+            || is_compiler_builtin_name(&name)
+        {
+            continue;
+        }
+        if let Some((qt, dq)) = raw_typedefs.get(&name) {
+            let parsed = parse_c_type(qt, dq.as_deref());
+            if !matches!(&parsed, CType::Named(n) if n == &name)
+                && !matches!(&parsed, CType::Unsupported(_))
+            {
+                collect_named(&parsed, &mut worklist);
+                typedefs_map.insert(name.clone(), parsed.clone());
+                typedef_list.push(BoundTypedef {
+                    name,
+                    target: parsed,
+                });
+            }
         }
     }
 
@@ -1537,6 +1603,145 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
         let _ = writeln!(out, "    fn {}({params}){ret}", sanitize_ident(&f.name));
     }
     out.push_str("}\n");
+    out
+}
+
+fn resolve_ctype<'a>(ty: &'a CType, typedefs: &'a HashMap<&'a str, &'a CType>, depth: usize) -> &'a CType {
+    if depth >= 16 {
+        return ty;
+    }
+    match ty {
+        CType::Named(name) => typedefs
+            .get(name.as_str())
+            .map(|next| resolve_ctype(next, typedefs, depth + 1))
+            .unwrap_or(ty),
+        other => other,
+    }
+}
+
+fn is_scalar_ctype(ty: &CType) -> bool {
+    matches!(
+        ty,
+        CType::Bool
+            | CType::I8
+            | CType::I16
+            | CType::I32
+            | CType::I64
+            | CType::U8
+            | CType::U16
+            | CType::U32
+            | CType::U64
+            | CType::ISize
+            | CType::USize
+            | CType::F32
+            | CType::F64
+    )
+}
+
+fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated safe wrapper facade over `raw` for `{}`.",
+        bound.source_header
+    );
+    out.push_str("// Consumers enable `allow_trusted = true` on this dependency and never touch Ptr/MutPtr.\n");
+    out.push_str("mod raw\n");
+
+    let typedefs: HashMap<&str, &CType> = bound
+        .typedefs
+        .iter()
+        .map(|td| (td.name.as_str(), &td.target))
+        .collect();
+    let enum_names: BTreeSet<&str> = bound.enums.iter().map(|e| e.name.as_str()).collect();
+
+    let mut wrappers: Vec<(String, Vec<String>, Vec<String>, String)> = Vec::new();
+    for f in &bound.functions {
+        let ret_res = resolve_ctype(&f.ret, &typedefs, 0);
+        if !matches!(ret_res, CType::Void) && !is_scalar_ctype(ret_res) {
+            continue;
+        }
+        let mut sig_params = Vec::with_capacity(f.params.len());
+        let mut call_args = Vec::with_capacity(f.params.len());
+        let mut supported = true;
+        for p in &f.params {
+            let pname = sanitize_ident(&p.name);
+            let pr = resolve_ctype(&p.ty, &typedefs, 0);
+            match pr {
+                t if is_scalar_ctype(t) => {
+                    sig_params.push(format!("{pname}: {}", t.to_slime()));
+                    call_args.push(pname);
+                }
+                CType::Named(en) if enum_names.contains(en.as_str()) => {
+                    sig_params.push(format!("{pname}: i32"));
+                    call_args.push(pname);
+                }
+                CType::Ptr { const_pointee, pointee } => {
+                    let pt = resolve_ctype(pointee, &typedefs, 0);
+                    match (const_pointee, pt) {
+                        (true, CType::U8 | CType::I8) => {
+                            sig_params.push(format!("{pname}: [u8]"));
+                            call_args.push(pname);
+                        }
+                        (false, CType::U8 | CType::I8) => {
+                            sig_params.push(format!("mut {pname}: Vec<u8>"));
+                            call_args.push(format!("mut {pname}"));
+                        }
+                        (true, t) if is_scalar_ctype(t) => {
+                            sig_params.push(format!("{pname}: {}", t.to_slime()));
+                            call_args.push(pname);
+                        }
+                        (false, t) if is_scalar_ctype(t) => {
+                            sig_params.push(format!("mut {pname}: {}", t.to_slime()));
+                            call_args.push(format!("mut {pname}"));
+                        }
+                        _ => {
+                            supported = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    supported = false;
+                    break;
+                }
+            }
+        }
+        if !supported {
+            continue;
+        }
+        let fname = sanitize_ident(&f.name);
+        let ret = if matches!(ret_res, CType::Void) {
+            String::new()
+        } else {
+            format!(" -> {}", ret_res.to_slime())
+        };
+        wrappers.push((fname, sig_params, call_args, ret));
+    }
+
+    if !wrappers.is_empty() {
+        let imports: Vec<String> = wrappers
+            .iter()
+            .map(|(fname, _, _, _)| format!("{fname} as __raw_{fname}"))
+            .collect();
+        let _ = writeln!(out, "use raw.{{{}}}", imports.join(", "));
+    }
+    out.push('\n');
+
+    for c in &bound.constants {
+        let ty = if c.fits_i32 { "i32" } else { "i64" };
+        let name = sanitize_ident(&c.name);
+        let _ = writeln!(out, "pub const {name}: {ty} = {}", c.value);
+    }
+    if !bound.constants.is_empty() {
+        out.push('\n');
+    }
+
+    for (fname, sig_params, call_args, ret) in wrappers {
+        let _ = writeln!(out, "pub fn {fname}({}){ret} {{", sig_params.join(", "));
+        let _ = writeln!(out, "    __raw_{fname}({})", call_args.join(", "));
+        out.push_str("}\n");
+    }
     out
 }
 

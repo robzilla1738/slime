@@ -198,6 +198,18 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     visit_op(&Operand::FuncRef(*map_leaf));
                     visit_op(&Operand::FuncRef(*merge));
                 }
+                MirIntrinsic::ExternCall { extern_id, args } => {
+                    live_externs.insert(*extern_id);
+                    for mode in args {
+                        match mode {
+                            crate::ir::ExternArgMode::Slice { elem, .. }
+                            | crate::ir::ExternArgMode::ScalarRef { elem, .. } => {
+                                mark_type(module, elem, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs);
+                            }
+                            crate::ir::ExternArgMode::Direct => {}
+                        }
+                    }
+                }
                 MirIntrinsic::AtomicU64New
                 | MirIntrinsic::AtomicU64Load
                 | MirIntrinsic::AtomicU64Store
@@ -796,6 +808,28 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     elem_ty: remap_ty(elem_ty),
                     map_leaf: func_map[map_leaf],
                     merge: func_map[merge],
+                },
+                MirIntrinsic::ExternCall { extern_id, args } => MirIntrinsic::ExternCall {
+                    extern_id: extern_map[extern_id],
+                    args: args
+                        .iter()
+                        .map(|mode| match mode {
+                            crate::ir::ExternArgMode::Direct => crate::ir::ExternArgMode::Direct,
+                            crate::ir::ExternArgMode::Slice { mutable, elem, narrow_bits } => {
+                                crate::ir::ExternArgMode::Slice {
+                                    mutable: *mutable,
+                                    elem: remap_ty(elem),
+                                    narrow_bits: *narrow_bits,
+                                }
+                            }
+                            crate::ir::ExternArgMode::ScalarRef { mutable, elem } => {
+                                crate::ir::ExternArgMode::ScalarRef {
+                                    mutable: *mutable,
+                                    elem: remap_ty(elem),
+                                }
+                            }
+                        })
+                        .collect(),
                 },
                 other => other.clone(),
             }

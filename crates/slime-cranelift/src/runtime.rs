@@ -82,6 +82,9 @@ pub struct JitHostState {
     /// Single-owner heap cells backing `Box<dyn Trait>` and stored closures `(buf, shadow_id)`.
     fat_cells: HashMap<u64, (AlignedBuf, u64)>,
     next_fat_id: u64,
+    /// Temporary contiguous buffers lent to a single `MirIntrinsic::ExternCall` for narrow slices.
+    extern_scratch: HashMap<u64, AlignedBuf>,
+    next_extern_scratch_id: u64,
     /// Set whenever an `extern "c"` call carrying `MutPtr<T>` executes.
     pub boundary_tainted: bool,
     /// Shared T12b concurrency primitives across scoped worker threads.
@@ -143,6 +146,8 @@ impl JitHostState {
             pending_row_borrows: Vec::new(),
             fat_cells: HashMap::new(),
             next_fat_id: 1,
+            extern_scratch: HashMap::new(),
+            next_extern_scratch_id: 1,
             boundary_tainted: false,
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
@@ -808,6 +813,8 @@ impl JitHostState {
             ("slime_rt_task_spawn", conc::rt_task_spawn as *const u8),
             ("slime_rt_task_scope_join", conc::rt_task_scope_join as *const u8),
             ("slime_rt_par_for_reduce", conc::rt_par_for_reduce as *const u8),
+            ("slime_rt_extern_pack_slice", rt_extern_pack_slice as *const u8),
+            ("slime_rt_extern_unpack_slice", rt_extern_unpack_slice as *const u8),
         ]
     }
 
@@ -3206,4 +3213,113 @@ extern "C" fn rt_fat_free(ctx: *mut JitContext, data_id: u64, owned: u32) -> u32
         0
     })
     .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_extern_pack_slice(
+    ctx: *mut JitContext,
+    slice_hdr: *const u8,
+    narrow_bits: u32,
+    out_id_ptr: *mut u8,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
+            return TrapCode::Panic as u32;
+        };
+        let bytes_per_elem = match narrow_bits {
+            8 => 1usize,
+            16 => 2usize,
+            _ => return TrapCode::Panic as u32,
+        };
+        let packed_len = match count.checked_mul(bytes_per_elem) {
+            Some(n) => n,
+            None => return TrapCode::IntegerOverflow as u32,
+        };
+        let mut buf = AlignedBuf::new_zeroed(packed_len);
+        if count > 0 {
+            let wide_len = match count.checked_mul(4) {
+                Some(n) => n,
+                None => return TrapCode::IntegerOverflow as u32,
+            };
+            let ok = with_bytes(base_addr as *const u8, wide_len, |raw| {
+                let dst = buf.as_bytes_mut();
+                for (i, chunk) in raw.chunks_exact(4).enumerate() {
+                    let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if narrow_bits == 8 {
+                        dst[i] = word as u8;
+                    } else {
+                        let le = (word as u16).to_le_bytes();
+                        dst[i * 2] = le[0];
+                        dst[i * 2 + 1] = le[1];
+                    }
+                }
+            });
+            if ok.is_none() {
+                return TrapCode::OutOfBounds as u32;
+            }
+        }
+        let ptr_val = buf.as_mut_ptr() as usize as u64;
+        let id = host.next_extern_scratch_id;
+        host.next_extern_scratch_id = id.wrapping_add(1).max(1);
+        host.extern_scratch.insert(id, buf);
+        if write_raw_u64(out_id_ptr, id) && write_raw_u64(out_ptr, ptr_val) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+extern "C" fn rt_extern_unpack_slice(
+    ctx: *mut JitContext,
+    scratch_id: u64,
+    slice_hdr: *const u8,
+    narrow_bits: u32,
+    writeback: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(buf) = host.extern_scratch.remove(&scratch_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if writeback == 0 {
+            return 0;
+        }
+        let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
+            return TrapCode::Panic as u32;
+        };
+        if count > 0 {
+            let wide_len = match count.checked_mul(4) {
+                Some(n) => n,
+                None => return TrapCode::IntegerOverflow as u32,
+            };
+            let src = buf.as_bytes();
+            let ok = with_bytes_mut(base_addr as *mut u8, wide_len, |dst| {
+                for (i, chunk) in dst.chunks_exact_mut(4).enumerate() {
+                    let word = if narrow_bits == 8 {
+                        u32::from(src[i])
+                    } else {
+                        u32::from(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]))
+                    };
+                    chunk.copy_from_slice(&word.to_ne_bytes());
+                }
+            });
+            if ok.is_none() {
+                return TrapCode::OutOfBounds as u32;
+            }
+        }
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+fn read_slice_header(slice_hdr: *const u8) -> Option<(usize, usize)> {
+    with_bytes(slice_hdr, crate::NATIVE_SLICE_SIZE as usize, |raw| {
+        let p_off = crate::NATIVE_SLICE_PTR_OFF as usize;
+        let l_off = crate::NATIVE_SLICE_LEN_OFF as usize;
+        let base = u64::from_ne_bytes(raw[p_off..p_off + 8].try_into().ok()?) as usize;
+        let len = u64::from_ne_bytes(raw[l_off..l_off + 8].try_into().ok()?) as usize;
+        Some((base, len))
+    })
+    .flatten()
 }

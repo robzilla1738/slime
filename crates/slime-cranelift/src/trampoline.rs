@@ -22,6 +22,7 @@
 //! | 13 | `read_trap_capture` / `JitContext.frame_stack_ptr` | Reads `host.frame_stack[0..depth]` via `slice::from_raw_parts` | `frame_stack_ptr` points to `host.frame_stack` with `frame_stack_len` initialized slots for the entire `with_scoped_host` call; no `&mut` borrow overlaps `read_trap_capture`. | `trampoline.rs` | `host.frame_stack` owned by `JitHostState`. | `trap_diagnostics` |
 //! | 14 | `DynamicLib` (`dlopen`/`dlsym`/`dlclose`) | Loads OS shared libraries and resolves raw C function pointers for Cranelift JIT `extern "c"` calls | Valid null-terminated library/symbol paths; handle stays alive as long as any resolved pointer is invoked; caller supplies matching C ABI signature. | `trampoline.rs` | `Drop` calls `dlclose(handle)`. | `tests/t13_dlopen_ffi.rs` |
 //! | 15 | `fiber::TaskFiber` | Heap-pinned `Box<TaskFiber>` with `mmap`/`mprotect`/`munmap` 256 KiB guard-paged stack + `global_asm!` register swap (`aarch64`/`x86_64`); explicit `FiberHandle` on `JitHostState` (zero TLS) | Exclusively owned by one `TaskPool` entry at a time; never caches thread-locals across `yield_pending`; never holds mutex guards across swap; x86_64 enters with `rsp % 16 == 8`. | `conc.rs` (`run_tasks_on_pool`) | `Drop` calls `munmap`. | `chan_v007_wait_progress_and_non_scalar_payloads` |
+//! | 16 | `build_extern_c_thunks` | Compiles C-ABI Cranelift thunks invoking `dlsym`'d pointers for `slime-vm` `ExternCRegistry` | Caller guarantees `addr` matches `ext`'s C ABI signature and keeps backing `DynamicLib` alive for the closure lifetime; `Arc<OwnedJitModule>` pins RX pages until last closure drops. | `trampoline.rs` | `OwnedJitModule::drop` frees RX pages. | `ticket23_c_interop` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -914,6 +915,241 @@ impl Drop for DynamicLib {
             self.handle = ptr::null_mut();
         }
     }
+}
+
+/// Callback registered into `slime_vm::ExternCRegistry` for a dynamically loaded C symbol.
+#[cfg(unix)]
+pub type ExternCThunk = std::sync::Arc<
+    dyn Fn(&[slime_vm::Value]) -> Result<slime_vm::Value, String> + Send + Sync,
+>;
+
+/// Wrapper keeping a finalized thunk `JITModule` shareable across `Send + Sync` VM callbacks.
+#[cfg(unix)]
+struct PinnedThunkModule(#[allow(dead_code)] OwnedJitModule);
+// SAFETY: Finalized RX pages inside `JITModule` are immutable and never mutated after publication.
+#[cfg(unix)]
+unsafe impl Send for PinnedThunkModule {}
+// SAFETY: See `PinnedCodeGen`: only immutable RX pages are invoked via `&PinnedThunkModule`.
+#[cfg(unix)]
+unsafe impl Sync for PinnedThunkModule {}
+
+/// Compiles one Cranelift thunk per `(ExternFnDef, symbol_addr)` pair inside a single shared
+/// `JITModule`, returning safe-API callbacks for `slime_vm::ExternCRegistry`.
+///
+/// Each returned closure retains an `Arc<DynamicLib>` clone of every backing library so the
+/// resolved symbol addresses remain valid for the entire lifetime of the callback.
+#[cfg(unix)]
+pub fn build_extern_c_thunks_from_libs(
+    exts: &[&slime_mir::ExternFnDef],
+    libs: &[std::sync::Arc<DynamicLib>],
+) -> Result<Vec<(String, ExternCThunk)>, String> {
+    let mut entries = Vec::new();
+    for &ext in exts {
+        if let Some(lib) = libs.iter().find(|l| l.symbol_addr(&ext.symbol).is_ok()) {
+            let addr = lib.symbol_addr(&ext.symbol)?;
+            entries.push((ext, addr));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keep_libs: std::sync::Arc<[std::sync::Arc<DynamicLib>]> = libs.iter().cloned().collect();
+    // SAFETY: Every `addr` comes from `dlsym` on a library retained inside `keep_libs`,
+    // and each returned closure clones `keep_libs` so `dlclose` cannot run while callable.
+    let raw = unsafe { build_extern_c_thunks(&entries)? };
+    Ok(raw
+        .into_iter()
+        .map(|(sym, cb)| {
+            let pinned_libs = std::sync::Arc::clone(&keep_libs);
+            let wrapped: ExternCThunk = std::sync::Arc::new(move |args| {
+                let _keep = &pinned_libs;
+                cb(args)
+            });
+            (sym, wrapped)
+        })
+        .collect())
+}
+
+/// Compiles one Cranelift thunk per `(ExternFnDef, symbol_addr)` pair inside a single shared
+/// `JITModule`, returning safe-API callbacks for `slime_vm::ExternCRegistry`.
+///
+/// # Safety
+/// Every `addr` must point to a live C function whose ABI matches `ext`, and the caller must
+/// keep the owning [`DynamicLib`] alive for as long as any returned callback can be invoked.
+#[cfg(unix)]
+#[allow(clippy::type_complexity)]
+pub unsafe fn build_extern_c_thunks(
+    entries: &[(&slime_mir::ExternFnDef, *const u8)],
+) -> Result<Vec<(String, ExternCThunk)>, String> {
+    use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlagsData};
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_jit::JITBuilder;
+    use cranelift_module::{Linkage, Module as _};
+    use slime_mir::Type;
+    use slime_vm::Value;
+
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut flag_builder = settings::builder();
+    flag_builder.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
+    flag_builder.set("is_pic", "false").map_err(|e| e.to_string())?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| e.to_string())?
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| e.to_string())?;
+    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    for (i, &(_, addr)) in entries.iter().enumerate() {
+        builder.symbol(format!("__slime_vm_ext_{i}"), addr);
+    }
+    let mut owner = OwnedJitModule::new(builder);
+    let jit = owner.building();
+    let ptr_ty = jit.target_config().pointer_type();
+    let target_cfg = jit.target_config();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut thunk_ids = Vec::with_capacity(entries.len());
+
+    let cl_ty = |ty: &Type| -> Result<Option<cranelift_codegen::ir::Type>, String> {
+        match ty {
+            Type::Unit => Ok(None),
+            Type::Bool | Type::I32 | Type::U32 => Ok(Some(types::I32)),
+            Type::I64 | Type::U64 => Ok(Some(types::I64)),
+            Type::F32 => Ok(Some(types::F32)),
+            Type::F64 => Ok(Some(types::F64)),
+            Type::Ref { .. } => Ok(Some(ptr_ty)),
+            other => Err(format!("unsupported extern \"c\" ABI type {other:?}")),
+        }
+    };
+
+    for (i, &(ext, _)) in entries.iter().enumerate() {
+        let mut ext_sig = jit.make_signature();
+        for p in &ext.params {
+            if let Some(ct) = cl_ty(p)? {
+                ext_sig.params.push(AbiParam::new(ct));
+            }
+        }
+        let ret_cl = cl_ty(&ext.ret)?;
+        if let Some(rt) = ret_cl {
+            ext_sig.returns.push(AbiParam::new(rt));
+        }
+        let ext_fid = jit
+            .declare_function(&format!("__slime_vm_ext_{i}"), Linkage::Import, &ext_sig)
+            .map_err(|e| format!("declare extern `{}` failed: {e}", ext.symbol))?;
+        let mut wrap_sig = jit.make_signature();
+        wrap_sig.params.push(AbiParam::new(ptr_ty));
+        wrap_sig.params.push(AbiParam::new(ptr_ty));
+        let wrap_fid = jit
+            .declare_function(&format!("__slime_vm_thunk_{i}"), Linkage::Export, &wrap_sig)
+            .map_err(|e| format!("declare thunk `{}` failed: {e}", ext.symbol))?;
+        let mut ctx = jit.make_context();
+        ctx.func.signature = wrap_sig;
+        {
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = fb.create_block();
+            fb.append_block_params_for_function_params(entry);
+            fb.switch_to_block(entry);
+            let args_ptr = fb.block_params(entry)[0];
+            let ret_ptr = fb.block_params(entry)[1];
+            let ext_ref = jit.declare_func_in_func(ext_fid, fb.func);
+            let mut call_args = Vec::with_capacity(ext.params.len());
+            for (j, p) in ext.params.iter().enumerate() {
+                let raw = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, (j as i32) * 8);
+                match p {
+                    Type::Unit => {}
+                    Type::Bool | Type::I32 | Type::U32 => call_args.push(fb.ins().ireduce(types::I32, raw)),
+                    Type::I64 | Type::U64 | Type::Ref { .. } => call_args.push(raw),
+                    Type::F32 => {
+                        let b = fb.ins().ireduce(types::I32, raw);
+                        call_args.push(fb.ins().bitcast(types::F32, MemFlagsData::new(), b));
+                    }
+                    Type::F64 => call_args.push(fb.ins().bitcast(types::F64, MemFlagsData::new(), raw)),
+                    other => return Err(format!("unsupported extern arg {other:?}")),
+                }
+            }
+            let call = fb.ins().call(ext_ref, &call_args);
+            if let Some(rt) = ret_cl {
+                let rv = fb.inst_results(call)[0];
+                let word = match rt {
+                    types::I32 => fb.ins().uextend(types::I64, rv),
+                    types::F32 => {
+                        let b = fb.ins().bitcast(types::I32, MemFlagsData::new(), rv);
+                        fb.ins().uextend(types::I64, b)
+                    }
+                    types::F64 => fb.ins().bitcast(types::I64, MemFlagsData::new(), rv),
+                    _ => rv,
+                };
+                fb.ins().store(MemFlagsData::new(), word, ret_ptr, 0);
+            }
+            fb.ins().return_(&[]);
+            fb.seal_block(entry);
+            fb.finalize(target_cfg);
+        }
+        jit.define_function(wrap_fid, &mut ctx)
+            .map_err(|e| format!("define thunk `{}` failed: {e}", ext.symbol))?;
+        thunk_ids.push(wrap_fid);
+    }
+
+    jit.finalize_definitions()
+        .map_err(|e| format!("finalize extern thunks failed: {e}"))?;
+    let addrs: Vec<usize> = thunk_ids
+        .into_iter()
+        .map(|fid| jit.get_finalized_function(fid) as usize)
+        .collect();
+    let pinned = std::sync::Arc::new(PinnedThunkModule(owner));
+    let mut out = Vec::with_capacity(entries.len());
+    for (&(ext, _), fn_addr) in entries.iter().zip(addrs) {
+        let params = ext.params.clone();
+        let ret_ty = ext.ret.clone();
+        let sym = ext.symbol.clone();
+        let keep = std::sync::Arc::clone(&pinned);
+        let cb: ExternCThunk = std::sync::Arc::new(move |vals: &[Value]| -> Result<Value, String> {
+            let _keep = &keep;
+            if vals.len() != params.len() {
+                return Err(format!(
+                    "extern \"c\" `{sym}` expects {} arg(s), got {}",
+                    params.len(),
+                    vals.len()
+                ));
+            }
+            let mut words = Vec::with_capacity(params.len());
+            for (v, pty) in vals.iter().zip(&params) {
+                let w = match (pty, v) {
+                    (Type::Unit, Value::Unit) => 0u64,
+                    (Type::Bool, Value::Bool(b)) => u64::from(*b),
+                    (Type::I32, Value::I32(n)) => *n as i64 as u64,
+                    (Type::U32, Value::U32(n)) => u64::from(*n),
+                    (Type::I64, Value::I64(n)) => *n as u64,
+                    (Type::U64, Value::U64(n)) => *n,
+                    (Type::Ref { .. }, Value::U64(n)) => *n,
+                    (Type::F32, Value::F32(f)) => u64::from(f.to_bits()),
+                    (Type::F64, Value::F64(f)) => f.to_bits(),
+                    _ => return Err(format!("extern \"c\" `{sym}` arg mismatch: expected {pty:?}, got {v:?}")),
+                };
+                words.push(w);
+            }
+            let mut ret_word = 0u64;
+            // SAFETY: `fn_addr` points to a finalized thunk pinned by `_keep`, and `words` /
+            // `ret_word` match the exact `(const u64*, u64*)` thunk signature.
+            unsafe {
+                let f: unsafe extern "C" fn(*const u64, *mut u64) = std::mem::transmute(fn_addr);
+                f(words.as_ptr(), &mut ret_word);
+            }
+            Ok(match ret_ty {
+                Type::Unit => Value::Unit,
+                Type::Bool => Value::Bool((ret_word & 1) != 0),
+                Type::I32 => Value::I32(ret_word as u32 as i32),
+                Type::U32 => Value::U32(ret_word as u32),
+                Type::I64 => Value::I64(ret_word as i64),
+                Type::U64 | Type::Ref { .. } => Value::U64(ret_word),
+                Type::F32 => Value::F32(f32::from_bits(ret_word as u32)),
+                Type::F64 => Value::F64(f64::from_bits(ret_word)),
+                ref other => return Err(format!("unsupported extern \"c\" return type {other:?}")),
+            })
+        });
+        out.push((ext.symbol.clone(), cb));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

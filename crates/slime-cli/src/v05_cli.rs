@@ -190,6 +190,17 @@ fn audit_target_with_links(
             let mut syms = Vec::new();
             let mut caps: BTreeSet<String> = rp.direct_capabilities.clone();
             scan_source_audit(&rp.entry_source, rp.edition(), &mut syms, &mut caps);
+            let src_dir = rp.root.join("src");
+            if let Ok(entries) = fs::read_dir(&src_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().is_some_and(|e| e == "slime") && p != rp.entry_file {
+                        if let Ok(sub_src) = fs::read_to_string(&p) {
+                            scan_source_audit(&sub_src, rp.edition(), &mut syms, &mut caps);
+                        }
+                    }
+                }
+            }
             if declared_trusted || !syms.is_empty() {
                 pkgs.push(AuditPackage {
                     name: rp.name.clone(),
@@ -428,6 +439,242 @@ pub(crate) fn cmd_add(
         print!("{}", res.trust_card.to_human());
     }
     Ok(0)
+}
+
+/// `slime add --c <lib> [client_path] [--path DIR] [--name PKG] [--json]`
+pub(crate) fn cmd_add_c(
+    lib_name: &str,
+    client_path: &str,
+    pkg_name_override: Option<&str>,
+    json: bool,
+) -> Result<i32, String> {
+    if !is_safe_c_ident_name(lib_name) {
+        return Err(format!(
+            "invalid C library name `{lib_name}` (expected `[A-Za-z0-9_.-]+`, no leading `-`/`.` or `..`)"
+        ));
+    }
+    let pkg_name = pkg_name_override.unwrap_or(lib_name);
+    if !is_safe_c_ident_name(pkg_name) {
+        return Err(format!(
+            "invalid package name `{pkg_name}` (expected `[A-Za-z0-9_.-]+`, no leading `-`/`.` or `..`)"
+        ));
+    }
+    let client = Path::new(client_path);
+    let manifest_path = client.join("slime.toml");
+    let manifest_text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+
+    let discovered = discover_system_c_library(lib_name)?;
+    let vendor_rel = format!("vendor/{pkg_name}");
+    let vendor_dir = client.join(&vendor_rel);
+
+    let mut opts = BindOptions::new(&discovered.header, pkg_name, &vendor_dir);
+    opts.include_dirs = discovered.include_dirs;
+    opts.defines = discovered.defines;
+    opts.link_lib = Some(discovered.link_lib.clone());
+    opts.emit_safe_wrappers = true;
+    let bound = bind_header_to_package(&opts).map_err(|e| e.to_string())?;
+
+    let updated = upsert_trusted_path_dep(&manifest_text, pkg_name, &vendor_rel)?;
+    fs::write(&manifest_path, updated)
+        .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
+
+    let card = slime_pkg::compute_trust_card_from_dir(client, TargetKind::Native)
+        .map_err(|diags| {
+            format!(
+                "failed to compute trust card: {}",
+                diags
+                    .into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })?;
+    if json {
+        println!(
+            r#"{{"schema_version":1,"name":"{}","link":"{}","header":"{}","vendor_dir":"{}","functions":{},"trust_card":{}}}"#,
+            json_escape(pkg_name),
+            json_escape(&discovered.link_lib),
+            json_escape(&discovered.header.display().to_string()),
+            json_escape(&vendor_dir.display().to_string()),
+            bound.header.functions.len(),
+            card.to_json()
+        );
+    } else {
+        println!(
+            "added C library `{}` (link `{}`) from {} -> {}",
+            pkg_name,
+            discovered.link_lib,
+            discovered.header.display(),
+            vendor_dir.display()
+        );
+        print!("{}", card.to_human());
+    }
+    Ok(0)
+}
+
+struct DiscoveredCLib {
+    header: PathBuf,
+    link_lib: String,
+    include_dirs: Vec<PathBuf>,
+    defines: Vec<String>,
+}
+
+fn is_safe_c_ident_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn discover_system_c_library(name: &str) -> Result<DiscoveredCLib, String> {
+    let mut include_dirs = Vec::new();
+    let mut defines = Vec::new();
+    let mut link_lib = None;
+
+    if let Ok(out) = std::process::Command::new("pkg-config")
+        .args(["--cflags", "--libs", name])
+        .output()
+    {
+        if out.status.success() {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-I") {
+                    if !dir.is_empty() {
+                        include_dirs.push(PathBuf::from(dir));
+                    }
+                } else if let Some(def) = tok.strip_prefix("-D") {
+                    if !def.is_empty() {
+                        defines.push(def.to_owned());
+                    }
+                } else if let Some(lib) = tok.strip_prefix("-l") {
+                    if !lib.is_empty() && link_lib.is_none() {
+                        link_lib = Some(lib.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut search_dirs = include_dirs.clone();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("xcrun")
+            .arg("--show-sdk-path")
+            .output()
+        {
+            if out.status.success() {
+                let sdk = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !sdk.is_empty() {
+                    search_dirs.push(PathBuf::from(sdk).join("usr/include"));
+                }
+            }
+        }
+        search_dirs.push(PathBuf::from("/opt/homebrew/include"));
+    }
+    search_dirs.push(PathBuf::from("/usr/local/include"));
+    search_dirs.push(PathBuf::from("/usr/include"));
+    if cfg!(target_os = "linux") {
+        search_dirs.push(PathBuf::from(format!("/usr/include/{}-linux-gnu", std::env::consts::ARCH)));
+    }
+
+    let header_candidates = [format!("{name}.h"), format!("{name}/{name}.h")];
+    let mut found = None;
+    'search: for dir in &search_dirs {
+        for rel in &header_candidates {
+            let cand = dir.join(rel);
+            if cand.is_file() {
+                found = Some(cand);
+                break 'search;
+            }
+        }
+    }
+    let header = found.ok_or_else(|| {
+        format!(
+            "could not find C library `{name}` header (tried {} under {}); install its development package or pass a header to `slime bind`",
+            header_candidates.join(", "),
+            search_dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    let link_lib = link_lib.unwrap_or_else(|| {
+        if name == "zlib" {
+            "z".to_owned()
+        } else {
+            name.to_owned()
+        }
+    });
+    Ok(DiscoveredCLib {
+        header,
+        link_lib,
+        include_dirs,
+        defines,
+    })
+}
+
+fn upsert_trusted_path_dep(text: &str, dep_name: &str, rel_path: &str) -> Result<String, String> {
+    let entry = format!("{dep_name} = {{ path = \"{rel_path}\", allow_trusted = true }}");
+    let mut out = Vec::new();
+    let mut in_deps = false;
+    let mut saw_deps = false;
+    let mut replaced = false;
+    let mut in_dep_table = false;
+    let table_header = format!("[dependencies.{dep_name}]");
+    let quoted_table_header = format!("[dependencies.\"{dep_name}\"]");
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if in_deps && !replaced {
+                out.push(entry.clone());
+                replaced = true;
+            }
+            in_deps = t == "[dependencies]";
+            if in_deps {
+                saw_deps = true;
+            }
+            in_dep_table = t == table_header || t == quoted_table_header;
+            if in_dep_table {
+                out.push(line.to_owned());
+                out.push(format!("path = \"{rel_path}\""));
+                out.push("allow_trusted = true".to_owned());
+                replaced = true;
+                continue;
+            }
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_dep_table {
+            continue;
+        }
+        if in_deps {
+            if let Some((lhs, _)) = t.split_once('=') {
+                if lhs.trim().trim_matches('"') == dep_name {
+                    out.push(entry.clone());
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_owned());
+    }
+    if !replaced {
+        if !saw_deps {
+            if !out.is_empty() && !out.last().is_some_and(|l| l.is_empty()) {
+                out.push(String::new());
+            }
+            out.push("[dependencies]".to_owned());
+        }
+        out.push(entry);
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    parse_toml(&joined).map_err(|e| format!("updated slime.toml is invalid TOML: {e}"))?;
+    Ok(joined)
 }
 
 fn split_inline_toml_fields(inner: &str) -> Vec<&str> {

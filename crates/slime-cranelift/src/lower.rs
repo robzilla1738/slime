@@ -4312,6 +4312,108 @@ fn compile_intrinsic_stub(
             let y = call_helper(&mut fb, jit, helper, &[x])?;
             fb.ins().store(MemFlagsData::new(), y, ret_ptr, 0);
         }
+        MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
+            let ext = mir_module
+                .extern_fns
+                .get(extern_id.index())
+                .ok_or_else(|| format!("missing extern_fn {extern_id:?}"))?;
+            let mut ext_sig = jit.make_signature();
+            for p in &ext.params {
+                if let Some(ct) = c_abi_cl_type(p, ptr_ty)? {
+                    ext_sig.params.push(AbiParam::new(ct));
+                }
+            }
+            let ret_cl = c_abi_cl_type(&ext.ret, ptr_ty)?;
+            if let Some(rt) = ret_cl {
+                ext_sig.returns.push(AbiParam::new(rt));
+            }
+            let ext_fid = jit
+                .declare_function(&format!("__slime_ext_{}", ext.id.0), Linkage::Import, &ext_sig)
+                .map_err(|e| format!("declare extern `{}` failed: {e}", ext.symbol))?;
+            if ext.has_mut_ptr() || ext_modes.iter().any(slime_mir::ExternArgMode::is_mut) {
+                let st = call_helper(&mut fb, jit, Helper::MarkTainted, &[ctx_ptr])?;
+                emit_stub_check_status(&mut fb, st);
+            }
+            let mut call_args = Vec::with_capacity(ext.params.len());
+            let mut unpacks: Vec<(ClValue, ClValue, ClValue, ClValue)> = Vec::new();
+            for (i, (p, mode)) in ext.params.iter().zip(ext_modes.iter()).enumerate() {
+                let raw = fb
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+                match mode {
+                    slime_mir::ExternArgMode::Direct => match p {
+                        Type::Unit => {}
+                        Type::Bool | Type::I32 | Type::U32 => {
+                            call_args.push(fb.ins().ireduce(types::I32, raw));
+                        }
+                        Type::I64 | Type::U64 | Type::Ref { .. } => call_args.push(raw),
+                        Type::F32 => {
+                            let b = fb.ins().ireduce(types::I32, raw);
+                            call_args.push(fb.ins().bitcast(types::F32, MemFlagsData::new(), b));
+                        }
+                        Type::F64 => {
+                            call_args.push(fb.ins().bitcast(types::F64, MemFlagsData::new(), raw));
+                        }
+                        other => return Err(format!("unsupported extern arg {other:?}")),
+                    },
+                    slime_mir::ExternArgMode::ScalarRef { .. } => {
+                        call_args.push(raw);
+                    }
+                    slime_mir::ExternArgMode::Slice { mutable, narrow_bits, .. } => {
+                        if let Some(bits) = narrow_bits {
+                            let id_slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot, 8, 3,
+                            ));
+                            let ptr_slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot, 8, 3,
+                            ));
+                            let id_out = fb.ins().stack_addr(ptr_ty, id_slot, 0);
+                            let ptr_out = fb.ins().stack_addr(ptr_ty, ptr_slot, 0);
+                            let bits_v = fb.ins().iconst(types::I32, i64::from(*bits));
+                            let st = call_helper(
+                                &mut fb,
+                                jit,
+                                Helper::ExternPackSlice,
+                                &[ctx_ptr, raw, bits_v, id_out, ptr_out],
+                            )?;
+                            emit_stub_check_status(&mut fb, st);
+                            let sid = fb.ins().load(types::I64, MemFlagsData::new(), id_out, 0);
+                            let buf_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), ptr_out, 0);
+                            let wb = fb.ins().iconst(types::I32, i64::from(*mutable));
+                            call_args.push(buf_ptr);
+                            unpacks.push((sid, raw, bits_v, wb));
+                        } else {
+                            let data_ptr = fb.ins().load(
+                                ptr_ty, MemFlagsData::new(), raw, NATIVE_SLICE_PTR_OFF as i32,
+                            );
+                            call_args.push(data_ptr);
+                        }
+                    }
+                }
+            }
+            let ext_ref = jit.declare_func_in_func(ext_fid, fb.func);
+            let call = fb.ins().call(ext_ref, &call_args);
+            let ret_val = ret_cl.map(|_| fb.inst_results(call)[0]);
+            for (sid, slice_hdr, bits_v, wb) in unpacks {
+                let st = call_helper(
+                    &mut fb,
+                    jit,
+                    Helper::ExternUnpackSlice,
+                    &[ctx_ptr, sid, slice_hdr, bits_v, wb],
+                )?;
+                emit_stub_check_status(&mut fb, st);
+            }
+            if let (Some(rt), Some(rv)) = (ret_cl, ret_val) {
+                let store_val = if rt == types::F32 {
+                    fb.ins().bitcast(types::I32, MemFlagsData::new(), rv)
+                } else if rt == types::F64 {
+                    fb.ins().bitcast(types::I64, MemFlagsData::new(), rv)
+                } else {
+                    rv
+                };
+                fb.ins().store(MemFlagsData::new(), store_val, ret_ptr, 0);
+            }
+        }
     }
 
     if verify_memory {

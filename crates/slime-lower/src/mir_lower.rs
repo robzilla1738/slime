@@ -1080,6 +1080,7 @@ struct MirLowerCtx<'a> {
     t10: t10::T10State,
     t12: t12::T12State,
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
+    extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,
     embed_root: Option<std::path::PathBuf>,
 }
 
@@ -1126,6 +1127,7 @@ impl<'a> MirLowerCtx<'a> {
             t10: t10::T10State::default(),
             t12: t12::T12State::default(),
             math_stubs: HashMap::new(),
+            extern_call_stubs: HashMap::new(),
             embed_root: None,
         }
     }
@@ -5980,6 +5982,11 @@ impl<'a> MirLowerCtx<'a> {
         } = &callee.kind
         {
             if let Some(hfn) = self.hir.fns.get(did).cloned() {
+                if self.hir.def(*did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
+                    if let Some(val) = self.lower_extern_call(bc, *did, &hfn, args, call_hir_id, span) {
+                        return val;
+                    }
+                }
                 if self.lookup_func(did).is_some() || (callbacks::is_template(&hfn) && hfn.body.is_some()) {
                     return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
                 }

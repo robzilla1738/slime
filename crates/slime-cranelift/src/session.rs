@@ -1783,8 +1783,20 @@ fn new_jit_module_with_externs(
             .find(|(name, _)| *name == symbol)
             .map(|(_, ptr)| *ptr)
     }));
+    let mut used_externs = std::collections::HashSet::new();
+    for f in &module.functions {
+        if let Some(eid) = f.extern_c {
+            used_externs.insert(eid);
+        }
+        if let Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. }) = &f.intrinsic {
+            used_externs.insert(*extern_id);
+        }
+    }
     let mut libs: Vec<(String, crate::trampoline::DynamicLib)> = Vec::new();
     for ext in &module.extern_fns {
+        if !used_externs.contains(&ext.id) {
+            continue;
+        }
         let lib_path = ext.library.as_deref().ok_or_else(|| {
             CraneliftError::Compile(format!(
                 "extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",

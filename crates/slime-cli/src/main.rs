@@ -432,6 +432,12 @@ fn main() {
             allow_trusted,
             json,
         ),
+        Command::AddC {
+            lib_name,
+            client_path,
+            pkg_name,
+            json,
+        } => v05_cli::cmd_add_c(&lib_name, &client_path, pkg_name.as_deref(), json),
         Command::Publish {
             pkg_path,
             dry_run,
