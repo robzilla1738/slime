@@ -1707,12 +1707,12 @@ impl<'a> MirLowerCtx<'a> {
                 let name = self.hir.local(hl).map_or("?", |l| l.name.as_str());
                 self.diagnostics.push(
                     slime_diagnostics::Diagnostic::error(format!(
-                        "cannot capture owned `Vec`/table `{name}` directly across threads"
+                        "cannot capture owned `String`/`Vec`/table `{name}` directly across threads"
                     ))
                     .with_code("E0323")
                     .with_primary(
                         slime_diagnostics::Span::new(slime_diagnostics::FileId(span.file), span.start, span.end),
-                        "pass a read-only slice view (e.g. `xs[..]`) instead",
+                        "pass a read-only view (e.g. `s.as_str()` or `xs[..]`) instead",
                     ),
                 );
                 return None;
