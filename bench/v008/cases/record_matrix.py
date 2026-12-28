@@ -8,7 +8,7 @@ import sys
 
 from record_perf import SOURCES
 from record_perf_audit import require
-from record_perf_controls import calibrate
+from record_perf_controls import calibrate, cpu_identity, run_pilots
 from record_perf_verify import digest, read, same, save, verify
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +25,7 @@ def identity(compiler):
     require(not command("git", "status", "--porcelain"), "use a clean tree and an ignored output directory")
     return dict(revision=command("git", "rev-parse", "HEAD"), compiler=digest(compiler),
                 platform=platform.platform(), machine=platform.machine(), python=platform.python_version(),
+                cpu=cpu_identity(),
                 clang=command("clang", "--version").splitlines()[0], flags=FLAGS,
                 sources={name: digest(ROOT / path) for name, path in SOURCES.items()})
 
@@ -116,6 +117,11 @@ def audit_matrix(out, compiler):
 def calibrated(matrix, controls):
     score = controls["p99_110"]
     cinputs = controls["inputs"]
+    minputs = matrix.get("inputs", {})
+    if "cpu" in cinputs or "cpu" in minputs:
+        require(isinstance(cinputs.get("cpu"), dict) and isinstance(minputs.get("cpu"), dict),
+                "missing calibration cpu identity")
+        same(cinputs["cpu"], minputs["cpu"], "calibration cpu")
     pairs = cinputs.get("pairs", 5)
     expected_arms = 8 + 20 * 2 * 8 * 2 * pairs
     require(controls["verified_arms"] == expected_arms, "incomplete control evidence")
@@ -141,17 +147,107 @@ def calibrated(matrix, controls):
                 passed=accepted and all(row["passed"] for row in rows))
 
 
+def format_summary(report, title="Recording qualification summary"):
+    """Build a prominent Markdown report and GitHub Actions annotations for a matrix/calibrated report."""
+    rows = report["rows"]
+    limit = report.get("p99_limit", 1.00)
+    passed = report.get("passed", False)
+    status = "PASS" if passed else "FAIL"
+    cpu = report.get("inputs", {}).get("cpu", {})
+    cpu_label = f"{cpu.get('model_name', 'unknown')} ({cpu.get('logical_cpus', '?')} logical CPUs)" if cpu else "unknown"
+    ctrl = report.get("controls", {}).get("p99_110")
+    lines = [
+        f"### {title}: **{status}**",
+        "",
+        f"- CPU: `{cpu_label}`",
+        f"- Active p99 gate: `<={limit:.2f}` (0% goal: `<=1.00`, release gate when controls pass: `<=1.10`; throughput goal: `>=0.90`)",
+    ]
+    if ctrl is not None:
+        cstatus = "PASS" if ctrl["passed"] else "FAIL"
+        lines.append(f"- Control rounds: **{cstatus}** (null passes `{ctrl['null_passes']}/20`, delay catches `{ctrl['slowdown_failures']}/20`)")
+    else:
+        lines.append("- Control rounds: **pending calibration** (showing raw 0% goal and <=10% gate)")
+
+    annotations = []
+    misses = []
+    if ctrl is not None and not ctrl["passed"]:
+        msg = f"Control rounds failed: null_passes={ctrl['null_passes']}/20 slowdown_failures={ctrl['slowdown_failures']}/20"
+        misses.append(f"- **ERROR:** {msg}")
+        annotations.append(f"::error::{msg}")
+    for row in rows:
+        label = f"{row['service']} c={row['clients']}"
+        rps_low = row["throughput"]["low"]
+        p99_high = row["p99"]["high"]
+        if rps_low < 0.90:
+            msg = f"{label} missed throughput >=0.90 (low={rps_low:.4f})"
+            misses.append(f"- **MISS (throughput):** {msg}")
+            annotations.append(f"::error::{msg}")
+        if p99_high > 1.10:
+            msg = f"{label} missed <=10% gate on p99 (high={p99_high:.4f} > 1.10)"
+            misses.append(f"- **MISS (p99 <=10% gate):** {msg}")
+            annotations.append(f"::error::{msg}")
+        elif p99_high > 1.00:
+            level = "warning" if limit >= 1.10 and rps_low >= 0.90 else "error"
+            msg = f"{label} missed 0% goal on p99 (high={p99_high:.4f}; within <=10% gate)"
+            misses.append(f"- **MISS (p99 0% goal):** {msg}")
+            annotations.append(f"::{level}::{msg}")
+
+    if misses:
+        lines.extend(["", "#### Misses", *misses])
+    else:
+        lines.extend(["", "All 8 cells met throughput >=0.90 and p99 0% goal <=1.00."])
+
+    lines.extend([
+        "",
+        "| Service | Clients | Throughput [low, high] | p99 [low, high] | 0% goal | <=10% gate |",
+        "|---|---:|---|---|---|---|",
+    ])
+    for row in rows:
+        spd, tail = row["throughput"], row["p99"]
+        g0 = "PASS" if row["p99_100"] else "MISS"
+        g10 = "PASS" if row["p99_110"] else "MISS"
+        lines.append(
+            f"| {row['service']} | {row['clients']} | [{spd['low']:.4f}, {spd['high']:.4f}] "
+            f"| [{tail['low']:.4f}, {tail['high']:.4f}] | {g0} | {g10} |"
+        )
+    return "\n".join(lines) + "\n", annotations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["run", "verify", "calibrate"])
-    parser.add_argument("directory", type=Path)
+    parser.add_argument("action", choices=["run", "verify", "calibrate", "pilots", "finalize", "summary"])
+    parser.add_argument("target", type=Path)
     parser.add_argument("--client", choices=("c", "python"), default="c")
     parser.add_argument("--calibrate", action="store_true", help="also run all controls on the new matrix")
+    parser.add_argument("--annotations", action="store_true", help="emit GitHub Actions warning/error annotations")
     args = parser.parse_args()
     if args.calibrate and args.action != "run":
         parser.error("--calibrate is for a new run. Use the calibrate action for a saved matrix.")
-    out = args.directory.resolve()
+    if args.action == "summary":
+        report = read(args.target.resolve())
+        text, annotations = format_summary(report)
+        sys.stdout.write(text)
+        if args.annotations:
+            for note in annotations:
+                print(note, file=sys.stderr)
+        return 0
+    out = args.target.resolve()
     compiler = ROOT / "target/release/slime"
+    if args.action == "pilots":
+        binaries = {s: paths(out, s)["default"] for s in SOURCES}
+        delays = run_pilots(out / "controls-pilots", binaries, client=args.client)
+        print(json.dumps(dict(delays_ns=delays), allow_nan=False))
+        return 0
+    if args.action == "finalize":
+        matrix = read(out / "matrix.json")
+        require(matrix["inputs"]["revision"] == command("git", "rev-parse", "HEAD"), "matrix revision mismatch")
+        require(matrix["inputs"]["compiler"] == digest(compiler), "matrix compiler mismatch")
+        saved_controls = read(out / "controls/controls.json")
+        controls = {k: v for k, v in saved_controls.items() if k != "cells"}
+        summary = calibrated(matrix, controls)
+        save(out / "calibrated.json", summary)
+        print(json.dumps(summary, allow_nan=False))
+        return 0 if summary["passed"] else 1
     if args.action == "run":
         subprocess.run(["cargo", "build", "--release", "--locked", "-p", "slime-cli"], cwd=ROOT, check=True)
         run(out, compiler, client=args.client)

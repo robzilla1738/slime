@@ -457,5 +457,147 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(summary["legacy_n5"], paired_summary(rows[:5]))
 
 
+class ShardingAndSummaryTests(unittest.TestCase):
+    def test_shard_rounds_partitions_40_whole_rounds_across_8_shards(self):
+        seen = []
+        for s in range(8):
+            rounds = controls.shard_rounds(s, 8)
+            self.assertEqual(len(rounds), 5)
+            nulls = sum(1 for _, c in rounds if c == "null")
+            delays = sum(1 for _, c in rounds if c == "delay")
+            self.assertIn((nulls, delays), {(3, 2), (2, 3)})
+            # Controls alternate inside each shard so neither always goes first or last.
+            for (_, c1), (_, c2) in zip(rounds, rounds[1:]):
+                self.assertNotEqual(c1, c2)
+            seen.extend(rounds)
+        expected = [(r, c) for r in range(1, 21) for c in ("null", "delay")]
+        self.assertEqual(len(seen), 40)
+        self.assertEqual(set(seen), set(expected))
+        with self.assertRaises(ValueError):
+            controls.shard_rounds(8, 8)
+        with self.assertRaises(ValueError):
+            controls.shard_rounds(-1, 8)
+
+    def test_cpu_identity_mismatch_rejected(self):
+        hashes = {"w5": "w5-hash", "shop": "shop-hash"}
+        cpu_a = dict(vendor_id="AuthenticAMD", model_name="AMD EPYC 7763", cpu_family="25", model="1", stepping="1", logical_cpus=4)
+        cpu_b = dict(cpu_a, model_name="Intel Xeon 8370C")
+        matrix = dict(
+            inputs=dict(cpu=cpu_a),
+            rows=[dict(passed=True, p99_100=True, p99_110=True)] * 8,
+            audits={s: dict(binary_sha256=dict(default=h)) for s, h in hashes.items()},
+        )
+        score = dict(null_passes=20, slowdown_failures=20, passed=True)
+        good = dict(verified_arms=3208, p99_110=score, inputs=dict(binary_sha256=hashes, cpu=cpu_a))
+        self.assertTrue(calibrated(matrix, good)["passed"])
+        with self.assertRaisesRegex(ValueError, "cpu"):
+            calibrated(matrix, dict(good, inputs=dict(binary_sha256=hashes, cpu=cpu_b)))
+        with self.assertRaisesRegex(ValueError, "cpu"):
+            calibrated(matrix, dict(good, inputs=dict(binary_sha256=hashes)))
+
+    def test_sharded_campaign_merges_to_verifiable_controls(self):
+        index = 0
+
+        def fixture(directory, service, binary, record, clients, delay_ns, **load):
+            nonlocal index
+            index += 1
+            directory.mkdir()
+            elapsed = 100 + index + delay_ns
+            data = dict(samples_ns=[elapsed], elapsed_ns=elapsed, rps=1e9 / elapsed,
+                        shutdown_ns=1, p99_ns=elapsed)
+            if delay_ns:
+                data["delays_ns"] = [delay_ns]
+            (directory / "service.db").write_bytes(b"db")
+            (directory / "observed.jsonl").write_text('["",200,""]\n')
+            (directory / "service.stderr").write_text("ok\n")
+            controls.save(directory / "metrics.json", data)
+            return data
+
+        cpu_a = dict(vendor_id="AuthenticAMD", model_name="EPYC-Test", cpu_family="25", model="1", stepping="0", logical_cpus=8)
+        cpu_b = dict(cpu_a, model_name="Xeon-Other")
+        with (TemporaryDirectory() as temp, redirect_stderr(io.StringIO()),
+              patch.multiple(controls, SOURCES={"w5": ""}, LADDER=(1,), PAIRS=1, RUNS=4,
+                             trial=fixture, request_counts=lambda *_: (0, 1)),
+              patch("record_perf_controls.cpu_identity", return_value=cpu_a),
+              patch("record_perf_verify.check_receipts")):
+            t = Path(temp)
+            binary = t / "default"
+            binary.write_bytes(b"default")
+            binaries = {"w5": binary}
+            pilots = t / "pilots"
+            controls.run_pilots(pilots, binaries)
+            shard_dirs = []
+            for s in range(4):
+                sd = t / f"shard-{s}"
+                controls.run_shard(sd, binaries, pilots, s, 4, expected_inputs=pilots / "inputs.json")
+                shard_dirs.append(sd)
+            merged = t / "controls"
+            summary = controls.merge_shards(merged, binaries, pilots, shard_dirs, expected_cpu=cpu_a)
+            self.assertEqual(summary["verified_arms"], 1 + 4 * 2 * 1 * 2)
+            # Offline full verification works on the canonical merged directory.
+            self.assertEqual(summary, controls.calibrate(merged, binaries, False))
+            # Reject mismatched CPU in expected_cpu or in a shard.
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                controls.merge_shards(t / "bad-cpu-exp", binaries, pilots, shard_dirs, expected_cpu=cpu_b)
+            bad_shard = t / "shard-bad"
+            bad_inputs = controls.read(shard_dirs[0] / "inputs.json")
+            bad_inputs["cpu"] = cpu_b
+            bad_shard.mkdir()
+            controls.save(bad_shard / "inputs.json", bad_inputs)
+            controls.save(bad_shard / "meta.json", controls.read(shard_dirs[0] / "meta.json"))
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                controls.merge_shards(t / "bad-cpu-shard", binaries, pilots, [bad_shard, *shard_dirs[1:]])
+            # Pre-flight CPU check fails fast before running arms.
+            with patch("record_perf_controls.cpu_identity", return_value=cpu_b):
+                with self.assertRaisesRegex(ValueError, "CPU"):
+                    controls.run_shard(t / "shard-failfast", binaries, pilots, 0, 4, expected_inputs=pilots / "inputs.json")
+                self.assertFalse((t / "shard-failfast").exists())
+
+    def test_format_summary_surfaces_misses_prominently(self):
+        from record_matrix import format_summary
+        rows = []
+        for s in ("w5", "shop"):
+            for c in (1, 4, 16, 32):
+                p100 = not (s == "w5" and c == 16)
+                p110 = not (s == "shop" and c == 32)
+                rps_low = 0.88 if (s == "w5" and c == 32) else 0.94
+                p99_high = 1.05 if (s == "w5" and c == 16) else (1.14 if (s == "shop" and c == 32) else 0.99)
+                rows.append(dict(
+                    service=s, clients=c,
+                    throughput=dict(low=rps_low, median=rps_low + 0.02, high=1.01),
+                    p99=dict(low=0.95, median=1.0, high=p99_high),
+                    p99_100=p100 and rps_low >= 0.90,
+                    p99_110=p110 and rps_low >= 0.90,
+                    passed=p110 and rps_low >= 0.90,
+                ))
+        report = dict(
+            inputs=dict(cpu=dict(model_name="AMD EPYC", logical_cpus=8)),
+            rows=rows, p99_limit=1.10, passed=False,
+            controls=dict(p99_110=dict(null_passes=20, slowdown_failures=20, passed=True)),
+        )
+        text, annotations = format_summary(report)
+        self.assertIn("FAIL", text)
+        self.assertIn("w5 c=16", text)
+        self.assertIn("w5 c=32", text)
+        self.assertIn("shop c=32", text)
+        self.assertIn("0% goal", text)
+        self.assertIn("<=10% gate", text)
+        self.assertIn("throughput", text.lower())
+        self.assertTrue(any(a.startswith("::warning::") and "w5 c=16" in a for a in annotations))
+        self.assertTrue(any(a.startswith("::error::") and "w5 c=32" in a for a in annotations))
+        self.assertTrue(any(a.startswith("::error::") and "shop c=32" in a for a in annotations))
+
+    def test_qualify_workflow_splits_controls_into_8_shards(self):
+        wf = Path(__file__).resolve().parents[3] / ".github/workflows/qualify-linux.yml"
+        text = wf.read_text()
+        self.assertIn("shard: [0, 1, 2, 3, 4, 5, 6, 7]", text)
+        self.assertIn("--shards 8", text)
+        self.assertIn("record_matrix.py summary", text)
+        self.assertIn("GITHUB_STEP_SUMMARY", text)
+        self.assertIn("record_perf_controls.py merge", text)
+        self.assertIn("--expected-inputs", text)
+        self.assertNotIn("timeout-minutes: 330", text)
+
+
 if __name__ == "__main__":
     unittest.main()
