@@ -991,11 +991,19 @@ slime_io_err_t slime_desktop_open(
                   ctx->kind == SLIME_DESKTOP_BACKEND_REPLAY;
 
 #if defined(SLIME_HAS_SDL3)
+#if defined(_WIN32) && defined(SLIME_HAS_A11Y)
+    int defer_show = 0;
+#endif
     if (ctx->sdl_ready) {
         SDL_WindowFlags wf = 0;
         if (w->flags & SLIME_DESKTOP_FLAG_RESIZABLE) wf |= SDL_WINDOW_RESIZABLE;
         if (w->flags & SLIME_DESKTOP_FLAG_HIDPI)     wf |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
         if (w->flags & SLIME_DESKTOP_FLAG_HIDDEN)    wf |= SDL_WINDOW_HIDDEN;
+#if defined(_WIN32) && defined(SLIME_HAS_A11Y)
+        /* AccessKit Win32 subclassing panics if attached after the HWND is shown. */
+        defer_show = !(w->flags & SLIME_DESKTOP_FLAG_HIDDEN);
+        if (defer_show) wf |= SDL_WINDOW_HIDDEN;
+#endif
         w->sdl_win = SDL_CreateWindow(title_utf8 ? title_utf8 : "Slime", (int)width, (int)height, wf);
         if (!w->sdl_win) return SLIME_IO_ERR_IO;
         if (!w->software) {
@@ -1048,7 +1056,18 @@ slime_io_err_t slime_desktop_open(
                 (void)slime_a11y_attach_macos_window(w->a11y, ns_win, cls);
             }
         }
+#elif defined(SLIME_HAS_SDL3) && defined(_WIN32)
+        if (w->sdl_win) {
+            void *hwnd = SDL_GetPointerProperty(
+                SDL_GetWindowProperties(w->sdl_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+            if (hwnd) (void)slime_a11y_attach_windows_hwnd(w->a11y, hwnd);
+        }
 #endif
+    }
+#endif
+#if defined(SLIME_HAS_SDL3) && defined(_WIN32) && defined(SLIME_HAS_A11Y)
+    if (w->sdl_win && defer_show) {
+        (void)SDL_ShowWindow(w->sdl_win);
     }
 #endif
     w->alive = 1;
