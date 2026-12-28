@@ -157,6 +157,15 @@ static size_t utf8_char_count(const char *s, size_t len) {
     return count;
 }
 
+static size_t utf8_byte_to_char_idx(const char *s, size_t len, size_t byte_off) {
+    if (byte_off > len) byte_off = len;
+    size_t idx = 0;
+    for (size_t i = 0; i < byte_off; i++) {
+        if (((unsigned char)s[i] & 0xC0u) != 0x80u) idx++;
+    }
+    return idx;
+}
+
 static size_t utf8_char_lengths(const char *s, size_t len, uint8_t **out_lens) {
     *out_lens = NULL;
     size_t count = utf8_char_count(s, len);
@@ -422,8 +431,9 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
             }
             accesskit_node_push_child(ak, (accesskit_node_id)run_id);
             if (n->text_sel_start >= 0 && n->text_sel_end >= 0) {
-                size_t anchor = (size_t)n->text_sel_start;
-                size_t focus = (size_t)n->text_sel_end;
+                /* std/ui passes UTF-8 byte offsets; AccessKit expects char indices. */
+                size_t anchor = utf8_byte_to_char_idx(txt, tlen, (size_t)n->text_sel_start);
+                size_t focus = utf8_byte_to_char_idx(txt, tlen, (size_t)n->text_sel_end);
                 if (anchor > nchars) anchor = nchars;
                 if (focus > nchars) focus = nchars;
                 accesskit_text_selection sel;

@@ -6,6 +6,9 @@
  *
  * Also asserts unnamed controls are rejected before entering the event loop.
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "slime_desktop_v1.h"
 #include <assert.h>
 #include <stdio.h>
@@ -37,7 +40,7 @@ int main(void) {
     slime_desktop_a11y_node_t nodes[] = {
         { 1, 0, SLIME_DESKTOP_ROLE_WINDOW,    0, "Notes",     NULL,         0,   0, 640, 480, -1, -1 },
         { 2, 1, SLIME_DESKTOP_ROLE_LABEL,     0, "Status",    "Ready",      16,  16, 200,  24, -1, -1 },
-        { 3, 1, SLIME_DESKTOP_ROLE_TEXT_BOX,  SLIME_DESKTOP_A11Y_MULTILINE, "Note", "Zoë, 東京", 16, 52, 608, 340, 0, 3 },
+        { 3, 1, SLIME_DESKTOP_ROLE_TEXT_BOX,  SLIME_DESKTOP_A11Y_MULTILINE, "Note", "Zoë, 東京", 16, 52, 608, 340, 6, 9 },
         { 4, 1, SLIME_DESKTOP_ROLE_CHECKBOX,  SLIME_DESKTOP_A11Y_CHECKED,   "Word wrap", NULL, 16, 404, 140, 28, -1, -1 },
         { 5, 1, SLIME_DESKTOP_ROLE_BUTTON,    0, "Save",      NULL,         16, 438,  96,  32, -1, -1 },
         { 6, 1, SLIME_DESKTOP_ROLE_BUTTON,    SLIME_DESKTOP_A11Y_DISABLED,  "Delete", NULL, 128, 438, 96, 32, -1, -1 },
