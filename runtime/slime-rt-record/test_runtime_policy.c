@@ -9,7 +9,7 @@
  * against fresh encodes of the same bytes across each kind of edit. */
 static char *render_table(const uint8_t *data, size_t n) {
     json_buf buf = {0};
-    write_single_slmp_table_locked(&buf, data, n);
+    write_single_slmp_table(&buf, data, n, NULL);
     char *text = json_finish(&buf);
     assert(text);
     return text;
@@ -42,23 +42,23 @@ static void check_snapshots(void) {
         }
         put_u32_le(bytes + 8, pos);
         json_buf good = {0};
-        write_slmb_tables_json_locked(&good, bytes, pos + 12);
+        write_slmb_tables_json(&good, bytes, pos + 12, NULL);
         char *json = json_finish(&good);
         assert(json && strstr(json, "\"pk\":\"100\"") && strstr(json, "\"v\":115}"));
         assert((strstr(json, "\"v\":116}") != NULL) == (cols == 17));
         free(json);
         for (size_t n = 0; n < pos + 12; ++n) {
             json_buf short_batch = {0};
-            write_slmb_tables_json_locked(&short_batch, bytes, n);
+            write_slmb_tables_json(&short_batch, bytes, n, NULL);
             assert(short_batch.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_batch));
             if (n >= pos) continue;
             json_buf short_table = {0};
-            write_single_slmp_table_locked(&short_table, data, n);
+            write_single_slmp_table(&short_table, data, n, NULL);
             assert(short_table.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_table));
         }
         data[row + 9] = 81;
         json_buf damaged = {0};
-        write_slmb_tables_json_locked(&damaged, bytes, pos + 12);
+        write_slmb_tables_json(&damaged, bytes, pos + 12, NULL);
         assert(!finish_event_locked(&damaged));
         assert(!s_rec_complete && !strcmp(s_incomplete_reason, "invalid_store_snapshot"));
     }
@@ -223,18 +223,14 @@ static void check_serializers(void) {
     assert(!json_finish(&failed) && failed.len == 1 && !strcmp(bytes, "x"));
 
 #ifdef SLIME_RECORD_HEAP
-    rec_conn_t c = {.heap_index = 1, .http_copy_count = 9, .http_copy_bytes = 10,
-            .heap_count = 99, .heap_bytes = UINT64_MAX, .heap_peak = 12345,
-            .heap_start = 12, .heap_new_peak = 4567, .heap_new_live = 0};
     json_buf out = {0};
     assert(!s_heap_invalid && !s_heap_live);
     heap_snap_t snap = {
-        .has_copy = c.heap_index && !c.http_copy_invalid,
-        .has_heap = !s_heap_invalid && c.heap_index,
-        .copy_ops = c.http_copy_count, .copy_bytes = c.http_copy_bytes,
-        .count = c.heap_count, .bytes = c.heap_bytes, .peak = c.heap_peak,
-        .start = c.heap_start, .live_end = s_heap_live,
-        .new_peak = c.heap_new_peak, .new_live = c.heap_new_live,
+        .has_copy = 1, .has_heap = 1,
+        .copy_ops = 9, .copy_bytes = 10,
+        .count = 99, .bytes = UINT64_MAX, .peak = 12345,
+        .start = 12, .live_end = s_heap_live,
+        .new_peak = 4567, .new_live = 0,
     };
     write_heap_snap(&out, &snap);
     assert(json_finish(&out) && !strcmp(out.data,
@@ -309,7 +305,29 @@ static void check_json(void) {
     assert(!denied_label_locked("x0002", 5));
     assert(denied_label_locked("label", 5));
     assert(denied_label_locked("LABEL", 5));
+    /* Single-pass deny matcher must match legacy tolower+strstr on every rule and edge case. */
+    const char *probes[] = {
+        "", "hello", "passw", "toke", "autho", "API_KEY", "x\0token",
+        "{\"id\":1,\"sku\":101,\"qty\":1}", "MyCustomZ", "x", "PASSphrase!",
+        "{\"order\":{\"id\":1,\"sku\":101,\"qty\":1},\"amount\":1500}",
+    };
+    const size_t probe_lens[] = {0, 5, 5, 4, 5, 7, 7, 25, 9, 1, 11, 51};
+    assert(parse_policy("deny_fields = [\"mycustomz\", \"x\"]"));
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        assert(matches_deny_rule(probes[i], probe_lens[i]) ==
+               matches_deny_rule_fallback(probes[i], probe_lens[i]));
+    }
+    for (size_t i = 0; k_mandatory_deny[i]; i++) {
+        const char *w = k_mandatory_deny[i];
+        assert(matches_deny_rule(w, strlen(w)) == 1);
+    }
+    /* Verify TLS public-label cache invalidates when policy changes. */
+    assert(parse_policy(""));
+    assert(!tls_denied_label("tls_key", 7));
+    assert(parse_policy("deny_fields = [\"tls_key\"]"));
+    assert(tls_denied_label("tls_key", 7));
     clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
+    assert(!tls_denied_label("tls_key", 7));
 }
 
 #ifdef SLIME_RECORD_HEAP
@@ -348,17 +366,18 @@ static void check_reuse(void) {
     char *args[] = {"probe", "--record-out", "pool.slimerun"};
     slime_runtime_record_init(3, args);
     assert(s_rec_enabled);
-    /* Fill past the metadata cap and reuse slots at different sizes.
-     * Pool entries must never masquerade as live application memory. */
-    uint8_t items[HEAP_REUSE_LIMIT + 1];
+    /* Exercise open-addressed growth past HEAP_INIT_CAP and backward-shift delete. */
+    uint8_t items[2500];
     for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_alloc(&items[i], 1);
-    for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_free(&items[i]);
-    assert(!s_heap_invalid && !s_heap_live && s_heap_spares == HEAP_REUSE_LIMIT);
-    assert(!s_heap_spare->ptr && !s_heap_spare->bytes && !s_heap_spare->birth_epoch);
+    assert(!s_heap_invalid && s_heap_used == sizeof(items) && s_heap_live == sizeof(items));
+    assert(s_heap_cap >= HEAP_INIT_CAP * 2u);
+    for (size_t i = 0; i < sizeof(items); i += 2) slime_runtime_record_free(&items[i]);
+    for (size_t i = 1; i < sizeof(items); i += 2) slime_runtime_record_free(&items[i]);
+    assert(!s_heap_invalid && !s_heap_used && !s_heap_live);
     slime_runtime_record_alloc(items, 19);
-    assert(s_heap_spares == HEAP_REUSE_LIMIT - 1 && s_heap_live == 19);
+    assert(s_heap_used == 1 && s_heap_live == 19);
     slime_runtime_record_free(items);
-    assert(s_heap_spares == HEAP_REUSE_LIMIT && !s_heap_live);
+    assert(!s_heap_used && !s_heap_live);
     const uint64_t h = UINT64_C(1) << 32 | 99u;
     slime_runtime_record_net_accept(h);
     request_part(h, "GET /pool HTTP/1.1\r\nHost: local\r\n\r\n");
@@ -372,13 +391,12 @@ static void check_reuse(void) {
         assert(!pthread_create(&threads[i], NULL, reuse_worker, buffers[i]));
     for (size_t i = 0; i < WORKERS; ++i) assert(!pthread_join(threads[i], NULL));
     assert(!pthread_mutex_unlock(&s_rec_mu));
-    assert(!s_heap_invalid && !s_heap_live && s_heap_spares == HEAP_REUSE_LIMIT);
+    assert(!s_heap_invalid && !s_heap_live && !s_heap_used);
     response_parts(h);
     slime_runtime_record_net_close(h);
     assert(s_rec_complete && !s_active_requests && !s_window_count);
     on_exit_flush();
-    assert(!s_rec_enabled && !s_heap_spare && !s_heap_spares);
-    for (size_t i = 0; i < HEAP_BUCKETS; ++i) assert(!s_heap[i]);
+    assert(!s_rec_enabled && !s_heap_tab && !s_heap_cap && !s_heap_used);
 }
 
 static void check_heap_windows(void) {
@@ -401,11 +419,14 @@ static void check_heap_windows(void) {
     slime_runtime_record_http_copy(5);
     for (uint64_t id = first; id <= last; ++id) {
         const rec_conn_t *c = find_or_alloc_conn_locked(id, 0);
-        assert(c && c->heap_count == (id == first ? 2u : 1u));
-        assert(c->heap_start == (id == first ? 0u : 7u));
-        assert(c->heap_new_peak == (id == first ? 20u : 13u));
-        assert(c->heap_new_live == 13 && c->heap_peak == 20);
-        assert(c->http_copy_count == 1 && c->http_copy_bytes == 5);
+        assert(c);
+        heap_snap_t s = conn_heap_snap_locked(c);
+        assert(s.has_heap && s.has_copy);
+        assert(s.count == (id == first ? 2u : 1u));
+        assert(s.start == (id == first ? 0u : 7u));
+        assert(s.new_peak == (id == first ? 20u : 13u));
+        assert(s.new_live == 13 && s.peak == 20);
+        assert(s.copy_ops == 1 && s.copy_bytes == 5);
     }
 
     /* One completed response and one disconnect while 62 windows survive.
@@ -417,22 +438,27 @@ static void check_heap_windows(void) {
     slime_runtime_record_http_copy(11);
     const rec_conn_t *completed = find_or_alloc_conn_locked(first, 0);
     const rec_conn_t *fresh = find_or_alloc_conn_locked(replacement, 0);
-    assert(completed && completed->heap_count == 2 && completed->http_copy_bytes == 5);
-    assert(fresh && fresh->heap_count == 0 && fresh->http_copy_bytes == 0);
+    assert(completed);
+    heap_snap_t cs = conn_heap_snap_locked(completed);
+    assert(cs.count == 2 && cs.copy_bytes == 5);
+    assert(fresh && !fresh->heap_index);
     request_part(replacement, request);
     slime_runtime_record_free(shared);
     slime_runtime_record_free(late);
     slime_runtime_record_http_copy(3);
-    assert(fresh->heap_start == 32 && fresh->heap_new_live == 0);
-    assert(fresh->heap_count == 0 && fresh->http_copy_bytes == 3);
+    heap_snap_t fs = conn_heap_snap_locked(fresh);
+    assert(fs.start == 32 && fs.new_live == 0);
+    assert(fs.count == 0 && fs.copy_bytes == 3);
     response_parts(replacement);
     slime_runtime_record_net_close(replacement);
     slime_runtime_record_net_close(first);
     for (uint64_t id = first + 1; id < last; ++id) {
         const rec_conn_t *c = find_or_alloc_conn_locked(id, 0);
-        assert(c && c->heap_count == 2 && c->heap_bytes == 32);
-        assert(c->heap_new_live == 0 && c->heap_new_peak == 32);
-        assert(c->http_copy_count == 3 && c->http_copy_bytes == 19);
+        assert(c);
+        heap_snap_t s = conn_heap_snap_locked(c);
+        assert(s.count == 2 && s.bytes == 32);
+        assert(s.new_live == 0 && s.new_peak == 32);
+        assert(s.copy_ops == 3 && s.copy_bytes == 19);
         response_parts(id);
         slime_runtime_record_net_close(id);
     }
