@@ -596,9 +596,13 @@ function evaluateRules(rules, partReports, pairReports, metrics) {
       const targets = partReports.filter(
         (p) => (rule.part === "*" || p.id === rule.part) && framesMatch(rule.frames, p.frame),
       );
+      if (targets.length === 0) {
+        results.push({ ...base, status: "incomplete", part_a: rule.part, frame: null, measured: null, limit: 0, location: null });
+        continue;
+      }
       const bad = targets.filter((p) => p.degenerate_faces.length > 0);
       if (bad.length === 0) {
-        results.push({ ...base, status: "pass", part_a: rule.part, frame: targets[0]?.frame ?? 0, measured: 0, limit: 0, location: null });
+        results.push({ ...base, status: "pass", part_a: rule.part, frame: targets[0].frame, measured: 0, limit: 0, location: null });
       } else {
         for (const p of bad) {
           results.push({
@@ -741,6 +745,10 @@ function makeBasis(dir) {
   return { right, up, forward: f };
 }
 
+function escapeXml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
 function renderSvg(parts, viewDir, title, opts = {}) {
   const width = 480;
   const height = 360;
@@ -787,7 +795,7 @@ function renderSvg(parts, viewDir, title, opts = {}) {
   const lines = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
     `<rect width="100%" height="100%" fill="#16191f"/>`,
-    `<text x="12" y="20" fill="#d8dde6" font-family="monospace" font-size="12">${title}</text>`,
+    `<text x="12" y="20" fill="#d8dde6" font-family="monospace" font-size="12">${escapeXml(title)}</text>`,
   ];
   const highlightSet = new Set();
   for (const h of opts.highlights ?? []) {

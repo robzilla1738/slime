@@ -39,6 +39,12 @@ try {
   }
   console.log("[OK] domain-neutrality audit");
 
+  // 1b. Shared library package check and unit tests (vm + jit)
+  execFileSync(slime, ["check", "packages/asset_3d"], { cwd: root, stdio: "inherit" });
+  execFileSync(slime, ["test", "packages/asset_3d", "--backend", "vm"], { cwd: root, stdio: "inherit" });
+  execFileSync(slime, ["test", "packages/asset_3d", "--backend", "jit"], { cwd: root, stdio: "inherit" });
+  console.log("[OK] packages/asset_3d check + unit tests (vm, jit)");
+
   // 2. 3-backend parity (vm, jit, native) for all generators + defects
   const cases = [
     ["bench/asset_3d/hinged_box", "main"],
@@ -181,6 +187,20 @@ try {
   assert.deepEqual(repNone.measurements, repClear.measurements);
   assert.deepEqual(repNone.measurements, repAllow.measurements);
   console.log("[OK] separation proof: 3 rule sets on identical geometry (0/1/0, same SHA-256)");
+
+  // 7. Unavailable target in no_degenerate_faces must report incomplete (exit 1), never pass
+  const missingRules = path.join(tmp, "missing_degen.json");
+  fs.writeFileSync(missingRules, JSON.stringify({
+    project: "missing-target",
+    rules: [{ id: "degen-missing", kind: "no_degenerate_faces", part: "nonexistent_part" }],
+  }));
+  const missingOut = path.join(tmp, "missing_out");
+  const missingRes = runInspect(["--input", pairScene, "--rules", missingRules, "--out", missingOut]);
+  assert.equal(missingRes.status, 1);
+  const missingRep = readJson(path.join(missingOut, "report.json"));
+  assert.equal(missingRep.status, "incomplete");
+  assert.equal(missingRep.rule_results[0].status, "incomplete");
+  console.log("[OK] missing target in no_degenerate_faces reports incomplete (exit 1)");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

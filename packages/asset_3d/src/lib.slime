@@ -114,7 +114,7 @@ pub struct DataIssue {
 
 @no_alloc
 fn is_finite_f32(v: f32) -> bool {
-    v == v && abs(v) < 1.0e20f32
+    v - v == 0.0f32
 }
 
 @no_alloc
@@ -435,22 +435,48 @@ fn push_u32(mut out: String, v: u32) {
     }
 }
 
+fn push_json_str(mut out: String, s: str) {
+    out.push_str("\"")
+    let n = s.len()
+    let mut i = 0usize
+    let mut run_start = 0usize
+    while i < n {
+        let b = s[i]
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            if i > run_start {
+                out.push_str(s[run_start..i])
+            }
+            if b == 34u8 { out.push_str("\\\"") }
+            else if b == 92u8 { out.push_str("\\\\") }
+            else if b == 10u8 { out.push_str("\\n") }
+            else if b == 13u8 { out.push_str("\\r") }
+            else { out.push_str("\\t") }
+            run_start = i + 1usize
+        }
+        i += 1usize
+    }
+    if n > run_start {
+        out.push_str(s[run_start..n])
+    }
+    out.push_str("\"")
+}
+
 pub fn emit_asset_json(scene: AssetScene) -> String {
     let mut out = String.new()
-    out.push_str("{{\"schema\":\"slime.asset_scene.v1\",\"name\":\"")
-    out.push_str(scene.name.as_str())
-    out.push_str("\",\"units\":\"")
-    out.push_str(scene.units.as_str())
-    out.push_str("\",\"frame_count\":")
+    out.push_str("{{\"schema\":\"slime.asset_scene.v1\",\"name\":")
+    push_json_str(mut out, scene.name.as_str())
+    out.push_str(",\"units\":")
+    push_json_str(mut out, scene.units.as_str())
+    out.push_str(",\"frame_count\":")
     push_u32(mut out, scene.frame_count)
     out.push_str(",\"parts\":[")
     for p_idx in 0usize..scene.parts.len() {
         if p_idx > 0usize { out.push_str(",") }
-        out.push_str("{{\"id\":\"")
-        out.push_str(scene.parts[p_idx].id.as_str())
-        out.push_str("\",\"param_name\":\"")
-        out.push_str(scene.parts[p_idx].param_name.as_str())
-        out.push_str("\",\"indexed\":")
+        out.push_str("{{\"id\":")
+        push_json_str(mut out, scene.parts[p_idx].id.as_str())
+        out.push_str(",\"param_name\":")
+        push_json_str(mut out, scene.parts[p_idx].param_name.as_str())
+        out.push_str(",\"indexed\":")
         out.push_str(if scene.parts[p_idx].is_indexed { "true" } else { "false" })
         out.push_str(",\"material_slot\":")
         push_u32(mut out, scene.parts[p_idx].material_slot)
@@ -480,17 +506,17 @@ pub fn emit_asset_json(scene: AssetScene) -> String {
     out.push_str("],\"metrics\":[")
     for m_idx in 0usize..scene.metrics.len() {
         if m_idx > 0usize { out.push_str(",") }
-        out.push_str("{{\"name\":\"")
-        out.push_str(scene.metrics[m_idx].name.as_str())
-        out.push_str("\",\"part_id\":\"")
-        out.push_str(scene.metrics[m_idx].part_id.as_str())
-        out.push_str("\",\"value\":")
+        out.push_str("{{\"name\":")
+        push_json_str(mut out, scene.metrics[m_idx].name.as_str())
+        out.push_str(",\"part_id\":")
+        push_json_str(mut out, scene.metrics[m_idx].part_id.as_str())
+        out.push_str(",\"value\":")
         push_f64(mut out, scene.metrics[m_idx].value)
-        out.push_str(",\"units\":\"")
-        out.push_str(scene.metrics[m_idx].units.as_str())
-        out.push_str("\",\"param_name\":\"")
-        out.push_str(scene.metrics[m_idx].param_name.as_str())
-        out.push_str("\"}}")
+        out.push_str(",\"units\":")
+        push_json_str(mut out, scene.metrics[m_idx].units.as_str())
+        out.push_str(",\"param_name\":")
+        push_json_str(mut out, scene.metrics[m_idx].param_name.as_str())
+        out.push_str("}}")
     }
     out.push_str("]}}")
     out
@@ -514,7 +540,7 @@ test "cuboid winding volume positive and flipped face reduces volume" {
     add_cuboid_part(
         mut bad, "a", "size",
         vec3(0.0f32, 0.0f32, 0.0f32), vec3(10.0f32, 10.0f32, 10.0f32),
-        Transform3.identity(), 0u32, 0u32, 0,
+        Transform3.identity(), 0u32, 0u32, 2,
     )
     let bad_vol = signed_volume(bad.parts[0usize])
     assert bad_vol < vol
