@@ -3868,6 +3868,30 @@ std_mod = "str"
 
 [[builtins]]
 receivers = ["String", "str"]
+method = "to_ascii_lowercase"
+kind = "method"
+signature = "{R}.to_ascii_lowercase(self) -> String"
+params = []
+returns = "String"
+example = "assert \"AbC\".to_ascii_lowercase().as_str() == \"abc\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new String with ASCII uppercase letters converted to lowercase."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "to_ascii_uppercase"
+kind = "method"
+signature = "{R}.to_ascii_uppercase(self) -> String"
+params = []
+returns = "String"
+example = "assert \"aBc\".to_ascii_uppercase().as_str() == \"ABC\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new String with ASCII lowercase letters converted to uppercase."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
 method = "repeat"
 kind = "method"
 signature = "{R}.repeat(self, count: usize) -> String"
@@ -3892,16 +3916,62 @@ doc = "Appends the base-10 decimal digits of val."
 std_mod = "str"
 
 [[builtins]]
-receiver = "String"
+receivers = ["String", "str"]
 method = "from_utf8"
 kind = "static"
-signature = "String.from_utf8(bytes: [u8]) -> Result<String, str>"
+signature = "{R}.from_utf8(bytes: [u8]) -> Result<String, str>"
 params = ["Slice<U8>"]
 returns = "Result<String, Str>"
-example = "let mut b: Vec<u8> = Vec.new()\nb.push(104u8)\nb.push(105u8)\nassert String.from_utf8(b.as_slice()).unwrap().as_str() == \"hi\""
+example = "let mut b: Vec<u8> = Vec.new()\nb.push(104u8)\nb.push(105u8)\nassert str.from_utf8(b.as_slice()).unwrap().as_str() == \"hi\""
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Validates UTF-8 bytes and returns an owned String."
 std_mod = "str"
+
+[[builtins]]
+receiver = "String"
+method = "push"
+kind = "method"
+signature = "String.push(mut self, ch: char)"
+params = ["Char"]
+returns = "Unit"
+mutates = true
+example = "let mut s = String.new()\ns.push('A')\nassert s.as_str() == \"A\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Appends a single Unicode scalar character to self."
+
+[[builtins]]
+receiver = "u8"
+method = "to_char"
+kind = "method"
+signature = "u8.to_char(self) -> char"
+params = []
+returns = "Char"
+example = "assert 65u8.to_char() == 'A'"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts a byte (U+0000..=U+00FF) to its Unicode scalar char."
+
+[[builtins]]
+receivers = ["bool", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_string"
+kind = "method"
+signature = "{R}.to_string(self) -> String"
+params = []
+returns = "String"
+example = "assert 42usize.to_string().as_str() == \"42\"\nassert (-7i32).to_string().as_str() == \"-7\"\nassert true.to_string().as_str() == \"true\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Formats the scalar value as an owned String."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "to_string"
+kind = "method"
+signature = "{R}.to_string(self) -> String"
+params = []
+returns = "String"
+example = "assert (1.5f64).to_string().as_str() == \"1.50\"\nassert (2.5f32).to_string().as_str() == \"2.50\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Formats the floating-point value as an owned String using default 2-decimal formatting (matching format strings)."
 
 [[builtins]]
 receivers = ["String", "str"]

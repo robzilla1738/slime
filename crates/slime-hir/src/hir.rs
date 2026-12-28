@@ -1016,6 +1016,8 @@ pub struct HirFn {
     pub owner: Option<DefId>,
     /// Owning built-in type if defined inside a `std/` inherent `impl` block.
     pub builtin_owner: Option<BuiltinSym>,
+    /// True when defined inside an embedded `std/` module.
+    pub from_std: bool,
     /// Owning trait `DefId` if part of a trait or trait `impl`.
     pub trait_id: Option<DefId>,
     /// Optional function body (`None` for extern/trait signatures).

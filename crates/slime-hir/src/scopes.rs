@@ -2,7 +2,7 @@
 //! are queried after local bindings and type parameters, before builtins.
 
 use slime_diagnostics::{FileId, Span};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Bindings = BTreeMap<String, String>;
 
@@ -10,6 +10,7 @@ type Bindings = BTreeMap<String, String>;
 #[derive(Default, Clone, Debug)]
 pub struct ModuleScopes {
     files: HashMap<FileId, Vec<(Span, Bindings)>>,
+    std_files: BTreeSet<FileId>,
 }
 
 impl ModuleScopes {
@@ -19,6 +20,15 @@ impl ModuleScopes {
             .entry(span.file)
             .or_default()
             .push((span, bindings));
+    }
+
+    /// Mark a registered file as belonging to the embedded standard library.
+    pub fn mark_std_file(&mut self, file: FileId) {
+        self.std_files.insert(file);
+    }
+
+    pub(crate) fn is_std_file(&self, file: FileId) -> bool {
+        self.std_files.contains(&file)
     }
 
     pub(crate) fn has_file(&self, file: FileId) -> bool {
@@ -32,7 +42,10 @@ impl ModuleScopes {
     /// Keep the lexical boundaries even when a nested module has no matching
     /// bindings. Otherwise lookup would expose an enclosing module's names.
     pub(crate) fn unqualified(&self, keep: impl Fn(&str) -> bool) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            std_files: self.std_files.clone(),
+            ..Self::default()
+        };
         for (span, names) in self.files.values().flatten() {
             let bindings = names.iter()
                 .filter(|(name, symbol)| !name.contains('.') && keep(symbol))

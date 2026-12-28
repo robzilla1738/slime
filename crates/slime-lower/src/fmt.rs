@@ -725,6 +725,39 @@ impl MirLowerCtx<'_> {
         Operand::Move(Place::local(buf_local))
     }
 
+    pub(super) fn lower_display_value(
+        &mut self,
+        bc: &mut BodyCtx,
+        val: Operand,
+        mir_ty: Type,
+        ty: &Ty,
+        span: MirSpan,
+    ) -> Operand {
+        let tmp = bc.new_temp(mir_ty, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(val),
+            span,
+        });
+        let ids = self.buffer_type(&Ty::String);
+        let buf_local = bc.new_temp(Type::Table(ids.0), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(buf_local),
+            rvalue: Rvalue::TableNew {
+                table_id: ids.1,
+                capacity: Operand::Const(ConstValue::U32(16)),
+            },
+            span,
+        });
+        let mut sink = ByteSink::Owned {
+            table: Place::local(buf_local),
+            table_id: ids.1,
+            span,
+        };
+        self.emit_fmt_place(bc, &Place::local(tmp), ty, FmtSpec::parse(None), &mut sink, span, 0);
+        Operand::Move(Place::local(buf_local))
+    }
+
     fn resolve_fmt_ty(&self, expr: &HirExpr) -> Ty {
         let raw_ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Error);
         match slime_check::ty::subst_ty(&raw_ty, &self.type_args) {

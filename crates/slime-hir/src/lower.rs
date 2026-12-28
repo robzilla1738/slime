@@ -2432,6 +2432,7 @@ impl<'a> LowerCtx<'a> {
             needs,
             owner,
             builtin_owner,
+            from_std: self.is_std_source || self.names.is_std_file(span.file),
             trait_id,
             body,
             span,

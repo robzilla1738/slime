@@ -5949,7 +5949,7 @@ impl<'a> Checker<'a> {
                 && self
                     .current_fn_id
                     .and_then(|id| self.hir.fns.get(&id))
-                    .is_some_and(|f| f.builtin_owner.is_some())
+                    .is_some_and(|f| f.builtin_owner.is_some() || f.from_std)
             {
                 return resolved;
             }
