@@ -80,8 +80,15 @@ fn slime_fix_plan_apply_edition_and_json_work_end_to_end() {
         fixed_text
     );
 
-    // 2. --edition 0.5 escapes literal braces cleanly and idempotently.
-    let ed = dir.join("ed.slime");
+    // 2. --edition 0.5 escapes literal braces cleanly and idempotently on an edition 0.4 package file.
+    let ed_pkg = dir.join("ed_pkg");
+    fs::create_dir_all(&ed_pkg).expect("create edition pkg dir");
+    fs::write(
+        ed_pkg.join("slime.toml"),
+        "[package]\nname = \"ed_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\nentry = \"ed.slime\"\n",
+    )
+    .expect("write edition manifest");
+    let ed = ed_pkg.join("ed.slime");
     let ed_str = ed.to_str().expect("utf8 path");
     fs::write(&ed, "fn s() -> str { \"set {1, 2}\" }\n").expect("write edition file");
     let ed_out = Command::new(slime_bin())
@@ -90,7 +97,8 @@ fn slime_fix_plan_apply_edition_and_json_work_end_to_end() {
         .expect("run slime fix --edition 0.5");
     assert!(
         ed_out.status.success(),
-        "edition failed: {}",
+        "edition failed: {} {}",
+        String::from_utf8_lossy(&ed_out.stdout),
         String::from_utf8_lossy(&ed_out.stderr)
     );
     assert_eq!(
