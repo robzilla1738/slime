@@ -103,7 +103,7 @@ fn every_builtin_example_runs_on_every_claimed_target() {
     for backend in ["vm", "jit", "native"] {
         let applicable: Vec<&BuiltinEntry> = ALL_BUILTINS
             .iter()
-            .filter(|e| !e.example.is_empty() && e.targets.contains(&backend))
+            .filter(|e| e.op_id == 0 && !e.example.is_empty() && e.targets.contains(&backend))
             .collect();
         let batch_src = build_batch(&applicable, backend);
         let batch_path = dir.join(format!("batch_{backend}.slime"));
@@ -137,7 +137,7 @@ fn every_builtin_example_runs_on_every_claimed_target() {
     // 2. Verify every full-module example (structs, tables, columns, caps, handles, GPU stubs).
     let mut checked_modules = BTreeSet::new();
     let mut mod_failures = Vec::new();
-    for entry in ALL_BUILTINS.iter().filter(|e| !e.example.is_empty() && is_module_example(e.example)) {
+    for entry in ALL_BUILTINS.iter().filter(|e| e.op_id == 0 && !e.example.is_empty() && is_module_example(e.example)) {
         if !checked_modules.insert((entry.receiver, entry.method, entry.kind.as_str())) {
             continue;
         }

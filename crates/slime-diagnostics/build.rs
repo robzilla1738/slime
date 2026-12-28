@@ -355,6 +355,15 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
         if !seen_keys.insert(key.clone()) {
             panic!("duplicate op entry in contracts/v007_ops.toml: {key:?}");
         }
+        let mut example = String::new();
+        if let Some(pos_path) = op.get("positive_example").and_then(Value::as_str) {
+            let full = std::path::PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(pos_path);
+            if let Ok(content) = fs::read_to_string(&full) {
+                example = content.trim().to_owned();
+            }
+        }
         rows.push(BuiltinRow {
             receiver: owner,
             method,
@@ -368,7 +377,7 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
             mutates,
             consumes,
             cap,
-            example: String::new(),
+            example,
             targets,
             doc: String::new(),
             op_id,

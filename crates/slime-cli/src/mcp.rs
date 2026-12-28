@@ -47,7 +47,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slime_context",
-        description: "Return token-budgeted context. Set compile_target for exact API facts, authored docs and a source test.",
+        description: "Return token-budgeted context for a built-in (Map, Vec.push, Fs.read_bytes, .split) or project symbol/file:line. Set compile_target for exact API facts.",
         schema_json: r#"{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"},"tokens":{"type":"integer"},"compile_target":{"type":"string","enum":["native","web"]}},"required":["target"]}"#,
         handler: tool_context,
     },

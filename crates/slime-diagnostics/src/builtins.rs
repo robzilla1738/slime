@@ -131,16 +131,17 @@ pub fn query_builtins(query: &str) -> Vec<&'static BuiltinEntry> {
     if let Some(method) = q.strip_prefix('.') {
         return ALL_BUILTINS
             .iter()
-            .filter(|e| e.method == method && e.kind != BuiltinKind::Free)
+            .filter(|e| e.method == method && !matches!(e.kind, BuiltinKind::Free | BuiltinKind::Ctor))
             .collect();
     }
     if let Some((owner, method)) = q.split_once('.') {
         let base_owner = owner.split('<').next().unwrap_or(owner).trim();
+        let method = method.trim();
         return ALL_BUILTINS
             .iter()
             .filter(|e| {
-                (e.receiver == base_owner || e.cap == base_owner && e.kind == BuiltinKind::Cap)
-                    && e.method == method.trim()
+                (e.receiver == base_owner || (e.cap == base_owner && e.kind == BuiltinKind::Cap))
+                    && e.method == method
             })
             .collect();
     }
@@ -151,5 +152,103 @@ pub fn query_builtins(query: &str) -> Vec<&'static BuiltinEntry> {
     if !exact_owner.is_empty() {
         return exact_owner;
     }
+    let exact_free: Vec<&'static BuiltinEntry> = ALL_BUILTINS
+        .iter()
+        .filter(|e| matches!(e.kind, BuiltinKind::Free | BuiltinKind::Ctor) && e.method == q)
+        .collect();
+    if !exact_free.is_empty() {
+        return exact_free;
+    }
     ALL_BUILTINS.iter().filter(|e| e.method == q).collect()
+}
+
+/// Returns the CLI grant flag required for capability `cap`, or `"none"` if pure/ambient.
+pub fn cap_grant_hint(cap: &str) -> &'static str {
+    match cap {
+        "Fs" => "--grant-fs <DIR>",
+        "Net" => "--grant-net listen:<ADDR:PORT>|connect:<HOST:PORT>",
+        "Db" => "--grant-db <PATH|:memory:>",
+        "Tls" => "--grant-net (plus TLS cert/key paths)",
+        _ => "none",
+    }
+}
+
+/// Returns up to `limit` valid related built-in names (siblings on the same receiver,
+/// or closest names by edit distance when `matched` is empty).
+pub fn close_relatives(query: &str, matched: &[&BuiltinEntry], limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if limit == 0 {
+        return out;
+    }
+    if !matched.is_empty() {
+        let q = query.trim();
+        let is_exact_type = !q.contains('.') && matched.iter().all(|e| e.receiver == q);
+        if is_exact_type {
+            let related: &[&str] = match q {
+                "Map" => &["Set", "Vec", "MapEntry"],
+                "Set" => &["Map", "Vec"],
+                "Vec" => &["Slice", "Array", "Iter", "Set"],
+                "String" => &["str", "StrSpan", "Vec"],
+                "str" => &["String", "StrSpan", "Slice"],
+                "Option" => &["Result"],
+                "Result" => &["Option"],
+                "table" => &["columns", "Vec"],
+                "columns" => &["table", "Slice"],
+                "Iter" => &["Range", "Vec"],
+                "Range" => &["Iter"],
+                _ => &[],
+            };
+            for r in related {
+                if out.len() >= limit {
+                    break;
+                }
+                if ALL_BUILTINS.iter().any(|e| e.receiver == *r) {
+                    out.push((*r).to_owned());
+                }
+            }
+            return out;
+        }
+        let first = matched[0];
+        let mut seen = std::collections::BTreeSet::new();
+        for m in matched {
+            seen.insert((m.receiver, m.method));
+        }
+        for e in ALL_BUILTINS {
+            if out.len() >= limit {
+                break;
+            }
+            if e.receiver == first.receiver && !seen.contains(&(e.receiver, e.method)) {
+                seen.insert((e.receiver, e.method));
+                let name = if matches!(e.kind, BuiltinKind::Free | BuiltinKind::Ctor) {
+                    e.method.to_owned()
+                } else {
+                    format!("{}.{}", e.receiver, e.method)
+                };
+                out.push(name);
+            }
+        }
+        return out;
+    }
+
+    let needle = query.trim().trim_start_matches('.');
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for e in ALL_BUILTINS {
+        let label = if matches!(e.kind, BuiltinKind::Free | BuiltinKind::Ctor) {
+            e.method.to_owned()
+        } else {
+            format!("{}.{}", e.receiver, e.method)
+        };
+        if !seen.insert(label.clone()) {
+            continue;
+        }
+        let d_full = crate::fix::levenshtein(needle, &label);
+        let d_method = crate::fix::levenshtein(needle, e.method);
+        let d = d_full.min(d_method);
+        if d <= 3 {
+            scored.push((d, label));
+        }
+    }
+    scored.sort();
+    scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
