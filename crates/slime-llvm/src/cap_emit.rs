@@ -134,6 +134,39 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Tls", "tlsstream_version") => "slime_cap_tls_tlsstream_version",
         ("Tls", "tlsstream_alpn") => "slime_cap_tls_tlsstream_alpn",
         ("Tls", "tlsstream_close") => "slime_cap_tls_tlsstream_close",
+
+        ("Desktop", "open") => "slime_cap_desktop_open",
+        ("Desktop", "desktopwindow_close") => "slime_cap_desktop_close",
+        ("Desktop", "desktopwindow_next_event") => "slime_cap_desktop_next_event",
+        ("Desktop", "desktopwindow_event_u32") => "slime_cap_desktop_event_u32",
+        ("Desktop", "desktopwindow_event_f32") => "slime_cap_desktop_event_f32",
+        ("Desktop", "desktopwindow_event_text") => "slime_cap_desktop_event_text",
+        ("Desktop", "desktopwindow_get_size") => "slime_cap_desktop_get_size",
+        ("Desktop", "desktopwindow_begin_frame") => "slime_cap_desktop_begin_frame",
+        ("Desktop", "desktopwindow_end_frame") => "slime_cap_desktop_end_frame",
+        ("Desktop", "desktopwindow_clipboard_get") => "slime_cap_desktop_clipboard_get",
+        ("Desktop", "desktopwindow_clipboard_set") => "slime_cap_desktop_clipboard_set",
+        ("Desktop", "desktopwindow_open_file_dialog") => "slime_cap_desktop_open_file_dialog",
+        ("Desktop", "desktopwindow_save_file_dialog") => "slime_cap_desktop_save_file_dialog",
+        ("Desktop", "pickedfile_read") => "slime_cap_desktop_file_read",
+        ("Desktop", "pickedfile_write") => "slime_cap_desktop_file_write",
+        ("Desktop", "pickedfile_close") => "slime_cap_desktop_file_close",
+        ("Desktop", "desktopwindow_clear_color") => "slime_cap_desktop_clear",
+        ("Desktop", "desktopwindow_fill_rect") => "slime_cap_desktop_fill_rect",
+        ("Desktop", "desktopwindow_stroke_rect") => "slime_cap_desktop_stroke_rect",
+        ("Desktop", "desktopwindow_draw_line") => "slime_cap_desktop_draw_line",
+        ("Desktop", "desktopwindow_fill_circle") => "slime_cap_desktop_fill_circle",
+        ("Desktop", "desktopwindow_push_clip") => "slime_cap_desktop_push_clip",
+        ("Desktop", "desktopwindow_pop_clip") => "slime_cap_desktop_pop_clip",
+        ("Desktop", "desktopwindow_draw_text") => "slime_cap_desktop_draw_text",
+        ("Desktop", "desktopwindow_text_input_start") => "slime_cap_desktop_text_input_start",
+        ("Desktop", "desktopwindow_text_input_stop") => "slime_cap_desktop_text_input_stop",
+        ("Desktop", "desktopwindow_a11y_begin") => "slime_cap_desktop_a11y_begin",
+        ("Desktop", "desktopwindow_a11y_push") => "slime_cap_desktop_a11y_push",
+        ("Desktop", "desktopwindow_a11y_commit") => "slime_cap_desktop_a11y_commit",
+        ("Desktop", "desktopwindow_menu_begin") => "slime_cap_desktop_menu_begin",
+        ("Desktop", "desktopwindow_menu_push") => "slime_cap_desktop_menu_push",
+        ("Desktop", "desktopwindow_menu_commit") => "slime_cap_desktop_menu_commit",
         _ => return None,
     })
 }
@@ -178,6 +211,11 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                             | "slime_cap_ws_encode_frame"
                             | "slime_cap_ws_wssession_close_frame" => {
                                 syms.insert("slime_cap_ws_free_buf");
+                            }
+                            "slime_cap_desktop_event_text"
+                            | "slime_cap_desktop_clipboard_get"
+                            | "slime_cap_desktop_file_read" => {
+                                syms.insert("slime_cap_desktop_free_buf");
                             }
                             _ => {}
                         }
@@ -263,7 +301,8 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_db_free_buf"
             | "slime_cap_process_free_buf"
             | "slime_cap_http_free_buf"
-            | "slime_cap_ws_free_buf" => {
+            | "slime_cap_ws_free_buf"
+            | "slime_cap_desktop_free_buf" => {
                 format!("declare void @{sym}(ptr) nounwind")
             }
             "slime_cap_db_dbconn_last_error_detail" => {
@@ -357,6 +396,62 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_tls_tlsstream_set_timeout" => {
                 format!("declare i32 @{sym}(i64, i32, i32) nounwind")
+            }
+
+            "slime_cap_desktop_open" => format!("declare i32 @{sym}(ptr, i64, i32, i32, ptr) nounwind"),
+            "slime_cap_desktop_close"
+            | "slime_cap_desktop_end_frame"
+            | "slime_cap_desktop_file_close"
+            | "slime_cap_desktop_pop_clip"
+            | "slime_cap_desktop_text_input_stop"
+            | "slime_cap_desktop_menu_commit" => format!("declare i32 @{sym}(i64) nounwind"),
+            "slime_cap_desktop_next_event" => format!("declare i32 @{sym}(i64, i32, ptr) nounwind"),
+            "slime_cap_desktop_event_u32" => format!("declare i32 @{sym}(i64, i32) nounwind"),
+            "slime_cap_desktop_event_f32" => format!("declare float @{sym}(i64, i32) nounwind"),
+            "slime_cap_desktop_event_text" | "slime_cap_desktop_clipboard_get" => {
+                format!("declare i32 @{sym}(i64, ptr, ptr) nounwind")
+            }
+            "slime_cap_desktop_get_size" | "slime_cap_desktop_begin_frame" => {
+                format!("declare i32 @{sym}(i64, ptr) nounwind")
+            }
+            "slime_cap_desktop_clipboard_set" => format!("declare i32 @{sym}(i64, ptr, i64) nounwind"),
+            "slime_cap_desktop_open_file_dialog" | "slime_cap_desktop_save_file_dialog" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_desktop_file_read" => {
+                format!("declare i32 @{sym}(i64, i64, i64, ptr, ptr) nounwind")
+            }
+            "slime_cap_desktop_file_write" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_desktop_clear" => format!("declare i32 @{sym}(i64, i32) nounwind"),
+            "slime_cap_desktop_fill_rect" => {
+                format!("declare i32 @{sym}(i64, float, float, float, float, float, i32) nounwind")
+            }
+            "slime_cap_desktop_stroke_rect" => {
+                format!("declare i32 @{sym}(i64, float, float, float, float, float, float, i32) nounwind")
+            }
+            "slime_cap_desktop_draw_line" => {
+                format!("declare i32 @{sym}(i64, float, float, float, float, float, i32) nounwind")
+            }
+            "slime_cap_desktop_fill_circle" => {
+                format!("declare i32 @{sym}(i64, float, float, float, i32) nounwind")
+            }
+            "slime_cap_desktop_push_clip" | "slime_cap_desktop_text_input_start" => {
+                format!("declare i32 @{sym}(i64, float, float, float, float) nounwind")
+            }
+            "slime_cap_desktop_draw_text" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, float, float, float, i32, i32) nounwind")
+            }
+            "slime_cap_desktop_a11y_begin" | "slime_cap_desktop_menu_begin" => {
+                format!("declare void @{sym}(i64) nounwind")
+            }
+            "slime_cap_desktop_a11y_push" => {
+                format!("declare void @{sym}(i64, i64, i64, i32, i32, ptr, i64, ptr, i64, float, float, float, float, i32, i32) nounwind")
+            }
+            "slime_cap_desktop_a11y_commit" => format!("declare i32 @{sym}(i64, i64) nounwind"),
+            "slime_cap_desktop_menu_push" => {
+                format!("declare void @{sym}(i64, i64, i64, ptr, i64, ptr, i64, i32) nounwind")
             }
             _ => continue,
         };
@@ -1687,6 +1782,274 @@ impl<'a> FnEmitter<'a> {
                 if let Some(d) = dst {
                     self.cap_store_result_unit(d, &rc)?;
                 }
+            }
+
+            ("Desktop", "open") => {
+                let (tp, tl) = self.cap_slice_parts(&args[0])?;
+                let (w, _) = self.eval_operand(&args[1])?;
+                let (h, _) = self.eval_operand(&args[2])?;
+                let out_w = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {tp}, i64 {tl}, i32 {w}, i32 {h}, ptr {out_w})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_w, "i64")?;
+                }
+            }
+            ("Desktop", "desktopwindow_close" | "desktopwindow_end_frame" | "pickedfile_close" | "desktopwindow_pop_clip" | "desktopwindow_text_input_stop" | "desktopwindow_menu_commit") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_next_event") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (tm, _) = self.eval_operand(&args[1])?;
+                let out_k = self.cap_alloc_slot("i32");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {tm}, ptr {out_k})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_k, "i32")?;
+                }
+            }
+            ("Desktop", "desktopwindow_event_u32") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (fld, _) = self.eval_operand(&args[1])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h}, i32 {fld})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Desktop", "desktopwindow_event_f32") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (fld, _) = self.eval_operand(&args[1])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call float @{sym}(i64 {h}, i32 {fld})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Desktop", "desktopwindow_event_text") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    let dty = self.place_ty_for_cap(d)?;
+                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
+                }
+                let bp = self.next_tmp();
+                let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                let _ = writeln!(self.out, "  call void @slime_cap_desktop_free_buf(ptr {bp})");
+            }
+            ("Desktop", "desktopwindow_get_size" | "desktopwindow_begin_frame") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let out_v = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {out_v})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_v, "i64")?;
+                }
+            }
+            ("Desktop", "desktopwindow_clipboard_get") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_desktop_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_desktop_free_buf(ptr {bp})");
+                }
+            }
+            ("Desktop", "desktopwindow_clipboard_set") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (tp, tl) = self.cap_slice_parts(&args[1])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {tp}, i64 {tl})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_open_file_dialog" | "desktopwindow_save_file_dialog") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (np, nl) = self.cap_slice_parts(&args[1])?;
+                let (fp, fl) = self.cap_slice_parts(&args[2])?;
+                let out_f = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {np}, i64 {nl}, ptr {fp}, i64 {fl}, ptr {out_f})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_f, "i64")?;
+                }
+            }
+            ("Desktop", "pickedfile_read") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (off, _) = self.eval_operand(&args[1])?;
+                let (lim, _) = self.eval_operand(&args[2])?;
+                let out_p = self.cap_alloc_slot("ptr");
+                let out_l = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store ptr null, ptr {out_p}");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_l}");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i64 {off}, i64 {lim}, ptr {out_p}, ptr {out_l})");
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &out_p, &out_l, "slime_cap_desktop_free_buf")?;
+                } else {
+                    let bp = self.next_tmp();
+                    let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_desktop_free_buf(ptr {bp})");
+                }
+            }
+            ("Desktop", "pickedfile_write") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (bp, bl) = self.cap_slice_parts(&args[1])?;
+                let out_w = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {bp}, i64 {bl}, ptr {out_w})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_w, "i64")?;
+                }
+            }
+            ("Desktop", "desktopwindow_clear_color") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (c, _) = self.eval_operand(&args[1])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {c})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_fill_rect") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (x, _) = self.eval_operand(&args[1])?;
+                let (y, _) = self.eval_operand(&args[2])?;
+                let (w, _) = self.eval_operand(&args[3])?;
+                let (ht, _) = self.eval_operand(&args[4])?;
+                let (rad, _) = self.eval_operand(&args[5])?;
+                let (c, _) = self.eval_operand(&args[6])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, float {x}, float {y}, float {w}, float {ht}, float {rad}, i32 {c})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_stroke_rect") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (x, _) = self.eval_operand(&args[1])?;
+                let (y, _) = self.eval_operand(&args[2])?;
+                let (w, _) = self.eval_operand(&args[3])?;
+                let (ht, _) = self.eval_operand(&args[4])?;
+                let (th, _) = self.eval_operand(&args[5])?;
+                let (rad, _) = self.eval_operand(&args[6])?;
+                let (c, _) = self.eval_operand(&args[7])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, float {x}, float {y}, float {w}, float {ht}, float {th}, float {rad}, i32 {c})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_draw_line") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (x0, _) = self.eval_operand(&args[1])?;
+                let (y0, _) = self.eval_operand(&args[2])?;
+                let (x1, _) = self.eval_operand(&args[3])?;
+                let (y1, _) = self.eval_operand(&args[4])?;
+                let (th, _) = self.eval_operand(&args[5])?;
+                let (c, _) = self.eval_operand(&args[6])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, float {x0}, float {y0}, float {x1}, float {y1}, float {th}, i32 {c})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_fill_circle") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (cx, _) = self.eval_operand(&args[1])?;
+                let (cy, _) = self.eval_operand(&args[2])?;
+                let (rad, _) = self.eval_operand(&args[3])?;
+                let (c, _) = self.eval_operand(&args[4])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, float {cx}, float {cy}, float {rad}, i32 {c})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_push_clip" | "desktopwindow_text_input_start") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (x, _) = self.eval_operand(&args[1])?;
+                let (y, _) = self.eval_operand(&args[2])?;
+                let (w, _) = self.eval_operand(&args[3])?;
+                let (ht, _) = self.eval_operand(&args[4])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, float {x}, float {y}, float {w}, float {ht})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_draw_text") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (tp, tl) = self.cap_slice_parts(&args[1])?;
+                let (x, _) = self.eval_operand(&args[2])?;
+                let (y, _) = self.eval_operand(&args[3])?;
+                let (px, _) = self.eval_operand(&args[4])?;
+                let (c, _) = self.eval_operand(&args[5])?;
+                let (fl, _) = self.eval_operand(&args[6])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {tp}, i64 {tl}, float {x}, float {y}, float {px}, i32 {c}, i32 {fl})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_a11y_begin" | "desktopwindow_menu_begin") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let _ = writeln!(self.out, "  call void @{sym}(i64 {h})");
+            }
+            ("Desktop", "desktopwindow_a11y_push") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (id, _) = self.eval_operand(&args[1])?;
+                let (pid, _) = self.eval_operand(&args[2])?;
+                let (role, _) = self.eval_operand(&args[3])?;
+                let (fl, _) = self.eval_operand(&args[4])?;
+                let (np, nl) = self.cap_slice_parts(&args[5])?;
+                let (vp, vl) = self.cap_slice_parts(&args[6])?;
+                let (x, _) = self.eval_operand(&args[7])?;
+                let (y, _) = self.eval_operand(&args[8])?;
+                let (w, _) = self.eval_operand(&args[9])?;
+                let (ht, _) = self.eval_operand(&args[10])?;
+                let (ss, _) = self.eval_operand(&args[11])?;
+                let (se, _) = self.eval_operand(&args[12])?;
+                let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, i64 {id}, i64 {pid}, i32 {role}, i32 {fl}, ptr {np}, i64 {nl}, ptr {vp}, i64 {vl}, float {x}, float {y}, float {w}, float {ht}, i32 {ss}, i32 {se})");
+            }
+            ("Desktop", "desktopwindow_a11y_commit") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (fid, _) = self.eval_operand(&args[1])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i64 {fid})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_menu_push") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (id, _) = self.eval_operand(&args[1])?;
+                let (pid, _) = self.eval_operand(&args[2])?;
+                let (lp, ll) = self.cap_slice_parts(&args[3])?;
+                let (sp, sl) = self.cap_slice_parts(&args[4])?;
+                let (fl, _) = self.eval_operand(&args[5])?;
+                let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, i64 {id}, i64 {pid}, ptr {lp}, i64 {ll}, ptr {sp}, i64 {sl}, i32 {fl})");
             }
             _ => {
                 let _ = TrapCode::MissingCapability;

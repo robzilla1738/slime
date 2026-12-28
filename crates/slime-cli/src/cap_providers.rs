@@ -88,8 +88,192 @@ pub(crate) struct MemoryCaps {
     args: MemArgs,
     console: CaptureConsole,
     db: DbRpcClient,
+    desktop: HeadlessDesktop,
     trace: Vec<RecordedCapCall>,
     io_log: Option<Vec<String>>,
+}
+
+/// Minimal deterministic virtual-screen `Desktop` state for VM & Cranelift JIT.
+#[derive(Default)]
+struct HeadlessDesktop {
+    allowed: bool,
+    next_win: u64,
+    windows: std::collections::BTreeMap<u64, (u32, u32, String)>,
+    next_file: u64,
+    files: std::collections::BTreeMap<u64, (bool, Vec<u8>)>,
+    a11y_nodes: Vec<(u64, String)>,
+    menu_items: Vec<(u64, String)>,
+}
+
+impl HeadlessDesktop {
+    fn new(allowed: bool) -> Self {
+        Self { allowed, next_win: 1, next_file: 1, ..Self::default() }
+    }
+
+    fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        if !self.allowed {
+            return match method {
+                "desktopwindow_event_u32" => Ok(Value::U32(0)),
+                "desktopwindow_event_f32" => Ok(Value::F32(0.0)),
+                "desktopwindow_event_text" => Ok(bytes_to_val(b"")),
+                "desktopwindow_a11y_begin"
+                | "desktopwindow_a11y_push"
+                | "desktopwindow_menu_begin"
+                | "desktopwindow_menu_push" => Ok(Value::Unit),
+                _ => Ok(res_err(IoErrorKind::PermissionDenied)),
+            };
+        }
+        match method {
+            "open" => {
+                let w = val_to_u64(args.get(1))? as u32;
+                let h = val_to_u64(args.get(2))? as u32;
+                if w == 0 || h == 0 || w > 16384 || h > 16384 {
+                    return Ok(res_err(IoErrorKind::InvalidInput));
+                }
+                let id = self.next_win;
+                self.next_win += 1;
+                self.windows.insert(id, (w, h, String::new()));
+                Ok(res_ok(Value::U64(id)))
+            }
+            "desktopwindow_close" => {
+                let id = val_to_u64(args.first())?;
+                if self.windows.remove(&id).is_some() {
+                    Ok(res_ok(Value::Unit))
+                } else {
+                    Ok(res_err(IoErrorKind::StaleHandle))
+                }
+            }
+            "desktopwindow_next_event" => {
+                let id = val_to_u64(args.first())?;
+                if !self.windows.contains_key(&id) {
+                    return Ok(res_err(IoErrorKind::StaleHandle));
+                }
+                // Headless VM/JIT returns `EV_NONE` (0) cleanly without blocking.
+                Ok(res_ok(Value::U32(0)))
+            }
+            "desktopwindow_event_u32" => Ok(Value::U32(0)),
+            "desktopwindow_event_f32" => Ok(Value::F32(0.0)),
+            "desktopwindow_event_text" => Ok(bytes_to_val(b"")),
+            "desktopwindow_get_size" => {
+                let id = val_to_u64(args.first())?;
+                match self.windows.get(&id) {
+                    Some((w, h, _)) => Ok(res_ok(Value::U64((u64::from(*w) << 32) | u64::from(*h)))),
+                    None => Ok(res_err(IoErrorKind::StaleHandle)),
+                }
+            }
+            "desktopwindow_begin_frame" => Ok(res_ok(Value::U64(16_666_667))),
+            "desktopwindow_clipboard_get" => {
+                let id = val_to_u64(args.first())?;
+                match self.windows.get(&id) {
+                    Some((_, _, clip)) => Ok(res_ok(bytes_to_val(clip.as_bytes()))),
+                    None => Ok(res_err(IoErrorKind::StaleHandle)),
+                }
+            }
+            "desktopwindow_clipboard_set" => {
+                let id = val_to_u64(args.first())?;
+                let txt = val_to_string(args.get(1))?;
+                match self.windows.get_mut(&id) {
+                    Some((_, _, clip)) => {
+                        *clip = txt;
+                        Ok(res_ok(Value::Unit))
+                    }
+                    None => Ok(res_err(IoErrorKind::StaleHandle)),
+                }
+            }
+            "desktopwindow_open_file_dialog" | "desktopwindow_save_file_dialog" => {
+                let id = val_to_u64(args.first())?;
+                if !self.windows.contains_key(&id) {
+                    return Ok(res_err(IoErrorKind::StaleHandle));
+                }
+                let fh = self.next_file;
+                self.next_file += 1;
+                let is_save = method == "desktopwindow_save_file_dialog";
+                self.files.insert(fh, (is_save, Vec::new()));
+                Ok(res_ok(Value::U64(fh)))
+            }
+            "pickedfile_read" => {
+                let fh = val_to_u64(args.first())?;
+                let off = val_to_u64(args.get(1))? as usize;
+                let lim = val_to_u64(args.get(2))? as usize;
+                match self.files.get(&fh) {
+                    Some((true, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some((false, buf)) => {
+                        let slice = if off >= buf.len() {
+                            &[][..]
+                        } else {
+                            let end = buf.len().min(off.saturating_add(lim));
+                            &buf[off..end]
+                        };
+                        Ok(res_ok(bytes_to_val(slice)))
+                    }
+                    None => Ok(res_err(IoErrorKind::StaleHandle)),
+                }
+            }
+            "pickedfile_write" => {
+                let fh = val_to_u64(args.first())?;
+                let data = val_to_bytes(args.get(1))?;
+                match self.files.get_mut(&fh) {
+                    Some((false, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some((true, buf)) => {
+                        let n = data.len();
+                        buf.clear();
+                        buf.extend_from_slice(&data);
+                        Ok(res_ok(Value::U64(n as u64)))
+                    }
+                    None => Ok(res_err(IoErrorKind::StaleHandle)),
+                }
+            }
+            "pickedfile_close" => {
+                let fh = val_to_u64(args.first())?;
+                if self.files.remove(&fh).is_some() {
+                    Ok(res_ok(Value::Unit))
+                } else {
+                    Ok(res_err(IoErrorKind::StaleHandle))
+                }
+            }
+            "desktopwindow_a11y_begin" => {
+                self.a11y_nodes.clear();
+                Ok(Value::Unit)
+            }
+            "desktopwindow_a11y_push" => {
+                let id = val_to_u64(args.get(1))?;
+                let name = val_to_string(args.get(5))?;
+                self.a11y_nodes.push((id, name));
+                Ok(Value::Unit)
+            }
+            "desktopwindow_menu_begin" => {
+                self.menu_items.clear();
+                Ok(Value::Unit)
+            }
+            "desktopwindow_menu_push" => {
+                let id = val_to_u64(args.get(1))?;
+                let label = val_to_string(args.get(3))?;
+                self.menu_items.push((id, label));
+                Ok(Value::Unit)
+            }
+            "desktopwindow_end_frame"
+            | "desktopwindow_clear_color"
+            | "desktopwindow_fill_rect"
+            | "desktopwindow_stroke_rect"
+            | "desktopwindow_draw_line"
+            | "desktopwindow_fill_circle"
+            | "desktopwindow_push_clip"
+            | "desktopwindow_pop_clip"
+            | "desktopwindow_draw_text"
+            | "desktopwindow_text_input_start"
+            | "desktopwindow_text_input_stop"
+            | "desktopwindow_a11y_commit"
+            | "desktopwindow_menu_commit" => {
+                let id = val_to_u64(args.first())?;
+                if self.windows.contains_key(&id) {
+                    Ok(res_ok(Value::Unit))
+                } else {
+                    Ok(res_err(IoErrorKind::StaleHandle))
+                }
+            }
+            _ => Err(TrapCode::MissingCapability),
+        }
+    }
 }
 
 /// Offline recorded provider state (zero live I/O).
@@ -108,6 +292,7 @@ pub(crate) struct OsProviders {
     env: OsEnv,
     args: OsArgs,
     db: DbRpcClient,
+    desktop: HeadlessDesktop,
     // Keep the actual provider that refused the operation. Fs and Net share
     // an IoError code, and the return value alone cannot distinguish them.
     denied: std::collections::BTreeSet<(u32, &'static str)>,
@@ -145,6 +330,7 @@ impl HostCapabilities {
                 env: OsEnv,
                 args: OsArgs,
                 db: DbRpcClient::denied(),
+                desktop: HeadlessDesktop::new(false),
                 denied: Default::default(),
             }),
             trace: Vec::new(),
@@ -169,6 +355,8 @@ impl HostCapabilities {
                     Some(g) => DbRpcClient::with_grant(g.clone()),
                     None => DbRpcClient::denied(),
                 };
+                let desktop_ok = std::env::var_os("SLIME_DESKTOP_HEADLESS")
+                    .is_some_and(|v| !v.is_empty() && v != "0");
                 Ok(Self::RealOs {
                     providers: Box::new(OsProviders {
                         fs,
@@ -178,6 +366,7 @@ impl HostCapabilities {
                         env: OsEnv,
                         args: OsArgs,
                         db,
+                        desktop: HeadlessDesktop::new(desktop_ok),
                         denied: Default::default(),
                     }),
                     trace: Vec::new(),
@@ -212,6 +401,7 @@ impl HostCapabilities {
                     args: MemArgs::new(Vec::new()),
                     console: CaptureConsole::new(),
                     db,
+                    desktop: HeadlessDesktop::new(true),
                     trace: Vec::new(),
                     io_log,
                 })))
@@ -263,6 +453,7 @@ impl HostCapabilities {
             args: MemArgs::new(Vec::new()),
             console: CaptureConsole::new(),
             db: DbRpcClient::with_grant(":memory:".to_owned()),
+            desktop: HeadlessDesktop::new(true),
             trace: Vec::new(),
             io_log: None,
         }))
@@ -358,9 +549,10 @@ impl CapabilityProvider for HostCapabilities {
                 },
             },
             Self::RealOs { providers, io_log, .. } => {
-                let OsProviders { fs, net, clock, rng, env, args: os_args, db, .. } = providers.as_mut();
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db, desktop, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
+                    "Desktop" => desktop.call(method, args),
                     "Net" if method == "tcp_connect_host" => {
                         let (res, dns_ips) = call_net_connect_host_os(net, clock, args);
                         if let (Some(log), Some(ips)) = (io_log.as_mut(), dns_ips) {
@@ -382,6 +574,7 @@ impl CapabilityProvider for HostCapabilities {
             }
             Self::Memory(m) => match cap {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
+                "Desktop" => m.desktop.call(method, args),
                 "Net" if method == "tcp_connect_host" => {
                     let (res, dns_ips) = call_net_connect_host_mem(&mut m.net, args);
                     if let (Some(log), Some(ips)) = (m.io_log.as_mut(), dns_ips) {
@@ -1612,5 +1805,31 @@ mod tests {
             ..RunIoConfig::default()
         };
         assert!(HostCapabilities::from_config(&mem_file).is_err());
+    }
+
+    #[test]
+    fn headless_desktop_enforces_open_vs_save_direction() {
+        let mut d = HeadlessDesktop::new(true);
+        let win = match d.call("open", &[bytes_to_val(b"T"), Value::U32(320), Value::U32(200)]).unwrap() {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(win), got {other:?}"),
+        };
+        let open_fh = match d.call("desktopwindow_open_file_dialog", &[win.clone()]).unwrap() {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(open_fh), got {other:?}"),
+        };
+        let save_fh = match d.call("desktopwindow_save_file_dialog", &[win.clone()]).unwrap() {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(save_fh), got {other:?}"),
+        };
+        let w_err = d.call("pickedfile_write", &[open_fh.clone(), bytes_to_val(b"x")]).unwrap();
+        assert_eq!(w_err, res_err(IoErrorKind::PermissionDenied));
+        let r_err = d.call("pickedfile_read", &[save_fh.clone(), Value::U64(0), Value::U64(8)]).unwrap();
+        assert_eq!(r_err, res_err(IoErrorKind::PermissionDenied));
+        assert!(matches!(d.call("pickedfile_read", &[open_fh.clone(), Value::U64(0), Value::U64(8)]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("pickedfile_write", &[save_fh.clone(), bytes_to_val(b"ok")]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("pickedfile_close", &[open_fh]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("pickedfile_close", &[save_fh]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("desktopwindow_close", &[win]).unwrap(), Value::Enum { variant: 0, .. }));
     }
 }

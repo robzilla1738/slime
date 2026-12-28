@@ -1,0 +1,444 @@
+//! Pure-Slime Dispatch Linux viewer UI & state built on `std.ui` and `dispatch_score`.
+//! Replaces all 495 lines of GTK/Cairo/SQLite C in `viewer.c`.
+
+use dispatch_score.{Point, Query, Rank}
+pub mod snapshot
+use snapshot.{INVALID_DISTANCE, SAMPLE_JSON, Station, evaluate_stations, parse_bounded_uint, parse_points}
+use std.ui.{
+    FileDialogRequest,
+    KeyModifiers,
+    MenuDef,
+    MenuItem,
+    MessageBoxState,
+    Rect,
+    ScrollState,
+    TextAction,
+    TextBoxState,
+    UiFrame,
+    UiKey,
+    UiTheme,
+}
+
+pub const ID_MENU_BAR: u32 = 1u32
+pub const ID_FILENAME_LBL: u32 = 2u32
+pub const ID_OPEN_BTN: u32 = 3u32
+pub const ID_EXPORT_BTN: u32 = 4u32
+pub const ID_TITLE_LBL: u32 = 5u32
+pub const ID_EAST_LBL: u32 = 6u32
+pub const ID_EAST_INPUT: u32 = 10u32
+pub const ID_NORTH_LBL: u32 = 7u32
+pub const ID_NORTH_INPUT: u32 = 11u32
+pub const ID_RADIUS_LBL: u32 = 8u32
+pub const ID_RADIUS_INPUT: u32 = 12u32
+pub const ID_FIND_BTN: u32 = 13u32
+pub const ID_MAP: u32 = 14u32
+pub const ID_STATUS_LBL: u32 = 15u32
+pub const ID_FILTER_INPUT: u32 = 16u32
+pub const ID_POINTS_LIST: u32 = 20u32
+pub const ID_DIALOG: u32 = 50u32
+
+pub const MENU_FILE_OPEN: u32 = 101u32
+pub const MENU_FILE_EXPORT: u32 = 102u32
+
+fn push_u32_str(mut out: String, val: u32) {
+    if val == 0u32 {
+        out.push_str("0")
+        return
+    }
+    let mut digits: Vec<u8> = Vec.new()
+    let mut n = val
+    while n > 0u32 {
+        digits.push(48u8 + (n % 10u32).to_u8())
+        n = n / 10u32
+    }
+    let mut i = digits.len()
+    while i > 0usize {
+        i = i - 1usize
+        let _ = out.push_scalar(digits[i].to_u32())
+    }
+}
+
+fn contains_substring(hay: str, needle: str) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0usize {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let mut i = 0usize
+    let limit = hn - nn
+    while i <= limit {
+        let mut j = 0usize
+        let mut matched = true
+        while j < nn {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1usize
+        }
+        if matched {
+            return true
+        }
+        i = i + 1usize
+    }
+    false
+}
+
+fn row_label(s: Station) -> String {
+    let mut out = String.from(s.name.as_str())
+    out.push_str("  E ")
+    push_u32_str(mut out, s.point.x)
+    out.push_str("  N ")
+    push_u32_str(mut out, s.point.y)
+    out.push_str("  ·  ")
+    if s.eligible {
+        push_u32_str(mut out, s.point.capacity)
+        out.push_str(" available")
+    } else if s.point.closed != 0u32 {
+        out.push_str("Closed")
+    } else if s.point.capacity == 0u32 {
+        out.push_str("Full")
+    } else {
+        out.push_str("Outside radius")
+    }
+    out
+}
+
+pub struct DispatchViewer {
+    pub stations: Vec<Station>,
+    pub filtered_indices: Vec<usize>,
+    pub source: String,
+    pub filename: String,
+    pub query: Query,
+    pub winner: Rank,
+    pub selected: usize,
+    pub eligible_count: usize,
+    pub xmin: f32,
+    pub xmax: f32,
+    pub ymin: f32,
+    pub ymax: f32,
+    pub east_box: TextBoxState,
+    pub north_box: TextBoxState,
+    pub radius_box: TextBoxState,
+    pub search_box: TextBoxState,
+    pub list_scroll: ScrollState,
+    pub list_selected: usize,
+    pub error_box: MessageBoxState,
+    pub open_menu: i32,
+    pub dark_mode: bool,
+    pub status_text: String,
+    pub pending_open: bool,
+    pub pending_save: bool,
+}
+
+impl DispatchViewer {
+    pub fn new() -> DispatchViewer {
+        let parsed = parse_points(SAMPLE_JSON)
+        let stations = match parsed {
+            Some(v) => v,
+            None => Vec.new(),
+        }
+        let mut v = DispatchViewer {
+            stations,
+            filtered_indices: Vec.new(),
+            source: String.from(SAMPLE_JSON),
+            filename: String.from("Sample"),
+            query: Query { x: 10u32, y: 10u32, radiusSquared: 1u32 },
+            winner: Rank { distance: INVALID_DISTANCE, id: 0u32 },
+            selected: 0usize,
+            eligible_count: 0usize,
+            xmin: 0.0,
+            xmax: 1.0,
+            ymin: 0.0,
+            ymax: 1.0,
+            east_box: TextBoxState.from_text("10", false),
+            north_box: TextBoxState.from_text("10", false),
+            radius_box: TextBoxState.from_text("1", false),
+            search_box: TextBoxState.new(false),
+            list_scroll: ScrollState.new(),
+            list_selected: 0usize,
+            error_box: MessageBoxState.closed(),
+            open_menu: -1,
+            dark_mode: false,
+            status_text: String.new(),
+            pending_open: false,
+            pending_save: false,
+        }
+        v.refresh()
+        v
+    }
+
+    pub fn refilter(mut self) {
+        let needle = self.search_box.text.as_str().to_lowercase()
+        self.filtered_indices.clear()
+        let mut i = 0usize
+        while i < self.stations.len() {
+            if needle.len() == 0usize || contains_substring(self.stations[i].search_key.as_str(), needle.as_str()) {
+                self.filtered_indices.push(i)
+            }
+            i = i + 1usize
+        }
+        if self.list_selected >= self.filtered_indices.len() {
+            self.list_selected = 0usize
+        }
+    }
+
+    pub fn refresh(mut self) {
+        let (winner, selected, eligible_count, xmin, xmax, ymin, ymax) =
+            evaluate_stations(mut self.stations, self.query)
+        self.winner = winner
+        self.selected = selected
+        self.eligible_count = eligible_count
+        self.xmin = xmin
+        self.xmax = xmax
+        self.ymin = ymin
+        self.ymax = ymax
+        self.refilter()
+        if selected < self.stations.len() {
+            let mut s = String.from("Nearest · ")
+            s.push_str(self.stations[selected].name.as_str())
+            s.push_str("     ")
+            push_u32_str(mut s, eligible_count.to_u32())
+            s.push_str(" of ")
+            push_u32_str(mut s, self.stations.len().to_u32())
+            s.push_str(" eligible")
+            self.status_text = s
+        } else {
+            self.status_text = String.from("No eligible point")
+        }
+    }
+
+    pub fn apply_search_fields(mut self) -> bool {
+        let Some(east) = parse_bounded_uint(self.east_box.text.as_str(), 32767u32) else {
+            self.error_box.show("Invalid coordinates", "Enter whole coordinates from 0 to 32767.")
+            return false
+        }
+        let Some(north) = parse_bounded_uint(self.north_box.text.as_str(), 32767u32) else {
+            self.error_box.show("Invalid coordinates", "Enter whole coordinates from 0 to 32767.")
+            return false
+        }
+        let Some(radius) = parse_bounded_uint(self.radius_box.text.as_str(), 65535u32) else {
+            self.error_box.show("Invalid radius", "Enter a radius from 0 to 65535.")
+            return false
+        }
+        self.query = Query { x: east, y: north, radiusSquared: radius * radius }
+        self.refresh()
+        true
+    }
+
+    // Strict replace-on-success: invalid JSON leaves prior snapshot & source intact.
+    pub fn load_snapshot_json(mut self, display_name: str, raw_json: str) -> bool {
+        let Some(parsed) = parse_points(raw_json) else {
+            self.error_box.show(
+                "Invalid snapshot",
+                "Invalid snapshot. Check the points array, unique IDs, coordinates and capacities.",
+            )
+            return false
+        }
+        self.stations = parsed
+        self.source = String.from(raw_json)
+        self.filename = String.from(display_name)
+        self.search_box.set_text("")
+        self.refresh()
+        true
+    }
+
+    pub fn export_snapshot_json(self) -> String {
+        self.source.clone()
+    }
+
+    pub fn select_filtered_row(mut self, filtered_row: usize) {
+        if filtered_row < self.filtered_indices.len() {
+            self.list_selected = filtered_row
+            self.selected = self.filtered_indices[filtered_row]
+        }
+    }
+
+    fn draw_map(self, mut frame: UiFrame, map_r: Rect) {
+        let dark = self.dark_mode
+        let bg = if dark { vec4(0.10, 0.15, 0.13, 1.0) } else { vec4(0.91, 0.94, 0.92, 1.0) }
+        let accent = if dark { vec4(0.43, 0.86, 0.69, 1.0) } else { vec4(0.0, 0.39, 0.29, 1.0) }
+        let grid = vec4(accent.x, accent.y, accent.z, 0.12)
+        let muted = if dark { vec4(0.70, 0.76, 0.73, 1.0) } else { vec4(0.39, 0.44, 0.43, 1.0) }
+        let fg = if dark { vec4(0.93, 0.95, 0.94, 1.0) } else { vec4(0.10, 0.12, 0.11, 1.0) }
+        let none_c = vec4(0.0, 0.0, 0.0, 0.0)
+
+        frame.draw_box(map_r, bg, grid, 6.0, 1.0)
+        let span_x = max(1.0, self.xmax - self.xmin)
+        let span_y = max(1.0, self.ymax - self.ymin)
+        let scale = min(max(1.0, map_r.w - 104.0) / span_x, max(1.0, map_r.h - 96.0) / span_y)
+        let left = map_r.x + map_r.w * 0.5 - (self.xmin + self.xmax) * 0.5 * scale
+        let bottom = map_r.y + map_r.h * 0.5 + (self.ymin + self.ymax) * 0.5 * scale
+
+        let mut gx = 40.0
+        while gx < map_r.w {
+            frame.draw_line(vec2(map_r.x + gx, map_r.y), vec2(map_r.x + gx, map_r.y + map_r.h), grid, 1.0)
+            gx = gx + 40.0
+        }
+        let mut gy = 40.0
+        while gy < map_r.h {
+            frame.draw_line(vec2(map_r.x, map_r.y + gy), vec2(map_r.x + map_r.w, map_r.y + gy), grid, 1.0)
+            gy = gy + 40.0
+        }
+
+        let qx = left + scale * self.query.x.to_f32()
+        let qy = bottom - scale * self.query.y.to_f32()
+        let max_r = (map_r.w * map_r.w + map_r.h * map_r.h).sqrt()
+        let rad = min(self.query.radiusSquared.to_f32().sqrt() * scale, max_r)
+        frame.draw_circle(vec2(qx, qy), rad, grid, accent, 1.5)
+        frame.draw_circle(vec2(qx, qy), 11.0, none_c, accent, 2.0)
+
+        let dot_r = if self.stations.len() > 120usize { 1.5 } else { 6.0 }
+        let draw_limit = min(self.stations.len(), 2000usize)
+        let mut i = 0usize
+        while i < draw_limit {
+            let p = self.stations[i].point
+            let px = left + scale * p.x.to_f32()
+            let py = bottom - scale * p.y.to_f32()
+            let col = if self.stations[i].eligible { accent } else { muted }
+            frame.draw_circle(vec2(px, py), dot_r, col, col, 0.0)
+            if self.stations.len() <= 12usize {
+                let mut id_lbl = String.from("#")
+                push_u32_str(mut id_lbl, p.id)
+                frame.draw_text(Rect { x: px - 24.0, y: py + 12.0, w: 48.0, h: 18.0 }, id_lbl.as_str(), fg, 12.0)
+            }
+            i = i + 1usize
+        }
+        if self.selected < self.stations.len() {
+            let sp = self.stations[self.selected].point
+            let sx = left + scale * sp.x.to_f32()
+            let sy = bottom - scale * sp.y.to_f32()
+            frame.draw_circle(vec2(sx, sy), 15.0, none_c, accent, 2.0)
+        }
+    }
+
+    pub fn render(mut self, mut frame: UiFrame, width: f32, height: f32) {
+        frame.theme = if self.dark_mode { UiTheme.dark() } else { UiTheme.light() }
+        frame.begin_frame()
+        let bg = frame.theme.bg
+        frame.clear(bg)
+
+        let menu_h = if frame.native_menu_bar { 0.0 } else { 24.0 }
+        let mut file_items: Vec<MenuItem> = Vec.new()
+        file_items.push(MenuItem.new(MENU_FILE_OPEN, "Open", "Ctrl+O"))
+        file_items.push(MenuItem.new(MENU_FILE_EXPORT, "Export", "Ctrl+Shift+S"))
+        let mut menus: Vec<MenuDef> = Vec.new()
+        menus.push(MenuDef { title: String.from("File"), items: file_items })
+        let chosen = frame.menu_bar(ID_MENU_BAR, "Menu bar", Rect { x: 0.0, y: 0.0, w: width, h: menu_h }, menus.as_slice(), mut self.open_menu)
+        if chosen == MENU_FILE_OPEN.to_i32() {
+            self.pending_open = true
+            frame.request_open_file("Open snapshot", "*.json")
+        } else if chosen == MENU_FILE_EXPORT.to_i32() {
+            self.pending_save = true
+            frame.request_save_file("Export snapshot", "points.json", "*.json")
+        }
+
+        // Global keyboard shortcuts matching `viewer.c`.
+        if !frame.key_consumed && frame.mods.command() {
+            match frame.key {
+                UiKey.KeyO => {
+                    self.pending_open = true
+                    frame.request_open_file("Open snapshot", "*.json")
+                    frame.key_consumed = true
+                },
+                UiKey.KeyS if frame.mods.shift => {
+                    self.pending_save = true
+                    frame.request_save_file("Export snapshot", "points.json", "*.json")
+                    frame.key_consumed = true
+                },
+                UiKey.KeyF => {
+                    frame.focused_id = ID_FILTER_INPUT
+                    frame.key_consumed = true
+                },
+                UiKey.Enter => {
+                    let _ = self.apply_search_fields()
+                    frame.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+
+        let right_w = min(290.0, max(220.0, width * 0.30))
+        let left_w = max(320.0, width - right_w - 56.0)
+        let top_y = menu_h + 16.0
+
+        frame.label(ID_FILENAME_LBL, "Snapshot file", Rect { x: 20.0, y: top_y, w: max(80.0, left_w - 180.0), h: 28.0 }, self.filename.as_str())
+        if frame.button(ID_OPEN_BTN, "Open", Rect { x: 20.0 + left_w - 170.0, y: top_y, w: 80.0, h: 28.0 }, "Open") {
+            self.pending_open = true
+            frame.request_open_file("Open snapshot", "*.json")
+        }
+        if frame.button(ID_EXPORT_BTN, "Export", Rect { x: 20.0 + left_w - 82.0, y: top_y, w: 82.0, h: 28.0 }, "Export") {
+            self.pending_save = true
+            frame.request_save_file("Export snapshot", "points.json", "*.json")
+        }
+
+        frame.label(ID_TITLE_LBL, "Pickup points title", Rect { x: 20.0, y: top_y + 38.0, w: left_w, h: 30.0 }, "Pickup points")
+        let form_y = top_y + 74.0
+        let field_w = max(60.0, (left_w - 134.0) / 3.0)
+        frame.label(ID_EAST_LBL, "East label", Rect { x: 20.0, y: form_y, w: field_w, h: 20.0 }, "East")
+        let east_act = frame.text_box(ID_EAST_INPUT, "East", Rect { x: 20.0, y: form_y + 22.0, w: field_w, h: 30.0 }, mut self.east_box)
+        frame.label(ID_NORTH_LBL, "North label", Rect { x: 28.0 + field_w, y: form_y, w: field_w, h: 20.0 }, "North")
+        let north_act = frame.text_box(ID_NORTH_INPUT, "North", Rect { x: 28.0 + field_w, y: form_y + 22.0, w: field_w, h: 30.0 }, mut self.north_box)
+        frame.label(ID_RADIUS_LBL, "Radius label", Rect { x: 36.0 + field_w * 2.0, y: form_y, w: field_w, h: 20.0 }, "Radius")
+        let rad_act = frame.text_box(ID_RADIUS_INPUT, "Radius", Rect { x: 36.0 + field_w * 2.0, y: form_y + 22.0, w: field_w, h: 30.0 }, mut self.radius_box)
+        let find_clicked = frame.button(ID_FIND_BTN, "Find nearest", Rect { x: 44.0 + field_w * 3.0, y: form_y + 22.0, w: 110.0, h: 30.0 }, "Find nearest")
+        let submit_e = match east_act { TextAction.Submit => true, _ => false }
+        let submit_n = match north_act { TextAction.Submit => true, _ => false }
+        let submit_r = match rad_act { TextAction.Submit => true, _ => false }
+        if find_clicked || submit_e || submit_n || submit_r {
+            let _ = self.apply_search_fields()
+        }
+
+        let map_y = form_y + 66.0
+        let map_h = max(160.0, height - map_y - 52.0)
+        let map_r = Rect { x: 20.0, y: map_y, w: left_w, h: map_h }
+        frame.label(ID_MAP, "Pickup map", map_r, "")
+        self.draw_map(mut frame, map_r)
+        frame.label(ID_STATUS_LBL, "Status", Rect { x: 20.0, y: map_y + map_h + 10.0, w: left_w, h: 26.0 }, self.status_text.as_str())
+
+        let rx = left_w + 38.0
+        let filter_act = frame.text_box(ID_FILTER_INPUT, "Filter by name or ID", Rect { x: rx, y: top_y, w: right_w, h: 30.0 }, mut self.search_box)
+        let filter_changed = match filter_act {
+            TextAction.Changed => true,
+            _ => false,
+        }
+        if filter_changed {
+            self.refilter()
+        }
+
+        let list_r = Rect { x: rx, y: top_y + 42.0, w: right_w, h: max(120.0, height - top_y - 62.0) }
+        let row_h = 34.0
+        let vis_count = self.filtered_indices.len()
+        let range_start_f = max(0.0, self.list_scroll.offset_y / row_h).floor()
+        let range_start = min(vis_count, max(0, range_start_f.trunc_i32()).to_usize())
+        let range_len = max(0, ((list_r.h / row_h).ceil() + 1.0).trunc_i32()).to_usize()
+        let range_end = min(vis_count, range_start + range_len)
+        let mut vis_labels: Vec<String> = Vec.new()
+        let mut k = range_start
+        while k < range_end {
+            vis_labels.push(row_label(self.stations[self.filtered_indices[k]]))
+            k = k + 1usize
+        }
+        let prev_sel = self.list_selected
+        let _ = frame.virtual_list(
+            ID_POINTS_LIST,
+            "Pickup points",
+            list_r,
+            vis_count,
+            row_h,
+            mut self.list_scroll,
+            mut self.list_selected,
+            vis_labels.as_slice(),
+        )
+        if self.list_selected != prev_sel {
+            let sel_row = self.list_selected
+            self.select_filtered_row(sel_row)
+        }
+
+        let _ = frame.message_box(ID_DIALOG, Rect { x: 0.0, y: 0.0, w: width, h: height }, mut self.error_box, "OK")
+        frame.finish_frame()
+    }
+}

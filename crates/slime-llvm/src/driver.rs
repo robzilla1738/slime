@@ -376,6 +376,7 @@ pub fn compile_native_with_units(
     let uses_cap_ws = llvm_ir.contains("@slime_cap_ws_");
     let uses_cap_tls = llvm_ir.contains("@slime_cap_tls_") || llvm_ir.contains("@slime_tls_");
     let uses_cap_net = llvm_ir.contains("@slime_cap_net_") || uses_cap_tls;
+    let uses_cap_desktop = llvm_ir.contains("@slime_cap_desktop_");
     let uses_http_ffi =
         uses_cap_http || uses_cap_ws || llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
@@ -478,6 +479,39 @@ pub fn compile_native_with_units(
             stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
         }
     }
+    if uses_cap_desktop {
+        let io_dir = tmp.join("slime-rt-io");
+        let desk_dir = tmp.join("slime-rt-desktop");
+        fs::create_dir_all(&io_dir)
+            .map_err(|e| CodegenError::new(format!("failed to create slime-rt-io staging dir: {e}")))?;
+        fs::create_dir_all(&desk_dir)
+            .map_err(|e| CodegenError::new(format!("failed to create slime-rt-desktop staging dir: {e}")))?;
+        fs::write(
+            io_dir.join("slime_io.h"),
+            include_str!("../../../runtime/slime-rt-io/slime_io.h"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_io.h: {e}")))?;
+        fs::write(
+            desk_dir.join("slime_desktop_v1.h"),
+            include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.h"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.h: {e}")))?;
+        let d_v1 = desk_dir.join("slime_desktop_v1.c");
+        fs::write(
+            &d_v1,
+            include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.c: {e}")))?;
+        let d_cap = desk_dir.join("slime_cap_desktop.c");
+        fs::write(
+            &d_cap,
+            include_str!("../../../runtime/slime-rt-desktop/slime_cap_desktop.c"),
+        )
+        .map_err(|e| CodegenError::new(format!("failed to stage slime_cap_desktop.c: {e}")))?;
+        cap_c_srcs.push(d_v1);
+        cap_c_srcs.push(d_cap);
+        cap_cflags.push(format!("-I{}", desk_dir.display()));
+    }
     let triple = options.native_triple.as_str();
     let is_cross = is_cross_triple(triple);
     let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
@@ -486,6 +520,7 @@ pub fn compile_native_with_units(
     let uses_threads = uses_tasks
         || uses_cap_db
         || uses_cap_tls
+        || uses_cap_desktop
         || uses_cap_clock
         || uses_cap_fs
         || uses_cap_net
@@ -500,6 +535,40 @@ pub fn compile_native_with_units(
             cap_link_args.push(format!("-L{prefix}/lib"));
             cap_link_args.push("-lssl".to_owned());
             cap_link_args.push("-lcrypto".to_owned());
+        }
+    }
+    if uses_cap_desktop && !is_cross {
+        let pc_args = |pkgs: &[&str]| {
+            let mut p = Command::new("pkg-config");
+            if std::env::var_os("PKG_CONFIG_PATH").is_none()
+                && Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir()
+            {
+                p.env("PKG_CONFIG_PATH", "/opt/slime-desktop/prefix/lib/pkgconfig");
+            }
+            p.args(["--cflags", "--libs"]).args(pkgs).output()
+        };
+        let (pc_out, has_ttf) = match pc_args(&["sdl3", "sdl3-ttf"]) {
+            Ok(o) if o.status.success() => (Some(o), true),
+            _ => match pc_args(&["sdl3"]) {
+                Ok(o) if o.status.success() => (Some(o), false),
+                _ => (None, false),
+            },
+        };
+        if let Some(o) = pc_out {
+            cap_cflags.push("-DSLIME_HAS_SDL3".to_owned());
+            if has_ttf {
+                cap_cflags.push("-DSLIME_HAS_SDL3_TTF".to_owned());
+            }
+            for tok in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                if tok.starts_with("-I") || tok.starts_with("-D") {
+                    cap_cflags.push(tok.to_owned());
+                } else {
+                    cap_link_args.push(tok.to_owned());
+                }
+            }
+            if !is_apple && Path::new("/opt/slime-desktop/prefix/lib").is_dir() {
+                cap_link_args.push("-Wl,-rpath,/opt/slime-desktop/prefix/lib".to_owned());
+            }
         }
     }
     if uses_http_ffi {

@@ -212,6 +212,10 @@ pub enum BuiltinSym {
     TlsClientCtx,
     /// `TlsStream` established TLS stream handle.
     TlsStream,
+    /// `DesktopWindow` owned native desktop window handle (`!Send`).
+    DesktopWindow,
+    /// `PickedFile` single-file handle granted by an open/save dialog (`!Send`).
+    PickedFile,
     /// `Lock<T>` fair FIFO ticket lock handle.
     Lock,
     /// `AtomicU64` sequentially-consistent atomic counter.
@@ -479,6 +483,8 @@ impl BuiltinSym {
             "TlsServerCtx" => Self::TlsServerCtx,
             "TlsClientCtx" => Self::TlsClientCtx,
             "TlsStream" => Self::TlsStream,
+            "DesktopWindow" => Self::DesktopWindow,
+            "PickedFile" => Self::PickedFile,
             "Lock" => Self::Lock,
             "AtomicU64" => Self::AtomicU64,
             "AtomicBool" => Self::AtomicBool,
