@@ -1,0 +1,16 @@
+{
+  "project": "separation-require-clearance",
+  "rules": [
+    {
+      "id": "pair-clearance",
+      "kind": "min_clearance",
+      "part_a": "part_a",
+      "part_b": "part_b",
+      "limit": 2.0,
+      "tolerance": 0.05,
+      "units": "mm",
+      "parameter": "pair_offset",
+      "description": "Parts must maintain 2 mm clearance."
+    }
+  ]
+}

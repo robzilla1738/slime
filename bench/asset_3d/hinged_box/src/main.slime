@@ -1,0 +1,63 @@
+use asset_3d.{AssetScene, Transform3, scene_new, add_cuboid_part, emit_asset_json, validate_scene}
+
+fn build_scene(lid_gap: f32, flip_base_tri: i32, mid_collide: bool) -> AssetScene {
+    let mut scene = scene_new("hinged-box", "mm", 5u32)
+    let angles_deg = [0.0f32, -25.0f32, -55.0f32, -90.0f32, -115.0f32]
+    let deg_to_rad = 3.14159265f32 / 180.0f32
+
+    for f in 0u32..5u32 {
+        let fi = f.to_usize()
+        let flip = if f == 0u32 { flip_base_tri } else { -1 }
+        add_cuboid_part(
+            mut scene, "base", "box_size",
+            vec3(0.0f32, 0.0f32, 0.0f32), vec3(100.0f32, 10.0f32, 60.0f32),
+            Transform3.identity(), 0u32, f, flip,
+        )
+        add_cuboid_part(
+            mut scene, "front_rim", "rim_height",
+            vec3(0.0f32, 10.0f32, 50.0f32), vec3(100.0f32, 40.0f32, 60.0f32),
+            Transform3.identity(), 0u32, f, -1,
+        )
+        add_cuboid_part(
+            mut scene, "back_rim", "rim_height",
+            vec3(0.0f32, 10.0f32, 0.0f32), vec3(100.0f32, 40.0f32, 10.0f32),
+            Transform3.identity(), 0u32, f, -1,
+        )
+
+        let deg = if mid_collide && f == 2u32 { 20.0f32 } else { angles_deg[fi] }
+        let lid_xform = Transform3.rotate_around(
+            vec3(0.0f32, 40.0f32, 0.0f32),
+            vec3(1.0f32, 0.0f32, 0.0f32),
+            deg * deg_to_rad,
+        )
+        add_cuboid_part(
+            mut scene, "lid", "lid_clearance",
+            vec3(0.0f32, 41.0f32 + lid_gap, 0.0f32), vec3(100.0f32, 49.0f32 + lid_gap, 60.0f32),
+            lid_xform, 1u32, f, -1,
+        )
+    }
+    scene
+}
+
+fn emit(scene: AssetScene) {
+    match validate_scene(scene) {
+        Ok(_) => println(emit_asset_json(scene)),
+        Err(_) => println("{{\"error\":\"invalid_scene\"}}"),
+    }
+}
+
+pub fn main() {
+    emit(build_scene(0.0f32, -1, false))
+}
+
+pub fn emit_gap() {
+    emit(build_scene(12.0f32, -1, false))
+}
+
+pub fn emit_flipped_face() {
+    emit(build_scene(0.0f32, 0, false))
+}
+
+pub fn emit_collision() {
+    emit(build_scene(0.0f32, -1, true))
+}

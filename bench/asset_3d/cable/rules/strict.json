@@ -1,0 +1,58 @@
+{
+  "project": "cable",
+  "rules": [
+    {
+      "id": "cable-anchor-a-gap",
+      "kind": "max_gap",
+      "part_a": "tube",
+      "part_b": "anchor_a",
+      "limit": 0.5,
+      "tolerance": 0.1,
+      "units": "mm",
+      "parameter": "anchor_span",
+      "description": "Tube start must meet anchor_a."
+    },
+    {
+      "id": "cable-anchor-b-gap",
+      "kind": "max_gap",
+      "part_a": "tube",
+      "part_b": "anchor_b",
+      "limit": 0.5,
+      "tolerance": 0.1,
+      "units": "mm",
+      "parameter": "anchor_span",
+      "description": "Tube end must meet anchor_b."
+    },
+    {
+      "id": "cable-obstacle-clearance",
+      "kind": "min_clearance",
+      "part_a": "tube",
+      "part_b": "obstacle",
+      "limit": 2.0,
+      "tolerance": 0.1,
+      "units": "mm",
+      "parameter": "arch_height",
+      "description": "Tube must clear the center obstacle by at least 2 mm."
+    },
+    {
+      "id": "cable-winding",
+      "kind": "consistent_winding",
+      "part": "*",
+      "tolerance": 0,
+      "units": "edges",
+      "parameter": "anchor_span",
+      "description": "All closed cable and anchor meshes must have consistent winding."
+    },
+    {
+      "id": "cable-min-bend-radius",
+      "kind": "min_metric",
+      "metric_name": "min_bend_radius",
+      "part": "tube",
+      "limit": 15.0,
+      "tolerance": 0.5,
+      "units": "mm",
+      "parameter": "arch_height",
+      "description": "Cable must respect minimum bend radius of 15 mm."
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "project": "hinged-box",
+  "rules": [
+    {
+      "id": "hb-lid-hinge-gap",
+      "kind": "max_gap",
+      "part_a": "lid",
+      "part_b": "back_rim",
+      "frames": [0],
+      "limit": 2.0,
+      "tolerance": 0.1,
+      "units": "mm",
+      "parameter": "lid_clearance",
+      "description": "Closed lid must sit within 2.0 mm of the back hinge rim."
+    },
+    {
+      "id": "hb-lid-front-clearance",
+      "kind": "min_clearance",
+      "part_a": "lid",
+      "part_b": "front_rim",
+      "frames": [0, 1, 2, 3, 4],
+      "limit": 0.5,
+      "tolerance": 0.05,
+      "units": "mm",
+      "parameter": "lid_clearance",
+      "description": "Lid must clear the front rim across all sampled opening frames."
+    },
+    {
+      "id": "hb-lid-base-clearance",
+      "kind": "min_clearance",
+      "part_a": "lid",
+      "part_b": "base",
+      "frames": [0, 1, 2, 3, 4],
+      "limit": 1.0,
+      "tolerance": 0.05,
+      "units": "mm",
+      "parameter": "lid_clearance",
+      "description": "Lid must never intersect the base plate during rotation."
+    },
+    {
+      "id": "hb-winding",
+      "kind": "consistent_winding",
+      "part": "*",
+      "tolerance": 0,
+      "units": "edges",
+      "parameter": "box_size",
+      "description": "All closed enclosure shells must have consistent outward winding."
+    },
+    {
+      "id": "hb-no-degen",
+      "kind": "no_degenerate_faces",
+      "part": "*",
+      "tolerance": 0,
+      "units": "faces",
+      "parameter": "box_size",
+      "description": "No zero-area triangles."
+    }
+  ]
+}

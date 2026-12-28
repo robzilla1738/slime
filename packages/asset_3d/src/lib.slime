@@ -1,0 +1,561 @@
+//! Domain-neutral 3D asset interface built on `geom_3d`.
+//! Stores geometry, part metadata, transforms, frames, and data-integrity checks
+//! without project-specific rules or artistic assumptions.
+
+use geom_3d.Aabb3
+
+@copy
+pub struct Transform3 {
+    pub origin: vec3,
+    pub axis: vec3,
+    pub angle_rad: f32,
+    pub offset: vec3,
+    pub scale: vec3,
+}
+
+impl Transform3 {
+    @no_alloc
+    pub fn identity() -> Transform3 {
+        Transform3 {
+            origin: vec3(0.0f32, 0.0f32, 0.0f32),
+            axis: vec3(0.0f32, 0.0f32, 1.0f32),
+            angle_rad: 0.0f32,
+            offset: vec3(0.0f32, 0.0f32, 0.0f32),
+            scale: vec3(1.0f32, 1.0f32, 1.0f32),
+        }
+    }
+
+    @no_alloc
+    pub fn translate(offset: vec3) -> Transform3 {
+        Transform3 {
+            origin: vec3(0.0f32, 0.0f32, 0.0f32),
+            axis: vec3(0.0f32, 0.0f32, 1.0f32),
+            angle_rad: 0.0f32,
+            offset: offset,
+            scale: vec3(1.0f32, 1.0f32, 1.0f32),
+        }
+    }
+
+    @no_alloc
+    pub fn rotate_around(origin: vec3, axis: vec3, angle_rad: f32) -> Transform3 {
+        Transform3 {
+            origin: origin,
+            axis: axis,
+            angle_rad: angle_rad,
+            offset: vec3(0.0f32, 0.0f32, 0.0f32),
+            scale: vec3(1.0f32, 1.0f32, 1.0f32),
+        }
+    }
+
+    @no_alloc
+    pub fn apply_point(self, p: vec3) -> vec3 {
+        let scaled = vec3(p.x * self.scale.x, p.y * self.scale.y, p.z * self.scale.z)
+        let rel = scaled - self.origin
+        let axis_len = sqrt(self.axis.x * self.axis.x + self.axis.y * self.axis.y + self.axis.z * self.axis.z)
+        let rotated = if abs(self.angle_rad) < 0.0000001f32 || axis_len < 0.0000001f32 {
+            rel
+        } else {
+            let k = vec3(self.axis.x / axis_len, self.axis.y / axis_len, self.axis.z / axis_len)
+            let c = cos(self.angle_rad)
+            let s = sin(self.angle_rad)
+            let k_dot_v = k.x * rel.x + k.y * rel.y + k.z * rel.z
+            let k_cross_v = vec3(
+                k.y * rel.z - k.z * rel.y,
+                k.z * rel.x - k.x * rel.z,
+                k.x * rel.y - k.y * rel.x,
+            )
+            rel * c + k_cross_v * s + k * (k_dot_v * (1.0f32 - c))
+        }
+        rotated + self.origin + self.offset
+    }
+}
+
+pub struct MeshPart {
+    pub id: String,
+    pub param_name: String,
+    pub positions: Vec<vec3>,
+    pub indices: Vec<u32>,
+    pub is_indexed: bool,
+    pub material_slot: u32,
+    pub frame: u32,
+    pub closed: bool,
+}
+
+pub struct SceneMetric {
+    pub name: String,
+    pub part_id: String,
+    pub value: f64,
+    pub units: String,
+    pub param_name: String,
+}
+
+pub struct AssetScene {
+    pub name: String,
+    pub units: String,
+    pub frame_count: u32,
+    pub parts: Vec<MeshPart>,
+    pub metrics: Vec<SceneMetric>,
+}
+
+@copy
+pub enum DataError {
+    EmptyPart,
+    NonFinitePosition,
+    BadIndexCount,
+    IndexOutOfRange,
+}
+
+@copy
+pub struct DataIssue {
+    pub part_index: usize,
+    pub element_index: usize,
+    pub kind: DataError,
+}
+
+@no_alloc
+fn is_finite_f32(v: f32) -> bool {
+    v - v == 0.0f32
+}
+
+@no_alloc
+fn dot3(a: vec3, b: vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@no_alloc
+fn cross3(a: vec3, b: vec3) -> vec3 {
+    vec3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+@no_alloc
+fn normalize_safe(v: vec3, fallback: vec3) -> vec3 {
+    let l = sqrt(dot3(v, v))
+    if l < 0.000001f32 { fallback } else { vec3(v.x / l, v.y / l, v.z / l) }
+}
+
+pub fn scene_new(name: str, units: str, frame_count: u32) -> AssetScene {
+    AssetScene {
+        name: String.from(name),
+        units: String.from(units),
+        frame_count: frame_count,
+        parts: Vec.new(),
+        metrics: Vec.new(),
+    }
+}
+
+pub fn part_from_indexed(
+    id: str,
+    param_name: str,
+    take positions: Vec<vec3>,
+    take indices: Vec<u32>,
+    material_slot: u32,
+    frame: u32,
+    closed: bool,
+) -> MeshPart {
+    MeshPart {
+        id: String.from(id),
+        param_name: String.from(param_name),
+        positions: positions,
+        indices: indices,
+        is_indexed: true,
+        material_slot: material_slot,
+        frame: frame,
+        closed: closed,
+    }
+}
+
+pub fn part_from_triangle_list(
+    id: str,
+    param_name: str,
+    take positions: Vec<vec3>,
+    material_slot: u32,
+    frame: u32,
+    closed: bool,
+) -> MeshPart {
+    MeshPart {
+        id: String.from(id),
+        param_name: String.from(param_name),
+        positions: positions,
+        indices: Vec.new(),
+        is_indexed: false,
+        material_slot: material_slot,
+        frame: frame,
+        closed: closed,
+    }
+}
+
+pub fn add_metric(
+    mut scene: AssetScene,
+    name: str,
+    part_id: str,
+    value: f64,
+    units: str,
+    param_name: str,
+) {
+    scene.metrics.push(SceneMetric {
+        name: String.from(name),
+        part_id: String.from(part_id),
+        value: value,
+        units: String.from(units),
+        param_name: String.from(param_name),
+    })
+}
+
+pub fn validate_part(part: MeshPart, part_index: usize) -> Result<(), DataIssue> {
+    if part.positions.len() == 0usize {
+        return Err(DataIssue { part_index: part_index, element_index: 0usize, kind: DataError.EmptyPart })
+    }
+    for i in 0usize..part.positions.len() {
+        let p = part.positions[i]
+        if !is_finite_f32(p.x) || !is_finite_f32(p.y) || !is_finite_f32(p.z) {
+            return Err(DataIssue { part_index: part_index, element_index: i, kind: DataError.NonFinitePosition })
+        }
+    }
+    if part.is_indexed {
+        if part.indices.len() == 0usize || part.indices.len() % 3usize != 0usize {
+            return Err(DataIssue { part_index: part_index, element_index: part.indices.len(), kind: DataError.BadIndexCount })
+        }
+        let max_idx = part.positions.len()
+        for i in 0usize..part.indices.len() {
+            if part.indices[i].to_usize() >= max_idx {
+                return Err(DataIssue { part_index: part_index, element_index: i, kind: DataError.IndexOutOfRange })
+            }
+        }
+    } else if part.positions.len() % 3usize != 0usize {
+        return Err(DataIssue { part_index: part_index, element_index: part.positions.len(), kind: DataError.BadIndexCount })
+    }
+    Ok(())
+}
+
+pub fn validate_scene(scene: AssetScene) -> Result<(), DataIssue> {
+    for i in 0usize..scene.parts.len() {
+        validate_part(scene.parts[i], i)?
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn part_aabb(part: MeshPart) -> Aabb3 {
+    let first = part.positions[0usize]
+    let mut min_p = first
+    let mut max_p = first
+    for i in 1usize..part.positions.len() {
+        let p = part.positions[i]
+        if p.x < min_p.x { min_p.x = p.x }
+        if p.y < min_p.y { min_p.y = p.y }
+        if p.z < min_p.z { min_p.z = p.z }
+        if p.x > max_p.x { max_p.x = p.x }
+        if p.y > max_p.y { max_p.y = p.y }
+        if p.z > max_p.z { max_p.z = p.z }
+    }
+    Aabb3 { min_p: min_p, max_p: max_p }
+}
+
+@no_alloc
+pub fn aabb_overlaps(a: Aabb3, b: Aabb3) -> bool {
+    a.min_p.x <= b.max_p.x && a.max_p.x >= b.min_p.x &&
+        a.min_p.y <= b.max_p.y && a.max_p.y >= b.min_p.y &&
+        a.min_p.z <= b.max_p.z && a.max_p.z >= b.min_p.z
+}
+
+pub fn signed_volume(part: MeshPart) -> f64 {
+    let count = if part.is_indexed { part.indices.len() } else { part.positions.len() }
+    let mut sum = 0.0f64
+    let mut i = 0usize
+    while i + 2usize < count {
+        let a = if part.is_indexed { part.positions[part.indices[i].to_usize()] } else { part.positions[i] }
+        let b = if part.is_indexed { part.positions[part.indices[i + 1usize].to_usize()] } else { part.positions[i + 1usize] }
+        let c = if part.is_indexed { part.positions[part.indices[i + 2usize].to_usize()] } else { part.positions[i + 2usize] }
+        let ax = a.x.to_f64(); let ay = a.y.to_f64(); let az = a.z.to_f64()
+        let bx = b.x.to_f64(); let by = b.y.to_f64(); let bz = b.z.to_f64()
+        let cx = c.x.to_f64(); let cy = c.y.to_f64(); let cz = c.z.to_f64()
+        let nx = by * cz - bz * cy
+        let ny = bz * cx - bx * cz
+        let nz = bx * cy - by * cx
+        sum += ax * nx + ay * ny + az * nz
+        i += 3usize
+    }
+    sum / 6.0f64
+}
+
+/// Appends a closed, consistently outward-wound cuboid (`min_p..=max_p`) transformed by `xform`.
+/// Pass `flip_tri >= 0` only in caller test fixtures to invert one triangle's winding.
+pub fn add_cuboid_part(
+    mut scene: AssetScene,
+    id: str,
+    param_name: str,
+    min_p: vec3,
+    max_p: vec3,
+    xform: Transform3,
+    material_slot: u32,
+    frame: u32,
+    flip_tri: i32,
+) {
+    let mut pos: Vec<vec3> = Vec.with_capacity(8usize)
+    pos.push(xform.apply_point(vec3(min_p.x, min_p.y, min_p.z))) // 0
+    pos.push(xform.apply_point(vec3(max_p.x, min_p.y, min_p.z))) // 1
+    pos.push(xform.apply_point(vec3(max_p.x, max_p.y, min_p.z))) // 2
+    pos.push(xform.apply_point(vec3(min_p.x, max_p.y, min_p.z))) // 3
+    pos.push(xform.apply_point(vec3(min_p.x, min_p.y, max_p.z))) // 4
+    pos.push(xform.apply_point(vec3(max_p.x, min_p.y, max_p.z))) // 5
+    pos.push(xform.apply_point(vec3(max_p.x, max_p.y, max_p.z))) // 6
+    pos.push(xform.apply_point(vec3(min_p.x, max_p.y, max_p.z))) // 7
+
+    let mut idx: Vec<u32> = Vec.with_capacity(36usize)
+    let raw = [
+        // -Z face (normal 0,0,-1)
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+        // +Z face (normal 0,0,+1)
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        // -Y face (normal 0,-1,0)
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        // +Y face (normal 0,+1,0)
+        3u32, 6u32, 2u32, 3u32, 7u32, 6u32,
+        // -X face (normal -1,0,0)
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        // +X face (normal +1,0,0)
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+    ]
+    for i in 0usize..36usize {
+        idx.push(raw[i])
+    }
+    if flip_tri >= 0 && flip_tri < 12 {
+        let base = flip_tri.to_usize() * 3usize
+        let tmp = idx[base + 1usize]
+        idx[base + 1usize] = idx[base + 2usize]
+        idx[base + 2usize] = tmp
+    }
+    scene.parts.push(part_from_indexed(id, param_name, take pos, take idx, material_slot, frame, true))
+}
+
+/// Sweeps a circular cross-section along `centers` using parallel-transport framing.
+pub fn add_tube_part(
+    mut scene: AssetScene,
+    id: str,
+    param_name: str,
+    centers: Vec<vec3>,
+    radius: f32,
+    sides: u32,
+    capped: bool,
+    material_slot: u32,
+    frame: u32,
+) {
+    let n_rings = centers.len()
+    let s = sides.to_usize()
+    let mut pos: Vec<vec3> = Vec.with_capacity(n_rings * s + if capped { 2usize } else { 0usize })
+    let mut idx: Vec<u32> = Vec.new()
+
+    let mut tangent = normalize_safe(centers[1usize] - centers[0usize], vec3(1.0f32, 0.0f32, 0.0f32))
+    let ref_up = if abs(tangent.y) < 0.9f32 { vec3(0.0f32, 1.0f32, 0.0f32) } else { vec3(1.0f32, 0.0f32, 0.0f32) }
+    let mut normal = normalize_safe(cross3(tangent, ref_up), vec3(0.0f32, 0.0f32, 1.0f32))
+
+    let tau = 6.2831855f32
+    for r in 0usize..n_rings {
+        let next_t = if r == 0usize {
+            normalize_safe(centers[1usize] - centers[0usize], tangent)
+        } else if r + 1usize == n_rings {
+            normalize_safe(centers[r] - centers[r - 1usize], tangent)
+        } else {
+            normalize_safe(centers[r + 1usize] - centers[r - 1usize], tangent)
+        }
+        // Project previous normal perpendicular to updated tangent
+        let proj = normal - next_t * dot3(normal, next_t)
+        normal = normalize_safe(proj, normal)
+        let binormal = normalize_safe(cross3(next_t, normal), vec3(0.0f32, 1.0f32, 0.0f32))
+        tangent = next_t
+
+        let c = centers[r]
+        for k in 0usize..s {
+            let ang = tau * k.to_f32() / sides.to_f32()
+            let radial = normal * cos(ang) + binormal * sin(ang)
+            pos.push(c + radial * radius)
+        }
+    }
+
+    for r in 0usize..(n_rings - 1usize) {
+        let r0 = (r * s).to_u32()
+        let r1 = ((r + 1usize) * s).to_u32()
+        for k in 0usize..s {
+            let kn = ((k + 1usize) % s).to_u32()
+            let ku = k.to_u32()
+            let a = r0 + ku
+            let b = r0 + kn
+            let c = r1 + kn
+            let d = r1 + ku
+            idx.push(a); idx.push(b); idx.push(c)
+            idx.push(a); idx.push(c); idx.push(d)
+        }
+    }
+
+    if capped {
+        let start_center = pos.len().to_u32()
+        pos.push(centers[0usize])
+        let end_center = pos.len().to_u32()
+        pos.push(centers[n_rings - 1usize])
+        let last_ring = ((n_rings - 1usize) * s).to_u32()
+        for k in 0usize..s {
+            let kn = ((k + 1usize) % s).to_u32()
+            let ku = k.to_u32()
+            idx.push(start_center); idx.push(kn); idx.push(ku)
+            idx.push(end_center); idx.push(last_ring + ku); idx.push(last_ring + kn)
+        }
+    }
+
+    scene.parts.push(part_from_indexed(id, param_name, take pos, take idx, material_slot, frame, capped))
+}
+
+fn push_f32(mut out: String, v: f32) {
+    let mut buf = [0u8; 64]
+    let rounded = (v.to_f64() * 10000.0f64).round() / 10000.0f64
+    let clean = if abs(rounded) < 0.00005f64 { 0.0f64 } else { rounded }
+    match fmt_into(mut buf, "{clean:.4}") {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str("0.0000"),
+    }
+}
+
+fn push_f64(mut out: String, v: f64) {
+    let mut buf = [0u8; 64]
+    let clean = if abs(v) < 0.00005f64 { 0.0f64 } else { v }
+    match fmt_into(mut buf, "{clean:.4}") {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str("0.0000"),
+    }
+}
+
+fn push_u32(mut out: String, v: u32) {
+    let mut buf = [0u8; 32]
+    match fmt_into(mut buf, "{v}") {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str("0"),
+    }
+}
+
+fn push_json_str(mut out: String, s: str) {
+    out.push_str("\"")
+    let n = s.len()
+    let mut i = 0usize
+    let mut run_start = 0usize
+    while i < n {
+        let b = s[i]
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            if i > run_start {
+                out.push_str(s[run_start..i])
+            }
+            if b == 34u8 { out.push_str("\\\"") }
+            else if b == 92u8 { out.push_str("\\\\") }
+            else if b == 10u8 { out.push_str("\\n") }
+            else if b == 13u8 { out.push_str("\\r") }
+            else { out.push_str("\\t") }
+            run_start = i + 1usize
+        }
+        i += 1usize
+    }
+    if n > run_start {
+        out.push_str(s[run_start..n])
+    }
+    out.push_str("\"")
+}
+
+pub fn emit_asset_json(scene: AssetScene) -> String {
+    let mut out = String.new()
+    out.push_str("{{\"schema\":\"slime.asset_scene.v1\",\"name\":")
+    push_json_str(mut out, scene.name.as_str())
+    out.push_str(",\"units\":")
+    push_json_str(mut out, scene.units.as_str())
+    out.push_str(",\"frame_count\":")
+    push_u32(mut out, scene.frame_count)
+    out.push_str(",\"parts\":[")
+    for p_idx in 0usize..scene.parts.len() {
+        if p_idx > 0usize { out.push_str(",") }
+        out.push_str("{{\"id\":")
+        push_json_str(mut out, scene.parts[p_idx].id.as_str())
+        out.push_str(",\"param_name\":")
+        push_json_str(mut out, scene.parts[p_idx].param_name.as_str())
+        out.push_str(",\"indexed\":")
+        out.push_str(if scene.parts[p_idx].is_indexed { "true" } else { "false" })
+        out.push_str(",\"material_slot\":")
+        push_u32(mut out, scene.parts[p_idx].material_slot)
+        out.push_str(",\"frame\":")
+        push_u32(mut out, scene.parts[p_idx].frame)
+        out.push_str(",\"closed\":")
+        out.push_str(if scene.parts[p_idx].closed { "true" } else { "false" })
+        out.push_str(",\"positions\":[")
+        for i in 0usize..scene.parts[p_idx].positions.len() {
+            if i > 0usize { out.push_str(",") }
+            let pt = scene.parts[p_idx].positions[i]
+            out.push_str("[")
+            push_f32(mut out, pt.x)
+            out.push_str(",")
+            push_f32(mut out, pt.y)
+            out.push_str(",")
+            push_f32(mut out, pt.z)
+            out.push_str("]")
+        }
+        out.push_str("],\"indices\":[")
+        for i in 0usize..scene.parts[p_idx].indices.len() {
+            if i > 0usize { out.push_str(",") }
+            push_u32(mut out, scene.parts[p_idx].indices[i])
+        }
+        out.push_str("]}}")
+    }
+    out.push_str("],\"metrics\":[")
+    for m_idx in 0usize..scene.metrics.len() {
+        if m_idx > 0usize { out.push_str(",") }
+        out.push_str("{{\"name\":")
+        push_json_str(mut out, scene.metrics[m_idx].name.as_str())
+        out.push_str(",\"part_id\":")
+        push_json_str(mut out, scene.metrics[m_idx].part_id.as_str())
+        out.push_str(",\"value\":")
+        push_f64(mut out, scene.metrics[m_idx].value)
+        out.push_str(",\"units\":")
+        push_json_str(mut out, scene.metrics[m_idx].units.as_str())
+        out.push_str(",\"param_name\":")
+        push_json_str(mut out, scene.metrics[m_idx].param_name.as_str())
+        out.push_str("}}")
+    }
+    out.push_str("]}}")
+    out
+}
+
+test "cuboid winding volume positive and flipped face reduces volume" {
+    let mut clean = scene_new("unit", "mm", 1u32)
+    add_cuboid_part(
+        mut clean, "a", "size",
+        vec3(0.0f32, 0.0f32, 0.0f32), vec3(10.0f32, 10.0f32, 10.0f32),
+        Transform3.identity(), 0u32, 0u32, -1,
+    )
+    match validate_scene(clean) {
+        Ok(_) => {},
+        Err(_) => { assert false },
+    }
+    let vol = signed_volume(clean.parts[0usize])
+    assert abs(vol - 1000.0f64) < 0.01f64
+
+    let mut bad = scene_new("bad", "mm", 1u32)
+    add_cuboid_part(
+        mut bad, "a", "size",
+        vec3(0.0f32, 0.0f32, 0.0f32), vec3(10.0f32, 10.0f32, 10.0f32),
+        Transform3.identity(), 0u32, 0u32, 2,
+    )
+    let bad_vol = signed_volume(bad.parts[0usize])
+    assert bad_vol < vol
+}
+
+test "validate rejects out of range index" {
+    let mut pos: Vec<vec3> = Vec.new()
+    pos.push(vec3(0.0f32, 0.0f32, 0.0f32))
+    pos.push(vec3(1.0f32, 0.0f32, 0.0f32))
+    pos.push(vec3(0.0f32, 1.0f32, 0.0f32))
+    let mut idx: Vec<u32> = Vec.new()
+    idx.push(0u32); idx.push(1u32); idx.push(9u32)
+    let part = part_from_indexed("tri", "verts", take pos, take idx, 0u32, 0u32, false)
+    match validate_part(part, 0usize) {
+        Ok(_) => { assert false },
+        Err(issue) => { assert issue.element_index == 2usize },
+    }
+}

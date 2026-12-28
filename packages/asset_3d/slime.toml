@@ -1,0 +1,10 @@
+[package]
+name = "asset_3d"
+version = "0.1.0"
+edition = "0.5"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+geom_3d = { path = "../geom_3d", capabilities = [] }
