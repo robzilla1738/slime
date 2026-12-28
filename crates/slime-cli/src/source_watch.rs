@@ -598,6 +598,11 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::Notifications;
 
+#[cfg(not(target_os = "macos"))]
+const NOTIFICATION_POLL: Duration = Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const WRITE_CLOSE_WAIT: Duration = Duration::from_millis(75);
+
 // Linux reports IN_MODIFY for truncation and for each partial write.
 // A close can arrive while the one-slot notification channel is full.
 // Keep its state separately so a slow in-place save can finish before
@@ -633,13 +638,13 @@ impl Writes {
         }
     }
 
-    fn settle(&self, affected: impl Fn(&Path) -> bool) {
+    fn settle(&self, timeout: Duration, affected: impl Fn(&Path) -> bool) {
         // Editors may retain a writable descriptor indefinitely. A lost
         // close or a writer that stays open must never block the next check.
         let active = self.active.lock().expect("write paths");
         let (mut active, _) = self
             .closed
-            .wait_timeout_while(active, Duration::from_millis(75), |paths| {
+            .wait_timeout_while(active, timeout, |paths| {
                 paths.iter().any(|path| affected(path))
             })
             .expect("write close");
@@ -809,12 +814,24 @@ impl Notifications {
         check_only: bool,
     ) -> Option<Snapshot> {
         while files != inputs.files {
-            std::thread::sleep(inputs.settle_time(&files));
+            let interval = inputs.settle_time(&files);
+            std::thread::sleep(interval);
             // Polls have no hint, and another path's notification can occupy
             // the one-slot channel. Check writes that started during the scan
             // too, sharing one timeout across all changed paths.
             #[cfg(target_os = "linux")]
-            self.writes.settle(|path| files.get(path) != inputs.files.get(path));
+            {
+                // An empty source cannot be leaf-patched. While an in-place
+                // writer is still active, give it the remainder of one poll
+                // interval to finish. A close wakes us immediately. Normal
+                // saves, diagnostics and graph changes keep the shorter wait.
+                let timeout = if !check_only && interval == TRUNCATE_SETTLE_TIME {
+                    NOTIFICATION_POLL - interval
+                } else {
+                    WRITE_CLOSE_WAIT
+                };
+                self.writes.settle(timeout, |path| files.get(path) != inputs.files.get(path));
+            }
             if self.stable(inputs, &files, check_only) {
                 return Some(files);
             }
@@ -827,13 +844,17 @@ impl Notifications {
 
     pub(crate) fn wait(&mut self, inputs: &Inputs, check_only: bool) -> Change {
         loop {
-            let timeout = if self.watcher.is_some() { 250 } else { 120 };
-            let (wakeup, hint, detected, refresh) = self.receive(inputs, Duration::from_millis(timeout));
+            let timeout = if self.watcher.is_some() {
+                NOTIFICATION_POLL
+            } else {
+                Duration::from_millis(120)
+            };
+            let (wakeup, hint, detected, refresh) = self.receive(inputs, timeout);
             // Only diagnostics may speculate on one source. Tests and live
             // reload always settle the complete snapshot before execution.
             let check = hint.filter(|_| check_only).and_then(|path| {
                 #[cfg(target_os = "linux")]
-                self.writes.settle(|active| active == path);
+                self.writes.settle(WRITE_CLOSE_WAIT, |active| active == path);
                 PendingCheck::from_hint(inputs, path)
             });
             if let Some(check) = check {
@@ -980,6 +1001,17 @@ fn an_in_place_save_waits_for_close_before_testing_a_partial_file() {
             change.files[&source],
             Some(blake3::hash(b"// partial completed"))
         );
+    });
+    // A truncate can outlive the normal close wait, even for a tiny leaf.
+    // A transient empty digest must not force a full package rebuild.
+    let mut slow = fs::File::create(&source).expect("truncate before a stalled save");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(130));
+            slow.write_all(b"// delayed").expect("finish stalled write");
+        });
+        let change = watcher.wait(&inputs, false);
+        assert_eq!(change.files[&source], Some(blake3::hash(b"// delayed")));
     });
     // A descriptor left open still delivers the new bytes.
     let mut writer = fs::File::create(&source).expect("reopen");

@@ -66,7 +66,11 @@ try {
     assert.equal(event.generation,i+1);
     if (i) {
       assert.notEqual(revisions[0],revisions[1]);
-      assert.equal(event.incremental, true);
+      assert.equal(event.incremental, true, event.incremental === true ? undefined :
+        "Unexpected cold watch revision " + JSON.stringify({i,ms,writeMs,
+          generation:event.generation,wakeup:event.wakeup,settle:event.settle_ms,
+          patch:event.patch_ms,execute:event.execute_ms,reconcile:event.reconcile_ms,
+          executed:event.executed,reused:event.reused}));
       assert.equal(event.executed, 1);
       assert.equal(event.reused, n - 1);
       samples.push(ms);

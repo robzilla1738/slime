@@ -526,7 +526,16 @@ fn check_staggered_callers(name: &str, split: bool, hold_open: bool) {
                 _ => 22,
             };
             if gap != 0 {
-                std::thread::sleep(Duration::from_millis(gap));
+                let pause = Duration::from_millis(gap);
+                // Hosted Darwin timers coalesced a 185 ms sleep into 333 ms,
+                // beyond the 250 ms batch boundary. Yield until the intended
+                // deadline instead. This clock is confined to the test writer.
+                #[cfg(target_os = "macos")]
+                while start.elapsed() - ready < pause {
+                    std::thread::yield_now();
+                }
+                #[cfg(not(target_os = "macos"))]
+                std::thread::sleep(pause);
             }
             let awake = start.elapsed();
             match save {
