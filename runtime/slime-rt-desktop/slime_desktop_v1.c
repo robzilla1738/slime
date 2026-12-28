@@ -20,7 +20,9 @@
 
 #include "slime_desktop_v1.h"
 
+#include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -449,6 +451,16 @@ static uint32_t sdl_mods(SDL_Keymod m) {
     return out;
 }
 
+static size_t utf8_trunc_len(const char *s, size_t max_bytes) {
+    size_t n = strlen(s);
+    if (n <= max_bytes) return n;
+    n = max_bytes;
+    while (n > 0 && (((uint8_t)s[n]) & 0xC0u) == 0x80u) {
+        n--;
+    }
+    return n;
+}
+
 static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_desktop_event_t *out) {
     memset(out, 0, sizeof(*out));
     out->scale = w->scale;
@@ -479,8 +491,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
         case SDL_EVENT_TEXT_INPUT:
             out->kind = SLIME_DESKTOP_EV_TEXT_INPUT;
             if (sev->text.text) {
-                size_t n = strlen(sev->text.text);
-                if (n >= SLIME_DESKTOP_TEXT_MAX) n = SLIME_DESKTOP_TEXT_MAX - 1u;
+                size_t n = utf8_trunc_len(sev->text.text, SLIME_DESKTOP_TEXT_MAX - 1u);
                 copy_str(out->text, sizeof(out->text), sev->text.text, n);
                 out->text_len = (uint32_t)n;
             }
@@ -491,8 +502,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             out->sel_start = sev->edit.start;
             out->sel_len = sev->edit.length;
             if (sev->edit.text) {
-                size_t n = strlen(sev->edit.text);
-                if (n >= SLIME_DESKTOP_TEXT_MAX) n = SLIME_DESKTOP_TEXT_MAX - 1u;
+                size_t n = utf8_trunc_len(sev->edit.text, SLIME_DESKTOP_TEXT_MAX - 1u);
                 copy_str(out->text, sizeof(out->text), sev->edit.text, n);
                 out->text_len = (uint32_t)n;
             }
@@ -537,8 +547,12 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             if (pw > 0 && ph > 0) { w->pixel_w = (uint32_t)pw; w->pixel_h = (uint32_t)ph; }
             if (w->software && w->sdl_surf &&
                 ((uint32_t)w->sdl_surf->w != w->pixel_w || (uint32_t)w->sdl_surf->h != w->pixel_h)) {
+                if (w->sdl_ren) { SDL_DestroyRenderer(w->sdl_ren); w->sdl_ren = NULL; }
+                if (w->owns_surf) {
+                    SDL_DestroySurface(w->sdl_surf);
+                    w->owns_surf = 0;
+                }
                 w->sdl_surf = SDL_GetWindowSurface(w->sdl_win);
-                if (w->sdl_ren) SDL_DestroyRenderer(w->sdl_ren);
                 w->sdl_ren = w->sdl_surf ? SDL_CreateSoftwareRenderer(w->sdl_surf) : NULL;
             }
             out->kind = SLIME_DESKTOP_EV_RESIZE;
@@ -583,23 +597,33 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
 }
 
 typedef struct {
-    int   done;
-    int   ok;
-    char *path;
+    _Atomic int refs;
+    _Atomic int done;
+    _Atomic int ok;
+    char       *path;
 } dialog_state_t;
+
+static void dialog_state_release(dialog_state_t *st) {
+    if (atomic_fetch_sub_explicit(&st->refs, 1, memory_order_acq_rel) == 1) {
+        free(st->path);
+        free(st);
+    }
+}
 
 static void SDLCALL dialog_cb(void *userdata, const char *const *filelist, int filter) {
     (void)filter;
     dialog_state_t *st = (dialog_state_t *)userdata;
     if (filelist && filelist[0] && filelist[0][0]) {
         size_t n = strlen(filelist[0]);
-        st->path = (char *)malloc(n + 1u);
-        if (st->path) {
-            memcpy(st->path, filelist[0], n + 1u);
-            st->ok = 1;
+        char *dup = (char *)malloc(n + 1u);
+        if (dup) {
+            memcpy(dup, filelist[0], n + 1u);
+            st->path = dup;
+            atomic_store_explicit(&st->ok, 1, memory_order_release);
         }
     }
-    st->done = 1;
+    atomic_store_explicit(&st->done, 1, memory_order_release);
+    dialog_state_release(st);
 }
 
 static void sdl_apply_clip(win_slot_t *w) {
@@ -712,6 +736,11 @@ slime_io_err_t slime_desktop_create_replay(
         for (size_t i = 0; i < count; i++) {
             slime_desktop_event_t ev;
             memcpy(&ev, record_bytes + 8 + i * sizeof(ev), sizeof(ev));
+            if (ev.text_len >= SLIME_DESKTOP_TEXT_MAX) {
+                slime_desktop_destroy(c);
+                return SLIME_IO_ERR_INVALID_INPUT;
+            }
+            ev.text[ev.text_len] = '\0';
             if (queue_push(c, &ev) != 0) { slime_desktop_destroy(c); return SLIME_IO_ERR_NO_SPACE; }
         }
     }
@@ -1271,21 +1300,28 @@ static slime_io_err_t open_dialog_common(
     } else {
 #if defined(SLIME_HAS_SDL3)
         if (!ctx->sdl_ready) return SLIME_IO_ERR_CANCELLED;
-        dialog_state_t st = {0, 0, NULL};
+        dialog_state_t *st = (dialog_state_t *)calloc(1, sizeof(*st));
+        if (!st) return SLIME_IO_ERR_NO_SPACE;
+        atomic_init(&st->refs, 2);
+        atomic_init(&st->done, 0);
+        atomic_init(&st->ok, 0);
         if (is_save) {
-            SDL_ShowSaveFileDialog(dialog_cb, &st, w->sdl_win, NULL, 0, default_name);
+            SDL_ShowSaveFileDialog(dialog_cb, st, w->sdl_win, NULL, 0, default_name);
         } else {
-            SDL_ShowOpenFileDialog(dialog_cb, &st, w->sdl_win, NULL, 0, default_name, false);
+            SDL_ShowOpenFileDialog(dialog_cb, st, w->sdl_win, NULL, 0, default_name, false);
         }
-        while (!st.done) {
+        while (!atomic_load_explicit(&st->done, memory_order_acquire)) {
             SDL_Event ev;
             if (SDL_WaitEventTimeout(&ev, 50) && ev.type == SDL_EVENT_QUIT) break;
         }
-        if (!st.ok || !st.path) {
-            free(st.path);
+        if (!atomic_load_explicit(&st->done, memory_order_acquire) ||
+            !atomic_load_explicit(&st->ok, memory_order_acquire) || !st->path) {
+            dialog_state_release(st);
             return SLIME_IO_ERR_CANCELLED;
         }
-        f->path = st.path;
+        f->path = st->path;
+        st->path = NULL;
+        dialog_state_release(st);
         const char *base = strrchr(f->path, '/');
         if (!base) base = strrchr(f->path, '\\');
         base = base ? base + 1 : f->path;
@@ -1325,8 +1361,9 @@ slime_io_err_t slime_desktop_file_read(
     slime_desktop_v1_t *ctx, uint64_t fh, uint64_t offset, uint8_t *dst, size_t cap, size_t *out_read
 ) {
     file_slot_t *f = get_file(ctx, fh);
-    if (!f || !out_read) return f ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
+    if (!f || !out_read || (cap > 0 && !dst)) return f ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
     if (f->is_save) return SLIME_IO_ERR_PERMISSION_DENIED;
+    if (offset > (uint64_t)LONG_MAX) return SLIME_IO_ERR_INVALID_INPUT;
     if (f->path) {
         FILE *fp = fopen(f->path, "rb");
         if (!fp) return SLIME_IO_ERR_IO;
@@ -1347,7 +1384,7 @@ slime_io_err_t slime_desktop_file_write(
     slime_desktop_v1_t *ctx, uint64_t fh, const uint8_t *src, size_t len, size_t *out_written
 ) {
     file_slot_t *f = get_file(ctx, fh);
-    if (!f || !out_written) return f ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
+    if (!f || !out_written || (len > 0 && !src)) return f ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
     if (!f->is_save) return SLIME_IO_ERR_PERMISSION_DENIED;
     if (f->path) {
         FILE *fp = fopen(f->path, "wb");
@@ -1507,8 +1544,11 @@ slime_io_err_t slime_desktop_image_create(
     slime_desktop_v1_t *ctx, uint64_t win, const uint8_t *rgba, uint32_t iw, uint32_t ih, uint64_t *out_img
 ) {
     win_slot_t *w = get_win(ctx, win);
-    if (!w || !rgba || iw == 0 || ih == 0 || !out_img) {
+    if (!w || !rgba || iw == 0 || ih == 0 || iw > 16384u || ih > 16384u || !out_img) {
         return w ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
+    }
+    if ((size_t)ih > (SIZE_MAX / 4u) / (size_t)iw) {
+        return SLIME_IO_ERR_INVALID_INPUT;
     }
     uint32_t slot = MAX_IMAGES;
     for (uint32_t i = 0; i < MAX_IMAGES; i++) {
@@ -1751,12 +1791,36 @@ slime_io_err_t slime_desktop_measure_text(
     if (has_rtl_codepoint(text, len)) flags |= SLIME_DESKTOP_TEXT_RTL;
     font_entry_t *fe = get_font(ctx, font_px, w->scale, flags);
     if (fe) {
-        int mw = 0, mh = 0;
-        if (TTF_GetStringSize(fe->primary, text, len, &mw, &mh)) {
-            *out_w = (float)mw / w->scale;
-            *out_h = (float)mh / w->scale;
-            return SLIME_IO_OK;
+        float target_h = (float)TTF_GetFontHeight(fe->primary);
+        if (target_h < font_px * w->scale) target_h = font_px * w->scale;
+        float total_w = 0.0f;
+        float max_h = 0.0f;
+        size_t pos = 0;
+        while (pos < len) {
+            size_t step = 1;
+            int em = is_emoji_cp(utf8_decode(text + pos, len - pos, &step));
+            size_t start = pos;
+            pos += step;
+            while (pos < len) {
+                size_t s2 = 1;
+                if (is_emoji_cp(utf8_decode(text + pos, len - pos, &s2)) != em) break;
+                pos += s2;
+            }
+            TTF_Font *f = (em && fe->fb_emoji) ? fe->fb_emoji : fe->primary;
+            int mw = 0, mh = 0;
+            if (TTF_GetStringSize(f, text + start, pos - start, &mw, &mh)) {
+                float rw = (float)mw, rh = (float)mh;
+                if (em && rh > target_h * 1.15f) {
+                    rw *= target_h / rh;
+                    rh = target_h;
+                }
+                total_w += rw;
+                if (rh > max_h) max_h = rh;
+            }
         }
+        *out_w = total_w / w->scale;
+        *out_h = (max_h > 0.0f ? max_h : target_h) / w->scale;
+        return SLIME_IO_OK;
     }
 #else
     (void)flags;

@@ -15,6 +15,7 @@
 #include "slime_desktop_v1.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +96,8 @@ static void test_core_contract(void) {
     assert(slime_desktop_open_file_dialog(ctx, w, "note.txt", NULL, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK);
     assert(strcmp(name, "note.txt") == 0);
     uint8_t buf[32] = {0};
+    assert(slime_desktop_file_read(ctx, fh, 0, NULL, 8, &rlen) == SLIME_IO_ERR_INVALID_INPUT);
+    assert(slime_desktop_file_read(ctx, fh, (uint64_t)LONG_MAX + 1u, buf, sizeof(buf), &rlen) == SLIME_IO_ERR_INVALID_INPUT);
     assert(slime_desktop_file_read(ctx, fh, 0, buf, sizeof(buf), &rlen) == SLIME_IO_OK);
     assert(rlen == sizeof(payload) - 1 && memcmp(buf, payload, rlen) == 0);
     assert(slime_desktop_file_write(ctx, fh, payload, 4, &wlen) == SLIME_IO_ERR_PERMISSION_DENIED);
@@ -104,6 +107,7 @@ static void test_core_contract(void) {
     assert(slime_desktop_replay_queue_save_file(ctx, "out.txt") == SLIME_IO_OK);
     assert(slime_desktop_save_file_dialog(ctx, w, "out.txt", NULL, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK);
     assert(slime_desktop_file_read(ctx, fh, 0, buf, sizeof(buf), &rlen) == SLIME_IO_ERR_PERMISSION_DENIED);
+    assert(slime_desktop_file_write(ctx, fh, NULL, 4, &wlen) == SLIME_IO_ERR_INVALID_INPUT);
     assert(slime_desktop_file_write(ctx, fh, payload, sizeof(payload) - 1, &wlen) == SLIME_IO_OK);
     assert(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK);
     const uint8_t *saved = NULL; size_t saved_len = 0;
@@ -145,6 +149,29 @@ static void test_core_contract(void) {
     assert(slime_desktop_next_event(rep, rw, 0, &r4) == SLIME_IO_OK && r4.kind == SLIME_DESKTOP_EV_CLOSE);
     assert(strcmp(r1.text, sample) == 0 && r3.width == 480 && r3.height == 300);
     slime_desktop_destroy(rep);
+
+    /* Image dimension caps / overflow guard */
+    const uint8_t tiny_px[4] = {1, 2, 3, 255};
+    uint64_t bad_img = 0;
+    assert(slime_desktop_image_create(ctx, w, tiny_px, 16385u, 1u, &bad_img) == SLIME_IO_ERR_INVALID_INPUT);
+    assert(slime_desktop_image_create(ctx, w, tiny_px, 0xFFFFFFFFu, 2u, &bad_img) == SLIME_IO_ERR_INVALID_INPUT);
+
+    /* Replay rejects out-of-bounds ev.text_len even with valid checksum */
+    uint8_t bad_rec[12u + sizeof(slime_desktop_event_t)];
+    memset(bad_rec, 0, sizeof(bad_rec));
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    slime_desktop_event_t bad_ev;
+    memset(&bad_ev, 0, sizeof(bad_ev));
+    bad_ev.kind = SLIME_DESKTOP_EV_TEXT_INPUT;
+    bad_ev.text_len = SLIME_DESKTOP_TEXT_MAX;
+    memcpy(bad_rec, &magic, 4);
+    memcpy(bad_rec + 4, &ver, 4);
+    memcpy(bad_rec + 8, &bad_ev, sizeof(bad_ev));
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < sizeof(bad_ev); i++) { h ^= bad_rec[8 + i]; h *= 16777619u; }
+    memcpy(bad_rec + 8 + sizeof(bad_ev), &h, 4);
+    slime_desktop_v1_t *bad_rep = NULL;
+    assert(slime_desktop_create_replay(bad_rec, sizeof(bad_rec), &bad_rep) == SLIME_IO_ERR_INVALID_INPUT);
 
     /* Close invalidates handle */
     assert(slime_desktop_close(ctx, w) == SLIME_IO_OK);
@@ -189,6 +216,9 @@ static void render_scene(slime_desktop_v1_t *ctx, uint64_t w, float scale) {
         float x = (i == 0) ? 50.0f : 32.0f;
         assert(slime_desktop_draw_text(ctx, w, lines[i], strlen(lines[i]), x, y, 20.0f, ink, flags[i]) == SLIME_IO_OK);
     }
+    float em_w = 0.0f, em_h = 0.0f;
+    assert(slime_desktop_measure_text(ctx, w, lines[4], strlen(lines[4]), 20.0f, 0, &em_w, &em_h) == SLIME_IO_OK);
+    assert(em_w > 60.0f && em_w < 260.0f && em_h > 10.0f && em_h < 40.0f);
     /* Tiny 2x2 RGBA image check */
     const uint8_t img_px[16] = {
         255, 64, 64, 255,  64, 200, 64, 255,
