@@ -50,7 +50,8 @@ pub(super) fn transfer_error(
         Ty::BuiltinHandle(hk) if !hk.is_send() => {
             Some("handle is not Send across threads or channels")
         }
-        Ty::BuiltinHandle(_) => Some("`@linear` handle"),
+        Ty::BuiltinHandle(_) if boundary == Boundary::Transfer => Some("`@linear` handle"),
+        Ty::BuiltinHandle(_) => None,
         Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`"),
         Ty::Ptr(_) => Some("raw pointer `Ptr<T>`"),
         Ty::MutView(_) => Some("exclusive mutable view `mut ...`"),
@@ -315,30 +316,76 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_tasks_scope(&mut self, block: &HirBlock) -> Ty {
+    pub(super) fn check_tasks_scope(&mut self, block: &HirBlock, bounded: bool) -> Ty {
         let prev_in_tasks = self.in_tasks_scope;
+        let prev_bounded = self.in_bounded_tasks_scope;
         let saved_scope = self.in_scope_locals.len();
         let saved_captures = self.task_captures.len();
+        self.in_bounded_tasks_scope = bounded;
         for stmt in &block.stmts {
             let expr = match &stmt.kind {
                 HirStmtKind::Expr { expr, .. } | HirStmtKind::Let { init: expr, .. } => Some(expr),
                 _ => None,
             };
+            if bounded
+                && expr.is_some_and(|e| matches!(e.kind, HirExprKind::For { .. } | HirExprKind::While { .. }))
+            {
+                self.check_tasks_for_stmt(stmt);
+                continue;
+            }
             self.in_tasks_scope = expr.and_then(unwrap_spawn).is_some();
             self.check_stmt(stmt);
         }
         if let Some(tail) = &block.tail {
-            self.in_tasks_scope = unwrap_spawn(tail).is_some();
-            let _ = self.check_expr(tail, None);
+            if bounded && matches!(tail.kind, HirExprKind::For { .. } | HirExprKind::While { .. }) {
+                self.check_tasks_for_expr(tail);
+            } else {
+                self.in_tasks_scope = unwrap_spawn(tail).is_some();
+                let _ = self.check_expr(tail, None);
+            }
         }
         self.task_captures.truncate(saved_captures);
         self.in_scope_locals.truncate(saved_scope);
         self.in_tasks_scope = prev_in_tasks;
+        self.in_bounded_tasks_scope = prev_bounded;
         Ty::Unit
     }
 
-    pub(super) fn capture_task_inputs(&mut self, body: &HirExpr) {
+    fn check_tasks_for_stmt(&mut self, stmt: &slime_hir::HirStmt) {
+        if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+            self.check_tasks_for_expr(expr);
+        } else {
+            self.in_tasks_scope = false;
+            self.check_stmt(stmt);
+        }
+    }
+
+    fn check_tasks_for_expr(&mut self, loop_expr: &HirExpr) {
+        // Reuse normal loop checking by allowing `spawn` inside a bounded
+        // `tasks(max: N)` loop body (including `if`/`match` branches inside
+        // the loop, but never nested inside another `spawn`, closure, or `tasks`).
+        let prev = self.in_tasks_scope;
+        self.in_tasks_scope = false;
+        let body = match &loop_expr.kind {
+            HirExprKind::For { body, .. } | HirExprKind::While { body, .. } => body,
+            _ => {
+                let _ = self.check_expr(loop_expr, None);
+                self.in_tasks_scope = prev;
+                return;
+            }
+        };
+        let mut allowed = std::collections::HashSet::new();
+        collect_loop_spawns_block(body, &mut allowed);
+        let saved = self.tasks_allowed_spawns.clone();
+        self.tasks_allowed_spawns.extend(allowed);
+        let _ = self.check_expr(loop_expr, None);
+        self.tasks_allowed_spawns = saved;
+        self.in_tasks_scope = prev;
+    }
+
+    pub(super) fn capture_task_inputs(&mut self, body: &HirExpr) -> Vec<TaskCapture> {
         let mut free = Vec::new();
+        let mut deferred = Vec::new();
         collect_expr_free_locals(body, &HashSet::new(), &mut free);
         let mut seen = HashSet::new();
         for (lid, cap_sp) in &free {
@@ -347,6 +394,7 @@ impl Checker<'_> {
             }
             let lty = self.local_types.get(lid).map(|t| self.tctx.zonk(t, true));
             let lname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
+            let mut is_send_handle = false;
             if let Some(ref ty) = lty {
                 if matches!(ty, Ty::MutPtr(_)) {
                     self.diagnostics.push(
@@ -376,16 +424,23 @@ impl Checker<'_> {
                     );
                     continue;
                 }
+                is_send_handle = matches!(ty, Ty::BuiltinHandle(hk) if hk.is_send());
             }
             let sources = self.borrowed_views.get(lid)
                 .map(|info| info.sources.clone()).unwrap_or_default();
-            self.task_captures.push(TaskCapture {
+            let cap = TaskCapture {
                 local: *lid,
                 sources,
                 span: *cap_sp,
                 reported: false,
-            });
+            };
+            if is_send_handle {
+                deferred.push(cap);
+            } else {
+                self.task_captures.push(cap);
+            }
         }
+        deferred
     }
 
     // Moving an owner requires exclusive access even if its containing local
@@ -550,6 +605,45 @@ impl Checker<'_> {
             );
         }
         z
+    }
+}
+
+fn collect_loop_spawns_block(block: &HirBlock, out: &mut std::collections::HashSet<slime_hir::HirId>) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Expr { expr, .. } | HirStmtKind::Let { init: expr, .. } => {
+                collect_loop_spawns_expr(expr, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_loop_spawns_expr(tail, out);
+    }
+}
+
+fn collect_loop_spawns_expr(e: &HirExpr, out: &mut std::collections::HashSet<slime_hir::HirId>) {
+    if unwrap_spawn(e).is_some() {
+        out.insert(e.id);
+        return;
+    }
+    match &e.kind {
+        HirExprKind::Block(b) => collect_loop_spawns_block(b, out),
+        HirExprKind::If { then_branch, else_branch, .. } => {
+            collect_loop_spawns_block(then_branch, out);
+            if let Some(el) = else_branch {
+                collect_loop_spawns_expr(el, out);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_loop_spawns_expr(&arm.body, out);
+            }
+        }
+        HirExprKind::For { body, .. } | HirExprKind::While { body, .. } => {
+            collect_loop_spawns_block(body, out);
+        }
+        _ => {}
     }
 }
 

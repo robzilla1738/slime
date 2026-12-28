@@ -295,3 +295,841 @@ test "linear Reply send reject and on_cancel" {
     let cxl = r3.on_cancel()
     assert cxl.status == STATUS_SERVICE_UNAVAILABLE && !cxl.keep_alive && cxl.cancelled
 }
+
+// --- High-level HTTP/1.1 client & concurrent server (Ticket 21) ---
+
+pub const HTTP_V1_ERR_INCOMPLETE: i32 = -1i32
+pub const HTTP_V1_ERR_MALFORMED: i32 = -2i32
+pub const HTTP_V1_ERR_HEADER_LIMIT: i32 = -3i32
+pub const HTTP_V1_ERR_BODY_LIMIT: i32 = -4i32
+pub const HTTP_V1_ERR_DEADLINE: i32 = -5i32
+
+@copy
+pub enum HttpError {
+    InvalidUrl,
+    Denied,
+    DnsFailed,
+    ConnectFailed,
+    TlsVerifyFailed,
+    Timeout,
+    HeaderLimit,
+    BodyLimit,
+    Malformed,
+    IoError(i32),
+}
+
+pub struct ParsedUrl {
+    pub is_https: bool,
+    pub host: String,
+    pub port: u32,
+    pub path: String,
+}
+
+pub struct HttpPage {
+    pub status: u32,
+    pub body: String,
+    pub content_type: String,
+    pub keep_alive: bool,
+}
+
+/// Client limits & trust configuration. TLS certificate and hostname
+/// verification is ALWAYS enabled and cannot be disabled.
+pub struct HttpClientOptions {
+    pub connect_timeout_ms: u64,
+    pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub max_headers: u32,
+    pub max_header_bytes: u32,
+    pub max_body_bytes: u32,
+    /// Optional PEM CA bundle path; empty uses system trust roots.
+    pub ca_pem_path: String,
+    /// Optional extra `Name: value\r\n` request headers.
+    pub headers: String,
+}
+
+pub struct HttpServerOptions {
+    pub max_connections: u32,
+    pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub max_headers: u32,
+    pub max_header_bytes: u32,
+    pub max_body_bytes: u32,
+    pub timeout_status: u32,
+    pub keep_alive: bool,
+}
+
+pub struct HttpServerReq {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub request_id: String,
+    pub transfer_encoding: String,
+    pub keep_alive: bool,
+    pub chunked: bool,
+}
+
+pub struct HttpServerResp {
+    pub status: u32,
+    pub content_type: String,
+    pub extra_headers: String,
+    pub body: Vec<u8>,
+}
+
+pub fn default_client_options() -> HttpClientOptions {
+    HttpClientOptions {
+        connect_timeout_ms: 10000u64,
+        read_timeout_ms: 15000u64,
+        write_timeout_ms: 10000u64,
+        max_headers: 64u32,
+        max_header_bytes: 16384u32,
+        max_body_bytes: 16777216u32,
+        ca_pem_path: String.new(),
+        headers: String.new(),
+    }
+}
+
+pub fn default_server_options() -> HttpServerOptions {
+    HttpServerOptions {
+        max_connections: 1024u32,
+        read_timeout_ms: 5000u64,
+        write_timeout_ms: 5000u64,
+        idle_timeout_ms: 30000u64,
+        max_headers: 64u32,
+        max_header_bytes: 16384u32,
+        max_body_bytes: 16777216u32,
+        timeout_status: 408u32,
+        keep_alive: true,
+    }
+}
+
+@no_alloc
+pub fn status_reason_str(code: u32) -> str {
+    if code == 200u32 { return "OK" }
+    if code == 201u32 { return "Created" }
+    if code == 204u32 { return "No Content" }
+    if code == 400u32 { return "Bad Request" }
+    if code == 404u32 { return "Not Found" }
+    if code == 405u32 { return "Method Not Allowed" }
+    if code == 408u32 { return "Request Timeout" }
+    if code == 409u32 { return "Conflict" }
+    if code == 413u32 { return "Payload Too Large" }
+    if code == 431u32 { return "Request Header Fields Too Large" }
+    if code == 500u32 { return "Internal Server Error" }
+    if code == 503u32 { return "Service Unavailable" }
+    if code == 504u32 { return "Gateway Timeout" }
+    "Error"
+}
+
+fn push_ascii_slice(b: [u8], start: usize, end: usize) -> String {
+    let mut out = String.new()
+    let mut i = start
+    while i < end {
+        let _ = out.push_scalar(b[i].to_u32())
+        i = i + 1usize
+    }
+    out
+}
+
+fn bytes_to_utf8_strict(b: [u8]) -> Option<String> {
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < b.len() {
+        let c0 = b[i]
+        if c0 < 128u8 {
+            let _ = out.push_scalar(c0.to_u32())
+            i = i + 1usize
+        } else if c0 >= 194u8 && c0 <= 223u8 {
+            if i + 1usize >= b.len() { return None }
+            let c1 = b[i + 1usize]
+            if (c1 & 192u8) != 128u8 { return None }
+            let cp = ((c0 & 31u8).to_u32() << 6u32) | (c1 & 63u8).to_u32()
+            let _ = out.push_scalar(cp)
+            i = i + 2usize
+        } else if c0 >= 224u8 && c0 <= 239u8 {
+            if i + 2usize >= b.len() { return None }
+            let c1 = b[i + 1usize]
+            let c2 = b[i + 2usize]
+            if (c1 & 192u8) != 128u8 || (c2 & 192u8) != 128u8 { return None }
+            if c0 == 224u8 && c1 < 160u8 { return None }
+            if c0 == 237u8 && c1 >= 160u8 { return None }
+            let cp = ((c0 & 15u8).to_u32() << 12u32) | ((c1 & 63u8).to_u32() << 6u32) | (c2 & 63u8).to_u32()
+            let _ = out.push_scalar(cp)
+            i = i + 3usize
+        } else if c0 >= 240u8 && c0 <= 244u8 {
+            if i + 3usize >= b.len() { return None }
+            let c1 = b[i + 1usize]
+            let c2 = b[i + 2usize]
+            let c3 = b[i + 3usize]
+            if (c1 & 192u8) != 128u8 || (c2 & 192u8) != 128u8 || (c3 & 192u8) != 128u8 { return None }
+            if c0 == 240u8 && c1 < 144u8 { return None }
+            if c0 == 244u8 && c1 >= 144u8 { return None }
+            let cp = ((c0 & 7u8).to_u32() << 18u32) | ((c1 & 63u8).to_u32() << 12u32) | ((c2 & 63u8).to_u32() << 6u32) | (c3 & 63u8).to_u32()
+            let _ = out.push_scalar(cp)
+            i = i + 4usize
+        } else {
+            return None
+        }
+    }
+    Some(out)
+}
+
+fn starts_with_bytes(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() { return false }
+    let mut i = 0usize
+    while i < prefix.len() {
+        if hay[i] != prefix[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn parse_port_slice(b: [u8], start: usize, end: usize) -> Option<u32> {
+    if start >= end || end - start > 5usize { return None }
+    let mut acc = 0u32
+    let mut i = start
+    while i < end {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return None }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+        i = i + 1usize
+    }
+    if acc == 0u32 || acc > 65535u32 { return None }
+    Some(acc)
+}
+
+pub fn parse_url(url: str) -> Result<ParsedUrl, HttpError> {
+    let b = url.as_bytes()
+    if b.len() < 8usize { return Err(HttpError.InvalidUrl) }
+    let mut j = 0usize
+    while j < b.len() {
+        if b[j] <= 32u8 || b[j] == 127u8 { return Err(HttpError.InvalidUrl) }
+        j = j + 1usize
+    }
+    let mut is_https = false
+    let mut pos = 0usize
+    let mut default_port = 80u32
+    if starts_with_bytes(b, "https://".as_bytes()) {
+        is_https = true
+        pos = 8usize
+        default_port = 443u32
+    } else if starts_with_bytes(b, "http://".as_bytes()) {
+        pos = 7usize
+    } else {
+        return Err(HttpError.InvalidUrl)
+    }
+
+    // Find end of authority (`/`, `?`, `#`, or end of string).
+    let mut auth_end = pos
+    while auth_end < b.len() && b[auth_end] != 47u8 && b[auth_end] != 63u8 && b[auth_end] != 35u8 {
+        if b[auth_end] == 64u8 { return Err(HttpError.InvalidUrl) } // reject userinfo@
+        auth_end = auth_end + 1usize
+    }
+    if auth_end <= pos { return Err(HttpError.InvalidUrl) }
+
+    let mut host_end = auth_end
+    let mut port = default_port
+    if b[pos] == 91u8 {
+        // Bracketed IPv6 literal `[::1]` or `[::1]:port`.
+        let mut close_idx = pos + 1usize
+        while close_idx < auth_end && b[close_idx] != 93u8 {
+            close_idx = close_idx + 1usize
+        }
+        if close_idx >= auth_end || close_idx == pos + 1usize { return Err(HttpError.InvalidUrl) }
+        host_end = close_idx + 1usize
+        if host_end < auth_end {
+            if b[host_end] != 58u8 { return Err(HttpError.InvalidUrl) }
+            match parse_port_slice(b, host_end + 1usize, auth_end) {
+                Some(p) => { port = p }
+                None => { return Err(HttpError.InvalidUrl) }
+            }
+        }
+    } else {
+        let mut k = pos
+        while k < auth_end {
+            if b[k] == 58u8 {
+                host_end = k
+                match parse_port_slice(b, k + 1usize, auth_end) {
+                    Some(p) => { port = p }
+                    None => { return Err(HttpError.InvalidUrl) }
+                }
+                break
+            }
+            k = k + 1usize
+        }
+    }
+    if host_end <= pos || host_end - pos > 254usize { return Err(HttpError.InvalidUrl) }
+    let host = push_ascii_slice(b, pos, host_end)
+
+    let mut path_end = auth_end
+    while path_end < b.len() && b[path_end] != 35u8 {
+        path_end = path_end + 1usize
+    }
+    let mut path = String.new()
+    if auth_end >= path_end {
+        path.push_str("/")
+    } else if b[auth_end] == 63u8 {
+        path.push_str("/")
+        let q = push_ascii_slice(b, auth_end, path_end)
+        path.push_str(q.as_str())
+    } else {
+        path = push_ascii_slice(b, auth_end, path_end)
+    }
+    Ok(ParsedUrl { is_https, host, port, path })
+}
+
+fn map_net_err(e: IoError) -> HttpError {
+    if e == IoError.PermissionDenied { return HttpError.Denied }
+    if e == IoError.NotFound { return HttpError.DnsFailed }
+    if e == IoError.TimedOut { return HttpError.Timeout }
+    HttpError.ConnectFailed
+}
+
+fn validate_extra_headers_str(eh: str) -> bool {
+    let b = eh.as_bytes()
+    if b.len() == 0usize { return true }
+    let mut pos = 0usize
+    while pos < b.len() {
+        let mut end = pos
+        while end < b.len() && b[end] != 13u8 && b[end] != 10u8 {
+            end = end + 1usize
+        }
+        if end > pos {
+            let mut colon = pos
+            while colon < end && b[colon] != 58u8 {
+                colon = colon + 1usize
+            }
+            if colon == pos || colon >= end { return false }
+            let mut k = pos
+            while k < colon {
+                if !is_tchar(b[k]) { return false }
+                k = k + 1usize
+            }
+            let mut v = colon + 1usize
+            while v < end {
+                let c = b[v]
+                if (c < 32u8 && c != 9u8) || c == 127u8 { return false }
+                v = v + 1usize
+            }
+        }
+        if end < b.len() {
+            if b[end] == 13u8 {
+                if end + 1usize >= b.len() || b[end + 1usize] != 10u8 { return false }
+                pos = end + 2usize
+            } else {
+                // Reject bare LF header smuggling.
+                return false
+            }
+        } else {
+            pos = end
+        }
+    }
+    true
+}
+
+fn push_u64_dec(b_in: u64) -> String {
+    if b_in == 0u64 { return String.from("0") }
+    let mut rev: Vec<u8> = Vec.new()
+    let mut n = b_in
+    while n > 0u64 {
+        rev.push((48u64 + (n % 10u64)).to_u8())
+        n = n / 10u64
+    }
+    let mut out = String.new()
+    let mut i = rev.len()
+    while i > 0usize {
+        i = i - 1usize
+        let _ = out.push_scalar(rev[i].to_u32())
+    }
+    out
+}
+
+fn build_http_request(
+    method: str,
+    u: ParsedUrl,
+    content_type: str,
+    body: str,
+    extra_headers: str,
+) -> Result<String, HttpError> {
+    if !is_valid_header_value(content_type.as_bytes()) { return Err(HttpError.Malformed) }
+    if !validate_extra_headers_str(extra_headers) { return Err(HttpError.Malformed) }
+    let mut req = String.new()
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(u.path.as_str())
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(u.host.as_str())
+    let default_port = if u.is_https { 443u32 } else { 80u32 }
+    if u.port != default_port {
+        req.push_str(":")
+        let ps = push_u64_dec(u.port.to_u64())
+        req.push_str(ps.as_str())
+    }
+    req.push_str("\r\nUser-Agent: slime-http/0.1\r\nConnection: close\r\n")
+    if content_type.len() > 0usize {
+        req.push_str("Content-Type: ")
+        req.push_str(content_type)
+        req.push_str("\r\n")
+    }
+    if body.len() > 0usize || method == "POST" {
+        req.push_str("Content-Length: ")
+        let cl = push_u64_dec(body.len().to_u64())
+        req.push_str(cl.as_str())
+        req.push_str("\r\n")
+    }
+    if extra_headers.len() > 0usize {
+        req.push_str(extra_headers)
+        let eb = extra_headers.as_bytes()
+        if eb[eb.len() - 1usize] != 10u8 {
+            req.push_str("\r\n")
+        }
+    }
+    req.push_str("\r\n")
+    req.push_str(body)
+    Ok(req)
+}
+
+fn finish_parsed_response(take res: HttpReq) -> Result<HttpPage, HttpError> uses { Http } {
+    let status = res.status()
+    let keep_alive = res.keep_alive()
+    let ct = match res.header("content-type") {
+        Some(v) => v,
+        None => String.new(),
+    }
+    let body_bytes = res.body()
+    let _ = res.free()
+    match bytes_to_utf8_strict(body_bytes.as_slice()) {
+        Some(body) => Ok(HttpPage { status, body, content_type: ct, keep_alive }),
+        None => Err(HttpError.Malformed),
+    }
+}
+
+fn map_parse_err(code: i32) -> HttpError {
+    if code == HTTP_V1_ERR_HEADER_LIMIT { return HttpError.HeaderLimit }
+    if code == HTTP_V1_ERR_BODY_LIMIT { return HttpError.BodyLimit }
+    if code == HTTP_V1_ERR_DEADLINE { return HttpError.Timeout }
+    HttpError.Malformed
+}
+
+fn write_all_tcp(mut stream: TcpStream, data: [u8], dl: u64) -> Result<(), HttpError> uses { Net } {
+    let mut off = 0usize
+    while off < data.len() {
+        match stream.write(data[off..data.len()], dl) {
+            Ok(0usize) => { return Err(HttpError.IoError(-1i32)) }
+            Ok(n) => { off = off + n }
+            Err(e) => { return Err(map_net_err(e)) }
+        }
+    }
+    Ok(())
+}
+
+fn write_all_tls(mut stream: TlsStream, data: [u8]) -> Result<(), HttpError> uses { Tls } {
+    let mut off = 0usize
+    while off < data.len() {
+        match stream.write(data[off..data.len()]) {
+            Ok(0usize) => { return Err(HttpError.IoError(-1i32)) }
+            Ok(n) => { off = off + n }
+            Err(code) => { return Err(HttpError.IoError(code)) }
+        }
+    }
+    Ok(())
+}
+
+fn read_plain_response(
+    mut stream: TcpStream,
+    opts: HttpClientOptions,
+    read_dl: u64,
+    max_raw: usize,
+) -> Result<HttpPage, HttpError> uses { Net, Http, Clock } {
+    let mut raw: Vec<u8> = Vec.new()
+    let mut chunk = [0u8; 8192]
+    loop {
+        if Clock.is_expired(read_dl) {
+            return Err(HttpError.Timeout)
+        }
+        match stream.read(chunk.as_slice(), read_dl) {
+            Ok(0usize) => {
+                if raw.len() == 0usize { return Err(HttpError.Malformed) }
+                return match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                    Ok(res) => finish_parsed_response(take res),
+                    Err(code) => Err(map_parse_err(code)),
+                }
+            }
+            Ok(n) => {
+                let mut i = 0usize
+                while i < n {
+                    raw.push(chunk[i])
+                    i = i + 1usize
+                }
+                if raw.len() > max_raw {
+                    return Err(HttpError.BodyLimit)
+                }
+                match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                    Ok(res) => {
+                        return finish_parsed_response(take res)
+                    }
+                    Err(code) => {
+                        if code != HTTP_V1_ERR_INCOMPLETE {
+                            return Err(map_parse_err(code))
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(map_net_err(e))
+            }
+        }
+    }
+}
+
+fn request_plain(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Clock } {
+    let conn_dl = Clock.deadline_after_ns(opts.connect_timeout_ms * 1000000u64)
+    let mut stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
+        Ok(s) => s,
+        Err(e) => { return Err(map_net_err(e)) }
+    }
+    let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+    let out = match write_all_tcp(mut stream, wire, write_dl) {
+        Ok(_) => {
+            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+            let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 4096usize
+            read_plain_response(mut stream, opts, read_dl, max_raw)
+        }
+        Err(e) => Err(e),
+    }
+    let _ = stream.close()
+    out
+}
+
+fn read_tls_response(
+    mut tstream: TlsStream,
+    opts: HttpClientOptions,
+    read_dl: u64,
+    max_raw: usize,
+) -> Result<HttpPage, HttpError> uses { Http, Tls, Clock } {
+    let mut raw: Vec<u8> = Vec.new()
+    let mut chunk = [0u8; 8192]
+    loop {
+        if Clock.is_expired(read_dl) {
+            return Err(HttpError.Timeout)
+        }
+        match tstream.read(chunk.as_slice()) {
+            Ok(0usize) => {
+                if raw.len() == 0usize { return Err(HttpError.Malformed) }
+                return match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                    Ok(res) => finish_parsed_response(take res),
+                    Err(code) => Err(map_parse_err(code)),
+                }
+            }
+            Ok(n) => {
+                let mut i = 0usize
+                while i < n {
+                    raw.push(chunk[i])
+                    i = i + 1usize
+                }
+                if raw.len() > max_raw {
+                    return Err(HttpError.BodyLimit)
+                }
+                match Http.parse_response(raw.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                    Ok(res) => {
+                        return finish_parsed_response(take res)
+                    }
+                    Err(code) => {
+                        if code != HTTP_V1_ERR_INCOMPLETE {
+                            return Err(map_parse_err(code))
+                        }
+                    }
+                }
+            }
+            Err(code) => {
+                return Err(HttpError.IoError(code))
+            }
+        }
+    }
+}
+
+fn request_tls(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    let conn_dl = Clock.deadline_after_ns(opts.connect_timeout_ms * 1000000u64)
+    let raw_stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
+        Ok(s) => s,
+        Err(e) => { return Err(map_net_err(e)) }
+    }
+    let use_sys = opts.ca_pem_path.len() == 0usize
+    let ctx = match Tls.client_ctx(opts.ca_pem_path.as_str(), use_sys, 0x0303u32, "http/1.1") {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = raw_stream.close()
+            return Err(HttpError.TlsVerifyFailed)
+        }
+    }
+    let mut tstream = match ctx.connect(take raw_stream, u.host.as_str(), opts.connect_timeout_ms.to_u32()) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = ctx.free()
+            return Err(HttpError.TlsVerifyFailed)
+        }
+    }
+    let _ = ctx.free()
+    let out = match write_all_tls(mut tstream, wire) {
+        Ok(_) => {
+            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+            let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 4096usize
+            read_tls_response(mut tstream, opts, read_dl, max_raw)
+        }
+        Err(e) => Err(e),
+    }
+    let _ = tstream.close()
+    out
+}
+
+pub fn get_with(url: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    let u = parse_url(url)?
+    let wire = build_http_request("GET", ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, "", "", opts.headers.as_str())?
+    if u.is_https {
+        request_tls(u, wire.as_bytes(), opts)
+    } else {
+        request_plain(u, wire.as_bytes(), opts)
+    }
+}
+
+pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    get_with(url, default_client_options())
+}
+
+pub fn post_with(url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    let u = parse_url(url)?
+    let wire = build_http_request("POST", ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, content_type, body, opts.headers.as_str())?
+    if u.is_https {
+        request_tls(u, wire.as_bytes(), opts)
+    } else {
+        request_plain(u, wire.as_bytes(), opts)
+    }
+}
+
+pub fn post(url: str, content_type: str, body: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+    post_with(url, content_type, body, default_client_options())
+}
+
+fn drain_prefix(buf: Vec<u8>, consumed: usize) -> Vec<u8> {
+    if consumed >= buf.len() {
+        return Vec.new()
+    }
+    let mut rem: Vec<u8> = Vec.new()
+    let mut i = consumed
+    while i < buf.len() {
+        rem.push(buf[i])
+        i = i + 1usize
+    }
+    rem
+}
+
+pub fn write_response_to_stream(
+    mut stream: TcpStream,
+    resp: HttpServerResp,
+    keep_alive: bool,
+    write_timeout_ms: u64,
+) -> Result<(), HttpError> uses { Net, Http, Clock } {
+    let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+    match Http.encode_response(
+        resp.status,
+        status_reason_str(resp.status),
+        resp.content_type.as_str(),
+        resp.extra_headers.as_str(),
+        resp.body.as_slice(),
+        keep_alive,
+    ) {
+        Ok(wire) => write_all_tcp(mut stream, wire.as_slice(), dl),
+        Err(code) => Err(HttpError.IoError(code)),
+    }
+}
+
+pub fn write_error_to_stream(mut stream: TcpStream, status: u32, write_timeout_ms: u64) uses { Net, Http, Clock } {
+    let resp = HttpServerResp {
+        status,
+        content_type: String.from("text/plain"),
+        extra_headers: String.new(),
+        body: Vec.new(),
+    }
+    let _ = write_response_to_stream(mut stream, resp, false, write_timeout_ms)
+}
+
+/// Reads one HTTP/1.1 request from `stream`, preserving pipelined bytes in `leftover`.
+/// Enforces idle, read, header, and body limits, responding with 400/413/431/408 on error.
+pub fn read_request_buffered(
+    mut stream: TcpStream,
+    mut leftover: Vec<u8>,
+    opts: HttpServerOptions,
+    first_req: bool,
+) -> Result<(Option<HttpServerReq>, Vec<u8>), HttpError> uses { Net, Http, Clock } {
+    let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 16usize
+    let mut dl = if first_req || leftover.len() > 0usize {
+        Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+    } else {
+        Clock.deadline_after_ns(opts.idle_timeout_ms * 1000000u64)
+    }
+    let mut started = first_req || leftover.len() > 0usize
+    loop {
+        if leftover.len() > max_raw {
+            write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
+            return Err(HttpError.BodyLimit)
+        }
+        if leftover.len() > 0usize {
+            match Http.parse_request(leftover.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                Ok(req) => {
+                    let method = req.method()
+                    let path = req.path()
+                    let body = req.body()
+                    let keep_alive = opts.keep_alive && req.keep_alive()
+                    let chunked = req.chunked()
+                    let consumed = req.consumed().to_usize()
+                    let content_type = match req.header("content-type") { Some(v) => v, None => String.new() }
+                    let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
+                    let transfer_encoding = match req.header("transfer-encoding") { Some(v) => v, None => String.new() }
+                    let _ = req.free()
+                    let rem = drain_prefix(leftover, consumed)
+                    return Ok((
+                        Some(HttpServerReq { method, path, body, content_type, request_id, transfer_encoding, keep_alive, chunked }),
+                        rem,
+                    ))
+                }
+                Err(code) => {
+                    if code == HTTP_V1_ERR_HEADER_LIMIT {
+                        write_error_to_stream(mut stream, 431u32, opts.write_timeout_ms)
+                        return Err(HttpError.HeaderLimit)
+                    }
+                    if code == HTTP_V1_ERR_BODY_LIMIT {
+                        write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
+                        return Err(HttpError.BodyLimit)
+                    }
+                    if code == HTTP_V1_ERR_DEADLINE {
+                        write_error_to_stream(mut stream, opts.timeout_status, opts.write_timeout_ms)
+                        return Err(HttpError.Timeout)
+                    }
+                    if code != HTTP_V1_ERR_INCOMPLETE {
+                        write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
+                        return Err(HttpError.Malformed)
+                    }
+                }
+            }
+        }
+        if Clock.is_expired(dl) {
+            if started {
+                write_error_to_stream(mut stream, opts.timeout_status, opts.write_timeout_ms)
+                return Err(HttpError.Timeout)
+            }
+            return Ok((None, Vec.new()))
+        }
+        let mut chunk = [0u8; 4096]
+        match stream.read(chunk.as_slice(), dl) {
+            Ok(0usize) => {
+                if leftover.len() > 0usize {
+                    write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
+                }
+                return Ok((None, Vec.new()))
+            }
+            Ok(n) => {
+                if !started {
+                    started = true
+                    dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+                }
+                let mut i = 0usize
+                while i < n {
+                    leftover.push(chunk[i])
+                    i = i + 1usize
+                }
+            }
+            Err(e) => {
+                if e == IoError.TimedOut {
+                    if started {
+                        write_error_to_stream(mut stream, opts.timeout_status, opts.write_timeout_ms)
+                        return Err(HttpError.Timeout)
+                    }
+                    return Ok((None, Vec.new()))
+                }
+                return Err(map_net_err(e))
+            }
+        }
+    }
+}
+
+pub trait HttpHandler {
+    fn handle(self, req: HttpServerReq) -> HttpServerResp
+}
+
+/// Runs a concurrent HTTP/1.1 keep-alive server with explicit bounded concurrency,
+/// per-connection timeouts, header/body limits, and clean SIGTERM shutdown.
+@on_cancel
+pub fn serve<H: HttpHandler>(
+    addr: str,
+    opts: HttpServerOptions,
+    handler: H,
+) -> Result<(), HttpError> uses { Net, Http, Clock, Process } {
+    let listener = match Net.tcp_listen_addr(addr) {
+        Ok(l) => l,
+        Err(e) => { return Err(map_net_err(e)) }
+    }
+    let max_c = if opts.max_connections == 0u32 { 1u32 } else { opts.max_connections }
+    tasks(max: max_c) {
+        while !Process.shutdown_requested() {
+            let dl = Clock.deadline_after_ns(250000000u64)
+            match listener.accept(dl) {
+                Ok(pair) => {
+                    let (stream, _peer) = pair
+                    let r_ms = opts.read_timeout_ms
+                    let w_ms = opts.write_timeout_ms
+                    let i_ms = opts.idle_timeout_ms
+                    let mh = opts.max_headers
+                    let mhb = opts.max_header_bytes
+                    let mbb = opts.max_body_bytes
+                    let ts = opts.timeout_status
+                    let ka = opts.keep_alive
+                    spawn {
+                        let mut s = stream
+                        let mut buf: Vec<u8> = Vec.new()
+                        let mut first = true
+                        loop {
+                            match read_request_buffered(mut s, mut buf, HttpServerOptions {
+                                max_connections: max_c,
+                                read_timeout_ms: r_ms,
+                                write_timeout_ms: w_ms,
+                                idle_timeout_ms: i_ms,
+                                max_headers: mh,
+                                max_header_bytes: mhb,
+                                max_body_bytes: mbb,
+                                timeout_status: ts,
+                                keep_alive: ka,
+                            }, first) {
+                                Ok(pair_res) => {
+                                    let (maybe_req, rem) = pair_res
+                                    buf = rem
+                                    match maybe_req {
+                                        Some(req) => {
+                                            let keep = req.keep_alive
+                                            let resp = handler.handle(req)
+                                            match write_response_to_stream(mut s, resp, keep, w_ms) {
+                                                Ok(_) => {}
+                                                Err(_) => { break }
+                                            }
+                                            if !keep {
+                                                let _ = s.shutdown_write()
+                                                break
+                                            }
+                                            first = false
+                                        }
+                                        None => { break }
+                                    }
+                                }
+                                Err(_) => { break }
+                            }
+                        }
+                        let _ = s.close()
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let _ = listener.close()
+    Ok(())
+}

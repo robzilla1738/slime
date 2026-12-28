@@ -284,12 +284,12 @@ pub fn compile_native_with_units(
         || llvm_ir.contains("@slime_par_for_reduce(");
     let uses_cap_clock = llvm_ir.contains("@slime_cap_clock_");
     let uses_cap_fs = llvm_ir.contains("@slime_cap_fs_");
-    let uses_cap_net = llvm_ir.contains("@slime_cap_net_") || llvm_ir.contains("@slime_cap_tls_");
     let uses_cap_db = llvm_ir.contains("@slime_cap_db_");
     let uses_cap_process = llvm_ir.contains("@slime_cap_process_");
     let uses_cap_http = llvm_ir.contains("@slime_cap_http_");
     let uses_cap_ws = llvm_ir.contains("@slime_cap_ws_");
     let uses_cap_tls = llvm_ir.contains("@slime_cap_tls_") || llvm_ir.contains("@slime_tls_");
+    let uses_cap_net = llvm_ir.contains("@slime_cap_net_") || uses_cap_tls;
     let uses_http_ffi =
         uses_cap_http || uses_cap_ws || llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
@@ -342,6 +342,9 @@ pub fn compile_native_with_units(
         }
         stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
         stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
+        if uses_tasks {
+            cap_cflags.push("-DSLIME_HAS_TASKS".to_owned());
+        }
         if record_enabled {
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
         }

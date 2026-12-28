@@ -102,6 +102,12 @@ impl JitHostState {
 }
 
 /// Shared synchronization table across scoped worker threads spawned inside a `LiveSession`.
+struct ScopeState {
+    items: Vec<ScopeItem>,
+    limit: Option<usize>,
+    failed: i32,
+}
+
 pub(crate) struct JitSyncState {
     next_id: AtomicU64,
     next_tid: AtomicU64,
@@ -112,7 +118,7 @@ pub(crate) struct JitSyncState {
     chans: Mutex<HashMap<u64, ChanEntry>>,
     locks: Mutex<HashMap<u64, Arc<Lock<Vec<u8>>>>>,
     lock_holders: Mutex<HashMap<u64, (TaskId, std::thread::ThreadId)>>,
-    scopes: Mutex<HashMap<u64, Vec<ScopeItem>>>,
+    scopes: Mutex<HashMap<u64, ScopeState>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
 }
@@ -869,49 +875,38 @@ pub(super) extern "C" fn rt_lock_drop(ctx: *mut JitContext, handle: u64) -> u32 
 pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let id = host.sync.alloc_id();
-        host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Vec::new());
+        host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            id,
+            ScopeState { items: Vec::new(), limit: None, failed: 0 },
+        );
         host.alloc_count += 1;
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
 
-pub(super) extern "C" fn rt_task_spawn(
-    ctx: *mut JitContext,
-    scope_id: u64,
-    task_fid: u32,
-    cancel_fid: i32,
-    ctx_arg: u64,
-    out: *mut u8,
-) -> u32 {
+pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id: u64, limit: u64) -> u32 {
+    if limit == 0 {
+        return TrapCode::Panic as u32;
+    }
     with_host_mut(ctx, |host| {
         let mut scopes = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(list) = scopes.get_mut(&scope_id) else {
+        let Some(state) = scopes.get_mut(&scope_id) else {
             return TrapCode::StaleHandle as u32;
         };
-        let cancel = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
-        let tid = list.len() as u64 + 1;
-        list.push((FuncId(task_fid), cancel, ctx_arg));
-        if write_raw_u64(out, tid) { 0 } else { TrapCode::Panic as u32 }
+        state.limit = Some(limit as usize);
+        0
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
 
-pub(super) extern "C" fn rt_task_scope_join(ctx: *mut JitContext, scope_id: u64, out: *mut u8) -> u32 {
-    let Some(hdr) = snapshot_dispatch_header(ctx) else {
-        return TrapCode::Panic as u32;
-    };
-    let (items, module, sync) = match with_host_mut(ctx, |host| {
-        let items = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&scope_id);
-        if items.is_some() {
-            host.free_count += 1;
-        }
-        (items, Arc::clone(&host.module), Arc::clone(&host.sync))
-    }) {
-        Some((Some(items), m, s)) => (items, m, s),
-        Some((None, _, _)) => return TrapCode::StaleHandle as u32,
-        None => return TrapCode::Panic as u32,
-    };
+fn run_batch_with_host_inputs(
+    ctx: *mut JitContext,
+    hdr: crate::trampoline::DispatchHeader,
+    module: Arc<Module>,
+    sync: Arc<JitSyncState>,
+    items: &[ScopeItem],
+) -> Result<i32, u32> {
     let inputs = with_host_mut(ctx, |host| {
         if host.buffers.is_empty() && host.type_pool.is_empty() && host.parent_inputs.is_none() {
             return None;
@@ -922,19 +917,93 @@ pub(super) extern "C" fn rt_task_scope_join(ctx: *mut JitContext, scope_id: u64,
             parent: host.parent_inputs.clone(),
             next_handle: host.next_table_handle,
         }))
-    }).flatten();
-    let trap_rc = run_tasks_on_pool(hdr, module, sync, &items, inputs.as_ref());
+    })
+    .flatten();
+    let trap_rc = run_tasks_on_pool(hdr, module, sync, items, inputs.as_ref());
     if let Some(shared) = inputs {
-        // join releases callback captures on all outcomes before the parent
-        // can use its buffers again, including cancellation and child traps.
         let Ok(layer) = Arc::try_unwrap(shared) else {
-            return TrapCode::Panic as u32;
+            return Err(TrapCode::Panic as u32);
         };
         with_host_mut(ctx, |host| {
             host.buffers = layer.buffers;
             host.type_pool = layer.types;
         });
     }
+    Ok(trap_rc)
+}
+
+pub(super) extern "C" fn rt_task_spawn(
+    ctx: *mut JitContext,
+    scope_id: u64,
+    task_fid: u32,
+    cancel_fid: i32,
+    ctx_arg: u64,
+    out: *mut u8,
+) -> u32 {
+    let prep = with_host_mut(ctx, |host| {
+        let mut scopes = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = scopes.get_mut(&scope_id) else {
+            return Err(TrapCode::StaleHandle as u32);
+        };
+        if state.failed != 0 {
+            return Ok((0u64, None, Arc::clone(&host.module), Arc::clone(&host.sync)));
+        }
+        let cancel = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
+        let tid = state.items.len() as u64 + 1;
+        state.items.push((FuncId(task_fid), cancel, ctx_arg));
+        let batch = state
+            .limit
+            .filter(|&lim| state.items.len() >= lim)
+            .map(|_| std::mem::take(&mut state.items));
+        Ok((tid, batch, Arc::clone(&host.module), Arc::clone(&host.sync)))
+    });
+    let (tid, batch, module, sync) = match prep {
+        Some(Ok(v)) => v,
+        Some(Err(rc)) => return rc,
+        None => return TrapCode::Panic as u32,
+    };
+    if let Some(items) = batch {
+        let Some(hdr) = snapshot_dispatch_header(ctx) else {
+            return TrapCode::Panic as u32;
+        };
+        match run_batch_with_host_inputs(ctx, hdr, module, sync, &items) {
+            Ok(trap_rc) if trap_rc != 0 => {
+                let _ = with_host_mut(ctx, |host| {
+                    if let Some(state) = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&scope_id) {
+                        state.failed = trap_rc;
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(rc) => return rc,
+        }
+    }
+    if write_raw_u64(out, tid) { 0 } else { TrapCode::Panic as u32 }
+}
+
+pub(super) extern "C" fn rt_task_scope_join(ctx: *mut JitContext, scope_id: u64, out: *mut u8) -> u32 {
+    let Some(hdr) = snapshot_dispatch_header(ctx) else {
+        return TrapCode::Panic as u32;
+    };
+    let (state, module, sync) = match with_host_mut(ctx, |host| {
+        let state = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&scope_id);
+        if state.is_some() {
+            host.free_count += 1;
+        }
+        (state, Arc::clone(&host.module), Arc::clone(&host.sync))
+    }) {
+        Some((Some(state), m, s)) => (state, m, s),
+        Some((None, _, _)) => return TrapCode::StaleHandle as u32,
+        None => return TrapCode::Panic as u32,
+    };
+    let trap_rc = if state.failed != 0 {
+        state.failed
+    } else {
+        match run_batch_with_host_inputs(ctx, hdr, module, sync, &state.items) {
+            Ok(rc) => rc,
+            Err(rc) => return rc,
+        }
+    };
     if write_raw_u32(out, trap_rc as u32) { 0 } else { TrapCode::Panic as u32 }
 }
 

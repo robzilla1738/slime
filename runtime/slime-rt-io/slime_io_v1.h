@@ -82,6 +82,10 @@ slime_io_err_t slime_net_v1_create_with_grant(
     size_t max_connections,
     slime_net_v1_t **out_net);
 void slime_net_v1_destroy(slime_net_v1_t *net);
+/* Optional cooperative wait hook invoked by tcp_accept/connect/read/write/poll_ready.
+ * Return: 0 ready, -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
+typedef int (*slime_net_wait_fn)(int fd, short events, uint64_t deadline_ns, short *out_revents);
+void slime_net_v1_set_wait_hook(slime_net_wait_fn hook);
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net);
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net);
 

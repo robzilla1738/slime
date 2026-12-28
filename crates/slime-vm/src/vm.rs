@@ -322,7 +322,7 @@ pub struct Vm<'m> {
     task_schedule: Option<crate::TaskSchedule>,
     task_id: u32,
     last_task_id: u32,
-    task_scopes: HashMap<u64, Vec<(FuncId, Option<FuncId>, u64)>>,
+    task_scopes: HashMap<u64, (Vec<(FuncId, Option<FuncId>, u64)>, Option<usize>, i32)>,
     next_sync_id: u64,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
     last_trap: Option<VmTrapDetail>,
@@ -1262,26 +1262,63 @@ impl<'m> Vm<'m> {
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
                 self.alloc_count += 1;
-                self.task_scopes.insert(id, Vec::new());
+                self.task_scopes.insert(id, (Vec::new(), None, 0));
                 Ok(Value::U64(id))
+            }
+            MirIntrinsic::TaskScopeSetLimit => {
+                let sid = arg_u64(&args, 0, "TaskScopeSetLimit")?;
+                let lim = arg_u64(&args, 1, "TaskScopeSetLimit")?;
+                if lim == 0 {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, sid, 0, "tasks(max: ...) limit must be >= 1", span));
+                }
+                let Some(entry) = self.task_scopes.get_mut(&sid) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                };
+                entry.1 = Some(lim as usize);
+                Ok(Value::Unit)
             }
             MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
                 let sid = arg_u64(&args, 0, "TaskSpawn")?;
                 let ctx_arg = arg_u64(&args, 1, "TaskSpawn")?;
-                let Some(list) = self.task_scopes.get_mut(&sid) else {
-                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                let flush = {
+                    let Some((list, limit, failed)) = self.task_scopes.get_mut(&sid) else {
+                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                    };
+                    if *failed != 0 {
+                        return Ok(Value::U64(0));
+                    }
+                    let tid = list.len() as u64 + 1;
+                    list.push((task_fn, on_cancel, ctx_arg));
+                    limit.filter(|&lim| list.len() >= lim).map(|_| std::mem::take(list)).map(|batch| (tid, batch))
                 };
-                let tid = list.len() as u64 + 1;
-                list.push((task_fn, on_cancel, ctx_arg));
-                Ok(Value::U64(tid))
+                if let Some((tid, batch)) = flush {
+                    let rc = self.run_vm_task_items(&batch, span, caps, tracer)?;
+                    let rc_i32 = match rc {
+                        Value::I32(v) => v,
+                        _ => 0,
+                    };
+                    if rc_i32 != 0 {
+                        if let Some(entry) = self.task_scopes.get_mut(&sid) {
+                            entry.2 = rc_i32;
+                        }
+                    }
+                    Ok(Value::U64(tid))
+                } else {
+                    let tid = self.task_scopes.get(&sid).map_or(0, |e| e.0.len() as u64);
+                    Ok(Value::U64(tid))
+                }
             }
             MirIntrinsic::TaskScopeJoin => {
                 let sid = arg_u64(&args, 0, "TaskScopeJoin")?;
-                let Some(items) = self.task_scopes.remove(&sid) else {
+                let Some((items, _, failed)) = self.task_scopes.remove(&sid) else {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope double-join", span));
                 };
                 self.free_count += 1;
-                self.run_vm_task_items(&items, span, caps, tracer)
+                if failed != 0 {
+                    Ok(Value::I32(failed))
+                } else {
+                    self.run_vm_task_items(&items, span, caps, tracer)
+                }
             }
             MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
                 let _threads = arg_u64(&args, 0, "ParForReduce")?;

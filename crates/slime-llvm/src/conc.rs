@@ -36,6 +36,7 @@ pub(super) fn module_uses_tasks(m: &Module) -> bool {
                     | MirIntrinsic::LockDrop
                     | MirIntrinsic::TaskScopeRun { .. }
                     | MirIntrinsic::TaskScopeNew
+                    | MirIntrinsic::TaskScopeSetLimit
                     | MirIntrinsic::TaskSpawn { .. }
                     | MirIntrinsic::TaskScopeJoin
                     | MirIntrinsic::ParForReduce { .. }
@@ -71,6 +72,7 @@ pub(super) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
 declare ptr @slime_task_pool_create(i64, ptr, ptr)
 declare void @slime_task_pool_destroy(ptr)
 declare ptr @slime_task_scope_create(ptr)
+declare void @slime_task_scope_set_limit(ptr, i64)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
@@ -764,6 +766,19 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
                 let _ = writeln!(out, "  ret i64 %h");
             }
+        }
+        MirIntrinsic::TaskScopeSetLimit => {
+            let _ = writeln!(out, "  %bad = icmp eq i64 %p1, 0");
+            let _ = writeln!(out, "  br i1 %bad, label %trap, label %ok");
+            let _ = writeln!(out, "trap:");
+            let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "ok:");
+            if !is_wasm {
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  call void @slime_task_scope_set_limit(ptr %s, i64 %p1)");
+            }
+            let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
             if is_wasm {

@@ -805,6 +805,7 @@ impl JitHostState {
             ("slime_rt_lock_with", conc::rt_lock_with as *const u8),
             ("slime_rt_lock_drop", conc::rt_lock_drop as *const u8),
             ("slime_rt_task_scope_new", conc::rt_task_scope_new as *const u8),
+            ("slime_rt_task_scope_set_limit", conc::rt_task_scope_set_limit as *const u8),
             ("slime_rt_task_spawn", conc::rt_task_spawn as *const u8),
             ("slime_rt_task_scope_join", conc::rt_task_scope_join as *const u8),
             ("slime_rt_par_for_reduce", conc::rt_par_for_reduce as *const u8),

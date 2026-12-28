@@ -1006,27 +1006,35 @@ int slime_tls_connect_fd(
         }
         return SLIME_TLS_ERR_IO;
     }
+    char host_buf[256];
+    const char *verify_name = server_name;
+    size_t sn_len = strlen(server_name);
+    if (sn_len >= 2 && server_name[0] == '[' && server_name[sn_len - 1] == ']' && sn_len - 2 < sizeof(host_buf)) {
+        memcpy(host_buf, server_name + 1, sn_len - 2);
+        host_buf[sn_len - 2] = '\0';
+        verify_name = host_buf;
+    }
     struct in_addr v4;
     struct in6_addr v6;
-    bool is_ip = (inet_pton(AF_INET, server_name, &v4) == 1)
-        || (inet_pton(AF_INET6, server_name, &v6) == 1);
+    bool is_ip = (inet_pton(AF_INET, verify_name, &v4) == 1)
+        || (inet_pton(AF_INET6, verify_name, &v6) == 1);
     X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
     if (!param) {
         SSL_free(ssl);
         return SLIME_TLS_ERR_IO;
     }
     if (is_ip) {
-        if (X509_VERIFY_PARAM_set1_ip_asc(param, server_name) != 1) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, verify_name) != 1) {
             SSL_free(ssl);
             return SLIME_TLS_ERR_INVAL;
         }
     } else {
-        if (SSL_set_tlsext_host_name(ssl, server_name) != 1) {
+        if (SSL_set_tlsext_host_name(ssl, verify_name) != 1) {
             SSL_free(ssl);
             return SLIME_TLS_ERR_INVAL;
         }
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (X509_VERIFY_PARAM_set1_host(param, server_name, 0) != 1) {
+        if (X509_VERIFY_PARAM_set1_host(param, verify_name, 0) != 1) {
             SSL_free(ssl);
             return SLIME_TLS_ERR_INVAL;
         }

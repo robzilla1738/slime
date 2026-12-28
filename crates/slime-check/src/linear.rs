@@ -661,6 +661,47 @@ impl<'a> LinearChecker<'a> {
         }
     }
 
+    fn check_spawn_closure(&mut self, body: &HirExpr, flow: &mut Flow) {
+        // Single-shot `spawn { ... }` takes ownership of any live outer `@linear`
+        // locals it mentions (consumed in the outer flow and required to be
+        // consumed before the task exits). Borrowed linear params stay forbidden.
+        let mut free = Vec::new();
+        super::collect_expr_free_locals(body, &HashSet::new(), &mut free);
+        let mut cflow = Flow::new();
+        let mut moved = HashSet::new();
+        for (lid, _sp) in free {
+            if self.is_local_linear(lid) && moved.insert(lid) {
+                if self.borrowed_linear_params.contains(&lid) {
+                    continue;
+                }
+                if flow
+                    .states
+                    .get(&lid)
+                    .copied()
+                    .is_some_and(ValState::is_potentially_live)
+                {
+                    flow.set(lid, ValState::Consumed);
+                    cflow.set(lid, ValState::Live(body.span));
+                }
+            }
+        }
+        let mut outer = HashSet::new();
+        outer.extend(self.borrowed_linear_params.iter().copied());
+        if let Some(ref prev) = self.closure_outer_locals {
+            outer.extend(prev.iter().copied());
+        }
+        let prev_outer = self.closure_outer_locals.replace(outer);
+        let prev_borrowed = std::mem::take(&mut self.borrowed_linear_params);
+        let prev_loops = std::mem::take(&mut self.loops);
+        let _ = self.check_expr(body, &mut cflow, UseMode::Consume);
+        if cflow.reachable {
+            self.assert_all_consumed(&cflow, body.span, "spawned task exits");
+        }
+        self.loops = prev_loops;
+        self.borrowed_linear_params = prev_borrowed;
+        self.closure_outer_locals = prev_outer;
+    }
+
     fn check_expr(&mut self, expr: &HirExpr, flow: &mut Flow, mode: UseMode) -> bool {
         let expr_ty = self.expr_ty(expr.id);
         let is_lin = self.is_ty_linear(&expr_ty);
@@ -1168,6 +1209,20 @@ impl<'a> LinearChecker<'a> {
                 false
             }
             HirExprKind::Call { callee, args, .. } => {
+                if matches!(
+                    &callee.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(slime_hir::BuiltinSym::FnSpawn),
+                        ..
+                    }
+                ) {
+                    if let Some(arg0) = args.first() {
+                        if let HirExprKind::Closure { body, .. } = &arg0.value.kind {
+                            self.check_spawn_closure(body, flow);
+                            return false;
+                        }
+                    }
+                }
                 let param_modes = self.callee_param_modes(callee);
                 self.check_discard(callee, flow, "callee expression discards a `@linear` value");
                 for (i, arg) in args.iter().enumerate() {

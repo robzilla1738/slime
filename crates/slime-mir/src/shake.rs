@@ -215,6 +215,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                 | MirIntrinsic::LockRelease
                 | MirIntrinsic::LockDrop
                 | MirIntrinsic::TaskScopeNew
+                | MirIntrinsic::TaskScopeSetLimit
                 | MirIntrinsic::TaskScopeJoin
                 | MirIntrinsic::FAsinF32
                 | MirIntrinsic::FAcosF32

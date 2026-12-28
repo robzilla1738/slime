@@ -2626,7 +2626,11 @@ impl<'a> Parser<'a> {
                 if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_comptime_for_expr();
                 }
-                if name == "tasks" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
+                if name == "tasks"
+                    && self
+                        .peek_at(1)
+                        .is_some_and(|t| t.kind == TokenKind::LBrace || t.kind == TokenKind::LParen)
+                {
                     return self.parse_tasks_expr();
                 }
                 if name == "spawn" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
@@ -3490,9 +3494,40 @@ impl<'a> Parser<'a> {
 
     fn parse_tasks_expr(&mut self) -> Expr {
         let kw = self.bump().span;
+        let mut limit_expr: Option<Expr> = None;
+        if self.eat(&TokenKind::LParen).is_some() {
+            match self.cur_kind().clone() {
+                TokenKind::Ident(s) if s == "max" => {
+                    let _ = self.bump();
+                    let _ = self.expect(&TokenKind::Colon, " after `max` in `tasks(max: N) { ... }`");
+                }
+                _ => {
+                    self.error_expected("`max: <limit>` in `tasks(max: N) { ... }`");
+                }
+            }
+            let lim = self.parse_expr(true);
+            let _ = self.expect(&TokenKind::RParen, " after `tasks(max: N)`");
+            limit_expr = Some(lim);
+        }
         let block = self.parse_block();
         let span = kw.merge(block.span);
-        Self::make_sentinel_call("__slime_tasks", kw, None, Expr { kind: ExprKind::Block(block), span }, span)
+        let mut call = Self::make_sentinel_call(
+            "__slime_tasks",
+            kw,
+            None,
+            Expr { kind: ExprKind::Block(block), span },
+            span,
+        );
+        if let (Some(lim), ExprKind::Call { args, .. }) = (limit_expr, &mut call.kind) {
+            let lim_span = lim.span;
+            args.push(CallArg {
+                label: Some(Ident::new("max", lim_span)),
+                mode: ArgMode::Normal,
+                value: lim,
+                span: lim_span,
+            });
+        }
+        call
     }
 
     fn parse_spawn_expr(&mut self) -> Expr {

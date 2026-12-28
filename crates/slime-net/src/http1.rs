@@ -138,9 +138,18 @@ impl<'a> Http1Request<'a> {
             .map_err(|_| Http1Error::Malformed("non-UTF8 header bytes"))?;
         let mut lines = head.split("\r\n");
         let req_line = lines.next().ok_or(Http1Error::Malformed("missing request line"))?;
+        if has_ctl_or_nul(req_line) {
+            return Err(Http1Error::Malformed("control byte in request line"));
+        }
         let mut parts = req_line.split(' ');
-        let method = parts.next().filter(|s| !s.is_empty()).ok_or(Http1Error::Malformed("bad method"))?;
-        let target = parts.next().filter(|s| !s.is_empty()).ok_or(Http1Error::Malformed("bad target"))?;
+        let method = parts
+            .next()
+            .filter(|s| is_valid_header_name(s))
+            .ok_or(Http1Error::Malformed("bad method"))?;
+        let target = parts
+            .next()
+            .filter(|s| !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b == 0x7f))
+            .ok_or(Http1Error::Malformed("bad target"))?;
         let version = parts.next().ok_or(Http1Error::Malformed("missing version"))?;
         if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
             return Err(Http1Error::Malformed("invalid HTTP version"));
@@ -152,6 +161,9 @@ impl<'a> Http1Request<'a> {
         let mut keep_alive = version == "HTTP/1.1";
 
         for line in lines {
+            if has_ctl_or_nul(line) {
+                return Err(Http1Error::Malformed("control byte in header line"));
+            }
             if headers.len() >= cfg.max_headers {
                 return Err(Http1Error::HeaderLimit);
             }
@@ -255,6 +267,19 @@ impl Http1Response {
         b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()
     }
 
+    /// Encode this response as HTTP/1.1 wire bytes, rejecting CRLF/CTL injection.
+    pub fn encode_checked(&self) -> Result<Vec<u8>, Http1Error> {
+        if !(100..=599).contains(&self.status) || has_ctl_or_nul(&self.reason) {
+            return Err(Http1Error::Malformed("invalid response status or reason"));
+        }
+        for (k, v) in &self.headers {
+            if !is_valid_header_name(k) || has_ctl_or_nul(v) {
+                return Err(Http1Error::Malformed("invalid response header"));
+            }
+        }
+        Ok(self.encode())
+    }
+
     /// Encode this response as HTTP/1.1 wire bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut head = String::new();
@@ -295,6 +320,9 @@ impl Http1Response {
             .map_err(|_| Http1Error::Malformed("non-UTF8 status headers"))?;
         let mut lines = head.split("\r\n");
         let status_line = lines.next().ok_or(Http1Error::Malformed("missing status line"))?;
+        if has_ctl_or_nul(status_line) {
+            return Err(Http1Error::Malformed("control byte in status line"));
+        }
         let mut sp = status_line.splitn(3, ' ');
         let ver = sp.next().ok_or(Http1Error::Malformed("missing version"))?;
         if !matches!(ver, "HTTP/1.1" | "HTTP/1.0") {
@@ -302,7 +330,9 @@ impl Http1Response {
         }
         let status = sp
             .next()
+            .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&c| (100..=599).contains(&c))
             .ok_or(Http1Error::Malformed("invalid status code"))?;
         let reason = sp.next().unwrap_or("").to_string();
 
@@ -311,6 +341,9 @@ impl Http1Response {
         let mut chunked = false;
         let mut keep_alive = ver == "HTTP/1.1";
         for line in lines {
+            if has_ctl_or_nul(line) {
+                return Err(Http1Error::Malformed("control byte in response header"));
+            }
             if headers.len() >= cfg.max_headers {
                 return Err(Http1Error::HeaderLimit);
             }
@@ -650,7 +683,31 @@ fn check_deadline(started_at: Option<Instant>, deadline: Duration) -> Result<(),
 }
 
 fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty() && !name.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn has_ctl_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn parse_strict_decimal(val: &str) -> Option<usize> {
