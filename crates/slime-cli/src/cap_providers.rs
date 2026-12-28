@@ -57,6 +57,11 @@ impl RunIoConfig {
             let port: u16 = port_s
                 .parse()
                 .map_err(|_| format!("invalid `--grant-net` port in `{raw}`"))?;
+            if port == 0 {
+                return Err(format!(
+                    "invalid `--grant-net` port `0` in `{raw}` (use `loopback` for ephemeral ports or a port in 1..=65535)"
+                ));
+            }
             let mut g = NetGrant::loopback(256);
             g.bind_addrs = vec![SocketAddr::loopback(port)];
             g.connect_addrs = vec![SocketAddr::loopback(port)];
@@ -210,7 +215,14 @@ impl HostCapabilities {
                 } else {
                     NetGrant::loopback(256)
                 };
-                let db = DbRpcClient::with_grant(":memory:".to_owned());
+                let db = match cfg.db_grant.as_deref() {
+                    None | Some(":memory:") => DbRpcClient::with_grant(":memory:".to_owned()),
+                    Some(other) => {
+                        return Err(format!(
+                            "`--io-mode memory` only supports `--grant-db :memory:` (got `{other}`)"
+                        ));
+                    }
+                };
                 Ok(Self::Memory(Box::new(MemoryCaps {
                     fs: MemFs::with_grant(fs_grant),
                     net: LoopbackNet::with_grant(net_grant),
@@ -1442,5 +1454,48 @@ mod tests {
             vm_sb.call_by_name_with_caps("tick", Vec::new(), &mut sb, None),
             Err(slime_vm::VmError::Trap { code: TrapCode::MissingCapability, .. })
         ));
+    }
+
+    #[test]
+    fn net_grant_rejects_port_zero_and_memory_mode_rejects_file_db_grant() {
+        let zero = RunIoConfig {
+            net_grant: Some("127.0.0.1:0".to_owned()),
+            ..RunIoConfig::default()
+        };
+        assert!(zero.net_grant().is_err());
+
+        let exact = RunIoConfig {
+            net_grant: Some("127.0.0.1:8080".to_owned()),
+            ..RunIoConfig::default()
+        };
+        let g = exact.net_grant().expect("port 8080");
+        assert_eq!(g.bind_addrs, vec![SocketAddr::loopback(8080)]);
+
+        assert!(RunIoConfig {
+            net_grant: Some("loopback".to_owned()),
+            ..RunIoConfig::default()
+        }
+        .net_grant()
+        .is_ok());
+
+        let mem_default = RunIoConfig {
+            mode: IoMode::Memory,
+            ..RunIoConfig::default()
+        };
+        assert!(HostCapabilities::from_config(&mem_default).is_ok());
+
+        let mem_inline = RunIoConfig {
+            mode: IoMode::Memory,
+            db_grant: Some(":memory:".to_owned()),
+            ..RunIoConfig::default()
+        };
+        assert!(HostCapabilities::from_config(&mem_inline).is_ok());
+
+        let mem_file = RunIoConfig {
+            mode: IoMode::Memory,
+            db_grant: Some("/tmp/not-memory.sqlite".to_owned()),
+            ..RunIoConfig::default()
+        };
+        assert!(HostCapabilities::from_config(&mem_file).is_err());
     }
 }

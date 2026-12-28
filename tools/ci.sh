@@ -98,6 +98,14 @@ EOF
     fi
     clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
       runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_slime_rt.c -o "$tmp/t_asan" && "$tmp/t_asan" || exit 1
+    clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer \
+      -DSLIME_IO_NO_RECORD \
+      runtime/slime-rt-io/slime_io.c runtime/slime-rt-io/slime_io_v1.c runtime/slime-rt-io/slime_net_v1.c \
+      runtime/slime-rt-io/slime_cap_fs.c runtime/slime-rt-io/slime_cap_net.c runtime/slime-rt-io/test_slime_caps.c \
+      -o "$tmp/t_caps" && "$tmp/t_caps" || exit 1
+    clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer \
+      runtime/slime-rt-store/slime_store.c runtime/slime-rt-store/slime_cap_db.c runtime/slime-rt-store/test_slime_cap_db.c \
+      -lsqlite3 -o "$tmp/t_cap_db" && "$tmp/t_cap_db" || exit 1
   ); then
     rc=1
   fi

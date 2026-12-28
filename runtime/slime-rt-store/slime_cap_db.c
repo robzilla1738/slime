@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 
 static char *dup_cstr(const uint8_t *ptr, uint64_t len) {
-    if (len > 0 && !ptr) return NULL;
+    if (len > 0 && (!ptr || memchr(ptr, 0, (size_t)len))) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
     if (!s) return NULL;
     if (len > 0) memcpy(s, ptr, (size_t)len);

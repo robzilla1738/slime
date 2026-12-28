@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -28,6 +29,10 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 static uint64_t monotonic_now_ns(void) {
     struct timespec ts;
@@ -233,7 +238,7 @@ slime_io_err_t slime_io_v1_fs_open(
     pthread_mutex_unlock(&fs->mu);
     if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
 
-    char pbuf[1024];
+    char pbuf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_path, pbuf, sizeof(pbuf), segs, 64, &n);
@@ -320,7 +325,7 @@ slime_io_err_t slime_io_v1_fs_file_write(
 slime_io_err_t slime_io_v1_fs_stat(slime_io_v1_fs_t *fs, const char *rel_path, slime_fs_meta_t *out_meta) {
     if (!fs || !out_meta) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted) return SLIME_IO_ERR_PERMISSION_DENIED;
-    char pbuf[1024];
+    char pbuf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_path, pbuf, sizeof(pbuf), segs, 64, &n);
@@ -365,7 +370,7 @@ slime_io_err_t slime_io_v1_fs_file_sync(slime_io_v1_fs_t *fs, uint64_t handle) {
 slime_io_err_t slime_io_v1_fs_rename(slime_io_v1_fs_t *fs, const char *from_rel, const char *to_rel) {
     if (!fs) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted || fs->readonly) return SLIME_IO_ERR_PERMISSION_DENIED;
-    char fbuf[1024], tbuf[1024];
+    char fbuf[PATH_MAX], tbuf[PATH_MAX];
     const char *fsegs[64], *tsegs[64];
     size_t fn = 0, tn = 0;
     slime_io_err_t err = validate_rel_path(from_rel, fbuf, sizeof(fbuf), fsegs, 64, &fn);
@@ -406,7 +411,7 @@ slime_io_err_t slime_io_v1_fs_file_close(slime_io_v1_fs_t *fs, uint64_t handle) 
 slime_io_err_t slime_io_v1_fs_sync_dir(slime_io_v1_fs_t *fs, const char *rel_dir) {
     if (!fs) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted) return SLIME_IO_ERR_PERMISSION_DENIED;
-    char pbuf[1024];
+    char pbuf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_dir, pbuf, sizeof(pbuf), segs, 64, &n);
@@ -433,7 +438,7 @@ slime_io_err_t slime_io_v1_fs_sync_dir(slime_io_v1_fs_t *fs, const char *rel_dir
 slime_io_err_t slime_io_v1_fs_remove(slime_io_v1_fs_t *fs, const char *rel_path) {
     if (!fs) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted || fs->readonly) return SLIME_IO_ERR_PERMISSION_DENIED;
-    char pbuf[1024];
+    char pbuf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_path, pbuf, sizeof(pbuf), segs, 64, &n);
@@ -457,7 +462,7 @@ slime_io_err_t slime_io_v1_fs_remove(slime_io_v1_fs_t *fs, const char *rel_path)
 slime_io_err_t slime_io_v1_fs_mkdir_all(slime_io_v1_fs_t *fs, const char *rel_dir) {
     if (!fs) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted || fs->readonly) return SLIME_IO_ERR_PERMISSION_DENIED;
-    char pbuf[1024];
+    char pbuf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_dir, pbuf, sizeof(pbuf), segs, 64, &n);
@@ -491,7 +496,7 @@ static int cmp_cstr(const void *a, const void *b) {
 slime_io_err_t slime_io_v1_fs_read_dir(slime_io_v1_fs_t *fs, const char *rel_dir, char ***out_names, size_t *out_count) {
     if (!fs || !out_names || !out_count) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted) return SLIME_IO_ERR_PERMISSION_DENIED;
-    char pbuf[1024];
+    char pbuf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_dir, pbuf, sizeof(pbuf), segs, 64, &n);
@@ -546,7 +551,7 @@ slime_io_err_t slime_io_v1_fs_write_atomic(
     if (!fs || (len && !data)) return SLIME_IO_ERR_INVALID_INPUT;
     if (!fs->granted || fs->readonly) return SLIME_IO_ERR_PERMISSION_DENIED;
     if (len > 16u * 1024u * 1024u) return SLIME_IO_ERR_NO_SPACE;
-    char buf[1024];
+    char buf[PATH_MAX];
     const char *segs[64];
     size_t n = 0;
     slime_io_err_t rc = validate_rel_path(rel_path, buf, sizeof(buf), segs, 64, &n);

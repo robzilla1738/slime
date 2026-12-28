@@ -1,7 +1,7 @@
 /*
  * Generic C11 rooted Fs capability bridge matching `contracts/v007_ops.toml`.
  * Ambient filesystem access is DENIED by default unless `SLIME_GRANT_FS_ROOT`
- * is set in the environment (optional `SLIME_GRANT_FS_RO=1` for read-only).
+ * is set in the environment (optional `SLIME_GRANT_FS_RO`; any non-empty value except `"0"` enables read-only).
  * Zero Net, Store, TLS, or Recorder dependencies.
  */
 #if defined(__APPLE__)
@@ -14,9 +14,14 @@
 
 #include "slime_io_v1.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 static slime_io_v1_fs_t *s_fs = NULL;
 static pthread_once_t s_fs_once = PTHREAD_ONCE_INIT;
@@ -25,7 +30,7 @@ static void init_fs(void) {
     const char *root = getenv("SLIME_GRANT_FS_ROOT");
     if (root && root[0] != '\0') {
         const char *ro_env = getenv("SLIME_GRANT_FS_RO");
-        int ro = (ro_env && strcmp(ro_env, "1") == 0) ? 1 : 0;
+        int ro = (ro_env && ro_env[0] != '\0' && strcmp(ro_env, "0") != 0) ? 1 : 0;
         if (slime_io_v1_fs_create_rooted(root, ro, 256u, &s_fs) == SLIME_IO_OK) {
             return;
         }
@@ -39,7 +44,7 @@ static slime_io_v1_fs_t *cap_fs(void) {
 }
 
 static char *dup_cstr(const uint8_t *ptr, uint64_t len) {
-    if (!ptr || len == 0 || len >= 1024 || memchr(ptr, 0, (size_t)len)) return NULL;
+    if (!ptr || len == 0 || len >= PATH_MAX || memchr(ptr, 0, (size_t)len)) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
     if (!s) return NULL;
     if (len > 0) memcpy(s, ptr, (size_t)len);

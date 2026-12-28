@@ -1,7 +1,7 @@
 /*
  * Generic C11 grant-enforced TCP Net capability bridge matching `contracts/v007_ops.toml`.
  * Ambient networking is DENIED by default unless `SLIME_GRANT_NET` is set to
- * `"loopback"` or `"127.0.0.1:<port>"`.
+ * `"loopback"` or `"127.0.0.1:<port>"` (port 1-65535).
  * Zero Fs, Store, TLS, or Recorder dependencies.
  */
 #if defined(__APPLE__)
@@ -37,7 +37,7 @@ static void init_net(void) {
     } else if (grant && strncmp(grant, "127.0.0.1:", 10) == 0) {
         char *end = NULL;
         long p = strtol(grant + 10, &end, 10);
-        if (end && *end == '\0' && p >= 0 && p <= 65535) {
+        if (grant[10] >= '0' && grant[10] <= '9' && end && *end == '\0' && p >= 1 && p <= 65535) {
             s_net_port_restricted = 1;
             s_net_allowed_port = (uint16_t)p;
             if (slime_net_v1_create_loopback(256u, &s_net) == SLIME_IO_OK) return;

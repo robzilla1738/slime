@@ -758,8 +758,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
             }
             "--grant-fs" => {
                 let root = next_arg(args, &mut i, "--grant-fs")?;
-                let ro = io_cfg.fs_root.as_ref().is_some_and(|(_, r)| *r);
-                io_cfg.fs_root = Some((std::path::PathBuf::from(root), ro));
+                io_cfg.fs_root = Some((std::path::PathBuf::from(root), false));
             }
             "--grant-fs-ro" => {
                 if let Some((_, ro)) = io_cfg.fs_root.as_mut() {
@@ -856,6 +855,29 @@ fn run_help_lists_and_demonstrates_every_parsed_option() {
     }
     assert_eq!(flags, listed, "run usage and parser disagree");
     assert_eq!(flags, shown, "run examples and parser disagree");
+}
+
+#[test]
+fn grant_fs_resets_read_only_for_subsequent_grant() {
+    let parse = |raw: &[&str]| {
+        let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+        match parse_run(&args).expect("parse_run") {
+            Command::Run { io_cfg, .. } => io_cfg.fs_root,
+            _ => panic!("expected Command::Run"),
+        }
+    };
+    assert_eq!(
+        parse(&["app.slime", "--grant-fs", "./a", "--grant-fs-ro", "--grant-fs", "./b"]),
+        Some((std::path::PathBuf::from("./b"), false))
+    );
+    assert_eq!(
+        parse(&["app.slime", "--grant-fs", "./a", "--grant-fs-ro"]),
+        Some((std::path::PathBuf::from("./a"), true))
+    );
+    assert_eq!(
+        parse(&["app.slime", "--grant-fs", "./a", "--grant-fs", "./b", "--grant-fs-ro"]),
+        Some((std::path::PathBuf::from("./b"), true))
+    );
 }
 
 fn parse_sims(args: &[String], i: &mut usize) -> Result<usize, String> {
