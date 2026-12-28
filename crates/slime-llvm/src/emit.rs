@@ -1452,7 +1452,7 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
     if record {
         out.push_str("@slime_record_heap_active = external global i8\n");
         out.push_str("declare void @slime_runtime_record_alloc(ptr, i64)\n");
-        out.push_str("declare void @slime_runtime_record_free(ptr)\n");
+        out.push_str("declare void @slime_runtime_record_free_release(ptr)\n");
     }
     let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind #0 {{");
     let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
@@ -1484,8 +1484,8 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
         out.push_str("  %rn = icmp ne i8 %ra, 0\n");
         out.push_str("  br i1 %rn, label %rec_free, label %call_free\n");
         out.push_str("rec_free:\n");
-        out.push_str("  call void @slime_runtime_record_free(ptr %p)\n");
-        out.push_str("  br label %call_free\n");
+        out.push_str("  call void @slime_runtime_record_free_release(ptr %p)\n");
+        out.push_str("  br label %done\n");
         out.push_str("call_free:\n");
     }
     let _ = writeln!(out, "  call void @free(ptr %p)");

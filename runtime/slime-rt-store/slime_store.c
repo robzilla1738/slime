@@ -425,6 +425,11 @@ typedef struct {
     bool rowids, baseline;
     byte_buf_t changes;
     uint32_t entries;
+    byte_buf_t ref_tpl;
+    size_t ref_ddl_len;
+    uint64_t ref_schema_ver;
+    byte_buf_t cols_tpl;
+    uint64_t cols_schema_ver;
 } record_scan_t;
 
 typedef struct {
@@ -997,6 +1002,8 @@ static void release_scan(record_scan_t *scan) {
     sqlite3_free(scan->table);
     free(scan->ddl);
     free(scan->changes.data);
+    free(scan->ref_tpl.data);
+    free(scan->cols_tpl.data);
     *scan = (record_scan_t){0};
 }
 
@@ -1299,6 +1306,9 @@ static void release_snapshot(v1_conn_t *conn, byte_buf_t *buf) {
      * A later small observation can start again at the normal minimum. */
     if (buf->data && buf->cap <= RECORD_HINT_MAX && !buf->truncated) {
         memset(buf->data, 0, buf->len);
+        if (conn->queries.scratch.data && conn->queries.scratch.data != buf->data) {
+            free(conn->queries.scratch.data);
+        }
         conn->queries.scratch = (byte_buf_t){.data = buf->data, .cap = buf->cap};
     } else {
         free(buf->data);
@@ -1520,7 +1530,22 @@ static int serialize_table_slmp(
         sqlite3_reset(ds);
         return SQLITE_TOOBIG;
     }
+    /* Borrow scratch before the ref_tpl fast path so repeated SLMP v2 ref
+     * prestates reuse conn->queries.scratch instead of allocating and leaking. */
     if (prestate) reserve_snapshot(conn, out_buf, scan->prestate_hint);
+    size_t hdr_start = out_buf->len;
+    if (delta && prestate && !scan_rows && scan->ref_tpl.len > 0u &&
+        scan->ref_schema_ver == schema_ver && scan->ref_ddl_len == ddl_len) {
+        if (!buf_push(out_buf, scan->ref_tpl.data, scan->ref_tpl.len)) {
+            return out_buf->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
+        }
+        write_u64_le(out_buf->data + hdr_start + 17u, schema_ver);
+        write_u64_le(out_buf->data + hdr_start + 25u, user_ver);
+        scan->prestate_hint = out_buf->len;
+        scan->baseline = true;
+        *out_rows = 0u;
+        return SQLITE_OK;
+    }
     bool ok = buf_push(out_buf, "SLMP", 4u);
     ok = ok && buf_push_u32_le(out_buf, delta ? 2u : 1u);
     if (delta) {
@@ -1533,18 +1558,49 @@ static int serialize_table_slmp(
     ok = ok && buf_push(out_buf, table, tlen);
     ok = ok && buf_push_u32_le(out_buf, (uint32_t)ddl_len);
     if (ddl_len > 0u) ok = ok && buf_push(out_buf, ddl, ddl_len);
-    ok = ok && buf_push_u32_le(out_buf, col_count);
-    size_t row_count_pos = out_buf->len;
-    ok = ok && buf_push_u32_le(out_buf, 0u);
-    for (uint32_t c = 0u; ok && c < col_count; ++c) {
-        const char *cn = sqlite3_column_name(ds, (int)c + offset);
-        size_t cnlen = cn ? strlen(cn) : 0u;
-        if (!cn || cnlen > UINT16_MAX) {
-            int err = cn ? SQLITE_TOOBIG : SQLITE_NOMEM;
-            sqlite3_reset(ds);
-            return err;
+    size_t row_count_pos = 0u;
+    bool used_cached_cols = delta && !scan_rows && scan->cols_tpl.len >= 8u &&
+                            scan->cols_schema_ver == schema_ver;
+    if (used_cached_cols) {
+        row_count_pos = out_buf->len + 4u;
+        ok = ok && buf_push(out_buf, scan->cols_tpl.data, scan->cols_tpl.len);
+    } else {
+        size_t cols_start = out_buf->len;
+        ok = ok && buf_push_u32_le(out_buf, col_count);
+        row_count_pos = out_buf->len;
+        ok = ok && buf_push_u32_le(out_buf, 0u);
+        for (uint32_t c = 0u; ok && c < col_count; ++c) {
+            const char *cn = sqlite3_column_name(ds, (int)c + offset);
+            size_t cnlen = cn ? strlen(cn) : 0u;
+            if (!cn || cnlen > UINT16_MAX) {
+                int err = cn ? SQLITE_TOOBIG : SQLITE_NOMEM;
+                sqlite3_reset(ds);
+                return err;
+            }
+            ok = buf_push_u16_le(out_buf, (uint16_t)cnlen) && buf_push(out_buf, cn, cnlen);
         }
-        ok = buf_push_u16_le(out_buf, (uint16_t)cnlen) && buf_push(out_buf, cn, cnlen);
+        if (ok && delta) {
+            size_t clen = out_buf->len - cols_start;
+            scan->cols_tpl.len = 0u;
+            if (buf_push(&scan->cols_tpl, out_buf->data + cols_start, clen)) {
+                scan->cols_schema_ver = schema_ver;
+            } else {
+                free(scan->cols_tpl.data);
+                scan->cols_tpl = (byte_buf_t){0};
+            }
+        }
+    }
+    if (ok && delta && prestate && !scan_rows &&
+        (scan->ref_tpl.len == 0u || scan->ref_schema_ver != schema_ver || scan->ref_ddl_len != ddl_len)) {
+        size_t hlen = out_buf->len - hdr_start;
+        scan->ref_tpl.len = 0u;
+        if (buf_push(&scan->ref_tpl, out_buf->data + hdr_start, hlen)) {
+            scan->ref_ddl_len = ddl_len;
+            scan->ref_schema_ver = schema_ver;
+        } else {
+            free(scan->ref_tpl.data);
+            scan->ref_tpl = (byte_buf_t){0};
+        }
     }
 
     uint32_t row_count = 0u;
@@ -2589,6 +2645,8 @@ static int exec_sql_recorded_locked(v1_conn_t *conn, const char *sql, uint64_t *
             } else {
                 capture_stmt_prestate(conn, &tmp);
             }
+        } else if (tmp.saw_pragma_write) {
+            conn->queries.user_observed = false;
         }
         bool is_ro = sqlite3_stmt_readonly(tmp.raw) != 0;
         sqlite3_int64 before = changes_before_statement(conn);

@@ -1000,6 +1000,196 @@ static void check_watermark_and_staging(const char *output) {
     }
 }
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int stage;
+} epoch_drop_sync_t;
+
+static void *epoch_drop_worker(void *arg) {
+    epoch_drop_sync_t *s = (epoch_drop_sync_t *)arg;
+    uint64_t e1 = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
+    rec_tls_t *t = rec_tls_ensure(e1);
+    assert(t != NULL);
+    /* Stage 2 un-flushed drops in session 1 and wait until session 2 starts. */
+    drop_unbuilt_frame_fast();
+    drop_unbuilt_frame_fast();
+    assert(t->drop_ev == 2u && t->drop_by == 44u);
+    pthread_mutex_lock(&s->mu);
+    s->stage = 1;
+    pthread_cond_signal(&s->cv);
+    while (s->stage < 2) pthread_cond_wait(&s->cv, &s->mu);
+    pthread_mutex_unlock(&s->mu);
+    /* Session 2 must discard stale-epoch buffered drops instead of charging them. */
+    uint64_t e2 = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
+    assert(e2 != e1);
+    t = rec_tls_ensure(e2);
+    assert(t != NULL && t->drop_ev == 0u && t->drop_by == 0u);
+    assert(atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed) == 0u);
+    assert(atomic_load_explicit(&s_rec_dropped_bytes, memory_order_relaxed) == 0u);
+    /* Also verify direct drop_unbuilt_frame_fast() discards stale-epoch drops. */
+    t->epoch = e1;
+    t->drop_ev = 3u;
+    t->drop_by = 66u;
+    drop_unbuilt_frame_fast();
+    assert(t->epoch == e2 && t->drop_ev == 1u && t->drop_by == 22u);
+    assert(atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed) == 0u);
+    t->drop_ev = 0u;
+    t->drop_by = 0u;
+    return NULL;
+}
+
+static void check_free_release_and_drop_batching(const char *output) {
+    unlink(output);
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    rec_tls_t *t = rec_tls_ensure(atomic_load_explicit(&s_q_epoch, memory_order_acquire));
+    assert(t != NULL);
+
+    /* 1. Local cancel + 32-miss batch flush. */
+    void *local = malloc(16);
+    assert(local);
+    slime_runtime_record_alloc(local, 16);
+    assert(t->live_n == 1u);
+    slime_runtime_record_free_release(local);
+    assert(t->live_n == 0u && t->free_n == 0u);
+    for (unsigned i = 0; i < REC_TLS_FREE_CAP - 1u; i++) {
+        void *p = malloc(8);
+        assert(p);
+        slime_runtime_record_free_release(p);
+        assert(t->free_n == i + 1u);
+    }
+    void *trigger = malloc(8);
+    assert(trigger);
+    slime_runtime_record_free_release(trigger);
+    assert(t->free_n == 0u);
+
+    /* 2. Alloc flushes pending free_q so peak_live_bytes stays exact. */
+    void *miss = malloc(8);
+    void *a = malloc(16);
+    assert(miss && a);
+    slime_runtime_record_free_release(miss);
+    assert(t->free_n == 1u);
+    slime_runtime_record_alloc(a, 16);
+    assert(t->free_n == 0u);
+    slime_runtime_record_free_release(a);
+
+    /* 3. Net read flushes pending free_q before staging the HTTP frame. */
+    void *miss2 = malloc(8);
+    assert(miss2);
+    slime_runtime_record_free_release(miss2);
+    assert(t->free_n == 1u);
+    uint64_t h = (UINT64_C(9) << 32) | 1u;
+    const char *req = "GET /fr HTTP/1.1\r\nX-Request-Id: fr\r\n\r\n";
+    slime_runtime_record_net_accept(h);
+    slime_runtime_record_net_read(h, (const uint8_t *)req, strlen(req));
+    assert(t->free_n == 0u);
+
+    /* 4. Saturated exit drains free_q without leaking. */
+    void *miss3 = malloc(8);
+    assert(miss3);
+    slime_runtime_record_free_release(miss3);
+    assert(t->free_n == 1u);
+    atomic_store_explicit(&s_frame_full, 1, memory_order_release);
+    on_exit_flush();
+    assert(t->free_n == 0u);
+    unlink(output);
+
+    /* 5. TLS drop batching: 63 buffered, 64th flushes, remaining 2 flush on exit. */
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    for (unsigned i = 0; i < REC_TLS_DROP_BATCH - 1u; i++) drop_unbuilt_frame_fast();
+    assert(t->drop_ev == REC_TLS_DROP_BATCH - 1u);
+    assert(atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed) == 0u);
+    drop_unbuilt_frame_fast();
+    assert(t->drop_ev == 0u);
+    assert(atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed) == REC_TLS_DROP_BATCH);
+    assert(atomic_load_explicit(&s_rec_dropped_bytes, memory_order_relaxed) == REC_TLS_DROP_BATCH * 22u);
+    drop_unbuilt_frame_fast();
+    drop_unbuilt_frame_fast();
+    on_exit_flush();
+    assert(atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed) == REC_TLS_DROP_BATCH + 2u);
+    assert(atomic_load_explicit(&s_rec_dropped_bytes, memory_order_relaxed) == (REC_TLS_DROP_BATCH + 2u) * 22u);
+    unlink(output);
+
+    /* 6. Surviving worker discards stale-epoch buffered drops in session 2. */
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    epoch_drop_sync_t sync = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .stage = 0};
+    pthread_t w;
+    assert(pthread_create(&w, NULL, epoch_drop_worker, &sync) == 0);
+    pthread_mutex_lock(&sync.mu);
+    while (sync.stage < 1) pthread_cond_wait(&sync.cv, &sync.mu);
+    pthread_mutex_unlock(&sync.mu);
+    on_exit_flush();
+    unlink(output);
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    pthread_mutex_lock(&sync.mu);
+    sync.stage = 2;
+    pthread_cond_signal(&sync.cv);
+    pthread_mutex_unlock(&sync.mu);
+    assert(pthread_join(w, NULL) == 0);
+    pthread_cond_destroy(&sync.cv);
+    pthread_mutex_destroy(&sync.mu);
+    on_exit_flush();
+    assert(atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed) == 0u);
+    assert(atomic_load_explicit(&s_rec_dropped_bytes, memory_order_relaxed) == 0u);
+    unlink(output);
+}
+
+#ifdef SLIME_CAP_DB_ACTIVE
+static void *parked_db_close_worker(void *arg) {
+    epoch_drop_sync_t *s = (epoch_drop_sync_t *)arg;
+    const uint64_t conn_h = (UINT64_C(1) << 32) | 1u;
+    const uint64_t stmt_h = (UINT64_C(1) << 32) | 3u;
+    slime_store_record_event_t evs[4] = {
+        {.event_kind = SLIME_EV_HANDLE_OPEN, .conn = conn_h, .detail = "conn"},
+        {.event_kind = SLIME_EV_HANDLE_OPEN, .conn = conn_h, .stmt = stmt_h, .detail = "stmt"},
+        {.event_kind = SLIME_EV_HANDLE_CLOSE, .conn = conn_h, .stmt = stmt_h, .detail = "stmt"},
+        {.event_kind = SLIME_EV_HANDLE_CLOSE, .conn = conn_h, .detail = "conn"},
+    };
+    for (size_t i = 0; i < 4; i++) on_store_event(NULL, &evs[i]);
+    /* Park without returning so pthread_key_t destructors never run before on_exit_flush(). */
+    pthread_mutex_lock(&s->mu);
+    s->stage = 1;
+    pthread_cond_signal(&s->cv);
+    while (s->stage < 2) pthread_cond_wait(&s->cv, &s->mu);
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+static void check_db_close_flushes_worker_tls(const char *output) {
+    unlink(output);
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled);
+    epoch_drop_sync_t sync = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .stage = 0};
+    pthread_t w;
+    assert(pthread_create(&w, NULL, parked_db_close_worker, &sync) == 0);
+    pthread_mutex_lock(&sync.mu);
+    while (sync.stage < 1) pthread_cond_wait(&sync.cv, &sync.mu);
+    pthread_mutex_unlock(&sync.mu);
+    rec_drain_encoder();
+    size_t opened = 0u, closed = 0u;
+    for (size_t i = 0; i < s_frames_len; i++) {
+        if (s_frames[i].kind == SLIME_EV_HANDLE_OPEN) opened++;
+        else if (s_frames[i].kind == SLIME_EV_HANDLE_CLOSE) closed++;
+    }
+    assert(opened == 2u && closed == 2u);
+    on_exit_flush();
+    pthread_mutex_lock(&sync.mu);
+    sync.stage = 2;
+    pthread_cond_signal(&sync.cv);
+    pthread_mutex_unlock(&sync.mu);
+    assert(pthread_join(w, NULL) == 0);
+    pthread_cond_destroy(&sync.cv);
+    pthread_mutex_destroy(&sync.mu);
+    unlink(output);
+}
+#endif
+
 static void check_concurrent_teardown(const char *output) {
     char policy_path[256];
     snprintf(policy_path, sizeof(policy_path), "%s.policy.toml", output);
@@ -1089,6 +1279,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[1], "whole.slimerun")) check_whole_messages(argv[1]);
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
         else if (!strcmp(argv[1], "watermark.slimerun")) check_watermark_and_staging(argv[1]);
+        else if (!strcmp(argv[1], "free-release.slimerun")) {
+            check_free_release_and_drop_batching(argv[1]);
+#ifdef SLIME_CAP_DB_ACTIVE
+            check_db_close_flushes_worker_tls(argv[1]);
+#endif
+        }
         else if (!strcmp(argv[1], "tsan-teardown.slimerun")) {
             check_notes_precedence();
             check_concurrent_teardown(argv[1]);

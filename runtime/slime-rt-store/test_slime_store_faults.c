@@ -887,6 +887,30 @@ static void test_user_version_rollback_invalidates_cache(void) {
     assert(log.saw_prestate && log.prestate_user_ver == 0u);
     assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
 
+    /* Autocommit PRAGMA user_version=42 must invalidate the cached user_version. */
+    assert(slime_store_v1_exec_sql(conn, "PRAGMA user_version = 42;", 0, NULL) == SLIME_DB_OK);
+    log.saw_prestate = false;
+    log.prestate_user_ver = 999u;
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "INSERT INTO items VALUES(4, 'auto');", 0, NULL) == SLIME_DB_OK);
+    assert(log.saw_prestate && log.prestate_user_ver == 42u);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+
+    /* Repeated SLMP v2 ref prestates must reuse scratch with zero leaks. */
+    slime_store_handle_t sel = 0;
+    assert(slime_store_v1_prepare(conn, "SELECT val FROM items WHERE id=1;", &sel) == SLIME_DB_OK);
+    for (int i = 0; i < 16; i++) {
+        slime_store_handle_t rows = 0;
+        log.saw_prestate = false;
+        log.prestate_user_ver = 999u;
+        assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+        assert(slime_store_v1_query_owned(sel, 0, &rows) == SLIME_DB_OK);
+        assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        assert(log.saw_prestate && log.prestate_user_ver == 42u);
+        assert(slime_store_v1_rollback(tx) == SLIME_DB_OK);
+    }
+    assert(slime_store_v1_finalize(sel) == SLIME_DB_OK);
+
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
     unlink(path);
     char aux[512];

@@ -246,7 +246,7 @@ _Atomic uint8_t slime_record_heap_active = 0;
 enum {
     REC_SLAB_BYTES = 65536u,
     REC_SLAB_MAX_CAP = 256u, /* 16 MiB lazy ceiling */
-    REC_TLS_RAW_BYTES = 16384u,
+    REC_TLS_RAW_BYTES = 32768u,
     REC_OP_NONE = 0u,
     REC_OP_HEAP_BATCH = 1u,
     REC_OP_HTTP_COPY = 2u,
@@ -292,6 +292,8 @@ static inline size_t rec_ptr_hash(uint64_t ptr) {
 
 #define REC_TLS_LIVE_CAP 256u
 #define REC_TLS_LIVE_MAX 128u
+#define REC_TLS_FREE_CAP 32u
+#define REC_TLS_DROP_BATCH 64u
 
 typedef struct {
     uint64_t peak_over_entry;
@@ -306,16 +308,23 @@ typedef struct {
 } rec_live_slot_t;
 
 /* Per-thread live-set cancels same-thread alloc+free pairs before libc free()
- * can hand the address to another thread. Misses flush strictly before free(). */
+ * can hand the address to another thread. Missed frees batch in free_q[] and
+ * flush REC_OP_FREE strictly before calling libc free() outside s_q_mu. */
 typedef struct {
     uint64_t epoch;
     size_t raw_used;
     uint8_t *raw;
+    uint64_t drop_ev;
+    uint64_t drop_by;
     uint32_t live_n;
     uint64_t local_live;
     uint64_t local_peak;
     uint64_t transient_allocs;
     rec_u128_t transient_bytes;
+#ifdef SLIME_RECORD_HEAP
+    uint32_t free_n;
+    void *free_q[REC_TLS_FREE_CAP];
+#endif
     rec_live_slot_t live[REC_TLS_LIVE_CAP];
 } rec_tls_t;
 
@@ -323,8 +332,29 @@ static inline int rec_tls_has_heap(const rec_tls_t *t) {
     return t && (t->live_n != 0u || t->transient_allocs != 0u || t->local_peak != 0u);
 }
 
+static inline int rec_tls_has_free_q(const rec_tls_t *t) {
+#ifdef SLIME_RECORD_HEAP
+    return t && t->free_n != 0u;
+#else
+    (void)t;
+    return 0;
+#endif
+}
+
 static inline int rec_tls_has_any(const rec_tls_t *t) {
-    return t && (t->raw_used != 0u || rec_tls_has_heap(t));
+    return t && (t->raw_used != 0u || rec_tls_has_heap(t) || rec_tls_has_free_q(t));
+}
+
+static inline void rec_flush_drops_tls(rec_tls_t *t) {
+    if (!t || (!t->drop_ev && !t->drop_by)) return;
+    atomic_fetch_add_explicit(&s_rec_dropped_events, t->drop_ev, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_rec_dropped_bytes, t->drop_by, memory_order_relaxed);
+    t->drop_ev = 0u;
+    t->drop_by = 0u;
+}
+
+static inline void rec_release_ptrs(void **ptrs, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) free(ptrs[i]);
 }
 
 static void rec_tls_reset_heap(rec_tls_t *t) {
@@ -385,7 +415,7 @@ static int s_enc_running = 0;
 static pthread_once_t s_atexit_once = PTHREAD_ONCE_INIT;
 static _Thread_local rec_tls_t *s_tls_ptr = NULL;
 
-static void rec_flush_tls_locked(rec_tls_t *t);
+static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n);
 static void rec_sync_queue_limits(size_t budget) {
     size_t cap_bytes = budget < (16u * 1024u * 1024u) ? budget : (16u * 1024u * 1024u);
     size_t max_slabs = (cap_bytes + REC_SLAB_BYTES - 1u) / REC_SLAB_BYTES;
@@ -406,12 +436,19 @@ static void rec_tls_destroy(void *arg) {
     rec_tls_t *t = (rec_tls_t *)arg;
     if (!t) return;
     s_tls_ptr = NULL;
+    if (t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_acquire)) {
+        rec_flush_drops_tls(t);
+    } else {
+        t->drop_ev = 0u;
+        t->drop_by = 0u;
+    }
+    void *to_free[REC_TLS_FREE_CAP];
+    uint32_t free_n = 0u;
     if (rec_tls_has_any(t)) {
         pthread_mutex_lock(&s_q_mu);
-        if (s_q_active && t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_relaxed)) {
-            rec_flush_tls_locked(t);
-        }
+        rec_flush_tls_locked(t, to_free, &free_n);
         pthread_mutex_unlock(&s_q_mu);
+        rec_release_ptrs(to_free, free_n);
     }
     free(t->raw);
     free(t);
@@ -421,8 +458,19 @@ static rec_tls_t *rec_tls_ensure(uint64_t epoch) {
     rec_tls_t *t = s_tls_ptr;
     if (__builtin_expect(t != NULL, 1)) {
         if (__builtin_expect(t->epoch != epoch, 0)) {
+            t->drop_ev = 0u;
+            t->drop_by = 0u;
             t->raw_used = 0u;
             rec_tls_reset_heap(t);
+#ifdef SLIME_RECORD_HEAP
+            if (t->free_n != 0u) {
+                void *to_free[REC_TLS_FREE_CAP];
+                uint32_t n = t->free_n;
+                memcpy(to_free, t->free_q, (size_t)n * sizeof(void *));
+                t->free_n = 0u;
+                rec_release_ptrs(to_free, n);
+            }
+#endif
             t->epoch = epoch;
         }
         return t;
@@ -749,6 +797,10 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
         rec_enqueue(REC_OP_HEAP_INVALID, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
         return;
     }
+    if (t->free_n != 0u) {
+        rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
+        if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) return;
+    }
     if (t->live_n >= REC_TLS_LIVE_MAX) {
         rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
         if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) return;
@@ -767,6 +819,50 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     t->live_n++;
     t->local_live += bytes;
     if (t->local_peak < t->local_live) t->local_peak = t->local_live;
+}
+
+void slime_runtime_record_free_release(void *ptr) {
+    if (!ptr) return;
+    if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) {
+        free(ptr);
+        return;
+    }
+    uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
+    rec_tls_t *t = s_tls_ptr;
+    uint64_t p = (uint64_t)(uintptr_t)ptr;
+    if (t && t->epoch == epoch && t->live_n != 0u) {
+        size_t mask = REC_TLS_LIVE_CAP - 1u;
+        size_t i = rec_ptr_hash(p) & mask;
+        while (t->live[i].ptr && t->live[i].ptr != p) i = (i + 1u) & mask;
+        if (t->live[i].ptr == p) {
+            uint64_t bytes = t->live[i].bytes;
+            size_t hole = i;
+            for (size_t j = (hole + 1u) & mask; t->live[j].ptr; j = (j + 1u) & mask) {
+                size_t ideal = rec_ptr_hash(t->live[j].ptr) & mask;
+                if (((j - ideal) & mask) >= ((j - hole) & mask)) {
+                    t->live[hole] = t->live[j];
+                    hole = j;
+                }
+            }
+            t->live[hole].ptr = 0u;
+            t->live_n--;
+            t->local_live -= bytes;
+            t->transient_allocs++;
+            t->transient_bytes = u128_add(t->transient_bytes, bytes);
+            free(ptr);
+            return;
+        }
+    }
+    t = rec_tls_ensure(epoch);
+    if (!t) {
+        rec_enqueue(REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
+        free(ptr);
+        return;
+    }
+    t->free_q[t->free_n++] = ptr;
+    if (t->free_n == REC_TLS_FREE_CAP) {
+        rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
+    }
 }
 
 void slime_runtime_record_free(const void *ptr) {
@@ -1977,11 +2073,23 @@ static void rec_write_ev_bytes(
     }
 }
 
-/* Flush any staged TLS raw events and then any pending TLS heap batch into
- * the global FIFO queue in exact causal order. Caller holds s_q_mu. */
-static void rec_flush_tls_locked(rec_tls_t *t) {
+/* Flush any staged TLS raw events, pending TLS heap batch, and deferred frees
+ * into the global FIFO queue in exact causal order. Caller holds s_q_mu and
+ * must free out_free[0..*out_free_n-1] strictly after unlocking s_q_mu. */
+static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n) {
+    *out_free_n = 0u;
     if (!rec_tls_has_any(t)) return;
-    if (t->epoch != atomic_load_explicit(&s_q_epoch, memory_order_relaxed)) {
+#ifdef SLIME_RECORD_HEAP
+    uint32_t fn = t->free_n;
+    if (fn != 0u) {
+        memcpy(out_free, t->free_q, (size_t)fn * sizeof(void *));
+        t->free_n = 0u;
+        *out_free_n = fn;
+    }
+#else
+    (void)out_free;
+#endif
+    if (!s_q_active || t->epoch != atomic_load_explicit(&s_q_epoch, memory_order_relaxed)) {
         t->raw_used = 0u;
         rec_tls_reset_heap(t);
         return;
@@ -1995,35 +2103,46 @@ static void rec_flush_tls_locked(rec_tls_t *t) {
         t->raw_used = 0u;
     }
 #ifdef SLIME_RECORD_HEAP
-    if (!rec_tls_has_heap(t)) return;
-    rec_heap_summary_t sum = {
-        .peak_over_entry = t->local_peak,
-        .transient_allocs = t->transient_allocs,
-        .transient_bytes_hi = t->transient_bytes.hi,
-        .transient_bytes_lo = t->transient_bytes.lo,
-    };
-    rec_live_slot_t live_out[REC_TLS_LIVE_MAX];
-    size_t cnt = 0u;
-    if (t->live_n != 0u) {
-        for (size_t i = 0u; i < REC_TLS_LIVE_CAP && cnt < REC_TLS_LIVE_MAX; i++) {
-            if (t->live[i].ptr) {
-                live_out[cnt++] = t->live[i];
-                t->live[i].ptr = 0u;
+    if (rec_tls_has_heap(t)) {
+        rec_heap_summary_t sum = {
+            .peak_over_entry = t->local_peak,
+            .transient_allocs = t->transient_allocs,
+            .transient_bytes_hi = t->transient_bytes.hi,
+            .transient_bytes_lo = t->transient_bytes.lo,
+        };
+        rec_live_slot_t live_out[REC_TLS_LIVE_MAX];
+        size_t cnt = 0u;
+        if (t->live_n != 0u) {
+            for (size_t i = 0u; i < REC_TLS_LIVE_CAP && cnt < REC_TLS_LIVE_MAX; i++) {
+                if (t->live[i].ptr) {
+                    live_out[cnt++] = t->live[i];
+                    t->live[i].ptr = 0u;
+                }
             }
         }
+        t->live_n = 0u;
+        t->local_live = 0u;
+        t->local_peak = 0u;
+        t->transient_allocs = 0u;
+        t->transient_bytes = (rec_u128_t){0u, 0u};
+        size_t payload2 = cnt * sizeof(rec_live_slot_t);
+        size_t need = (sizeof(rec_ev_hdr_t) + sizeof(sum) + payload2 + 7u) & ~(size_t)7u;
+        rec_slab_t *cur = rec_ensure_cur_locked(need);
+        if (cur) {
+            rec_write_ev_bytes(cur->data + cur->used, REC_OP_HEAP_BATCH, 0u, 0u, 0u, 0u,
+                               NULL, &sum, sizeof(sum), payload2 ? live_out : NULL, payload2);
+            cur->used += need;
+        }
     }
-    t->live_n = 0u;
-    t->local_live = 0u;
-    t->local_peak = 0u;
-    t->transient_allocs = 0u;
-    t->transient_bytes = (rec_u128_t){0u, 0u};
-    size_t payload2 = cnt * sizeof(rec_live_slot_t);
-    size_t need = (sizeof(rec_ev_hdr_t) + sizeof(sum) + payload2 + 7u) & ~(size_t)7u;
-    rec_slab_t *cur = rec_ensure_cur_locked(need);
-    if (!cur) return;
-    rec_write_ev_bytes(cur->data + cur->used, REC_OP_HEAP_BATCH, 0u, 0u, 0u, 0u,
-                       NULL, &sum, sizeof(sum), payload2 ? live_out : NULL, payload2);
-    cur->used += need;
+    if (fn != 0u) {
+        for (uint32_t i = 0u; i < fn; i++) {
+            rec_slab_t *cur = rec_ensure_cur_locked(sizeof(rec_ev_hdr_t));
+            if (!cur) break;
+            rec_write_ev_bytes(cur->data + cur->used, REC_OP_FREE, 0u, 0u,
+                               (uint64_t)(uintptr_t)out_free[i], 0u, NULL, NULL, 0u, NULL, 0u);
+            cur->used += sizeof(rec_ev_hdr_t);
+        }
+    }
 #endif
 }
 
@@ -2085,18 +2204,21 @@ static void rec_enqueue(
     }
     /* Fast TLS staging for ordinary request/DB events including NET_CLOSE;
      * flush immediately on explicit syncs, cross-thread-ordering frees,
-     * DB attach, finish, invalidation, or events exceeding 16 KiB TLS raw.
+     * DB attach, DbConn/DbStmt close (so pooled workers cannot strand close
+     * events across exit()), finish, invalidation, or events > 32 KiB TLS raw.
      * Keep t->live intact across DB/copy/accept/close events so request-scoped
      * alloc+free pairs cancel in TLS without triggering REC_OP_FREE locks. */
     int force_flush = (op == REC_OP_NONE || op == REC_OP_FREE ||
                        op == REC_OP_ATTACH_DB || op == REC_OP_FINISH ||
-                       op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES);
+                       op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES ||
+                       (op == REC_OP_STORE && event_kind == SLIME_EV_HANDLE_CLOSE &&
+                        meta && (meta->stmt != 0u || meta->tx == 0u)));
     int need_heap_flush = (op == REC_OP_NET_READ || op == REC_OP_NET_WRITE);
     if (!force_flush) {
         uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
         rec_tls_t *t = rec_tls_ensure(epoch);
         if (t && !t->raw) t->raw = (uint8_t *)malloc(REC_TLS_RAW_BYTES);
-        if (t && t->raw && (!need_heap_flush || rec_stage_heap_in_tls(t)) &&
+        if (t && t->raw && (!need_heap_flush || (!rec_tls_has_free_q(t) && rec_stage_heap_in_tls(t))) &&
             need <= REC_TLS_RAW_BYTES - t->raw_used) {
             rec_write_ev_bytes(t->raw + t->raw_used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
             t->raw_used += need;
@@ -2118,17 +2240,16 @@ static void rec_enqueue(
         rec_write_ev_bytes(big->data, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
     }
     rec_tls_t *t = s_tls_ptr;
+    void *to_free[REC_TLS_FREE_CAP];
+    uint32_t free_n = 0u;
     pthread_mutex_lock(&s_q_mu);
+    rec_flush_tls_locked(t, to_free, &free_n);
     if (!s_q_active) {
-        if (t) {
-            t->raw_used = 0u;
-            rec_tls_reset_heap(t);
-        }
         pthread_mutex_unlock(&s_q_mu);
+        rec_release_ptrs(to_free, free_n);
         free(big);
         return;
     }
-    rec_flush_tls_locked(t);
     if (big) {
         if (s_q_cur && s_q_cur->used > 0u) {
             rec_push_slab_locked(s_q_cur);
@@ -2143,10 +2264,12 @@ static void rec_enqueue(
         }
     }
     pthread_mutex_unlock(&s_q_mu);
+    rec_release_ptrs(to_free, free_n);
 }
 
 static void rec_drain_encoder(void) {
     rec_tls_t *t = s_tls_ptr;
+    rec_flush_drops_tls(t);
     if (rec_tls_has_any(t)) {
         rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
     }
@@ -2311,10 +2434,13 @@ static void on_exit_flush(void) {
     atomic_store_explicit(&slime_record_enabled, 0, memory_order_seq_cst);
     atomic_store_explicit(&slime_record_events_active, 0, memory_order_seq_cst);
     atomic_store_explicit(&slime_record_heap_active, 0, memory_order_seq_cst);
+    rec_tls_t *t = s_tls_ptr;
+    rec_flush_drops_tls(t);
     if (s_enc_running) {
-        rec_tls_t *t = s_tls_ptr;
+        void *to_free[REC_TLS_FREE_CAP];
+        uint32_t free_n = 0u;
         pthread_mutex_lock(&s_q_mu);
-        rec_flush_tls_locked(t);
+        rec_flush_tls_locked(t, to_free, &free_n);
         s_q_active = 0;
         s_q_stop = 1;
         s_q_woken = 1;
@@ -2322,10 +2448,19 @@ static void on_exit_flush(void) {
         pthread_cond_broadcast(&s_q_not_full);
         pthread_cond_broadcast(&s_q_flush_cv);
         pthread_mutex_unlock(&s_q_mu);
+        rec_release_ptrs(to_free, free_n);
 
         (void)pthread_join(s_enc_thread, NULL);
         s_enc_running = 0;
     } else {
+        if (rec_tls_has_free_q(t)) {
+            void *to_free[REC_TLS_FREE_CAP];
+            uint32_t free_n = 0u;
+            pthread_mutex_lock(&s_q_mu);
+            rec_flush_tls_locked(t, to_free, &free_n);
+            pthread_mutex_unlock(&s_q_mu);
+            rec_release_ptrs(to_free, free_n);
+        }
         flush_archive_locked();
     }
 
@@ -2695,6 +2830,21 @@ static void drop_unbuilt_frame_locked(void) {
     atomic_fetch_add_explicit(&s_rec_dropped_bytes, 22u, memory_order_relaxed);
 }
 
+static inline void drop_unbuilt_frame_fast(void) {
+    rec_tls_t *t = s_tls_ptr;
+    if (__builtin_expect(t != NULL, 1)) {
+        uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
+        if (__builtin_expect(t->epoch != epoch, 0)) t = rec_tls_ensure(epoch);
+        if (__builtin_expect(t != NULL, 1)) {
+            t->drop_ev += 1u;
+            t->drop_by += 22u;
+            if (__builtin_expect(t->drop_ev >= REC_TLS_DROP_BATCH, 0)) rec_flush_drops_tls(t);
+            return;
+        }
+    }
+    drop_unbuilt_frame_locked();
+}
+
 /* Decode escapes only for matching field names. Keep original spelling in
  * the captured JSON. Decoded UTF-8 never exceeds the encoded key length. */
 static int decode_json_key(const uint8_t *key, size_t len, char *decoded, size_t *written) {
@@ -2926,7 +3076,7 @@ static void enc_net_accept(uint64_t handle, uint64_t ns) {
 
 void slime_runtime_record_net_accept(uint64_t handle) {
     if (!atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
-    if (rec_full_quiesced()) { drop_unbuilt_frame_locked(); return; }
+    if (rec_full_quiesced()) { drop_unbuilt_frame_fast(); return; }
     rec_enqueue(REC_OP_NET_ACCEPT, 0u, 0u, handle, mono_ns(), NULL, NULL, 0u, NULL, 0u);
 }
 
@@ -3235,7 +3385,7 @@ static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t
 
 void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
     if (!buf || !atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
-    if (rec_full_quiesced()) { if (n > 0u) drop_unbuilt_frame_locked(); return; }
+    if (rec_full_quiesced()) { if (n > 0u) drop_unbuilt_frame_fast(); return; }
     size_t copy_n = n > (SLIME_REC_HTTP_CAP + 1u) ? (SLIME_REC_HTTP_CAP + 1u) : n;
     rec_enqueue(REC_OP_NET_READ, 0u, 0u, handle, mono_ns(), NULL, copy_n ? buf : NULL, copy_n, NULL, 0u);
 }
@@ -3376,7 +3526,7 @@ static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_
 
 void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n) {
     if (n == 0u || !buf || !atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
-    if (rec_full_quiesced()) { drop_unbuilt_frame_locked(); return; }
+    if (rec_full_quiesced()) { drop_unbuilt_frame_fast(); return; }
     size_t copy_n = n > (SLIME_REC_HTTP_CAP + 1u) ? (SLIME_REC_HTTP_CAP + 1u) : n;
     rec_enqueue(REC_OP_NET_WRITE, 0u, 0u, handle, mono_ns(), NULL, buf, copy_n, NULL, 0u);
 }
@@ -3419,7 +3569,7 @@ static void enc_net_close(uint64_t handle, uint64_t ns) {
 
 void slime_runtime_record_net_close(uint64_t handle) {
     if (!atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
-    if (rec_full_quiesced()) { drop_unbuilt_frame_locked(); return; }
+    if (rec_full_quiesced()) { drop_unbuilt_frame_fast(); return; }
     rec_enqueue(REC_OP_NET_CLOSE, 0u, 0u, handle, mono_ns(), NULL, NULL, 0u, NULL, 0u);
 }
 
@@ -3553,7 +3703,7 @@ static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
     }
     if (atomic_load_explicit(&s_frame_full, memory_order_acquire)) {
-        drop_unbuilt_frame_locked();
+        drop_unbuilt_frame_fast();
         return;
     }
     const db_site_t site = s_db_site;
