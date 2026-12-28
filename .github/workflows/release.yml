@@ -1,0 +1,196 @@
+name: Draft release kits
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to v<Cargo.toml version>)
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: Build and test Linux x86-64 kit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install LLVM 23, Clang, LLD, SQLite, and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils build-essential curl gnupg lsb-release \
+            libgtk-3-dev libx11-dev xvfb at-spi2-core dbus-daemon \
+            sqlite3 libsqlite3-dev pkg-config spirv-tools openssl libssl-dev libdeflate-dev
+          CODENAME="$(lsb_release -cs)"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-23 clang-23 lld-23 libclang-rt-23-dev
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-23/bin/llc --version | head -n 2
+          /usr/lib/llvm-23/bin/wasm-ld --version
+      - name: Build, verify, and package Linux x86-64 kits
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo build --release --locked -p slime-cli
+          python3 -B tools/dist/check-version.py target/release/slime
+          mkdir -p target/wasm-determinism
+          log=target/wasm-determinism/offline-kit.log
+          bash tools/dist/package-kit.sh | tee "$log"
+          python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
+          SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify
+          ls -lh dist/slime-*.tar.gz* dist/toolchain/slime-*.tar.gz*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86-64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/slime-*.tar.gz
+            dist/slime-*.tar.gz.sha256
+            dist/toolchain/slime-*.tar.gz
+            dist/toolchain/slime-*.tar.gz.sha256
+
+  build-macos:
+    name: Build and test macOS ARM64 kit
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install LLVM 23, LLD, and OpenSSL 3
+        run: |
+          brew install llvm@23 lld openssl@3 pkgconf
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          printf '%s\n' "$openssl_bin" /opt/homebrew/opt/llvm@23/bin /opt/homebrew/opt/lld/bin >> "$GITHUB_PATH"
+          /opt/homebrew/opt/llvm@23/bin/llc --version | head -n 2
+          /opt/homebrew/opt/lld/bin/wasm-ld --version
+      - name: Build, verify, and package macOS ARM64 kits
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo build --release --locked -p slime-cli
+          python3 -B tools/dist/check-version.py target/release/slime
+          mkdir -p target/wasm-determinism
+          log=target/wasm-determinism/offline-kit.log
+          bash tools/dist/package-kit.sh | tee "$log"
+          python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
+          SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify
+          ls -lh dist/slime-*.tar.gz* dist/toolchain/slime-*.tar.gz*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/slime-*.tar.gz
+            dist/slime-*.tar.gz.sha256
+            dist/toolchain/slime-*.tar.gz
+            dist/toolchain/slime-*.tar.gz.sha256
+
+  draft-release:
+    name: Create draft GitHub release with checksums
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86-64
+          path: release-staging/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release-staging/macos
+      - name: Verify kit checksums and assemble draft release assets
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp release-staging/linux/slime-*.tar.gz* release-assets/
+          cp release-staging/linux/toolchain/slime-*.tar.gz* release-assets/
+          cp release-staging/macos/slime-*.tar.gz* release-assets/
+          cp release-staging/macos/toolchain/slime-*.tar.gz* release-assets/
+          cp tools/dist/install.sh tools/dist/install.ps1 release-assets/
+
+          cd release-assets
+          for sidecar in slime-*.tar.gz.sha256; do
+            sha256sum -c "$sidecar"
+          done
+          sha256sum slime-*.tar.gz install.sh install.ps1 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          version="$(python3 -c 'import tomllib; print(tomllib.loads(open("../Cargo.toml","rb").read().decode())["workspace"]["package"]["version"])')"
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v${version}"
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          {
+            echo "### Draft release assets for \`$tag\`"
+            echo ""
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create or update draft release (never auto-publishes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft -q .isDraft)"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Refusing to overwrite published release $RELEASE_TAG" >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --draft \
+              --title "Slime ${RELEASE_TAG}" \
+              --generate-notes
+          fi

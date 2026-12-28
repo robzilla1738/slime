@@ -1,15 +1,15 @@
 # Slime
 
 > [!WARNING]
-> **Very early preview · 0.0.8 candidate (`dff72063`)**
+> **Very early preview · 0.0.9**
 >
 > Slime can generate incorrect code. Expect breaking changes to syntax, libraries, packages and the native ABI. Use trusted code and keep production workloads and important data on established tools.
 
 Slime is a systems programming language for small native and WebAssembly programs. Write a simulation once, test it on the CPU and run it on the GPU. Ownership and scoped views manage memory without a garbage collector.
 
-**[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five 0.0.6 offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Build 0.0.8](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
+**[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · [Install a release kit](#install) · [Build from source](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
 
-**0.0.8 status (`dff72063`)** · [0.0.8 report & gate matrix](docs/v0.0.8-report.md#final-008-status-at-dff72063) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md#release-decision).
+**Run Dispatch** ([`apps/dispatch/`](apps/dispatch/)) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value.
 
 With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
 
@@ -57,14 +57,36 @@ For browser games, [export WebGL2 vertex and fragment shaders](docs/v0.0.8-webgl
 
 ## Install
 
-For 0.0.8, [build the development branch](#try-slime-from-source) and check the version with `slime --version`. The [development report](docs/v0.0.8-report.md) tracks outstanding release checks. The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to the older binaries and offline demos.
+Download the tested kit archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
+
+```sh
+# 1. Verify the checksum (use `shasum -a 256 -c` on macOS)
+sha256sum -c --ignore-missing SHA256SUMS
+
+# 2. Extract and put `slime` on PATH
+tar -xzf slime-*.tar.gz
+export PATH="$PWD/$(echo slime-*/bin):$PATH"
+slime --version
+
+# 3. Create and run a program
+slime new hello
+cd hello
+slime run .
+```
+
+Host toolchain needs depend only on the build target:
+- `slime check`, `slime test`, and `slime run` (interpreter / JIT): **no Rust, no LLVM, no C compiler needed**.
+- `slime build --target native`: needs a system C compiler/linker (Xcode Command Line Tools on macOS, or `gcc`/`clang` on Linux).
+- `slime build --target web`: needs Clang and `wasm-ld` (LLD).
+
+The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to older binaries and offline demos.
 
 ## Try Slime from source
 
-Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. Our [build setup](tools/dist/README.md#prerequisites) uses Rust 1.100.1, LLVM 23 with Clang and LLD (used for WebAssembly `wasm-ld`, parallel `--codegen-units` via `llvm-split`, and deterministic cross-OS release builds), Node 24.2+ and Python 3.12.
+Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. For WebAssembly builds (`wasm-ld`), parallel native `--codegen-units` (`llvm-split`), or deterministic cross-OS release builds, install LLVM/Clang/LLD 23. See [distribution build prerequisites](tools/dist/README.md#prerequisites).
 
 ```sh
-git clone --branch codex/v0.0.8 https://github.com/robzilla1738/slime.git
+git clone https://github.com/robzilla1738/slime.git
 cd slime
 cargo build --locked --release -p slime-cli
 target/release/slime --version
@@ -72,7 +94,7 @@ target/release/slime test examples/01_hello_math.slime
 target/release/slime test examples/07_cpu_gpu.slime
 ```
 
-Expect `slime 0.0.8`, three passing math tests and one passing particle test. These tests run on the CPU. To generate the web artifacts, put Clang and `wasm-ld` (LLD 23) on your PATH and run the following command.
+Expect three passing math tests and one passing particle test on the CPU. To generate the web artifacts, put Clang and `wasm-ld` on your PATH and run:
 
 ```sh
 target/release/slime build examples/07_cpu_gpu.slime --lib --target web --release --emit-compute --out target/particles
@@ -119,7 +141,7 @@ Run `node tools/build_showcase.mjs` after building the release CLI. The [showcas
 
 ## Where the preview stands
 
-**0.0.8 preview candidate is frozen at `dff72063` (pending final hosted `qualify-linux` Step 13 controls and release sign-off).** See the [0.0.8 report](docs/v0.0.8-report.md#final-008-status-at-dff72063), [historical Linux measurements](docs/v0.0.8-linux-development.md) and [release checklist](docs/v0.0.8-roadmap.md#release-decision). Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
+Draft release kits (Linux x86-64 and macOS ARM64) and `SHA256SUMS` are built and tested by [`.github/workflows/release.yml`](.github/workflows/release.yml). Prior 0.0.8 status is archived in the [0.0.8 report](docs/v0.0.8-report.md), [historical Linux measurements](docs/v0.0.8-linux-development.md), and [release checklist](docs/v0.0.8-roadmap.md#release-decision). Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
 
 - [0.0.8 engineering handoff](docs/v0.0.8-handoff.md) · [0.0.8 semantics](docs/v0.0.8-semantics.md)
 - [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/00f71b1fbb836e10e5a1606d7d5edb51bec4d4f9/README.md#historical-v05-benchmarks)
