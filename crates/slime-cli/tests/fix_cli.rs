@@ -153,3 +153,59 @@ test "check edition" { assert main() == 42i32 }
     run(&["test", "src/lib.slime"]);
     assert_eq!(run(&["run", "src/lib.slime"]).trim(), "42");
 }
+
+#[test]
+fn slime_fix_leaves_atan_untouched_and_displays_hint() {
+    let root = std::env::temp_dir().join(format!("slime_fix_atan_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).expect("create package");
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"atan_test\"\nedition = \"0.5\"\n",
+    )
+    .expect("write manifest");
+    let main_path = root.join("src/main.slime");
+    let orig = "fn main() -> i32 {\n    let a = atan(0.5)\n    println(\"{a}\")\n    0\n}\n";
+    fs::write(&main_path, orig).expect("write main.slime");
+
+    let out = Command::new(slime_bin())
+        .current_dir(&root)
+        .args(["fix", "."])
+        .output()
+        .expect("run slime fix");
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let after = fs::read_to_string(&main_path).expect("read main.slime");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(after, orig, "slime fix rewrote atan!\nstdout:\n{stdout}");
+    assert!(stdout.contains("did you mean `tan`?"), "expected hint in stdout:\n{stdout}");
+}
+
+#[test]
+fn slime_fix_still_applies_case_changes_and_curated_method_aliases() {
+    let root = std::env::temp_dir().join(format!("slime_fix_curated_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).expect("create package");
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"curated_test\"\nedition = \"0.5\"\n",
+    )
+    .expect("write manifest");
+    let main_path = root.join("src/main.slime");
+    fs::write(
+        &main_path,
+        "fn main() -> i32 {\n    let mut v: Vec<i32> = Vec.new()\n    v.append(1)\n    let ok = True\n    if ok { v.len().to_i32() } else { 0 }\n}\n",
+    )
+    .expect("write main.slime");
+
+    let out = Command::new(slime_bin())
+        .current_dir(&root)
+        .args(["fix", "."])
+        .output()
+        .expect("run slime fix");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let after = fs::read_to_string(&main_path).expect("read main.slime");
+    let _ = fs::remove_dir_all(&root);
+    assert!(after.contains("v.push(1)"), "expected curated alias rewrite:\n{after}");
+    assert!(after.contains("let ok = true"), "expected pure case rewrite:\n{after}");
+}
