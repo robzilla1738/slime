@@ -132,6 +132,20 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
             bin.display()
         );
 
+        let bad_replay = Command::new(&bin)
+            .arg("--window-test")
+            .env("SLIME_DESKTOP_REPLAY", "/nonexistent/slime-t28c-missing.slmd")
+            .env("SLIME_DESKTOP_HEADLESS", "1")
+            .env("SLIME_GRANT_DESKTOP", "1")
+            .output()
+            .expect("run bad replay");
+        let bad_replay_out = String::from_utf8_lossy(&bad_replay.stdout);
+        assert!(
+            bad_replay_out.contains("Desktop permission denied"),
+            "expected fail-closed replay denial for {}, got:\n{bad_replay_out}",
+            bin.display()
+        );
+
         let headless = Command::new(&bin)
             .arg("--window-test")
             .env("SLIME_DESKTOP_HEADLESS", "1")

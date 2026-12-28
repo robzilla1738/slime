@@ -169,6 +169,8 @@ static void init_desktop(void) {
             return;
         }
         free(buf);
+        (void)slime_desktop_create_denied(&s_desktop);
+        return;
     }
     if (env_truthy("SLIME_DESKTOP_HEADLESS")) {
         if (slime_desktop_create_headless(0u, &s_desktop) == SLIME_IO_OK) {
@@ -183,9 +185,14 @@ static void init_desktop(void) {
         if (slime_desktop_create_sdl(opts, &s_desktop) == SLIME_IO_OK) {
             const char *rec = getenv("SLIME_DESKTOP_RECORD");
             if (rec && rec[0] != '\0' && slime_desktop_record_start(s_desktop) == SLIME_IO_OK) {
-                s_record_path = rec;
-                s_recording = 1;
-                (void)atexit(flush_record_atexit);
+                char *rec_copy = strdup(rec);
+                if (rec_copy) {
+                    s_record_path = rec_copy;
+                    s_recording = 1;
+                    (void)atexit(flush_record_atexit);
+                } else {
+                    (void)slime_desktop_record_stop(s_desktop);
+                }
             }
             return;
         }
@@ -533,15 +540,19 @@ void slime_cap_desktop_a11y_push(
 }
 
 int32_t slime_cap_desktop_a11y_commit(uint64_t win, uint64_t focus_id) {
+    slime_desktop_v1_t *ctx = cap_desktop();
     pthread_mutex_lock(&s_lock);
     win_slot_t *slot = find_slot(win);
     if (!slot) { pthread_mutex_unlock(&s_lock); return SLIME_IO_ERR_STALE_HANDLE; }
     size_t n = slot->a11y_len;
-    slime_desktop_a11y_node_t *flat = n > 0u
-        ? (slime_desktop_a11y_node_t *)malloc(n * sizeof(*flat)) : NULL;
-    for (size_t i = 0; i < n && flat; i++) flat[i] = slot->a11y[i].node;
+    slime_desktop_a11y_node_t *flat = NULL;
+    if (n > 0u) {
+        flat = (slime_desktop_a11y_node_t *)malloc(n * sizeof(*flat));
+        if (!flat) { pthread_mutex_unlock(&s_lock); return SLIME_IO_ERR_NO_SPACE; }
+        for (size_t i = 0; i < n; i++) flat[i] = slot->a11y[i].node;
+    }
+    slime_io_err_t err = slime_desktop_a11y_commit(ctx, win, flat, n, focus_id);
     pthread_mutex_unlock(&s_lock);
-    slime_io_err_t err = slime_desktop_a11y_commit(cap_desktop(), win, flat, flat ? n : 0u, focus_id);
     free(flat);
     return (int32_t)err;
 }
@@ -582,15 +593,19 @@ void slime_cap_desktop_menu_push(
 }
 
 int32_t slime_cap_desktop_menu_commit(uint64_t win) {
+    slime_desktop_v1_t *ctx = cap_desktop();
     pthread_mutex_lock(&s_lock);
     win_slot_t *slot = find_slot(win);
     if (!slot) { pthread_mutex_unlock(&s_lock); return SLIME_IO_ERR_STALE_HANDLE; }
     size_t n = slot->menu_len;
-    slime_desktop_menu_item_t *flat = n > 0u
-        ? (slime_desktop_menu_item_t *)malloc(n * sizeof(*flat)) : NULL;
-    for (size_t i = 0; i < n && flat; i++) flat[i] = slot->menu[i].item;
+    slime_desktop_menu_item_t *flat = NULL;
+    if (n > 0u) {
+        flat = (slime_desktop_menu_item_t *)malloc(n * sizeof(*flat));
+        if (!flat) { pthread_mutex_unlock(&s_lock); return SLIME_IO_ERR_NO_SPACE; }
+        for (size_t i = 0; i < n; i++) flat[i] = slot->menu[i].item;
+    }
+    slime_io_err_t err = slime_desktop_menu_set(ctx, win, flat, n);
     pthread_mutex_unlock(&s_lock);
-    slime_io_err_t err = slime_desktop_menu_set(cap_desktop(), win, flat, flat ? n : 0u);
     free(flat);
     return (int32_t)err;
 }

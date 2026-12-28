@@ -100,7 +100,7 @@ struct HeadlessDesktop {
     next_win: u64,
     windows: std::collections::BTreeMap<u64, (u32, u32, String)>,
     next_file: u64,
-    files: std::collections::BTreeMap<u64, Vec<u8>>,
+    files: std::collections::BTreeMap<u64, (bool, Vec<u8>)>,
     a11y_nodes: Vec<(u64, String)>,
     menu_items: Vec<(u64, String)>,
 }
@@ -187,7 +187,8 @@ impl HeadlessDesktop {
                 }
                 let fh = self.next_file;
                 self.next_file += 1;
-                self.files.insert(fh, Vec::new());
+                let is_save = method == "desktopwindow_save_file_dialog";
+                self.files.insert(fh, (is_save, Vec::new()));
                 Ok(res_ok(Value::U64(fh)))
             }
             "pickedfile_read" => {
@@ -195,7 +196,8 @@ impl HeadlessDesktop {
                 let off = val_to_u64(args.get(1))? as usize;
                 let lim = val_to_u64(args.get(2))? as usize;
                 match self.files.get(&fh) {
-                    Some(buf) => {
+                    Some((true, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some((false, buf)) => {
                         let slice = if off >= buf.len() {
                             &[][..]
                         } else {
@@ -211,7 +213,8 @@ impl HeadlessDesktop {
                 let fh = val_to_u64(args.first())?;
                 let data = val_to_bytes(args.get(1))?;
                 match self.files.get_mut(&fh) {
-                    Some(buf) => {
+                    Some((false, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some((true, buf)) => {
                         let n = data.len();
                         buf.clear();
                         buf.extend_from_slice(&data);
@@ -1802,5 +1805,31 @@ mod tests {
             ..RunIoConfig::default()
         };
         assert!(HostCapabilities::from_config(&mem_file).is_err());
+    }
+
+    #[test]
+    fn headless_desktop_enforces_open_vs_save_direction() {
+        let mut d = HeadlessDesktop::new(true);
+        let win = match d.call("open", &[bytes_to_val(b"T"), Value::U32(320), Value::U32(200)]).unwrap() {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(win), got {other:?}"),
+        };
+        let open_fh = match d.call("desktopwindow_open_file_dialog", &[win.clone()]).unwrap() {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(open_fh), got {other:?}"),
+        };
+        let save_fh = match d.call("desktopwindow_save_file_dialog", &[win.clone()]).unwrap() {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(save_fh), got {other:?}"),
+        };
+        let w_err = d.call("pickedfile_write", &[open_fh.clone(), bytes_to_val(b"x")]).unwrap();
+        assert_eq!(w_err, res_err(IoErrorKind::PermissionDenied));
+        let r_err = d.call("pickedfile_read", &[save_fh.clone(), Value::U64(0), Value::U64(8)]).unwrap();
+        assert_eq!(r_err, res_err(IoErrorKind::PermissionDenied));
+        assert!(matches!(d.call("pickedfile_read", &[open_fh.clone(), Value::U64(0), Value::U64(8)]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("pickedfile_write", &[save_fh.clone(), bytes_to_val(b"ok")]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("pickedfile_close", &[open_fh]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("pickedfile_close", &[save_fh]).unwrap(), Value::Enum { variant: 0, .. }));
+        assert!(matches!(d.call("desktopwindow_close", &[win]).unwrap(), Value::Enum { variant: 0, .. }));
     }
 }
