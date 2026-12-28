@@ -39,29 +39,14 @@ const HTTP_ERR_INCOMPLETE: i32 = -1i32
 const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
 const HTTP_ERR_BODY_LIMIT: i32 = -4i32
 
-fn push_u64_dec(mut out: String, val: u64) {
-    if val == 0u64 { out.push_str("0"); return }
-    let mut digits: Vec<u8> = Vec.new()
-    let mut n = val
-    while n > 0u64 {
-        digits.push(48u8 + (n % 10u64).to_u32().to_u8())
-        n = n / 10u64
-    }
-    let mut i = digits.len()
-    while i > 0usize {
-        i = i - 1usize
-        let _ = out.push_scalar(digits[i].to_u32())
-    }
-}
-
 fn push_i64_dec(mut out: String, val: i64) {
     if val < 0i64 {
         out.push_str("-")
         let mag = (0i64 - (val + 1i64)).to_u64() + 1u64
-        push_u64_dec(mut out, mag)
+        out.push_u64_dec(mag)
         return
     }
-    push_u64_dec(mut out, val.to_u64())
+    out.push_u64_dec(val.to_u64())
 }
 
 fn str_to_bytes(s: str) -> Vec<u8> {
@@ -75,7 +60,7 @@ fn str_to_bytes(s: str) -> Vec<u8> {
 fn err_reply(status: u32) -> HttpReply {
     let mut s = String.new()
     s.push_str("{\"status\":")
-    push_u64_dec(mut s, status.to_u64())
+    s.push_u64_dec(status.to_u64())
     s.push_str("}")
     HttpReply { status, body: str_to_bytes(s.as_str()) }
 }
@@ -185,11 +170,11 @@ fn status_reason(status: u32) -> str {
 fn receipt_json(order_id: u32, sku: u32, qty: u32, amount: i64, stock: i64, reserved: i64, ledger: i64) -> String {
     let mut s = String.new()
     s.push_str("{\"order\":{\"id\":")
-    push_u64_dec(mut s, order_id.to_u64())
+    s.push_u64_dec(order_id.to_u64())
     s.push_str(",\"sku\":")
-    push_u64_dec(mut s, sku.to_u64())
+    s.push_u64_dec(sku.to_u64())
     s.push_str(",\"qty\":")
-    push_u64_dec(mut s, qty.to_u64())
+    s.push_u64_dec(qty.to_u64())
     s.push_str("},\"amount\":")
     push_i64_dec(mut s, amount)
     s.push_str(",\"balance\":{\"stock\":")

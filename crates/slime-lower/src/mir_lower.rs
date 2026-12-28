@@ -2441,6 +2441,7 @@ impl<'a> MirLowerCtx<'a> {
                 loop_stack: Vec::new(),
                 terminated: false,
                 task_worker: false,
+            active_task_scope: None,
                 fixed_clock: None,
                 temp_counter: 0,
                 owned_scopes: vec![Vec::new()],
@@ -2490,6 +2491,7 @@ impl<'a> MirLowerCtx<'a> {
             loop_stack: Vec::new(),
             terminated: false,
             task_worker: false,
+            active_task_scope: None,
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
@@ -3990,7 +3992,7 @@ impl<'a> MirLowerCtx<'a> {
                         return enum_tag_is(bc, value, u32::from(*op == BinaryOp::Ne), span);
                     }
                 }
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
                     && matches!(
                         (l_chk.as_ref(), r_chk.as_ref()),
                         (Some(Ty::String | Ty::Str), Some(Ty::Str | Ty::String))
@@ -3998,13 +4000,31 @@ impl<'a> MirLowerCtx<'a> {
                 {
                     let l_view = self.as_view(bc, lhs, false, span);
                     let r_view = self.as_view(bc, rhs, false, span);
-                    return self.aggregate_eq(
-                        bc,
-                        Operand::Copy(l_view),
-                        Operand::Copy(r_view),
-                        &text_type(),
-                        Some(&Ty::Str),
-                        *op == BinaryOp::Eq,
+                    if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                        return self.aggregate_eq(
+                            bc,
+                            Operand::Copy(l_view),
+                            Operand::Copy(r_view),
+                            &text_type(),
+                            Some(&Ty::Str),
+                            *op == BinaryOp::Eq,
+                            span,
+                        );
+                    }
+                    let cmp = self.str_cmp_operand(bc, &l_view, &r_view, span);
+                    let bop = match op {
+                        BinaryOp::Lt => BinOp::Lt,
+                        BinaryOp::Le => BinOp::Le,
+                        BinaryOp::Gt => BinOp::Gt,
+                        _ => BinOp::Ge,
+                    };
+                    return bc.value(
+                        Type::Bool,
+                        Rvalue::BinaryOp {
+                            op: bop,
+                            lhs: cmp,
+                            rhs: Operand::Const(ConstValue::I32(0)),
+                        },
                         span,
                     );
                 }
@@ -4845,14 +4865,22 @@ impl<'a> MirLowerCtx<'a> {
         pat: &HirPattern,
         span: MirSpan,
     ) {
-        let (place, ty) = if let Type::Ref { inner, .. } = ty {
+        let (place, ty) = if let Type::Ref { mutable, inner } = ty {
             let base = if place.projections.is_empty() {
                 place
             } else {
                 let tmp = bc.new_temp(ty.clone(), span);
+                let rvalue = if *mutable {
+                    Rvalue::Borrow {
+                        mutable: true,
+                        place: place.deref(),
+                    }
+                } else {
+                    Rvalue::Use(Operand::Copy(place))
+                };
                 bc.emit(Statement::Assign {
                     place: Place::local(tmp),
-                    rvalue: Rvalue::Use(Operand::Copy(place)),
+                    rvalue,
                     span,
                 });
                 Place::local(tmp)
@@ -5114,15 +5142,23 @@ impl<'a> MirLowerCtx<'a> {
         pat: &HirPattern,
         span: MirSpan,
     ) {
-        if let Type::Ref { inner, .. } = ty {
+        if let Type::Ref { mutable, inner } = ty {
             if !matches!(pat.kind, HirPatternKind::Binding { .. } | HirPatternKind::Wildcard) {
                 let base = if place.projections.is_empty() {
                     place
                 } else {
                     let tmp = bc.new_temp(ty.clone(), span);
+                    let rvalue = if *mutable {
+                        Rvalue::Borrow {
+                            mutable: true,
+                            place: place.deref(),
+                        }
+                    } else {
+                        Rvalue::Use(Operand::Copy(place))
+                    };
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp),
-                        rvalue: Rvalue::Use(Operand::Copy(place)),
+                        rvalue,
                         span,
                     });
                     Place::local(tmp)
@@ -5419,6 +5455,16 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         // Array / slice / collection iteration: `for item in xs { ... }` or `for item in xs.iter() { ... }`.
+        // Adapted/chained iterators (`enumerate`, `zip`, `skip`, `take`, `rev`, `chain`, `flat_map`, etc.)
+        // route through `lower_for_iter`; bare `xs.iter()` keeps the direct-place fast path below.
+        if matches!(self.check.expr_types.get(&iter.id), Some(Ty::Iter(_)))
+            && !matches!(
+                &iter.kind,
+                HirExprKind::MethodCall { method, args, .. } if method == "iter" && args.is_empty()
+            )
+        {
+            return self.lower_for_iter(bc, binders, iter, body, span);
+        }
         {
             let iter = match &iter.kind {
                 HirExprKind::MethodCall { base, method, args, .. }
@@ -5455,7 +5501,7 @@ impl<'a> MirLowerCtx<'a> {
             let place = if matches!(source, Ty::Map(..) | Ty::Set(_)) { place.field(0) } else { place };
             let pty = self.place_ty(&bc.func, &place);
             match pty {
-                Type::Enum(eid) if matches!(self.check.expr_types.get(&iter.id), Some(Ty::Option(_))) => {
+                Type::Enum(eid) if matches!(&source, Ty::Option(_)) => {
                     let exit = bc.func.add_block();
                     let tag = bc.value(Type::U32, Rvalue::EnumTag(place.clone()), span);
                     bc.compare(tag, BinOp::Eq, Operand::Const(ConstValue::U32(1)), exit, span);
@@ -5913,8 +5959,18 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::FnTasks => {
                         if let Some(a0) = args.first() {
                             if let HirExprKind::Block(b) = &a0.value.kind {
-                                return self.lower_tasks_scope(bc, b, span);
+                                return self.lower_tasks_scope(bc, b, args.get(1).map(|a| &a.value), span);
                             }
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    BuiltinSym::FnSpawn => {
+                        if let (Some(scope_ml), Some(a0)) = (bc.active_task_scope, args.first()) {
+                            let body = match &a0.value.kind {
+                                HirExprKind::Closure { body, .. } => body.as_ref(),
+                                _ => &a0.value,
+                            };
+                            self.lower_dynamic_spawn(bc, scope_ml, body, span);
                         }
                         Operand::Const(ConstValue::Unit)
                     }
@@ -5929,7 +5985,8 @@ impl<'a> MirLowerCtx<'a> {
             }
             if unary_float_op(*sym).is_some() || matches!(sym,
                 BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp
-                | BuiltinSym::FnFract | BuiltinSym::FnDivRn | BuiltinSym::FnPow | BuiltinSym::FnExp2 | BuiltinSym::FnAtan2
+                | BuiltinSym::FnFract | BuiltinSym::FnDivRn | BuiltinSym::FnPow | BuiltinSym::FnExp2
+                | BuiltinSym::FnAtan | BuiltinSym::FnAtan2 | BuiltinSym::FnHypot
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign
                 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
             {
@@ -5990,6 +6047,17 @@ impl<'a> MirLowerCtx<'a> {
                     let operand = self.lower_expr(bc, &args[0].value);
                     let ty = self.operand_ty(&bc.func, &operand);
                     return bc.value(ty, Rvalue::UnaryOp { op: UnOp::VecNormalize, operand }, span);
+                }
+                BuiltinSym::FnLength => {
+                    let operand = self.lower_expr(bc, &args[0].value);
+                    return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand }, span);
+                }
+                BuiltinSym::FnDistance => {
+                    let a = self.lower_expr(bc, &args[0].value);
+                    let b = self.lower_expr(bc, &args[1].value);
+                    let ty = self.operand_ty(&bc.func, &a);
+                    let diff = bc.value(ty, Rvalue::BinaryOp { op: BinOp::VecSub, lhs: b, rhs: a }, span);
+                    return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand: diff }, span);
                 }
                 BuiltinSym::Vec2f | BuiltinSym::Vec2i | BuiltinSym::Vec2u
                 | BuiltinSym::Vec3f | BuiltinSym::Vec3i | BuiltinSym::Vec3u
@@ -6919,17 +6987,32 @@ impl<'a> MirLowerCtx<'a> {
         if let Some(value) = self.owned_or_span_method(bc, base, method, args, call_hir_id, span) {
             return value;
         }
-        // Embedded `std/` inherent methods attached to built-in types (lazily lowered on demand).
+        // Embedded `std/` inherent and static methods attached to built-in types (lazily lowered on demand).
         if let Some(recv_chk) = self.check.expr_types.get(&base.id) {
             let concrete = slime_check::ty::subst_ty(recv_chk, &self.type_args);
-            if let Some((sym, recv_args)) = slime_check::ty::builtin_method_owner(&concrete) {
+            let (is_static, owner) = match &concrete {
+                Ty::TypeRef(inner) => (true, slime_check::ty::builtin_method_owner(inner)),
+                other => (false, slime_check::ty::builtin_method_owner(other)),
+            };
+            if let Some((sym, recv_args)) = owner {
                 if let Some(&mid) = self
                     .hir
                     .builtin_inherent_methods
                     .get(&(sym, method.to_owned()))
                 {
                     if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
-                        if hfn.body.is_some() {
+                        let static_ok = !hfn.params.first().is_some_and(|p| p.name == "self");
+                        if hfn.body.is_some() && (!is_static || static_ok) {
+                            if is_static {
+                                return self.lower_known_call_with_recv(
+                                    bc,
+                                    &hfn,
+                                    args,
+                                    call_hir_id,
+                                    Some(&recv_args),
+                                    span,
+                                );
+                            }
                             let mut actual = Vec::with_capacity(args.len() + 1);
                             actual.push(HirCallArg {
                                 label: None,
@@ -8398,7 +8481,10 @@ impl<'a> MirLowerCtx<'a> {
         // Share comparison semantics and left-to-right evaluation with the
         // free functions, including when a later argument mutates the receiver.
         if matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(_) | Ty::Float(_))) {
-            if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp)) = BuiltinSym::from_name(method) {
+            if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp
+                | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnAtan
+                | BuiltinSym::FnAtan2 | BuiltinSym::FnHypot | BuiltinSym::FnFract)) = BuiltinSym::from_name(method)
+            {
                 return self.lower_math(bc, sym, base, args, span);
             }
         }
@@ -8434,6 +8520,64 @@ impl<'a> MirLowerCtx<'a> {
                 let k = args.first().map(|a| self.lower_expr(bc, &a.value));
                 return numeric::bits(bc, method, self.check.expr_types.get(&base.id), rty, x, k, span);
             }
+            ("pow", t) if t.is_int() && args.len() == 1 => {
+                let source = self.check.expr_types.get(&base.id);
+                let exp = self.lower_expr(bc, &args[0].value);
+                let one = match rty {
+                    Type::I64 => ConstValue::I64(1),
+                    Type::U64 => ConstValue::U64(1),
+                    Type::U32 => ConstValue::U32(1),
+                    _ => ConstValue::I32(1),
+                };
+                let b_ml = bc.value_local(recv, rty.clone(), span);
+                let e_ml = bc.value_local(exp, Type::U32, span);
+                let acc_ml = bc.value_local(Operand::Const(one), rty.clone(), span);
+                let head = bc.func.add_block();
+                let body = bc.func.add_block();
+                let odd = bc.func.add_block();
+                let shift = bc.func.add_block();
+                let done = bc.func.add_block();
+                bc.jumps(head);
+                bc.cur_block = head;
+                let nz = bc.value(Type::Bool, Rvalue::BinaryOp {
+                    op: BinOp::Ne, lhs: Operand::copy_local(e_ml), rhs: Operand::Const(ConstValue::U32(0)),
+                }, span);
+                bc.fork(nz, body, done, span);
+                bc.cur_block = body;
+                let bit = bc.value(Type::U32, Rvalue::BinaryOp {
+                    op: BinOp::BitAnd, lhs: Operand::copy_local(e_ml), rhs: Operand::Const(ConstValue::U32(1)),
+                }, span);
+                let is_odd = bc.value(Type::Bool, Rvalue::BinaryOp {
+                    op: BinOp::Ne, lhs: bit, rhs: Operand::Const(ConstValue::U32(0)),
+                }, span);
+                bc.fork(is_odd, odd, shift, span);
+                bc.cur_block = odd;
+                let next_acc = emit_source_binary(
+                    bc, rty.clone(), source, BinOp::CheckedMul,
+                    Operand::copy_local(acc_ml), Operand::copy_local(b_ml), span,
+                );
+                bc.emit(Statement::Assign { place: Place::local(acc_ml), rvalue: Rvalue::Use(next_acc), span });
+                bc.jumps(shift);
+                bc.cur_block = shift;
+                let next_e = bc.value(Type::U32, Rvalue::BinaryOp {
+                    op: BinOp::Shr, lhs: Operand::copy_local(e_ml), rhs: Operand::Const(ConstValue::U32(1)),
+                }, span);
+                bc.emit(Statement::Assign { place: Place::local(e_ml), rvalue: Rvalue::Use(next_e), span });
+                let more = bc.value(Type::Bool, Rvalue::BinaryOp {
+                    op: BinOp::Ne, lhs: Operand::copy_local(e_ml), rhs: Operand::Const(ConstValue::U32(0)),
+                }, span);
+                let sq_bb = bc.func.add_block();
+                bc.fork(more, sq_bb, done, span);
+                bc.cur_block = sq_bb;
+                let next_b = emit_source_binary(
+                    bc, rty, source, BinOp::CheckedMul,
+                    Operand::copy_local(b_ml), Operand::copy_local(b_ml), span,
+                );
+                bc.emit(Statement::Assign { place: Place::local(b_ml), rvalue: Rvalue::Use(next_b), span });
+                bc.jumps(head);
+                bc.cur_block = done;
+                return Operand::copy_local(acc_ml);
+            }
             ("pow", Type::F32 | Type::F64) if args.len() == 1 => {
                 let recv = bc.value(rty.clone(), Rvalue::Use(recv), span);
                 let rhs = self.lower_expr(bc, &args[0].value);
@@ -8468,7 +8612,7 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 return Operand::Copy(Place::local(tmp));
             }
-            ("len", t) if t.is_vec() => {
+            ("len" | "length", t) if t.is_vec() => {
                 let tmp = bc.new_temp(Type::F32, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(tmp),
@@ -8479,6 +8623,11 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 return Operand::Copy(Place::local(tmp));
+            }
+            ("distance", t) if t.is_vec() && args.len() == 1 => {
+                let rhs = self.lower_expr(bc, &args[0].value);
+                let diff = bc.value(rty, Rvalue::BinaryOp { op: BinOp::VecSub, lhs: rhs, rhs: recv }, span);
+                return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand: diff }, span);
             }
             ("normalize", t) if t.is_vec() => {
                 let tmp = bc.new_temp(rty.clone(), span);
@@ -8570,10 +8719,13 @@ impl<'a> MirLowerCtx<'a> {
                 let wide = emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span);
                 return emit_cast(bc, CastKind::F64ToI64Checked, wide, Type::I64, span);
             }
-            ("trunc_i32" | "round_i32", Type::F64) => {
-                let recv = if method == "round_i32" {
-                    bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span)
-                } else { recv };
+            ("trunc_i32" | "round_i32" | "ceil_i32" | "floor_i32", Type::F64) => {
+                let recv = match method {
+                    "round_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span),
+                    "ceil_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FCeil, operand: recv }, span),
+                    "floor_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FFloor, operand: recv }, span),
+                    _ => recv,
+                };
                 let wide = emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span);
                 return emit_cast(bc, CastKind::I64ToI32Checked, wide, Type::I32, span);
             }
@@ -8581,10 +8733,13 @@ impl<'a> MirLowerCtx<'a> {
             ("to_f32", Type::U32) => return emit_cast(bc, CastKind::U32ToF32, recv, Type::F32, span),
             ("to_f64", Type::F32) => return emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span),
             ("to_f32", Type::F64) => return emit_cast(bc, CastKind::F64ToF32, recv, Type::F32, span),
-            ("trunc_i32" | "round_i32", Type::F32) => {
-                let recv = if method == "round_i32" {
-                    bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span)
-                } else { recv };
+            ("trunc_i32" | "round_i32" | "ceil_i32" | "floor_i32", Type::F32) => {
+                let recv = match method {
+                    "round_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span),
+                    "ceil_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FCeil, operand: recv }, span),
+                    "floor_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FFloor, operand: recv }, span),
+                    _ => recv,
+                };
                 return emit_cast(bc, CastKind::F32ToI32Checked, recv, Type::I32, span);
             }
             ("is_some" | "is_none" | "is_ok" | "is_err", Type::Enum(_)) if args.is_empty() => {
@@ -8772,6 +8927,7 @@ impl<'a> MirLowerCtx<'a> {
             loop_stack: Vec::new(),
             terminated: false,
             task_worker: false,
+            active_task_scope: None,
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
@@ -8811,6 +8967,20 @@ impl<'a> MirLowerCtx<'a> {
             fixed_clock::add_clock_param(&mut bc, span);
         }
         fixed_clock::reserve_callback_slot(&self.module, &mut bc.func);
+        // Generic `std/` combinators (e.g. `Result<T, E>.map`, `Option<T>.ok_or`) may be
+        // instantiated with borrowed views like `str`; propagate shared-borrow loan bits
+        // from concrete view-carrying parameters when HIR had unsubstituted type params.
+        if hfn.builtin_owner.is_some()
+            && bc.func.return_loan_shared_mask == 0
+            && bc.func.return_loan_mut_mask == 0
+            && slime_mir::verify::contains_borrow(&self.module, &bc.func.ret_ty)
+        {
+            for i in 0..bc.func.param_count.min(64) {
+                if slime_mir::verify::contains_borrow(&self.module, &bc.func.locals[i].ty) {
+                    bc.func.return_loan_shared_mask |= 1u64 << i;
+                }
+            }
+        }
         // Reserve the concrete signature before lowering recursive calls.
         let id = self.module.add_function(bc.func.clone());
         bc.func.id = id;
@@ -9253,6 +9423,7 @@ struct BodyCtx {
     loop_stack: Vec<LoopFrame>,
     terminated: bool,
     task_worker: bool,
+    active_task_scope: Option<LocalId>,
     fixed_clock: Option<LocalId>,
     temp_counter: u32,
     owned_scopes: Vec<Vec<LocalId>>,
@@ -9274,6 +9445,7 @@ impl BodyCtx {
             loop_stack: Vec::new(),
             terminated: false,
             task_worker: false,
+            active_task_scope: None,
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: Vec::new(),

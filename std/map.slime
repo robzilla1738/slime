@@ -1,0 +1,29 @@
+//! Built-in inherent methods for `Map<K, V>`.
+
+impl<K, V> Map<K, V> {
+    pub fn keys(self) -> Vec<K> {
+        let mut out: Vec<K> = Vec.with_capacity(self.len())
+        for k, _ in self {
+            out.push(k.clone())
+        }
+        out
+    }
+
+    pub fn values(self) -> Vec<V> {
+        let mut out: Vec<V> = Vec.with_capacity(self.len())
+        for _, v in self {
+            out.push(v.clone())
+        }
+        out
+    }
+}
+
+test "map keys and values" {
+    let mut m: Map<i32, i32> = Map.new()
+    m.insert(1, 10)
+    m.insert(2, 20)
+    let ks = m.keys()
+    let vs = m.values()
+    assert ks.len() == 2usize && ks[0usize] == 1 && ks[1usize] == 2
+    assert vs.len() == 2usize && vs[0usize] == 10 && vs[1usize] == 20
+}

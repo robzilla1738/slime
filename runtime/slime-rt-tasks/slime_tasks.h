@@ -123,7 +123,12 @@ bool slime_task_pool_detect_deadlock(slime_task_pool_t *pool, slime_deadlock_rep
 void slime_deadlock_report_free(slime_deadlock_report_t *report);
 
 slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool);
+void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight);
 void slime_task_scope_destroy(slime_task_scope_t *scope);
+/* Yield the active cooperative fiber until `fd` matches `events` (POLLIN/POLLOUT),
+ * deadline_ns expires, or task is cancelled.
+ * Returns: 0 ready, -2 timed out/cancelled, -1 error, 1 caller is not on a fiber. */
+int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
 slime_task_id_t slime_task_scope_spawn(
     slime_task_scope_t *scope,
     uint32_t frame_bytes,

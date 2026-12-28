@@ -1127,19 +1127,25 @@ impl Formatter {
                 turbofish,
                 args,
             } => {
-                if turbofish.is_empty() && args.len() == 1 {
+                if turbofish.is_empty() && (args.len() == 1 || args.len() == 2) {
                     if let ExprKind::Path(p) = &callee.kind {
                         if p.segments.len() == 1 {
                             match p.segments[0].ident.name.as_str() {
                                 "__slime_tasks" => {
                                     if let ExprKind::Block(b) = &args[0].value.kind {
-                                        self.out.push_str("tasks ");
+                                        if let Some(lim) = args.get(1) {
+                                            self.out.push_str("tasks(max: ");
+                                            self.fmt_expr(&lim.value, ExprCtx::Normal);
+                                            self.out.push_str(") ");
+                                        } else {
+                                            self.out.push_str("tasks ");
+                                        }
                                         self.fmt_block(b);
                                         if wrap { self.out.push(')'); }
                                         return;
                                     }
                                 }
-                                "__slime_spawn" => {
+                                "__slime_spawn" if args.len() == 1 => {
                                     if let ExprKind::Closure { body, .. } = &args[0].value.kind {
                                         if let ExprKind::Block(b) = &body.kind {
                                             self.out.push_str("spawn ");
@@ -1149,7 +1155,7 @@ impl Formatter {
                                         }
                                     }
                                 }
-                                "__slime_par_for" => {
+                                "__slime_par_for" if args.len() == 1 => {
                                     self.out.push_str("par ");
                                     self.fmt_expr(&args[0].value, ctx);
                                     if wrap { self.out.push(')'); }

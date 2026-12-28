@@ -690,6 +690,7 @@ int slime_tls_openssl_loopback_https_test(void) {
 
 #if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
 
+#include <errno.h>
 #include <openssl/bn.h>
 #include <sys/time.h>
 
@@ -709,6 +710,7 @@ struct slime_tls_client_ctx {
 
 struct slime_tls_conn {
     SSL *ssl;
+    int fd;
 };
 
 static int encode_alpn_csv(const char *csv, unsigned char *out, unsigned int cap, unsigned int *out_len) {
@@ -763,15 +765,19 @@ static int select_dynamic_alpn(
     return SSL_TLSEXT_ERR_OK;
 }
 
+static void set_sock_timeo(int fd, int optname, uint32_t timeout_ms) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000U);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
+    (void)setsockopt(fd, SOL_SOCKET, optname, &tv, (socklen_t)sizeof(tv));
+}
+
 static void apply_socket_timeout(int fd, uint32_t timeout_ms) {
     if (timeout_ms == 0) {
         return;
     }
-    struct timeval tv;
-    tv.tv_sec = (time_t)(timeout_ms / 1000U);
-    tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+    set_sock_timeo(fd, SO_RCVTIMEO, timeout_ms);
+    set_sock_timeo(fd, SO_SNDTIMEO, timeout_ms);
 }
 
 static int build_server_ssl_ctx(
@@ -980,6 +986,7 @@ int slime_tls_accept_fd(
         return SLIME_TLS_ERR_IO;
     }
     conn->ssl = ssl;
+    conn->fd = fd;
     *out_conn = conn;
     return SLIME_TLS_OK;
 }
@@ -1006,27 +1013,35 @@ int slime_tls_connect_fd(
         }
         return SLIME_TLS_ERR_IO;
     }
+    char host_buf[256];
+    const char *verify_name = server_name;
+    size_t sn_len = strlen(server_name);
+    if (sn_len >= 2 && server_name[0] == '[' && server_name[sn_len - 1] == ']' && sn_len - 2 < sizeof(host_buf)) {
+        memcpy(host_buf, server_name + 1, sn_len - 2);
+        host_buf[sn_len - 2] = '\0';
+        verify_name = host_buf;
+    }
     struct in_addr v4;
     struct in6_addr v6;
-    bool is_ip = (inet_pton(AF_INET, server_name, &v4) == 1)
-        || (inet_pton(AF_INET6, server_name, &v6) == 1);
+    bool is_ip = (inet_pton(AF_INET, verify_name, &v4) == 1)
+        || (inet_pton(AF_INET6, verify_name, &v6) == 1);
     X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
     if (!param) {
         SSL_free(ssl);
         return SLIME_TLS_ERR_IO;
     }
     if (is_ip) {
-        if (X509_VERIFY_PARAM_set1_ip_asc(param, server_name) != 1) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, verify_name) != 1) {
             SSL_free(ssl);
             return SLIME_TLS_ERR_INVAL;
         }
     } else {
-        if (SSL_set_tlsext_host_name(ssl, server_name) != 1) {
+        if (SSL_set_tlsext_host_name(ssl, verify_name) != 1) {
             SSL_free(ssl);
             return SLIME_TLS_ERR_INVAL;
         }
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (X509_VERIFY_PARAM_set1_host(param, server_name, 0) != 1) {
+        if (X509_VERIFY_PARAM_set1_host(param, verify_name, 0) != 1) {
             SSL_free(ssl);
             return SLIME_TLS_ERR_INVAL;
         }
@@ -1046,7 +1061,17 @@ int slime_tls_connect_fd(
         return SLIME_TLS_ERR_IO;
     }
     conn->ssl = ssl;
+    conn->fd = fd;
     *out_conn = conn;
+    return SLIME_TLS_OK;
+}
+
+int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms, uint32_t write_timeout_ms) {
+    if (!conn || conn->fd < 0) {
+        return SLIME_TLS_ERR_INVAL;
+    }
+    set_sock_timeo(conn->fd, SO_RCVTIMEO, read_timeout_ms);
+    set_sock_timeo(conn->fd, SO_SNDTIMEO, write_timeout_ms);
     return SLIME_TLS_OK;
 }
 
@@ -1059,15 +1084,21 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
         return SLIME_TLS_OK;
     }
     int req = (cap > (size_t)0x7fffffffU) ? 0x7fffffff : (int)cap;
+    errno = 0;
     int n = SSL_read(conn->ssl, buf, req);
     if (n > 0) {
         *out_read = (size_t)n;
         return SLIME_TLS_OK;
     }
+    int saved_errno = errno;
     int err = SSL_get_error(conn->ssl, n);
     if (err == SSL_ERROR_ZERO_RETURN) {
         *out_read = 0;
         return SLIME_TLS_OK;
+    }
+    if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        return SLIME_TLS_ERR_TIMEOUT;
     }
     return SLIME_TLS_ERR_IO;
 }
@@ -1081,10 +1112,17 @@ int slime_tls_conn_write(slime_tls_conn_t *conn, const uint8_t *buf, size_t len,
         return SLIME_TLS_OK;
     }
     int req = (len > (size_t)0x7fffffffU) ? 0x7fffffff : (int)len;
+    errno = 0;
     int n = SSL_write(conn->ssl, buf, req);
     if (n > 0) {
         *out_written = (size_t)n;
         return SLIME_TLS_OK;
+    }
+    int saved_errno = errno;
+    int err = SSL_get_error(conn->ssl, n);
+    if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        return SLIME_TLS_ERR_TIMEOUT;
     }
     return SLIME_TLS_ERR_IO;
 }
@@ -1198,6 +1236,10 @@ int slime_tls_conn_read(slime_tls_conn_t *a, uint8_t *b, size_t c, size_t *d) {
 }
 int slime_tls_conn_write(slime_tls_conn_t *a, const uint8_t *b, size_t c, size_t *d) {
     (void)a; (void)b; (void)c; (void)d;
+    return SLIME_TLS_ERR_UNSUPPORTED;
+}
+int slime_tls_conn_set_timeouts(slime_tls_conn_t *a, uint32_t b, uint32_t c) {
+    (void)a; (void)b; (void)c;
     return SLIME_TLS_ERR_UNSUPPORTED;
 }
 int slime_tls_conn_shutdown(slime_tls_conn_t *a) { (void)a; return SLIME_TLS_ERR_UNSUPPORTED; }

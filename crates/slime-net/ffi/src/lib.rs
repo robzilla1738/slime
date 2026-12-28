@@ -315,7 +315,10 @@ pub unsafe extern "C" fn slime_http_v1_encode_response(
                 resp.headers.push((k.to_owned(), v.to_owned()));
             }
         }
-        let wire = resp.encode();
+        let wire = match resp.encode_checked() {
+            Ok(w) => w,
+            Err(e) => return map_h1_err(e),
+        };
         if wire.len() > out_cap {
             unsafe { *out_written = wire.len() };
             return SLIME_HTTP_V1_ERR_BUFFER_SMALL;
@@ -324,6 +327,114 @@ pub unsafe extern "C" fn slime_http_v1_encode_response(
             unsafe { slice::from_raw_parts_mut(out_buf, wire.len()) }.copy_from_slice(&wire);
         }
         unsafe { *out_written = wire.len() };
+        SLIME_HTTP_V1_OK
+    })
+}
+
+/// Parses one HTTP/1.1 response from caller-owned `in_buf`.
+///
+/// # Safety
+/// Non-null pointers must reference valid readable/writable buffers of the stated lengths.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn slime_http_v1_parse_response(
+    cfg: *const SlimeHttpConfigV1,
+    in_buf: *const u8,
+    in_len: usize,
+    out_status: *mut u16,
+    out_flags: *mut u32,
+    out_consumed: *mut usize,
+    out_headers: *mut SlimeHttpHeaderSpanV1,
+    max_headers_out: usize,
+    out_header_count: *mut usize,
+    out_body: *mut u8,
+    body_cap: usize,
+    out_body_len: *mut usize,
+) -> i32 {
+    guard(|| {
+        if out_status.is_null()
+            || out_flags.is_null()
+            || out_consumed.is_null()
+            || out_header_count.is_null()
+            || out_body_len.is_null()
+            || (in_len > 0 && in_buf.is_null())
+            || (max_headers_out > 0 && out_headers.is_null())
+            || (body_cap > 0 && out_body.is_null())
+        {
+            return SLIME_HTTP_V1_ERR_INVALID_ARG;
+        }
+        let parsed_cfg = if cfg.is_null() {
+            Http1Config::default()
+        } else {
+            let c = unsafe { &*cfg };
+            Http1Config {
+                max_headers: c.max_headers,
+                max_header_bytes: c.max_header_bytes,
+                max_body_bytes: c.max_body_bytes,
+                deadline: Duration::from_nanos(c.deadline_ns),
+                max_pool_idle: 0,
+            }
+        };
+        let input = if in_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(in_buf, in_len) }
+        };
+        let (resp, consumed) = match Http1Response::parse(input, &parsed_cfg) {
+            Ok(v) => v,
+            Err(e) => return map_h1_err(e),
+        };
+        if resp.headers.len() > max_headers_out {
+            return SLIME_HTTP_V1_ERR_HEADER_LIMIT;
+        }
+        if resp.body.len() > body_cap {
+            return SLIME_HTTP_V1_ERR_BUFFER_SMALL;
+        }
+        if !resp.headers.is_empty() {
+            let head_end = input.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+            let first_crlf = input[..head_end].windows(2).position(|w| w == b"\r\n").unwrap_or(head_end);
+            let mut pos = (first_crlf + 2).min(head_end);
+            let hdr_out = unsafe { slice::from_raw_parts_mut(out_headers, resp.headers.len()) };
+            for (slot, (k, v)) in hdr_out.iter_mut().zip(resp.headers.iter()) {
+                let hay = &input[pos..head_end];
+                let line_off = hay
+                    .windows(k.len() + 1)
+                    .position(|w| w[..k.len()] == *k.as_bytes() && w[k.len()] == b':')
+                    .map_or(pos, |o| pos + o);
+                let line_end = input[line_off..head_end]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .map_or(head_end, |o| line_off + o);
+                let val_start = (line_off + k.len() + 1).min(line_end);
+                let trim_off = input[val_start..line_end]
+                    .iter()
+                    .position(|&b| b != b' ' && b != b'\t')
+                    .map_or(line_end - val_start, |o| o);
+                *slot = SlimeHttpHeaderSpanV1 {
+                    name: SlimeSpanV1 { offset: line_off, len: k.len() },
+                    value: SlimeSpanV1 { offset: val_start + trim_off, len: v.len() },
+                };
+                pos = (line_end + 2).min(head_end);
+            }
+        }
+        if !resp.body.is_empty() {
+            let body_out = unsafe { slice::from_raw_parts_mut(out_body, resp.body.len()) };
+            body_out.copy_from_slice(&resp.body);
+        }
+        let mut flags = 0u32;
+        if resp.keep_alive {
+            flags |= SLIME_HTTP_FLAG_KEEP_ALIVE;
+        }
+        if resp.chunked {
+            flags |= SLIME_HTTP_FLAG_CHUNKED;
+        }
+        unsafe {
+            *out_status = resp.status;
+            *out_flags = flags;
+            *out_consumed = consumed;
+            *out_header_count = resp.headers.len();
+            *out_body_len = resp.body.len();
+        }
         SLIME_HTTP_V1_OK
     })
 }

@@ -86,11 +86,11 @@ fn main() -> i32 {
     let mut extra: Vec<i32> = Vec.new()
     extra.push(4)
     extra.push(5)
-    v.extend(take extra)
+    v.extend(extra)
     assert v.len() == 5usize && v[4] == 5
     v.reverse()
     assert v[0] == 5 && v[4] == 1
-    let mid = v.drain(1usize, 3usize)
+    let mid = v.drain(1usize..3usize)
     assert mid.len() == 2usize && mid[0] == 4 && mid[1] == 3
     v.truncate(2usize)
     assert v.len() == 2usize && v[0] == 5 && v[1] == 2

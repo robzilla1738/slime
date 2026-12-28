@@ -2,6 +2,7 @@
 //! entries belong to one transaction. Response writes happen only after commit.
 
 use dispatch_score.{Point, Query, Rank, score, best}
+use std.utf8.{to_lower_ascii}
 
 @copy
 struct Command {
@@ -23,24 +24,6 @@ const MAX_HEADER_COUNT: u32 = 32u32
 const MAX_HEADER_BYTES: u32 = 8192u32
 const MAX_BODY_BYTES: u32 = 4096u32
 
-fn push_u64_dec(mut out: String, val: u64) {
-    if val == 0u64 {
-        out.push_str("0")
-        return
-    }
-    let mut digits: Vec<u8> = Vec.new()
-    let mut n = val
-    while n > 0u64 {
-        digits.push(48u8 + (n % 10u64).to_u32().to_u8())
-        n = n / 10u64
-    }
-    let mut i = digits.len()
-    while i > 0usize {
-        i = i - 1usize
-        let _ = out.push_scalar(digits[i].to_u32())
-    }
-}
-
 fn str_to_bytes(s: str) -> Vec<u8> {
     let mut out: Vec<u8> = Vec.new()
     let b = s.as_bytes()
@@ -55,7 +38,7 @@ fn str_to_bytes(s: str) -> Vec<u8> {
 fn err_reply(status: u32) -> HttpReply {
     let mut s = String.new()
     s.push_str("{\"status\":")
-    push_u64_dec(mut s, status.to_u64())
+    s.push_u64_dec(status.to_u64())
     s.push_str("}")
     HttpReply { status, body: str_to_bytes(s.as_str()) }
 }
@@ -96,10 +79,6 @@ fn ascii_eq_slice(b: [u8], start: usize, end: usize, lit: str) -> bool {
         i = i + 1usize
     }
     true
-}
-
-fn to_lower_ascii(ch: u8) -> u8 {
-    if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
 }
 
 fn has_duplicate_content_length(raw: [u8]) -> bool {
@@ -334,7 +313,7 @@ fn stream_pages(conn: DbConn, mut stream: TcpStream, headers: str, mut started: 
                 if col == 2u32 { json.push_str(",\"y\":") }
                 if col == 3u32 { json.push_str(",\"capacity\":") }
                 if col == 4u32 { json.push_str(",\"version\":") }
-                push_u64_dec(mut json, v.to_u64())
+                json.push_u64_dec(v.to_u64())
                 col = col + 1u32
             }
             json.push_str("}")
@@ -433,11 +412,11 @@ fn reserve(conn: DbConn, cmd: Command, dl: u64) -> HttpReply uses { Db } {
         _ => { return err_reply(503u32) }
     }
     let mut json = String.from("{\"id\":")
-    push_u64_dec(mut json, cmd.id.to_u64())
+    json.push_u64_dec(cmd.id.to_u64())
     json.push_str(",\"point\":")
-    push_u64_dec(mut json, cmd.point.to_u64())
+    json.push_u64_dec(cmd.point.to_u64())
     json.push_str(",\"version\":")
-    push_u64_dec(mut json, cmd.version.to_u64() + 1u64)
+    json.push_u64_dec(cmd.version.to_u64() + 1u64)
     json.push_str("}")
     if !insert_receipt(conn, cmd, json.as_str(), dl) { return err_reply(503u32) }
     let key = [cmd.id.to_u64().to_i64()]
@@ -637,7 +616,7 @@ fn run_dispatch() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
         return 2i32
     }
     let mut origin = String.from("http://127.0.0.1:")
-    push_u64_dec(mut origin, browser.to_u64())
+    origin.push_u64_dec(browser.to_u64())
     if trace_startup { Console.eprintln("slime-startup db_open") }
     let conn = match Db.open(db.as_str(), MAX_DL) {
         Ok(c) => c,

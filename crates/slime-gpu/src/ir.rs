@@ -536,8 +536,14 @@ pub enum GpuMathFn {
     Cos,
     /// `tan(x)`
     Tan,
+    /// `atan(x)`
+    Atan,
     /// `atan2(y, x)`
     Atan2,
+    /// `distance(a, b)`
+    Distance,
+    /// `hypot(x, y)`
+    Hypot,
     /// `pow(x, y)`
     Pow,
     /// `exp(x)`

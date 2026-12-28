@@ -6,6 +6,12 @@
 
 pub const REPLACEMENT_CHAR: u32 = 65533u32
 
+/// Converts an ASCII uppercase byte (`'A'..='Z'`) to lowercase.
+@no_alloc
+pub fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
 @copy
 pub enum Utf8Policy {
     Strict,

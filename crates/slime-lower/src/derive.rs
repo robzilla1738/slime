@@ -24,6 +24,7 @@ impl MirLowerCtx<'_> {
                     .derives
                     .iter()
                     .any(|d| d == "Clone") => {}
+            t if t.is_copy(self.hir) => {}
             _ => return None,
         }
         let place = self.materialize_place(b, base, false, span);

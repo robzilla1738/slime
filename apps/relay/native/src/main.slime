@@ -109,25 +109,6 @@ fn eq_exact(b: [u8], s: str) -> bool {
     true
 }
 
-fn push_u64_dec(mut out: String, val: u64) {
-    if val == 0u64 {
-        out.push_str("0")
-        return
-    }
-    let mut tmp: Vec<u8> = Vec.new()
-    let mut v = val
-    while v > 0u64 {
-        let d = (v % 10u64).to_u8()
-        tmp.push(48u8 + d)
-        v = v / 10u64
-    }
-    let mut i = tmp.len()
-    while i > 0usize {
-        i = i - 1usize
-        let _ = out.push_scalar(tmp[i].to_u32())
-    }
-}
-
 fn push_i64_dec(mut out: String, val: i64) {
     if val < 0i64 {
         out.push_str("-")
@@ -135,9 +116,9 @@ fn push_i64_dec(mut out: String, val: i64) {
             out.push_str("9223372036854775808")
             return
         }
-        push_u64_dec(mut out, (0i64 - val).to_u64())
+        out.push_u64_dec((0i64 - val).to_u64())
     } else {
-        push_u64_dec(mut out, val.to_u64())
+        out.push_u64_dec(val.to_u64())
     }
 }
 
@@ -194,15 +175,15 @@ fn push_json_str(mut out: String, b: [u8]) {
 
 fn format_state_json(st: RoomState) -> String {
     let mut s = String.from("{\"type\":\"state\",\"room\":\"main\",\"seq\":")
-    push_u64_dec(mut s, st.seq)
+    s.push_u64_dec(st.seq)
     s.push_str(",\"counter\":")
     push_i64_dec(mut s, st.counter)
     s.push_str(",\"clients\":")
-    push_u64_dec(mut s, st.active_clients.to_u64())
+    s.push_u64_dec(st.active_clients.to_u64())
     s.push_str(",\"last_client\":")
-    push_u64_dec(mut s, st.last_client.to_u64())
+    s.push_u64_dec(st.last_client.to_u64())
     s.push_str(",\"last_payload_len\":")
-    push_u64_dec(mut s, st.last_payload_len)
+    s.push_u64_dec(st.last_payload_len)
     s.push_str(",\"last_payload_hash\":\"")
     push_u64_hex(mut s, st.last_payload_hash)
     s.push_str("\"}")
@@ -211,9 +192,9 @@ fn format_state_json(st: RoomState) -> String {
 
 fn format_echo_json(payload: [u8], h: u64, st: RoomState) -> String {
     let mut s = String.from("{\"type\":\"echo\",\"seq\":")
-    push_u64_dec(mut s, st.seq)
+    s.push_u64_dec(st.seq)
     s.push_str(",\"len\":")
-    push_u64_dec(mut s, payload.len().to_u64())
+    s.push_u64_dec(payload.len().to_u64())
     s.push_str(",\"fnv\":\"")
     push_u64_hex(mut s, h)
     s.push_str("\",\"data\":\"")
@@ -224,17 +205,17 @@ fn format_echo_json(payload: [u8], h: u64, st: RoomState) -> String {
 
 fn log_disconnect(client_id: u32, reason: str, st: RoomState, now_ns: u64) uses { Console } {
     let mut s = String.from("{\"event\":\"client_disconnect\",\"client_id\":")
-    push_u64_dec(mut s, client_id.to_u64())
+    s.push_u64_dec(client_id.to_u64())
     s.push_str(",\"reason\":\"")
     s.push_str(reason)
     s.push_str("\",\"seq\":")
-    push_u64_dec(mut s, st.seq)
+    s.push_u64_dec(st.seq)
     s.push_str(",\"counter\":")
     push_i64_dec(mut s, st.counter)
     s.push_str(",\"clients_remaining\":")
-    push_u64_dec(mut s, st.active_clients.to_u64())
+    s.push_u64_dec(st.active_clients.to_u64())
     s.push_str(",\"monotonic_ns\":")
-    push_u64_dec(mut s, now_ns)
+    s.push_u64_dec(now_ns)
     s.push_str("}")
     Console.eprintln(s.as_str())
 }
@@ -243,11 +224,11 @@ fn log_event(event: str, client_id: u32, detail: str, now_ns: u64) uses { Consol
     let mut s = String.from("{\"event\":\"")
     s.push_str(event)
     s.push_str("\",\"client_id\":")
-    push_u64_dec(mut s, client_id.to_u64())
+    s.push_u64_dec(client_id.to_u64())
     s.push_str(",\"detail\":\"")
     s.push_str(detail)
     s.push_str("\",\"monotonic_ns\":")
-    push_u64_dec(mut s, now_ns)
+    s.push_u64_dec(now_ns)
     s.push_str("}")
     Console.eprintln(s.as_str())
 }
@@ -1001,7 +982,7 @@ pub fn main() -> i32 uses { Net, Ws, Clock, Process, Console } {
             progress.push(0u32)
 
             let mut ready_line = String.from("{\"port\":")
-            push_u64_dec(mut ready_line, local.port().to_u64())
+            ready_line.push_u64_dec(local.port().to_u64())
             ready_line.push_str("}")
             println(ready_line.as_str())
             log_event("listening", 0u32, "relay_ws_ready", Clock.now_ns())
