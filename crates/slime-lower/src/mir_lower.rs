@@ -10108,7 +10108,25 @@ fn collect_free_locals_expr(expr: &HirExpr, bound: &[HirLocalId], out: &mut Vec<
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
         | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
         | HirExprKind::TypeApply { expr: e, .. } => collect_free_locals_expr(e, bound, out),
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                collect_free_locals_expr(&a.value, bound, out);
+            }
+        }
+        HirExprKind::FormatString { parts } => {
+            for part in parts {
+                if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                    collect_free_locals_expr(expr, bound, out);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { binder, body, .. } => {
+            let mut inner = bound.to_vec();
+            inner.push(*binder);
+            collect_free_locals_block(body, &mut inner, out);
+        }
         HirExprKind::Index { base, index } => {
             collect_free_locals_expr(base, bound, out);
             collect_free_locals_expr(index, bound, out);
@@ -10285,7 +10303,30 @@ fn collect_mut_free_locals_expr(
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
         | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
         | HirExprKind::TypeApply { expr: e, .. } => collect_mut_free_locals_expr(e, bound, out),
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                if a.mode == ArgMode::Mut {
+                    if let Some(lid) = root_local_in_expr(&a.value) {
+                        record_mut_local(lid, bound, out);
+                    }
+                }
+                collect_mut_free_locals_expr(&a.value, bound, out);
+            }
+        }
+        HirExprKind::FormatString { parts } => {
+            for part in parts {
+                if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                    collect_mut_free_locals_expr(expr, bound, out);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { binder, body, .. } => {
+            let mut inner = bound.to_vec();
+            inner.push(*binder);
+            collect_mut_free_locals_block(body, &mut inner, out);
+        }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,

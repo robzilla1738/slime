@@ -6308,7 +6308,7 @@ impl<'a> Checker<'a> {
                 && matches!(&resolved, Ty::VecList(_) | Ty::Slice(_) | Ty::Array(..))
             {
                 diag = diag.with_help(
-                    "pass the slice or `Vec` directly to `extern \"c\"` functions taking `[u8]` / `mut [u8]` instead of raw pointers",
+                    "pass the slice or `Vec` directly to `extern \"c\"` functions taking `Ptr<u8>` / `MutPtr<u8>` instead of raw pointers",
                 );
             }
             self.diagnostics.push(diag);

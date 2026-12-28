@@ -398,6 +398,7 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
 
     let e_ptr = check_stderr("ptr.slime", "fn main() {\n    let mut v: Vec<u8> = Vec.new()\n    let _ = v.as_mut_ptr()\n}\n");
     assert!(e_ptr.contains("extern \"c\""), "{e_ptr}");
+    assert!(e_ptr.contains("Ptr<u8>") && e_ptr.contains("MutPtr<u8>"), "{e_ptr}");
 
     let f_lin = dir.join("lin.slime");
     fs::write(
@@ -408,6 +409,64 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
     let fix_lin = Command::new(slime_bin()).args(["fix", f_lin.to_str().unwrap()]).output().unwrap();
     let out_lin = String::from_utf8_lossy(&fix_lin.stdout);
     assert!(!out_lin.contains("consume handle"), "{out_lin}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_format_string_capture_and_views() {
+    let dir = temp_dir("spawn_fmt_cap");
+
+    let check_e0323 = |name: &str, src: &str| {
+        let p = dir.join(name);
+        fs::write(&p, src).unwrap();
+        let o = Command::new(slime_bin()).args(["check", p.to_str().unwrap()]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{name} should exit 1 (not panic):\n{err}");
+        assert!(err.contains("E0323"), "{name} expected E0323:\n{err}");
+        assert!(err.contains("as_str()"), "{name} expected as_str() hint:\n{err}");
+    };
+
+    check_e0323(
+        "string_in_spawn_fmt.slime",
+        "fn html_page(title: str, heading: str) -> String { \"<{title}>{heading}</{title}>\" }\npub fn main() {\n    let body = html_page(\"Slime\", \"Hello\")\n    tasks { spawn { let s = \"{body.len()}:{body}\"; println(s) } }\n}\n",
+    );
+    check_e0323(
+        "vec_in_spawn_fmt.slime",
+        "pub fn main() {\n    let mut xs: Vec<i32> = Vec.new()\n    xs.push(7)\n    tasks { spawn { println(\"{xs}\") } }\n}\n",
+    );
+
+    // Verify formatted output inside `spawn` via `Chan<u32>` (stdout from JIT spawn workers is tracked in #232).
+    assert_all3_stdout(
+        r#"
+fn html_page(title: str, heading: str) -> String { "<{title}>{heading}</{title}>" }
+pub fn main() {
+    let body = html_page("Slime", "Hello")
+    let body_view = body.as_str()
+    let mut xs: Vec<i32> = Vec.new()
+    xs.push(7)
+    xs.push(9)
+    let xs_view = xs[..]
+    let ch: Chan<u32> = Chan.bounded(1usize)
+    tasks {
+        spawn {
+            let local_s = html_page("A", "B")
+            let mut local_v: Vec<i32> = Vec.new()
+            local_v.push(3)
+            let s = "{body_view.len()}:{body_view}|{xs_view}|{local_s.len()}:{local_s}|{local_v}"
+            let ok = if s.as_str() == "20:<Slime>Hello</Slime>|[7, 9]|8:<A>B</A>|[3]" { 1u32 } else { 0u32 }
+            let _ = ch.send(ok)
+        }
+    }
+    match ch.recv() {
+        Some(v) => println(v),
+        None => println("none"),
+    }
+}
+"#,
+        "1",
+        "spawn_fmt_views",
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
