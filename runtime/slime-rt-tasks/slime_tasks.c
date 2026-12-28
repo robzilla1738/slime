@@ -12,6 +12,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(SLIME_RECORD_HEAP) && !defined(_WIN32)
+extern void slime_runtime_record_tls_flush(void);
+#define SLIME_REC_TLS_FLUSH() slime_runtime_record_tls_flush()
+#else
+#define SLIME_REC_TLS_FLUSH() ((void)0)
+#endif
+
 /* Portable mutex/cond/thread wrapper (POSIX pthreads + Win32). */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -83,6 +90,7 @@ static void st_cond_wait_ms(st_cond_t *c, st_mutex_t *m, unsigned long ms) {
     (void)pthread_cond_timedwait(c, m, &ts);
 }
 static bool st_thread_start(st_thread_t *t, st_thread_ret_t (ST_THREAD_CALL *fn)(void *), void *arg) {
+    SLIME_REC_TLS_FLUSH();
     return pthread_create(t, NULL, fn, arg) == 0;
 }
 static bool st_thread_is_current(st_thread_t t) { return pthread_equal(t, pthread_self()) != 0; }
@@ -392,6 +400,7 @@ static void emit_event(slime_task_pool_t *pool, slime_runtime_event_t ev) {
  * Once a spawn is visible, no queue operation may depend on allocation.
  * The queue mutex protects links. Release it before taking the pool mutex. */
 static void queue_push(st_queue_t *q, st_task_entry_t *e) {
+    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&q->mu);
     e->ready_prev = q->tail;
     e->ready_next = NULL;
@@ -1792,6 +1801,7 @@ int slime_chan_poll_send_wait(
     }
     slime_task_id_t wake_recv = 0;
     uint64_t seq = 0;
+    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
     if (chan->closed) {
         chan->rejected_closed_total++;
@@ -2009,6 +2019,7 @@ int slime_chan_poll_recv_wait_seq(
     slime_task_id_t wake_sender = 0;
     uint64_t rseq = 0;
     uint64_t sseq = 0;
+    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
     /* Expiry committed this wait's outcome under the same lock. A new
      * immediate deadline, unlike a committed timeout, still tests readiness. */
@@ -2214,6 +2225,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
     }
     slime_task_id_t wake_recv = 0;
     uint64_t seq = 0;
+    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
     if (chan->closed) {
         chan->rejected_closed_total++;
@@ -2322,6 +2334,7 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     slime_task_id_t wake_sender = 0;
     uint64_t rseq = 0;
     uint64_t sseq = 0;
+    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
     if (chan->len == 0) {
         if (chan->cap == 0 && chan->blk_send_head) {
@@ -2625,6 +2638,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
     for (;;) {
     recv_retry: ;
         slime_task_id_t wake_sender = 0;
+        SLIME_REC_TLS_FLUSH();
         st_mutex_lock(&chan->mu);
         if (chan->len > 0) {
             memcpy(out_item, chan->buf + chan->head * chan->elem_size, chan->elem_size);
@@ -2842,6 +2856,7 @@ int slime_chan_send_wait_blocking(
 #endif
     for (;;) {
         slime_task_id_t wake_recv = 0;
+        SLIME_REC_TLS_FLUSH();
         st_mutex_lock(&chan->mu);
         if (chan->closed) {
             chan->rejected_closed_total++;
@@ -3234,6 +3249,7 @@ bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id) {
     }
     uint64_t released_ticket = 0;
     slime_task_id_t next_waiter = 0;
+    SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&lock->mu);
     if (lock->owner != task_id) {
         st_mutex_unlock(&lock->mu);

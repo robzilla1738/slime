@@ -333,12 +333,42 @@ static void check_json(void) {
 #ifdef SLIME_RECORD_HEAP
 static void request_part(uint64_t id, const char *data) {
     slime_runtime_record_net_read(id, (const uint8_t *)data, strlen(data));
+    rec_drain_encoder();
 }
 
 static void response_parts(uint64_t id) {
     const char *header = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{";
     slime_runtime_record_net_write(id, (const uint8_t *)header, strlen(header));
     slime_runtime_record_net_write(id, (const uint8_t *)"}", 1);
+    rec_drain_encoder();
+}
+
+typedef struct {
+    void *ptr;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int ready;
+} handoff_t;
+
+static void *handoff_producer(void *arg) {
+    handoff_t *h = (handoff_t *)arg;
+    slime_runtime_record_alloc(h->ptr, 64);
+    slime_runtime_record_tls_flush();
+    assert(!pthread_mutex_lock(&h->mu));
+    h->ready = 1;
+    assert(!pthread_cond_signal(&h->cv));
+    assert(!pthread_mutex_unlock(&h->mu));
+    return NULL;
+}
+
+static void *handoff_consumer(void *arg) {
+    handoff_t *h = (handoff_t *)arg;
+    assert(!pthread_mutex_lock(&h->mu));
+    while (!h->ready) assert(!pthread_cond_wait(&h->cv, &h->mu));
+    assert(!pthread_mutex_unlock(&h->mu));
+    slime_runtime_record_free(h->ptr);
+    slime_runtime_record_tls_flush();
+    return NULL;
 }
 
 /* The first rendezvous forces all eight allocations to be live at once,
@@ -352,6 +382,9 @@ static void *reuse_worker(void *arg) {
     for (size_t i = 0; i < REPEATS; ++i) {
         slime_runtime_record_alloc(arg, 32);
         if (!i) {
+            /* Match Slime sync points (st_thread_start / slime_chan_*): flush
+             * caller TLS before publishing at a cross-thread rendezvous. */
+            slime_runtime_record_tls_flush();
             assert(!pthread_mutex_lock(&ready_mu));
             if (++ready_count == WORKERS) assert(!pthread_cond_broadcast(&ready_cv));
             while (ready_count < WORKERS) assert(!pthread_cond_wait(&ready_cv, &ready_mu));
@@ -369,31 +402,41 @@ static void check_reuse(void) {
     /* Exercise open-addressed growth past HEAP_INIT_CAP and backward-shift delete. */
     uint8_t items[2500];
     for (size_t i = 0; i < sizeof(items); ++i) slime_runtime_record_alloc(&items[i], 1);
+    rec_drain_encoder();
     assert(!s_heap_invalid && s_heap_used == sizeof(items) && s_heap_live == sizeof(items));
     assert(s_heap_cap >= HEAP_INIT_CAP * 2u);
     for (size_t i = 0; i < sizeof(items); i += 2) slime_runtime_record_free(&items[i]);
     for (size_t i = 1; i < sizeof(items); i += 2) slime_runtime_record_free(&items[i]);
+    rec_drain_encoder();
     assert(!s_heap_invalid && !s_heap_used && !s_heap_live);
     slime_runtime_record_alloc(items, 19);
+    rec_drain_encoder();
     assert(s_heap_used == 1 && s_heap_live == 19);
     slime_runtime_record_free(items);
+    rec_drain_encoder();
     assert(!s_heap_used && !s_heap_live);
+    /* Exercise cross-thread alloc -> tls_flush -> channel-style handoff -> free. */
+    handoff_t ho = {.ptr = items, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+    pthread_t prod, cons;
+    assert(!pthread_create(&cons, NULL, handoff_consumer, &ho));
+    assert(!pthread_create(&prod, NULL, handoff_producer, &ho));
+    assert(!pthread_join(prod, NULL));
+    assert(!pthread_join(cons, NULL));
+    rec_drain_encoder();
+    assert(!s_heap_invalid && !s_heap_used && !s_heap_live);
     const uint64_t h = UINT64_C(1) << 32 | 99u;
     slime_runtime_record_net_accept(h);
     request_part(h, "GET /pool HTTP/1.1\r\nHost: local\r\n\r\n");
-    /* Simulate a store callback holding the archive lock for the entire
-     * allocation burst. Heap observations must make progress independently.
-     * The enclosing policy test runs this probe with a hard timeout. */
-    assert(!pthread_mutex_lock(&s_rec_mu));
     pthread_t threads[WORKERS];
     uint8_t buffers[WORKERS][32];
     for (size_t i = 0; i < WORKERS; ++i)
         assert(!pthread_create(&threads[i], NULL, reuse_worker, buffers[i]));
     for (size_t i = 0; i < WORKERS; ++i) assert(!pthread_join(threads[i], NULL));
-    assert(!pthread_mutex_unlock(&s_rec_mu));
+    rec_drain_encoder();
     assert(!s_heap_invalid && !s_heap_live && !s_heap_used);
     response_parts(h);
     slime_runtime_record_net_close(h);
+    rec_drain_encoder();
     assert(s_rec_complete && !s_active_requests && !s_window_count);
     on_exit_flush();
     assert(!s_rec_enabled && !s_heap_tab && !s_heap_cap && !s_heap_used);
@@ -417,6 +460,7 @@ static void check_heap_windows(void) {
     slime_runtime_record_alloc(shared, sizeof(shared));
     slime_runtime_record_free(early);
     slime_runtime_record_http_copy(5);
+    rec_drain_encoder();
     for (uint64_t id = first; id <= last; ++id) {
         const rec_conn_t *c = find_or_alloc_conn_locked(id, 0);
         assert(c);
@@ -436,6 +480,7 @@ static void check_heap_windows(void) {
     slime_runtime_record_net_accept(replacement);
     slime_runtime_record_alloc(late, sizeof(late));
     slime_runtime_record_http_copy(11);
+    rec_drain_encoder();
     const rec_conn_t *completed = find_or_alloc_conn_locked(first, 0);
     const rec_conn_t *fresh = find_or_alloc_conn_locked(replacement, 0);
     assert(completed);
@@ -446,12 +491,14 @@ static void check_heap_windows(void) {
     slime_runtime_record_free(shared);
     slime_runtime_record_free(late);
     slime_runtime_record_http_copy(3);
+    rec_drain_encoder();
     heap_snap_t fs = conn_heap_snap_locked(fresh);
     assert(fs.start == 32 && fs.new_live == 0);
     assert(fs.count == 0 && fs.copy_bytes == 3);
     response_parts(replacement);
     slime_runtime_record_net_close(replacement);
     slime_runtime_record_net_close(first);
+    rec_drain_encoder();
     for (uint64_t id = first + 1; id < last; ++id) {
         const rec_conn_t *c = find_or_alloc_conn_locked(id, 0);
         assert(c);
@@ -462,6 +509,7 @@ static void check_heap_windows(void) {
         response_parts(id);
         slime_runtime_record_net_close(id);
     }
+    rec_drain_encoder();
     assert(!s_active_requests && !s_heap_live && !s_heap_invalid && s_rec_complete);
 
     /* Overflow only the older window's cumulative bytes. Retiring it mid-loop
@@ -489,6 +537,7 @@ static void check_heap_windows(void) {
 
 static void reply_chunk(uint64_t h, const char *data) {
     slime_runtime_record_net_write(h, (const uint8_t *)data, strlen(data));
+    rec_drain_encoder();
 }
 
 /* Saturate in the middle of a keep-alive exchange. Retire the old
@@ -496,6 +545,7 @@ static void reply_chunk(uint64_t h, const char *data) {
 static void check_saturated(const char *output) {
     char *args[] = {"probe", "--record-out", (char *)output};
     slime_runtime_record_init(3, args);
+    rec_drain_encoder();
     uint64_t h = UINT64_C(1) << 32 | 1u;
     assert(parse_policy("max_ring_events = 2"));
     slime_runtime_record_net_accept(h);
@@ -511,6 +561,7 @@ static void check_saturated(const char *output) {
     reply_chunk(h, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHTTP/1.1 200 OK\r\n");
     reply_chunk(h, "Content-Length: 1\r\n\r\nb");
     slime_runtime_record_net_close(h);
+    rec_drain_encoder();
     assert(s_frames_len == 2 && s_rec_dropped_events == 7);
     assert(s_rec_dropped_bytes == 24 + 6 * 22);
     assert(!strcmp(s_incomplete_reason, "ring_overflow"));
@@ -527,6 +578,7 @@ static void check_whole_messages(const char *output) {
     const char *rx = "POST /one HTTP/1.1\r\nX-Request-Id: sample\r\nContent-Length: 13\r\n\r\n{\"token\":\"A\"}";
     const char *tx = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
     slime_runtime_record_net_accept(h);
+    rec_drain_encoder();
     const rec_conn_t *c = find_or_alloc_conn_locked(h, 0);
     assert(c);
     /* A five-digit Content-Length can be valid even when the complete
@@ -544,6 +596,7 @@ static void check_whole_messages(const char *output) {
     for (unsigned pass = 0; pass < 3; ++pass) {
         if (pass == 1) {
             slime_runtime_record_net_read(h, (const uint8_t *)rx, 9);
+            rec_drain_encoder();
             assert(c->rx_len == 9 && !c->active);
             request_part(h, rx + 9);
         } else {
@@ -594,11 +647,14 @@ static void check_splits(const char *output) {
         size_t base = s_frames_len;
         slime_runtime_record_net_accept(h);
         slime_runtime_record_net_read(h, (const uint8_t *)rx, r);
+        rec_drain_encoder();
         if (r < strlen(rx)) request_part(h, rx + r);
         assert(s_active_requests == 2 && s_window_count == 2 && !s_sole_request);
         slime_runtime_record_net_write(h, (const uint8_t *)tx, t);
+        rec_drain_encoder();
         if (t < strlen(tx)) reply_chunk(h, tx + t);
         slime_runtime_record_net_close(h);
+        rec_drain_encoder();
         assert(s_rec_complete && !s_active_requests && !s_window_count);
         assert(s_frames_len == base + 6);
         assert(strstr(s_frames[base + 3].json, "\"request_id\":\"A\""));
@@ -637,6 +693,7 @@ static void check_pipeline(const char *output) {
         assert(s_active_requests == 1 && !strcmp(s_sole_request, "D"));
         response_parts(h);
         slime_runtime_record_net_close(h);
+        rec_drain_encoder();
         assert(s_rec_complete && !s_active_requests && !s_window_count && s_frames_len == 10);
         return;
     }
@@ -653,11 +710,13 @@ static void check_pipeline(const char *output) {
             .outcome = SLIME_DB_OUTCOME_COMMITTED
         };
         on_store_event(NULL, &ev);
+        rec_drain_encoder();
         const char *outcome = s_frames[s_frames_len - 1].json;
         assert(strstr(outcome, "\"request_id\":\"\""));
         assert(strstr(outcome, "\"request_scope\":\"overlap\""));
         response_parts(h);
         slime_runtime_record_net_close(h);
+        rec_drain_encoder();
         assert(s_rec_complete && !s_active_requests && !s_window_count);
         return;
     }
@@ -691,6 +750,7 @@ static void check_pipeline(const char *output) {
         assert(0);
     }
     slime_runtime_record_net_close(h);
+    rec_drain_encoder();
     assert(!s_rec_complete && !s_active_requests && !s_window_count);
     for (unsigned i = 0; i < SLIME_REC_MAX_PENDING; ++i) assert(!s_pending[i].used);
 }
@@ -749,9 +809,14 @@ static void *tsan_worker_main(void *arg) {
         "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
         "{\"secret_custom_tok\":\"SENSITIVE_TSAN_991\"}";
     atomic_fetch_add_explicit(w->started, 1, memory_order_release);
+    uint8_t scratch[32];
     for (int i = 0; !atomic_load_explicit(w->stop, memory_order_acquire) && i < 2000; i++) {
+        slime_runtime_record_alloc(scratch, sizeof(scratch));
+        slime_runtime_record_http_copy_batch(2u, 64u);
         slime_runtime_record_net_read(h, (const uint8_t *)req, strlen(req));
         slime_runtime_record_net_write(h, (const uint8_t *)resp, strlen(resp));
+        slime_runtime_record_free(scratch);
+        if ((i & 31) == 0) slime_runtime_record_tls_flush();
 #ifdef SLIME_CAP_DB_ACTIVE
         slime_store_record_event_t ev = {
             .event_kind = SLIME_EV_TX_OUTCOME,
@@ -871,9 +936,24 @@ int main(int argc, char **argv) {
                 .detail = "secret_SYNTHETIC_FIELD_7359"
             };
             on_store_event(NULL, &ev);
+            rec_drain_encoder();
             assert(s_rec_failed && !s_rec_complete && s_rec_dropped_events == 1);
             assert(!strcmp(s_incomplete_reason, "<REDACTED>"));
             assert(s_frames_len == 1 && strstr(s_frames[0].json, "\"gap_kind\":\"<REDACTED>\""));
+            return 0;
+        }
+        if (!strcmp(argv[1], "gap-null.slimerun")) {
+            char *args[] = {"probe", "--record-out", argv[1]};
+            slime_runtime_record_init(3, args);
+            assert(s_rec_enabled);
+            slime_store_record_event_t ev_null = {
+                .event_kind = SLIME_EV_RECORD_GAP, .incomplete = true,
+                .detail = NULL
+            };
+            on_store_event(NULL, &ev_null);
+            rec_drain_encoder();
+            assert(s_rec_failed && !s_rec_complete && s_rec_dropped_events == 1);
+            assert(!strcmp(s_incomplete_reason, "store_record_gap"));
             return 0;
         }
 #endif
@@ -920,6 +1000,7 @@ int main(int argc, char **argv) {
 #endif
 
     slime_runtime_record_init(3, args);
+    rec_drain_encoder();
     assert(s_rec_enabled);
     assert(parse_policy("max_bytes = 50331648") && s_frame_budget == 48u * 1024 * 1024);
     assert(!parse_policy("max_bytes = 50331649"));

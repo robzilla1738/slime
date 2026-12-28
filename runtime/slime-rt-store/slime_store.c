@@ -1478,7 +1478,13 @@ static int record_scan(v1_conn_t *conn, const char *table, record_scan_t **out) 
     record_scan_t *slot = &q->scans[q->next];
     size_t evicted_idx = q->next;
     q->next = (q->next + 1) % RECORD_SCAN_SLOTS;
-    if (conn->active_tx) conn->active_tx->captured_mask &= (uint8_t)~(1u << evicted_idx);
+    if (conn->active_tx && (conn->active_tx->captured_mask & (uint8_t)(1u << evicted_idx))) {
+        if (q->scans[evicted_idx].table &&
+            !str_list_add_unique(&conn->active_tx->captured_tables, q->scans[evicted_idx].table)) {
+            conn->active_tx->prestate_incomplete = true;
+        }
+        conn->active_tx->captured_mask &= (uint8_t)~(1u << evicted_idx);
+    }
     release_scan(slot);
     *slot = (record_scan_t){.table = key, .stmt = stmt, .rowids = rowids};
     *out = slot;
@@ -1626,8 +1632,10 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     if (conn->record_full && conn->record_full()) {
         /* Preserve one dropped prestate event per touched table, without
          * running any SQL or copying any cell data. */
-        if (str_list_add_unique(&tx->captured_tables, table)) {
-            if (cached) tx->captured_mask |= (uint8_t)(1u << scan_idx);
+        bool added = cached
+            ? ((tx->captured_mask |= (uint8_t)(1u << scan_idx)), true)
+            : str_list_add_unique(&tx->captured_tables, table);
+        if (added) {
             emit_event(conn, SLIME_STORE_EV_TX_PRESTATE, SLIME_DB_OP_EXEC, tx->self_h, 0,
                        SLIME_DB_OK, SQLITE_OK, 0, false, 0, 0, 0, table, NULL, 0);
         }
@@ -1683,8 +1691,12 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     }
     bool skip = !using_cached_ddl && is_ddl && rc == SQLITE_DONE;
     if ((using_cached_ddl || rc == SQLITE_ROW || rc == SQLITE_DONE) && !skip) {
-        rc = str_list_add_unique(&tx->captured_tables, table) ? SQLITE_OK : SQLITE_NOMEM;
-        if (rc == SQLITE_OK && cached) tx->captured_mask |= (uint8_t)(1u << scan_idx);
+        if (cached) {
+            tx->captured_mask |= (uint8_t)(1u << scan_idx);
+            rc = SQLITE_OK;
+        } else {
+            rc = str_list_add_unique(&tx->captured_tables, table) ? SQLITE_OK : SQLITE_NOMEM;
+        }
     }
     if (rc != SQLITE_OK) {
         if (ms) {
@@ -1768,22 +1780,40 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
  * length prefix consume the same budget as the nested SLMP records. */
 static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *batch,
                               uint64_t schema_ver, uint64_t user_ver) {
-    size_t count = tx->captured_tables.count;
-    if (count > UINT32_MAX) return SQLITE_TOOBIG;
-    if (!buf_push(batch, "SLMB", 4u) || !buf_push_u32_le(batch, (uint32_t)count)) {
+    if (!buf_push(batch, "SLMB", 4u) || !buf_push_u32_le(batch, 0u)) {
         return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
     }
-    for (size_t i = 0; i < count; ++i) {
+    uint32_t emitted = 0u;
+    for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) {
+        if (!(tx->captured_mask & (uint8_t)(1u << i))) continue;
+        const char *name = conn->queries.scans[i].table;
+        if (!name) continue;
         size_t pos = batch->len;
         if (!buf_push_u32_le(batch, 0)) return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
         uint32_t rows;
-        int rc = serialize_table_slmp(conn, tx->captured_tables.items[i], NULL, 0,
-                                      schema_ver, user_ver, batch, &rows);
+        int rc = serialize_table_slmp(conn, name, NULL, 0, schema_ver, user_ver, batch, &rows);
         if (rc != SQLITE_OK) return rc;
         size_t len = batch->len - pos - 4;
         if (len > UINT32_MAX) return SQLITE_TOOBIG;
         write_u32_le(batch->data + pos, (uint32_t)len);
+        emitted++;
     }
+    for (size_t i = 0; i < tx->captured_tables.count; ++i) {
+        const char *name = tx->captured_tables.items[i];
+        size_t idx = 0;
+        if (find_scan_idx(&conn->queries, name, &idx) && (tx->captured_mask & (uint8_t)(1u << idx)))
+            continue;
+        size_t pos = batch->len;
+        if (!buf_push_u32_le(batch, 0)) return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
+        uint32_t rows;
+        int rc = serialize_table_slmp(conn, name, NULL, 0, schema_ver, user_ver, batch, &rows);
+        if (rc != SQLITE_OK) return rc;
+        size_t len = batch->len - pos - 4;
+        if (len > UINT32_MAX) return SQLITE_TOOBIG;
+        write_u32_le(batch->data + pos, (uint32_t)len);
+        emitted++;
+    }
+    write_u32_le(batch->data + 4u, emitted);
     return SQLITE_OK;
 }
 
@@ -1794,7 +1824,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
                    SLIME_DB_OK, SQLITE_OK, 0, true, tx->schema_version, 0, 0,
                    "untracked_table_write", NULL, 0);
     if (conn->record_full && conn->record_full()) return;
-    if (!tx->captured_tables.count) {
+    if (!tx->captured_tables.count && !tx->captured_mask) {
         /* CREATE TABLE by itself has no prestate. Observe its new cookie
          * before COMMIT, just as for a bootstrap transaction with seeds. */
         if (tx->reconcile && conn->queries.delta_enabled) {
