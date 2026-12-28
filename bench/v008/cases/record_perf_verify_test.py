@@ -109,6 +109,44 @@ class VerifyControls(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "paired protocol"):
                     verify(root, binaries, root / "log")
 
+    def test_verify_ignores_tw_drain_stderr_lines(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            binaries = {}
+            for arm in ("default", "record"):
+                p = root / arm
+                p.write_bytes(b"SLIME_RECORD_OUT" if arm == "record" else b"plain")
+                binaries[arm] = p
+            hashes = {arm: sha256(p.read_bytes()).hexdigest() for arm, p in binaries.items()}
+            plan = dict(service="shop", binary_sha256=hashes, pairs=5, ladder=[1, 4, 16, 32],
+                        warmup=100, measured=1000, smoke=False, shop_phases=False, client="c")
+            (root / "plan.json").write_text(json.dumps(plan))
+            # Create empty log with only a tw_drain diagnostic line to verify it is filtered out cleanly
+            # before JSONL decoding (other rows are asserted in full by the existing test above).
+            metric = dict(elapsed_ns=1000, rps=1e9, p99_ns=10, shutdown_ns=1)
+            results = {}
+            entries = []
+            for offset, c in enumerate(plan["ladder"]):
+                rows = []
+                for pair in range(1, 6):
+                    row = {}
+                    for arm in (hashes if (offset + pair) % 2 else reversed(hashes)):
+                        d = root / f"c{c}-p{pair}-{arm}"
+                        d.mkdir()
+                        row[arm] = dict(metric, archive=dict(sha256=f"{c:02d}{pair:02d}" + "0" * 60)) if arm == "record" else dict(metric)
+                    entries.append(json.dumps(dict(clients=c, pair=pair, **row)))
+                    rows.append(row)
+                results[str(c)] = dict(rows=rows, summary=dict(within_10_percent=True, within_10_percent_p99_110=True))
+            (root / "report.json").write_text(json.dumps(dict(**plan, results=results, passed=True)))
+            (root / "log").write_text("\n".join(entries) + "\ntw_drain service=shop tw=25000/65536 waited_s=12.5\n")
+            with (
+                patch("record_perf_verify.arm_metrics", side_effect=lambda d, *a, **k: dict(metric, archive=dict(sha256=f"{int(d.name.split('-')[0][1:]):02d}{int(d.name.split('-')[1][1:]):02d}" + "0" * 60)) if d.name.endswith("-record") else dict(metric)),
+                patch("record_perf_verify.paired_summary", return_value=dict(within_10_percent=True, within_10_percent_p99_110=True)),
+            ):
+                out = verify(root, binaries, root / "log")
+            self.assertEqual(out["verified_arms"], 40)
+
 
 if __name__ == "__main__":
     unittest.main()
