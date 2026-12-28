@@ -1,9 +1,6 @@
 //! Pure `@no_alloc` line/word metrics, bounded Levenshtein distance, and fuzzy scorer.
 
-@no_alloc
-fn to_lower_ascii(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
+use std.utf8.{to_lower_ascii}
 
 @no_alloc
 pub fn count_lines(bytes: [u8]) -> usize {

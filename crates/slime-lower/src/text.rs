@@ -561,7 +561,7 @@ impl MirLowerCtx<'_> {
         }
     }
 
-    fn push_slice_into_buf(
+    pub(super) fn push_slice_into_buf(
         &self,
         bc: &mut BodyCtx,
         table: &Place,
@@ -879,5 +879,61 @@ impl MirLowerCtx<'_> {
         bc.jumps(done_bb);
         bc.cur_block = done_bb;
         Operand::copy_local(ok)
+    }
+
+    /// Lexicographical unsigned-byte comparison returning `-1`, `0`, or `1` (`i32`).
+    pub(super) fn str_cmp_operand(&mut self, bc: &mut BodyCtx, lhs: &Place, rhs: &Place, span: MirSpan) -> Operand {
+        let lp = bc.new_temp(text_type(), span);
+        let rp = bc.new_temp(text_type(), span);
+        bc.func.narrow_views.insert(lp, 8);
+        bc.func.narrow_views.insert(rp, 8);
+        bc.emit(Statement::Assign { place: Place::local(lp), rvalue: Rvalue::Use(Operand::Copy(lhs.clone())), span });
+        bc.emit(Statement::Assign { place: Place::local(rp), rvalue: Rvalue::Use(Operand::Copy(rhs.clone())), span });
+        let ll = bc.value(Type::U32, Rvalue::Len(Place::local(lp)), span);
+        let rl = bc.value(Type::U32, Rvalue::Len(Place::local(rp)), span);
+        let l_lt_r = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: ll.clone(), rhs: rl.clone() }, span);
+        let min_len = bc.select_operand(Type::U32, l_lt_r, span, |_| ll.clone(), |_| rl.clone());
+        let out = bc.new_temp(Type::I32, span);
+        let i = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
+        let head = bc.func.add_block();
+        let body = bc.func.add_block();
+        let lt_bb = bc.func.add_block();
+        let gt_chk = bc.func.add_block();
+        let gt_bb = bc.func.add_block();
+        let step = bc.func.add_block();
+        let len_bb = bc.func.add_block();
+        let done = bc.func.add_block();
+        bc.jumps(head);
+        bc.cur_block = head;
+        let more = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: min_len }, span);
+        bc.fork(more, body, len_bb, span);
+        bc.cur_block = body;
+        let lb = Operand::Copy(Place::local(lp).index(i));
+        let rb = Operand::Copy(Place::local(rp).index(i));
+        let is_lt = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: lb.clone(), rhs: rb.clone() }, span);
+        bc.fork(is_lt, lt_bb, gt_chk, span);
+        bc.cur_block = lt_bb;
+        bc.emit(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(-1))), span });
+        bc.jumps(done);
+        bc.cur_block = gt_chk;
+        let is_gt = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Gt, lhs: lb, rhs: rb }, span);
+        bc.fork(is_gt, gt_bb, step, span);
+        bc.cur_block = gt_bb;
+        bc.emit(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))), span });
+        bc.jumps(done);
+        bc.cur_block = step;
+        let ni = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U32(1)) }, span);
+        bc.emit(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(ni), span });
+        bc.jumps(head);
+        bc.cur_block = len_bb;
+        let len_lt = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: ll.clone(), rhs: rl.clone() }, span);
+        let len_gt = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Gt, lhs: ll, rhs: rl }, span);
+        let tail = bc.select_operand(Type::I32, len_lt, span, |_| Operand::Const(ConstValue::I32(-1)), |bc| {
+            bc.select_operand(Type::I32, len_gt.clone(), span, |_| Operand::Const(ConstValue::I32(1)), |_| Operand::Const(ConstValue::I32(0)))
+        });
+        bc.emit(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(tail), span });
+        bc.jumps(done);
+        bc.cur_block = done;
+        Operand::copy_local(out)
     }
 }

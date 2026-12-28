@@ -2545,6 +2545,9 @@ impl<'a> Parser<'a> {
                 let field = if matches!(self.cur_kind(), TokenKind::With) {
                     let tok = self.bump();
                     Ident::new("with", tok.span)
+                } else if matches!(self.cur_kind(), TokenKind::Take) {
+                    let tok = self.bump();
+                    Ident::new("take", tok.span)
                 } else {
                     let Some(f) = self.expect_ident(" after `.`") else {
                         return PostfixStep::Applied(lhs);

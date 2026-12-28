@@ -1,0 +1,49 @@
+//! Built-in inherent methods for `Set<K>`.
+
+impl<K> Set<K> {
+    pub fn union(self, other: Set<K>) -> Set<K> {
+        let mut out: Set<K> = Set.with_capacity(self.len() + other.len())
+        for k in self {
+            let _ = out.insert(k)
+        }
+        for k in other {
+            let _ = out.insert(k)
+        }
+        out
+    }
+
+    pub fn intersection(self, other: Set<K>) -> Set<K> {
+        let mut out: Set<K> = Set.new()
+        for k in self {
+            if other.contains(k) {
+                let _ = out.insert(k)
+            }
+        }
+        out
+    }
+
+    pub fn difference(self, other: Set<K>) -> Set<K> {
+        let mut out: Set<K> = Set.new()
+        for k in self {
+            if !other.contains(k) {
+                let _ = out.insert(k)
+            }
+        }
+        out
+    }
+}
+
+test "set algebra methods" {
+    let mut a: Set<i32> = Set.new()
+    let _ = a.insert(1)
+    let _ = a.insert(2)
+    let mut b: Set<i32> = Set.new()
+    let _ = b.insert(2)
+    let _ = b.insert(3)
+    let u = a.union(b)
+    assert u.len() == 3usize && u.contains(1) && u.contains(2) && u.contains(3)
+    let i = a.intersection(b)
+    assert i.len() == 1usize && i.contains(2)
+    let d = a.difference(b)
+    assert d.len() == 1usize && d.contains(1)
+}

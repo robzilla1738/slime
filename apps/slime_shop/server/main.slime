@@ -9,6 +9,8 @@
 //!
 //! Default release build links ZERO GPU, TLS, recorder, or barrier symbols.
 
+use std.utf8.{to_lower_ascii}
+
 @copy
 struct Order {
     id: u32,
@@ -55,32 +57,14 @@ const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
 const HTTP_ERR_BODY_LIMIT: i32 = -4i32
 const HTTP_ERR_DEADLINE: i32 = -5i32
 
-fn push_u64_dec(mut out: String, val: u64) {
-    if val == 0u64 {
-        out.push_str("0")
-        return
-    }
-    let mut digits: Vec<u8> = Vec.new()
-    let mut n = val
-    while n > 0u64 {
-        digits.push(48u8 + (n % 10u64).to_u32().to_u8())
-        n = n / 10u64
-    }
-    let mut i = digits.len()
-    while i > 0usize {
-        i = i - 1usize
-        let _ = out.push_scalar(digits[i].to_u32())
-    }
-}
-
 fn push_i64_dec(mut out: String, val: i64) {
     if val < 0i64 {
         out.push_str("-")
         let mag = (0i64 - (val + 1i64)).to_u64() + 1u64
-        push_u64_dec(mut out, mag)
+        out.push_u64_dec(mag)
         return
     }
-    push_u64_dec(mut out, val.to_u64())
+    out.push_u64_dec(val.to_u64())
 }
 
 fn str_to_bytes(s: str) -> Vec<u8> {
@@ -97,7 +81,7 @@ fn str_to_bytes(s: str) -> Vec<u8> {
 fn err_reply(status: u32) -> HttpReply {
     let mut s = String.new()
     s.push_str("{\"status\":")
-    push_u64_dec(mut s, status.to_u64())
+    s.push_u64_dec(status.to_u64())
     s.push_str("}")
     HttpReply { status, body: str_to_bytes(s.as_str()) }
 }
@@ -173,10 +157,6 @@ fn ascii_eq_slice(b: [u8], start: usize, end: usize, lit: str) -> bool {
         i = i + 1usize
     }
     true
-}
-
-fn to_lower_ascii(ch: u8) -> u8 {
-    if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
 }
 
 fn has_duplicate_content_length(raw: [u8]) -> bool {
@@ -385,11 +365,11 @@ fn status_reason(status: u32) -> str {
 fn receipt_json(order_id: u32, sku: u32, qty: u32, amount: i64, stock: i64, reserved: i64, ledger: i64) -> String {
     let mut s = String.new()
     s.push_str("{\"order\":{\"id\":")
-    push_u64_dec(mut s, order_id.to_u64())
+    s.push_u64_dec(order_id.to_u64())
     s.push_str(",\"sku\":")
-    push_u64_dec(mut s, sku.to_u64())
+    s.push_u64_dec(sku.to_u64())
     s.push_str(",\"qty\":")
-    push_u64_dec(mut s, qty.to_u64())
+    s.push_u64_dec(qty.to_u64())
     s.push_str("},\"amount\":")
     push_i64_dec(mut s, amount)
     s.push_str(",\"balance\":{\"stock\":")
@@ -405,17 +385,17 @@ fn receipt_json(order_id: u32, sku: u32, qty: u32, amount: i64, stock: i64, rese
 fn metrics_json(m: Metrics) -> String {
     let mut s = String.new()
     s.push_str("{\"accepted\":")
-    push_u64_dec(mut s, m.accepted)
+    s.push_u64_dec(m.accepted)
     s.push_str(",\"rejected\":")
-    push_u64_dec(mut s, m.rejected)
+    s.push_u64_dec(m.rejected)
     s.push_str(",\"abandoned\":")
-    push_u64_dec(mut s, m.abandoned)
+    s.push_u64_dec(m.abandoned)
     s.push_str(",\"committed\":")
-    push_u64_dec(mut s, m.committed)
+    s.push_u64_dec(m.committed)
     s.push_str(",\"retried\":")
-    push_u64_dec(mut s, m.retried)
+    s.push_u64_dec(m.retried)
     s.push_str(",\"recovered\":")
-    push_u64_dec(mut s, m.recovered)
+    s.push_u64_dec(m.recovered)
     s.push_str("}")
     s
 }
@@ -425,11 +405,11 @@ fn log_event(event: str, req_trace_id: u64, tx_id: u64, status: u32, detail: str
     line.push_str("{\"event\":\"")
     line.push_str(event)
     line.push_str("\",\"request_id\":")
-    push_u64_dec(mut line, req_trace_id)
+    line.push_u64_dec(req_trace_id)
     line.push_str(",\"tx_id\":")
-    push_u64_dec(mut line, tx_id)
+    line.push_u64_dec(tx_id)
     line.push_str(",\"status\":")
-    push_u64_dec(mut line, status.to_u64())
+    line.push_u64_dec(status.to_u64())
     line.push_str(",\"detail\":\"")
     line.push_str(detail)
     line.push_str("\"}")

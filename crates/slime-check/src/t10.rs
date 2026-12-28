@@ -374,6 +374,7 @@ impl Checker<'_> {
         elem: &Ty,
         method: &str,
         args: &[slime_hir::HirCallArg],
+        expected: Option<&Ty>,
         call_span: slime_diagnostics::Span,
     ) -> Option<Ty> {
         match method {
@@ -465,7 +466,186 @@ impl Checker<'_> {
                 }
                 Some(Ty::Bool)
             }
-            "collect" => Some(Ty::VecList(Box::new(elem.clone()))),
+            "enumerate" => {
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`enumerate` expects 0 arguments")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 0 arguments"),
+                    );
+                }
+                Some(Ty::Iter(Box::new(Ty::Tuple(vec![
+                    Ty::Int(IntTy::Usize),
+                    elem.clone(),
+                ]))))
+            }
+            "rev" => {
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`rev` expects 0 arguments")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 0 arguments"),
+                    );
+                }
+                Some(Ty::Iter(Box::new(elem.clone())))
+            }
+            "skip" | "take" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error(format!("`{method}` expects 1 count argument"))
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Iter(Box::new(elem.clone())));
+                }
+                let want = Ty::Int(IntTy::Usize);
+                let got = self.check_expr(&args[0].value, Some(&want));
+                if !self.tctx.unify_coerce(&got, &want) {
+                    self.type_mismatch(args[0].span, &want, &got);
+                }
+                Some(Ty::Iter(Box::new(elem.clone())))
+            }
+            "zip" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`zip` expects 1 iterator argument")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Iter(Box::new(Ty::Tuple(vec![elem.clone(), Ty::Error]))));
+                }
+                let other_ty = self.check_expr(&args[0].value, None);
+                let other_elem = match self.tctx.resolve(&other_ty) {
+                    Ty::Iter(inner) => *inner,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.diagnostics.push(
+                            slime_diagnostics::Diagnostic::error(format!(
+                                "`zip` expects an iterator, found `{}`",
+                                other.display(self.hir)
+                            ))
+                            .with_code("E0301")
+                            .with_primary(args[0].span, "expected an iterator (`.iter()`)"),
+                        );
+                        Ty::Error
+                    }
+                };
+                Some(Ty::Iter(Box::new(Ty::Tuple(vec![elem.clone(), other_elem]))))
+            }
+            "chain" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`chain` expects 1 iterator argument")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Iter(Box::new(elem.clone())));
+                }
+                let want = Ty::Iter(Box::new(elem.clone()));
+                let got = self.check_expr(&args[0].value, Some(&want));
+                if !self.tctx.unify(&got, &want) {
+                    self.type_mismatch(args[0].span, &want, &got);
+                }
+                Some(Ty::Iter(Box::new(elem.clone())))
+            }
+            "flat_map" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`flat_map` expects 1 transform closure")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Iter(Box::new(Ty::Error)));
+                }
+                let out_seq = self.tctx.fresh(InferKind::General);
+                self.require_inline_iter_closure(&args[0].value, "flat_map");
+                let mapper = Ty::Fn {
+                    params: vec![(ParamMode::Read, elem.clone())],
+                    ret: Box::new(out_seq.clone()),
+                    needs: Vec::new(),
+                };
+                let got = self.check_expr(&args[0].value, Some(&mapper));
+                if !self.tctx.unify(&got, &mapper) {
+                    self.type_mismatch(args[0].span, &mapper, &got);
+                }
+                let seq_resolved = self.tctx.resolve(&out_seq);
+                let inner_elem = match seq_resolved {
+                    Ty::VecList(e) | Ty::Array(e, _) | Ty::Slice(e) | Ty::Option(e) | Ty::Iter(e) => *e,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.diagnostics.push(
+                            slime_diagnostics::Diagnostic::error(format!(
+                                "`flat_map` closure must return a sequence (`Vec<T>`, slice, array, or `Option<T>`), found `{}`",
+                                other.display(self.hir)
+                            ))
+                            .with_code("E0301")
+                            .with_primary(args[0].span, "expected a sequence or Option"),
+                        );
+                        Ty::Error
+                    }
+                };
+                Some(Ty::Iter(Box::new(inner_elem)))
+            }
+            "find" => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        slime_diagnostics::Diagnostic::error("`find` expects 1 predicate closure")
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 1 argument"),
+                    );
+                    return Some(Ty::Option(Box::new(elem.clone())));
+                }
+                self.require_inline_iter_closure(&args[0].value, "find");
+                let pred = Ty::Fn {
+                    params: vec![(ParamMode::Read, elem.clone())],
+                    ret: Box::new(Ty::Bool),
+                    needs: Vec::new(),
+                };
+                let got = self.check_expr(&args[0].value, Some(&pred));
+                if !self.tctx.unify(&got, &pred) {
+                    self.type_mismatch(args[0].span, &pred, &got);
+                }
+                Some(Ty::Option(Box::new(elem.clone())))
+            }
+            "collect" => {
+                let exp = expected.map(|e| self.tctx.resolve(e));
+                match exp {
+                    Some(Ty::Map(ek, ev)) => {
+                        let want = Ty::Tuple(vec![(*ek).clone(), (*ev).clone()]);
+                        if !self.tctx.unify(elem, &want) {
+                            self.type_mismatch(call_span, &want, elem);
+                        }
+                        Some(Ty::Map(ek, ev))
+                    }
+                    Some(Ty::Set(et)) => {
+                        if !self.tctx.unify(elem, &et) {
+                            self.type_mismatch(call_span, &et, elem);
+                        }
+                        Some(Ty::Set(et))
+                    }
+                    Some(Ty::String) => {
+                        let elem_res = self.tctx.resolve(elem);
+                        if !matches!(elem_res, Ty::Str | Ty::String | Ty::Char | Ty::Error) {
+                            self.diagnostics.push(
+                                slime_diagnostics::Diagnostic::error(format!(
+                                    "cannot collect `{}` into `String`",
+                                    elem_res.display(self.hir)
+                                ))
+                                .with_code("E0301")
+                                .with_primary(call_span, "expected `str`, `String`, or `char` items"),
+                            );
+                        }
+                        Some(Ty::String)
+                    }
+                    Some(Ty::VecList(et)) => {
+                        if !self.tctx.unify(elem, &et) {
+                            self.type_mismatch(call_span, &et, elem);
+                        }
+                        Some(Ty::VecList(et))
+                    }
+                    _ => Some(Ty::VecList(Box::new(elem.clone()))),
+                }
+            }
             _ => None,
         }
     }

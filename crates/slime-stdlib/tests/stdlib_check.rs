@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 27, "expected 27 std modules");
+    assert_eq!(ALL_MODULES.len(), 30, "expected 30 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -47,8 +47,8 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("serde").is_some());
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 6);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 6);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 7);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 8);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 3);
     assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
@@ -83,13 +83,16 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "io.slime",
             "iter.slime",
             "json.slime",
+            "map.slime",
             "math.slime",
             "option.slime",
             "physics2d.slime",
+            "rand.slime",
             "render.slime",
             "result.slime",
             "rpc.slime",
             "serde.slime",
+            "set.slime",
             "sim.slime",
             "sql.slime",
             "store.slime",

@@ -32,19 +32,112 @@ impl<T> Vec<T> {
         }
     }
 
-    pub fn extend(mut self, take other: Vec<T>) {
-        let mut src = other
-        src.reverse()
-        self.reserve(src.len())
-        while let Some(v) = src.pop() {
-            self.push(v)
+    pub fn extend(mut self, other: Vec<T>) {
+        self.reserve(other.len())
+        for item in other {
+            self.push(item)
         }
     }
 
-    pub fn drain(mut self, start: usize, end: usize) -> Vec<T> {
+    pub fn dedup(mut self) {
         let n = self.len()
-        assert start <= end && end <= n
-        let count = end - start
+        if n <= 1usize {
+            return
+        }
+        let mut write = 1usize
+        let mut read = 1usize
+        while read < n {
+            if self[read] != self[write - 1usize] {
+                if write != read {
+                    self.swap(write, read)
+                }
+                write += 1usize
+            }
+            read += 1usize
+        }
+        self.truncate(write)
+    }
+
+    pub fn min(self) -> Option<T> {
+        if self.is_empty() {
+            return None
+        }
+        let mut best = self[0usize]
+        let mut i = 1usize
+        while i < self.len() {
+            if self[i] < best {
+                best = self[i]
+            }
+            i += 1usize
+        }
+        Some(best)
+    }
+
+    pub fn max(self) -> Option<T> {
+        if self.is_empty() {
+            return None
+        }
+        let mut best = self[0usize]
+        let mut i = 1usize
+        while i < self.len() {
+            if self[i] > best {
+                best = self[i]
+            }
+            i += 1usize
+        }
+        Some(best)
+    }
+
+    pub fn chunks(self, size: usize) -> Vec<Vec<T>> {
+        assert size > 0usize
+        let mut out: Vec<Vec<T>> = Vec.new()
+        let n = self.len()
+        let mut i = 0usize
+        while i < n {
+            let end = if i + size < n { i + size } else { n }
+            let mut part: Vec<T> = Vec.with_capacity(end - i)
+            let mut j = i
+            while j < end {
+                part.push(self[j])
+                j += 1usize
+            }
+            out.push(part)
+            i = end
+        }
+        out
+    }
+
+    pub fn windows(self, size: usize) -> Vec<Vec<T>> {
+        assert size > 0usize
+        let mut out: Vec<Vec<T>> = Vec.new()
+        let n = self.len()
+        if size > n {
+            return out
+        }
+        let limit = n - size + 1usize
+        let mut i = 0usize
+        while i < limit {
+            let mut part: Vec<T> = Vec.with_capacity(size)
+            let mut j = 0usize
+            while j < size {
+                part.push(self[i + j])
+                j += 1usize
+            }
+            out.push(part)
+            i += 1usize
+        }
+        out
+    }
+
+    pub fn drain(mut self, range: Range<usize>) -> Vec<T> {
+        let mut start = 0usize
+        let mut count = 0usize
+        for i in range {
+            if count == 0usize {
+                start = i
+            }
+            count += 1usize
+        }
         let mut out: Vec<T> = Vec.with_capacity(count)
         let mut i = 0usize
         while i < count {
@@ -57,27 +150,42 @@ impl<T> Vec<T> {
     }
 }
 
-test "vec std mutating methods" {
+test "vec std methods" {
     let mut v: Vec<i32> = Vec.new()
     v.push(1)
     v.push(3)
     v.insert(1usize, 2)
-    assert v.len() == 3usize
-    assert v[0usize] == 1 && v[1usize] == 2 && v[2usize] == 3
+    assert v.len() == 3usize && v[0usize] == 1 && v[1usize] == 2 && v[2usize] == 3
 
     let mut extra: Vec<i32> = Vec.new()
     extra.push(4)
     extra.push(5)
-    v.extend(take extra)
+    v.extend(extra)
     assert v.len() == 5usize && v[4usize] == 5
 
     v.reverse()
     assert v[0usize] == 5 && v[4usize] == 1
+    assert v.min() == Some(1)
+    assert v.max() == Some(5)
 
-    let mid = v.drain(1usize, 3usize)
+    let cs = v.chunks(2usize)
+    assert cs.len() == 3usize && cs[0usize].len() == 2usize && cs[2usize].len() == 1usize
+    let ws = v.windows(2usize)
+    assert ws.len() == 4usize && ws[0usize].len() == 2usize
+
+    let mid = v.drain(1usize..3usize)
     assert mid.len() == 2usize && mid[0usize] == 4 && mid[1usize] == 3
     assert v.len() == 3usize && v[0usize] == 5 && v[1usize] == 2 && v[2usize] == 1
 
     v.truncate(2usize)
     assert v.len() == 2usize && v[0usize] == 5 && v[1usize] == 2
+
+    let mut d: Vec<i32> = Vec.new()
+    d.push(1)
+    d.push(1)
+    d.push(2)
+    d.push(2)
+    d.push(3)
+    d.dedup()
+    assert d.len() == 3usize && d[0usize] == 1 && d[1usize] == 2 && d[2usize] == 3
 }

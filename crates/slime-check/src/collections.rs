@@ -169,6 +169,9 @@ impl Checker<'_> {
                     method == "split_at_mut",
                 ),
                 "pop" => (vec![], Ty::Option(t.clone()), true),
+                "join" if matches!(self.tctx.resolve(t), Ty::String | Ty::Str) => {
+                    (vec![Ty::Str], Ty::String, false)
+                }
                 "remove" | "swap_remove" => (vec![index], Ty::Option(t.clone()), true),
                 "retain_mut" => (
                     vec![Ty::Fn {
@@ -214,10 +217,17 @@ impl Checker<'_> {
             },
             Ty::Map(k, _) | Ty::Set(k) => {
                 let resolved_k = self.tctx.resolve(k);
-                if !matches!(
-                    resolved_k,
-                    Ty::Bool | Ty::Char | Ty::Int(_) | Ty::String | Ty::Str | Ty::Infer(_) | Ty::Error
-                ) {
+                let std_generic_k = matches!(resolved_k, Ty::TypeParam(..))
+                    && self
+                        .current_fn_id
+                        .and_then(|id| self.hir.fns.get(&id))
+                        .is_some_and(|f| f.builtin_owner.is_some());
+                if !std_generic_k
+                    && !matches!(
+                        resolved_k,
+                        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::String | Ty::Str | Ty::Infer(_) | Ty::Error
+                    )
+                {
                     self.diagnostics.push(
                         Diagnostic::error("unsupported collection key")
                             .with_code("E0301")
