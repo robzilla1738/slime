@@ -83,7 +83,7 @@ The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to older
 
 ## Try Slime from source
 
-Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. For WebAssembly builds (`wasm-ld`), parallel native `--codegen-units` (`llvm-split`), or deterministic cross-OS release builds, install LLVM/Clang/LLD 23. See [distribution build prerequisites](tools/dist/README.md#prerequisites).
+Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. For WebAssembly builds (`wasm-ld`) or deterministic cross-OS release builds, install LLVM/Clang/LLD 23. See [distribution build prerequisites](tools/dist/README.md#prerequisites).
 
 ```sh
 git clone https://github.com/robzilla1738/slime.git
