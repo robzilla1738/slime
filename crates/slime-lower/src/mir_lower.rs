@@ -6208,7 +6208,7 @@ impl<'a> MirLowerCtx<'a> {
             let mutable = param_mode == ParamMode::Mut;
             let place = self.as_view(bc, expr, mutable, span);
             let ty = self.place_ty(&bc.func, &place);
-            if mutable {
+            if mutable && matches!(expected_pty, None | Some(Type::Ref { .. })) {
                 let ref_ty = Type::Ref {
                     mutable,
                     inner: Box::new(ty),
@@ -6221,7 +6221,11 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 return (ref_ty, Operand::move_local(tmp), false);
             }
-            let value = bc.value(ty.clone(), Rvalue::Use(Operand::Copy(place)), span);
+            let value = if mutable {
+                Operand::Move(place)
+            } else {
+                bc.value(ty.clone(), Rvalue::Use(Operand::Copy(place)), span)
+            };
             return (ty, value, false);
         }
         let borrow = match expected_pty {
@@ -6242,6 +6246,17 @@ impl<'a> MirLowerCtx<'a> {
             _ => None,
         };
         let window = self.range_argument(bc, expr, param_mode == ParamMode::Mut, window_views);
+        if matches!(expected_pty, Some(Type::Slice { mutable: true, .. }))
+            && param_mode == ParamMode::Mut
+        {
+            let place = window.clone().unwrap_or_else(|| self.materialize_place(bc, expr, true, span));
+            let (base, source) = self.storage_place(&bc.func, place);
+            if matches!(source, Type::Array(..) | Type::Slice { mutable: true, .. }) {
+                let op = self.full_slice(bc, base, &source, true, span);
+                let ty = self.operand_ty(&bc.func, &op);
+                return (ty, op, false);
+            }
+        }
         if let Some(mutable) = borrow {
             if let Some(Type::Ref { inner: exp_inner, .. }) = expected_pty {
                 if matches!(self.effective_expr_ty(expr), Some(Ty::View(_) | Ty::MutView(_))) {

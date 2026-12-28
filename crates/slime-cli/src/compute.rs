@@ -88,6 +88,12 @@ pub fn prepare(
         // can feed the next step. Equal strides alone are insufficient.
         let function = mir
             .func_by_name(&entry.source_name)
+            .or_else(|| {
+                mir.functions.iter().find(|f| {
+                    f.name.trim_start_matches('_') == entry.shader_name.trim_start_matches('_')
+                        || slime_gpu::layout::unmangle_entry_name(&f.name) == entry.source_name
+                })
+            })
             .ok_or_else(|| format!("missing compute function {}", entry.source_name))?;
         let state = &buffers[0];
         let result = buffers.last().expect("compute output");

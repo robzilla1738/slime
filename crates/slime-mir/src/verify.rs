@@ -2486,21 +2486,21 @@ fn check_binop(module: &Module, op: BinOp, lt: &Type, rt: &Type) -> Result<Type,
             if lt == rt && lt.is_scalar_comparable() {
                 Ok(Type::Bool)
             } else {
-                mismatch("matching comparable operands")
+                mismatch("two matching comparable values")
             }
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             if lt == rt && lt.is_ordered_scalar() {
                 Ok(Type::Bool)
             } else {
-                mismatch("matching ordered scalars")
+                mismatch("two matching numbers")
             }
         }
         BinOp::And | BinOp::Or => {
             if *lt == Type::Bool && *rt == Type::Bool {
                 Ok(Type::Bool)
             } else {
-                mismatch("(Bool, Bool)")
+                mismatch("two `bool` values")
             }
         }
     }
@@ -2527,7 +2527,7 @@ fn check_unop(module: &Module, op: UnOp, t: &Type) -> Result<Type, String> {
             if *t == Type::Bool {
                 Ok(Type::Bool)
             } else {
-                Err(format!("Not expects Bool, got {}", type_name(module, t)))
+                Err(format!("`!` expects `bool`, got {}", type_name(module, t)))
             }
         }
         UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros => {

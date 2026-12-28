@@ -176,6 +176,7 @@ fn declaration(item: &mut Item) -> Option<&mut Ident> {
 struct Scope {
     span: Span,
     names: Names,
+    local_names: BTreeSet<String>,
     exports: Names,
     modules: BTreeMap<String, bool>,
     imports: Vec<PendingImport>,
@@ -247,6 +248,7 @@ impl Unit<'_> {
     ) {
         crate::trust::record_items_stats(self.pkg, &items);
         let mut names = Names::new();
+        let mut local_names = BTreeSet::new();
         let mut exports = Names::new();
         let mut modules = BTreeMap::new();
         let mut imports = Vec::new();
@@ -362,6 +364,7 @@ impl Unit<'_> {
                 if public {
                     exports.insert(original.clone(), ident.name.clone());
                 }
+                local_names.insert(original.clone());
                 names.insert(original, ident.name.clone());
             } else if let ItemKind::Extern(ext) = &item.kind {
                 for sub in &ext.items {
@@ -377,6 +380,7 @@ impl Unit<'_> {
             Scope {
                 span,
                 names,
+                local_names,
                 exports,
                 modules,
                 imports,
@@ -591,16 +595,26 @@ impl Unit<'_> {
             );
         }
         for (name, target) in imported {
-            if scope.modules.contains_key(&name)
-                || scope
+            if imp.item == "*" && scope.local_names.contains(&name) {
+                continue;
+            }
+            let from_same_module =
+                (imp.item == name || imp.item == "*") && imp.path.last() == Some(&name);
+            let conflict = if !from_same_module && scope.modules.contains_key(&name) {
+                Some(format!("already declared as module `{name}`"))
+            } else {
+                scope
                     .names
                     .get(&name)
-                    .is_some_and(|existing| *existing != target)
-            {
-                self.error(
-                    span,
-                    "E0211",
-                    format!("ambiguous import `{name}` in `{}`", self.pkg.name),
+                    .filter(|existing| **existing != target)
+                    .map(|existing| format!("already defined as `{existing}`"))
+            };
+            if let Some(note) = conflict {
+                self.linker.diagnostics.push(
+                    Diagnostic::error(format!("ambiguous import `{name}` in `{}`", self.pkg.name))
+                        .with_code("E0211")
+                        .with_primary(span, "while resolving this declaration")
+                        .with_note(note),
                 );
             } else {
                 if public {

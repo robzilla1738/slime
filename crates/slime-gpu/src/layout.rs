@@ -1300,7 +1300,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         storage_columns,
         resources,
         entry_points: module.functions.iter().enumerate().filter_map(|(i, f)| f.stage.map(|stage| ShaderEntryName {
-            source_name: f.name.clone(), shader_name: f.name.clone(),
+            source_name: unmangle_entry_name(&f.name), shader_name: f.name.clone(),
             pointwise: module.pointwise.get(&(i as u32)).cloned(),
             msl_name: f.name.clone(), hlsl_name: f.name.clone(),
             stage: match stage { GpuStage::Vertex => "vertex", GpuStage::Fragment => "fragment",
@@ -1314,4 +1314,27 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         buffer_layouts,
         aliased_buffer_layouts,
     })
+}
+
+/// Strips package/module mangling prefixes (`__pkg_p__f`, `__module_..._n_f`)
+/// so shader manifests expose readable declaration names.
+pub fn unmangle_entry_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("__module_") {
+        let mut cursor = rest;
+        while let Some((len_s, after)) = cursor.split_once('_') {
+            let Ok(len) = len_s.parse::<usize>() else { break };
+            let Some(seg) = after.get(..len) else { break };
+            match after.as_bytes().get(len) {
+                Some(b'_') => cursor = &after[len + 1..],
+                None => return seg.to_owned(),
+                Some(_) => break,
+            }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("__pkg_") {
+        if let Some((_, item)) = rest.split_once("__") {
+            return item.to_owned();
+        }
+    }
+    name.to_owned()
 }
