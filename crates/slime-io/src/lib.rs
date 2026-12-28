@@ -15,7 +15,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub use grant::{resolve_os_rooted_path, validate_rooted_relative, FsGrant, NetGrant};
+pub use grant::{
+    is_forbidden_resolved_ip, normalize_hostname, parse_host_ip_literal, parse_ip_port,
+    resolve_os_rooted_path, validate_rooted_relative, FsGrant, HostPattern, NetGrant, NetRule,
+    PortSpec,
+};
 pub use handle::{HandleId, HandleTable};
 
 /// Process-wide monotonic clock in nanoseconds (`monotonic_abs_ns`), shared across
@@ -687,12 +691,32 @@ pub trait NetCap {
 pub trait NetHandleCap {
     /// Binds a non-blocking TCP listener at `addr` (port `0` picks an ephemeral port).
     fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle>;
+    /// Binds a non-blocking IPv4 or IPv6 listener parsed from `"ip:port"` or `"[ipv6]:port"`.
+    fn bind_tcp_addr(&mut self, _addr: &str) -> IoResult<ListenerHandle> {
+        Err(IoError::new(
+            IoErrorKind::NotSupported,
+            "bind_tcp_addr unsupported by provider",
+        ))
+    }
     /// Queries the bound local address of `listener`.
     fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr>;
     /// Accepts a pending connection, enforcing connection limits (`WouldBlock` if none).
     fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)>;
     /// Connects to `addr`, enforcing [`NetGrant`] and connection limits.
     fn connect_tcp(&mut self, addr: SocketAddr) -> IoResult<StreamHandle>;
+    /// Connects to an IPv4/IPv6 literal or granted hostname (single DNS lookup, anti-SSRF).
+    fn connect_tcp_host(
+        &mut self,
+        _host: &str,
+        _port: u16,
+        _deadline: Deadline,
+        _clock: &mut impl ClockCap,
+    ) -> IoResult<StreamHandle> {
+        Err(IoError::new(
+            IoErrorKind::NotSupported,
+            "connect_tcp_host unsupported by provider",
+        ))
+    }
     /// Non-blocking read into caller-owned `buf` (`Ok(0)` = EOF, `WouldBlock` = retry).
     fn read_stream(&mut self, stream: StreamHandle, buf: &mut [u8]) -> IoResult<usize>;
     /// Non-blocking write from caller-owned `buf` (may be short; `WouldBlock` on backpressure).

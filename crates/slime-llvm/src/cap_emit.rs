@@ -38,7 +38,9 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Fs", "read_dir") => "slime_cap_fs_read_dir",
 
         ("Net", "tcp_listen") => "slime_cap_net_tcp_listen",
+        ("Net", "tcp_listen_addr") => "slime_cap_net_tcp_listen_addr",
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
+        ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",
         ("Net", "tcplistener_accept") => "slime_cap_net_tcplistener_accept",
         ("Net", "tcplistener_close") => "slime_cap_net_tcplistener_close",
@@ -213,7 +215,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "strlen" => "declare i64 @strlen(ptr) nounwind".to_owned(),
 
             "slime_cap_net_tcp_listen" => format!("declare i32 @{sym}(i32, i32, ptr) nounwind"),
+            "slime_cap_net_tcp_listen_addr" => format!("declare i32 @{sym}(ptr, i64, ptr) nounwind"),
             "slime_cap_net_tcp_connect" => format!("declare i32 @{sym}(i32, i32, i64, ptr) nounwind"),
+            "slime_cap_net_tcp_connect_host" => format!("declare i32 @{sym}(ptr, i64, i32, i64, ptr) nounwind"),
             "slime_cap_net_tcplistener_local_addr" => format!("declare i32 @{sym}(i64, ptr) nounwind"),
             "slime_cap_net_tcplistener_accept" => format!("declare i32 @{sym}(i64, i64, ptr, ptr) nounwind"),
             "slime_cap_net_tcplistener_close" | "slime_cap_net_tcpstream_shutdown_write" | "slime_cap_net_tcpstream_close" => {
@@ -987,12 +991,32 @@ impl<'a> FnEmitter<'a> {
                     self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
                 }
             }
+            ("Net", "tcp_listen_addr") => {
+                let (ap, al) = self.cap_slice_parts(&args[0])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {ap}, i64 {al}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
             ("Net", "tcp_connect") => {
                 let (ip, port) = self.cap_sockaddr_parts(&args[0])?;
                 let (dl, _) = self.eval_operand(&args[1])?;
                 let out_h = self.cap_alloc_slot("i64");
                 let rc = self.next_tmp();
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i32 {ip}, i32 {port}, i64 {dl}, ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Net", "tcp_connect_host") => {
+                let (hp, hl) = self.cap_slice_parts(&args[0])?;
+                let (port, _) = self.eval_operand(&args[1])?;
+                let (dl, _) = self.eval_operand(&args[2])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {hp}, i64 {hl}, i32 {port}, i64 {dl}, ptr {out_h})");
                 if let Some(d) = dst {
                     self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
                 }
