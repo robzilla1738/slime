@@ -1296,53 +1296,6 @@ fn fix_e0309(span: Span, snippet: &str, msg: &str) -> Vec<Suggestion> {
     Vec::new()
 }
 
-fn builtin_methods_for_type(base: &str) -> &'static [&'static str] {
-    match base {
-        "vec2" | "vec3" | "vec4" => &["len", "len_sq", "dot", "normalize"],
-        "Vec" => &[
-            "new", "with_capacity", "push", "try_push", "pop", "len", "is_empty", "clear", "get",
-            "reserve", "swap_remove", "remove", "retain_mut", "clone",
-        ],
-        "String" | "str" => &[
-            "new", "len", "is_empty", "push_str", "as_str", "to_string", "bytes", "chars",
-            "starts_with", "ends_with", "contains", "trim", "clone",
-        ],
-        "Map" => &["new", "len", "is_empty", "insert", "get", "remove", "contains_key", "clear"],
-        "Set" => &["new", "len", "is_empty", "insert", "contains", "remove", "clear"],
-        "Option" => &["Some", "None", "is_some", "is_none", "unwrap", "unwrap_or"],
-        "Result" => &["Ok", "Err", "is_ok", "is_err", "unwrap", "unwrap_or"],
-        "table" => &[
-            "new", "with_capacity", "insert", "try_insert", "get", "with_mut", "remove",
-            "swap_remove", "retain_mut", "pair_mut", "for_each_pair_mut", "clear", "len", "stats",
-            "into_columns", "reserve",
-        ],
-        "columns" => &[
-            "new", "with_capacity", "push", "try_push", "pop", "remove", "swap_remove",
-            "retain_mut", "clear", "len", "capacity", "project", "into_table", "reserve",
-        ],
-        "Clock" => &["Fixed", "now", "dt", "delta", "ticks", "elapsed"],
-        "Gpu" => &["draw", "draw_instanced", "dispatch", "dispatch_indirect"],
-        "Input" => &["pressed", "down", "released", "axis", "mouse_pos"],
-        "Audio" => &["play", "stop", "gain", "pitch"],
-        "Fs" => &["read", "write", "exists", "remove", "list"],
-        "Net" => &["connect", "listen", "send", "recv"],
-        "Random" => &["next_u64", "next_f32", "range_i32"],
-        "Window" => &["size", "title", "should_close", "present"],
-        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" => &[
-            "to_i32", "to_i64", "to_u32", "to_u64", "to_usize", "to_isize", "to_f32", "to_f64",
-            "abs", "min", "max", "clamp", "wrapping_add", "wrapping_sub", "wrapping_mul",
-            "saturating_add", "saturating_sub", "saturating_mul", "checked_add", "checked_sub",
-            "checked_mul", "checked_div", "to_string",
-        ],
-        "f32" | "f64" => &[
-            "to_i32", "to_i64", "to_u32", "to_u64", "to_usize", "to_f32", "to_f64", "abs", "min",
-            "max", "clamp", "sqrt", "floor", "ceil", "round", "fract", "sin", "cos", "tan",
-            "to_string",
-        ],
-        _ => &[],
-    }
-}
-
 fn common_method_alias(method: &str) -> Option<&'static str> {
     match method {
         "append" | "push_back" | "add" => Some("push"),
@@ -1368,7 +1321,7 @@ fn fix_e0310(span: Span, snippet: &str, msg: &str, ctx: &FixContext) -> Vec<Sugg
     if let Some(ms) = ctx.type_methods.get(base_ty) {
         cands.extend(ms.iter().map(String::as_str));
     }
-    cands.extend_from_slice(builtin_methods_for_type(base_ty));
+    cands.extend_from_slice(crate::builtins::methods_for_type(base_ty));
     if cands.is_empty() {
         for ms in ctx.type_methods.values() {
             cands.extend(ms.iter().map(String::as_str));

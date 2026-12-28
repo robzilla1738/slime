@@ -43,9 +43,6 @@ impl Checker<'_> {
             Ty::TypeRef(ty) if matches!(ty.as_ref(), Ty::StrSpan64) && method == "new" => {
                 (vec![u64_ty.clone(), u64_ty], Ty::StrSpan64, false)
             }
-            Ty::Option(v) if method == "as_view" => {
-                (vec![], Ty::Option(Box::new(Ty::View(v.clone()))), false)
-            }
             Ty::Owned(v) => match method {
                 "view" => (vec![], Ty::View(v.clone()), false),
                 "raw" => (vec![], Ty::Slice(Box::new(u8_ty)), false),

@@ -284,7 +284,7 @@ pub fn compile_native_with_units(
         || llvm_ir.contains("@slime_par_for_reduce(");
     let uses_cap_clock = llvm_ir.contains("@slime_cap_clock_");
     let uses_cap_fs = llvm_ir.contains("@slime_cap_fs_");
-    let uses_cap_net = llvm_ir.contains("@slime_cap_net_");
+    let uses_cap_net = llvm_ir.contains("@slime_cap_net_") || llvm_ir.contains("@slime_cap_tls_");
     let uses_cap_db = llvm_ir.contains("@slime_cap_db_");
     let uses_cap_process = llvm_ir.contains("@slime_cap_process_");
     let uses_cap_http = llvm_ir.contains("@slime_cap_http_");

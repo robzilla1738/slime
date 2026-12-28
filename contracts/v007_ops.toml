@@ -1936,3 +1936,4093 @@ replay_rule = "suppress_output"
 since = "0.0.8"
 status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+# ============================================================================
+# BUILT-IN TYPES, METHODS, AND FUNCTIONS (canonical single source of truth)
+# ============================================================================
+
+# --- Option<T> ---
+
+[[builtins]]
+receiver = "Option"
+method = "is_some"
+kind = "method"
+signature = "Option<T>.is_some(self) -> bool"
+params = []
+returns = "Bool"
+example = "let x: Option<i32> = Some(7)\nassert x.is_some()\nlet y: Option<i32> = None\nassert !y.is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the option holds Some."
+
+[[builtins]]
+receiver = "Option"
+method = "is_none"
+kind = "method"
+signature = "Option<T>.is_none(self) -> bool"
+params = []
+returns = "Bool"
+example = "let x: Option<i32> = None\nassert x.is_none()\nlet y: Option<i32> = Some(7)\nassert !y.is_none()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the option is None."
+
+[[builtins]]
+receiver = "Option"
+method = "unwrap"
+kind = "method"
+signature = "Option<T>.unwrap(self) -> T"
+params = ["Str"]
+min_args = 0
+max_args = 1
+returns = "T"
+example = "let x: Option<i32> = Some(42)\nassert x.unwrap() == 42"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the inner value or traps on None."
+
+[[builtins]]
+receiver = "Option"
+method = "expect"
+kind = "method"
+signature = "Option<T>.expect(self, message: str) -> T"
+params = ["Str"]
+min_args = 0
+max_args = 1
+returns = "T"
+example = "let x: Option<i32> = Some(42)\nassert x.expect(\"missing\") == 42"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the inner value or traps with a message on None."
+
+[[builtins]]
+receiver = "Option"
+method = "unwrap_or"
+kind = "method"
+signature = "Option<T>.unwrap_or(self, default: T) -> T"
+params = ["T"]
+returns = "T"
+example = "let a: Option<i32> = Some(3)\nlet b: Option<i32> = None\nassert a.unwrap_or(9) == 3\nassert b.unwrap_or(9) == 9"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the inner value or default when None."
+
+[[builtins]]
+receiver = "Option"
+method = "as_view"
+kind = "method"
+signature = "Option<T>.as_view(self) -> Option<view T>"
+params = []
+returns = "Option<View<T>>"
+example = "let s: Option<String> = Some(String.from(\"hi\"))\nassert s.as_view().is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows the inner value as Option<view T>."
+
+# ============================================================================
+# BUILT-IN CAPABILITY METADATA (replaces BUILTIN_CAP_SPECS in slime-check)
+# ============================================================================
+
+[builtin_caps.Gpu]
+provider_ctors = []
+provider_values = ["Null", "Headless"]
+runtime_active = true
+
+[builtin_caps.Clock]
+provider_ctors = ["Fixed"]
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Input]
+provider_ctors = ["Scripted"]
+provider_values = []
+runtime_active = false
+
+[builtin_caps.Window]
+provider_ctors = ["Virtual"]
+provider_values = []
+runtime_active = false
+
+[builtin_caps.Audio]
+provider_ctors = []
+provider_values = ["Capture"]
+runtime_active = false
+
+[builtin_caps.Fs]
+provider_ctors = ["Memory"]
+provider_values = ["Memory"]
+runtime_active = true
+
+[builtin_caps.Net]
+provider_ctors = ["Mock"]
+provider_values = ["Mock"]
+runtime_active = true
+
+[builtin_caps.Db]
+provider_ctors = ["Memory", "Sqlite"]
+provider_values = ["Memory"]
+runtime_active = true
+
+[builtin_caps.Console]
+provider_ctors = []
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Stdio]
+provider_ctors = []
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Process]
+provider_ctors = []
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Http]
+provider_ctors = []
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Ws]
+provider_ctors = []
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Tls]
+provider_ctors = []
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Random]
+provider_ctors = ["Seeded"]
+provider_values = []
+runtime_active = true
+
+[builtin_caps.Env]
+provider_ctors = ["Memory"]
+provider_values = ["Os"]
+runtime_active = true
+
+[builtin_caps.Args]
+provider_ctors = ["Memory"]
+provider_values = ["Os"]
+runtime_active = true
+
+# --- Option constructors ---
+
+[[builtins]]
+receiver = "Option"
+method = "Some"
+kind = "ctor"
+signature = "Some(value: T) -> Option<T>"
+params = ["T"]
+returns = "Option<T>"
+example = "let x: Option<i32> = Some(7)\nassert x.is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Constructs a present Option value."
+
+[[builtins]]
+receiver = "Option"
+method = "None"
+kind = "ctor"
+signature = "None -> Option<T>"
+params = []
+returns = "Option<T>"
+example = "let x: Option<i32> = None\nassert x.is_none()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Constructs an absent Option value."
+
+# --- Result<T, E> ---
+
+[[builtins]]
+receiver = "Result"
+method = "Ok"
+kind = "ctor"
+signature = "Ok(value: T) -> Result<T, E>"
+params = ["T"]
+returns = "Result<T, E>"
+example = "let r: Result<i32, str> = Ok(3)\nassert r.is_ok()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Constructs a successful Result value."
+
+[[builtins]]
+receiver = "Result"
+method = "Err"
+kind = "ctor"
+signature = "Err(error: E) -> Result<T, E>"
+params = ["E"]
+returns = "Result<T, E>"
+example = "let r: Result<i32, str> = Err(\"boom\")\nassert r.is_err()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Constructs a failed Result value."
+
+[[builtins]]
+receiver = "Result"
+method = "is_ok"
+kind = "method"
+signature = "Result<T, E>.is_ok(self) -> bool"
+params = []
+returns = "Bool"
+example = "let a: Result<i32, str> = Ok(1)\nlet b: Result<i32, str> = Err(\"no\")\nassert a.is_ok()\nassert !b.is_ok()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the result is Ok."
+
+[[builtins]]
+receiver = "Result"
+method = "is_err"
+kind = "method"
+signature = "Result<T, E>.is_err(self) -> bool"
+params = []
+returns = "Bool"
+example = "let a: Result<i32, str> = Ok(1)\nlet b: Result<i32, str> = Err(\"no\")\nassert !a.is_err()\nassert b.is_err()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the result is Err."
+
+[[builtins]]
+receiver = "Result"
+method = "unwrap"
+kind = "method"
+signature = "Result<T, E>.unwrap(self) -> T"
+params = ["Str"]
+min_args = 0
+max_args = 1
+returns = "T"
+example = "let a: Result<i32, str> = Ok(11)\nassert a.unwrap() == 11"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the Ok value or traps on Err."
+
+[[builtins]]
+receiver = "Result"
+method = "expect"
+kind = "method"
+signature = "Result<T, E>.expect(self, message: str) -> T"
+params = ["Str"]
+min_args = 0
+max_args = 1
+returns = "T"
+example = "let a: Result<i32, str> = Ok(11)\nassert a.expect(\"boom\") == 11"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the Ok value or traps with a message on Err."
+
+[[builtins]]
+receiver = "Result"
+method = "unwrap_or"
+kind = "method"
+signature = "Result<T, E>.unwrap_or(self, default: T) -> T"
+params = ["T"]
+returns = "T"
+example = "let a: Result<i32, str> = Ok(4)\nlet b: Result<i32, str> = Err(\"x\")\nassert a.unwrap_or(9) == 4\nassert b.unwrap_or(9) == 9"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the Ok value or default when Err."
+
+# --- Vec<T> ---
+
+[[builtins]]
+receiver = "Vec"
+method = "new"
+kind = "static"
+signature = "Vec.<T>.new() -> Vec<T>"
+params = []
+returns = "Vec<T>"
+example = "let v: Vec<i32> = Vec.new()\nassert v.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty growable list."
+
+[[builtins]]
+receiver = "Vec"
+method = "with_capacity"
+kind = "static"
+signature = "Vec.<T>.with_capacity(cap: usize) -> Vec<T>"
+params = ["Usize"]
+returns = "Vec<T>"
+example = "let v: Vec<i32> = Vec.with_capacity(8usize)\nassert v.len() == 0usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty list with reserved capacity."
+
+[[builtins]]
+receiver = "Vec"
+method = "len"
+kind = "method"
+signature = "Vec<T>.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nassert v.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the number of elements."
+
+[[builtins]]
+receiver = "Vec"
+method = "is_empty"
+kind = "method"
+signature = "Vec<T>.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "let v: Vec<i32> = Vec.new()\nassert v.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the list has no elements."
+
+[[builtins]]
+receiver = "Vec"
+method = "push"
+kind = "method"
+signature = "Vec<T>.push(mut self, value: T)"
+params = ["T"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(10)\nassert v.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Appends an element to the end of the list."
+
+[[builtins]]
+receiver = "Vec"
+method = "pop"
+kind = "method"
+signature = "Vec<T>.pop(mut self) -> Option<T>"
+params = []
+returns = "Option<T>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(5)\nassert v.pop().unwrap() == 5"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes and returns the last element."
+
+[[builtins]]
+receiver = "Vec"
+method = "clear"
+kind = "method"
+signature = "Vec<T>.clear(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.clear()\nassert v.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes all elements."
+
+[[builtins]]
+receiver = "Vec"
+method = "reserve"
+kind = "method"
+signature = "Vec<T>.reserve(mut self, additional: usize)"
+params = ["Usize"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.reserve(16usize)\nassert v.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reserves capacity for additional elements."
+
+[[builtins]]
+receiver = "Vec"
+method = "get"
+kind = "method"
+signature = "Vec<T>.get(self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "OptRead(T)"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(9)\nassert v.get(0usize).unwrap() == 9\nassert v.get(1usize).is_none()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the element at index (borrowed when non-Copy)."
+
+[[builtins]]
+receiver = "Vec"
+method = "get_mut"
+kind = "method"
+signature = "Vec<T>.get_mut(mut self, index: usize) -> Option<mut T>"
+params = ["Usize"]
+returns = "Option<MutView<T>>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(9)\nassert v.get_mut(0usize).is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a mutable view to the element at index."
+
+[[builtins]]
+receiver = "Vec"
+method = "first"
+kind = "method"
+signature = "Vec<T>.first(self) -> Option<T>"
+params = []
+returns = "OptRead(T)"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(2)\nv.push(4)\nassert v.first().unwrap() == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the first element if non-empty."
+
+[[builtins]]
+receiver = "Vec"
+method = "last"
+kind = "method"
+signature = "Vec<T>.last(self) -> Option<T>"
+params = []
+returns = "OptRead(T)"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(2)\nv.push(4)\nassert v.last().unwrap() == 4"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the last element if non-empty."
+
+[[builtins]]
+receiver = "Vec"
+method = "first_mut"
+kind = "method"
+signature = "Vec<T>.first_mut(mut self) -> Option<mut T>"
+params = []
+returns = "Option<MutView<T>>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(2)\nassert v.first_mut().is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a mutable view to the first element."
+
+[[builtins]]
+receiver = "Vec"
+method = "last_mut"
+kind = "method"
+signature = "Vec<T>.last_mut(mut self) -> Option<mut T>"
+params = []
+returns = "Option<MutView<T>>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(2)\nassert v.last_mut().is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a mutable view to the last element."
+
+[[builtins]]
+receiver = "Vec"
+method = "remove"
+kind = "method"
+signature = "Vec<T>.remove(mut self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "Option<T>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nassert v.remove(0usize).unwrap() == 1\nassert v.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes and returns the element at index, preserving order."
+
+[[builtins]]
+receiver = "Vec"
+method = "swap_remove"
+kind = "method"
+signature = "Vec<T>.swap_remove(mut self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "Option<T>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nassert v.swap_remove(0usize).unwrap() == 1\nassert v[0] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes and returns the element at index by swapping with the last."
+
+[[builtins]]
+receiver = "Vec"
+method = "swap"
+kind = "method"
+signature = "Vec<T>.swap(mut self, i: usize, j: usize)"
+params = ["Usize", "Usize"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.swap(0usize, 1usize)\nassert v[0] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Swaps the elements at indices i and j."
+
+[[builtins]]
+receiver = "Vec"
+method = "as_slice"
+kind = "method"
+signature = "Vec<T>.as_slice(self) -> [T]"
+params = []
+returns = "Slice<T>"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(3)\nassert v.as_slice().len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows the list contents as a read-only slice."
+
+[[builtins]]
+receiver = "Vec"
+method = "as_mut_slice"
+kind = "method"
+signature = "Vec<T>.as_mut_slice(mut self) -> mut [T]"
+params = []
+returns = "Slice<T>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(3)\nassert v.as_mut_slice().len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows the list contents as a mutable slice."
+
+[[builtins]]
+receiver = "Vec"
+method = "split_at"
+kind = "method"
+signature = "Vec<T>.split_at(self, mid: usize) -> Option<([T], [T])>"
+params = ["Usize"]
+returns = "Option<Tuple<Slice<T>, Slice<T>>>"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nassert v.split_at(1usize).is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits the list view into two read-only slices at mid."
+
+[[builtins]]
+receiver = "Vec"
+method = "split_at_mut"
+kind = "method"
+signature = "Vec<T>.split_at_mut(mut self, mid: usize) -> Option<(mut [T], mut [T])>"
+params = ["Usize"]
+returns = "Option<Tuple<Slice<T>, Slice<T>>>"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nmatch v.split_at_mut(1usize) { Some((mut left, mut right)) => { assert left.len() == 1usize && right.len() == 1usize }, None => { assert false } }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits the list into two disjoint mutable slices at mid."
+
+[[builtins]]
+receiver = "Vec"
+method = "find"
+kind = "method"
+signature = "Vec<T>.find(self, pred: Fn(T) -> bool) -> Option<T>"
+params = ["Fn(T)->Bool"]
+returns = "OptRead(T)"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(4)\nassert v.find(|x| x > 2).unwrap() == 4"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the first element satisfying pred."
+
+[[builtins]]
+receiver = "Vec"
+method = "retain_mut"
+kind = "method"
+signature = "Vec<T>.retain_mut(mut self, pred: Fn(mut T) -> bool)"
+params = ["Fn(mut T)->Bool"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.retain_mut(|mut x| x > 1)\nassert v.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Keeps only elements for which pred returns true."
+
+[[builtins]]
+receiver = "Vec"
+method = "sort_by"
+kind = "method"
+signature = "Vec<T>.sort_by(mut self, less: Fn(T, T) -> bool)"
+params = ["Fn(T,T)->Bool"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(3)\nv.push(1)\nv.sort_by(|a, b| a < b)\nassert v[0] == 1"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Sorts Copy elements in place using a comparator."
+
+[[builtins]]
+receiver = "Vec"
+method = "clone"
+kind = "method"
+signature = "Vec<T>.clone(self) -> Vec<T>"
+params = []
+returns = "Self"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(7)\nlet c = v.clone()\nassert c.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a deep copy of the list."
+
+[[builtins]]
+receiver = "Vec"
+method = "iter"
+kind = "method"
+signature = "Vec<T>.iter(self) -> Iter<T>"
+params = []
+returns = "Iter<T>"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(2)\nv.push(3)\nassert v.iter().sum() == 5"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a fused iterator over the list elements."
+
+# --- Map<K, V> and MapEntry<K, V> ---
+
+[[builtins]]
+receiver = "Map"
+method = "new"
+kind = "static"
+signature = "Map.<K, V>.new() -> Map<K, V>"
+params = []
+returns = "Map<K, V>"
+example = "let m: Map<i32, i32> = Map.new()\nassert m.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty hash map."
+
+[[builtins]]
+receiver = "Map"
+method = "with_capacity"
+kind = "static"
+signature = "Map.<K, V>.with_capacity(cap: usize) -> Map<K, V>"
+params = ["Usize"]
+returns = "Map<K, V>"
+example = "let m: Map<i32, i32> = Map.with_capacity(8usize)\nassert m.len() == 0usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty map with reserved capacity."
+
+[[builtins]]
+receiver = "Map"
+method = "len"
+kind = "method"
+signature = "Map<K, V>.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nassert m.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the number of key-value entries."
+
+[[builtins]]
+receiver = "Map"
+method = "is_empty"
+kind = "method"
+signature = "Map<K, V>.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "let m: Map<i32, i32> = Map.new()\nassert m.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the map has no entries."
+
+[[builtins]]
+receiver = "Map"
+method = "clear"
+kind = "method"
+signature = "Map<K, V>.clear(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nm.clear()\nassert m.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes all entries from the map."
+
+[[builtins]]
+receiver = "Map"
+method = "insert"
+kind = "method"
+signature = "Map<K, V>.insert(mut self, key: K, value: V)"
+params = ["K", "V"]
+returns = "Unit"
+mutates = true
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(3, 9)\nassert m.get(3).unwrap() == 9"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inserts or overwrites a key-value entry."
+
+[[builtins]]
+receiver = "Map"
+method = "get"
+kind = "method"
+signature = "Map<K, V>.get(self, key: K) -> Option<V>"
+params = ["K"]
+returns = "OptRead(V)"
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(3, 9)\nassert m.get(3).unwrap() == 9"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Looks up a value by key."
+
+[[builtins]]
+receiver = "Map"
+method = "get_mut"
+kind = "method"
+signature = "Map<K, V>.get_mut(mut self, key: K) -> Option<mut V>"
+params = ["K"]
+returns = "Option<MutView<V>>"
+mutates = true
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(3, 9)\nassert m.get_mut(3).is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a mutable view to the value for key."
+
+[[builtins]]
+receiver = "Map"
+method = "entry"
+kind = "method"
+signature = "Map<K, V>.entry(mut self, key: K) -> MapEntry<K, V>"
+params = ["K"]
+returns = "MapEntry<K, V>"
+mutates = true
+example = "let mut m: Map<i32, i32> = Map.new()\nlet _ = m.entry(1).or_insert(5)\nassert m.get(1).unwrap() == 5"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Gets a handle for in-place insertion or update at key."
+
+[[builtins]]
+receiver = "Map"
+method = "contains_key"
+kind = "method"
+signature = "Map<K, V>.contains_key(self, key: K) -> bool"
+params = ["K"]
+returns = "Bool"
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nassert m.contains_key(1)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when key is present in the map."
+
+[[builtins]]
+receiver = "Map"
+method = "remove"
+kind = "method"
+signature = "Map<K, V>.remove(mut self, key: K) -> Option<V>"
+params = ["K"]
+returns = "Option<V>"
+mutates = true
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nassert m.remove(1).unwrap() == 2\nassert m.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes key and returns its value, preserving order."
+
+[[builtins]]
+receiver = "Map"
+method = "swap_remove"
+kind = "method"
+signature = "Map<K, V>.swap_remove(mut self, key: K) -> Option<V>"
+params = ["K"]
+returns = "Option<V>"
+mutates = true
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nassert m.swap_remove(1).unwrap() == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes key in O(1) by swapping with the last entry."
+
+[[builtins]]
+receiver = "MapEntry"
+method = "or_insert"
+kind = "method"
+signature = "MapEntry<K, V>.or_insert(take self, default: V) -> mut V"
+params = ["V"]
+returns = "MutView<V>"
+example = "let mut m: Map<i32, i32> = Map.new()\nlet _ = m.entry(2).or_insert(7)\nassert m.get(2).unwrap() == 7"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inserts default if absent and returns a mutable view."
+
+[[builtins]]
+receiver = "MapEntry"
+method = "or_insert_with"
+kind = "method"
+signature = "MapEntry<K, V>.or_insert_with(take self, init: Fn() -> V) -> mut V"
+params = ["Fn()->V"]
+returns = "MutView<V>"
+example = "let mut m: Map<i32, i32> = Map.new()\nlet _ = m.entry(2).or_insert_with(|| 7)\nassert m.get(2).unwrap() == 7"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inserts the closure result if absent and returns a mutable view."
+
+# --- Set<K> ---
+
+[[builtins]]
+receiver = "Set"
+method = "new"
+kind = "static"
+signature = "Set.<K>.new() -> Set<K>"
+params = []
+returns = "Set<K>"
+example = "let s: Set<i32> = Set.new()\nassert s.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty hash set."
+
+[[builtins]]
+receiver = "Set"
+method = "with_capacity"
+kind = "static"
+signature = "Set.<K>.with_capacity(cap: usize) -> Set<K>"
+params = ["Usize"]
+returns = "Set<K>"
+example = "let s: Set<i32> = Set.with_capacity(8usize)\nassert s.len() == 0usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty set with reserved capacity."
+
+[[builtins]]
+receiver = "Set"
+method = "len"
+kind = "method"
+signature = "Set<K>.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "let mut s: Set<i32> = Set.new()\nlet _ = s.insert(1)\nassert s.len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the number of elements."
+
+[[builtins]]
+receiver = "Set"
+method = "is_empty"
+kind = "method"
+signature = "Set<K>.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "let s: Set<i32> = Set.new()\nassert s.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the set has no elements."
+
+[[builtins]]
+receiver = "Set"
+method = "clear"
+kind = "method"
+signature = "Set<K>.clear(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "let mut s: Set<i32> = Set.new()\nlet _ = s.insert(1)\ns.clear()\nassert s.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes all elements from the set."
+
+[[builtins]]
+receiver = "Set"
+method = "contains"
+kind = "method"
+signature = "Set<K>.contains(self, value: K) -> bool"
+params = ["K"]
+returns = "Bool"
+example = "let mut s: Set<i32> = Set.new()\nlet _ = s.insert(4)\nassert s.contains(4)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when value is in the set."
+
+[[builtins]]
+receiver = "Set"
+method = "insert"
+kind = "method"
+signature = "Set<K>.insert(mut self, value: K) -> bool"
+params = ["K"]
+returns = "Bool"
+mutates = true
+example = "let mut s: Set<i32> = Set.new()\nassert s.insert(4)\nassert !s.insert(4)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inserts value; returns true if it was newly added."
+
+[[builtins]]
+receiver = "Set"
+method = "remove"
+kind = "method"
+signature = "Set<K>.remove(mut self, value: K) -> bool"
+params = ["K"]
+returns = "Bool"
+mutates = true
+example = "let mut s: Set<i32> = Set.new()\nlet _ = s.insert(4)\nassert s.remove(4)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes value; returns true if it was present."
+
+[[builtins]]
+receiver = "Set"
+method = "swap_remove"
+kind = "method"
+signature = "Set<K>.swap_remove(mut self, value: K) -> bool"
+params = ["K"]
+returns = "Bool"
+mutates = true
+example = "let mut s: Set<i32> = Set.new()\nlet _ = s.insert(4)\nassert s.swap_remove(4)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes value in O(1) by swapping with the last entry."
+
+# --- String and str ---
+
+[[builtins]]
+receiver = "String"
+method = "new"
+kind = "static"
+signature = "String.new() -> String"
+params = []
+returns = "String"
+example = "let s = String.new()\nassert s.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty owned UTF-8 string."
+
+[[builtins]]
+receiver = "String"
+method = "with_capacity"
+kind = "static"
+signature = "String.with_capacity(cap: usize) -> String"
+params = ["Usize"]
+returns = "String"
+example = "let s = String.with_capacity(16usize)\nassert s.len() == 0usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Creates an empty string with reserved byte capacity."
+
+[[builtins]]
+receiver = "String"
+method = "from"
+kind = "static"
+signature = "String.from(text: str) -> String"
+params = ["Str"]
+returns = "String"
+example = "let s = String.from(\"hi\")\nassert s.len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Allocates an owned String copied from a str slice."
+
+[[builtins]]
+receiver = "String"
+method = "as_str"
+kind = "method"
+signature = "String.as_str(self) -> str"
+params = []
+returns = "Str"
+example = "let s = String.from(\"hi\")\nassert s.as_str() == \"hi\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows the string as an immutable str view."
+
+[[builtins]]
+receiver = "String"
+method = "clear"
+kind = "method"
+signature = "String.clear(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "let mut s = String.from(\"hi\")\ns.clear()\nassert s.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Clears the string contents without dropping capacity."
+
+[[builtins]]
+receiver = "String"
+method = "reserve"
+kind = "method"
+signature = "String.reserve(mut self, additional: usize)"
+params = ["Usize"]
+returns = "Unit"
+mutates = true
+example = "let mut s = String.new()\ns.reserve(16usize)\nassert s.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reserves capacity for additional bytes."
+
+[[builtins]]
+receiver = "String"
+method = "push_str"
+kind = "method"
+signature = "String.push_str(mut self, text: str)"
+params = ["Str"]
+returns = "Unit"
+mutates = true
+example = "let mut s = String.from(\"a\")\ns.push_str(\"b\")\nassert s.as_str() == \"ab\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Appends a UTF-8 str slice."
+
+[[builtins]]
+receiver = "String"
+method = "push_scalar"
+kind = "method"
+signature = "String.push_scalar(mut self, codepoint: u32) -> bool"
+params = ["U32"]
+returns = "Bool"
+mutates = true
+example = "let mut s = String.new()\nassert s.push_scalar(65u32)\nassert s.as_str() == \"A\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Appends a valid Unicode scalar value; returns false if invalid."
+
+[[builtins]]
+receiver = "String"
+method = "clone"
+kind = "method"
+signature = "String.clone(self) -> String"
+params = []
+returns = "Self"
+example = "let s = String.from(\"ok\")\nlet c = s.clone()\nassert c.as_str() == \"ok\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Allocates an independent copy of the string."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "len"
+kind = "method"
+signature = "{R}.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "assert \"abc\".len() == 3usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the byte length."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "is_empty"
+kind = "method"
+signature = "{R}.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "assert \"\".is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when the byte length is zero."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "as_bytes"
+kind = "method"
+signature = "{R}.as_bytes(self) -> [u8]"
+params = []
+returns = "Slice<U8>"
+example = "assert \"ab\".as_bytes().len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the UTF-8 byte slice."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "bytes"
+kind = "method"
+signature = "{R}.bytes(self) -> [u8]"
+params = []
+returns = "Slice<U8>"
+example = "assert \"ab\".bytes().len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the UTF-8 byte slice."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "chars"
+kind = "method"
+signature = "{R}.chars(self) -> Vec<char>"
+params = []
+returns = "Vec<Char>"
+example = "assert \"hi\".chars().len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Collects Unicode scalar values into a Vec<char>."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "to_string"
+kind = "method"
+signature = "{R}.to_string(self) -> String"
+params = []
+returns = "String"
+example = "let s = \"hi\".to_string()\nassert s.as_str() == \"hi\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Copies the text into an owned String."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "starts_with"
+kind = "method"
+signature = "{R}.starts_with(self, prefix: str) -> bool"
+params = ["Str"]
+returns = "Bool"
+example = "assert \"slime\".starts_with(\"sl\")"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true if text starts with prefix."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "ends_with"
+kind = "method"
+signature = "{R}.ends_with(self, suffix: str) -> bool"
+params = ["Str"]
+returns = "Bool"
+example = "assert \"slime\".ends_with(\"me\")"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true if text ends with suffix."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "contains"
+kind = "method"
+signature = "{R}.contains(self, needle: str) -> bool"
+params = ["Str"]
+returns = "Bool"
+example = "assert \"slime\".contains(\"lim\")"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true if needle occurs within text."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "find"
+kind = "method"
+signature = "{R}.find(self, needle: str) -> Option<usize>"
+params = ["Str"]
+returns = "Option<Usize>"
+example = "assert \"slime\".find(\"im\").unwrap() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the byte offset of the first match."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "split"
+kind = "method"
+signature = "{R}.split(self, sep: str) -> Vec<str>"
+params = ["Str"]
+returns = "Vec<Str>"
+example = "assert \"a,b,c\".split(\",\").len() == 3usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits text by separator into borrowed slices."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "split_once"
+kind = "method"
+signature = "{R}.split_once(self, sep: str) -> Option<(str, str)>"
+params = ["Str"]
+returns = "Option<Tuple<Str, Str>>"
+example = "let p = \"k=v\".split_once(\"=\").unwrap()\nassert p.0 == \"k\" && p.1 == \"v\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits text at the first occurrence of sep."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "lines"
+kind = "method"
+signature = "{R}.lines(self) -> Vec<str>"
+params = []
+returns = "Vec<Str>"
+example = "assert \"a\\nb\".lines().len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits text on line endings into borrowed slices."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "trim"
+kind = "method"
+signature = "{R}.trim(self) -> str"
+params = []
+returns = "Str"
+example = "assert \"  hi  \".trim() == \"hi\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Trims leading and trailing whitespace."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "trim_start"
+kind = "method"
+signature = "{R}.trim_start(self) -> str"
+params = []
+returns = "Str"
+example = "assert \"  hi\".trim_start() == \"hi\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Trims leading whitespace."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "trim_end"
+kind = "method"
+signature = "{R}.trim_end(self) -> str"
+params = []
+returns = "Str"
+example = "assert \"hi  \".trim_end() == \"hi\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Trims trailing whitespace."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "replace"
+kind = "method"
+signature = "{R}.replace(self, from: str, to: str) -> String"
+params = ["Str", "Str"]
+returns = "String"
+example = "assert \"aba\".replace(\"a\", \"z\").as_str() == \"zbz\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Replaces all occurrences of from with to."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "parse"
+kind = "method"
+signature = "{R}.parse.<T>(self) -> Result<T, FmtError>"
+params = []
+type_arity = 1
+returns = "Result<T, FmtError>"
+example = "assert \"42\".parse.<i32>().unwrap() == 42"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Parses text into type T."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "span_of"
+kind = "method"
+signature = "{R}.span_of(self, sub: str) -> StrSpan"
+params = ["Str"]
+returns = "StrSpan"
+example = "let s = \"hello world\"\nlet sub = s.trim()\nlet sp = s.span_of(sub)\nassert s.slice(sp) == \"hello world\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Computes a 32-bit UTF-8 span of a borrowed sub-slice."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "span64_of"
+kind = "method"
+signature = "{R}.span64_of(self, sub: str) -> StrSpan64"
+params = ["Str"]
+returns = "StrSpan64"
+example = "let s = \"hello\"\nlet sp = s.span64_of(s.trim())\nassert s.slice(sp) == \"hello\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Computes a 64-bit UTF-8 span of a borrowed sub-slice."
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "slice"
+kind = "method"
+signature = "{R}.slice(self, span: StrSpan) -> str"
+params = ["StrSpan"]
+returns = "Str"
+example = "let s = \"hello\"\nassert s.slice(StrSpan.new(1u32, 3u32)) == \"ell\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Slices text using a StrSpan or StrSpan64."
+
+[[builtins]]
+receivers = ["StrSpan", "ByteSpan"]
+method = "new"
+kind = "static"
+signature = "{R}.new(start: u32, len: u32) -> {R}"
+params = ["U32", "U32"]
+returns = "{R}"
+example = "let sp = StrSpan.new(0u32, 2u32)\nassert \"abc\".slice(sp) == \"ab\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Constructs a 32-bit offset+length span."
+
+[[builtins]]
+receiver = "StrSpan64"
+method = "new"
+kind = "static"
+signature = "StrSpan64.new(start: u64, len: u64) -> StrSpan64"
+params = ["U64", "U64"]
+returns = "StrSpan64"
+example = "let sp = StrSpan64.new(0u64, 2u64)\nassert \"abc\".slice(sp) == \"ab\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Constructs a 64-bit offset+length span."
+
+# --- Array and Slice ---
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "len"
+kind = "method"
+signature = "{R}.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "let a = [1, 2, 3]\nassert a.len() == 3usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the element count."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "is_empty"
+kind = "method"
+signature = "{R}.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "let a = [1, 2]\nassert !a.is_empty()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true when length is zero."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "get"
+kind = "method"
+signature = "{R}.get(self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "Option<T>"
+example = "let a = [4, 5]\nassert a.get(1usize).unwrap() == 5"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Bounds-checked element lookup."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "as_slice"
+kind = "method"
+signature = "{R}.as_slice(self) -> [T]"
+params = []
+returns = "Slice<T>"
+example = "let a = [1, 2]\nassert a.as_slice().len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows as a read-only slice."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "as_mut_slice"
+kind = "method"
+signature = "{R}.as_mut_slice(mut self) -> mut [T]"
+params = []
+returns = "Slice<T>"
+mutates = true
+example = "let mut a = [1, 2]\nassert a.as_mut_slice().len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Borrows as a mutable slice."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "split_at"
+kind = "method"
+signature = "{R}.split_at(self, mid: usize) -> Option<([T], [T])>"
+params = ["Usize"]
+returns = "Option<Tuple<Slice<T>, Slice<T>>>"
+example = "let a = [1, 2]\nassert a.split_at(1usize).is_some()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits into two read-only slices."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "split_at_mut"
+kind = "method"
+signature = "{R}.split_at_mut(mut self, mid: usize) -> Option<(mut [T], mut [T])>"
+params = ["Usize"]
+returns = "Option<Tuple<Slice<T>, Slice<T>>>"
+mutates = true
+example = "let mut a = [1, 2]\nmatch a.split_at_mut(1usize) { Some((mut left, mut right)) => { assert left.len() == 1usize && right.len() == 1usize }, None => { assert false } }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits into two disjoint mutable slices."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "fill"
+kind = "method"
+signature = "{R}.fill(mut self, value: T)"
+params = ["T"]
+returns = "Unit"
+mutates = true
+example = "let mut a = [0, 0]\na.fill(7)\nassert a[1] == 7"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Writes value into every slot."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "copy_from"
+kind = "method"
+signature = "{R}.copy_from(mut self, src: [T])"
+params = ["Slice<T>"]
+returns = "Unit"
+mutates = true
+example = "let mut a = [0, 0]\nlet b = [3, 4]\na.copy_from(b.as_slice())\nassert a[1] == 4"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Copies elements from a non-overlapping slice."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "swap"
+kind = "method"
+signature = "{R}.swap(mut self, i: usize, j: usize)"
+params = ["Usize", "Usize"]
+returns = "Unit"
+mutates = true
+example = "let mut a = [1, 2]\na.swap(0usize, 1usize)\nassert a[0] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Swaps elements at i and j."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "sort_by"
+kind = "method"
+signature = "{R}.sort_by(mut self, less: Fn(T, T) -> bool)"
+params = ["Fn(T,T)->Bool"]
+returns = "Unit"
+mutates = true
+example = "let mut a = [3, 1, 2]\na.sort_by(|x, y| x < y)\nassert a[0] == 1"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Sorts Copy elements in place."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "iter"
+kind = "method"
+signature = "{R}.iter(self) -> Iter<T>"
+params = []
+returns = "Iter<T>"
+example = "let a = [1, 2, 3]\nassert a.iter().sum() == 6"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a fused iterator over elements."
+
+# --- table<T> and columns<T> ---
+
+[[builtins]]
+receiver = "table"
+method = "new"
+kind = "static"
+signature = "table.<T>.new() -> table<T>"
+params = []
+returns = "Table<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let t = table.<Row>.new(); assert t.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Creates an empty SoA generational table."
+
+[[builtins]]
+receiver = "table"
+method = "with_capacity"
+kind = "static"
+signature = "table.<T>.with_capacity(cap: usize) -> table<T>"
+params = ["Usize"]
+returns = "Table<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let t = table.<Row>.with_capacity(4usize); assert t.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Creates an empty SoA table with reserved capacity."
+
+[[builtins]]
+receiver = "table"
+method = "len"
+kind = "method"
+signature = "table<T>.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let _ = t.insert(Row { v: 1 }); assert t.len() == 1usize }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the live row count."
+
+[[builtins]]
+receiver = "table"
+method = "is_empty"
+kind = "method"
+signature = "table<T>.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "@copy struct Row { v: i32 }\npub fn main() { let t = table.<Row>.new(); assert t.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Returns true when there are no live rows."
+
+[[builtins]]
+receiver = "table"
+method = "insert"
+kind = "method"
+signature = "table<T>.insert(mut self, row: T) -> Id<T>"
+params = ["T"]
+returns = "Id<T>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let id = t.insert(Row { v: 5 }); assert t.get(id).unwrap().v == 5 }"
+targets = ["vm", "jit", "native"]
+doc = "Inserts a row and returns its generational handle."
+
+[[builtins]]
+receiver = "table"
+method = "try_insert"
+kind = "method"
+signature = "table<T>.try_insert(mut self, row: T) -> Result<Id<T>, CapacityError>"
+params = ["T"]
+returns = "Result<Id<T>, CapacityError>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.with_capacity(2usize); assert t.try_insert(Row { v: 5 }).is_ok() }"
+targets = ["vm", "jit", "native"]
+doc = "Fallibly inserts a row without exceeding capacity."
+
+[[builtins]]
+receiver = "table"
+method = "get"
+kind = "method"
+signature = "table<T>.get(self, id: Id<T>) -> Option<T>"
+params = ["Id<T>"]
+returns = "Option<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let id = t.insert(Row { v: 3 }); assert t.get(id).unwrap().v == 3 }"
+targets = ["vm", "jit", "native"]
+doc = "Looks up a live row by generational handle."
+
+[[builtins]]
+receiver = "table"
+method = "remove"
+kind = "method"
+signature = "table<T>.remove(mut self, id: Id<T>)"
+params = ["Id<T>"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let id = t.insert(Row { v: 3 }); let _ = t.remove(id); assert t.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Removes a row by handle."
+
+[[builtins]]
+receiver = "table"
+method = "swap_remove"
+kind = "method"
+signature = "table<T>.swap_remove(mut self, id: Id<T>)"
+params = ["Id<T>"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let id = t.insert(Row { v: 3 }); let _ = t.swap_remove(id); assert t.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Removes a row by swapping dense storage with the last row."
+
+[[builtins]]
+receiver = "table"
+method = "retain_mut"
+kind = "method"
+signature = "table<T>.retain_mut(mut self, pred: Fn(mut T) -> bool)"
+params = ["Fn(mut T)->Bool"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let _ = t.insert(Row { v: 1 }); t.retain_mut(|mut r| r.v > 2); assert t.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Retains rows satisfying pred with mutable access."
+
+[[builtins]]
+receiver = "table"
+method = "for_each_pair_mut"
+kind = "method"
+signature = "table<T>.for_each_pair_mut(mut self, body: Fn(mut T, mut T))"
+params = ["Fn(mut T,mut T)->Unit"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let _ = t.insert(Row { v: 1 }); let _ = t.insert(Row { v: 2 }); t.for_each_pair_mut(|mut a, mut b| { a.v = a.v + b.v }) }"
+targets = ["vm", "jit", "native"]
+doc = "Visits every unordered pair of distinct rows mutably."
+
+[[builtins]]
+receiver = "table"
+method = "into_columns"
+kind = "method"
+signature = "table<T>.into_columns(take self) -> columns<T>"
+params = []
+returns = "Columns<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let _ = t.insert(Row { v: 4 }); let c = t.into_columns(); assert c.len() == 1usize }"
+targets = ["vm", "jit", "native"]
+doc = "Converts a table into handle-free SoA columns."
+
+[[builtins]]
+receiver = "columns"
+method = "new"
+kind = "static"
+signature = "columns.<T>.new() -> columns<T>"
+params = []
+returns = "Columns<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let c = columns.<Row>.new(); assert c.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Creates empty handle-free SoA columns."
+
+[[builtins]]
+receiver = "columns"
+method = "with_capacity"
+kind = "static"
+signature = "columns.<T>.with_capacity(cap: usize) -> columns<T>"
+params = ["Usize"]
+returns = "Columns<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let c = columns.<Row>.with_capacity(4usize); assert c.capacity() >= 4usize }"
+targets = ["vm", "jit", "native"]
+doc = "Creates empty SoA columns with reserved capacity."
+
+[[builtins]]
+receiver = "columns"
+method = "len"
+kind = "method"
+signature = "columns<T>.len(self) -> usize"
+params = []
+returns = "Usize"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 1 }); assert c.len() == 1usize }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the row count."
+
+[[builtins]]
+receiver = "columns"
+method = "capacity"
+kind = "method"
+signature = "columns<T>.capacity(self) -> usize"
+params = []
+returns = "Usize"
+example = "@copy struct Row { v: i32 }\npub fn main() { let c = columns.<Row>.with_capacity(4usize); assert c.capacity() >= 4usize }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the allocated capacity."
+
+[[builtins]]
+receiver = "columns"
+method = "is_empty"
+kind = "method"
+signature = "columns<T>.is_empty(self) -> bool"
+params = []
+returns = "Bool"
+example = "@copy struct Row { v: i32 }\npub fn main() { let c = columns.<Row>.new(); assert c.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Returns true when empty."
+
+[[builtins]]
+receiver = "columns"
+method = "reserve"
+kind = "method"
+signature = "columns<T>.reserve(mut self, additional: usize)"
+params = ["Usize"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.reserve(4usize); assert c.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Reserves capacity for additional rows."
+
+[[builtins]]
+receiver = "columns"
+method = "clear"
+kind = "method"
+signature = "columns<T>.clear(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 1 }); c.clear(); assert c.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Clears all rows."
+
+[[builtins]]
+receiver = "columns"
+method = "push"
+kind = "method"
+signature = "columns<T>.push(mut self, row: T)"
+params = ["T"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 5 }); assert c.len() == 1usize }"
+targets = ["vm", "jit", "native"]
+doc = "Appends a row."
+
+[[builtins]]
+receiver = "columns"
+method = "try_push"
+kind = "method"
+signature = "columns<T>.try_push(mut self, row: T) -> Result<(), CapacityError>"
+params = ["T"]
+returns = "Result<Unit, CapacityError>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.with_capacity(2usize); assert c.try_push(Row { v: 5 }).is_ok() }"
+targets = ["vm", "jit", "native"]
+doc = "Fallibly appends a row without reallocating."
+
+[[builtins]]
+receiver = "columns"
+method = "get"
+kind = "method"
+signature = "columns<T>.get(self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "Option<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 9 }); assert c.get(0usize).unwrap().v == 9 }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the row at index."
+
+[[builtins]]
+receiver = "columns"
+method = "set"
+kind = "method"
+signature = "columns<T>.set(mut self, index: usize, row: T)"
+params = ["Usize", "T"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 1 }); c.set(0usize, Row { v: 7 }); assert c.get(0usize).unwrap().v == 7 }"
+targets = ["vm", "jit", "native"]
+doc = "Overwrites the row at index."
+
+[[builtins]]
+receiver = "columns"
+method = "pop"
+kind = "method"
+signature = "columns<T>.pop(mut self) -> Option<T>"
+params = []
+returns = "Option<T>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 3 }); assert c.pop().unwrap().v == 3 }"
+targets = ["vm", "jit", "native"]
+doc = "Removes and returns the last row."
+
+[[builtins]]
+receiver = "columns"
+method = "remove"
+kind = "method"
+signature = "columns<T>.remove(mut self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "Option<T>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 3 }); assert c.remove(0usize).unwrap().v == 3 }"
+targets = ["vm", "jit", "native"]
+doc = "Removes and returns the row at index."
+
+[[builtins]]
+receiver = "columns"
+method = "swap_remove"
+kind = "method"
+signature = "columns<T>.swap_remove(mut self, index: usize) -> Option<T>"
+params = ["Usize"]
+returns = "Option<T>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 3 }); assert c.swap_remove(0usize).unwrap().v == 3 }"
+targets = ["vm", "jit", "native"]
+doc = "Removes a row in O(1) by swapping with the last."
+
+[[builtins]]
+receiver = "columns"
+method = "retain_mut"
+kind = "method"
+signature = "columns<T>.retain_mut(mut self, pred: Fn(mut T) -> bool)"
+params = ["Fn(mut T)->Bool"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 1 }); c.retain_mut(|mut r| r.v > 2); assert c.is_empty() }"
+targets = ["vm", "jit", "native"]
+doc = "Retains rows matching pred with mutable access."
+
+[[builtins]]
+receiver = "columns"
+method = "project"
+kind = "method"
+signature = "columns<T>.project(self, fields...) -> columns<T, fields...>"
+params = []
+returns = "Unit"
+example = "@copy struct Row { a: i32, b: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { a: 1, b: 2 }); let p = c.project(a); assert p.len() == 1usize }"
+targets = ["vm", "jit", "native"]
+doc = "Projects a subset of SoA column fields as a view."
+
+[[builtins]]
+receiver = "columns"
+method = "into_table"
+kind = "method"
+signature = "columns<T>.into_table(take self) -> table<T>"
+params = []
+returns = "Table<T>"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 4 }); let t = c.into_table(); assert t.len() == 1usize }"
+targets = ["vm", "jit", "native"]
+doc = "Converts SoA columns into a generational table."
+
+# --- Integers ---
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "try_from"
+kind = "static"
+signature = "{R}.try_from(value: Int) -> Option<{R}>"
+params = []
+min_args = 1
+max_args = 1
+returns = "Option<{R}>"
+example = "assert {R}.try_from(7).unwrap() == 7{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked conversion from any integer type."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "abs"
+kind = "method"
+signature = "{R}.abs(self) -> {R}"
+params = []
+returns = "{R}"
+example = "let x: {R} = 5{R}\nassert x.abs() == 5{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the absolute value."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "min"
+kind = "method"
+signature = "{R}.min(self, other: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (3{R}).min(7{R}) == 3{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the smaller of self and other."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "max"
+kind = "method"
+signature = "{R}.max(self, other: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (3{R}).max(7{R}) == 7{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the larger of self and other."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "clamp"
+kind = "method"
+signature = "{R}.clamp(self, lo: {R}, hi: {R}) -> {R}"
+params = ["{R}", "{R}"]
+returns = "{R}"
+example = "assert (9{R}).clamp(0{R}, 5{R}) == 5{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Clamps self to the inclusive range [lo, hi]."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrapping_add"
+kind = "method"
+signature = "{R}.wrapping_add(self, rhs: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (2{R}).wrapping_add(3{R}) == 5{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Modular two's-complement addition."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrapping_sub"
+kind = "method"
+signature = "{R}.wrapping_sub(self, rhs: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (5{R}).wrapping_sub(2{R}) == 3{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Modular two's-complement subtraction."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrapping_mul"
+kind = "method"
+signature = "{R}.wrapping_mul(self, rhs: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (2{R}).wrapping_mul(3{R}) == 6{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Modular two's-complement multiplication."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrapping_neg"
+kind = "method"
+signature = "{R}.wrapping_neg(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0{R}).wrapping_neg() == 0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Modular negation."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrapping_shl"
+kind = "method"
+signature = "{R}.wrapping_shl(self, bits: u32) -> {R}"
+params = ["U32"]
+returns = "{R}"
+example = "assert (1{R}).wrapping_shl(2u32) == 4{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Left shift with shift count masked by bit width."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrapping_shr"
+kind = "method"
+signature = "{R}.wrapping_shr(self, bits: u32) -> {R}"
+params = ["U32"]
+returns = "{R}"
+example = "assert (8{R}).wrapping_shr(2u32) == 2{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Right shift with shift count masked by bit width."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "saturating_add"
+kind = "method"
+signature = "{R}.saturating_add(self, rhs: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (2{R}).saturating_add(3{R}) == 5{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Saturating addition clamped to type bounds."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "saturating_sub"
+kind = "method"
+signature = "{R}.saturating_sub(self, rhs: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (5{R}).saturating_sub(2{R}) == 3{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Saturating subtraction clamped to type bounds."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "saturating_mul"
+kind = "method"
+signature = "{R}.saturating_mul(self, rhs: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (2{R}).saturating_mul(3{R}) == 6{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Saturating multiplication clamped to type bounds."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "checked_add"
+kind = "method"
+signature = "{R}.checked_add(self, rhs: {R}) -> Option<{R}>"
+params = ["{R}"]
+returns = "Option<{R}>"
+example = "assert (2{R}).checked_add(3{R}).unwrap() == 5{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked addition returning None on overflow."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "checked_sub"
+kind = "method"
+signature = "{R}.checked_sub(self, rhs: {R}) -> Option<{R}>"
+params = ["{R}"]
+returns = "Option<{R}>"
+example = "assert (5{R}).checked_sub(2{R}).unwrap() == 3{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked subtraction returning None on overflow."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "checked_mul"
+kind = "method"
+signature = "{R}.checked_mul(self, rhs: {R}) -> Option<{R}>"
+params = ["{R}"]
+returns = "Option<{R}>"
+example = "assert (2{R}).checked_mul(3{R}).unwrap() == 6{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked multiplication returning None on overflow."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "checked_div"
+kind = "method"
+signature = "{R}.checked_div(self, rhs: {R}) -> Option<{R}>"
+params = ["{R}"]
+returns = "Option<{R}>"
+example = "assert (6{R}).checked_div(2{R}).unwrap() == 3{R}\nassert (6{R}).checked_div(0{R}).is_none()"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked division returning None on divide-by-zero or overflow."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "checked_rem"
+kind = "method"
+signature = "{R}.checked_rem(self, rhs: {R}) -> Option<{R}>"
+params = ["{R}"]
+returns = "Option<{R}>"
+example = "assert (7{R}).checked_rem(3{R}).unwrap() == 1{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked remainder returning None on divide-by-zero."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "count_ones"
+kind = "method"
+signature = "{R}.count_ones(self) -> u32"
+params = []
+returns = "U32"
+example = "assert (5{R}).count_ones() == 2u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Counts set bits."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "leading_zeros"
+kind = "method"
+signature = "{R}.leading_zeros(self) -> u32"
+params = []
+returns = "U32"
+example = "assert (0{R}).leading_zeros() > 0u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Counts leading zero bits."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "trailing_zeros"
+kind = "method"
+signature = "{R}.trailing_zeros(self) -> u32"
+params = []
+returns = "U32"
+example = "assert (8{R}).trailing_zeros() == 3u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Counts trailing zero bits."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "rotate_left"
+kind = "method"
+signature = "{R}.rotate_left(self, bits: u32) -> {R}"
+params = ["U32"]
+returns = "{R}"
+example = "assert (1{R}).rotate_left(1u32) == 2{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Bitwise left rotation."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "rotate_right"
+kind = "method"
+signature = "{R}.rotate_right(self, bits: u32) -> {R}"
+params = ["U32"]
+returns = "{R}"
+example = "assert (2{R}).rotate_right(1u32) == 1{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Bitwise right rotation."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_i8"
+kind = "method"
+signature = "{R}.to_i8(self) -> i8"
+params = []
+returns = "I8"
+example = "assert (7{R}).to_i8() == 7i8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to i8."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_i16"
+kind = "method"
+signature = "{R}.to_i16(self) -> i16"
+params = []
+returns = "I16"
+example = "assert (7{R}).to_i16() == 7i16"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to i16."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_i32"
+kind = "method"
+signature = "{R}.to_i32(self) -> i32"
+params = []
+returns = "I32"
+example = "assert (7{R}).to_i32() == 7i32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to i32."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_i64"
+kind = "method"
+signature = "{R}.to_i64(self) -> i64"
+params = []
+returns = "I64"
+example = "assert (7{R}).to_i64() == 7i64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to i64."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_isize"
+kind = "method"
+signature = "{R}.to_isize(self) -> isize"
+params = []
+returns = "Isize"
+example = "assert (7{R}).to_isize() == 7isize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to isize."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_u8"
+kind = "method"
+signature = "{R}.to_u8(self) -> u8"
+params = []
+returns = "U8"
+example = "assert (7{R}).to_u8() == 7u8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to u8."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_u16"
+kind = "method"
+signature = "{R}.to_u16(self) -> u16"
+params = []
+returns = "U16"
+example = "assert (7{R}).to_u16() == 7u16"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to u16."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_u32"
+kind = "method"
+signature = "{R}.to_u32(self) -> u32"
+params = []
+returns = "U32"
+example = "assert (7{R}).to_u32() == 7u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to u32."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_u64"
+kind = "method"
+signature = "{R}.to_u64(self) -> u64"
+params = []
+returns = "U64"
+example = "assert (7{R}).to_u64() == 7u64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to u64."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "to_usize"
+kind = "method"
+signature = "{R}.to_usize(self) -> usize"
+params = []
+returns = "Usize"
+example = "assert (7{R}).to_usize() == 7usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Checked cast to usize."
+
+[[builtins]]
+receivers = ["i32", "i64", "u32", "u64"]
+method = "to_f32"
+kind = "method"
+signature = "{R}.to_f32(self) -> f32"
+params = []
+returns = "F32"
+example = "assert (3{R}).to_f32() == 3.0f32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts integer to f32."
+
+[[builtins]]
+receivers = ["i32", "i64", "u32", "u64"]
+method = "to_f64"
+kind = "method"
+signature = "{R}.to_f64(self) -> f64"
+params = []
+returns = "F64"
+example = "assert (3{R}).to_f64() == 3.0f64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts integer to f64."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "clamp_u8"
+kind = "method"
+signature = "{R}.clamp_u8(self) -> u8"
+params = []
+returns = "U8"
+example = "let x: {R} = 9{R}\nassert x.clamp_u8() == 9u8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Clamps numeric value to [0, 255] as u8."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "clamp_u8"
+kind = "method"
+signature = "{R}.clamp_u8(self) -> u8"
+params = []
+returns = "U8"
+example = "let x: {R} = 9.0{R}\nassert x.clamp_u8() == 9u8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Clamps numeric value to [0, 255] as u8."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "wrap_u8"
+kind = "method"
+signature = "{R}.wrap_u8(self) -> u8"
+params = []
+returns = "U8"
+example = "let x: {R} = 9{R}\nassert x.wrap_u8() == 9u8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Wraps numeric value modulo 256 as u8."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "wrap_u8"
+kind = "method"
+signature = "{R}.wrap_u8(self) -> u8"
+params = []
+returns = "U8"
+example = "let x: {R} = 9.0{R}\nassert x.wrap_u8() == 9u8"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Wraps numeric value modulo 256 as u8."
+
+# --- Floats ---
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "abs"
+kind = "method"
+signature = "{R}.abs(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (-2.5{R}).abs() == 2.5{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the absolute value."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "min"
+kind = "method"
+signature = "{R}.min(self, other: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (1.0{R}).min(3.0{R}) == 1.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the smaller float."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "max"
+kind = "method"
+signature = "{R}.max(self, other: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (1.0{R}).max(3.0{R}) == 3.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the larger float."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "clamp"
+kind = "method"
+signature = "{R}.clamp(self, lo: {R}, hi: {R}) -> {R}"
+params = ["{R}", "{R}"]
+returns = "{R}"
+example = "assert (5.0{R}).clamp(0.0{R}, 2.0{R}) == 2.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Clamps float to [lo, hi]."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "sqrt"
+kind = "method"
+signature = "{R}.sqrt(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (9.0{R}).sqrt() == 3.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Square root."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "floor"
+kind = "method"
+signature = "{R}.floor(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (2.9{R}).floor() == 2.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Rounds down toward negative infinity."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "ceil"
+kind = "method"
+signature = "{R}.ceil(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (2.1{R}).ceil() == 3.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Rounds up toward positive infinity."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "round"
+kind = "method"
+signature = "{R}.round(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (2.6{R}).round() == 3.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Rounds to nearest integer."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "round_i32"
+kind = "method"
+signature = "{R}.round_i32(self) -> i32"
+params = []
+returns = "I32"
+example = "assert (2.6{R}).round_i32() == 3"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Rounds to nearest i32 with range checking."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "trunc_i32"
+kind = "method"
+signature = "{R}.trunc_i32(self) -> i32"
+params = []
+returns = "I32"
+example = "assert (2.9{R}).trunc_i32() == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Truncates toward zero into i32 with range checking."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "trunc_i64"
+kind = "method"
+signature = "{R}.trunc_i64(self) -> i64"
+params = []
+returns = "I64"
+example = "assert (2.9{R}).trunc_i64() == 2i64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Truncates toward zero into i64 with range checking."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "to_i64"
+kind = "method"
+signature = "{R}.to_i64(self) -> i64"
+params = []
+returns = "I64"
+example = "assert (2.9{R}).to_i64() == 2i64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Truncates toward zero into i64 with range checking."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "to_u32"
+kind = "method"
+signature = "{R}.to_u32(self) -> u32"
+params = []
+returns = "U32"
+example = "assert (2.9{R}).to_u32() == 2u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Truncates toward zero into u32 with range checking."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "to_f32"
+kind = "method"
+signature = "{R}.to_f32(self) -> f32"
+params = []
+returns = "F32"
+example = "assert (1.5{R}).to_f32() == 1.5f32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts float to f32."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "to_f64"
+kind = "method"
+signature = "{R}.to_f64(self) -> f64"
+params = []
+returns = "F64"
+example = "assert (1.5{R}).to_f64() == 1.5f64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts float to f64."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "sin"
+kind = "method"
+signature = "{R}.sin(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0.0{R}).sin() == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Sine in radians."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "cos"
+kind = "method"
+signature = "{R}.cos(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0.0{R}).cos() == 1.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Cosine in radians."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "tan"
+kind = "method"
+signature = "{R}.tan(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0.0{R}).tan() == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Tangent in radians."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "exp"
+kind = "method"
+signature = "{R}.exp(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0.0{R}).exp() == 1.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Natural exponential e^x."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "log"
+kind = "method"
+signature = "{R}.log(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (1.0{R}).log() == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Natural logarithm ln(x)."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "log2"
+kind = "method"
+signature = "{R}.log2(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (8.0{R}).log2() == 3.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Base-2 logarithm."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "pow"
+kind = "method"
+signature = "{R}.pow(self, exp: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (2.0{R}).pow(3.0{R}) == 8.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Raises self to power exp."
+
+[[builtins]]
+receiver = "f32"
+method = "to_bits"
+kind = "method"
+signature = "f32.to_bits(self) -> u32"
+params = []
+returns = "U32"
+example = "assert f32.from_bits((1.5f32).to_bits()) == 1.5f32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reinterprets f32 bits as u32."
+
+[[builtins]]
+receiver = "f64"
+method = "to_bits"
+kind = "method"
+signature = "f64.to_bits(self) -> u64"
+params = []
+returns = "U64"
+example = "assert f64.from_bits((1.5f64).to_bits()) == 1.5f64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reinterprets f64 bits as u64."
+
+[[builtins]]
+receiver = "f32"
+method = "from_bits"
+kind = "static"
+signature = "f32.from_bits(bits: u32) -> f32"
+params = ["U32"]
+returns = "F32"
+example = "assert f32.from_bits(0u32) == 0.0f32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reinterprets u32 bits as f32."
+
+[[builtins]]
+receiver = "f64"
+method = "from_bits"
+kind = "static"
+signature = "f64.from_bits(bits: u64) -> f64"
+params = ["U64"]
+returns = "F64"
+example = "assert f64.from_bits(0u64) == 0.0f64"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reinterprets u64 bits as f64."
+
+# --- bool, char, vectors, matrices ---
+
+[[builtins]]
+receiver = "bool"
+method = "to_u32"
+kind = "method"
+signature = "bool.to_u32(self) -> u32"
+params = []
+returns = "U32"
+example = "assert true.to_u32() == 1u32\nassert false.to_u32() == 0u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Converts false to 0u32 and true to 1u32."
+
+[[builtins]]
+receiver = "char"
+method = "to_u32"
+kind = "method"
+signature = "char.to_u32(self) -> u32"
+params = []
+returns = "U32"
+example = "assert 'A'.to_u32() == 65u32"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the Unicode scalar code point."
+
+[[builtins]]
+receiver = "vec2"
+method = "len"
+kind = "method"
+signature = "vec2.len(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec2(3.0, 4.0).len() - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean length."
+
+[[builtins]]
+receiver = "vec3"
+method = "len"
+kind = "method"
+signature = "vec3.len(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec3(3.0, 4.0, 0.0).len() - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean length."
+
+[[builtins]]
+receiver = "vec4"
+method = "len"
+kind = "method"
+signature = "vec4.len(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec4(3.0, 4.0, 0.0, 0.0).len() - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean length."
+
+[[builtins]]
+receiver = "vec2"
+method = "len_sq"
+kind = "method"
+signature = "vec2.len_sq(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec2(3.0, 4.0).len_sq() - 25.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Squared Euclidean length."
+
+[[builtins]]
+receiver = "vec3"
+method = "len_sq"
+kind = "method"
+signature = "vec3.len_sq(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec3(3.0, 4.0, 0.0).len_sq() - 25.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Squared Euclidean length."
+
+[[builtins]]
+receiver = "vec4"
+method = "len_sq"
+kind = "method"
+signature = "vec4.len_sq(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec4(3.0, 4.0, 0.0, 0.0).len_sq() - 25.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Squared Euclidean length."
+
+[[builtins]]
+receiver = "vec2"
+method = "dot"
+kind = "method"
+signature = "vec2.dot(self, other: vec2) -> f32"
+params = ["vec2"]
+returns = "F32"
+example = "let a = vec2(1.0, 2.0)\nassert abs(a.dot(a) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Dot product."
+
+[[builtins]]
+receiver = "vec3"
+method = "dot"
+kind = "method"
+signature = "vec3.dot(self, other: vec3) -> f32"
+params = ["vec3"]
+returns = "F32"
+example = "let a = vec3(1.0, 2.0, 0.0)\nassert abs(a.dot(a) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Dot product."
+
+[[builtins]]
+receiver = "vec4"
+method = "dot"
+kind = "method"
+signature = "vec4.dot(self, other: vec4) -> f32"
+params = ["vec4"]
+returns = "F32"
+example = "let a = vec4(1.0, 2.0, 0.0, 0.0)\nassert abs(a.dot(a) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Dot product."
+
+[[builtins]]
+receiver = "vec2"
+method = "normalize"
+kind = "method"
+signature = "vec2.normalize(self) -> vec2"
+params = []
+returns = "vec2"
+example = "assert abs(vec2(3.0, 4.0).normalize().len() - 1.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Returns a unit-length vector in the same direction."
+
+[[builtins]]
+receiver = "vec3"
+method = "normalize"
+kind = "method"
+signature = "vec3.normalize(self) -> vec3"
+params = []
+returns = "vec3"
+example = "assert abs(vec3(3.0, 4.0, 0.0).normalize().len() - 1.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Returns a unit-length vector in the same direction."
+
+[[builtins]]
+receiver = "vec4"
+method = "normalize"
+kind = "method"
+signature = "vec4.normalize(self) -> vec4"
+params = []
+returns = "vec4"
+example = "assert abs(vec4(3.0, 4.0, 0.0, 0.0).normalize().len() - 1.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Returns a unit-length vector in the same direction."
+
+[[builtins]]
+receivers = ["mat2", "mat3", "mat4"]
+method = "identity"
+kind = "static"
+signature = "{R}.identity() -> {R}"
+params = []
+returns = "{R}"
+example = "let _ = {R}.identity()"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Constructs an identity matrix."
+
+[[builtins]]
+receivers = ["mat2", "mat3", "mat4"]
+method = "from_cols"
+kind = "static"
+signature = "{R}.from_cols(cols...) -> {R}"
+params = []
+returns = "{R}"
+example = "let _ = {R}.identity()"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Constructs a matrix from column vectors."
+
+# --- Iter and Range ---
+
+[[builtins]]
+receiver = "Range"
+method = "step_by"
+kind = "method"
+signature = "Range<T>.step_by(self, step: T) -> Range<T>"
+params = []
+min_args = 1
+max_args = 1
+returns = "Self"
+example = "let mut s = 0\nfor i in (0..6).step_by(2) { s = s + i }\nassert s == 6"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Steps through the range by stride."
+
+[[builtins]]
+receiver = "Range"
+method = "rev"
+kind = "method"
+signature = "Range<T>.rev(self) -> Range<T>"
+params = []
+returns = "Self"
+example = "let mut last = -1\nfor i in (0..4).rev() { last = i }\nassert last == 0"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reverses iteration order over the range."
+
+[[builtins]]
+receiver = "Iter"
+method = "filter"
+kind = "method"
+signature = "Iter<T>.filter(self, pred: Fn(T) -> bool) -> Iter<T>"
+params = ["Fn(T)->Bool"]
+returns = "Iter<T>"
+example = "let a = [1, 2, 3, 4]\nassert a.iter().filter(|x| x > 2).sum() == 7"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Keeps elements matching pred."
+
+[[builtins]]
+receiver = "Iter"
+method = "map"
+kind = "method"
+signature = "Iter<T>.map(self, f: Fn(T) -> U) -> Iter<U>"
+params = []
+min_args = 1
+max_args = 1
+returns = "Iter<T>"
+example = "let a = [1, 2, 3]\nassert a.iter().map(|x| x * 2).sum() == 12"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Transforms each element with f."
+
+[[builtins]]
+receiver = "Iter"
+method = "fold"
+kind = "method"
+signature = "Iter<T>.fold(self, init: U, f: Fn(U, T) -> U) -> U"
+params = []
+min_args = 2
+max_args = 2
+returns = "T"
+example = "let a = [1, 2, 3]\nassert a.iter().fold(10, |acc, x| acc + x) == 16"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Reduces elements from left to right starting at init."
+
+[[builtins]]
+receiver = "Iter"
+method = "sum"
+kind = "method"
+signature = "Iter<T>.sum(self) -> T"
+params = []
+returns = "T"
+example = "let a = [1, 2, 3]\nassert a.iter().sum() == 6"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Sums all numeric elements."
+
+[[builtins]]
+receiver = "Iter"
+method = "count"
+kind = "method"
+signature = "Iter<T>.count(self) -> usize"
+params = []
+returns = "Usize"
+example = "let a = [1, 2, 3]\nassert a.iter().filter(|x| x > 1).count() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Counts yielded elements."
+
+[[builtins]]
+receiver = "Iter"
+method = "any"
+kind = "method"
+signature = "Iter<T>.any(self, pred: Fn(T) -> bool) -> bool"
+params = ["Fn(T)->Bool"]
+returns = "Bool"
+example = "let a = [1, 2, 3]\nassert a.iter().any(|x| x == 2)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true if any element satisfies pred."
+
+[[builtins]]
+receiver = "Iter"
+method = "all"
+kind = "method"
+signature = "Iter<T>.all(self, pred: Fn(T) -> bool) -> bool"
+params = ["Fn(T)->Bool"]
+returns = "Bool"
+example = "let a = [2, 4, 6]\nassert a.iter().all(|x| x > 0)"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns true if every element satisfies pred."
+
+[[builtins]]
+receiver = "Iter"
+method = "collect"
+kind = "method"
+signature = "Iter<T>.collect(self) -> Vec<T>"
+params = []
+returns = "Vec<T>"
+example = "let a = [1, 2, 3]\nlet v = a.iter().map(|x| x + 1).collect()\nassert v.len() == 3usize && v[0] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Materializes yielded elements into a Vec<T>."
+
+# --- Concurrency and utility primitives ---
+
+[[builtins]]
+receiver = "AtomicU64"
+method = "new"
+kind = "static"
+signature = "AtomicU64.new(value: u64) -> AtomicU64"
+params = ["U64"]
+returns = "AtomicU64"
+example = "let a = AtomicU64.new(5u64)\nassert a.load() == 5u64"
+targets = ["vm", "jit", "native"]
+doc = "Creates an atomic u64."
+
+[[builtins]]
+receiver = "AtomicU64"
+method = "load"
+kind = "method"
+signature = "AtomicU64.load(self) -> u64"
+params = []
+returns = "U64"
+example = "let a = AtomicU64.new(5u64)\nassert a.load() == 5u64"
+targets = ["vm", "jit", "native"]
+doc = "Atomically loads the value."
+
+[[builtins]]
+receiver = "AtomicU64"
+method = "store"
+kind = "method"
+signature = "AtomicU64.store(self, value: u64)"
+params = ["U64"]
+returns = "Unit"
+example = "let a = AtomicU64.new(0u64)\na.store(9u64)\nassert a.load() == 9u64"
+targets = ["vm", "jit", "native"]
+doc = "Atomically stores value."
+
+[[builtins]]
+receiver = "AtomicU64"
+method = "fetch_add"
+kind = "method"
+signature = "AtomicU64.fetch_add(self, delta: u64) -> u64"
+params = ["U64"]
+returns = "U64"
+example = "let a = AtomicU64.new(2u64)\nassert a.fetch_add(3u64) == 2u64\nassert a.load() == 5u64"
+targets = ["vm", "jit", "native"]
+doc = "Atomically adds delta and returns the previous value."
+
+[[builtins]]
+receiver = "AtomicU64"
+method = "compare_exchange"
+kind = "method"
+signature = "AtomicU64.compare_exchange(self, expected: u64, desired: u64) -> u64"
+params = ["U64", "U64"]
+returns = "U64"
+example = "let a = AtomicU64.new(2u64)\nassert a.compare_exchange(2u64, 7u64) == 2u64\nassert a.load() == 7u64"
+targets = ["vm", "jit", "native"]
+doc = "Atomically replaces expected with desired; returns observed value."
+
+[[builtins]]
+receiver = "AtomicBool"
+method = "new"
+kind = "static"
+signature = "AtomicBool.new(value: bool) -> AtomicBool"
+params = ["Bool"]
+returns = "AtomicBool"
+example = "let b = AtomicBool.new(true)\nassert b.load()"
+targets = ["vm", "jit", "native"]
+doc = "Creates an atomic bool."
+
+[[builtins]]
+receiver = "AtomicBool"
+method = "load"
+kind = "method"
+signature = "AtomicBool.load(self) -> bool"
+params = []
+returns = "Bool"
+example = "let b = AtomicBool.new(true)\nassert b.load()"
+targets = ["vm", "jit", "native"]
+doc = "Atomically loads the boolean."
+
+[[builtins]]
+receiver = "AtomicBool"
+method = "store"
+kind = "method"
+signature = "AtomicBool.store(self, value: bool)"
+params = ["Bool"]
+returns = "Unit"
+example = "let b = AtomicBool.new(false)\nb.store(true)\nassert b.load()"
+targets = ["vm", "jit", "native"]
+doc = "Atomically stores value."
+
+[[builtins]]
+receiver = "AtomicBool"
+method = "swap"
+kind = "method"
+signature = "AtomicBool.swap(self, value: bool) -> bool"
+params = ["Bool"]
+returns = "Bool"
+example = "let b = AtomicBool.new(false)\nassert !b.swap(true)\nassert b.load()"
+targets = ["vm", "jit", "native"]
+doc = "Atomically swaps value and returns the previous value."
+
+[[builtins]]
+receiver = "Lock"
+method = "new"
+kind = "static"
+signature = "Lock.new<T: Send>(value: T) -> Lock<T>"
+params = ["T"]
+returns = "Self"
+example = "let lk = Lock.new(10)\nlet v = lk.with(|mut x| { x = x + 1; x.to_i64() })\nassert v == 11i64"
+targets = ["vm", "jit", "native"]
+doc = "Wraps a Send value in a mutex."
+
+[[builtins]]
+receiver = "Lock"
+method = "with"
+kind = "method"
+signature = "Lock<T>.with(self, body: Fn(mut T) -> i64) -> i64"
+params = ["Fn(mut T)->I64"]
+returns = "I64"
+example = "let lk = Lock.new(4)\nassert lk.with(|mut x| x.to_i64()) == 4i64"
+targets = ["vm", "jit", "native"]
+doc = "Runs body with exclusive access to the locked value."
+
+[[builtins]]
+receiver = "Shared"
+method = "new"
+kind = "static"
+signature = "Shared.new<T>(value: T) -> Shared<T>"
+params = ["T"]
+returns = "Self"
+example = "let s = Shared.new(42)\nassert s.get() == 42"
+targets = ["vm", "jit", "native"]
+doc = "Allocates an atomically reference-counted acyclic value."
+
+[[builtins]]
+receiver = "Shared"
+method = "clone"
+kind = "method"
+signature = "Shared<T>.clone(self) -> Shared<T>"
+params = []
+returns = "Self"
+example = "let s = Shared.new(42)\nlet c = s.clone()\nassert c.ref_count() == 2u64"
+targets = ["vm", "jit", "native"]
+doc = "Increments the refcount and returns a handle to the same value."
+
+[[builtins]]
+receiver = "Shared"
+method = "get"
+kind = "method"
+signature = "Shared<T>.get(self) -> T"
+params = []
+returns = "T"
+example = "let s = Shared.new(42)\nassert s.get() == 42"
+targets = ["vm", "jit", "native"]
+doc = "Reads the shared value."
+
+[[builtins]]
+receiver = "Shared"
+method = "ref_count"
+kind = "method"
+signature = "Shared<T>.ref_count(self) -> u64"
+params = []
+returns = "U64"
+example = "let s = Shared.new(42)\nassert s.ref_count() == 1u64"
+targets = ["vm", "jit", "native"]
+doc = "Returns the current reference count."
+
+[[builtins]]
+receiver = "Secret"
+method = "new"
+kind = "static"
+signature = "Secret.new<T>(value: T) -> Secret<T>"
+params = ["T"]
+returns = "Self"
+example = "let tok = Secret.new(123)\nassert tok.expose_secret() == 123"
+targets = ["vm", "jit", "native"]
+doc = "Wraps a sensitive value so it cannot be accidentally logged."
+
+[[builtins]]
+receiver = "Secret"
+method = "expose_secret"
+kind = "method"
+signature = "Secret<T>.expose_secret(self) -> T"
+params = []
+returns = "T"
+example = "let tok = Secret.new(123)\nassert tok.expose_secret() == 123"
+targets = ["vm", "jit", "native"]
+doc = "Explicitly unwraps a Secret<T> value."
+
+[[builtins]]
+receiver = "SockAddr"
+method = "loopback"
+kind = "static"
+signature = "SockAddr.loopback(port: u32) -> SockAddr"
+params = ["U32"]
+returns = "SockAddr"
+example = "let a = SockAddr.loopback(8080u32)\nassert a.port() == 8080u32"
+targets = ["vm", "jit", "native"]
+doc = "Constructs an IPv4 loopback socket address."
+
+[[builtins]]
+receiver = "SockAddr"
+method = "new"
+kind = "static"
+signature = "SockAddr.new(ip: u32, port: u32) -> SockAddr"
+params = ["U32", "U32"]
+returns = "SockAddr"
+example = "let a = SockAddr.new(2130706433u32, 80u32)\nassert a.port() == 80u32"
+targets = ["vm", "jit", "native"]
+doc = "Constructs an IPv4 socket address."
+
+[[builtins]]
+receiver = "SockAddr"
+method = "ip"
+kind = "method"
+signature = "SockAddr.ip(self) -> u32"
+params = []
+returns = "U32"
+example = "let a = SockAddr.loopback(80u32)\nassert a.ip() != 0u32"
+targets = ["vm", "jit", "native"]
+doc = "Returns the IPv4 address bits."
+
+[[builtins]]
+receiver = "SockAddr"
+method = "port"
+kind = "method"
+signature = "SockAddr.port(self) -> u32"
+params = []
+returns = "U32"
+example = "let a = SockAddr.loopback(80u32)\nassert a.port() == 80u32"
+targets = ["vm", "jit", "native"]
+doc = "Returns the TCP/UDP port number."
+
+[[builtins]]
+receiver = "FsMeta"
+method = "path_hash"
+kind = "method"
+signature = "FsMeta.path_hash(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Fs } { if let Ok(m) = Fs.stat(\"a\") { let _ = m.path_hash() } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the hashed file path."
+
+[[builtins]]
+receiver = "FsMeta"
+method = "dev_inode"
+kind = "method"
+signature = "FsMeta.dev_inode(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Fs } { if let Ok(m) = Fs.stat(\"a\") { let _ = m.dev_inode() } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the device/inode identifier."
+
+[[builtins]]
+receiver = "FsMeta"
+method = "size"
+kind = "method"
+signature = "FsMeta.size(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Fs } { if let Ok(m) = Fs.stat(\"a\") { let _ = m.size() } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the file size in bytes."
+
+[[builtins]]
+receiver = "FsMeta"
+method = "mtime_ns"
+kind = "method"
+signature = "FsMeta.mtime_ns(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Fs } { if let Ok(m) = Fs.stat(\"a\") { let _ = m.mtime_ns() } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the modification timestamp in nanoseconds."
+
+# --- Capability operations not in v0.0.7 trace [[ops]] ---
+
+[[builtins]]
+receiver = "Db"
+method = "canon_json"
+kind = "cap"
+cap = "Db"
+signature = "Db.canon_json(json: str) -> Result<String, DbError>"
+params = ["Str"]
+returns = "Result<String, DbError>"
+example = "pub fn main() uses { Db } { let _ = Db.canon_json(\"{}\") }"
+targets = ["vm", "jit", "native"]
+doc = "Canonicalizes a JSON string for deterministic storage."
+
+[[builtins]]
+receiver = "Db"
+method = "barrier"
+kind = "cap"
+cap = "Db"
+signature = "Db.barrier(label: str) -> Result<(), DbError>"
+params = ["Str"]
+returns = "Result<Unit, DbError>"
+example = "pub fn main() uses { Db } { let _ = Db.barrier(\"sync\") }"
+targets = ["vm", "jit", "native"]
+doc = "Inserts a durability barrier label."
+
+[[builtins]]
+receiver = "DbConn"
+method = "last_error_detail"
+kind = "handle"
+cap = "Db"
+signature = "DbConn.last_error_detail(self) -> String"
+params = []
+returns = "String"
+example = "pub fn main() uses { Db } { match Db.open(\":memory:\", 0u64) { Ok(c) => { let _ = c.last_error_detail(); let _ = c.close() }, Err(_) => {} } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the last SQLite error message."
+
+[[builtins]]
+receiver = "Console"
+method = "eprintln"
+kind = "cap"
+cap = "Console"
+signature = "Console.eprintln(text: str)"
+params = ["Str"]
+returns = "Unit"
+example = "pub fn main() uses { Console } { Console.eprintln(\"ok\") }"
+targets = ["vm", "jit", "native"]
+doc = "Writes a line to stderr."
+
+[[builtins]]
+receiver = "Process"
+method = "arg_count"
+kind = "cap"
+cap = "Process"
+signature = "Process.arg_count() -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.arg_count() >= 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the CLI argument count."
+
+[[builtins]]
+receiver = "Process"
+method = "arg"
+kind = "cap"
+cap = "Process"
+signature = "Process.arg(index: u32) -> String"
+params = ["U32"]
+returns = "String"
+example = "pub fn main() uses { Process } { if Process.arg_count() > 0u32 { let _ = Process.arg(0u32) } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the CLI argument at index."
+
+[[builtins]]
+receiver = "Process"
+method = "env"
+kind = "cap"
+cap = "Process"
+signature = "Process.env(name: str) -> Option<String>"
+params = ["Str"]
+returns = "Option<String>"
+example = "pub fn main() uses { Process } { let _ = Process.env(\"SLIME_MISSING_TEST_VAR\") }"
+targets = ["vm", "jit", "native"]
+doc = "Reads an environment variable if present."
+
+[[builtins]]
+receiver = "Process"
+method = "current_dir"
+kind = "cap"
+cap = "Process"
+signature = "Process.current_dir() -> Option<String>"
+params = []
+returns = "Option<String>"
+example = "pub fn main() uses { Process } { assert Process.current_dir().is_some() }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the process working directory."
+
+[[builtins]]
+receiver = "Process"
+method = "install_shutdown_signals"
+kind = "cap"
+cap = "Process"
+signature = "Process.install_shutdown_signals()"
+params = []
+returns = "Unit"
+example = "pub fn main() uses { Process } { Process.install_shutdown_signals() }"
+targets = ["vm", "jit", "native"]
+doc = "Installs SIGINT/SIGTERM cooperative shutdown handlers."
+
+[[builtins]]
+receiver = "Process"
+method = "shutdown_requested"
+kind = "cap"
+cap = "Process"
+signature = "Process.shutdown_requested() -> bool"
+params = []
+returns = "Bool"
+example = "pub fn main() uses { Process } { assert !Process.shutdown_requested() }"
+targets = ["vm", "jit", "native"]
+doc = "Returns true after a shutdown signal is received."
+
+[[builtins]]
+receiver = "Process"
+method = "stdin_readline"
+kind = "cap"
+cap = "Process"
+signature = "Process.stdin_readline() -> Option<String>"
+params = []
+returns = "Option<String>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.stdin_readline() } }"
+targets = ["vm", "jit", "native"]
+doc = "Reads one line from stdin or None on EOF."
+
+[[builtins]]
+receiver = "Process"
+method = "exit"
+kind = "cap"
+cap = "Process"
+signature = "Process.exit(code: i32)"
+params = ["I32"]
+returns = "Unit"
+example = "pub fn main() uses { Process } { Process.exit(0) }"
+targets = ["vm", "jit", "native"]
+doc = "Terminates the process with exit code."
+
+[[builtins]]
+receiver = "Http"
+method = "parse_request"
+kind = "cap"
+cap = "Http"
+signature = "Http.parse_request(raw: [u8], max_headers: u32, max_header_bytes: u32, max_body_bytes: u32) -> Result<HttpReq, i32>"
+params = ["[u8]", "U32", "U32", "U32"]
+returns = "Result<HttpReq, I32>"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.method().as_str() == \"GET\"; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Parses an HTTP/1.1 request into a linear HttpReq handle."
+
+[[builtins]]
+receiver = "Http"
+method = "encode_response"
+kind = "cap"
+cap = "Http"
+signature = "Http.encode_response(status: u32, reason: str, content_type: str, extra_headers: str, body: [u8], keep_alive: bool) -> Result<Vec<u8>, i32>"
+params = ["U32", "Str", "Str", "Str", "[u8]", "Bool"]
+returns = "Result<Vec<U8>, I32>"
+example = "pub fn main() uses { Http } { assert Http.encode_response(200u32, \"OK\", \"text/plain\", \"\", \"ok\".as_bytes(), false).is_ok() }"
+targets = ["native"]
+doc = "Encodes an HTTP/1.1 response into raw bytes."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "method"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.method(self) -> String"
+params = []
+returns = "String"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.method().as_str() == \"GET\"; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the HTTP request method."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "path"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.path(self) -> String"
+params = []
+returns = "String"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET /hi HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.path().as_str() == \"/hi\"; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the HTTP request target path."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "header"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.header(self, name: str) -> Option<String>"
+params = ["Str"]
+returns = "Option<String>"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.header(\"host\").is_some(); let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Looks up a request header case-insensitively."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "body"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.body(self) -> Vec<u8>"
+params = []
+returns = "Vec<U8>"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.body().is_empty(); let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the decoded request body bytes."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "content_length"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.content_length(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.content_length() == 0u64; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns Content-Length."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "consumed"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.consumed(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.consumed() > 0u64; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns total bytes consumed from input buffer."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "body_offset"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.body_offset(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.body_offset() > 0u64; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns byte offset where body starts."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "keep_alive"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.keep_alive(self) -> bool"
+params = []
+returns = "Bool"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.keep_alive(); let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns whether the connection requests keep-alive."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "chunked"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.chunked(self) -> bool"
+params = []
+returns = "Bool"
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert !r.chunked(); let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns whether Transfer-Encoding is chunked."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "free"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.free(take self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+consumes = true
+example = "pub fn main() uses { Http } { match Http.parse_request(\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.free().is_ok() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Frees the HTTP request handle."
+
+[[builtins]]
+receiver = "Ws"
+method = "accept_key"
+kind = "cap"
+cap = "Ws"
+signature = "Ws.accept_key(client_key: str) -> Result<String, i32>"
+params = ["Str"]
+returns = "Result<String, I32>"
+example = "pub fn main() uses { Ws } { assert Ws.accept_key(\"dGhlIHNhbXBsZSBub25jZQ==\").is_ok() }"
+targets = ["native"]
+doc = "Computes the RFC 6455 Sec-WebSocket-Accept value."
+
+[[builtins]]
+receiver = "Ws"
+method = "server_upgrade"
+kind = "cap"
+cap = "Ws"
+signature = "Ws.server_upgrade(raw: [u8], max_header_bytes: u32) -> Result<Vec<u8>, i32>"
+params = ["[u8]", "U32"]
+returns = "Result<Vec<U8>, I32>"
+example = "pub fn main() uses { Ws } { if false { let _ = Ws.server_upgrade(\"\".as_bytes(), 1024u32) } }"
+targets = ["native"]
+doc = "Validates a client upgrade request and builds a 101 response."
+
+[[builtins]]
+receiver = "Ws"
+method = "verify_client_upgrade"
+kind = "cap"
+cap = "Ws"
+signature = "Ws.verify_client_upgrade(raw: [u8], key: str, max_header_bytes: u32) -> Result<u64, i32>"
+params = ["[u8]", "Str", "U32"]
+returns = "Result<U64, I32>"
+example = "pub fn main() uses { Ws } { if false { let _ = Ws.verify_client_upgrade(\"\".as_bytes(), \"\", 1024u32) } }"
+targets = ["native"]
+doc = "Validates a server 101 upgrade response."
+
+[[builtins]]
+receiver = "Ws"
+method = "encode_frame"
+kind = "cap"
+cap = "Ws"
+signature = "Ws.encode_frame(fin: bool, opcode: u32, payload: [u8], mask: bool, mask_key: u32) -> Result<Vec<u8>, i32>"
+params = ["Bool", "U32", "[u8]", "Bool", "U32"]
+returns = "Result<Vec<U8>, I32>"
+example = "pub fn main() uses { Ws } { assert Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32).is_ok() }"
+targets = ["native"]
+doc = "Encodes an RFC 6455 frame."
+
+[[builtins]]
+receiver = "Ws"
+method = "decode_frame"
+kind = "cap"
+cap = "Ws"
+signature = "Ws.decode_frame(raw: [u8], expect_masked: bool, max_payload: u32) -> Result<WsFrame, i32>"
+params = ["[u8]", "Bool", "U32"]
+returns = "Result<WsFrame, I32>"
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(bytes) => { match Ws.decode_frame(bytes.as_slice(), false, 64u32) { Ok(f) => { assert f.fin(); let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Decodes an RFC 6455 frame into a linear WsFrame handle."
+
+[[builtins]]
+receiver = "Ws"
+method = "session_open"
+kind = "cap"
+cap = "Ws"
+signature = "Ws.session_open(role: u32, max_payload: u32) -> Result<WsSession, i32>"
+params = ["U32", "U32"]
+returns = "Result<WsSession, I32>"
+example = "pub fn main() uses { Ws } { match Ws.session_open(0u32, 64u32) { Ok(s) => { let _ = s.close() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Opens a linear WebSocket session handle."
+
+[[builtins]]
+receiver = "WsSession"
+method = "close_frame"
+kind = "handle"
+cap = "Ws"
+signature = "WsSession.close_frame(self, code: u32) -> Result<Vec<u8>, i32>"
+params = ["U32"]
+returns = "Result<Vec<U8>, I32>"
+example = "pub fn main() uses { Ws } { match Ws.session_open(0u32, 64u32) { Ok(s) => { assert s.close_frame(1000u32).is_ok(); let _ = s.close() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Encodes a close frame for the session."
+
+[[builtins]]
+receiver = "WsSession"
+method = "close"
+kind = "handle"
+cap = "Ws"
+signature = "WsSession.close(take self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+consumes = true
+example = "pub fn main() uses { Ws } { match Ws.session_open(0u32, 64u32) { Ok(s) => { assert s.close().is_ok() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Closes and frees the WebSocket session."
+
+[[builtins]]
+receiver = "WsFrame"
+method = "fin"
+kind = "handle"
+cap = "Ws"
+signature = "WsFrame.fin(self) -> bool"
+params = []
+returns = "Bool"
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { assert f.fin(); let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the frame FIN bit."
+
+[[builtins]]
+receiver = "WsFrame"
+method = "opcode"
+kind = "handle"
+cap = "Ws"
+signature = "WsFrame.opcode(self) -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { assert f.opcode() == 1u32; let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the frame opcode."
+
+[[builtins]]
+receiver = "WsFrame"
+method = "close_code"
+kind = "handle"
+cap = "Ws"
+signature = "WsFrame.close_code(self) -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { let _ = f.close_code(); let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the WebSocket close code when applicable."
+
+[[builtins]]
+receiver = "WsFrame"
+method = "consumed"
+kind = "handle"
+cap = "Ws"
+signature = "WsFrame.consumed(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { assert f.consumed() > 0u64; let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns bytes consumed to decode this frame."
+
+[[builtins]]
+receiver = "WsFrame"
+method = "payload"
+kind = "handle"
+cap = "Ws"
+signature = "WsFrame.payload(self) -> Vec<u8>"
+params = []
+returns = "Vec<U8>"
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { assert f.payload().len() == 2usize; let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the frame payload bytes."
+
+[[builtins]]
+receiver = "WsFrame"
+method = "free"
+kind = "handle"
+cap = "Ws"
+signature = "WsFrame.free(take self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+consumes = true
+example = "pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, \"hi\".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { assert f.free().is_ok() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Frees the WsFrame handle."
+
+[[builtins]]
+receiver = "Tls"
+method = "server_ctx"
+kind = "cap"
+cap = "Tls"
+signature = "Tls.server_ctx(cert_path: str, key_path: str, min_version: u32, alpn: str) -> Result<TlsServerCtx, i32>"
+params = ["Str", "Str", "U32", "Str"]
+returns = "Result<TlsServerCtx, I32>"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx(\"cert.pem\", \"key.pem\", 771u32, \"http/1.1\") { Ok(c) => { let _ = c.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Creates a TLS server context handle."
+
+[[builtins]]
+receiver = "Tls"
+method = "client_ctx"
+kind = "cap"
+cap = "Tls"
+signature = "Tls.client_ctx(ca_path: str, verify: bool, min_version: u32, alpn: str) -> Result<TlsClientCtx, i32>"
+params = ["Str", "Bool", "U32", "Str"]
+returns = "Result<TlsClientCtx, I32>"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"http/1.1\") { Ok(c) => { let _ = c.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Creates a TLS client context handle."
+
+[[builtins]]
+receiver = "TlsServerCtx"
+method = "rotate"
+kind = "handle"
+cap = "Tls"
+signature = "TlsServerCtx.rotate(mut self, cert_path: str, key_path: str) -> Result<(), i32>"
+params = ["Str", "Str"]
+returns = "Result<Unit, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx(\"c\", \"k\", 771u32, \"\") { Ok(mut c) => { let _ = c.rotate(\"c\", \"k\"); let _ = c.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Atomically rotates server certificate and key."
+
+[[builtins]]
+receiver = "TlsServerCtx"
+method = "epoch"
+kind = "handle"
+cap = "Tls"
+signature = "TlsServerCtx.epoch(self) -> u64"
+params = []
+returns = "U64"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx(\"c\", \"k\", 771u32, \"\") { Ok(c) => { let _ = c.epoch(); let _ = c.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Returns the certificate rotation epoch."
+
+[[builtins]]
+receiver = "TlsServerCtx"
+method = "accept"
+kind = "handle"
+cap = "Tls"
+signature = "TlsServerCtx.accept(self, take stream: TcpStream, timeout_ms: u32) -> Result<TlsStream, i32>"
+params = ["TcpStream", "U32"]
+returns = "Result<TlsStream, I32>"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx(\"c\", \"k\", 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.accept(s, 100u32) { Ok(ts) => { let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Performs a server TLS handshake over a TcpStream."
+
+[[builtins]]
+receiver = "TlsServerCtx"
+method = "free"
+kind = "handle"
+cap = "Tls"
+signature = "TlsServerCtx.free(take self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+consumes = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx(\"c\", \"k\", 771u32, \"\") { Ok(c) => { let _ = c.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Frees the TLS server context."
+
+[[builtins]]
+receiver = "TlsClientCtx"
+method = "connect"
+kind = "handle"
+cap = "Tls"
+signature = "TlsClientCtx.connect(self, take stream: TcpStream, host: str, timeout_ms: u32) -> Result<TlsStream, i32>"
+params = ["TcpStream", "Str", "U32"]
+returns = "Result<TlsStream, I32>"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(ts) => { let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Performs a client TLS handshake with SNI and hostname verification."
+
+[[builtins]]
+receiver = "TlsClientCtx"
+method = "free"
+kind = "handle"
+cap = "Tls"
+signature = "TlsClientCtx.free(take self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+consumes = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(c) => { let _ = c.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Frees the TLS client context."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "read"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.read(mut self, mut buf: [u8]) -> Result<usize, i32>"
+params = ["[u8]"]
+returns = "Result<Usize, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let mut buf = [0u8; 4]; let _ = ts.read(buf.as_mut_slice()); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Reads decrypted bytes from a TLS stream."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "write"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.write(mut self, data: [u8]) -> Result<usize, i32>"
+params = ["[u8]"]
+returns = "Result<Usize, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.write(\"x\".as_bytes()); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Writes encrypted bytes to a TLS stream."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "shutdown"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.shutdown(mut self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.shutdown(); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Sends TLS close_notify."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "close"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.close(take self) -> Result<(), i32>"
+params = []
+returns = "Result<Unit, I32>"
+consumes = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(ts) => { let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Closes and frees the TLS stream."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "version"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.version(self) -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(ts) => { let _ = ts.version(); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Returns the negotiated TLS protocol version code."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "alpn"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.alpn(self) -> String"
+params = []
+returns = "String"
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(ts) => { let _ = ts.alpn(); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Returns the negotiated ALPN protocol string."
+
+[[builtins]]
+receiver = "Gpu"
+method = "draw_instanced"
+kind = "cap"
+cap = "Gpu"
+signature = "Gpu.draw_instanced(vert, frag, instances, uniforms)"
+params = []
+min_args = 0
+max_args = 32
+returns = "Unit"
+example = "pub fn main() uses { Gpu } { }"
+targets = ["gpu"]
+doc = "Queues an instanced render pass draw."
+
+[[builtins]]
+receiver = "Gpu"
+method = "dispatch"
+kind = "cap"
+cap = "Gpu"
+signature = "Gpu.dispatch(kernel, grid, args...)"
+params = []
+min_args = 0
+max_args = 32
+returns = "Unit"
+example = "pub fn main() uses { Gpu } { }"
+targets = ["gpu"]
+doc = "Dispatches a @gpu(compute) kernel."
+
+[[builtins]]
+receiver = "Gpu"
+method = "workgroup_barrier"
+kind = "cap"
+cap = "Gpu"
+signature = "Gpu.workgroup_barrier()"
+params = []
+returns = "Unit"
+example = "pub fn main() uses { Gpu } { }"
+targets = ["gpu"]
+doc = "Synchronizes workgroup threads inside @gpu(compute)."
+
+[[builtins]]
+receiver = "Gpu"
+method = "storage_barrier"
+kind = "cap"
+cap = "Gpu"
+signature = "Gpu.storage_barrier()"
+params = []
+returns = "Unit"
+example = "pub fn main() uses { Gpu } { }"
+targets = ["gpu"]
+doc = "Orders storage buffer writes inside @gpu(compute)."
+
+[[builtins]]
+receiver = "Input"
+method = "pressed"
+kind = "cap"
+cap = "Input"
+signature = "Input.pressed(key) -> bool"
+params = []
+min_args = 1
+max_args = 1
+returns = "Bool"
+example = "fn check_in() uses { Input } { let _ = Input.pressed(.Space) }"
+targets = ["gpu"]
+doc = "Returns true on the frame a key was pressed."
+
+[[builtins]]
+receiver = "Input"
+method = "held"
+kind = "cap"
+cap = "Input"
+signature = "Input.held(key) -> bool"
+params = []
+min_args = 1
+max_args = 1
+returns = "Bool"
+example = "fn check_in() uses { Input } { let _ = Input.held(.Space) }"
+targets = ["gpu"]
+doc = "Returns true while a key is held."
+
+[[builtins]]
+receiver = "Input"
+method = "released"
+kind = "cap"
+cap = "Input"
+signature = "Input.released(key) -> bool"
+params = []
+min_args = 1
+max_args = 1
+returns = "Bool"
+example = "fn check_in() uses { Input } { let _ = Input.released(.Space) }"
+targets = ["gpu"]
+doc = "Returns true on the frame a key was released."
+
+# --- Free math and I/O built-ins ---
+
+[[builtins]]
+receiver = "builtin"
+method = "abs"
+kind = "free"
+signature = "abs(x: Num) -> Num"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert abs(-3) == 3\nassert abs(-2.5) == 2.5"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Absolute value of a scalar or vector."
+
+[[builtins]]
+receiver = "builtin"
+method = "min"
+kind = "free"
+signature = "min(a: Num, b: Num) -> Num"
+params = []
+min_args = 2
+max_args = 2
+returns = "Unit"
+example = "assert min(3, 7) == 3"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Minimum of two matching values."
+
+[[builtins]]
+receiver = "builtin"
+method = "max"
+kind = "free"
+signature = "max(a: Num, b: Num) -> Num"
+params = []
+min_args = 2
+max_args = 2
+returns = "Unit"
+example = "assert max(3, 7) == 7"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Maximum of two matching values."
+
+[[builtins]]
+receiver = "builtin"
+method = "clamp"
+kind = "free"
+signature = "clamp(x: Num, lo: Num, hi: Num) -> Num"
+params = []
+min_args = 3
+max_args = 3
+returns = "Unit"
+example = "assert clamp(9, 0, 5) == 5"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Clamps x to [lo, hi]."
+
+[[builtins]]
+receiver = "builtin"
+method = "lerp"
+kind = "free"
+signature = "lerp(a: Float, b: Float, t: Float) -> Float"
+params = []
+min_args = 3
+max_args = 3
+returns = "Unit"
+example = "assert abs(lerp(0.0, 10.0, 0.5) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Linear interpolation between a and b."
+
+[[builtins]]
+receiver = "builtin"
+method = "sqrt"
+kind = "free"
+signature = "sqrt(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert sqrt(9.0) == 3.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Square root."
+
+[[builtins]]
+receiver = "builtin"
+method = "sin"
+kind = "free"
+signature = "sin(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert sin(0.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Sine in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "cos"
+kind = "free"
+signature = "cos(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert cos(0.0) == 1.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Cosine in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "tan"
+kind = "free"
+signature = "tan(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert tan(0.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Tangent in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "asin"
+kind = "free"
+signature = "asin(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert asin(0.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Arcsine in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "acos"
+kind = "free"
+signature = "acos(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert acos(1.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Arccosine in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "atan2"
+kind = "free"
+signature = "atan2(y: Float, x: Float) -> Float"
+params = []
+min_args = 2
+max_args = 2
+returns = "Unit"
+example = "assert atan2(0.0, 1.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Two-argument arctangent in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "exp"
+kind = "free"
+signature = "exp(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert exp(0.0) == 1.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Natural exponential e^x."
+
+[[builtins]]
+receiver = "builtin"
+method = "exp2"
+kind = "free"
+signature = "exp2(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert exp2(3.0) == 8.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Base-2 exponential 2^x."
+
+[[builtins]]
+receiver = "builtin"
+method = "log"
+kind = "free"
+signature = "log(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert log(1.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Natural logarithm."
+
+[[builtins]]
+receiver = "builtin"
+method = "log2"
+kind = "free"
+signature = "log2(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert log2(8.0) == 3.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Base-2 logarithm."
+
+[[builtins]]
+receiver = "builtin"
+method = "pow"
+kind = "free"
+signature = "pow(x: Float, y: Float) -> Float"
+params = []
+min_args = 2
+max_args = 2
+returns = "Unit"
+example = "assert pow(2.0, 3.0) == 8.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Raises x to power y."
+
+[[builtins]]
+receiver = "builtin"
+method = "floor"
+kind = "free"
+signature = "floor(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert floor(2.9) == 2.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Floors x toward negative infinity."
+
+[[builtins]]
+receiver = "builtin"
+method = "ceil"
+kind = "free"
+signature = "ceil(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert ceil(2.1) == 3.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Ceils x toward positive infinity."
+
+[[builtins]]
+receiver = "builtin"
+method = "round"
+kind = "free"
+signature = "round(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert round(2.6) == 3.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Rounds to nearest integer."
+
+[[builtins]]
+receiver = "builtin"
+method = "fract"
+kind = "free"
+signature = "fract(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert abs(fract(2.25) - 0.25) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Fractional part x - floor(x)."
+
+[[builtins]]
+receiver = "builtin"
+method = "sign"
+kind = "free"
+signature = "sign(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert sign(-4.0) == -1.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Returns -1, 0, or 1."
+
+[[builtins]]
+receiver = "builtin"
+method = "dot"
+kind = "free"
+signature = "dot(a: vecN, b: vecN) -> f32"
+params = []
+min_args = 2
+max_args = 2
+returns = "F32"
+example = "assert abs(dot(vec2(1.0, 2.0), vec2(3.0, 4.0)) - 11.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Vector dot product."
+
+[[builtins]]
+receiver = "builtin"
+method = "cross"
+kind = "free"
+signature = "cross(a: vec3, b: vec3) -> vec3"
+params = []
+min_args = 2
+max_args = 2
+returns = "vec3"
+example = "let c = cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))\nassert abs(c.z - 1.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "3D vector cross product."
+
+[[builtins]]
+receiver = "builtin"
+method = "normalize"
+kind = "free"
+signature = "normalize(v: vecN) -> vecN"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert abs(normalize(vec2(3.0, 4.0)).len() - 1.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Unit-length vector in the same direction."
+
+[[builtins]]
+receiver = "builtin"
+method = "print"
+kind = "free"
+signature = "print(value)"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "print(\"ok\")"
+targets = ["vm", "jit", "native"]
+doc = "Writes value to stdout without newline."
+
+[[builtins]]
+receiver = "builtin"
+method = "println"
+kind = "free"
+signature = "println(value?)"
+params = []
+min_args = 0
+max_args = 1
+returns = "Unit"
+example = "println(\"ok\")"
+targets = ["vm", "jit", "native"]
+doc = "Writes value and newline to stdout."
+
+[[builtins]]
+receiver = "builtin"
+method = "dbg"
+kind = "free"
+signature = "dbg(value: T) -> T"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert dbg(7) == 7"
+targets = ["vm", "jit", "native"]
+doc = "Logs value to stderr and returns it."
+
+[[builtins]]
+receiver = "builtin"
+method = "fmt_into"
+kind = "free"
+signature = "fmt_into(mut buf: [u8], text: str) -> Result<str, FmtError>"
+params = []
+min_args = 2
+max_args = 2
+returns = "Result<Str, FmtError>"
+example = "let mut buf = [0u8; 16]\nmatch fmt_into(mut buf, \"hi\") { Ok(s) => { assert s == \"hi\" }, Err(_) => { assert false } }"
+targets = ["vm", "jit", "native"]
+doc = "Formats text into a caller-provided byte slice without allocating."
