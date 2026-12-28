@@ -53,7 +53,15 @@ a version-printing script. They provide no compiler compatibility result.
   and A_retry from the [Shop demo](../../v007/shop_demo/run_demo.py). The
   recorder redacted the synthetic Authorization header. The retry reads
   the original receipt, rolls back and leaves the ledger at 7,500 cents.
-  Both readers must reconstruct the same complete report. The 0.0.7 Mac
+  Both readers must reconstruct the same complete report, except for the
+  documented `0.0.7 → 0.0.8` row-version fix (commit `f181e70a`): `0.0.7`
+  skipped bootstrap prestate and re-upserted full `SLMP v1` snapshots via
+  `MemDb::stage`, emitting `balance["1"].version = 4` and
+  `receipts["1"].version = 2`, whereas `0.0.8` restores the authoritative
+  `SLMP v1` snapshot version `1` for both rows. `verify.py` pins both
+  sides explicitly and requires exact equality on every other field
+  (including `receipts["2"].version = 1`, `pk`, `cols`, and `outcome`).
+  The 0.0.7 Mac
   toolchain omits the static HTTP library and its original build directory
   is unavailable. The fixture came from the preserved native recorder.
 - **SLMRUN02 W5** tests the reverse direction. The installed 0.0.8 compiler

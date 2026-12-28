@@ -1,5 +1,6 @@
 """Exercise trusted older installations and replay their recordings after a clean upgrade."""
 import argparse
+import copy
 from hashlib import sha256
 import json
 import os
@@ -187,7 +188,28 @@ def package_upgrade(compilers, work):
     print("PASS native builds, stale lock refusal, explicit regeneration and rollback", packages[0])
 
 
-def compare_rewind(previous, current, tape, *args):
+def assert_shop_v007_rewind_match(previous_report, current_report):
+    """Compare 0.0.7 vs 0.0.8 rewind on shop-v007.slimerun.
+
+    0.0.7 skipped bootstrap prestate and upserted full SLMP v1 snapshots via
+    MemDb::stage, yielding balance[1].version=4 and receipts[1].version=2.
+    0.0.8 (commit f181e70a) restores authoritative SLMP v1 row versions (1).
+    Pin both sides explicitly and require exact equality everywhere else.
+    """
+    expected_versions = {("balance", "1"): (4, 1), ("receipts", "1"): (2, 1)}
+    prev_copy = copy.deepcopy(previous_report)
+    curr_copy = copy.deepcopy(current_report)
+    for (table, pk), (exp_prev, exp_curr) in expected_versions.items():
+        prev_matches = [r for r in prev_copy["db_state"][table] if r["pk"] == pk]
+        curr_matches = [r for r in curr_copy["db_state"][table] if r["pk"] == pk]
+        assert len(prev_matches) == 1 and len(curr_matches) == 1, (table, pk, prev_matches, curr_matches)
+        assert prev_matches[0]["version"] == exp_prev, (table, pk, prev_matches[0]["version"])
+        assert curr_matches[0]["version"] == exp_curr, (table, pk, curr_matches[0]["version"])
+        prev_matches[0]["version"] = curr_matches[0]["version"]
+    assert curr_copy == prev_copy, (curr_copy, prev_copy)
+
+
+def compare_rewind(previous, current, tape, *args, compare=None):
     def rewind(cli):
         result = run(cli, "rewind", tape, *args, "--json")
         report = json.loads(result.stdout)
@@ -196,7 +218,11 @@ def compare_rewind(previous, current, tape, *args):
 
     baseline = digest(tape)
     report = rewind(current)
-    assert report == rewind(previous)
+    previous_report = rewind(previous)
+    if compare is None:
+        assert report == previous_report
+    else:
+        compare(previous_report, report)
     damaged = tape.with_suffix(".truncated.slimerun")
     damaged.write_bytes(tape.read_bytes()[:105])
     rejected = run(current, "rewind", damaged, *args, "--json", code=1)
@@ -223,7 +249,8 @@ def verify_services(previous, current, work):
     # original recorder's tape. A W5 control runs in the reverse direction.
     assert digest(SHOP) == "40db257210c5bf903e60840ebeadb3a375ac47d7f7a300b518cd3aee83160f3d"
     tape = Path(shutil.copy2(SHOP, work))
-    report = compare_rewind(previous, current, tape, "--request", "A_retry", "--at", "commit")
+    report = compare_rewind(previous, current, tape, "--request", "A_retry", "--at", "commit",
+                            compare=assert_shop_v007_rewind_match)
     assert report["confidence_scope"]["compiler_version"] == "0.0.7"
     assert report["request_id"] == "A_retry" and report["actual"]["outcome"] == "rolled_back"
     assert report["db_state"]["balance"][0]["cols"]["ledger"] == 7500
