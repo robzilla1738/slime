@@ -199,7 +199,7 @@ pub enum Command {
         /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
         fault_inject: bool,
         opt: Option<slime_llvm::OptLevel>,
-        codegen_units: usize,
+        codegen_units: Option<usize>,
         target_cpu: slime_llvm::TargetCpu,
         simd128: Option<bool>,
         host_allocator: bool,
@@ -1034,8 +1034,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut record = false;
     let mut fault_inject = false;
     let mut opt = None;
-    let mut codegen_units = None;
-    let mut auto_units = false;
+    let mut codegen_units: Option<Option<usize>> = None;
     let mut target_cpu = None;
     let mut simd128 = None;
     let mut host_allocator = false;
@@ -1087,11 +1086,14 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--fault-inject" => fault_inject = true,
             "--codegen-units" => {
                 let raw = next_arg(args, &mut i, "--codegen-units")?;
-                auto_units = raw == "auto";
                 codegen_units = Some(match raw.as_str() {
-                    "auto" => std::thread::available_parallelism().map_or(1, usize::from).min(16),
-                    _ => raw.parse::<usize>().ok().filter(|n| (1..=64).contains(n))
-                        .ok_or("--codegen-units must be auto or 1..=64")?,
+                    "auto" => None,
+                    _ => Some(
+                        raw.parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=64).contains(n))
+                            .ok_or("--codegen-units must be auto or 1..=64")?,
+                    ),
                 });
             }
             "--target-cpu" => {
@@ -1188,22 +1190,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if codegen_units.is_some() && (target != BuildTarget::Native || lib || window) {
         return Err("--codegen-units requires a native executable without --window".into());
     }
-    let mut codegen_units = codegen_units.unwrap_or(1);
-    if codegen_units > 1 && crate::native_reuse::find_llvm_split().is_none() {
-        if auto_units {
-            eprintln!(
-                "warning: --codegen-units auto requested {codegen_units} units, but {}; falling back to 1 unit",
-                crate::native_reuse::missing_llvm_split_message()
-            );
-            codegen_units = 1;
-        } else {
-            return Err(crate::native_reuse::missing_llvm_split_message());
-        }
-    }
-    // A portable --codegen-units auto --reuse command also works on one CPU.
-    if auto_units && codegen_units == 1 {
-        reuse = false;
-    }
+    let codegen_units = codegen_units.flatten();
     if dev && release {
         return Err("choose either --dev or --release".into());
     }
@@ -1221,7 +1208,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if fault_inject && target != BuildTarget::Native {
         return Err("--fault-inject requires --target native".into());
     }
-    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && (lib || codegen_units > 1))) {
+    if reuse && !(matches!(target, BuildTarget::C | BuildTarget::Rust | BuildTarget::Web | BuildTarget::WebWorklet) || (target == BuildTarget::Native && (lib || codegen_units != Some(1)))) {
         return Err("build --reuse requires --target web, web-worklet, c, rust or native --lib or --codegen-units > 1".into());
     }
     Ok(Command::Build {

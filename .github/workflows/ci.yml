@@ -93,8 +93,10 @@ jobs:
       - name: Build the Linux showcase and enforce client budgets
         env:
           SLIME_DIST_OUT: ${{ env.SLIME_SOURCE_CAMPAIGN == 'full' && 'dist/toolchain' || '' }}
+          SLIME_PERF_OVERRIDE: ${{ github.event.pull_request.body }}
         run: |
           cargo build --release --locked -p slime-cli
+          python3 -B tools/ci_perf_guard.py --slime target/release/slime --baseline tools/ci_perf_baseline.json --out target/wasm-determinism/ci-perf.json
           mkdir -p target/wasm-determinism
           log=target/wasm-determinism/preview.log
           python3 -B tools/dist/check-version.py target/release/slime

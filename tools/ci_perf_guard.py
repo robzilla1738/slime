@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Track and guard Slime check/build latency, cache size, and binary sizes in CI.
+
+Measures four targets (hello, Dispatch, Shop, order_service) for:
+  - check_ms (min of 3 runs of `slime check`)
+  - release_build_ms (cold `slime build --target native --release` into a fresh cache)
+  - cache_bytes (total bytes stored in SLIME_CACHE_DIR after the release build)
+  - compiler_bytes (size of the `slime` executable)
+  - hello_binary_bytes (smallest native ELF/Mach-O executable size)
+
+Fails with exit 1 if any tracked metric grows by more than `--max-growth-pct`
+(default 15%) above `--baseline`, unless an explicit override note is present in
+`SLIME_PERF_OVERRIDE` (e.g. from PR metadata) or the HEAD commit message
+(`Perf-Override: <reason>` or `[perf-override: <reason>]`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+OVERRIDE_RE = re.compile(
+    r"(?:^|\n)\s*Perf-Override:\s*(.+)|\[perf-override:\s*([^\]]+)\]",
+    re.IGNORECASE,
+)
+
+
+def dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def find_override_note(repo_root: Path) -> str | None:
+    env_note = os.environ.get("SLIME_PERF_OVERRIDE", "")
+    if env_note.strip():
+        match = OVERRIDE_RE.search(env_note)
+        if match:
+            reason = (match.group(1) or match.group(2) or "").strip()
+            if reason:
+                return f"PR/env override: {reason}"
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "log", "-1", "--pretty=%B"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        match = OVERRIDE_RE.search(res.stdout)
+        if match:
+            reason = (match.group(1) or match.group(2) or "").strip()
+            if reason:
+                return f"commit override: {reason}"
+    return None
+
+
+def measure_check_ms(slime: Path, target: Path, runs: int = 3) -> float:
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        proc = subprocess.run(
+            [str(slime), "check", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"slime check {target} failed ({proc.returncode}):\n{proc.stderr}{proc.stdout}"
+            )
+        best = min(best, elapsed_ms)
+    return round(best, 2)
+
+
+def measure_release_build(
+    slime: Path, target: Path, out_dir: Path, cache_dir: Path, opt: str | None = None
+) -> tuple[float, int, int]:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    out_dir.mkdir(parents=True)
+    cache_dir.mkdir(parents=True)
+    env = os.environ.copy()
+    env["SLIME_CACHE_DIR"] = str(cache_dir)
+    cmd = [
+        str(slime),
+        "build",
+        str(target),
+        "--target",
+        "native",
+        "--release",
+        "--out",
+        str(out_dir),
+    ]
+    if opt is not None:
+        cmd.extend(["--opt", opt])
+    start = time.perf_counter()
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"slime build {target} failed ({proc.returncode}):\n{proc.stderr}{proc.stdout}"
+        )
+    binaries = [p for p in out_dir.iterdir() if p.is_file() and os.access(p, os.X_OK)]
+    bin_bytes = max((p.stat().st_size for p in binaries), default=0)
+    return round(elapsed_ms, 2), dir_size_bytes(cache_dir), bin_bytes
+
+
+def collect_metrics(slime: Path, repo_root: Path) -> dict:
+    with tempfile.TemporaryDirectory(prefix="slime-ci-perf-") as tmp:
+        tmp_path = Path(tmp)
+        hello = tmp_path / "hello.slime"
+        hello.write_text("pub fn main() -> i32 { 0 }\n", encoding="utf-8")
+
+        targets = [
+            ("hello", hello, "size"),
+            ("dispatch", repo_root / "apps/dispatch/server/dispatch.slime", None),
+            ("shop", repo_root / "apps/slime_shop/server/main.slime", None),
+            ("order_service", repo_root / "apps/order_service/slime_native/src/main.slime", None),
+        ]
+
+        results = {}
+        for name, target, opt in targets:
+            check_ms = measure_check_ms(slime, target)
+            build_ms, cache_bytes, bin_bytes = measure_release_build(
+                slime,
+                target,
+                tmp_path / f"out_{name}",
+                tmp_path / f"cache_{name}",
+                opt=opt,
+            )
+            results[name] = {
+                "check_ms": check_ms,
+                "release_build_ms": build_ms,
+                "cache_bytes": cache_bytes,
+                "binary_bytes": bin_bytes,
+            }
+
+        return {
+            "compiler_bytes": slime.stat().st_size,
+            "targets": results,
+        }
+
+
+def compare_against_baseline(
+    current: dict,
+    baseline: dict,
+    max_growth_pct: float,
+    min_timing_delta_ms: float,
+) -> list[str]:
+    regressions = []
+    limit = 1.0 + max_growth_pct / 100.0
+
+    def check_metric(label: str, cur: float, base: float, is_timing: bool) -> None:
+        if base <= 0:
+            if cur > 0 and not is_timing:
+                regressions.append(f"{label}: {base} -> {cur} (grew from zero)")
+            return
+        if cur > base * limit:
+            if is_timing and (cur - base) < min_timing_delta_ms:
+                return
+            pct = ((cur - base) / base) * 100.0
+            regressions.append(f"{label}: {base} -> {cur} (+{pct:.1f}% > {max_growth_pct:.1f}%)")
+
+    check_metric("compiler_bytes", current["compiler_bytes"], baseline["compiler_bytes"], False)
+    for name, base_metrics in baseline.get("targets", {}).items():
+        cur_metrics = current.get("targets", {}).get(name)
+        if cur_metrics is None:
+            regressions.append(f"{name}: missing from current run")
+            continue
+        for key in ("check_ms", "release_build_ms", "cache_bytes", "binary_bytes"):
+            if key in base_metrics and key in cur_metrics:
+                check_metric(
+                    f"{name}.{key}",
+                    cur_metrics[key],
+                    base_metrics[key],
+                    is_timing=key.endswith("_ms"),
+                )
+    return regressions
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--slime", required=True, help="Path to release slime binary")
+    parser.add_argument("--baseline", help="Optional baseline JSON to guard against >15%% growth")
+    parser.add_argument("--out", help="Write measured metrics JSON to this path")
+    parser.add_argument("--max-growth-pct", type=float, default=15.0)
+    parser.add_argument("--min-timing-delta-ms", type=float, default=25.0)
+    parser.add_argument(
+        "--max-hello-bytes",
+        type=int,
+        default=0,
+        help="Optional strict cap on hello binary size (e.g. 14520 on Linux clang-18)",
+    )
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    slime = Path(args.slime).resolve()
+    if not slime.is_file():
+        raise SystemExit(f"slime binary not found: {slime}")
+
+    current = collect_metrics(slime, repo_root)
+    rendered = json.dumps(current, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    print(rendered, end="")
+
+    failures = []
+    if args.max_hello_bytes > 0:
+        hello_bytes = current["targets"]["hello"]["binary_bytes"]
+        if hello_bytes > args.max_hello_bytes:
+            failures.append(
+                f"hello.binary_bytes: {hello_bytes} > strict cap {args.max_hello_bytes}"
+            )
+    if args.baseline:
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        failures.extend(
+            compare_against_baseline(
+                current, baseline, args.max_growth_pct, args.min_timing_delta_ms
+            )
+        )
+
+    if not failures:
+        print("ci_perf_guard: OK")
+        return 0
+
+    override = find_override_note(repo_root)
+    print("ci_perf_guard: regressions detected:")
+    for item in failures:
+        print(f"  - {item}")
+    if override:
+        print(f"ci_perf_guard: overridden by {override}")
+        return 0
+    print("ci_perf_guard: FAIL (add `Perf-Override: <reason>` to commit/PR metadata to override)")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

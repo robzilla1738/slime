@@ -1,7 +1,7 @@
 //! One verified local result per native library. The compiler and target
 //! toolchain are part of the key. No MIR or environment values go to disk.
 mod units;
-pub(crate) use units::{find_llvm_split, missing_llvm_split_message, Units};
+pub(crate) use units::Units;
 mod wasm;
 pub(crate) use wasm::WasmBackend;
 

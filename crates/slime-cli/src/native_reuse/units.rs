@@ -1,7 +1,8 @@
-//! LLVM owns partitioning and the promotion of local symbols. Only immutable
-//! bitcode can be reused. The runtime, C shim and final link are always fresh.
+//! Package-aware LLVM IR partitioning with content-addressed per-unit object
+//! caching. Falls back to `llvm-split` (if present) or single-unit codegen when
+//! IR contains constructs our partitioner declines (e.g. DWARF debug metadata).
 use super::{BuildRequest, Key, Module, TargetCpu};
-use slime_llvm::{driver::NativeUnits, CodegenError};
+use slime_llvm::{cgu, driver::NativeUnits, CodegenError};
 use std::env;
 use std::fs::{self, File};
 use std::hash::Hash;
@@ -11,15 +12,20 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct Units {
-    count: usize,
+    requested: Option<usize>,
+    max_auto: usize,
+    effective: AtomicUsize,
     cache: Option<(PathBuf, Key)>,
     hits: AtomicUsize,
+    is_windows: bool,
 }
 
 impl Units {
-    pub(crate) fn new(req: &BuildRequest, mir: &Module) -> Self {
-        let cache = if req.reuse
-            && !mir.contains_secrets
+    pub(crate) fn new(req: &BuildRequest, mir: &Module, is_windows: bool) -> Self {
+        let max_auto = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16);
+        let cache = if !mir.contains_secrets
             && !req.debug
             && req.target_cpu != TargetCpu::Native
         {
@@ -27,10 +33,14 @@ impl Units {
         } else {
             None
         };
+        let initial = req.codegen_units.unwrap_or(1);
         Self {
-            count: req.codegen_units,
+            requested: req.codegen_units,
+            max_auto,
+            effective: AtomicUsize::new(initial),
             cache,
             hits: AtomicUsize::new(0),
+            is_windows,
         }
     }
 
@@ -39,12 +49,18 @@ impl Units {
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/slime")))
             .ok_or(io::ErrorKind::NotFound)?
-            .join("llvm-units-v1");
-        let mut key = Key::compiler("slime-units-v1")?;
-        key.tool("llvm-split")?;
+            .join("llvm-units-v2");
+        let key = Key::compiler("slime-units-v2")?;
         let project = fs::canonicalize(req.file)?;
-        let slot = blake3::hash(project.as_os_str().as_encoded_bytes());
-        let root = root.join(format!("{:02x}", slot.as_bytes()[0] % 32));
+        let project_hash = blake3::hash(project.as_os_str().as_encoded_bytes());
+        let profile = if req.release { "rel" } else { "dev" };
+        let opt = req.opt.map_or("default", slime_llvm::OptLevel::as_flag);
+        let slot = format!(
+            "{}-{profile}-{}",
+            &project_hash.to_hex()[..16],
+            opt.trim_start_matches('-')
+        );
+        let root = root.join(slot);
         fs::create_dir_all(&root)?;
         Ok((root, key))
     }
@@ -53,16 +69,19 @@ impl Units {
         self.hits.load(Ordering::Relaxed)
     }
 
-    fn object(&self, index: usize, clang: &Command, dir: &Path) -> Result<PathBuf, CodegenError> {
+    pub(crate) fn effective_count(&self) -> usize {
+        self.effective.load(Ordering::Relaxed)
+    }
+
+    fn object(&self, index: usize, input: &Path, clang: &Command, dir: &Path) -> Result<PathBuf, CodegenError> {
         let base = format!("unit{index}");
-        let input = dir.join(&base);
         let object = dir.join(format!("{base}.o"));
         let entry = self.cache.as_ref().and_then(|(root, key)| {
             let mut hash = Key(key.0.clone());
             for arg in clang.get_args() {
                 arg.hash(&mut hash);
             }
-            hash.file(&input).ok()?;
+            hash.file(input).ok()?;
             Some((root.join(&base), hash.0.finalize()))
         });
         if let Some((path, key)) = &entry {
@@ -74,7 +93,7 @@ impl Units {
         let mut job = Command::new(clang.get_program());
         job.args(clang.get_args())
             .args(["-c", "-x", "ir"])
-            .arg(&input)
+            .arg(input)
             .arg("-o")
             .arg(&object);
         run(&mut job, &base)?;
@@ -82,6 +101,28 @@ impl Units {
             let _ = store(&path, &key, &object);
         }
         Ok(object)
+    }
+
+    fn compile_inputs(&self, inputs: &[PathBuf], clang: &Command, dir: &Path) -> Result<Vec<PathBuf>, CodegenError> {
+        self.effective.store(inputs.len(), Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(inputs.len());
+            for (index, input) in inputs.iter().enumerate() {
+                jobs.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || self.object(index, input, clang, dir))
+                        .map_err(|e| {
+                            CodegenError::new(format!("cannot start codegen worker: {e}"))
+                        })?,
+                );
+            }
+            jobs.into_iter()
+                .map(|job| {
+                    job.join()
+                        .map_err(|_| CodegenError::new("codegen worker panicked"))?
+                })
+                .collect()
+        })
     }
 }
 
@@ -92,14 +133,40 @@ impl NativeUnits for Units {
         ir: &Path,
         dir: &Path,
     ) -> Result<Vec<PathBuf>, CodegenError> {
-        // Keep input filenames independent of staging paths (also in bitcode).
-        let split_bin = find_llvm_split()
-            .ok_or_else(|| CodegenError::new(missing_llvm_split_message()))?;
+        let llvm_ir = fs::read_to_string(ir)
+            .map_err(|e| CodegenError::new(format!("failed to read {}: {e}", ir.display())))?;
+        let desired = self
+            .requested
+            .unwrap_or_else(|| cgu::auto_codegen_units(&llvm_ir, self.max_auto));
+        if desired <= 1 {
+            self.effective.store(1, Ordering::Relaxed);
+            return Ok(Vec::new());
+        }
+
+        if let Some(parts) = cgu::partition_module_ir(&llvm_ir, desired, self.is_windows)? {
+            if parts.len() <= 1 {
+                self.effective.store(1, Ordering::Relaxed);
+                return Ok(Vec::new());
+            }
+            let mut inputs = Vec::with_capacity(parts.len());
+            for (index, text) in parts.iter().enumerate() {
+                let path = dir.join(format!("unit{index}.ll"));
+                fs::write(&path, text)
+                    .map_err(|e| CodegenError::new(format!("failed to write {}: {e}", path.display())))?;
+                inputs.push(path);
+            }
+            return self.compile_inputs(&inputs, clang, dir);
+        }
+
+        let Some(split_bin) = find_llvm_split() else {
+            self.effective.store(1, Ordering::Relaxed);
+            return Ok(Vec::new());
+        };
         let mut split = Command::new(split_bin);
         split
             .current_dir(dir)
             .arg("-j")
-            .arg(self.count.to_string())
+            .arg(desired.to_string())
             .args(["-o", "unit"]);
         if ir.parent() == Some(dir) {
             split.arg(
@@ -113,24 +180,8 @@ impl NativeUnits for Units {
             );
         }
         run(&mut split, "llvm-split")?;
-        std::thread::scope(|scope| {
-            let mut jobs = Vec::with_capacity(self.count);
-            for index in 0..self.count {
-                jobs.push(
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, move || self.object(index, clang, dir))
-                        .map_err(|e| {
-                            CodegenError::new(format!("cannot start codegen worker: {e}"))
-                        })?,
-                );
-            }
-            jobs.into_iter()
-                .map(|job| {
-                    job.join()
-                        .map_err(|_| CodegenError::new("codegen worker panicked"))?
-                })
-                .collect()
-        })
+        let inputs: Vec<PathBuf> = (0..desired).map(|i| dir.join(format!("unit{i}"))).collect();
+        self.compile_inputs(&inputs, clang, dir)
     }
 }
 
@@ -151,17 +202,6 @@ pub(crate) fn find_llvm_split() -> Option<PathBuf> {
             true
         }
     })
-}
-
-pub(crate) fn missing_llvm_split_message() -> String {
-    let hint = if cfg!(target_os = "macos") {
-        "install LLVM with `brew install llvm` and add `$(brew --prefix llvm)/bin` to PATH"
-    } else if cfg!(target_os = "linux") {
-        "install your distribution's LLVM tools package matching clang (e.g. `apt install llvm`)"
-    } else {
-        "install the LLVM tools matching clang and ensure `llvm-split` is on PATH"
-    };
-    format!("`llvm-split` not found on PATH (required for --codegen-units > 1; {hint}, or pass --codegen-units 1)")
 }
 
 fn run(command: &mut Command, label: &str) -> Result<(), CodegenError> {
