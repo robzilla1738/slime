@@ -115,10 +115,13 @@ def verify(root, binaries, log):
     service = plan["service"]
     require(service in {"w5", "shop"} and plan["smoke"] is False and plan.get("shop_phases", False) is False,
             "full W5 or Shop report required")
-    warmup, measured = (32 if service == "w5" else 100), 1000
     ladder = [1, 4, 16, 32]
-    same([plan["pairs"], plan["ladder"], plan["warmup"], plan["measured"]],
-         [5, ladder, warmup, measured], "paired protocol")
+    allowed = {
+        (5, 32 if service == "w5" else 100, 1000),
+        (15, 32 if service == "w5" else 100, 1000 if service == "w5" else 5000),
+    }
+    pairs, warmup, measured = plan["pairs"], plan["warmup"], plan["measured"]
+    require(plan["ladder"] == ladder and (pairs, warmup, measured) in allowed, "paired protocol")
     hashes = {}
     for arm in ("default", "record"):
         raw = binaries[arm].read_bytes()
@@ -128,7 +131,7 @@ def verify(root, binaries, log):
     results, entries, captures = {}, [], set()
     for offset, clients in enumerate(ladder):
         rows = []
-        for pair in range(1, 6):
+        for pair in range(1, pairs + 1):
             row = {}
             for arm in (hashes if (offset + pair) % 2 else reversed(hashes)):
                 directory = root / f"c{clients}-p{pair}-{arm}"
@@ -150,7 +153,8 @@ def verify(root, binaries, log):
     report = (root / "report.json").read_bytes()
     same(decode(report), dict(**plan, results=results, passed=passed), "report")
     return dict(service=service, binary_sha256=hashes, report_sha256=sha256(report).hexdigest(),
-                verified_arms=len(entries)*2,
+                verified_arms=len(entries)*2, pairs=pairs, warmup=warmup, measured=measured,
+                client=plan.get("client", "python"),
                 within_budget=passed, p99_110=all(cell["summary"]["within_10_percent_p99_110"]
                                                  for cell in results.values()))
 

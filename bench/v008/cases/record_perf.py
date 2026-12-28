@@ -2,9 +2,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+import gc
 from hashlib import sha256
 from http.client import HTTPConnection
-import itertools
 import json
 import math
 import os
@@ -13,22 +13,25 @@ import platform
 import select
 import socket
 import sqlite3
-from statistics import median
 import subprocess
 import sys
+import tempfile
 import threading
 from time import perf_counter_ns, sleep
 from traceback import extract_tb
 
 from record_perf_audit import audit_http, frames, require
 from record_perf_effects import db_scopes, w5_batches
+from record_perf_stats import paired_summary
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "v007/shop"))
 from http_client import format_request, read_http_response, send_request
 from model import LedgerModel, OPENING_STOCK, SKU, wire
 
 LADDER = (1, 4, 16, 32)
-PAIRS = 5
+PAIRS = 15
+SPIN_TAIL_NS = 150_000
+LOAD_CLIENT_SRC = Path(__file__).resolve().parent / "record_load_client.c"
 SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
            "shop": "apps/slime_shop/server/main.slime"}
 
@@ -36,7 +39,36 @@ SOURCES = {"w5": "apps/order_service/slime_native/src/main.slime",
 def request_counts(service, smoke=False):
     if smoke:
         return 32, 100
-    return (32 if service == "w5" else 100), 1000
+    # Keep W5 at 1,000 (9.57 MiB < 16 MiB default cap at ~9,723 B/order);
+    # raise Shop to 5,000 for 5x p99 tail stability.
+    return (32, 1000) if service == "w5" else (100, 5000)
+
+
+def compile_load_client():
+    digest = sha256(LOAD_CLIENT_SRC.read_bytes()).hexdigest()[:16]
+    binary = Path(tempfile.gettempdir()) / f"slime-record-load-client-{digest}"
+    if binary.is_file():
+        return binary
+    tmp = binary.with_name(f"{binary.name}.{os.getpid()}.tmp")
+    try:
+        subprocess.run(
+            ["cc", "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror",
+             str(LOAD_CLIENT_SRC), "-o", str(tmp)],
+            check=True,
+        )
+        os.replace(tmp, binary)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return binary
+
+
+def precise_delay(delay_ns):
+    target = perf_counter_ns() + delay_ns
+    if delay_ns > SPIN_TAIL_NS + 50_000:
+        sleep((delay_ns - SPIN_TAIL_NS) / 1e9)
+    while perf_counter_ns() < target:
+        pass
+    return perf_counter_ns()
 
 
 @contextmanager
@@ -198,6 +230,8 @@ def drive(port, submit, clients, warmup, measured, delay_ns=0):
             with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
                 for index in range(slot, warmup, clients):
                     exchanges[index] = submit(connection, index)
+                if slot == 0:
+                    gc.collect()
                 gate.wait()
                 while True:
                     with lock:
@@ -210,8 +244,7 @@ def drive(port, submit, clients, warmup, measured, delay_ns=0):
                         # Controls only. Hold this client slot before releasing
                         # its next request and keep scheduler overshoot visible.
                         before = perf_counter_ns()
-                        sleep(delay_ns / 1e9)
-                        end = perf_counter_ns()
+                        end = precise_delay(delay_ns)
                         delays[index] = end - before
                     else:
                         end = perf_counter_ns()
@@ -247,26 +280,73 @@ def drive(port, submit, clients, warmup, measured, delay_ns=0):
     return exchanges, result
 
 
-def trial(directory, service, binary, record, diagnostic=False, **load):
+def drive_c(service, port, clients, warmup, measured, observed_path, metrics_path, delay_ns=0):
+    binary = compile_load_client()
+    proc = subprocess.run(
+        [str(binary), "--service", service, "--port", str(port),
+         "--clients", str(clients), "--warmup", str(warmup), "--measured", str(measured),
+         "--delay-ns", str(delay_ns), "--observed", str(observed_path), "--metrics", str(metrics_path)],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        lines = (proc.stderr or "").strip().splitlines()
+        msg = lines[0] if lines else f"load client exited {proc.returncode}"
+        raise WorkerFailure(None, "client", None, RuntimeError(msg)) if "slot=" not in msg else RuntimeError(msg)
+    result = json.loads(metrics_path.read_text())
+    result["rps"] = measured * 1e9 / result["elapsed_ns"]
+    exchanges = []
+    for line in observed_path.read_bytes().splitlines():
+        body, status, reply = json.loads(line)
+        exchanges.append((body.encode(), status, reply.encode()))
+    return exchanges, result
+
+
+def trial(directory, service, binary, record, diagnostic=False, client="c", **load):
     directory.mkdir()
     db = directory / "service.db"
     recording = directory / "capture.slimerun" if record else None
+    use_c = client == "c" and not diagnostic
     phases = [None] * (OPENING_STOCK + load["warmup"] + load["measured"]) if diagnostic else None
+    observed_path = directory / "observed.jsonl"
+    metrics_tmp = directory / ".metrics.tmp.json"
     with server(binary, db, recording) as port:
-        if service == "shop":
-            submit, seeds, check = shop(port, phases)
+        if use_c:
+            try:
+                exchanges, result = drive_c(
+                    service, port, load["clients"], load["warmup"], load["measured"],
+                    observed_path, metrics_tmp, load.get("delay_ns", 0),
+                )
+            except RuntimeError as exc:
+                if "slot=" in str(exc):
+                    raise ValueError(str(exc)) from exc
+                raise WorkerFailure(None, "client", None, exc) from exc
+            finally:
+                metrics_tmp.unlink(missing_ok=True)
+            seeds = OPENING_STOCK if service == "shop" else 0
+            observed = exchanges[seeds:]
+            if service == "shop":
+                ledger = LedgerModel()
+                for body, _, _ in exchanges[:seeds]:
+                    ledger.post(json.loads(body))
+                check = ledger.check
+            else:
+                check = None
         else:
-            submit, seeds = w5, []
-        observed, result = drive(port, submit, **load)
+            if service == "shop":
+                submit, seeds_data, check = shop(port, phases)
+            else:
+                submit, seeds_data = w5, []
+            observed, result = drive(port, submit, **load)
+            exchanges = seeds_data + observed
         start = perf_counter_ns()
     result["shutdown_ns"] = perf_counter_ns() - start
     if diagnostic:
         (directory / "phases_ns.json").write_text(json.dumps(phases) + "\n")
         result["measured_phases"] = phase_summary(phases[-load["measured"]:])
-    exchanges = seeds + observed
-    with (directory / "observed.jsonl").open("x") as log:
-        for request, status, reply in exchanges:
-            print(json.dumps([request.decode(), status, reply.decode()]), file=log)
+    if not use_c:
+        with observed_path.open("x") as log:
+            for request, status, reply in exchanges:
+                print(json.dumps([request.decode(), status, reply.decode()]), file=log)
     if service == "shop":
         check(db)
     else:
@@ -289,28 +369,14 @@ def trial(directory, service, binary, record, diagnostic=False, **load):
     return result
 
 
-def paired_summary(rows):
-    def ratios(metric):
-        values = [row["record"][metric] / row["default"][metric] for row in rows]
-        # Enumerate all 5**5 paired bootstrap resamples, including ties.
-        samples = sorted(median(draw) for draw in itertools.product(values, repeat=len(values)))
-        return dict(median=median(values), low=samples[int(len(samples)*.025)],
-                    high=samples[math.ceil(len(samples)*.975)-1])
-
-    speed, tail = ratios("rps"), ratios("p99_ns")
-    matched = tail["high"] <= 1
-    return dict(record_over_default_rps=speed, record_over_default_p99=tail,
-                within_10_percent=matched and speed["low"] >= .90,
-                within_10_percent_p99_110=tail["high"] <= 1.10 and speed["low"] >= .90,
-                within_3_percent=matched and speed["low"] >= .97)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--service", required=True, choices=SOURCES)
     parser.add_argument("--default", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--pairs", type=int, default=PAIRS, help="paired runs per concurrency (default 15)")
+    parser.add_argument("--client", choices=("c", "python"), default="c")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--smoke", action="store_true")
     mode.add_argument("--shop-phases", action="store_true",
@@ -318,6 +384,8 @@ def main():
     args = parser.parse_args()
     if args.shop_phases and args.service != "shop":
         parser.error("--shop-phases requires --service shop")
+    if not args.smoke and args.pairs not in (5, 15):
+        parser.error("--pairs must be 5 (legacy) or 15")
     diagnostic = args.shop_phases or args.smoke
     binaries = {"default": args.default.resolve(), "record": args.record.resolve()}
     hashes = {}
@@ -328,12 +396,15 @@ def main():
 
     directory = args.out.resolve()
     directory.mkdir(parents=True)
-    pairs = 1 if args.smoke else PAIRS
+    pairs = 1 if args.smoke else args.pairs
     ladder = [4] if diagnostic else list(LADDER)
     warmup, measured = request_counts(args.service, args.smoke)
+    if args.pairs == 5 and args.service == "shop" and not args.smoke:
+        measured = 1000
+    client = "python" if args.shop_phases else args.client
     manifest = dict(service=args.service, binary_sha256=hashes, platform=platform.platform(),
                     python=platform.python_version(), pairs=pairs, ladder=ladder, warmup=warmup,
-                    measured=measured, smoke=args.smoke, shop_phases=args.shop_phases)
+                    measured=measured, smoke=args.smoke, shop_phases=args.shop_phases, client=client)
     (directory / "plan.json").write_text(json.dumps(manifest, indent=2) + "\n")
     results = {}
     for offset, clients in enumerate(ladder):
@@ -349,8 +420,9 @@ def main():
                         f"changed binary {arm}")
                 try:
                     metrics = trial(run, args.service, binaries[arm], arm == "record",
-                                    diagnostic=args.shop_phases, clients=clients, warmup=warmup, measured=measured)
-                except WorkerFailure as exc:
+                                    diagnostic=args.shop_phases, client=client,
+                                    clients=clients, warmup=warmup, measured=measured)
+                except (WorkerFailure, ValueError) as exc:
                     parser.exit(2, f"service={args.service} arm={run.name} {exc}\n")
                 row[arm] = {k: v for k, v in metrics.items() if k != "samples_ns"}
             rows.append(row)

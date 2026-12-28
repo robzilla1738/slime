@@ -11,16 +11,16 @@ python3 -B bench/v008/cases/record_perf_test.py
 
 Use `apps/slime_shop/server/main.slime` for `--service shop` and point to the two corresponding native executables. Add `--smoke` for one four-client pair. Smoke reports always have `passed: null`.
 
-Each service runs five independent pairs per concurrency (1, 4, 16, 32), alternating arm order. Every arm uses a new process, database and the same number of closed-loop requests. The recording arm captures everything from startup to graceful shutdown with no sampling or filtering. The 16 MiB recorder budget makes this a bounded request-count test. It cannot establish sustained 30-second throughput or replace the separate v007 time-based benchmarks.
+Each service runs **15 independent pairs** per concurrency (1, 4, 16, 32) by default, alternating arm order (use `--pairs 5` to reproduce the legacy five-pair protocol). Every arm uses a new process, database and the same number of closed-loop requests. By default the runner drives both services with the compiled C11 load client (`record_load_client.c`, `--client python` selects the Python fallback) so GIL and socket scheduling overhead do not inflate tail latency variance. The recording arm captures everything from startup to graceful shutdown with no sampling or filtering. At `9,723.2 B/order` (measured on `dd99826/growth.json`), the 16 MiB default recorder budget holds up to ~1,725 W5 orders, so W5 stays at 1,000 timed orders (`9.57 MiB`) while Shop runs 5,000 timed retries for 5× p99 tail stability. This remains a bounded request-count test and cannot replace the separate v007 time-based benchmarks.
 
-* Shop seeds ten purchases, warms up with 100 retries, then times 1,000 round-robin retries, opening a new socket per request. Smoke uses 32 warmup and 100 timed retries.
+* Shop seeds ten purchases, warms up with 100 retries, then times 5,000 round-robin retries (1,000 under legacy `--pairs 5`), opening a new socket per request. Smoke uses 32 warmup and 100 timed retries.
 * W5 imports new sequential request IDs with one new one-cent order each over persistent HTTP connections. It warms up with 32 imports and times 1,000. Only smoke runs time 100 imports. The client checks exact durable outcomes, hashes and the permutation of running totals across concurrent requests.
 
 Client latency includes the complete HTTP response. Throughput includes draining all timed requests. Shutdown and archive flushing are timed separately. Archive checks include the header, frame checksums and numbering, and one-to-one request and response matching against all client exchanges including setup. Each arm saves the client exchanges in `observed.jsonl`. Any incomplete capture, changed receipt, bad database or server failure aborts the run. The HTTP check and durable-state checks do not establish causal attribution of individual effects to requests in group commits. That remains a separate replay requirement.
 
-Inspect `report.json` for recorded/default ratios and per-arm metrics, plus each run's `metrics.json` for raw nanoseconds. The report takes the median paired ratio with a percentile 95% interval over all 3,125 bootstrap resamples of five pairs. At each concurrency the lower throughput bound must reach 0.90 (0.97 stretch). The original upper p99 ratio limit is 1.00. A separate result uses 1.10 and requires [calibration](#calibrating-the-latency-margin) before it can qualify a matrix. Standalone service reports always use 1.00 for their exit status. Retain the reports and captures with the source revision and compiler identity.
+Inspect `report.json` for recorded/default ratios and per-arm metrics, plus each run's `metrics.json` for raw nanoseconds. At `n=15` pairs, the primary interval (`method: "hodges_lehmann_1s95"`) is the exact nonparametric one-sided 95% Hodges-Lehmann confidence bound (Wilcoxon signed-rank Walsh indices `30` and `89` over `120` averages) on `log(record / default)`. Every `n=15` summary also reports the paired one-sided 95% Student's t interval (`paired_t`) and the historical first-five-pair exhaustive percentile bootstrap (`legacy_n5`, 3,125 resamples) verbatim alongside. At each concurrency the lower throughput bound must reach 0.90 (0.97 stretch). The original upper p99 ratio limit is 1.00. A separate result uses 1.10 and requires [calibration](#calibrating-the-latency-margin) before it can qualify a matrix. Standalone service reports always use 1.00 for their exit status. Retain the reports and captures with the source revision and compiler identity.
 
-Each full arm now uses the 990th order statistic of 1,000 timed requests for p99. At that sample size, ten observations can exceed the reported value. With only five pairs, the exact percentile interval for the median reaches the smallest and largest observed pair ratios. One noisy pair can still decide the cell. These bounded development runs do not establish the longer randomized comparisons in the release roadmap.
+Historical calibration runs (`3f28d51`, `dd99826`) proved the legacy five-pair bootstrap collapses to `[min, max]` (`P(median == x_(1)) = 181/3125 = 5.79% > 2.5%`) and rejects 20/20 identical-program null matrices at both 1.00 (mathematically impossible across 8 cells: `≤ (0.5^5)^8 = 9.1e-13`) and 1.10 (requires `σ ≤ 0.030`, observed `σ = 0.052–0.819`). With `n=15` pairs and exact Hodges-Lehmann bounds, Monte Carlo validation shows `1.000` null pass at `σ ≤ 0.06` (`0.965` under heavy-tailed 10% 3× outlier spikes vs `0.862` for Student's t), `0.941–1.000` pass at 3–5% real overhead (`σ = 0.04`), and `0.000` pass (20/20 rejections) at both 10% and 20% slowdowns. Sub-millisecond delay controls use a `nanosleep` + 150 µs monotonic spin tail so `shop-c1` (`23.3 µs`) avoids Linux `nanosleep` slack inflation.
 
 ## Reading the DB audit
 
@@ -93,10 +93,10 @@ effective `passed` for each cell and the whole matrix. Verification checks
 both files and rebuilds the control results from the raw observations.
 An incomplete or inconsistent campaign invalidates the evidence.
 
-The campaign runs **3,208 separate processes** sequentially. Allow time
+The campaign runs **9,608 separate processes** sequentially at the default `n=15` protocol (3,208 under legacy `--pairs 5`). Allow time
 for 40 complete eight-cell matrices plus eight independent pilot arms
-and retain every database and timing log. Each cell uses the same five
-alternating pairs, warmup and 1,000 timed requests per arm as the recording
+and retain every database and timing log. Each cell uses the same 15
+alternating pairs, warmup and timed requests per arm (W5 1,000, Shop 5,000) as the recording
 comparison. Both sides use the same unrecorded binary. Each repetition
 runs one null matrix and one delay matrix, reversing their order on even
 repetitions.

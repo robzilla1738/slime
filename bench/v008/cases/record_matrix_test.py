@@ -50,7 +50,7 @@ class MatrixTests(unittest.TestCase):
         self.assertNotIn("private payload", str(caught.exception))
 
     def test_control_timeout_identifies_arm_and_stage_without_retrying(self):
-        def fixture(directory, service, binary, record, clients, delay_ns, **load):
+        def fixture(directory, service, binary, record, clients, delay_ns, client="c", **load):
             if directory.name.startswith("pilot-"):
                 return dict(samples_ns=[100])
 
@@ -127,10 +127,10 @@ class MatrixTests(unittest.TestCase):
 class CalibrationTests(unittest.TestCase):
     def test_full_protocol(self):
         self.assertEqual(request_counts("w5"), (32, 1000))
-        self.assertEqual(request_counts("shop"), (100, 1000))
+        self.assertEqual(request_counts("shop"), (100, 5000))
         self.assertEqual(request_counts("w5", smoke=True), (32, 100))
         self.assertEqual(controls.pilot_delay([99, 103]), 21)
-        self.assertEqual(controls.PAIRS, 5)
+        self.assertEqual(controls.PAIRS, 15)
 
     def test_control_thresholds_count_complete_matrices(self):
         rows = [dict(run=run, control=control, service=s, clients=c, passed=control == "null")
@@ -172,6 +172,10 @@ class CalibrationTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(result["p99_limit"], 1.10)
         self.assertTrue(all(row["passed"] and not row["p99_100"] for row in result["rows"]))
+        summary15 = dict(verified_arms=9608, p99_110=score, inputs=dict(binary_sha256=hashes, pairs=15))
+        self.assertTrue(calibrated(matrix, summary15)["passed"])
+        with self.assertRaisesRegex(ValueError, "incomplete control evidence"):
+            calibrated(matrix, dict(summary15, verified_arms=9607))
         for bad in [dict(null_passes=18), dict(slowdown_failures=19)]:
             summary["p99_110"] = score | bad
             with self.assertRaisesRegex(ValueError, "calibration verdict"):
@@ -190,19 +194,43 @@ class CalibrationTests(unittest.TestCase):
             calibrated(matrix, dict(summary, verified_arms=3207))
         with self.assertRaisesRegex(ValueError, "calibration binaries"):
             calibrated(matrix, dict(summary, inputs=dict(binary_sha256=hashes | {"w5": "other"})))
+        bound_matrix = dict(
+            rows=matrix["rows"],
+            audits={s: dict(binary_sha256=dict(default=h), pairs=15, warmup=32 if s == "w5" else 100,
+                            measured=1000 if s == "w5" else 5000, client="c")
+                    for s, h in hashes.items()},
+        )
+        loads = dict(w5=dict(warmup=32, measured=1000), shop=dict(warmup=100, measured=5000))
+        good_ctrl = dict(verified_arms=9608, p99_110=score | dict(passed=True),
+                         inputs=dict(binary_sha256=hashes, pairs=15, loads=loads, client="c"))
+        self.assertTrue(calibrated(bound_matrix, good_ctrl)["passed"])
+        for bad_inputs, bad_arms, pattern in [
+            (dict(pairs=5), 3208, "calibration pairs"),
+            (dict(client="python"), 9608, "calibration client"),
+            (dict(loads=loads | dict(shop=dict(warmup=100, measured=1000))), 9608, "calibration loads"),
+        ]:
+            bad_ctrl = dict(good_ctrl, verified_arms=bad_arms, inputs=good_ctrl["inputs"] | bad_inputs)
+            with self.assertRaisesRegex(ValueError, pattern):
+                calibrated(bound_matrix, bad_ctrl)
 
     def test_injected_time_excludes_warmup_and_is_verified(self):
         def submit(_, index):
             return index
-        # No socket operations. A single worker and a fake monotonic clock
-        # let us account for every delay without a scheduling tolerance.
+        # Sub-millisecond delay uses the precise spin tail without sleeping.
         with patch("record_perf.perf_counter_ns",
-                   side_effect=[1, 2, 3, 103, 104, 105, 210, 211]), patch("record_perf.sleep") as sleep:
+                   side_effect=[1, 2, 3, 3, 103, 104, 105, 106, 106, 206, 211, 212]), patch("record_perf.sleep") as sleep:
             observed, data = drive(0, submit, clients=1, warmup=2, measured=2, delay_ns=100)
         self.assertEqual(observed, [0, 1, 2, 3])
-        self.assertEqual(data["samples_ns"], [101, 106])
-        self.assertEqual(data["delays_ns"], [100, 105])
-        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(data["samples_ns"], [102, 106])
+        self.assertEqual(data["delays_ns"], [101, 105])
+        sleep.assert_not_called()
+        # Delays above the spin threshold sleep down to the 150 us tail first.
+        with patch("record_perf.perf_counter_ns",
+                   side_effect=[1, 2, 3, 3, 500_003, 500_004, 500_005]), patch("record_perf.sleep") as sleep:
+            _, long_data = drive(0, submit, clients=1, warmup=0, measured=1, delay_ns=500_000)
+        sleep.assert_called_once()
+        self.assertAlmostEqual(sleep.call_args.args[0], 350_000 / 1e9)
+        self.assertEqual(long_data["delays_ns"], [500_001])
         with TemporaryDirectory() as temp, patch("record_perf_verify.check_receipts"):
             directory = Path(temp)
             plan = dict(service="w5", warmup=2, measured=2)
@@ -261,6 +289,30 @@ class CalibrationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     controls.calibrate(root, binaries, False)
                 path.write_bytes(original)
+
+
+class StatsTests(unittest.TestCase):
+    def test_t_critical_and_wilcoxon_indices(self):
+        from record_perf_stats import t_critical_95_1s, wilcoxon_lower_index
+        self.assertAlmostEqual(t_critical_95_1s(14), 1.7613101358, places=8)
+        self.assertAlmostEqual(t_critical_95_1s(30), 1.6972608866, places=8)
+        self.assertAlmostEqual(t_critical_95_1s(100), 1.6602343261, places=6)
+        self.assertEqual(wilcoxon_lower_index(5), 0)
+        self.assertEqual(wilcoxon_lower_index(15), 30)
+        self.assertEqual(wilcoxon_lower_index(20), 60)
+
+    def test_n15_preserves_legacy_n5_and_resists_single_outlier(self):
+        from record_perf_stats import paired_summary
+        # 14 clean pairs at ~1.00 + 1 outlier spike at 1.95x p99.
+        rows = [dict(default=dict(rps=100.0, p99_ns=100), record=dict(rps=100.0, p99_ns=100)) for _ in range(14)]
+        rows.insert(2, dict(default=dict(rps=100.0, p99_ns=100), record=dict(rps=100.0, p99_ns=195)))
+        summary = paired_summary(rows)
+        self.assertEqual(summary["method"], "hodges_lehmann_1s95")
+        self.assertEqual(summary["pairs"], 15)
+        self.assertTrue(summary["within_10_percent_p99_110"])
+        self.assertFalse(summary["paired_t"]["within_10_percent_p99_110"])
+        self.assertFalse(summary["legacy_n5"]["within_10_percent_p99_110"])
+        self.assertEqual(summary["legacy_n5"], paired_summary(rows[:5]))
 
 
 if __name__ == "__main__":

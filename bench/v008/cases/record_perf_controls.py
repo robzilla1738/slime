@@ -7,7 +7,9 @@ import platform
 import subprocess
 import sys
 
-from record_perf import LADDER, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial
+from record_perf import (
+    LADDER, LOAD_CLIENT_SRC, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial,
+)
 from record_perf_audit import require
 from record_perf_verify import arm_metrics, canonical, decode, digest, read, same, save
 
@@ -15,15 +17,21 @@ RUNS = 20
 CONTROLS = ("null", "delay")
 
 
-def inputs(binaries):
+def inputs(binaries, client="c"):
     hashes = {}
     for service in SOURCES:
         raw = binaries[service].read_bytes()
         require(b"SLIME_RECORD_OUT" not in raw, f"use a default {service} binary")
         hashes[service] = sha256(raw).hexdigest()
-    return dict(platform=platform.platform(), python=platform.python_version(),
+    meta = dict(platform=platform.platform(), python=platform.python_version(),
                 binary_sha256=hashes, runs=RUNS, pairs=PAIRS, ladder=list(LADDER),
                 loads={s: dict(zip(("warmup", "measured"), request_counts(s))) for s in SOURCES})
+    if client == "c":
+        meta["client"] = "c"
+        meta["load_client_sha256"] = digest(LOAD_CLIENT_SRC)
+    else:
+        meta["client"] = "python"
+    return meta
 
 
 def schedule():
@@ -45,8 +53,16 @@ def verdict(rows):
     summary = paired_summary(rows)
     speed = summary["record_over_default_rps"]
     tail = summary["record_over_default_p99"]
-    return dict(throughput=speed, p99=tail, p99_100=summary["within_10_percent"],
-                p99_110=summary["within_10_percent_p99_110"])
+    result = dict(throughput=speed, p99=tail, p99_100=summary["within_10_percent"],
+                  p99_110=summary["within_10_percent_p99_110"])
+    if "method" in summary:
+        result["method"] = summary["method"]
+        result["paired_t_p99_110"] = summary["paired_t"]["within_10_percent_p99_110"]
+        result["legacy_n5_p99_110"] = summary["legacy_n5"]["within_10_percent_p99_110"]
+        result["paired_t"] = summary["paired_t"]
+        result["hodges_lehmann"] = summary["hodges_lehmann"]
+        result["legacy_n5"] = summary["legacy_n5"]
+    return result
 
 
 def score(cells, key):
@@ -63,8 +79,8 @@ def score(cells, key):
                 passed=counts["null"] >= 19 and counts["delay"] == 0)
 
 
-def campaign(root, binaries, measure):
-    config = inputs(binaries)
+def campaign(root, binaries, measure, client="c"):
+    config = inputs(binaries, client=client)
     if measure:
         root.mkdir()
         save(root / "inputs.json", config)
@@ -80,9 +96,9 @@ def campaign(root, binaries, measure):
         if measure:
             same(digest(binaries[service]), config["binary_sha256"][service], "control binary")
             try:
-                data = trial(directory, service, binaries[service], False, clients=clients,
-                             delay_ns=delay_ns, **load)
-            except WorkerFailure as exc:
+                data = trial(directory, service, binaries[service], False, client=client,
+                             clients=clients, delay_ns=delay_ns, **load)
+            except (WorkerFailure, ValueError) as exc:
                 raise ValueError(f"arm={name} {exc}") from exc
         else:
             arm_metrics(directory, dict(service=service, **load), clients, False, delay_ns=delay_ns)
@@ -134,16 +150,20 @@ def campaign(root, binaries, measure):
                 print(prefix, f"1.00={cell['p99_100']} 1.10={cell['p99_110']}", file=sys.stderr, flush=True)
         if not measure:
             require(not log.read(), "unexpected control arms")
-    same(inputs(binaries), config, "inputs after controls")
-    return dict(inputs=config, delays_ns=delays, log_sha256=digest(root / "arms.jsonl"),
-                verified_arms=len(samples_seen) if not measure else None,
-                cells=cells, p99_100=score(cells, "p99_100"), p99_110=score(cells, "p99_110"))
+    same(inputs(binaries, client=client), config, "inputs after controls")
+    out = dict(inputs=config, delays_ns=delays, log_sha256=digest(root / "arms.jsonl"),
+               verified_arms=len(samples_seen) if not measure else None,
+               cells=cells, p99_100=score(cells, "p99_100"), p99_110=score(cells, "p99_110"))
+    if cells and "paired_t_p99_110" in cells[0]:
+        out["paired_t_p99_110"] = score(cells, "paired_t_p99_110")
+        out["legacy_n5_p99_110"] = score(cells, "legacy_n5_p99_110")
+    return out
 
 
-def calibrate(root, binaries, measure):
+def calibrate(root, binaries, measure, client="c"):
     if measure:
-        campaign(root, binaries, True)
-    summary = campaign(root, binaries, False)
+        campaign(root, binaries, True, client=client)
+    summary = campaign(root, binaries, False, client=client)
     if measure:
         save(root / "controls.json", summary)
     else:
@@ -155,12 +175,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["run", "verify"])
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--client", choices=("c", "python"), default="c")
     for service in SOURCES:
         parser.add_argument(f"--{service}", required=True, type=Path, help="unrecorded native executable")
     args = parser.parse_args()
     binaries = {s: getattr(args, s).resolve() for s in SOURCES}
     root = args.directory.resolve()
-    summary = calibrate(root, binaries, args.action == "run")
+    summary = calibrate(root, binaries, args.action == "run", client=args.client)
     print(json.dumps(summary, allow_nan=False))
     return 0 if summary["p99_110"]["passed"] else 1
 
