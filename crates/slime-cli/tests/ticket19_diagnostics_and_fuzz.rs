@@ -115,7 +115,7 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
 
     // 6. Reserved words used as struct fields give one error each and `slime fix` leaves file intact.
     let d6 = pkg("reserved_fields");
-    let src6 = "struct Line { take: i32, test: i32 }\nfn main() -> i32 { 0 }\n";
+    let src6 = "struct Line { fn: i32, let: i32 }\nfn main() -> i32 { 0 }\n";
     fs::write(d6.join("src/main.slime"), src6).unwrap();
     let o6 = Command::new(slime_bin()).current_dir(&d6).args(["check", "."]).output().unwrap();
     let e6 = String::from_utf8_lossy(&o6.stderr);
