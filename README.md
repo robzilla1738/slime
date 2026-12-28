@@ -61,7 +61,7 @@ For 0.0.8, [build the development branch](#try-slime-from-source) and check the 
 
 ## Try Slime from source
 
-Use Rust 1.98 or newer with Cargo and a native linker. Our [build setup](tools/dist/README.md#prerequisites) uses Rust 1.100.1, LLVM 23 with Clang and LLD, Node 24.2+ and Python 3.12.
+Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. Our [build setup](tools/dist/README.md#prerequisites) uses Rust 1.100.1, LLVM 23 with Clang and LLD (used for WebAssembly `wasm-ld`, parallel `--codegen-units` via `llvm-split`, and deterministic cross-OS release builds), Node 24.2+ and Python 3.12.
 
 ```sh
 git clone --branch codex/v0.0.8 https://github.com/robzilla1738/slime.git
@@ -72,7 +72,7 @@ target/release/slime test examples/01_hello_math.slime
 target/release/slime test examples/07_cpu_gpu.slime
 ```
 
-Expect `slime 0.0.8`, three passing math tests and one passing particle test. These tests run on the CPU. To generate the web artifacts, put Clang and LLD 23 on your PATH and run the following command.
+Expect `slime 0.0.8`, three passing math tests and one passing particle test. These tests run on the CPU. To generate the web artifacts, put Clang and `wasm-ld` (LLD 23) on your PATH and run the following command.
 
 ```sh
 target/release/slime build examples/07_cpu_gpu.slime --lib --target web --release --emit-compute --out target/particles

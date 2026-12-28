@@ -13,10 +13,13 @@ host. Neither script publishes a release.
 ## Prerequisites
 
 - Use Rust and Cargo suitable for the checkout (`slime-cli` declares Rust
-  1.98 or newer) and LLVM/Clang 23 with LLD 23. Put `clang`, `clang++` and
-  `wasm-ld` on `PATH`. Have Bash, Git, tar/gzip, a SHA-256 utility, `ar`
-  and `strip`. Use Node 24 for the checks and Python 3 for kit packaging
-  and smoke tests.
+  1.98 or newer). For native macOS executables and Metal shaders, Apple Clang
+  (for example Xcode Clang 21) and the system tools suffice. LLVM/Clang 23 with
+  LLD 23 (`clang`, `clang++`, `wasm-ld`, `llvm-split`) are used for
+  WebAssembly builds (`wasm-ld`), parallel native `--codegen-units`
+  (`llvm-split`), and deterministic cross-OS release builds. Have Bash, Git,
+  tar/gzip, a SHA-256 utility, `ar` and `strip`. Use Node 24 for the checks
+  and Python 3 for kit packaging and smoke tests.
 - On Debian or Ubuntu Linux, provide `build-essential` and `binutils` for
   the native tools and libc/C++ headers. The LLVM packages used by CI are
   `llvm-23`, `clang-23`, `lld-23` and `libclang-rt-23-dev`. Put
@@ -30,11 +33,13 @@ host. Neither script publishes a release.
   encoder built with `cc -std=c11` and `-ldeflate` (round-trip verified
   before extraction). Both platforms group identical files in the tar stream
   for compression and keep independent copies with their own manifest entries.
-- On macOS, install the Xcode Command Line Tools for the SDK, system
-  linker, `strip` and `codesign`. Put LLVM 23 and LLD 23 before the
-  Xcode tools on `PATH`. CI installs Homebrew `llvm@23` and `lld`
-  and checks both major versions. The Mac kit uses Python gzip and ad hoc
-  signing (no `libdeflate` required).
+- On macOS, install the Xcode Command Line Tools for the SDK, Apple Clang
+  (sufficient for native macOS builds and Metal shaders), system linker,
+  `strip` and `codesign`. For WebAssembly (`wasm-ld`), parallel
+  `--codegen-units` (`llvm-split`), or matching CI's deterministic release
+  builds, install Homebrew `llvm@23` and `lld` and put them before the Xcode
+  tools on `PATH` (CI checks both major versions). The Mac kit uses Python
+  gzip and ad hoc signing (no `libdeflate` required).
 
 ## Build and check
 
