@@ -417,6 +417,136 @@ fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     format!("{}{suffix}", &text[..cut])
 }
 
+fn build_builtin_report(
+    query: &str,
+    hits: &[&'static slime_diagnostics::builtins::BuiltinEntry],
+    token_budget: usize,
+) -> ContextReport {
+    use slime_diagnostics::builtins::{cap_grant_hint, close_relatives, BuiltinKind};
+    use slime_lsp::json::{obj, JsonValue as Json};
+
+    let q = query.trim();
+    let mut targets_set = BTreeSet::new();
+    let mut caps_set = BTreeSet::new();
+    for e in hits {
+        for t in e.targets {
+            targets_set.insert(*t);
+        }
+        if !e.cap.is_empty() {
+            caps_set.insert(e.cap);
+        }
+    }
+    let targets: Vec<String> = targets_set.into_iter().map(str::to_owned).collect();
+    let caps: Vec<String> = caps_set.into_iter().map(str::to_owned).collect();
+    let grant = if caps.is_empty() {
+        "none".to_owned()
+    } else {
+        caps.iter()
+            .map(|c| {
+                let g = cap_grant_hint(c);
+                if g == "none" {
+                    format!("uses {{ {c} }}")
+                } else {
+                    format!("uses {{ {c} }} ({g})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let is_type_summary = !q.contains('.') && hits.len() > 4 && hits.iter().all(|e| e.receiver == q);
+    let sig_lines: Vec<String> = if is_type_summary {
+        let names = hits
+            .iter()
+            .map(|e| e.method)
+            .collect::<Vec<_>>()
+            .join(", ");
+        vec![format!("{q}: {names}")]
+    } else {
+        hits.iter().take(6).map(|e| e.signature.to_owned()).collect()
+    };
+
+    let example_entry = hits
+        .iter()
+        .find(|e| !e.example.is_empty() && !e.example.contains("if false"))
+        .or_else(|| hits.iter().find(|e| !e.example.is_empty()))
+        .copied();
+    let raw_example = example_entry.map_or("", |e| e.example);
+    let example = if raw_example.len() > 220 {
+        truncate_to_tokens(raw_example, 60)
+    } else {
+        raw_example.to_owned()
+    };
+    let doc = if hits.len() == 1 { hits[0].doc } else { "" };
+    let relatives = close_relatives(q, hits, 5);
+    let cap_note = format!("targets: {} | grant: {grant}", targets.join(", "));
+    let mut def = sig_lines.join("\n");
+    if !doc.is_empty() {
+        def.push('\n');
+        def.push_str(doc);
+    }
+    def.push('\n');
+    def.push_str(&cap_note);
+    if !relatives.is_empty() {
+        def.push_str("\nrelated: ");
+        def.push_str(&relatives.join(", "));
+    }
+    let truncated = estimate_tokens(&def) + estimate_tokens(&example) > token_budget.min(280);
+    let kept_example = if truncated && example.len() > 80 {
+        truncate_to_tokens(&example, 30)
+    } else {
+        example
+    };
+    let est = estimate_tokens(&def) + estimate_tokens(&kept_example);
+    let kind_label = if is_type_summary {
+        "type"
+    } else if hits.len() == 1 {
+        hits[0].kind.as_str()
+    } else {
+        "method"
+    };
+    let api = obj([
+        ("kind", Json::String("builtin".to_owned())),
+        ("entry_kind", Json::String(kind_label.to_owned())),
+        ("query", Json::String(q.to_owned())),
+        (
+            "signatures",
+            Json::Array(sig_lines.into_iter().map(Json::String).collect()),
+        ),
+        ("example", Json::String(kept_example.clone())),
+        (
+            "targets",
+            Json::Array(targets.into_iter().map(Json::String).collect()),
+        ),
+        (
+            "capabilities",
+            Json::Array(caps.into_iter().map(Json::String).collect()),
+        ),
+        ("grant", Json::String(grant)),
+        (
+            "relatives",
+            Json::Array(relatives.into_iter().map(Json::String).collect()),
+        ),
+    ]);
+    let _ = BuiltinKind::Method;
+    ContextReport {
+        target: q.to_owned(),
+        file: "contracts/v007_ops.toml".to_owned(),
+        line: 0,
+        token_budget,
+        estimated_tokens: est,
+        truncated,
+        definition: def,
+        diagnostics: Vec::new(),
+        diagnostic_sites: Vec::new(),
+        referenced_types: Vec::new(),
+        callers: Vec::new(),
+        callees: Vec::new(),
+        snippet: kept_example,
+        api: Some(api),
+    }
+}
+
 /// Gathers a deterministic, token-budgeted context slice for `symbol` or `file:line`.
 pub(crate) fn gather_context(
     target: &str,
@@ -425,6 +555,15 @@ pub(crate) fn gather_context(
     compile_target: Option<TargetKind>,
 ) -> Result<ContextReport, String> {
     let file_line = parse_file_line(target);
+    let q = target.trim();
+    let builtin_hits = if file_line.is_none() {
+        slime_diagnostics::builtins::query_builtins(q)
+    } else {
+        Vec::new()
+    };
+    if !builtin_hits.is_empty() && (q.starts_with('.') || path_opt.is_none()) {
+        return Ok(build_builtin_report(q, &builtin_hits, token_budget));
+    }
     let load_path = if let Some(p) = path_opt {
         p.to_owned()
     } else if let Some((file, _)) = file_line {
@@ -442,14 +581,33 @@ pub(crate) fn gather_context(
         ".".to_owned()
     };
 
-    let (db, fids) = load_into_db(&load_path, compile_target)?;
+    let (db, fids) = match load_into_db(&load_path, compile_target) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            if !builtin_hits.is_empty() {
+                return Ok(build_builtin_report(q, &builtin_hits, token_budget));
+            }
+            return Err(err);
+        }
+    };
     let items = collect_items(&db, &fids);
     if items.is_empty() {
+        if !builtin_hits.is_empty() {
+            return Ok(build_builtin_report(q, &builtin_hits, token_budget));
+        }
         return Err(format!("no Slime declarations found under `{load_path}`"));
     }
 
     let chosen = if compile_target.is_some() {
-        facts::choose(&items, &db, target.trim(), file_line, &load_path)?
+        match facts::choose(&items, &db, q, file_line, &load_path) {
+            Ok(it) => it,
+            Err(err) => {
+                if !builtin_hits.is_empty() {
+                    return Ok(build_builtin_report(q, &builtin_hits, token_budget));
+                }
+                return Err(err);
+            }
+        }
     } else if let Some((req_file, line)) = file_line {
         let req_canon = PathBuf::from(req_file)
             .canonicalize()
@@ -467,16 +625,26 @@ pub(crate) fn gather_context(
             .min_by_key(|it| it.byte_end - it.byte_start)
             .ok_or_else(|| format!("no declaration encloses `{req_file}:{line}`"))?
     } else {
-        let q = target.trim();
-        items
+        match items
             .iter()
             .find(|it| it.key == q || it.name == q)
-            .or_else(|| {
-                items
-                    .iter()
-                    .find(|it| it.name.rsplit('.').next() == Some(q))
-            })
-            .ok_or_else(|| format!("symbol `{q}` not found under `{load_path}`"))?
+            .or_else(|| items.iter().find(|it| it.name.rsplit('.').next() == Some(q)))
+        {
+            Some(it) => it,
+            None if !builtin_hits.is_empty() => {
+                return Ok(build_builtin_report(q, &builtin_hits, token_budget));
+            }
+            None => {
+                let rel = slime_diagnostics::builtins::close_relatives(q, &[], 5);
+                if rel.is_empty() {
+                    return Err(format!("symbol `{q}` not found under `{load_path}`"));
+                }
+                return Err(format!(
+                    "symbol `{q}` not found under `{load_path}` (closest built-ins: {})",
+                    rel.join(", ")
+                ));
+            }
+        }
     };
 
     let by_key: BTreeMap<&str, &ItemSlice> = items.iter().filter(|it| compile_target.is_none() || it.file == chosen.file).map(|it| (it.key.as_str(), it)).collect();
@@ -682,7 +850,9 @@ pub(crate) fn render_human(r: &ContextReport) -> String {
         r.definition
     );
     if let Some(api) = &r.api {
-        out.push_str(&facts::render(api));
+        if api.get("kind").and_then(slime_lsp::json::JsonValue::as_str) != Some("builtin") {
+            out.push_str(&facts::render(api));
+        }
     }
     if !r.diagnostics.is_empty() {
         out.push_str("\nDiagnostics:\n");
