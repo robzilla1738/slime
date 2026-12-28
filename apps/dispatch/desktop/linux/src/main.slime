@@ -283,16 +283,17 @@ pub fn run_self_test() -> bool {
     true
 }
 
-fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
+fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
     let mut win = match Desktop.open("Dispatch", 960u32, 620u32) {
         Ok(w) => w,
-        Err(_) => {
+        Err(e) => {
             println("ERROR: Desktop permission denied (set SLIME_GRANT_DESKTOP=1 or SLIME_DESKTOP_HEADLESS=1)")
-            return 1
+            return Err(e)
         },
     }
     let mut v = DispatchViewer.new()
     let mut frame = UiFrame.new(UiTheme.light())
+    frame.native_menu_bar = win.event_u32(13u32) != 0u32
     let mut width = 960.0
     let mut height = 620.0
     win.menu_begin()
@@ -380,10 +381,10 @@ fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
 
     let _ = win.text_input_stop()
     let _ = win.close()
-    0
+    Ok(())
 }
 
-pub fn main() -> i32 uses { Desktop, Process, Stdio } {
+pub fn main() -> Result<(), IoError> uses { Desktop, Process, Stdio } {
     let argc = Process.arg_count()
     let mut self_test = false
     let mut window_test = false
@@ -397,15 +398,14 @@ pub fn main() -> i32 uses { Desktop, Process, Stdio } {
     if self_test || window_test {
         if !run_self_test() {
             println("FAIL dispatch pure-Slime self-test")
-            return 1
+            return Err(IoError.Other)
         }
         println("PASS dispatch pure-Slime duplicate rejection, 100,003-point JSON, Unicode filter, export roundtrip, and named controls")
         if window_test {
-            let rc = run_window(true)
-            if rc != 0 { return rc }
+            run_window(true)?
             println("PASS dispatch desktop window draw/a11y/menu/close")
         }
-        return 0
+        return Ok(())
     }
     run_window(false)
 }

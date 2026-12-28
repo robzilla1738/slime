@@ -287,6 +287,7 @@ uint32_t slime_cap_desktop_event_u32(uint64_t win, uint32_t field) {
             case 10u: val = (uint32_t)e->sel_len; break;
             case 11u: val = (uint32_t)(e->node_id & 0xFFFFFFFFu); break;
             case 12u: val = (uint32_t)(e->node_id >> 32); break;
+            case 13u: val = (slime_desktop_backend_kind(cap_desktop()) == SLIME_DESKTOP_BACKEND_SDL_COCOA) ? 1u : 0u; break;
             default: val = 0u; break;
         }
     }

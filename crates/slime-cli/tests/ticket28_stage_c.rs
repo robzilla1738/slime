@@ -127,9 +127,11 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
             .expect("run denied");
         let denied_out = String::from_utf8_lossy(&denied.stdout);
         assert!(
-            denied_out.contains("Desktop permission denied"),
-            "expected default-deny for {}, got:\n{denied_out}",
-            bin.display()
+            !denied.status.success() && denied_out.contains("Desktop permission denied"),
+            "expected non-zero default-deny for {}, got status={} stdout:\n{denied_out}\nstderr:\n{}",
+            bin.display(),
+            denied.status,
+            String::from_utf8_lossy(&denied.stderr)
         );
 
         let bad_replay = Command::new(&bin)
@@ -141,9 +143,11 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
             .expect("run bad replay");
         let bad_replay_out = String::from_utf8_lossy(&bad_replay.stdout);
         assert!(
-            bad_replay_out.contains("Desktop permission denied"),
-            "expected fail-closed replay denial for {}, got:\n{bad_replay_out}",
-            bin.display()
+            !bad_replay.status.success() && bad_replay_out.contains("Desktop permission denied"),
+            "expected non-zero fail-closed replay denial for {}, got status={} stdout:\n{bad_replay_out}\nstderr:\n{}",
+            bin.display(),
+            bad_replay.status,
+            String::from_utf8_lossy(&bad_replay.stderr)
         );
 
         let headless = Command::new(&bin)
