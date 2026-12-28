@@ -10,11 +10,13 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int s_argc = 0;
 static char **s_argv = NULL;
@@ -113,13 +115,32 @@ uint32_t slime_cap_process_stdin_readline(uint8_t **out_ptr, uint64_t *out_len) 
     return 0u;
 }
 
+uint32_t slime_cap_process_current_dir(uint8_t **out_ptr, uint64_t *out_len) {
+    if (out_ptr) *out_ptr = NULL;
+    if (out_len) *out_len = 0u;
+    size_t cap = 256u;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) return 1u;
+        if (getcwd(buf, cap)) {
+            size_t len = strlen(buf);
+            if (out_ptr) *out_ptr = (uint8_t *)buf;
+            else free(buf);
+            if (out_len) *out_len = (uint64_t)len;
+            return 0u;
+        }
+        int err = errno;
+        free(buf);
+        if (err != ERANGE || cap >= (1u << 20)) return 1u;
+        cap *= 2u;
+    }
+}
+
 void slime_cap_process_free_buf(uint8_t *buf) {
     free(buf);
 }
 
 #ifdef SLIME_BINARY_STDIO
-#include <errno.h>
-#include <unistd.h>
 
 /* Read once. Waiting for a full buffer would deadlock request/response pipes. */
 uint32_t slime_cap_process_read_bytes(uint64_t limit, uint8_t **data, uint64_t *len) {

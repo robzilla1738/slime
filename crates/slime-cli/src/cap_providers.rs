@@ -1089,6 +1089,15 @@ fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
                 Err(_) => opt_none(),
             })
         }
+        "current_dir" => Ok(
+            match std::env::current_dir()
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+            {
+                Some(dir) => opt_some_bytes(dir.as_bytes()),
+                None => opt_none(),
+            },
+        ),
         // SIGINT/SIGTERM atomic shutdown flag is implemented in the native C11 runtime
         // (`slime_cap_process.c`); `slime-cli` enforces `#![forbid(unsafe_code)]`, so VM/JIT
         // host runs always observe `shutdown_requested() == false`.
@@ -1127,6 +1136,7 @@ fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[
                 None => opt_none(),
             })
         }
+        "current_dir" => Ok(opt_none()),
         // SIGINT/SIGTERM atomic shutdown flag is implemented in the native C11 runtime
         // (`slime_cap_process.c`); `slime-cli` enforces `#![forbid(unsafe_code)]`, so VM/JIT
         // host runs always observe `shutdown_requested() == false`.
