@@ -1861,10 +1861,32 @@ impl<'a> LowerCtx<'a> {
 
                     self.self_type_stack.pop();
                     self.type_param_scopes.pop();
+                    let trait_args = imp
+                        .trait_ref
+                        .as_ref()
+                        .and_then(|tr| match &tr.kind {
+                            TypeKind::Path(p) => p.segments.first().map(|s| {
+                                s.generics
+                                    .iter()
+                                    .map(|ga| match ga {
+                                        GenericArg::Type(t) => self.lower_type(t),
+                                        GenericArg::Const(e) => HirType {
+                                            id: self.alloc_hir_id(),
+                                            attrs: Default::default(),
+                                            kind: HirTypeKind::Error,
+                                            span: e.span,
+                                        },
+                                    })
+                                    .collect()
+                            }),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
                     let impl_idx = self.impls.len();
                     self.impls.push(HirImpl {
                         generics: impl_generics,
                         trait_id,
+                        trait_args,
                         target,
                         target_def,
                         methods: mids,

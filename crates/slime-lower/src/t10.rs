@@ -940,15 +940,61 @@ impl<'a> MirLowerCtx<'a> {
                 Some(self.read_place_op(&bc.func, Place::local(dst)))
             }
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::BoxDyn(_)) && args.len() == 1 => {
-                let Some(Ty::BoxDyn(trait_id)) = self
+                let call_ty = self
                     .check
                     .expr_types
                     .get(&call_hir_id)
-                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-                else {
+                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                if let Some(Ty::Box(elem_chk)) = call_ty {
+                    let elem = self.lower_checked_ty(&elem_chk);
+                    let (etid, tid) = self.buffer_for_elem(elem);
+                    let tmp = bc.new_temp(Type::Table(etid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::TableNew {
+                            table_id: tid,
+                            capacity: Operand::Const(ConstValue::U32(1)),
+                        },
+                        span,
+                    });
+                    let val = self.lower_expr(bc, &args[0].value);
+                    mark_moved_expr(bc, &args[0].value);
+                    let _ = bc.value(
+                        Type::Handle(tid),
+                        Rvalue::TableInsert {
+                            table: Place::local(tmp),
+                            value: val,
+                        },
+                        span,
+                    );
+                    return Some(Operand::Move(Place::local(tmp)));
+                }
+                let Some(Ty::BoxDyn(trait_id)) = call_ty else {
                     return Some(Operand::Const(ConstValue::Unit));
                 };
                 Some(self.lower_dyn_coerce(bc, &args[0].value, trait_id, true, span))
+            }
+            (Ty::Box(inner_chk), "get") if args.is_empty() => {
+                let mutable = false;
+                let box_place = self.materialize_place(bc, base, mutable, span);
+                let view = self.buffer_view(bc, box_place, mutable, span);
+                let idx0 = bc.new_temp(Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx0),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    span,
+                });
+                let elem_place = Place::local(view).index(idx0);
+                let inner_ty = self.lower_checked_ty(inner_chk);
+                if self.module.is_type_copy(&inner_ty) {
+                    Some(self.read_place_op(&bc.func, elem_place))
+                } else {
+                    let ref_ty = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(inner_ty),
+                    };
+                    Some(bc.value(ref_ty, Rvalue::Borrow { mutable: false, place: elem_place }, span))
+                }
             }
             (Ty::Shared(inner_chk), "clone" | "get" | "ref_count") if args.is_empty() => {
                 let inner_ty = self.lower_checked_ty(inner_chk);

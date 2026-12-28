@@ -86,6 +86,12 @@ pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
                             elem: Box::new(elem),
                             fields,
                         }
+                    } else if *b == BuiltinSym::Box && lowered_args.len() == 1 {
+                        match &lowered_args[0] {
+                            Ty::DynTrait(tid) => Ty::BoxDyn(*tid),
+                            Ty::Named(id, _) if hir.traits.contains_key(id) => Ty::BoxDyn(*id),
+                            other => Ty::Box(Box::new(other.clone())),
+                        }
                     } else if let Some(ty) = Ty::from_builtin(*b, lowered_args) {
                         ty
                     } else if let Some(cap) = b.capability_name() {
@@ -191,6 +197,7 @@ fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) -> Ty {
         ),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Shared(v) => Ty::Shared(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Box(v) => Ty::Box(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Ptr(v) => Ty::Ptr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::MutPtr(v) => Ty::MutPtr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Secret(v) => Ty::Secret(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
@@ -299,6 +306,8 @@ pub struct CheckResult {
     pub gpu_dispatches: Vec<crate::gpu_exclusivity::GpuDispatchSchedule>,
     /// String literals visibly coerced into owned `String` values at typed sites.
     pub coerced_string_literals: Option<Box<HashSet<HirId>>>,
+    /// Array literals coerced into owned `Vec<T>` values at typed sites.
+    pub coerced_vec_literals: Option<Box<HashSet<HirId>>>,
     /// `From::from` impl `DefId` resolved for automatic error conversion on `?`, keyed by `Try` expr ID.
     pub try_from_impls: Option<Box<HashMap<HirId, DefId>>>,
 }
@@ -307,6 +316,13 @@ impl CheckResult {
     /// Returns `true` if `id` is a string literal visibly coerced into an owned `String`.
     pub fn is_coerced_string_literal(&self, id: HirId) -> bool {
         self.coerced_string_literals
+            .as_deref()
+            .is_some_and(|set| set.contains(&id))
+    }
+
+    /// Returns `true` if `id` is an array literal coerced into an owned `Vec<T>`.
+    pub fn is_coerced_vec_literal(&self, id: HirId) -> bool {
+        self.coerced_vec_literals
             .as_deref()
             .is_some_and(|set| set.contains(&id))
     }
@@ -963,6 +979,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::MapEntry(key, value) => Ty::MapEntry(map(key)?, map(value)?),
         Ty::Owned(inner) => Ty::Owned(map(inner)?),
         Ty::Shared(inner) => Ty::Shared(map(inner)?),
+        Ty::Box(inner) => Ty::Box(map(inner)?),
         Ty::Ptr(inner) => Ty::Ptr(map(inner)?),
         Ty::MutPtr(inner) => Ty::MutPtr(map(inner)?),
         Ty::Secret(inner) => Ty::Secret(map(inner)?),
@@ -1290,6 +1307,8 @@ struct Checker<'a> {
     saw_gpu_dispatch: bool,
     /// String literals visibly coerced to owned `String`.
     coerced_string_literals: HashSet<HirId>,
+    /// Array literals coerced to owned `Vec<T>`.
+    coerced_vec_literals: HashSet<HirId>,
     /// Active `comptime for` descriptor bindings in lexical scope.
     comptime_env: HashMap<LocalId, Ty>,
     reflected_types: HashMap<LocalId, Ty>,
@@ -1362,6 +1381,7 @@ impl<'a> Checker<'a> {
             module_has_linear,
             saw_gpu_dispatch: false,
             coerced_string_literals: HashSet::new(),
+            coerced_vec_literals: HashSet::new(),
             comptime_env: HashMap::new(),
             reflected_types: HashMap::new(),
         }
@@ -1414,6 +1434,8 @@ impl<'a> Checker<'a> {
             gpu_dispatches,
             coerced_string_literals: (!self.coerced_string_literals.is_empty())
                 .then(|| Box::new(self.coerced_string_literals)),
+            coerced_vec_literals: (!self.coerced_vec_literals.is_empty())
+                .then(|| Box::new(self.coerced_vec_literals)),
             try_from_impls: (!self.try_from_impls.is_empty())
                 .then(|| Box::new(self.try_from_impls)),
         }
@@ -1534,19 +1556,31 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------------------
 
     fn validate_type_contracts(&mut self) {
-        // Check conflicting `impl Trait for Type` blocks (`E0316`).
-        let mut impl_pairs: Vec<_> = self.hir.trait_impls_by_pair.iter().collect();
-        impl_pairs.sort_by_key(|((t, tr), _)| (t.0, tr.0));
-        for ((target_def, trait_id), spans) in impl_pairs {
+        // Check conflicting `impl Trait for Type` blocks (`E0316`),
+        // distinguishing distinct trait type arguments (e.g. `From<ErrA>` vs `From<ErrB>`).
+        let mut impl_groups: HashMap<(DefId, DefId, Vec<String>), Vec<Span>> = HashMap::new();
+        for imp in &self.hir.impls {
+            if let (Some(tdef), Some(tid)) = (imp.target_def, imp.trait_id) {
+                let arg_keys: Vec<String> = imp
+                    .trait_args
+                    .iter()
+                    .map(|a| self.lower_hir_type(a).display(self.hir))
+                    .collect();
+                impl_groups.entry((tdef, tid, arg_keys)).or_default().push(imp.span);
+            }
+        }
+        let mut impl_pairs: Vec<_> = impl_groups.into_iter().collect();
+        impl_pairs.sort_by_key(|((t, tr, _), _)| (t.0, tr.0));
+        for ((target_def, trait_id, _), spans) in impl_pairs {
             if spans.len() > 1 {
                 let target_name = self
                     .hir
-                    .def(*target_def)
+                    .def(target_def)
                     .map(|d| d.name.as_str())
                     .unwrap_or("?");
                 let trait_name = self
                     .hir
-                    .def(*trait_id)
+                    .def(trait_id)
                     .map(|d| d.name.as_str())
                     .unwrap_or("?");
                 let first_span = spans[0];
@@ -1785,7 +1819,7 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::Box(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
@@ -1859,7 +1893,7 @@ impl<'a> Checker<'a> {
                 path.to_owned(),
                 format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
             )),
-            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Secret(elem) | Ty::Chan(elem) | Ty::Lock(elem) | Ty::Iter(elem) => {
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Box(elem) | Ty::Secret(elem) | Ty::Chan(elem) | Ty::Lock(elem) | Ty::Iter(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
             Ty::Map(k, v) | Ty::MapEntry(k, v) | Ty::Result(k, v) => self
@@ -2878,6 +2912,7 @@ impl<'a> Checker<'a> {
                 Ty::Tuple(tys)
             }
             HirExprKind::Array(elems) => {
+                let wants_vec = expected.is_some_and(|e| matches!(self.tctx.resolve(e), Ty::VecList(_)));
                 let exp_elem = expected.and_then(|e| match self.tctx.resolve(e) {
                     Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) => Some(*t),
                     _ => None,
@@ -2890,7 +2925,12 @@ impl<'a> Checker<'a> {
                         self.type_mismatch(e.span, &elem_ty, &et);
                     }
                 }
-                Ty::Array(Box::new(elem_ty), Some(ConstLen::Value(elems.len())))
+                if wants_vec {
+                    self.coerced_vec_literals.insert(expr.id);
+                    Ty::VecList(Box::new(elem_ty))
+                } else {
+                    Ty::Array(Box::new(elem_ty), Some(ConstLen::Value(elems.len())))
+                }
             }
             HirExprKind::ArrayRepeat {
                 value,
@@ -3184,6 +3224,15 @@ impl<'a> Checker<'a> {
                             .with_code("E0309").with_primary(expr.span,"incorrect type argument count"));
                     }
                     return Ty::TypeRef(Box::new(Ty::from_builtin(*sym, lowered).unwrap_or(Ty::Error)));
+                }
+                if let HirExprKind::Path {
+                    res: Resolution::Def(def_id),
+                    ..
+                } = &inner.kind
+                {
+                    if self.hir.structs.contains_key(def_id) || self.hir.enums.contains_key(def_id) {
+                        return Ty::TypeRef(Box::new(Ty::Named(*def_id, lowered)));
+                    }
                 }
                 self.check_expr(inner, None)
             }
@@ -4683,8 +4732,17 @@ impl<'a> Checker<'a> {
         if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
             self.mark_moved_if_non_copy(&arg.value, &got);
         }
-        if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
+        let box_auto_deref = pmode != ParamMode::Take
+            && matches!(self.tctx.resolve(&got), Ty::Box(_))
+            && !matches!(self.tctx.resolve(pty), Ty::Box(_));
+        if !box_auto_deref && !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
             self.type_mismatch(arg.span, pty, &got);
+        } else if box_auto_deref {
+            if let Ty::Box(inner) = self.tctx.resolve(&got) {
+                if !self.tctx.unify_coerce(&inner, pty) {
+                    self.type_mismatch(arg.span, pty, &got);
+                }
+            }
         }
     }
 
@@ -5234,6 +5292,14 @@ impl<'a> Checker<'a> {
         {
             return Ty::Int(IntTy::U64);
         }
+        if let Ty::Box(ref inner) = resolved {
+            if method == "get" && args.is_empty() {
+                if inner.is_copy(self.hir) {
+                    return inner.as_ref().clone();
+                }
+                return Ty::View(inner.clone());
+            }
+        }
         if let Ty::Shared(ref inner) = resolved {
             match method {
                 "clone" if args.is_empty() => {
@@ -5459,13 +5525,16 @@ impl<'a> Checker<'a> {
                     let target_tid = if raw_tid == BOX_CONSTRUCTOR {
                         match expected.map(|e| self.tctx.resolve(e)) {
                             Some(Ty::BoxDyn(tid)) => tid,
+                            Some(Ty::Box(exp_inner)) => {
+                                if !self.tctx.unify_coerce(&resolved_v, &exp_inner) {
+                                    self.type_mismatch(args[0].span, &exp_inner, &resolved_v);
+                                }
+                                self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
+                                return Ty::Box(Box::new(self.tctx.zonk(&exp_inner, true)));
+                            }
                             _ => {
-                                self.diagnostics.push(
-                                    Diagnostic::error("`Box.new` requires a target type `Box<dyn Trait>`")
-                                        .with_code("E0301")
-                                        .with_primary(call_span, "add a type annotation `let b: Box<dyn Trait> = Box.new(...)`"),
-                                );
-                                return Ty::Error;
+                                self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
+                                return Ty::Box(Box::new(resolved_v));
                             }
                         }
                     } else {
@@ -5584,7 +5653,7 @@ impl<'a> Checker<'a> {
                     }
                     return Ty::Error;
                 }
-                (Ty::Named(def_id, _), m) => {
+                (Ty::Named(def_id, explicit_args), m) => {
                     if m == "check" {
                         for a in args {
                             let _ = self.check_expr(&a.value, None);
@@ -5629,9 +5698,10 @@ impl<'a> Checker<'a> {
                             self.require_callee_caps(mid, &sig.needs, call_span);
                             let g_vars: Vec<Ty> = (0..sig.num_generics)
                                 .map(|i| {
-                                    type_args
+                                    explicit_args
                                         .get(i)
-                                        .map(|t| self.lower_hir_type(t))
+                                        .cloned()
+                                        .or_else(|| type_args.get(i).map(|t| self.lower_hir_type(t)))
                                         .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
                                 })
                                 .collect();
@@ -9829,7 +9899,7 @@ fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
 fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
-        Ty::Owned(_) | Ty::Shared(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::Box(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(s) = hir.structs.get(id) {
@@ -9871,6 +9941,7 @@ fn ty_may_contain_fn(ty: &Ty) -> bool {
         | Ty::Columns(t)
         | Ty::Set(t)
         | Ty::Owned(t)
+        | Ty::Box(t)
         | Ty::TypeRef(t) => ty_may_contain_fn(t),
         Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => ty_may_contain_fn(a) || ty_may_contain_fn(b),
         _ => false,

@@ -1044,6 +1044,8 @@ pub struct HirImpl {
     pub generics: Vec<HirGenericParam>,
     /// Optional implemented trait `DefId`.
     pub trait_id: Option<DefId>,
+    /// Type arguments on the implemented trait (e.g. `ErrA` in `impl From<ErrA> for AppErr`).
+    pub trait_args: Vec<HirType>,
     /// Target type.
     pub target: HirType,
     /// Target nominal `DefId` if resolved.

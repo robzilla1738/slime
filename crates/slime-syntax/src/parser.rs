@@ -223,12 +223,75 @@ impl<'a> Parser<'a> {
         None
     }
 
+    fn contextual_ident_name(kind: &TokenKind) -> Option<&str> {
+        match kind {
+            TokenKind::Ident(name) => Some(name.as_str()),
+            TokenKind::Take => Some("take"),
+            TokenKind::Test => Some("test"),
+            _ => None,
+        }
+    }
+
+    fn is_test_item_start(&self) -> bool {
+        matches!(self.cur_kind(), TokenKind::Test)
+            && self
+                .peek_at(1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::String(_) | TokenKind::RawString { .. }))
+    }
+
+    fn is_take_mode_prefix(&self, allow_type_prefix: bool) -> bool {
+        if !matches!(self.cur_kind(), TokenKind::Take) {
+            return false;
+        }
+        let Some(next) = self.peek_at(1).map(|t| &t.kind) else {
+            return false;
+        };
+        if allow_type_prefix {
+            matches!(
+                next,
+                TokenKind::Ident(_)
+                    | TokenKind::Take
+                    | TokenKind::Test
+                    | TokenKind::SelfLower
+                    | TokenKind::SelfUpper
+                    | TokenKind::At
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::Fn
+            )
+        } else {
+            matches!(
+                next,
+                TokenKind::Ident(_)
+                    | TokenKind::Take
+                    | TokenKind::Test
+                    | TokenKind::SelfLower
+                    | TokenKind::SelfUpper
+                    | TokenKind::Int { .. }
+                    | TokenKind::Float { .. }
+                    | TokenKind::String(_)
+                    | TokenKind::RawString { .. }
+                    | TokenKind::Char(_)
+                    | TokenKind::True
+                    | TokenKind::False
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::LBrace
+                    | TokenKind::Bang
+                    | TokenKind::Minus
+                    | TokenKind::Tilde
+                    | TokenKind::Pipe
+                    | TokenKind::PipePipe
+            )
+        }
+    }
+
     fn expect_ident(&mut self, context: &str) -> Option<Ident> {
+        if let Some(name) = Self::contextual_ident_name(self.cur_kind()).map(str::to_owned) {
+            let tok = self.bump();
+            return Some(Ident::new(name, tok.span));
+        }
         match self.cur_kind().clone() {
-            TokenKind::Ident(name) => {
-                let tok = self.bump();
-                Some(Ident::new(name, tok.span))
-            }
             TokenKind::Error(_) => {
                 let _ = self.bump();
                 None
@@ -524,8 +587,8 @@ impl<'a> Parser<'a> {
                     | TokenKind::Type
                     | TokenKind::Const
                     | TokenKind::Extern
-                    | TokenKind::Test
             )
+            || self.is_test_item_start()
     }
 
     fn parse_item(&mut self) -> Item {
@@ -554,7 +617,7 @@ impl<'a> Parser<'a> {
             TokenKind::Type => ItemKind::TypeAlias(self.parse_type_alias_item(true)),
             TokenKind::Const => ItemKind::Const(self.parse_const_item(true)),
             TokenKind::Extern => ItemKind::Extern(self.parse_extern_item()),
-            TokenKind::Test => ItemKind::Test(self.parse_test_item()),
+            TokenKind::Test if self.is_test_item_start() => ItemKind::Test(self.parse_test_item()),
             _ => {
                 let bad_span = self.cur_span();
                 if matches!(self.cur_kind(), TokenKind::Error(_)) {
@@ -976,7 +1039,8 @@ impl<'a> Parser<'a> {
             let attrs = self.parse_attributes();
             let mode = if self.eat(&TokenKind::Mut).is_some() {
                 ParamMode::Mut
-            } else if self.eat(&TokenKind::Take).is_some() {
+            } else if self.is_take_mode_prefix(true) {
+                let _ = self.bump();
                 ParamMode::Take
             } else {
                 ParamMode::Read
@@ -1598,13 +1662,13 @@ impl<'a> Parser<'a> {
 
     fn parse_path(&mut self, allow_type_args: bool) -> Option<Path> {
         let start = self.cur_span();
-        let first_ident = match self.cur_kind().clone() {
-            TokenKind::Ident(s) => Ident::new(s, self.bump().span),
-            TokenKind::SelfUpper => Ident::new("Self", self.bump().span),
-            _ => {
-                self.error_expected("path identifier");
-                return None;
-            }
+        let first_ident = if let Some(s) = Self::contextual_ident_name(self.cur_kind()).map(str::to_owned) {
+            Ident::new(s, self.bump().span)
+        } else if matches!(self.cur_kind(), TokenKind::SelfUpper) {
+            Ident::new("Self", self.bump().span)
+        } else {
+            self.error_expected("path identifier");
+            return None;
         };
         let mut segments = Vec::with_capacity(1);
         let first_generics = if allow_type_args && self.check(&TokenKind::Lt) {
@@ -2278,7 +2342,7 @@ impl<'a> Parser<'a> {
         }
         matches!(
             self.cur_kind(),
-            TokenKind::Ident(_)
+            TokenKind::Ident(_) | TokenKind::Take | TokenKind::Test
                 | TokenKind::SelfLower
                 | TokenKind::SelfUpper
                 | TokenKind::Int { .. }
@@ -2622,7 +2686,8 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 }
             }
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(_) | TokenKind::Take | TokenKind::Test => {
+                let name = Self::contextual_ident_name(self.cur_kind()).unwrap().to_owned();
                 if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_comptime_for_expr();
                 }
@@ -2887,7 +2952,7 @@ impl<'a> Parser<'a> {
             let start = self.cur_span();
 
             // Named argument: `IDENT ':' Expr` (spec §2.4)
-            let label = if matches!(self.cur_kind(), TokenKind::Ident(_))
+            let label = if Self::contextual_ident_name(self.cur_kind()).is_some()
                 && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Colon)
             {
                 let id = self.expect_ident(" for argument label");
@@ -2899,7 +2964,8 @@ impl<'a> Parser<'a> {
 
             let mode = if self.eat(&TokenKind::Mut).is_some() {
                 ArgMode::Mut
-            } else if self.eat(&TokenKind::Take).is_some() {
+            } else if self.is_take_mode_prefix(false) {
+                let _ = self.bump();
                 ArgMode::Take
             } else {
                 ArgMode::Normal
@@ -2941,7 +3007,8 @@ impl<'a> Parser<'a> {
                 let p_start = self.cur_span();
                 let mode = if self.eat(&TokenKind::Mut).is_some() {
                     ParamMode::Mut
-                } else if self.eat(&TokenKind::Take).is_some() {
+                } else if self.is_take_mode_prefix(true) {
+                    let _ = self.bump();
                     ParamMode::Take
                 } else {
                     ParamMode::Read
@@ -3129,6 +3196,26 @@ impl<'a> Parser<'a> {
                     lhs: Box::new(lhs),
                     rhs: Box::new(rhs),
                 },
+                span,
+            };
+        }
+        if let Some(op) = self.eat_assign_op() {
+            let value = self.parse_expr(true);
+            let span = lhs.span.merge(value.span);
+            let stmt = Stmt {
+                kind: StmtKind::Assign {
+                    target: lhs,
+                    op,
+                    value,
+                },
+                span,
+            };
+            return Expr {
+                kind: ExprKind::Block(Block {
+                    stmts: vec![stmt],
+                    tail: None,
+                    span,
+                }),
                 span,
             };
         }
@@ -3757,7 +3844,7 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 }
             }
-            TokenKind::Ident(_) => {
+            TokenKind::Ident(_) | TokenKind::Take | TokenKind::Test => {
                 let Some(path) = self.parse_path(false) else {
                     return Pattern {
                         kind: PatternKind::Error,
@@ -3897,7 +3984,7 @@ impl<'a> Parser<'a> {
         let end_start = self.cur_span();
         if self.eat(&TokenKind::Minus).is_some() {
             self.parse_literal_pattern(end_start, true)
-        } else if matches!(self.cur_kind(), TokenKind::Ident(_)) {
+        } else if matches!(self.cur_kind(), TokenKind::Ident(_) | TokenKind::Take | TokenKind::Test) {
             let path = self.parse_path(false).expect("identifier starts a path");
             Pattern { span: path.span, kind: PatternKind::Path(path) }
         } else {
@@ -3992,11 +4079,10 @@ impl<'a> Parser<'a> {
                 | TokenKind::Const
                 | TokenKind::Extern
                 | TokenKind::Mod
-                | TokenKind::Test
                 | TokenKind::Pub
                 | TokenKind::Use
                 | TokenKind::At
-        )
+        ) || self.is_test_item_start()
     }
 
     fn synchronize_item(&mut self) {

@@ -903,6 +903,7 @@ fn make_error_outcome(
         diagnostics: bad_check_diags,
         gpu_dispatches: Vec::new(),
         coerced_string_literals: None,
+        coerced_vec_literals: None,
         inferred_caps: Default::default(),
         transfers: Default::default(),
         try_from_impls: None,

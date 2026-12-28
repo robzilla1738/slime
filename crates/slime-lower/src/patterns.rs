@@ -40,6 +40,22 @@ impl MirLowerCtx<'_> {
     ) {
         use HirPatternKind as P;
         let span = Self::mir_span(pat.span);
+        let (place, ty) = if let Type::Ref { inner, .. } = ty {
+            let base = if place.projections.is_empty() {
+                place
+            } else {
+                let tmp = bc.new_temp(ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Use(Operand::Copy(place)),
+                    span,
+                });
+                Place::local(tmp)
+            };
+            (base.deref(), inner.as_ref())
+        } else {
+            (place, ty)
+        };
         match &pat.kind {
             P::Wildcard
             | P::Binding {

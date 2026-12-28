@@ -933,7 +933,16 @@ fn mir_registered_name(hir: &HirModule, function: &HirFn) -> String {
     if let Some(owner) = function.owner {
         let name = hir.def(owner).map(|def| def.name.as_str()).unwrap_or("T");
         if let Some(tname) = trait_disambig_name(hir, function) {
-            format!("{name}_{tname}_{}", function.name)
+            let same_trait = function.trait_id.is_some_and(|tid| {
+                hir.all_trait_impl_methods
+                    .get(&(owner, function.name.clone()))
+                    .is_some_and(|cands| cands.iter().filter(|c| c.trait_id == tid).count() > 1)
+            });
+            if same_trait {
+                format!("{name}_{tname}_{}_{}", function.name, function.def_id.0)
+            } else {
+                format!("{name}_{tname}_{}", function.name)
+            }
         } else {
             format!("{name}_{}", function.name)
         }
@@ -1796,6 +1805,10 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Shared(inner) => {
                 let it = self.lower_checked_ty(inner);
                 Type::Struct(self.ensure_shared_struct(it))
+            }
+            Ty::Box(inner) => {
+                let it = self.lower_checked_ty(inner);
+                Type::Table(self.buffer_for_elem(it).0)
             }
             Ty::DynTrait(tid) => Type::Struct(self.ensure_fat_struct(*tid, false)),
             Ty::BoxDyn(tid) => Type::Struct(self.ensure_fat_struct(*tid, true)),
@@ -3768,6 +3781,31 @@ impl<'a> MirLowerCtx<'a> {
                 self.read_place_op(&bc.func, Place::local(tmp))
             }
             HirExprKind::Array(elems) => {
+                if self.check.is_coerced_vec_literal(expr.id) {
+                    let elem_chk = match self.check.expr_types.get(&expr.id).cloned() {
+                        Some(Ty::VecList(inner)) => slime_check::ty::subst_ty(&inner, &self.type_args),
+                        _ => return Operand::Const(ConstValue::Unit),
+                    };
+                    let ety = self.lower_checked_ty(&elem_chk);
+                    let (etid, tid) = self.buffer_for_elem(ety);
+                    let cap = Operand::Const(ConstValue::U32(elems.len().max(1) as u32));
+                    let tmp = bc.new_temp(Type::Table(etid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::TableNew { table_id: tid, capacity: cap },
+                        span,
+                    });
+                    for e in elems {
+                        let v = self.lower_expr(bc, e);
+                        t10::mark_moved_expr(bc, e);
+                        let _ = bc.value(
+                            Type::Handle(tid),
+                            Rvalue::TableInsert { table: Place::local(tmp), value: v },
+                            span,
+                        );
+                    }
+                    return Operand::Move(Place::local(tmp));
+                }
                 let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
                 let ety = if let Some(first) = ops.first() {
                     self.operand_ty(&bc.func, first)
@@ -4103,11 +4141,27 @@ impl<'a> MirLowerCtx<'a> {
                         {
                             if let Some(from_fid) = self.lookup_func(&from_did) {
                                 let dst_ty = self.module.functions[from_fid.index()].ret_ty.clone();
+                                let arg_op = if let Some(Type::Ref { mutable, inner }) = self
+                                    .module
+                                    .functions[from_fid.index()]
+                                    .locals
+                                    .first()
+                                    .map(|l| l.ty.clone())
+                                {
+                                    let p = Place::local(tmp).downcast(err_tag).field(0);
+                                    bc.value(
+                                        Type::Ref { mutable, inner },
+                                        Rvalue::Borrow { mutable, place: p },
+                                        span,
+                                    )
+                                } else {
+                                    raw_err
+                                };
                                 let c_tmp = bc.new_temp(dst_ty, span);
                                 let c_next = bc.func.add_block();
                                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
                                     callee: Operand::FuncRef(from_fid),
-                                    args: vec![raw_err],
+                                    args: vec![arg_op],
                                     dst: Some(Place::local(c_tmp)),
                                     next: c_next,
                                     span,
@@ -4783,6 +4837,22 @@ impl<'a> MirLowerCtx<'a> {
         pat: &HirPattern,
         span: MirSpan,
     ) {
+        let (place, ty) = if let Type::Ref { inner, .. } = ty {
+            let base = if place.projections.is_empty() {
+                place
+            } else {
+                let tmp = bc.new_temp(ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Use(Operand::Copy(place)),
+                    span,
+                });
+                Place::local(tmp)
+            };
+            (base.deref(), inner.as_ref())
+        } else {
+            (place, ty)
+        };
         match &pat.kind {
             HirPatternKind::Binding { local, name, subpattern, .. } => {
                 if self.module.is_type_copy(ty) {
@@ -5036,6 +5106,23 @@ impl<'a> MirLowerCtx<'a> {
         pat: &HirPattern,
         span: MirSpan,
     ) {
+        if let Type::Ref { inner, .. } = ty {
+            if !matches!(pat.kind, HirPatternKind::Binding { .. } | HirPatternKind::Wildcard) {
+                let base = if place.projections.is_empty() {
+                    place
+                } else {
+                    let tmp = bc.new_temp(ty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Use(Operand::Copy(place)),
+                        span,
+                    });
+                    Place::local(tmp)
+                };
+                self.bind_pattern_by_ref(bc, base.deref(), inner, pat, span);
+                return;
+            }
+        }
         match &pat.kind {
             HirPatternKind::Binding { local, name, is_mut, subpattern } => {
                 let is_ref = matches!(ty, Type::Ref { .. });
@@ -6160,6 +6247,51 @@ impl<'a> MirLowerCtx<'a> {
                 return (ty, op, false);
             }
         }
+        if let Some(Ty::Box(inner_chk)) = self
+            .check
+            .expr_types
+            .get(&expr.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+        {
+            let inner_ty = self.lower_checked_ty(&inner_chk);
+            let hir_is_box = matches!(
+                hir_ty.map(|t| &t.kind),
+                Some(HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::Box), .. })
+            );
+            let expected_is_inner = !hir_is_box
+                && expected_pty.is_some_and(|t| match t {
+                    Type::Ref { inner, .. } => inner.as_ref() == &inner_ty,
+                    other => other == &inner_ty,
+                });
+            let expected_is_box = hir_is_box
+                || (!expected_is_inner
+                    && expected_pty.is_some_and(|t| match t {
+                        Type::Table(_) => true,
+                        Type::Ref { inner, .. } => matches!(inner.as_ref(), Type::Table(_)),
+                        _ => false,
+                    }));
+            if expected_is_inner || (!expected_is_box && param_mode != ParamMode::Take) {
+                let mutable = param_mode == ParamMode::Mut;
+                let box_place = self.materialize_place(bc, expr, mutable, span);
+                let view = self.buffer_view(bc, box_place, mutable, span);
+                let idx0 = bc.new_temp(Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx0),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    span,
+                });
+                let elem_place = Place::local(view).index(idx0);
+                let want_ref = matches!(expected_pty, Some(Type::Ref { .. }))
+                    || !self.module.is_type_copy(&inner_ty);
+                if want_ref {
+                    let ref_ty = Type::Ref { mutable, inner: Box::new(inner_ty) };
+                    let op = bc.value(ref_ty.clone(), Rvalue::Borrow { mutable, place: elem_place }, span);
+                    return (ref_ty, op, false);
+                }
+                let op = self.read_place_op(&bc.func, elem_place);
+                return (inner_ty, op, false);
+            }
+        }
         let slice_param = match expected_pty {
             Some(Type::Ref { inner, .. }) => inner.is_slice(),
             Some(ty) => ty.is_slice(),
@@ -6837,6 +6969,33 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 return Operand::Move(Place::local(tmp));
+            }
+            if let HirExprKind::Path { res: Resolution::Def(did), .. } = &expr.kind {
+                if let Some(&mid) = self.resolve_method_def_id(*did, method, call_hir_id) {
+                    if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                        if self.lookup_func(&mid).is_some()
+                            || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                        {
+                            let recv_args: Vec<Ty> = type_args
+                                .iter()
+                                .map(|t| {
+                                    slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(self.hir, t),
+                                        &self.type_args,
+                                    )
+                                })
+                                .collect();
+                            return self.lower_known_call_with_recv(
+                                bc,
+                                &hfn,
+                                args,
+                                call_hir_id,
+                                Some(&recv_args),
+                                span,
+                            );
+                        }
+                    }
+                }
             }
         }
 
