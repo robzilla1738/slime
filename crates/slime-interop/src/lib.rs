@@ -29,8 +29,8 @@ pub mod wasm_size;
 pub mod worklet_emit;
 
 pub use abi::{
-    AbiEnum, AbiEnumVariant, AbiError, AbiField, AbiFunc, AbiParam, AbiStruct, AbiType,
-    BudgetDecl, EnumId, ExportModule, FieldLayout, HandleId, OpaqueHandle, StructId,
+    c_symbol_name, AbiEnum, AbiEnumVariant, AbiError, AbiField, AbiFunc, AbiParam, AbiStruct,
+    AbiType, BudgetDecl, EnumId, ExportModule, FieldLayout, HandleId, OpaqueHandle, StructId,
     TargetAbi, TrapCode, TypeLayout, VariantLayout,
 };
 pub use audio_abi::{
@@ -50,7 +50,10 @@ pub use bind::{
 };
 pub use c_emit::{emit_c_header, emit_slime_c_header, validate_c_names, CEmitOptions};
 pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};
-pub use coff_size::{is_coff_archive, is_coff_object, parse_coff_archive_size, parse_coff_size};
+pub use coff_size::{
+    is_coff_archive, is_coff_object, is_pe_executable, parse_coff_archive_size, parse_coff_size,
+    parse_pe_size,
+};
 pub use cost_report::{
     build_enum_layout_report, build_html_bundle_why_report, build_size_why_report,
     build_struct_layout_report, format_allocation_report_human, format_allocation_report_json,

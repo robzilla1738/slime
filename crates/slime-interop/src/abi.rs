@@ -1064,9 +1064,9 @@ impl ExportModule {
                 let prefix = if *mutable { "MutSlice" } else { "Slice" };
                 format!("{prefix}_{}", self.mangle_type_name(elem))
             }
-            AbiType::Struct(id) => self.structs[id.0].name.clone(),
-            AbiType::Enum(id) => self.enums[id.0].name.clone(),
-            AbiType::Handle(id) => self.handles[id.0].name.clone(),
+            AbiType::Struct(id) => c_symbol_name(&self.structs[id.0].name).into_owned(),
+            AbiType::Enum(id) => c_symbol_name(&self.enums[id.0].name).into_owned(),
+            AbiType::Handle(id) => c_symbol_name(&self.handles[id.0].name).into_owned(),
             AbiType::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|e| self.mangle_type_name(e)).collect();
                 format!("Tuple_{}", parts.join("_"))
@@ -1082,6 +1082,55 @@ impl ExportModule {
             }
         }
     }
+}
+
+/// Converts compiler-internal cross-package / submodule symbol mangling
+/// (`__pkg_<pkg>__<Item>`, `__module_<len>_<pkg>_<len>_<part>...`) into a
+/// clean C/ABI identifier (`<pkg>_<Item>`, `<pkg>_<part>...`).
+/// User-written identifiers (including leading `_` or `__`) pass through unchanged.
+pub fn c_symbol_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw.strip_prefix("__pkg_") {
+        if let Some((pkg, item)) = rest.split_once("__") {
+            if !pkg.is_empty() && !item.is_empty() {
+                return std::borrow::Cow::Owned(format!("{pkg}_{item}"));
+            }
+        }
+    }
+    if let Some(mut rest) = raw.strip_prefix("__module_") {
+        let mut parts = Vec::new();
+        while !rest.is_empty() {
+            let Some((len_str, tail)) = rest.split_once('_') else {
+                parts.clear();
+                break;
+            };
+            let Ok(len) = len_str.parse::<usize>() else {
+                parts.clear();
+                break;
+            };
+            if len == 0 || !tail.is_char_boundary(len) {
+                parts.clear();
+                break;
+            }
+            parts.push(&tail[..len]);
+            let after = &tail[len..];
+            if after.is_empty() {
+                rest = "";
+            } else if let Some(next) = after.strip_prefix('_') {
+                if next.is_empty() {
+                    parts.clear();
+                    break;
+                }
+                rest = next;
+            } else {
+                parts.clear();
+                break;
+            }
+        }
+        if parts.len() >= 2 {
+            return std::borrow::Cow::Owned(parts.join("_"));
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
 }
 
 /// Byte layout of a single struct/tuple/header field.

@@ -16,8 +16,8 @@ use slime_interop::swift_emit::{
 use slime_interop::{
     build_size_why_report, emit_audio_manifest_json, emit_clap_descriptor_header,
     emit_rust_cartridge, emit_slime_c_header, emit_worklet_cartridge,
-    format_size_why_human, format_size_why_json, is_coff_archive, is_coff_object,
-    parse_coff_archive_size, parse_coff_size, AudioContract, CEmitOptions, ClapEmitOptions,
+    format_size_why_human, format_size_why_json, is_coff_archive, is_coff_object, is_pe_executable,
+    parse_coff_archive_size, parse_coff_size, parse_pe_size, AudioContract, CEmitOptions, ClapEmitOptions,
     ExportModule, InspectTarget, Passing, RustEmitOptions, SizeReport, TargetAbi,
 };
 use slime_llvm::{CodegenOptions, OptLevel, Target};
@@ -34,10 +34,13 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()))
 }
 
-/// Reads size report metadata for WASM, ELF, thin Mach-O, COFF `.obj`, or COFF `.lib`.
+/// Reads size report metadata for WASM, ELF, thin Mach-O, PE `.exe`, COFF `.obj`, or COFF `.lib`.
 pub(crate) fn load_size_report_any(path: &Path) -> Result<SizeReport, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let label = path.display().to_string();
+    if is_pe_executable(&bytes) {
+        return parse_pe_size(label, &bytes).map_err(|e| format!("PE size parse failed: {e}"));
+    }
     if is_coff_archive(&bytes) {
         return parse_coff_archive_size(label, &bytes)
             .map_err(|e| format!("COFF archive size parse failed: {e}"));

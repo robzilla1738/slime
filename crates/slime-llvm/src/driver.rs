@@ -94,6 +94,80 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+/// Returns `true` when `triple` targets Windows (falling back to the host OS when empty).
+pub fn is_windows_triple(triple: &str) -> bool {
+    triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"))
+}
+
+fn triple_arch_os(triple: &str) -> (&str, &str) {
+    let arch = match triple.split('-').next().unwrap_or("") {
+        "arm64" | "aarch64" => "aarch64",
+        "amd64" | "x86_64" => "x86_64",
+        other => other,
+    };
+    let os = if triple.contains("windows") {
+        "windows"
+    } else if triple.contains("apple") || triple.contains("darwin") {
+        "darwin"
+    } else if triple.contains("linux") {
+        "linux"
+    } else {
+        ""
+    };
+    (arch, os)
+}
+
+/// Returns `true` when `triple` targets a different CPU architecture or OS than the host.
+/// Ignores vendor differences (such as `unknown` vs `pc`) on matching arch/OS triples.
+pub fn is_cross_triple(triple: &str) -> bool {
+    if triple.is_empty() {
+        return false;
+    }
+    triple_arch_os(triple) != triple_arch_os(crate::emit::host_triple())
+}
+
+fn command_exists(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|dirs| {
+        std::env::split_paths(&dirs).any(|dir| {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                candidate.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+    })
+}
+
+fn find_cross_gcc(triple: &str, needs_threads: bool) -> Option<(&'static str, bool)> {
+    let (arch, os) = triple_arch_os(triple);
+    match (arch, os) {
+        ("aarch64", "linux") if command_exists("aarch64-linux-gnu-gcc") => {
+            Some(("aarch64-linux-gnu-gcc", true))
+        }
+        ("x86_64", "linux") if command_exists("x86_64-linux-gnu-gcc") => {
+            Some(("x86_64-linux-gnu-gcc", true))
+        }
+        ("x86_64", "windows") if triple.contains("gnu") => {
+            if needs_threads && command_exists("x86_64-w64-mingw32-gcc-posix") {
+                Some(("x86_64-w64-mingw32-gcc-posix", true))
+            } else if command_exists("x86_64-w64-mingw32-gcc") {
+                Some(("x86_64-w64-mingw32-gcc", false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Compile only the correctly-rounded C math objects needed by `llvm_ir`.
 /// Returns an empty list when `llvm_ir` references no `__slime_cr_*` symbols (0 B overhead).
 pub fn compile_cr_math_objects(
@@ -102,14 +176,26 @@ pub fn compile_cr_math_objects(
     target_triple: Option<&str>,
     extra_flags: &[&str],
 ) -> Result<Vec<PathBuf>, CodegenError> {
+    compile_cr_math_objects_with_cc(dir, llvm_ir, "clang", target_triple, extra_flags)
+}
+
+fn compile_cr_math_objects_with_cc(
+    dir: &Path,
+    llvm_ir: &str,
+    cc_program: &str,
+    target_triple: Option<&str>,
+    extra_flags: &[&str],
+) -> Result<Vec<PathBuf>, CodegenError> {
     let (cr_sources, cr_flags) = crate::wasm_math::prepare_cr(dir, llvm_ir)
         .map_err(|e| CodegenError::new(format!("cannot stage math sources: {e}")))?;
     let mut cr_objs = Vec::with_capacity(cr_sources.len());
     for src in &cr_sources {
         let obj = src.with_extension("o");
-        let mut cc = Command::new("clang");
-        if let Some(triple) = target_triple {
-            cc.arg("-target").arg(triple);
+        let mut cc = Command::new(cc_program);
+        if cc_program == "clang" {
+            if let Some(triple) = target_triple {
+                cc.arg("-target").arg(triple);
+            }
         }
         cc.arg("-c")
             .arg("-O3")
@@ -122,10 +208,10 @@ pub fn compile_cr_math_objects(
             .arg(&obj);
         let out = cc
             .output()
-            .map_err(|e| CodegenError::new(format!("failed to invoke clang: {e}")))?;
+            .map_err(|e| CodegenError::new(format!("failed to invoke {cc_program}: {e}")))?;
         if !out.status.success() {
             return Err(CodegenError::new(format!(
-                "clang math compilation failed for {}:\n{}",
+                "{cc_program} math compilation failed for {}:\n{}",
                 src.display(),
                 String::from_utf8_lossy(&out.stderr)
             )));
@@ -388,6 +474,23 @@ pub fn compile_native_with_units(
         if llvm_ir.contains("@slime_cap_tls_") {
             stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
         }
+    }
+    let triple = options.native_triple.as_str();
+    let is_cross = is_cross_triple(triple);
+    let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
+    let is_win = is_windows_triple(triple);
+    let is_msvc = is_win && triple.contains("msvc");
+    let uses_threads = uses_tasks
+        || uses_cap_db
+        || uses_cap_tls
+        || uses_cap_clock
+        || uses_cap_fs
+        || uses_cap_net
+        || uses_cap_http
+        || uses_cap_ws
+        || record_enabled;
+    let cross_gcc = is_cross.then(|| find_cross_gcc(triple, uses_threads)).flatten();
+    if uses_cap_tls && !is_cross {
         if let Some(prefix) = find_openssl_prefix() {
             cap_cflags.push("-DSLIME_USE_OPENSSL".to_owned());
             cap_cflags.push(format!("-I{prefix}/include"));
@@ -397,6 +500,12 @@ pub fn compile_native_with_units(
         }
     }
     if uses_http_ffi {
+        if is_cross {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(CodegenError::new(format!(
+                "cross-compiling HTTP/WebSocket runtime is not supported for `{triple}`"
+            )));
+        }
         let lib_path = ensure_net_ffi_staticlib(&tmp)?;
         cap_link_args.push(lib_path.display().to_string());
     }
@@ -441,7 +550,14 @@ pub fn compile_native_with_units(
         .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.c: {e}")))?;
     }
 
-    let cr_objs = match compile_cr_math_objects(&tmp, llvm_ir, None, &[]) {
+    let cr_cc = cross_gcc.map_or("clang", |(gcc, _)| gcc);
+    let cr_objs = match compile_cr_math_objects_with_cc(
+        &tmp,
+        llvm_ir,
+        cr_cc,
+        is_cross.then_some(triple),
+        &[],
+    ) {
         Ok(objs) => objs,
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -449,116 +565,203 @@ pub fn compile_native_with_units(
         }
     };
 
-    let mut cmd = Command::new("clang");
+    let mut clang_cmd = Command::new("clang");
+    if is_cross {
+        clang_cmd.args(["-target", triple]);
+    }
     if debug {
-        cmd.arg("-g");
+        clang_cmd.arg("-g");
         if out_path != published_path {
-            cmd.arg(format!(
+            clang_cmd.arg(format!(
                 "-fdebug-prefix-map={}={}",
                 shim_path.display(),
                 published_path.with_extension("shim.c").display()
             ));
         }
     }
-    if let Some(cpu_flag) = options.target_cpu.clang_flag(&options.native_triple) {
-        cmd.arg(cpu_flag);
+    if let Some(cpu_flag) = options.target_cpu.clang_flag(triple) {
+        clang_cmd.arg(cpu_flag);
     }
-    cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
-    if let Some(units) = units {
-        let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
-            let _ = fs::remove_dir_all(&tmp);
-        })?;
-        if objects.is_empty() {
-            cmd.args(["-x", "ir"]).arg(&ll_path);
-        } else {
-            cmd.args(["-x", "none"]).args(objects);
-        }
-    } else {
-        cmd.args(["-x", "ir"]).arg(&ll_path);
-    }
-    if !cr_objs.is_empty() {
-        cmd.arg("-x").arg("none");
-        for obj in &cr_objs {
-            cmd.arg(obj);
-        }
-    }
+    clang_cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
     let has_cap_c = !cap_c_srcs.is_empty();
-    if has_shim || record_enabled || uses_tasks || has_cap_c {
-        cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
-        if has_shim && uses_trap_site {
-            cmd.arg(&rt_c_path);
+    let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
+        if !is_win {
+            clang_cmd.arg("-fPIC");
         }
-        if record_enabled || uses_tasks || has_cap_c {
-            cmd.arg("-std=c11");
+        let mut ir_objs = if let Some(units) = units {
+            units.compile(&clang_cmd, &ll_path, &tmp).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&tmp);
+            })?
+        } else {
+            Vec::new()
+        };
+        if ir_objs.is_empty() {
+            let obj_path = tmp.join("module.o");
+            let obj_out = clang_cmd
+                .args(["-c", "-x", "ir"])
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&obj_path)
+                .output()
+                .map_err(|e| CodegenError::new(format!("failed to invoke clang: {e}")))?;
+            if !obj_out.status.success() {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(CodegenError::new(format!(
+                    "clang cross object build failed for `{triple}`:\n{}",
+                    String::from_utf8_lossy(&obj_out.stderr)
+                )));
+            }
+            ir_objs.push(obj_path);
         }
-        for flag in &cap_cflags {
-            cmd.arg(flag);
+        let mut cmd = Command::new(gcc);
+        if debug {
+            cmd.arg("-g");
         }
-        if record_enabled {
-            cmd.arg("-DSLIME_RECORD_HEAP=1")
-                .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
+        cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
+        if options.profile == slime_mir::BuildProfile::Release {
+            cmd.args(["-ffunction-sections", "-fdata-sections"]);
         }
-        if uses_tasks {
-            cmd.arg(&tasks_c_path);
-        }
-        for src in &cap_c_srcs {
-            cmd.arg(src);
-        }
-        if has_shim {
-            cmd.arg(&shim_path);
-        }
-        cmd.arg("-x").arg("none");
-    }
-    cmd.arg("-o").arg(out_path).arg("-lm");
-    if options.profile == slime_mir::BuildProfile::Release {
-        let triple = options.native_triple.as_str();
-        let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
-        let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
-        if is_apple {
-            cmd.arg("-Wl,-dead_strip");
+        cmd.args(&ir_objs).args(&cr_objs);
+        if has_shim || record_enabled || uses_tasks || has_cap_c {
+            cmd.arg("-I").arg(&tmp);
+            if has_shim && uses_trap_site {
+                cmd.arg(&rt_c_path);
+            }
+            if record_enabled || uses_tasks || has_cap_c {
+                cmd.arg("-std=c11");
+            }
+            for flag in &cap_cflags {
+                cmd.arg(flag);
+            }
             if record_enabled {
-                cmd.args(["-Wl,-u,_slime_record_cap", "-Wl,-u,_slime_ckpt_snapshot"]);
+                cmd.arg("-DSLIME_RECORD_HEAP=1")
+                    .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
             }
-            // ld64 emits N_OSO records for archive members with debug info.
-            // Their paths contain the per-link private staging directory,
-            // changing even a locked rebuild and disclosing the build path.
-            // Preserve the complete symbol table for explicit debug builds.
-            if !debug {
-                cmd.arg("-Wl,-S");
+            if uses_tasks {
+                cmd.arg(&tasks_c_path);
             }
-        } else if !is_win {
+            for src in &cap_c_srcs {
+                cmd.arg(src);
+            }
+            if has_shim {
+                cmd.arg(&shim_path);
+            }
+        }
+        cmd.arg("-o").arg(out_path);
+        if !is_win {
+            cmd.arg("-lm");
+        }
+        if options.profile == slime_mir::BuildProfile::Release {
             cmd.arg("-Wl,--gc-sections");
             if record_enabled {
                 cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
             }
         }
-    }
-    if uses_tasks
-        || uses_cap_db
-        || uses_cap_tls
-        || uses_cap_clock
-        || uses_cap_fs
-        || uses_cap_net
-        || uses_cap_http
-        || uses_cap_ws
-        || record_enabled
-    {
-        cmd.arg("-pthread");
-    }
-    for arg in &cap_link_args {
-        cmd.arg(arg);
-    }
-    for lib in extra_link_libs {
-        cmd.arg(format!("-l{lib}"));
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| CodegenError::new(format!("failed to invoke clang: {}", e)))?;
+        if uses_threads && gcc_has_pthread {
+            cmd.arg("-pthread");
+        }
+        for arg in &cap_link_args {
+            cmd.arg(arg);
+        }
+        for lib in extra_link_libs {
+            cmd.arg(format!("-l{lib}"));
+        }
+        cmd.output()
+            .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
+    } else {
+        let mut cmd = clang_cmd;
+        if is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }) {
+            cmd.arg("-fuse-ld=lld");
+        }
+        if let Some(units) = units {
+            let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&tmp);
+            })?;
+            if objects.is_empty() {
+                cmd.args(["-x", "ir"]).arg(&ll_path);
+            } else {
+                cmd.args(["-x", "none"]).args(objects);
+            }
+        } else {
+            cmd.args(["-x", "ir"]).arg(&ll_path);
+        }
+        if !cr_objs.is_empty() {
+            cmd.arg("-x").arg("none");
+            for obj in &cr_objs {
+                cmd.arg(obj);
+            }
+        }
+        if has_shim || record_enabled || uses_tasks || has_cap_c {
+            cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
+            if has_shim && uses_trap_site {
+                cmd.arg(&rt_c_path);
+            }
+            if record_enabled || uses_tasks || has_cap_c {
+                cmd.arg("-std=c11");
+            }
+            for flag in &cap_cflags {
+                cmd.arg(flag);
+            }
+            if record_enabled {
+                cmd.arg("-DSLIME_RECORD_HEAP=1")
+                    .arg(&rec_c_path).arg(&rt_rec_c_path).arg(&ckpt_c_path);
+            }
+            if uses_tasks {
+                cmd.arg(&tasks_c_path);
+            }
+            for src in &cap_c_srcs {
+                cmd.arg(src);
+            }
+            if has_shim {
+                cmd.arg(&shim_path);
+            }
+            cmd.arg("-x").arg("none");
+        }
+        cmd.arg("-o").arg(out_path);
+        if !is_msvc {
+            cmd.arg("-lm");
+        }
+        if options.profile == slime_mir::BuildProfile::Release {
+            if is_apple {
+                cmd.arg("-Wl,-dead_strip");
+                if record_enabled {
+                    cmd.args(["-Wl,-u,_slime_record_cap", "-Wl,-u,_slime_ckpt_snapshot"]);
+                }
+                // ld64 emits N_OSO records for archive members with debug info.
+                // Their paths contain the per-link private staging directory,
+                // changing even a locked rebuild and disclosing the build path.
+                // Preserve the complete symbol table for explicit debug builds.
+                if !debug {
+                    cmd.arg("-Wl,-S");
+                }
+            } else if !is_win {
+                cmd.arg("-Wl,--gc-sections");
+                if record_enabled {
+                    cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
+                }
+            }
+        }
+        if uses_threads && !is_msvc {
+            cmd.arg("-pthread");
+        }
+        for arg in &cap_link_args {
+            cmd.arg(arg);
+        }
+        for lib in extra_link_libs {
+            cmd.arg(format!("-l{lib}"));
+        }
+        cmd.output()
+            .map_err(|e| CodegenError::new(format!("failed to invoke clang: {}", e)))?
+    };
     let _ = fs::remove_dir_all(&tmp);
     if !output.status.success() {
+        let hint = if is_msvc && is_cross {
+            "\nhint: linking a Windows MSVC `.exe` requires MSVC CRT/SDK libraries; use `--target native --target-triple x86_64-pc-windows-gnu` for a MinGW `.exe`, or `--lib --target windows-x86_64-msvc` for a COFF `.obj`/`.lib`"
+        } else {
+            ""
+        };
         return Err(CodegenError::new(format!(
-            "clang native build failed:\n{}",
+            "clang native build failed:\n{}{hint}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }
@@ -572,13 +775,20 @@ pub fn compile_native_with_units(
 
 /// Strip symbol tables from a release native executable, reporting any failure.
 pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError> {
-    let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
-    if is_win {
+    if is_windows_triple(triple) {
         return Ok(());
     }
     let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
-    // Prefer Xcode's system strip on macOS so unrelated user tools on PATH cannot shadow it.
-    let tool = if is_apple && Path::new("/usr/bin/strip").is_file() {
+    let tool = if is_cross_triple(triple) {
+        let (arch, os) = triple_arch_os(triple);
+        match (arch, os) {
+            ("aarch64", "linux") if command_exists("aarch64-linux-gnu-strip") => "aarch64-linux-gnu-strip",
+            ("x86_64", "linux") if command_exists("x86_64-linux-gnu-strip") => "x86_64-linux-gnu-strip",
+            _ if command_exists("llvm-strip") => "llvm-strip",
+            _ => return Ok(()),
+        }
+    } else if is_apple && Path::new("/usr/bin/strip").is_file() {
+        // Prefer Xcode's system strip on macOS so unrelated user tools on PATH cannot shadow it.
         "/usr/bin/strip"
     } else {
         "strip"
@@ -1292,5 +1502,27 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 256);
+    }
+
+    #[test]
+    fn cross_triple_helpers_ignore_vendor_and_detect_windows() {
+        let host = crate::emit::host_triple();
+        assert!(!super::is_cross_triple(""));
+        assert!(!super::is_cross_triple(host));
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            assert!(!super::is_cross_triple("x86_64-unknown-linux-gnu"));
+            assert!(!super::is_cross_triple("x86_64-pc-linux-gnu"));
+            assert!(super::is_cross_triple("aarch64-unknown-linux-gnu"));
+            assert!(super::is_cross_triple("x86_64-pc-windows-gnu"));
+            assert!(super::is_cross_triple("x86_64-pc-windows-msvc"));
+        } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            assert!(!super::is_cross_triple("aarch64-apple-darwin"));
+            assert!(super::is_cross_triple("x86_64-unknown-linux-gnu"));
+            assert!(super::is_cross_triple("aarch64-unknown-linux-gnu"));
+            assert!(super::is_cross_triple("x86_64-pc-windows-gnu"));
+        }
+        assert!(super::is_windows_triple("x86_64-pc-windows-gnu"));
+        assert!(super::is_windows_triple("x86_64-pc-windows-msvc"));
+        assert!(!super::is_windows_triple("aarch64-unknown-linux-gnu"));
     }
 }

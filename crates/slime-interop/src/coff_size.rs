@@ -44,6 +44,58 @@ pub fn is_coff_archive(bytes: &[u8]) -> bool {
     bytes.starts_with(AR_MAGIC)
 }
 
+const PE_SIG: &[u8; 4] = b"PE\0\0";
+
+/// Returns `true` when `bytes` begins with a Windows PE/PE32+ image (`MZ` + `PE\0\0` + COFF header).
+pub fn is_pe_executable(bytes: &[u8]) -> bool {
+    pe_coff_offset(bytes).is_some()
+}
+
+fn pe_coff_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32le(bytes, 0x3c) as usize;
+    let sig_end = pe_off.checked_add(4)?;
+    if bytes.get(pe_off..sig_end)? != PE_SIG {
+        return None;
+    }
+    let coff_off = sig_end;
+    let hdr = bytes.get(coff_off..coff_off.checked_add(COFF_HEADER_SIZE)?)?;
+    let machine = u16le(hdr, 0);
+    if !matches!(
+        machine,
+        IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64
+    ) {
+        return None;
+    }
+    let num_sections = usize::from(u16le(hdr, 2));
+    let opt_size = usize::from(u16le(hdr, 16));
+    let table_end = coff_off
+        .checked_add(COFF_HEADER_SIZE)?
+        .checked_add(opt_size)?
+        .checked_add(num_sections.checked_mul(SECTION_HEADER_SIZE)?)?;
+    (table_end <= bytes.len()).then_some(coff_off)
+}
+
+/// Parses a PE/PE32+ executable (`.exe`/`.dll`) into section and header entries.
+pub fn parse_pe_size(
+    artifact: impl Into<String>,
+    bytes: &[u8],
+) -> Result<SizeReport, &'static str> {
+    let coff_off = pe_coff_offset(bytes).ok_or("expected a valid PE/PE32+ executable")?;
+    let (sections, code_bytes) = parse_coff_ranges_at(bytes, coff_off)?;
+    Ok(SizeReport {
+        artifact: artifact.into(),
+        kind: SizeKind::Coff,
+        raw_bytes: bytes.len() as u64,
+        gzip_bytes: None,
+        code_bytes,
+        sections,
+        functions: Vec::new(),
+    })
+}
+
 /// Parses a COFF object file (`.obj`) into exact non-overlapping section and
 /// container-overhead entries. Verified all-zero alignment gaps are attributed
 /// to `__coff_align_pad`; non-zero unexplained gaps remain unassigned.
@@ -156,11 +208,19 @@ fn parse_coff_ranges(bytes: &[u8]) -> Result<(Vec<SectionEntry>, u64), &'static 
     if !is_coff_object(bytes) {
         return Err("expected a valid COFF object (i386, x86_64, or arm64)");
     }
-    let num_sections = usize::from(u16le(bytes, 2));
-    let symtab_off = u32le(bytes, 8) as usize;
-    let num_symbols = u32le(bytes, 12) as usize;
-    let opt_size = usize::from(u16le(bytes, 16));
-    let sec_table_start = COFF_HEADER_SIZE + opt_size;
+    parse_coff_ranges_at(bytes, 0)
+}
+
+fn parse_coff_ranges_at(
+    bytes: &[u8],
+    base: usize,
+) -> Result<(Vec<SectionEntry>, u64), &'static str> {
+    let hdr_bytes = &bytes[base..base + COFF_HEADER_SIZE];
+    let num_sections = usize::from(u16le(hdr_bytes, 2));
+    let symtab_off = u32le(hdr_bytes, 8) as usize;
+    let num_symbols = u32le(hdr_bytes, 12) as usize;
+    let opt_size = usize::from(u16le(hdr_bytes, 16));
+    let sec_table_start = base + COFF_HEADER_SIZE + opt_size;
     let header_end = sec_table_start + num_sections * SECTION_HEADER_SIZE;
 
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();
