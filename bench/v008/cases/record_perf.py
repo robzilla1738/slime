@@ -88,6 +88,48 @@ _SERVER_PORT_SPAN = 20000
 _server_port_cursor = _SERVER_PORT_MIN + (os.getpid() * 997) % _SERVER_PORT_SPAN
 
 
+def _read_linux_tw():
+    max_path = Path("/proc/sys/net/ipv4/tcp_max_tw_buckets")
+    sockstat_path = Path("/proc/net/sockstat")
+    if not (max_path.is_file() and sockstat_path.is_file()):
+        return None
+    max_tw = int(max_path.read_text().strip())
+    for line in sockstat_path.read_text().splitlines():
+        if line.startswith("TCP:"):
+            parts = line.split()
+            if "tw" in parts:
+                idx = parts.index("tw")
+                if idx + 1 < len(parts):
+                    return int(parts[idx + 1]), max_tw
+    return None
+
+
+def wait_timewait_drain(service, *, read_tw=_read_linux_tw, sleep=sleep,
+                        monotonic=None, max_wait_s=70.0):
+    if service != "shop":
+        return
+    if monotonic is None:
+        from time import monotonic as _monotonic
+        monotonic = _monotonic
+    reading = read_tw()
+    if reading is None:
+        return
+    tw, max_tw = reading
+    if max_tw <= 0 or tw < 0.65 * max_tw:
+        return
+    start = monotonic()
+    target = 0.50 * max_tw
+    while tw >= target and monotonic() - start < max_wait_s:
+        sleep(0.5)
+        reading = read_tw()
+        if reading is None:
+            return
+        tw, max_tw = reading
+        target = 0.50 * max_tw
+    print(f"tw_drain service={service} tw={tw}/{max_tw} waited_s={monotonic() - start:.1f}",
+          file=sys.stderr, flush=True)
+
+
 def _next_server_port():
     global _server_port_cursor
     for _ in range(_SERVER_PORT_SPAN):
@@ -469,6 +511,7 @@ def main():
                 require(sha256(binaries[arm].read_bytes()).hexdigest() == hashes[arm],
                         f"changed binary {arm}")
                 try:
+                    wait_timewait_drain(args.service)
                     metrics = trial(run, args.service, binaries[arm], arm == "record",
                                     diagnostic=args.shop_phases, client=client,
                                     clients=clients, warmup=cell_load["warmup"], measured=cell_load["measured"])

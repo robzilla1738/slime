@@ -8,10 +8,11 @@ import platform
 import shutil
 import subprocess
 import sys
-import time
 
 from record_perf import (
-    LADDER, LOAD_CLIENT_SRC, OPENING_STOCK, PAIRS, SOURCES, WorkerFailure, paired_summary, request_counts, trial,
+    LADDER, LOAD_CLIENT_SRC, OPENING_STOCK, PAIRS, SOURCES, WorkerFailure,
+    _read_linux_tw, paired_summary, request_counts, trial,
+    wait_timewait_drain as _wait_timewait_drain,
 )
 from record_perf_audit import require
 from record_perf_verify import arm_metrics, canonical, decode, digest, read, same, save
@@ -109,45 +110,6 @@ def inputs(binaries, client="c"):
     else:
         meta["client"] = "python"
     return meta
-
-
-def _read_linux_tw():
-    max_path = Path("/proc/sys/net/ipv4/tcp_max_tw_buckets")
-    sockstat_path = Path("/proc/net/sockstat")
-    if not (max_path.is_file() and sockstat_path.is_file()):
-        return None
-    max_tw = int(max_path.read_text().strip())
-    for line in sockstat_path.read_text().splitlines():
-        if line.startswith("TCP:"):
-            parts = line.split()
-            if "tw" in parts:
-                idx = parts.index("tw")
-                if idx + 1 < len(parts):
-                    return int(parts[idx + 1]), max_tw
-    return None
-
-
-def _wait_timewait_drain(service, *, read_tw=_read_linux_tw, sleep=time.sleep,
-                         monotonic=time.monotonic, max_wait_s=70.0):
-    if service != "shop":
-        return
-    reading = read_tw()
-    if reading is None:
-        return
-    tw, max_tw = reading
-    if max_tw <= 0 or tw < 0.65 * max_tw:
-        return
-    start = monotonic()
-    target = 0.50 * max_tw
-    while tw >= target and monotonic() - start < max_wait_s:
-        sleep(0.5)
-        reading = read_tw()
-        if reading is None:
-            return
-        tw, max_tw = reading
-        target = 0.50 * max_tw
-    print(f"tw_drain service={service} tw={tw}/{max_tw} waited_s={monotonic() - start:.1f}",
-          file=sys.stderr, flush=True)
 
 
 def schedule():
