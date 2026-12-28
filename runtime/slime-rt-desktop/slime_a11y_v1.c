@@ -156,6 +156,22 @@ static size_t utf8_char_count(const char *s, size_t len) {
     }
     return count;
 }
+
+static size_t utf8_char_lengths(const char *s, size_t len, uint8_t **out_lens) {
+    *out_lens = NULL;
+    size_t count = utf8_char_count(s, len);
+    if (count == 0) return 0;
+    uint8_t *lens = (uint8_t *)malloc(count);
+    if (!lens) return 0;
+    size_t idx = 0, i = 0;
+    while (i < len && idx < count) {
+        size_t start = i++;
+        while (i < len && ((unsigned char)s[i] & 0xC0u) == 0x80u) i++;
+        lens[idx++] = (uint8_t)(i - start);
+    }
+    *out_lens = lens;
+    return idx;
+}
 #endif
 
 static char *dup_bytes(const char *src, size_t len) {
@@ -286,7 +302,14 @@ static void populate_actions(struct accesskit_node *ak, uint32_t role, uint32_t 
 static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v1_t *a11y) {
     uint64_t root_id = effective_root_id_locked(a11y);
     uint64_t focus_id = (a11y->focus_id != 0) ? a11y->focus_id : root_id;
-    size_t cap = a11y->count + (a11y->has_single_window_root ? 0u : 1u);
+    size_t extra_runs = 0;
+    uint64_t max_id = root_id;
+    for (size_t i = 0; i < a11y->count; i++) {
+        if (a11y->nodes[i].id > max_id) max_id = a11y->nodes[i].id;
+        if (a11y->nodes[i].role == SLIME_DESKTOP_ROLE_TEXT_BOX) extra_runs++;
+    }
+    uint64_t next_synth = (max_id < UINT64_MAX - extra_runs - 1u) ? (max_id + 1u) : (1ULL << 61);
+    size_t cap = a11y->count + (a11y->has_single_window_root ? 0u : 1u) + extra_runs;
     if (cap == 0u) cap = 1u;
 
     struct accesskit_tree_update *update =
@@ -326,9 +349,34 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
     for (size_t i = 0; i < a11y->count; i++) {
         const slime_a11y_owned_node_t *n = &a11y->nodes[i];
         struct accesskit_node *ak = accesskit_node_new(map_role(n->role, n->flags));
-        accesskit_node_set_label_with_length(ak, n->name, n->name_len);
-        if (n->value && n->value_len > 0) {
-            accesskit_node_set_value_with_length(ak, n->value, n->value_len);
+        if (n->role == SLIME_DESKTOP_ROLE_LABEL) {
+            /* AccessKit's AT-SPI2 bridge exposes a label's text from `value`,
+             * while VoiceOver/NSAccessibility also reads `label`. */
+            if (n->value && n->value_len > 0 && strcmp(n->value, n->name) != 0) {
+                size_t comb_len = n->name_len + 2u + n->value_len;
+                char *comb = (char *)malloc(comb_len + 1u);
+                if (comb) {
+                    memcpy(comb, n->name, n->name_len);
+                    comb[n->name_len] = ':';
+                    comb[n->name_len + 1u] = ' ';
+                    memcpy(comb + n->name_len + 2u, n->value, n->value_len);
+                    comb[comb_len] = '\0';
+                    accesskit_node_set_label_with_length(ak, comb, comb_len);
+                    accesskit_node_set_value_with_length(ak, comb, comb_len);
+                    free(comb);
+                } else {
+                    accesskit_node_set_label_with_length(ak, n->name, n->name_len);
+                    accesskit_node_set_value_with_length(ak, n->name, n->name_len);
+                }
+            } else {
+                accesskit_node_set_label_with_length(ak, n->name, n->name_len);
+                accesskit_node_set_value_with_length(ak, n->name, n->name_len);
+            }
+        } else {
+            accesskit_node_set_label_with_length(ak, n->name, n->name_len);
+            if (n->value && n->value_len > 0) {
+                accesskit_node_set_value_with_length(ak, n->value, n->value_len);
+            }
         }
         if (n->w > 0.0f && n->h > 0.0f) {
             accesskit_rect bounds = accesskit_rect_new(
@@ -354,19 +402,38 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
         if (n->role == SLIME_DESKTOP_ROLE_DROPDOWN) {
             accesskit_node_set_expanded(ak, (n->flags & SLIME_DESKTOP_A11Y_EXPANDED) != 0);
         }
-        if (n->role == SLIME_DESKTOP_ROLE_TEXT_BOX &&
-            n->text_sel_start >= 0 && n->text_sel_end >= 0) {
-            size_t max_chars = n->value ? utf8_char_count(n->value, n->value_len) : 0u;
-            size_t anchor = (size_t)n->text_sel_start;
-            size_t focus = (size_t)n->text_sel_end;
-            if (anchor > max_chars) anchor = max_chars;
-            if (focus > max_chars) focus = max_chars;
-            accesskit_text_selection sel;
-            sel.anchor.node = (accesskit_node_id)n->id;
-            sel.anchor.character_index = anchor;
-            sel.focus.node = (accesskit_node_id)n->id;
-            sel.focus.character_index = focus;
-            accesskit_node_set_text_selection(ak, sel);
+        if (n->role == SLIME_DESKTOP_ROLE_TEXT_BOX) {
+            uint64_t run_id = next_synth++;
+            struct accesskit_node *run = accesskit_node_new(ACCESSKIT_ROLE_TEXT_RUN);
+            const char *txt = n->value ? n->value : "";
+            size_t tlen = n->value ? n->value_len : 0u;
+            accesskit_node_set_value_with_length(run, txt, tlen);
+            uint8_t *char_lens = NULL;
+            size_t nchars = utf8_char_lengths(txt, tlen, &char_lens);
+            if (nchars > 0 && char_lens) {
+                accesskit_node_set_character_lengths(run, nchars, char_lens);
+                free(char_lens);
+            }
+            if (n->w > 0.0f && n->h > 0.0f) {
+                accesskit_rect bounds = accesskit_rect_new(
+                    (double)n->x, (double)n->y,
+                    (double)n->x + (double)n->w, (double)n->y + (double)n->h);
+                accesskit_node_set_bounds(run, bounds);
+            }
+            accesskit_node_push_child(ak, (accesskit_node_id)run_id);
+            if (n->text_sel_start >= 0 && n->text_sel_end >= 0) {
+                size_t anchor = (size_t)n->text_sel_start;
+                size_t focus = (size_t)n->text_sel_end;
+                if (anchor > nchars) anchor = nchars;
+                if (focus > nchars) focus = nchars;
+                accesskit_text_selection sel;
+                sel.anchor.node = (accesskit_node_id)run_id;
+                sel.anchor.character_index = anchor;
+                sel.focus.node = (accesskit_node_id)run_id;
+                sel.focus.character_index = focus;
+                accesskit_node_set_text_selection(ak, sel);
+            }
+            accesskit_tree_update_push_node(update, (accesskit_node_id)run_id, run);
         }
         populate_actions(ak, n->role, n->flags);
         for (size_t j = 0; j < a11y->count; j++) {

@@ -2968,55 +2968,122 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                 .arg(rt_dir.join("slime-rt-native/slime_native_host.c"))
                 .arg(rt_dir.join("slime-rt-native/slime_app_x11_main.c"));
+            cmd.arg(format!("-I{}", rt_dir.join("slime-rt-desktop").display()))
+                .arg("-DSLIME_HAS_A11Y");
+            if cfg!(target_os = "macos") {
+                cmd.arg("-DSLIME_HAS_MACOS_MENU");
+            }
+            cmd.arg(rt_dir.join("slime-rt-desktop/slime_desktop_v1.c"))
+                .arg(rt_dir.join("slime-rt-desktop/slime_window_sdl.c"))
+                .arg(rt_dir.join("slime-rt-desktop/slime_a11y_v1.c"));
             if cfg!(target_os = "macos") {
                 cmd.args(["-x", "objective-c", "-fobjc-arc"])
-                    .arg(rt_dir.join("slime-rt-native/slime_window_appkit.m"))
-                    .args(["-framework", "AppKit", "-framework", "CoreGraphics", "-Wl,-dead_strip"]);
-            } else {
-                cmd.arg(format!("-I{}", rt_dir.join("slime-rt-desktop").display()))
-                    .arg(rt_dir.join("slime-rt-desktop/slime_desktop_v1.c"))
-                    .arg(rt_dir.join("slime-rt-desktop/slime_window_sdl.c"));
-                let mut pc = ProcessCommand::new("pkg-config");
-                if std::env::var_os("PKG_CONFIG_PATH").is_none()
-                    && Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir()
-                {
-                    pc.env("PKG_CONFIG_PATH", "/opt/slime-desktop/prefix/lib/pkgconfig");
+                    .arg(rt_dir.join("slime-rt-desktop/slime_menu_macos.m"))
+                    .args(["-x", "none"]);
+            }
+            let mut pc = ProcessCommand::new("pkg-config");
+            let mut pc_ttf = ProcessCommand::new("pkg-config");
+            if std::env::var_os("PKG_CONFIG_PATH").is_none() {
+                let extra = if cfg!(target_os = "macos") {
+                    let parts = [
+                        "/opt/homebrew/lib/pkgconfig",
+                        "/opt/homebrew/opt/sdl3/lib/pkgconfig",
+                        "/opt/homebrew/opt/sdl3_ttf/lib/pkgconfig",
+                    ];
+                    let found: Vec<&str> = parts
+                        .into_iter()
+                        .filter(|p| Path::new(p).is_dir())
+                        .collect();
+                    if found.is_empty() { None } else { Some(found.join(":")) }
+                } else if Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir() {
+                    Some("/opt/slime-desktop/prefix/lib/pkgconfig".to_owned())
+                } else {
+                    None
+                };
+                if let Some(p) = extra {
+                    pc.env("PKG_CONFIG_PATH", &p);
+                    pc_ttf.env("PKG_CONFIG_PATH", &p);
                 }
-                let pc_ttf = {
-                    let mut p = ProcessCommand::new("pkg-config");
-                    if std::env::var_os("PKG_CONFIG_PATH").is_none()
-                        && Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir()
+            }
+            let (pc_out, has_ttf) = match pc_ttf.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output() {
+                Ok(o) if o.status.success() => (Ok(o), true),
+                _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
+            };
+            match pc_out {
+                Ok(o) if o.status.success() => {
+                    cmd.arg("-DSLIME_HAS_SDL3");
+                    if has_ttf {
+                        cmd.arg("-DSLIME_HAS_SDL3_TTF");
+                    }
+                    let pc_stdout = String::from_utf8_lossy(&o.stdout);
+                    for tok in pc_stdout.split_whitespace() {
+                        cmd.arg(tok);
+                    }
+                    if cfg!(target_os = "macos") {
+                        if Path::new("/opt/homebrew/lib").is_dir()
+                            && !pc_stdout.contains("/opt/homebrew/lib")
+                        {
+                            cmd.arg("-Wl,-rpath,/opt/homebrew/lib");
+                        }
+                    } else if Path::new("/opt/slime-desktop/prefix/lib").is_dir()
+                        && !pc_stdout.contains("/opt/slime-desktop/prefix/lib")
                     {
-                        p.env("PKG_CONFIG_PATH", "/opt/slime-desktop/prefix/lib/pkgconfig");
-                    }
-                    p.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output()
-                };
-                let (pc_out, has_ttf) = match pc_ttf {
-                    Ok(o) if o.status.success() => (Ok(o), true),
-                    _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
-                };
-                match pc_out {
-                    Ok(o) if o.status.success() => {
-                        cmd.arg("-DSLIME_HAS_SDL3");
-                        if has_ttf {
-                            cmd.arg("-DSLIME_HAS_SDL3_TTF");
-                        }
-                        for tok in String::from_utf8_lossy(&o.stdout).split_whitespace() {
-                            cmd.arg(tok);
-                        }
-                        if Path::new("/opt/slime-desktop/prefix/lib").is_dir() {
-                            cmd.arg("-Wl,-rpath,/opt/slime-desktop/prefix/lib");
-                        }
-                    }
-                    _ => {
-                        return Err(
-                            "native --window build requires SDL3 (install libsdl3-dev or set PKG_CONFIG_PATH)"
-                                .to_owned()
-                                .into(),
-                        );
+                        cmd.arg("-Wl,-rpath,/opt/slime-desktop/prefix/lib");
                     }
                 }
-                cmd.args(["-lm", "-Wl,--gc-sections"]);
+                _ => {
+                    return Err(
+                        "native --window build requires SDL3 (install libsdl3-dev / brew install sdl3 or set PKG_CONFIG_PATH)"
+                            .to_owned()
+                            .into(),
+                    );
+                }
+            }
+            let ak_candidates: Vec<(std::path::PathBuf, std::path::PathBuf)> = {
+                let mut v = Vec::new();
+                if let Some(dir) = std::env::var_os("SLIME_ACCESSKIT_DIR") {
+                    let root = std::path::PathBuf::from(dir);
+                    v.push((root.join("include"), root.join("lib")));
+                    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                        v.push((root.join("include"), root.join("lib/macos/arm64/static")));
+                    }
+                }
+                if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    if let Some(home) = std::env::var_os("HOME") {
+                        let root = std::path::PathBuf::from(home).join(".cache/slime-desktop/accesskit-c-0.24.0");
+                        v.push((root.join("include"), root.join("lib/macos/arm64/static")));
+                    }
+                }
+                v.push((
+                    std::path::PathBuf::from("/opt/slime-desktop/prefix/include"),
+                    std::path::PathBuf::from("/opt/slime-desktop/prefix/lib"),
+                ));
+                v
+            };
+            if let Some((ak_inc, ak_lib)) = ak_candidates.into_iter().find(|(inc, lib)| {
+                inc.join("accesskit.h").is_file()
+                    && (lib.join("libaccesskit.a").is_file() || lib.join("libaccesskit.so").is_file())
+            }) {
+                cmd.arg("-DSLIME_HAS_ACCESSKIT")
+                    .arg(format!("-I{}", ak_inc.display()));
+                if cfg!(target_os = "macos") && ak_lib.join("libaccesskit.a").is_file() {
+                    cmd.arg(ak_lib.join("libaccesskit.a"));
+                } else {
+                    cmd.arg(format!("-L{}", ak_lib.display()))
+                        .arg(format!("-Wl,-rpath,{}", ak_lib.display()))
+                        .arg("-laccesskit");
+                }
+            }
+            if cfg!(target_os = "macos") {
+                cmd.args([
+                    "-framework", "AppKit",
+                    "-framework", "Foundation",
+                    "-framework", "CoreGraphics",
+                    "-lm", "-pthread",
+                    "-Wl,-dead_strip",
+                ]);
+            } else {
+                cmd.args(["-lm", "-pthread", "-Wl,--gc-sections"]);
             }
             let output = cmd.arg("-o").arg(&bin_out)
                 .output()

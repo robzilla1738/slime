@@ -149,7 +149,7 @@ fn run_native_window(bin: &Path, input_bits: u32, frames: u32) -> String {
     let report = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let backend = parse_json_py(&report, "d['backend']");
     if cfg!(target_os = "macos") {
-        assert_eq!(backend, "appkit");
+        assert_eq!(backend, "sdl-cocoa");
     } else {
         assert!(backend == "sdl-x11" || backend == "sdl-wayland", "unexpected backend: {backend}");
     }
@@ -160,24 +160,32 @@ fn run_native_window(bin: &Path, input_bits: u32, frames: u32) -> String {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn appkit_input_resize_and_display_readback() {
-    let tmp = unique_tmp("appkit");
-    let app = tmp.join("window");
-    let build = Command::new("clang")
-        .current_dir(repo_root())
-        .args([
-            "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iruntime/slime-rt-native",
-            "runtime/slime-rt-c/slime_rt.c",
-            "runtime/slime-rt-native/slime_native_host.c",
-            "runtime/slime-rt-native/slime_window_appkit.m",
-            "crates/slime-cli/tests/window_appkit.m",
-            "-framework", "AppKit", "-o",
-        ])
-        .arg(&app)
-        .output()
-        .expect("build AppKit probe");
+fn macos_menu_and_accesskit_roundtrip() {
+    let tmp = unique_tmp("macos_stage_f");
+    let app = tmp.join("menu_a11y_probe");
+    let mut cmd = Command::new("clang");
+    cmd.current_dir(repo_root()).args([
+        "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Iruntime/slime-rt-desktop",
+        "runtime/slime-rt-desktop/slime_a11y_v1.c",
+        "runtime/slime-rt-desktop/slime_menu_macos.m",
+        "runtime/slime-rt-desktop/test_slime_menu_macos.m",
+        "-framework", "AppKit", "-framework", "Foundation", "-framework", "CoreGraphics",
+        "-lm", "-pthread",
+    ]);
+    if let Some(home) = std::env::var_os("HOME") {
+        let ak = std::path::PathBuf::from(home).join(".cache/slime-desktop/accesskit-c-0.24.0");
+        if ak.join("include/accesskit.h").is_file()
+            && ak.join("lib/macos/arm64/static/libaccesskit.a").is_file()
+        {
+            cmd.arg("-DSLIME_HAS_ACCESSKIT")
+                .arg(format!("-I{}", ak.join("include").display()))
+                .arg(ak.join("lib/macos/arm64/static/libaccesskit.a"));
+        }
+    }
+    let build = cmd.arg("-o").arg(&app).output().expect("build Stage F macOS probe");
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
-    let run = Command::new(&app).output().expect("run AppKit probe");
+    let run = Command::new(&app).output().expect("run Stage F macOS probe");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let _ = fs::remove_dir_all(tmp);
 }

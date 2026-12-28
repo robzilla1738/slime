@@ -21,6 +21,13 @@ slime_io_err_t slime_menu_macos_set(
 
 void slime_menu_macos_clear(void);
 
+/*
+ * Returns the Objective-C class name of `ns_window` if it is an NSWindow subclass
+ * that does not override `accessibilityFocusedUIElement` (e.g. SDL3's window class),
+ * or NULL if AccessKit's focus forwarder should not be installed.
+ */
+const char *slime_macos_window_class_if_needs_forwarder(void *ns_window);
+
 #ifdef __cplusplus
 }
 #endif

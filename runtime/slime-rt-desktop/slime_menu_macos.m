@@ -3,6 +3,7 @@
  * Compiled with `-fobjc-arc -framework AppKit` only on macOS desktop window builds.
  */
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #include "slime_menu_macos.h"
 #include <ctype.h>
 #include <string.h>
@@ -214,4 +215,16 @@ void slime_menu_macos_clear(void) {
             g_menu_target = nil;
         }
     }
+}
+
+const char *slime_macos_window_class_if_needs_forwarder(void *ns_window) {
+    if (!ns_window) return NULL;
+    NSWindow *w = (__bridge NSWindow *)ns_window;
+    Class cls = object_getClass(w);
+    if (!cls || cls == [NSWindow class]) return NULL;
+    SEL sel = @selector(accessibilityFocusedUIElement);
+    Method own = class_getInstanceMethod(cls, sel);
+    Method base = class_getInstanceMethod([NSWindow class], sel);
+    if (own && base && own != base) return NULL;
+    return class_getName(cls);
 }
