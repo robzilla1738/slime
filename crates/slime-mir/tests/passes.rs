@@ -697,3 +697,114 @@ fn projected_loans_follow_each_possible_owner_at_branches_and_loops() {
     assert_eq!(conflicts(f.clone(), 0), [20, 30]);
     assert_eq!(conflicts(f, 1), [30]);
 }
+
+fn build_scaling_module(steps: usize) -> Module {
+    let span = sp(0, 1);
+    let mut m = Module::new("scaling");
+    let mut f = Function::new("big_loop", Type::I64, span);
+    let acc = f.add_param("acc", Type::I64, false, span);
+    let flag = f.add_param("flag", Type::Bool, false, span);
+    let total = f.add_local("total", Type::I64, true, span);
+    let entry = f.add_block();
+    let header = f.add_block();
+    let exit = f.add_block();
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(total),
+        rvalue: Rvalue::Use(Operand::copy_local(acc)),
+        span,
+    });
+    f.block_mut(entry).set_term(Terminator::Goto(header));
+
+    let mut cur = header;
+    for i in 0..steps {
+        let v = f.add_local(format!("v{i}"), Type::I64, false, span);
+        let t_then = f.add_local(format!("tt{i}"), Type::I64, false, span);
+        let t_else = f.add_local(format!("te{i}"), Type::I64, false, span);
+        let b_then = f.add_block();
+        let b_else = f.add_block();
+        let b_join = f.add_block();
+        f.block_mut(cur).push(Statement::Assign {
+            place: Place::local(v),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(total),
+                rhs: Operand::Const(ConstValue::I64(i as i64)),
+            },
+            span,
+        });
+        f.block_mut(cur).set_term(Terminator::Branch {
+            cond: Operand::copy_local(flag),
+            then_block: b_then,
+            else_block: b_else,
+            span,
+        });
+        f.block_mut(b_then).push(Statement::Assign {
+            place: Place::local(t_then),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(v),
+                rhs: Operand::Const(ConstValue::I64(1)),
+            },
+            span,
+        });
+        f.block_mut(b_then).push(Statement::Assign {
+            place: Place::local(total),
+            rvalue: Rvalue::Use(Operand::copy_local(t_then)),
+            span,
+        });
+        f.block_mut(b_then).set_term(Terminator::Goto(b_join));
+        f.block_mut(b_else).push(Statement::Assign {
+            place: Place::local(t_else),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(v),
+                rhs: Operand::Const(ConstValue::I64(2)),
+            },
+            span,
+        });
+        f.block_mut(b_else).push(Statement::Assign {
+            place: Place::local(total),
+            rvalue: Rvalue::Use(Operand::copy_local(t_else)),
+            span,
+        });
+        f.block_mut(b_else).set_term(Terminator::Goto(b_join));
+        cur = b_join;
+    }
+    f.block_mut(cur).set_term(Terminator::Branch {
+        cond: Operand::copy_local(flag),
+        then_block: header,
+        else_block: exit,
+        span,
+    });
+    f.block_mut(exit).set_term(Terminator::Return {
+        value: Operand::copy_local(total),
+        span,
+    });
+    m.add_function(f);
+    m
+}
+
+#[test]
+fn ownership_check_scales_near_linearly_4x_size_within_5x_time() {
+    let measure = |steps: usize| {
+        let base = build_scaling_module(steps);
+        // Warm run to stabilize allocator/caches.
+        let mut warm = base.clone();
+        verify_all(&mut warm).expect("scaling module must pass verify_all");
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let mut m = base.clone();
+            let start = std::time::Instant::now();
+            verify_all(&mut m).expect("scaling module must pass verify_all");
+            best = best.min(start.elapsed());
+        }
+        best
+    };
+    let t_400 = measure(133); // ~400 blocks, ~400 locals in a wrapping loop
+    let t_1600 = measure(533); // ~1600 blocks, ~1600 locals in a wrapping loop
+    let ratio = t_1600.as_secs_f64() / t_400.as_secs_f64().max(1e-6);
+    assert!(
+        ratio <= 5.0,
+        "expected 1600-block ownership check ({t_1600:?}) <= 5x 400-block ({t_400:?}), got {ratio:.2}x"
+    );
+}

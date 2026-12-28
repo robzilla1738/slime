@@ -1,4 +1,5 @@
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, BinaryHeap};
+use std::rc::Rc;
 
 use crate::ir::{
     BasicBlock, ConstValue, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator,
@@ -11,7 +12,7 @@ use crate::verify::place_type;
 mod control_flow;
 #[path = "move_states.rs"]
 mod move_states;
-use move_states::MoveStates;
+use move_states::{MoveStateView, MoveStates};
 
 #[derive(Clone, Debug, Default)]
 pub struct OwnershipReport {
@@ -256,12 +257,12 @@ struct FlowState<'a> {
     indices: &'a [IndexFact],
     single_def: &'a [bool],
     moves: MoveStates,
-    borrows: BTreeMap<LocalId, Vec<ActiveBorrow>>,
+    borrows: Rc<BTreeMap<LocalId, Vec<ActiveBorrow>>>,
     // Monotone filters. Expired loans may cause an extra scan but a live
     // loan always has its target and dynamic bounds recorded.
-    targets: BTreeSet<LocalId>,
-    bounds: BTreeSet<LocalId>,
-    heap_allocs: BTreeSet<LocalId>,
+    targets: Rc<BTreeSet<LocalId>>,
+    bounds: Rc<BTreeSet<LocalId>>,
+    heap_allocs: Rc<BTreeSet<LocalId>>,
 }
 
 impl<'a> FlowState<'a> {
@@ -271,6 +272,30 @@ impl<'a> FlowState<'a> {
 
     fn borrows_for(&self, local: LocalId) -> &[ActiveBorrow] {
         self.borrows.get(&local).map_or(&[], Vec::as_slice)
+    }
+
+    fn remove_borrow(&mut self, local: LocalId) {
+        if self.borrows.contains_key(&local) {
+            Rc::make_mut(&mut self.borrows).remove(&local);
+        }
+    }
+
+    fn set_borrows(&mut self, local: LocalId, loans: Vec<ActiveBorrow>) {
+        if !loans.is_empty() {
+            Rc::make_mut(&mut self.borrows).insert(local, loans);
+        }
+    }
+
+    fn set_heap_alloc(&mut self, local: LocalId) {
+        if !self.heap_allocs.contains(&local) {
+            Rc::make_mut(&mut self.heap_allocs).insert(local);
+        }
+    }
+
+    fn remove_heap_alloc(&mut self, local: LocalId) {
+        if self.heap_allocs.contains(&local) {
+            Rc::make_mut(&mut self.heap_allocs).remove(&local);
+        }
     }
 
     fn projected_loans<'b>(&'b self, source: &Place) -> impl Iterator<Item = (&'b ActiveBorrow, &'b [StaticProj])> {
@@ -287,15 +312,21 @@ impl<'a> FlowState<'a> {
     fn write_loans(&mut self, local: LocalId, path: &[StaticProj], incoming: Vec<ActiveBorrow>) {
         // An unknown index may leave every old element intact on some path.
         if !path.iter().any(|p| matches!(p, StaticProj::Index(_))) {
-            if let Entry::Occupied(mut entry) = self.borrows.entry(local) {
-                entry.get_mut().retain(|loan| !loan.borrower_path.starts_with(path));
-                if entry.get().is_empty() {
-                    entry.remove();
+            let needs_prune = self
+                .borrows
+                .get(&local)
+                .is_some_and(|loans| loans.iter().any(|loan| loan.borrower_path.starts_with(path)));
+            if needs_prune {
+                if let Entry::Occupied(mut entry) = Rc::make_mut(&mut self.borrows).entry(local) {
+                    entry.get_mut().retain(|loan| !loan.borrower_path.starts_with(path));
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
             }
         }
         if !incoming.is_empty() {
-            let loans = self.borrows.entry(local).or_default();
+            let loans = Rc::make_mut(&mut self.borrows).entry(local).or_default();
             for mut loan in incoming {
                 loan.borrower = local;
                 loan.borrower_path.splice(..0, path.iter().copied());
@@ -314,11 +345,15 @@ impl<'a> FlowState<'a> {
 
     fn record_sources(&mut self, loans: &[ActiveBorrow]) {
         for loan in loans {
-            self.targets.insert(loan.target.local);
+            if !self.targets.contains(&loan.target.local) {
+                Rc::make_mut(&mut self.targets).insert(loan.target.local);
+            }
             if let Some(range) = loan.range {
                 for bound in [range.start, range.end] {
                     if let Some(BoundVal::Local(local)) = bound {
-                        self.bounds.insert(local);
+                        if !self.bounds.contains(&local) {
+                            Rc::make_mut(&mut self.bounds).insert(local);
+                        }
                     }
                 }
             }
@@ -331,10 +366,10 @@ impl<'a> FlowState<'a> {
             indices,
             single_def,
             moves,
-            borrows: BTreeMap::new(),
-            targets: BTreeSet::new(),
-            bounds: BTreeSet::new(),
-            heap_allocs: BTreeSet::new(),
+            borrows: Rc::new(BTreeMap::new()),
+            targets: Rc::new(BTreeSet::new()),
+            bounds: Rc::new(BTreeSet::new()),
+            heap_allocs: Rc::new(BTreeSet::new()),
         }
     }
 
@@ -344,22 +379,55 @@ impl<'a> FlowState<'a> {
         debug_assert!(std::ptr::eq(self.indices, other.indices));
         debug_assert!(std::ptr::eq(self.single_def, other.single_def));
         let mut changed = self.moves.join_from(&other.moves);
-        self.targets.extend(&other.targets);
-        self.bounds.extend(&other.bounds);
-        for (&local, incoming) in &other.borrows {
-            let loans = self.borrows.entry(local).or_insert_with(|| {
+        if !Rc::ptr_eq(&self.targets, &other.targets) && !other.targets.is_empty() {
+            if self.targets.is_empty() {
+                self.targets = Rc::clone(&other.targets);
+            } else if other.targets.iter().any(|l| !self.targets.contains(l)) {
+                Rc::make_mut(&mut self.targets).extend(other.targets.iter().copied());
+            }
+        }
+        if !Rc::ptr_eq(&self.bounds, &other.bounds) && !other.bounds.is_empty() {
+            if self.bounds.is_empty() {
+                self.bounds = Rc::clone(&other.bounds);
+            } else if other.bounds.iter().any(|l| !self.bounds.contains(l)) {
+                Rc::make_mut(&mut self.bounds).extend(other.bounds.iter().copied());
+            }
+        }
+        if !Rc::ptr_eq(&self.borrows, &other.borrows) && !other.borrows.is_empty() {
+            if self.borrows.is_empty() {
+                self.borrows = Rc::clone(&other.borrows);
                 changed = true;
-                Vec::new()
-            });
-            for loan in incoming {
-                if !loans.iter().any(|existing| existing.same_obligation(loan)) {
-                    loans.push(loan.clone());
-                    changed = true;
+            } else {
+                for (&local, incoming) in other.borrows.iter() {
+                    let missing = match self.borrows.get(&local) {
+                        None => true,
+                        Some(loans) => incoming
+                            .iter()
+                            .any(|loan| !loans.iter().any(|existing| existing.same_obligation(loan))),
+                    };
+                    if !missing {
+                        continue;
+                    }
+                    let loans = Rc::make_mut(&mut self.borrows).entry(local).or_default();
+                    for loan in incoming {
+                        if !loans.iter().any(|existing| existing.same_obligation(loan)) {
+                            loans.push(loan.clone());
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
-        for &local in &other.heap_allocs {
-            changed |= self.heap_allocs.insert(local);
+        if !Rc::ptr_eq(&self.heap_allocs, &other.heap_allocs) && !other.heap_allocs.is_empty() {
+            if self.heap_allocs.is_empty() {
+                self.heap_allocs = Rc::clone(&other.heap_allocs);
+                changed = true;
+            } else if other.heap_allocs.iter().any(|l| !self.heap_allocs.contains(l)) {
+                let dst = Rc::make_mut(&mut self.heap_allocs);
+                for &local in other.heap_allocs.iter() {
+                    changed |= dst.insert(local);
+                }
+            }
         }
         changed
     }
@@ -405,33 +473,153 @@ fn operand_places(op: &Operand, out: &mut Vec<Place>) {
     }
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct LocalBitSet {
+    words: Vec<u64>,
+}
+
+impl LocalBitSet {
+    fn with_len(bits: usize) -> Self {
+        Self {
+            words: vec![0; bits.div_ceil(64)],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    fn contains(&self, bit: usize) -> bool {
+        self.words
+            .get(bit / 64)
+            .is_some_and(|w| (w & (1u64 << (bit % 64))) != 0)
+    }
+
+    fn insert(&mut self, bit: usize) -> bool {
+        let word = &mut self.words[bit / 64];
+        let mask = 1u64 << (bit % 64);
+        let was_unset = (*word & mask) == 0;
+        *word |= mask;
+        was_unset
+    }
+
+    fn remove(&mut self, bit: usize) {
+        if let Some(word) = self.words.get_mut(bit / 64) {
+            *word &= !(1u64 << (bit % 64));
+        }
+    }
+
+    fn union_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            let next = *dst | src;
+            changed |= next != *dst;
+            *dst = next;
+        }
+        changed
+    }
+}
+
 // A projected write needs storage for the local, but does not read the
 // previous value of the field. An empty path set denotes storage alone.
+// Invariant: `whole` and `fields` are disjoint; a whole-live local shadows any
+// field paths until a full definition clears it.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct LivePlaces {
-    whole: BTreeSet<LocalId>,
+    whole: LocalBitSet,
     fields: BTreeMap<LocalId, BTreeSet<Vec<StaticProj>>>,
 }
 
 impl LivePlaces {
-    fn contains(&self, local: &LocalId) -> bool {
-        self.whole.contains(local) || self.fields.contains_key(local)
-    }
-
-    fn remove(&mut self, local: &LocalId) {
-        self.whole.remove(local);
-        self.fields.remove(local);
-    }
-
-    fn merge(&mut self, other: &Self) {
-        self.whole.extend(&other.whole);
-        for (&local, paths) in &other.fields {
-            self.fields.entry(local).or_default().extend(paths.iter().cloned());
+    fn with_locals(num_locals: usize) -> Self {
+        Self {
+            whole: LocalBitSet::with_len(num_locals),
+            fields: BTreeMap::new(),
         }
     }
 
-    fn before_stmt(&mut self, stmt: &Statement, record: Option<(usize, &mut Vec<LoanEnd>)>) -> Option<LocalId> {
-        let (uses, def) = stmt_uses_and_def(stmt);
+    fn clear(&mut self) {
+        self.whole.clear();
+        self.fields.clear();
+    }
+
+    fn contains(&self, local: &LocalId) -> bool {
+        self.whole.contains(local.index()) || self.fields.contains_key(local)
+    }
+
+    fn insert_whole(&mut self, local: LocalId) {
+        if self.whole.insert(local.index()) && !self.fields.is_empty() {
+            self.fields.remove(&local);
+        }
+    }
+
+    fn remove(&mut self, local: &LocalId) {
+        self.whole.remove(local.index());
+        if !self.fields.is_empty() {
+            self.fields.remove(local);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if self.whole.union_from(&other.whole) && !self.fields.is_empty() {
+            self.fields.retain(|local, _| !self.whole.contains(local.index()));
+        }
+        for (&local, paths) in &other.fields {
+            if !self.whole.contains(local.index()) {
+                self.fields.entry(local).or_default().extend(paths.iter().cloned());
+            }
+        }
+    }
+
+    fn add_place_read(&mut self, place: &Place) {
+        if place.projections.is_empty() {
+            self.insert_whole(place.local);
+            return;
+        }
+        let path = loan_path(place, &[]);
+        if path.is_empty() {
+            self.insert_whole(place.local);
+        } else if !self.whole.contains(place.local.index()) {
+            self.fields.entry(place.local).or_default().insert(path);
+        }
+        for proj in &place.projections {
+            if let Projection::Index(idx) = proj {
+                self.insert_whole(*idx);
+            }
+        }
+    }
+
+    fn kill_and_add_reads<'a>(
+        &mut self,
+        stmt: &Statement,
+        def: Option<LocalId>,
+        reads: &[&'a Place],
+    ) {
+        if let Some(local) = def {
+            self.remove(&local);
+        } else if let Statement::Assign { place, .. } = stmt {
+            if !self.whole.contains(place.local.index()) {
+                if let Some(path) = static_proj_path(&place.projections) {
+                    self.fields
+                        .entry(place.local)
+                        .or_default()
+                        .retain(|p| !p.starts_with(&path));
+                }
+            }
+        }
+        for place in reads {
+            self.add_place_read(place);
+        }
+    }
+
+    fn before_stmt<'a>(
+        &mut self,
+        stmt: &'a Statement,
+        reads: &mut Vec<&'a Place>,
+        record: Option<(usize, &mut Vec<LoanEnd>)>,
+    ) -> Option<LocalId> {
+        reads.clear();
+        let def = visit_stmt_uses_and_def(stmt, |p| reads.push(p));
         if let Some((statement, ends)) = record {
             // Only reads and destinations can lose loans across this statement.
             // Capture their live fields before walking backwards over the write.
@@ -440,128 +628,152 @@ impl LivePlaces {
                 _ => def,
             };
             let first = ends.len();
-            for &local in uses.whole.iter().chain(uses.fields.keys()).chain(written.iter()) {
-                if !self.whole.contains(&local) && !ends[first..].iter().any(|end| end.local == local) {
+            let mut push_end = |local: LocalId| {
+                if !self.whole.contains(local.index())
+                    && !ends[first..].iter().any(|end| end.local == local)
+                {
                     ends.push(LoanEnd {
                         statement,
                         local,
                         remaining: self.fields.get(&local).cloned().unwrap_or_default(),
                     });
                 }
+            };
+            for place in reads.iter() {
+                push_end(place.local);
+                for proj in &place.projections {
+                    if let Projection::Index(idx) = proj {
+                        push_end(*idx);
+                    }
+                }
+            }
+            if let Some(local) = written {
+                push_end(local);
             }
         }
-        if let Some(local) = def {
-            self.remove(&local);
-        } else if let Statement::Assign { place, .. } = stmt {
-            if let Some(path) = static_proj_path(&place.projections) {
-                self.fields.entry(place.local).or_default().retain(|p| !p.starts_with(&path));
-            }
-        }
-        self.merge(&uses);
+        self.kill_and_add_reads(stmt, def, reads);
         def
     }
 }
 
-fn place_read_locals(p: &Place, out: &mut LivePlaces) {
-    let path = loan_path(p, &[]);
-    if path.is_empty() {
-        out.whole.insert(p.local);
-    } else {
-        out.fields.entry(p.local).or_default().insert(path);
-    }
-    for proj in &p.projections {
-        if let Projection::Index(idx) = proj {
-            out.whole.insert(*idx);
+fn for_each_successor(term: &Terminator, mut f: impl FnMut(BlockId)) {
+    match term {
+        Terminator::Goto(b) => f(*b),
+        Terminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => {
+            f(*then_block);
+            f(*else_block);
         }
+        Terminator::SwitchInt {
+            targets, otherwise, ..
+        } => {
+            for &(_, b) in targets {
+                f(b);
+            }
+            f(*otherwise);
+        }
+        Terminator::Call { next, .. } => f(*next),
+        Terminator::Return { .. } | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
     }
 }
 
-fn add_op_locals(op: &Operand, uses: &mut LivePlaces) {
+fn place_mentions_local(place: &Place, target: LocalId) -> bool {
+    place.local == target
+        || place
+            .projections
+            .iter()
+            .any(|proj| matches!(proj, Projection::Index(idx) if *idx == target))
+}
+
+fn visit_op_places<'a>(op: &'a Operand, on_read: &mut impl FnMut(&'a Place)) {
     if let Operand::Copy(p) | Operand::Move(p) = op {
-        place_read_locals(p, uses);
+        on_read(p);
     }
 }
 
-fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
-    let mut uses = LivePlaces::default();
+fn visit_stmt_uses_and_def<'a>(
+    stmt: &'a Statement,
+    mut on_read: impl FnMut(&'a Place),
+) -> Option<LocalId> {
     let mut def = None;
     match stmt {
         Statement::Assign { place, rvalue, .. } => {
             if place.is_plain_local() {
                 def = Some(place.local);
             } else if static_proj_path(&place.projections).is_none() {
-                place_read_locals(place, &mut uses);
+                on_read(place);
             }
             match rvalue {
                 Rvalue::Use(op)
                 | Rvalue::UnaryOp { operand: op, .. }
-                | Rvalue::Cast { operand: op, .. } => add_op_locals(op, &mut uses),
+                | Rvalue::Cast { operand: op, .. } => visit_op_places(op, &mut on_read),
                 Rvalue::Subslice { place, start, end, .. } => {
-                    place_read_locals(place, &mut uses);
-                    add_op_locals(start, &mut uses);
-                    add_op_locals(end, &mut uses);
+                    on_read(place);
+                    visit_op_places(start, &mut on_read);
+                    visit_op_places(end, &mut on_read);
                 }
                 Rvalue::Borrow { place: bp, .. } | Rvalue::EnumTag(bp) | Rvalue::Len(bp) => {
-                    place_read_locals(bp, &mut uses)
+                    on_read(bp)
                 }
                 Rvalue::BinaryOp { lhs, rhs, .. } => {
-                    add_op_locals(lhs, &mut uses);
-                    add_op_locals(rhs, &mut uses);
+                    visit_op_places(lhs, &mut on_read);
+                    visit_op_places(rhs, &mut on_read);
                 }
                 Rvalue::Aggregate { operands, .. } => {
                     for op in operands {
-                        add_op_locals(op, &mut uses);
+                        visit_op_places(op, &mut on_read);
                     }
                 }
                 Rvalue::ReadGlobal(_) | Rvalue::StaticBytes(_) => {}
-                Rvalue::TableNew { capacity, .. } => add_op_locals(capacity, &mut uses),
+                Rvalue::TableNew { capacity, .. } => visit_op_places(capacity, &mut on_read),
                 Rvalue::SliceOffset { base, sub } => {
-                    place_read_locals(base, &mut uses);
-                    place_read_locals(sub, &mut uses);
+                    on_read(base);
+                    on_read(sub);
                 }
                 Rvalue::BufferView { table, .. }
                 | Rvalue::FreezeBuffer { table }
-                | Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
+                | Rvalue::TableLen { table } => on_read(table),
                 Rvalue::TableContains { table, handle }
                 | Rvalue::TableGet { table, handle }
                 | Rvalue::TableGetMut { table, handle } => {
-                    place_read_locals(table, &mut uses);
-                    add_op_locals(handle, &mut uses);
+                    on_read(table);
+                    visit_op_places(handle, &mut on_read);
                 }
                 Rvalue::TableInsert { table, value }
                 | Rvalue::TableTryInsert { table, value, .. } => {
-                    place_read_locals(table, &mut uses);
-                    add_op_locals(value, &mut uses);
+                    on_read(table);
+                    visit_op_places(value, &mut on_read);
                 }
                 Rvalue::TableGetAt { table, dense_index }
                 | Rvalue::TableHandleAt { table, dense_index }
                 | Rvalue::ColumnsGetAt { columns: table, index: dense_index } => {
-                    place_read_locals(table, &mut uses);
-                    add_op_locals(dense_index, &mut uses);
+                    on_read(table);
+                    visit_op_places(dense_index, &mut on_read);
                 }
-                Rvalue::ColumnsNew { capacity, .. } => add_op_locals(capacity, &mut uses),
+                Rvalue::ColumnsNew { capacity, .. } => visit_op_places(capacity, &mut on_read),
                 Rvalue::ColumnsLen { columns: table }
                 | Rvalue::ColumnsCap { columns: table }
                 | Rvalue::ColumnsProject { columns: table, .. }
                 | Rvalue::ColumnsViewLen { view: table }
                 | Rvalue::ColumnsViewField { view: table, .. }
                 | Rvalue::TableIntoColumns { table }
-                | Rvalue::ColumnsIntoTable { columns: table, .. } => {
-                    place_read_locals(table, &mut uses)
-                }
+                | Rvalue::ColumnsIntoTable { columns: table, .. } => on_read(table),
                 Rvalue::ColumnsTryPush { columns, value, .. } => {
-                    place_read_locals(columns, &mut uses);
-                    add_op_locals(value, &mut uses);
+                    on_read(columns);
+                    visit_op_places(value, &mut on_read);
                 }
-                Rvalue::Alloc { count, .. } => add_op_locals(count, &mut uses),
+                Rvalue::Alloc { count, .. } => visit_op_places(count, &mut on_read),
             }
         }
-        Statement::WriteGlobal { value, .. } => add_op_locals(value, &mut uses),
+        Statement::WriteGlobal { value, .. } => visit_op_places(value, &mut on_read),
         Statement::TableReserve {
             table, additional, ..
         } => {
-            place_read_locals(table, &mut uses);
-            add_op_locals(additional, &mut uses);
+            on_read(table);
+            visit_op_places(additional, &mut on_read);
         }
         Statement::TableSet {
             table,
@@ -569,9 +781,9 @@ fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
             value,
             ..
         } => {
-            place_read_locals(table, &mut uses);
-            add_op_locals(handle, &mut uses);
-            add_op_locals(value, &mut uses);
+            on_read(table);
+            visit_op_places(handle, &mut on_read);
+            visit_op_places(value, &mut on_read);
         }
         Statement::TableSetAt {
             table,
@@ -579,9 +791,9 @@ fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
             value,
             ..
         } => {
-            place_read_locals(table, &mut uses);
-            add_op_locals(dense_index, &mut uses);
-            add_op_locals(value, &mut uses);
+            on_read(table);
+            visit_op_places(dense_index, &mut on_read);
+            visit_op_places(value, &mut on_read);
         }
         Statement::TableRemove {
             table, handle, dst, ..
@@ -589,13 +801,13 @@ fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
         | Statement::TableSwapRemove {
             table, handle, dst, ..
         } => {
-            place_read_locals(table, &mut uses);
-            add_op_locals(handle, &mut uses);
+            on_read(table);
+            visit_op_places(handle, &mut on_read);
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     def = Some(d.local);
                 } else {
-                    place_read_locals(d, &mut uses);
+                    on_read(d);
                 }
             }
         }
@@ -608,64 +820,64 @@ fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
         | Statement::TableForEachPairMut {
             table, extra_args, ..
         } => {
-            place_read_locals(table, &mut uses);
+            on_read(table);
             for a in extra_args {
-                add_op_locals(a, &mut uses);
+                visit_op_places(a, &mut on_read);
             }
         }
         Statement::ColumnsReserve { columns, additional, .. } => {
-            place_read_locals(columns, &mut uses);
-            add_op_locals(additional, &mut uses);
+            on_read(columns);
+            visit_op_places(additional, &mut on_read);
         }
-        Statement::ColumnsClear { columns, .. } => place_read_locals(columns, &mut uses),
+        Statement::ColumnsClear { columns, .. } => on_read(columns),
         Statement::ColumnsPush { columns, value, .. } => {
-            place_read_locals(columns, &mut uses);
-            add_op_locals(value, &mut uses);
+            on_read(columns);
+            visit_op_places(value, &mut on_read);
         }
         Statement::ColumnsSetAt { columns, index, value, .. } => {
-            place_read_locals(columns, &mut uses);
-            add_op_locals(index, &mut uses);
-            add_op_locals(value, &mut uses);
+            on_read(columns);
+            visit_op_places(index, &mut on_read);
+            visit_op_places(value, &mut on_read);
         }
         Statement::ColumnsPop { columns, dst, .. } => {
-            place_read_locals(columns, &mut uses);
+            on_read(columns);
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     def = Some(d.local);
                 } else {
-                    place_read_locals(d, &mut uses);
+                    on_read(d);
                 }
             }
         }
         Statement::ColumnsRemove { columns, index, dst, .. }
         | Statement::ColumnsSwapRemove { columns, index, dst, .. } => {
-            place_read_locals(columns, &mut uses);
-            add_op_locals(index, &mut uses);
+            on_read(columns);
+            visit_op_places(index, &mut on_read);
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     def = Some(d.local);
                 } else {
-                    place_read_locals(d, &mut uses);
+                    on_read(d);
                 }
             }
         }
         Statement::ColumnsWithAt { columns, index, extra_args, dst, .. } => {
-            place_read_locals(columns, &mut uses);
-            add_op_locals(index, &mut uses);
+            on_read(columns);
+            visit_op_places(index, &mut on_read);
             for a in extra_args {
-                add_op_locals(a, &mut uses);
+                visit_op_places(a, &mut on_read);
             }
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     def = Some(d.local);
                 } else {
-                    place_read_locals(d, &mut uses);
+                    on_read(d);
                 }
             }
         }
         Statement::Swap { a, b, .. } => {
-            place_read_locals(a, &mut uses);
-            place_read_locals(b, &mut uses);
+            on_read(a);
+            on_read(b);
         }
         Statement::TablePairMut {
             table,
@@ -674,70 +886,67 @@ fn stmt_uses_and_def(stmt: &Statement) -> (LivePlaces, Option<LocalId>) {
             extra_args,
             ..
         } => {
-            place_read_locals(table, &mut uses);
-            add_op_locals(handle_a, &mut uses);
-            add_op_locals(handle_b, &mut uses);
+            on_read(table);
+            visit_op_places(handle_a, &mut on_read);
+            visit_op_places(handle_b, &mut on_read);
             for a in extra_args {
-                add_op_locals(a, &mut uses);
+                visit_op_places(a, &mut on_read);
             }
         }
         Statement::CapabilityCall { args, dst, .. } => {
             for a in args {
-                add_op_locals(a, &mut uses);
+                visit_op_places(a, &mut on_read);
             }
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     def = Some(d.local);
                 } else {
-                    place_read_locals(d, &mut uses);
+                    on_read(d);
                 }
             }
         }
         Statement::Print { value, .. } => {
             if let Some(v) = value {
-                add_op_locals(v, &mut uses);
+                visit_op_places(v, &mut on_read);
             }
         }
-        Statement::Drop { place, .. } => place_read_locals(place, &mut uses),
+        Statement::Drop { place, .. } => on_read(place),
         Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
             def = Some(*local);
         }
-        Statement::Assert { cond, .. } => add_op_locals(cond, &mut uses),
+        Statement::Assert { cond, .. } => visit_op_places(cond, &mut on_read),
         Statement::Nop { .. } => {}
     }
-    (uses, def)
+    def
 }
 
-fn term_uses_and_def(term: &Terminator) -> (LivePlaces, Option<LocalId>) {
-    let mut uses = LivePlaces::default();
+fn visit_term_uses_and_def<'a>(
+    term: &'a Terminator,
+    mut on_read: impl FnMut(&'a Place),
+) -> Option<LocalId> {
     let mut def = None;
-    let mut add_op = |op: &Operand| {
-        if let Operand::Copy(p) | Operand::Move(p) = op {
-            place_read_locals(p, &mut uses);
-        }
-    };
     match term {
-        Terminator::Branch { cond, .. } => add_op(cond),
-        Terminator::SwitchInt { discr, .. } => add_op(discr),
+        Terminator::Branch { cond, .. } => visit_op_places(cond, &mut on_read),
+        Terminator::SwitchInt { discr, .. } => visit_op_places(discr, &mut on_read),
         Terminator::Call {
             callee, args, dst, ..
         } => {
-            add_op(callee);
+            visit_op_places(callee, &mut on_read);
             for a in args {
-                add_op(a);
+                visit_op_places(a, &mut on_read);
             }
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     def = Some(d.local);
                 } else {
-                    place_read_locals(d, &mut uses);
+                    on_read(d);
                 }
             }
         }
-        Terminator::Return { value, .. } => add_op(value),
+        Terminator::Return { value, .. } => visit_op_places(value, &mut on_read),
         Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
     }
-    (uses, def)
+    def
 }
 
 struct LoanEnd {
@@ -753,58 +962,82 @@ struct Liveness {
     loan_ends: Vec<Vec<LoanEnd>>,
 }
 
-fn compute_liveness(func: &Function, in_cycle: &[bool]) -> Liveness {
+fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Liveness {
     let n = func.blocks.len();
-    let mut live_in = vec![LivePlaces::default(); n];
-    let mut live_out = vec![LivePlaces::default(); n];
+    let num_locals = func.locals.len();
+    let mut live_in = vec![LivePlaces::with_locals(num_locals); n];
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            let mut out = LivePlaces::default();
-            for succ in func.blocks[b].terminator.successors() {
-                out.merge(&live_in[succ.index()]);
-            }
-            let mut cur = out.clone();
-            let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
-            if let Some(d) = t_def {
-                cur.remove(&d);
-            }
-            cur.merge(&t_uses);
+    // Seed reachable blocks in reverse-RPO (postorder) so acyclic paths settle in one pop.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_queue = vec![false; n];
+    let mut worklist = BinaryHeap::with_capacity(rpo.len());
+    for (pos, &b) in rpo.iter().enumerate() {
+        in_queue[b] = true;
+        worklist.push(pos);
+        for_each_successor(&func.blocks[b].terminator, |succ| {
+            preds[succ.index()].push(pos);
+        });
+    }
 
-            for stmt in func.blocks[b].stmts.iter().rev() {
-                cur.before_stmt(stmt, None);
-            }
-
-            if out != live_out[b] || cur != live_in[b] {
-                live_out[b] = out;
-                live_in[b] = cur;
-                changed = true;
+    let mut cur = LivePlaces::with_locals(num_locals);
+    let mut reads: Vec<&Place> = Vec::new();
+    while let Some(pos) = worklist.pop() {
+        let b = rpo[pos];
+        in_queue[b] = false;
+        cur.clear();
+        for_each_successor(&func.blocks[b].terminator, |succ| {
+            cur.merge(&live_in[succ.index()]);
+        });
+        let block = &func.blocks[b];
+        reads.clear();
+        let t_def = visit_term_uses_and_def(&block.terminator, |p| reads.push(p));
+        if let Some(d) = t_def {
+            cur.remove(&d);
+        }
+        for place in &reads {
+            cur.add_place_read(place);
+        }
+        for stmt in block.stmts.iter().rev() {
+            cur.before_stmt(stmt, &mut reads, None);
+        }
+        if cur != live_in[b] {
+            std::mem::swap(&mut live_in[b], &mut cur);
+            for &pred_pos in &preds[b] {
+                let pred = rpo[pred_pos];
+                if !in_queue[pred] {
+                    in_queue[pred] = true;
+                    worklist.push(pred_pos);
+                }
             }
         }
     }
 
-    let mut indices = vec![IndexFact::Unseen; func.locals.len()];
-    let mut def_counts = vec![0usize; func.locals.len()];
-    let mut aliased_or_swapped = vec![false; func.locals.len()];
+    let mut indices = vec![IndexFact::Unseen; num_locals];
+    let mut def_counts = vec![0usize; num_locals];
+    let mut aliased_or_swapped = vec![false; num_locals];
     indices[..func.param_count].fill(IndexFact::Dynamic);
     def_counts[..func.param_count].fill(1);
     let mut loan_ends = Vec::with_capacity(n);
     for b in 0..n {
-        let mut cur = std::mem::take(&mut live_out[b]);
-        let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
+        cur.clear();
+        for_each_successor(&func.blocks[b].terminator, |succ| {
+            cur.merge(&live_in[succ.index()]);
+        });
+        reads.clear();
+        let t_def = visit_term_uses_and_def(&func.blocks[b].terminator, |p| reads.push(p));
         if let Some(d) = t_def {
             def_counts[d.index()] += 1;
             indices[d.index()] = IndexFact::Dynamic;
             cur.remove(&d);
         }
-        cur.merge(&t_uses);
+        for place in &reads {
+            cur.add_place_read(place);
+        }
 
         let stmts = &func.blocks[b].stmts;
         let mut ends = Vec::with_capacity(stmts.len());
         for i in (0..stmts.len()).rev() {
-            if let Some(d) = cur.before_stmt(&stmts[i], Some((i, &mut ends))) {
+            if let Some(d) = cur.before_stmt(&stmts[i], &mut reads, Some((i, &mut ends))) {
                 def_counts[d.index()] += 1;
                 indices[d.index()].define(&stmts[i]);
             }
@@ -835,10 +1068,11 @@ fn compute_liveness(func: &Function, in_cycle: &[bool]) -> Liveness {
     let mut propagated = true;
     while propagated {
         propagated = false;
-        for (bi, block) in func.blocks.iter().enumerate() {
+        for &bi in rpo {
             if in_cycle[bi] {
                 continue;
             }
+            let block = &func.blocks[bi];
             for stmt in &block.stmts {
                 let Statement::Assign { place, rvalue, .. } = stmt else {
                     continue;
@@ -898,9 +1132,11 @@ fn stage_call_results(module: &mut Module, fi: usize) {
             continue;
         };
         let Ok((ty, _)) = place_type(module, f, dst) else { continue };
-        if dst.is_plain_local()
-            && (!module.type_needs_drop(&ty) || !term_uses_and_def(term).0.contains(&dst.local))
-        {
+        let mut reads_dst = false;
+        visit_term_uses_and_def(term, |p| {
+            reads_dst |= place_mentions_local(p, dst.local);
+        });
+        if dst.is_plain_local() && (!module.type_needs_drop(&ty) || !reads_dst) {
             continue;
         }
         let (place, next, span) = (dst.clone(), *next, *span);
@@ -989,7 +1225,7 @@ pub fn call_failure_drops(
         return BTreeMap::new();
     }
     let (rpo, in_cycle) = control_flow::order_and_cycles(func);
-    let liveness = compute_liveness(func, &in_cycle);
+    let liveness = compute_liveness(func, &rpo, &in_cycle);
     let mut entries = entry_states(module, func, &rpo, &liveness);
     let mut drops = BTreeMap::new();
     for &id in calls {
@@ -1014,7 +1250,7 @@ fn exit_drops<'a>(
 ) -> impl Iterator<Item = LocalId> + 'a {
     func.locals.iter().rev().filter_map(move |local| {
         let id = local.id;
-        (state.moves[id.index()].owns_storage()
+        (state.moves.owns_storage(id.index())
             && (module.type_needs_drop(&local.ty) || state.heap_allocs.contains(&id)))
             .then_some(id)
     })
@@ -1035,9 +1271,10 @@ fn entry_states<'a>(
     ));
 
     // Fixpoint dataflow in reverse postorder so sequential loops converge in a
-    // few passes without dropping late-block states.
+    // few passes without dropping late-block states or thrashing back-edges.
     let mut dirty = vec![false; n];
     dirty[func.entry_block.index()] = true;
+    let mut dummy = Vec::new();
     // A loop can propagate one owner through many fields, one per iteration.
     // Only a stable join proves all possible owners have reached every use.
     loop {
@@ -1051,22 +1288,34 @@ fn entry_states<'a>(
                 continue;
             };
             prune_dead_borrows(&mut state, &liveness.live_in[b]);
-            let mut dummy = Vec::new();
+            dummy.clear();
             transfer_block(module, func, b, &mut state, liveness, &mut dummy, None);
 
-            for succ in func.blocks[b].terminator.successors() {
+            let mut pending_uninit: Option<usize> = None;
+            for_each_successor(&func.blocks[b].terminator, |succ| {
                 let s = succ.index();
-                let updated = match &mut in_states[s] {
-                    Some(existing) => existing.join_from(&state),
-                    slot @ None => {
-                        *slot = Some(state.clone());
-                        true
+                match &mut in_states[s] {
+                    Some(existing) => {
+                        if existing.join_from(&state) {
+                            dirty[s] = true;
+                            changed = true;
+                        }
                     }
-                };
-                if updated {
-                    dirty[s] = true;
-                    changed = true;
+                    None => {
+                        if let Some(prev) = pending_uninit.replace(s) {
+                            if prev != s {
+                                in_states[prev] = Some(state.clone());
+                                dirty[prev] = true;
+                                changed = true;
+                            }
+                        }
+                    }
                 }
+            });
+            if let Some(last) = pending_uninit {
+                in_states[last] = Some(state);
+                dirty[last] = true;
+                changed = true;
             }
         }
         if !changed {
@@ -1084,7 +1333,7 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
     }
 
     let (rpo, in_cycle) = control_flow::order_and_cycles(func);
-    let liveness = compute_liveness(func, &in_cycle);
+    let liveness = compute_liveness(func, &rpo, &in_cycle);
     let in_states = entry_states(module, func, &rpo, &liveness);
     let n = func.blocks.len();
 
@@ -1115,16 +1364,14 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
             let s = succ.index();
             if let Some(ref succ_in) = in_states[s] {
                 // Only needed when `succ_in` is MaybeMoved/Moved while `b`'s exit is Init.
-                for l_idx in state.moves.edge_candidates(&succ_in.moves) {
+                state.moves.edge_drop_candidates(&succ_in.moves, |l_idx| {
                     let lid = LocalId(l_idx as u32);
-                    if state.moves[l_idx].owns_storage()
-                        && matches!(succ_in.moves[l_idx], MoveState::Moved | MoveState::MaybeMoved)
-                        && !liveness.live_in[s].contains(&lid)
+                    if !liveness.live_in[s].contains(&lid)
                         && (module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(&lid))
                     {
                         plan.on_edge.push((b, s, lid, func.blocks[b].terminator.span()));
                     }
-                }
+                });
             }
         }
     }
@@ -1137,12 +1384,32 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
 }
 
 fn prune_dead_borrows(state: &mut FlowState, live: &LivePlaces) {
-    state.borrows.retain(|local, loans| {
-        if live.whole.contains(local) {
+    if state.borrows.is_empty() {
+        return;
+    }
+    let indices = state.indices;
+    let needs_prune = state.borrows.iter().any(|(local, loans)| {
+        if live.whole.contains(local.index()) {
+            return false;
+        }
+        let Some(paths) = live.fields.get(local) else {
+            return true;
+        };
+        loans
+            .iter()
+            .any(|loan| !paths.iter().any(|path| loan_paths_overlap(&loan.borrower_path, path, indices)))
+    });
+    if !needs_prune {
+        return;
+    }
+    Rc::make_mut(&mut state.borrows).retain(|local, loans| {
+        if live.whole.contains(local.index()) {
             return true;
         }
-        let Some(paths) = live.fields.get(local) else { return false };
-        loans.retain(|loan| paths.iter().any(|path| loan_paths_overlap(&loan.borrower_path, path, state.indices)));
+        let Some(paths) = live.fields.get(local) else {
+            return false;
+        };
+        loans.retain(|loan| paths.iter().any(|path| loan_paths_overlap(&loan.borrower_path, path, indices)));
         !loans.is_empty()
     });
 }
@@ -1170,12 +1437,24 @@ fn transfer_block(
             plan.as_deref_mut(),
         );
         while let Some(end) = ends.next_if(|end| end.statement == si) {
-            if let Entry::Occupied(mut entry) = state.borrows.entry(end.local) {
-                entry.get_mut().retain(|loan| end.remaining.iter().any(|path| {
-                    loan_paths_overlap(&loan.borrower_path, path, state.indices)
-                }));
-                if entry.get().is_empty() {
-                    entry.remove();
+            let indices = state.indices;
+            let needs_prune = state.borrows.get(&end.local).is_some_and(|loans| {
+                loans.iter().any(|loan| {
+                    !end.remaining
+                        .iter()
+                        .any(|path| loan_paths_overlap(&loan.borrower_path, path, indices))
+                })
+            });
+            if needs_prune {
+                if let Entry::Occupied(mut entry) = Rc::make_mut(&mut state.borrows).entry(end.local) {
+                    entry.get_mut().retain(|loan| {
+                        end.remaining
+                            .iter()
+                            .any(|path| loan_paths_overlap(&loan.borrower_path, path, indices))
+                    });
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
             }
         }
@@ -1226,7 +1505,14 @@ fn invalidate_bound_local(state: &mut FlowState, local: LocalId) {
         return;
     }
     let target = BoundVal::Local(local);
-    for loans in state.borrows.values_mut() {
+    let hits = state.borrows.values().flatten().any(|loan| {
+        loan.range
+            .is_some_and(|range| range.start == Some(target) || range.end == Some(target))
+    });
+    if !hits {
+        return;
+    }
+    for loans in Rc::make_mut(&mut state.borrows).values_mut() {
         for loan in loans {
             if let Some(ref mut range) = loan.range {
                 if range.start == Some(target) {
@@ -1363,15 +1649,15 @@ fn is_valid_unpacked_temp(module: &Module, func: &Function, local: LocalId) -> b
 fn unpacked_shell_fields_moved(
     module: &Module,
     ty: &Type,
-    move_state: &MoveState,
+    move_state: MoveStateView<'_>,
 ) -> bool {
     match (ty, move_state) {
-        (Type::Struct(sid), MoveState::Init) => module.structs.get(sid.index()).is_some_and(|def| {
+        (Type::Struct(sid), MoveStateView::Init) => module.structs.get(sid.index()).is_some_and(|def| {
             def.fields.iter().all(|f| !module.is_type_linear(&f.ty))
         }),
-        (Type::Tuple(elems), MoveState::Init) => elems.iter().all(|e| !module.is_type_linear(e)),
-        (Type::Enum(_), MoveState::Init) => true,
-        (Type::Struct(sid), MoveState::PartialMoved(moved)) => {
+        (Type::Tuple(elems), MoveStateView::Init) => elems.iter().all(|e| !module.is_type_linear(e)),
+        (Type::Enum(_), MoveStateView::Init) => true,
+        (Type::Struct(sid), MoveStateView::PartialMoved(moved)) => {
             module.structs.get(sid.index()).is_some_and(|def| {
                 def.fields.iter().enumerate().all(|(i, f)| {
                     !module.is_type_linear(&f.ty)
@@ -1379,13 +1665,13 @@ fn unpacked_shell_fields_moved(
                 })
             })
         }
-        (Type::Tuple(elems), MoveState::PartialMoved(moved)) => {
+        (Type::Tuple(elems), MoveStateView::PartialMoved(moved)) => {
             elems.iter().enumerate().all(|(i, e)| {
                 !module.is_type_linear(e)
                     || linear_fields_all_moved(module, e, moved, &[StaticProj::Field(i as u32)])
             })
         }
-        (Type::Enum(eid), MoveState::PartialMoved(moved)) => {
+        (Type::Enum(eid), MoveStateView::PartialMoved(moved)) => {
             module.enums.get(eid.index()).is_some_and(|def| {
                 let mut touched = BTreeSet::new();
                 for m in moved {
@@ -1416,7 +1702,7 @@ fn check_linear_unconsumed(
     module: &Module,
     func: &Function,
     local: LocalId,
-    move_state: &MoveState,
+    move_state: MoveStateView<'_>,
     span: Span,
     reason: &str,
     diags: &mut Vec<MirDiagnostic>,
@@ -1425,7 +1711,7 @@ fn check_linear_unconsumed(
     if !module.is_type_linear(ty) {
         return;
     }
-    if let MoveState::PartialMoved(moved) = move_state {
+    if let MoveStateView::PartialMoved(moved) = move_state {
         if linear_fields_all_moved(module, ty, moved, &[]) {
             return;
         }
@@ -1755,12 +2041,12 @@ fn check_stmt(
             // Now update LHS.
             if place.is_plain_local() {
                 let l_idx = place.local.index();
-                if module.has_linear_types() && state.moves[l_idx].owns_storage() {
+                if module.has_linear_types() && state.moves.owns_storage(l_idx) {
                     check_linear_unconsumed(
                         module,
                         func,
                         place.local,
-                        &state.moves[l_idx],
+                        state.moves.get(l_idx),
                         *span,
                         "overwritten by assignment",
                         diags,
@@ -1769,28 +2055,29 @@ fn check_stmt(
                 // Overwriting a previously initialized owning local drops the old value deterministically.
                 let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                     || state.heap_allocs.contains(&place.local);
-                if needs_drop && state.moves[l_idx].owns_storage() {
+                if needs_drop && state.moves.owns_storage(l_idx) {
                     if let Some(p) = plan {
-                        let stage = stmt_uses_and_def(stmt).0.contains(&place.local)
-                            .then(|| func.locals[l_idx].ty.clone());
+                        let mut reads_self = false;
+                        visit_stmt_uses_and_def(stmt, |pl| {
+                            reads_self |= place_mentions_local(pl, place.local);
+                        });
+                        let stage = reads_self.then(|| func.locals[l_idx].ty.clone());
                         p.before_stmt.insert((b, si), (place.clone(), stage));
                     }
                 }
                 // Ending previous borrow held by `place.local`.
-                state.borrows.remove(&place.local);
+                state.remove_borrow(place.local);
                 // Reassigning a bound local widens any live borrow range that referenced its old value.
                 invalidate_bound_local(state, place.local);
                 // Reject writing to a plain local that is currently borrowed by another live ref.
                 check_write_exclusivity(func, place, state, *span, diags);
-                state.moves[l_idx] = MoveState::Init;
+                state.moves.set_init(l_idx);
                 if is_alloc {
-                    state.heap_allocs.insert(place.local);
+                    state.set_heap_alloc(place.local);
                 } else {
-                    state.heap_allocs.remove(&place.local);
+                    state.remove_heap_alloc(place.local);
                 }
-                if !new_borrows.is_empty() {
-                    state.borrows.insert(place.local, new_borrows);
-                }
+                state.set_borrows(place.local, new_borrows);
             } else {
                 // Writing through a field/index/deref projection.
                 // Note: writing through `*r = ...` where `r` is a mutable Ref borrows `r` itself,
@@ -1804,7 +2091,7 @@ fn check_stmt(
                         &func.blocks[b].stmts[si - 1],
                         Statement::Drop { place: prev, .. } if prev == place
                     );
-                    if state.moves[place.local.index()].owns_storage() && !already_dropped {
+                    if state.moves.owns_storage(place.local.index()) && !already_dropped {
                         if let Ok((ty, _)) = place_type(module, func, place) {
                             if module.type_needs_drop(&ty) {
                                 let stage = match rvalue {
@@ -1817,11 +2104,11 @@ fn check_stmt(
                     }
                 }
                 // Re-initializing a moved static projection restores it if PartialMoved.
-                if module.has_linear_types() && state.moves[place.local.index()].owns_storage() {
+                if module.has_linear_types() && state.moves.owns_storage(place.local.index()) {
                     if let Ok((ty, _)) = place_type(module, func, place) {
                         if module.is_type_linear(&ty) {
                             let path_moved = static_proj_path(&place.projections).is_some_and(|written| {
-                                matches!(&state.moves[place.local.index()], MoveState::PartialMoved(set)
+                                matches!(state.moves.get(place.local.index()), MoveStateView::PartialMoved(set)
                                     if set.iter().any(|m| m.len() <= written.len() && written[..m.len()] == m[..]))
                             });
                             if !path_moved {
@@ -1844,12 +2131,7 @@ fn check_stmt(
                     state.write_loans(place.local, &written, new_borrows);
                 }
                 if let Some(written) = static_proj_path(&place.projections) {
-                    if let MoveState::PartialMoved(ref mut set) = state.moves[place.local.index()] {
-                        set.retain(|moved| !moved.starts_with(&written));
-                        if set.is_empty() {
-                            state.moves[place.local.index()] = MoveState::Init;
-                        }
-                    }
+                    state.moves.restore_partial_move(place.local.index(), &written);
                 }
             }
         }
@@ -1905,7 +2187,7 @@ fn check_stmt(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     invalidate_bound_local(state, d.local);
-                    state.moves[d.local.index()] = MoveState::Init;
+                    state.moves.set_init(d.local.index());
                 }
             }
         }
@@ -1984,7 +2266,7 @@ fn check_stmt(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     invalidate_bound_local(state, d.local);
-                    state.moves[d.local.index()] = MoveState::Init;
+                    state.moves.set_init(d.local.index());
                 }
             }
         }
@@ -1996,7 +2278,7 @@ fn check_stmt(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     invalidate_bound_local(state, d.local);
-                    state.moves[d.local.index()] = MoveState::Init;
+                    state.moves.set_init(d.local.index());
                 }
             }
         }
@@ -2047,7 +2329,7 @@ fn check_stmt(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     invalidate_bound_local(state, d.local);
-                    state.moves[d.local.index()] = MoveState::Init;
+                    state.moves.set_init(d.local.index());
                 }
             }
         }
@@ -2130,7 +2412,7 @@ fn check_stmt(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     invalidate_bound_local(state, d.local);
-                    state.moves[d.local.index()] = MoveState::Init;
+                    state.moves.set_init(d.local.index());
                 }
             }
         }
@@ -2141,12 +2423,12 @@ fn check_stmt(
         }
         Statement::Drop { place, span } => {
             if place.is_plain_local() {
-                if module.has_linear_types() && state.moves[place.local.index()].owns_storage() {
+                if module.has_linear_types() && state.moves.owns_storage(place.local.index()) {
                     check_linear_unconsumed(
                         module,
                         func,
                         place.local,
-                        &state.moves[place.local.index()],
+                        state.moves.get(place.local.index()),
                         *span,
                         "dropped implicitly",
                         diags,
@@ -2154,25 +2436,25 @@ fn check_stmt(
                 }
                 check_write_exclusivity(func, place, state, *span, diags);
                 invalidate_bound_local(state, place.local);
-                state.moves[place.local.index()] = MoveState::Moved;
-                state.borrows.remove(&place.local);
-                state.heap_allocs.remove(&place.local);
+                state.moves.set_moved(place.local.index());
+                state.remove_borrow(place.local);
+                state.remove_heap_alloc(place.local);
             }
         }
         Statement::StorageLive { local, .. } => {
             invalidate_bound_local(state, *local);
-            state.moves[local.index()] = MoveState::Uninit;
-            state.borrows.remove(local);
-            state.heap_allocs.remove(local);
+            state.moves.set_uninit(local.index());
+            state.remove_borrow(*local);
+            state.remove_heap_alloc(*local);
         }
         Statement::StorageDead { local, span } => {
             let l_idx = local.index();
-            if module.has_linear_types() && state.moves[l_idx].owns_storage() {
+            if module.has_linear_types() && state.moves.owns_storage(l_idx) {
                 check_linear_unconsumed(
                     module,
                     func,
                     *local,
-                    &state.moves[l_idx],
+                    state.moves.get(l_idx),
                     *span,
                     "dropped at StorageDead",
                     diags,
@@ -2180,15 +2462,15 @@ fn check_stmt(
             }
             let needs_drop =
                 module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
-            if needs_drop && state.moves[l_idx].owns_storage() {
+            if needs_drop && state.moves.owns_storage(l_idx) {
                 if let Some(p) = plan {
                     p.before_stmt.insert((b, si), (Place::local(*local), None));
                 }
             }
             invalidate_bound_local(state, *local);
-            state.moves[l_idx] = MoveState::Uninit;
-            state.borrows.remove(local);
-            state.heap_allocs.remove(local);
+            state.moves.set_uninit(l_idx);
+            state.remove_borrow(*local);
+            state.remove_heap_alloc(*local);
         }
         Statement::Assert { cond, span, .. } => {
             check_operand(module, func, cond, state, *span, diags);
@@ -2256,12 +2538,12 @@ fn check_terminator(
                             }
                         }
                     }
-                    if module.has_linear_types() && state.moves[l_idx].owns_storage() {
+                    if module.has_linear_types() && state.moves.owns_storage(l_idx) {
                         check_linear_unconsumed(
                             module,
                             func,
                             d.local,
-                            &state.moves[l_idx],
+                            state.moves.get(l_idx),
                             *span,
                             "overwritten by call result",
                             diags,
@@ -2269,17 +2551,15 @@ fn check_terminator(
                     }
                     let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                         || state.heap_allocs.contains(&d.local);
-                    if needs_drop && state.moves[l_idx].owns_storage() {
+                    if needs_drop && state.moves.owns_storage(l_idx) {
                         if let Some(p) = plan {
                             p.before_term.push((b, d.local, *span));
                         }
                     }
-                    state.borrows.remove(&d.local);
+                    state.remove_borrow(d.local);
                     invalidate_bound_local(state, d.local);
-                    state.moves[l_idx] = MoveState::Init;
-                    if !inherited_borrows.is_empty() {
-                        state.borrows.insert(d.local, inherited_borrows);
-                    }
+                    state.moves.set_init(l_idx);
+                    state.set_borrows(d.local, inherited_borrows);
                 }
             }
         }
@@ -2288,19 +2568,17 @@ fn check_terminator(
                 check_operand(module, func, value, state, *span, diags);
             }
             if matches!(term, Terminator::Return { .. }) && module.has_linear_types() {
-                for (l_idx, move_state) in state.moves.iter().enumerate().take(func.locals.len()) {
-                    if move_state.owns_storage() {
-                        check_linear_unconsumed(
-                            module,
-                            func,
-                            LocalId(l_idx as u32),
-                            move_state,
-                            *span,
-                            "function returns",
-                            diags,
-                        );
-                    }
-                }
+                state.moves.for_each_owning(func.locals.len(), |l_idx, move_state| {
+                    check_linear_unconsumed(
+                        module,
+                        func,
+                        LocalId(l_idx as u32),
+                        move_state,
+                        *span,
+                        "function returns",
+                        diags,
+                    );
+                });
             }
             // Deterministic LIFO RAII drop of all remaining initialized owning locals.
             if let Some(p) = plan {
@@ -2359,23 +2637,12 @@ fn check_operand(
             }
             check_write_exclusivity(func, place, state, span, diags);
             if place.is_plain_local() {
-                state.moves[place.local.index()] = MoveState::Moved;
-                state.heap_allocs.remove(&place.local);
+                state.moves.set_moved(place.local.index());
+                state.remove_heap_alloc(place.local);
             } else if let Some(path) = static_proj_path(&place.projections) {
-                let entry = &mut state.moves[place.local.index()];
-                match entry {
-                    MoveState::Init => {
-                        let mut set = BTreeSet::new();
-                        set.insert(path);
-                        *entry = MoveState::PartialMoved(set);
-                    }
-                    MoveState::PartialMoved(ref mut set) => {
-                        set.insert(path);
-                    }
-                    _ => {}
-                }
+                state.moves.add_partial_move(place.local.index(), path);
             } else {
-                state.moves[place.local.index()] = MoveState::PartialUnknown;
+                state.moves.set_partial_unknown(place.local.index());
             }
         }
     }
@@ -2401,21 +2668,21 @@ fn check_place_initialized(
         MirDiagnostic::error(code, msg, span).with_func(&func.name)
     };
     let name = display_local_label(func, place.local);
-    match &state.moves[place.local.index()] {
-        MoveState::Init => {}
-        MoveState::Uninit => diags.push(err(
+    match state.moves.get(place.local.index()) {
+        MoveStateView::Init => {}
+        MoveStateView::Uninit => diags.push(err(
             "E_USE_UNINIT",
             format!("use of possibly uninitialized value {name}"),
         )),
-        MoveState::Moved | MoveState::PartialUnknown => diags.push(err(
+        MoveStateView::Moved | MoveStateView::PartialUnknown => diags.push(err(
             "E_USE_AFTER_MOVE",
             format!("use of moved value {name}"),
         )),
-        MoveState::MaybeMoved => diags.push(err(
+        MoveStateView::MaybeMoved => diags.push(err(
             "E_USE_AFTER_MOVE",
             format!("use of possibly moved value {name}"),
         )),
-        MoveState::PartialMoved(set) => {
+        MoveStateView::PartialMoved(set) => {
             if place.projections.is_empty() {
                 diags.push(err(
                     "E_USE_AFTER_MOVE",
@@ -2720,17 +2987,17 @@ fn joins_propagate_new_loans_and_allocations_even_when_moves_are_stable() {
         indices: &[IndexFact::Dynamic; 4],
         single_def: &[false; 4],
         moves: MoveStates::entry(4, 4),
-        borrows: BTreeMap::new(),
-        targets: BTreeSet::new(),
-        bounds: BTreeSet::new(),
-        heap_allocs: BTreeSet::new(),
+        borrows: Rc::new(BTreeMap::new()),
+        targets: Rc::new(BTreeSet::new()),
+        bounds: Rc::new(BTreeSet::new()),
+        heap_allocs: Rc::new(BTreeSet::new()),
     };
     let mut incoming = state.clone();
     assert!(!state.join_from(&incoming));
     let borrower = LocalId(2);
     for owner in [LocalId(0), LocalId(1)] {
-        incoming.targets.insert(owner);
-        incoming.borrows.insert(borrower, vec![ActiveBorrow {
+        Rc::make_mut(&mut incoming.targets).insert(owner);
+        Rc::make_mut(&mut incoming.borrows).insert(borrower, vec![ActiveBorrow {
             borrower,
             borrower_path: Vec::new(),
             target: Place::local(owner),
@@ -2744,7 +3011,7 @@ fn joins_propagate_new_loans_and_allocations_even_when_moves_are_stable() {
         assert!(!state.join_from(&incoming));
     }
     assert_eq!(state.borrows_for(borrower).len(), 2);
-    incoming.heap_allocs.insert(LocalId(3));
+    incoming.set_heap_alloc(LocalId(3));
     assert!(state.join_from(&incoming));
     assert!(state.heap_allocs.contains(&LocalId(3)));
     assert!(!state.join_from(&incoming));
@@ -2835,8 +3102,8 @@ fn array_rebuilds_consume_an_index_and_reborrows_follow_the_selected_owner() {
 
     // Check a finite transfer first so an ever-growing path fails before the fixpoint pass.
     let module = Module::new("array");
-    let (_, cycles) = control_flow::order_and_cycles(&f);
-    let live = compute_liveness(&f, &cycles);
+    let (rpo, cycles) = control_flow::order_and_cycles(&f);
+    let live = compute_liveness(&f, &rpo, &cycles);
     let mut state = FlowState::entry_for(&f, &live.indices, &live.single_def);
     for block in [entry, body, body] {
         transfer_block(&module, &f, block.index(), &mut state, &live, &mut Vec::new(), None);
