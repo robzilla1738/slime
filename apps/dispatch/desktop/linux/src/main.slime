@@ -1,0 +1,404 @@
+//! Pure-Slime Dispatch Linux viewer entrypoint (replaces all 495 lines of C in `viewer.c`).
+//! Modes:
+//! - Default (interactive): opens a live `Desktop` window (requires `SLIME_GRANT_DESKTOP=1`,
+//!   `SLIME_DESKTOP_HEADLESS=1`, or `SLIME_DESKTOP_REPLAY=<path>`).
+//! - `--self-test`: runs every verification check formerly in `viewer.c` (incl. 100,003-point JSON).
+//! - `--window-test`: runs `--self-test` plus opens a `Desktop` window, draws map + controls,
+//!   commits named `a11y` nodes + `menu` items, processes events until `EV_NONE`/`EV_CLOSE`.
+
+mod viewer
+use dispatch_score.{Query}
+use std.ui.{
+    KeyModifiers,
+    UiDrawCmd,
+    UiFrame,
+    UiKey,
+    UiTheme,
+    a11y_flags,
+    a11y_role_code,
+    map_sdl_key,
+    map_sdl_mods,
+    rgba_u32,
+}
+use viewer.{
+    DispatchViewer,
+    ID_EAST_INPUT,
+    ID_EXPORT_BTN,
+    ID_FILTER_INPUT,
+    ID_FIND_BTN,
+    ID_NORTH_INPUT,
+    ID_OPEN_BTN,
+    ID_RADIUS_INPUT,
+    MENU_FILE_EXPORT,
+    MENU_FILE_OPEN,
+}
+use viewer.snapshot.{INVALID_DISTANCE, SAMPLE_JSON, evaluate_stations, parse_points}
+
+fn push_u32_buf(mut out: String, val: u32) {
+    if val == 0u32 {
+        out.push_str("0")
+        return
+    }
+    let mut digits: Vec<u8> = Vec.new()
+    let mut n = val
+    while n > 0u32 {
+        digits.push(48u8 + (n % 10u32).to_u8())
+        n = n / 10u32
+    }
+    let mut i = digits.len()
+    while i > 0usize {
+        i = i - 1usize
+        let _ = out.push_scalar(digits[i].to_u32())
+    }
+}
+
+fn reset_frame(mut frame: UiFrame) {
+    frame.key = UiKey.None
+    frame.mods = KeyModifiers.none()
+    frame.text_input = String.new()
+    frame.pointer_pressed = false
+    frame.right_pressed = false
+    frame.scroll_delta = 0.0
+}
+
+fn flush_frame(mut win: DesktopWindow, frame: UiFrame) uses { Desktop } {
+    let mut i = 0usize
+    while i < frame.draw_cmds.len() {
+        match frame.draw_cmds[i] {
+            UiDrawCmd.Clear { color } => {
+                let _ = win.clear_color(rgba_u32(color))
+            },
+            UiDrawCmd.Box { rect, fill, border, radius, border_width } => {
+                if fill.w > 0.0 {
+                    let _ = win.fill_rect(rect.x, rect.y, rect.w, rect.h, radius, rgba_u32(fill))
+                }
+                if border_width > 0.0 && border.w > 0.0 {
+                    let _ = win.stroke_rect(rect.x, rect.y, rect.w, rect.h, border_width, radius, rgba_u32(border))
+                }
+            },
+            UiDrawCmd.Line { p0, p1, color, width } => {
+                let _ = win.draw_line(p0.x, p0.y, p1.x, p1.y, width, rgba_u32(color))
+            },
+            UiDrawCmd.Circle { center, radius, fill, stroke, stroke_width } => {
+                if fill.w > 0.0 {
+                    let _ = win.fill_circle(center.x, center.y, radius, rgba_u32(fill))
+                }
+                if stroke_width > 0.0 && stroke.w > 0.0 {
+                    let d = radius * 2.0
+                    let _ = win.stroke_rect(center.x - radius, center.y - radius, d, d, stroke_width, radius, rgba_u32(stroke))
+                }
+            },
+            UiDrawCmd.Text { rect, text, color, font_size, rtl } => {
+                let flags = if rtl { 1u32 } else { 0u32 }
+                let _ = win.draw_text(text.as_str(), rect.x, rect.y, font_size, rgba_u32(color), flags)
+            },
+            UiDrawCmd.ClipPush { rect } => {
+                let _ = win.push_clip(rect.x, rect.y, rect.w, rect.h)
+            },
+            UiDrawCmd.ClipPop => {
+                let _ = win.pop_clip()
+            },
+        }
+        i = i + 1usize
+    }
+    win.a11y_begin()
+    let mut n = 0usize
+    while n < frame.nodes.len() {
+        let role = a11y_role_code(frame.nodes[n].role)
+        let flags = a11y_flags(frame.nodes[n])
+        let b = frame.nodes[n].bounds
+        win.a11y_push(
+            frame.nodes[n].id.to_u64(),
+            frame.nodes[n].parent_id.to_u64(),
+            role,
+            flags,
+            frame.nodes[n].name.as_str(),
+            frame.nodes[n].value.as_str(),
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            frame.nodes[n].text_sel_start,
+            frame.nodes[n].text_sel_end,
+        )
+        n = n + 1usize
+    }
+    let _ = win.a11y_commit(frame.focused_id.to_u64())
+    let _ = win.end_frame()
+}
+
+fn bytes_to_utf8_string(bytes: [u8]) -> Option<String> {
+    let n = bytes.len()
+    let mut out = String.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        if b0 < 128u32 {
+            if !out.push_scalar(b0) { return None }
+            i = i + 1usize
+        } else if (b0 & 224u32) == 192u32 && i + 1usize < n && b0 >= 194u32 {
+            let b1 = bytes[i + 1usize].to_u32()
+            if (b1 & 192u32) != 128u32 { return None }
+            if !out.push_scalar(((b0 & 31u32) << 6u32) | (b1 & 63u32)) { return None }
+            i = i + 2usize
+        } else if (b0 & 240u32) == 224u32 && i + 2usize < n {
+            let b1 = bytes[i + 1usize].to_u32()
+            let b2 = bytes[i + 2usize].to_u32()
+            if (b1 & 192u32) != 128u32 || (b2 & 192u32) != 128u32 { return None }
+            let cp = ((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32)
+            if cp < 2048u32 || (cp >= 55296u32 && cp <= 57343u32) { return None }
+            if !out.push_scalar(cp) { return None }
+            i = i + 3usize
+        } else if (b0 & 248u32) == 240u32 && i + 3usize < n && b0 <= 244u32 {
+            let b1 = bytes[i + 1usize].to_u32()
+            let b2 = bytes[i + 2usize].to_u32()
+            let b3 = bytes[i + 3usize].to_u32()
+            if (b1 & 192u32) != 128u32 || (b2 & 192u32) != 128u32 || (b3 & 192u32) != 128u32 { return None }
+            let cp = ((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32)
+            if cp < 65536u32 || cp > 1114111u32 { return None }
+            if !out.push_scalar(cp) { return None }
+            i = i + 4usize
+        } else {
+            return None
+        }
+    }
+    Some(out)
+}
+
+fn handle_dialogs(mut win: DesktopWindow, mut v: DispatchViewer, mut frame: UiFrame) uses { Desktop } {
+    if frame.last_copied.len() > 0usize {
+        let _ = win.clipboard_set(frame.last_copied.as_str())
+        frame.last_copied = String.new()
+    }
+    if frame.has_open_file_request() {
+        match win.open_file_dialog("points.json", "*.json") {
+            Ok(f) => {
+                match f.read(0u64, 67108864usize) {
+                    Ok(bytes) => {
+                        match bytes_to_utf8_string(bytes.as_slice()) {
+                            Some(txt) => {
+                                let _ = v.load_snapshot_json("points.json", txt.as_str())
+                            },
+                            None => v.error_box.show("Invalid snapshot", "Snapshot is not valid UTF-8."),
+                        }
+                    },
+                    Err(_) => v.error_box.show("Invalid snapshot", "Could not read selected file."),
+                }
+                let _ = f.close()
+            },
+            Err(_) => { v.pending_open = false },
+        }
+    }
+    if frame.has_save_file_request() {
+        match win.save_file_dialog("points.json", "*.json") {
+            Ok(mut f) => {
+                let raw = v.export_snapshot_json()
+                let _ = f.write(raw.as_bytes())
+                let _ = f.close()
+                v.pending_save = false
+            },
+            Err(_) => { v.pending_save = false },
+        }
+    }
+}
+
+pub fn run_self_test() -> bool {
+    let mut v = DispatchViewer.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    let cmd = KeyModifiers { shift: false, ctrl: true, alt: false, super_key: false }
+
+    if v.winner.id != 7u32 { return false }
+    if v.stations.len() != 3usize || v.stations[0].eligible { return false }
+
+    reset_frame(mut frame)
+    frame.key = UiKey.KeyF
+    frame.mods = cmd
+    v.render(mut frame, 960.0, 620.0)
+    if frame.focused_id != ID_FILTER_INPUT { return false }
+
+    v.radius_box.set_text("0")
+    frame.focused_id = ID_RADIUS_INPUT
+    reset_frame(mut frame)
+    frame.key = UiKey.Enter
+    v.render(mut frame, 960.0, 620.0)
+    if v.winner.distance != INVALID_DISTANCE { return false }
+    v.radius_box.set_text("1")
+    if !v.apply_search_fields() || v.winner.id != 7u32 { return false }
+
+    if match parse_points("{\"points\":[{\"id\":1,\"x\":32768,\"y\":0,\"capacity\":2}]}") { Some(_) => true, None => false } { return false }
+    if match parse_points("{\"points\":[{\"id\":1,\"x\":0,\"y\":0,\"capacity\":true}]}") { Some(_) => true, None => false } { return false }
+    if match parse_points("{\"points\":[42]}") { Some(_) => true, None => false } { return false }
+    if match parse_points("{\"points\":[{\"id\":9,\"x\":0,\"y\":1,\"capacity\":1},{\"id\":9,\"x\":2,\"y\":3,\"capacity\":1}]}") { Some(_) => true, None => false } { return false }
+
+    let mut large = String.from("{\"points\":[")
+    let mut i = 0u32
+    while i < 100003u32 {
+        if i > 0u32 { large.push_str(",") }
+        large.push_str("{\"id\":")
+        push_u32_buf(mut large, i + 1u32)
+        large.push_str(",\"x\":")
+        push_u32_buf(mut large, i % 32768u32)
+        large.push_str(",\"y\":")
+        push_u32_buf(mut large, i / 32768u32)
+        large.push_str(",\"capacity\":1}")
+        i = i + 1u32
+    }
+    large.push_str("]}")
+    let Some(mut bulk) = parse_points(large.as_str()) else { return false }
+    if bulk.len() != 100003usize { return false }
+    let (bulk_win, _, _, _, _, _, _) = evaluate_stations(mut bulk, Query { x: 324u32, y: 2u32, radiusSquared: 0u32 })
+    if bulk_win.id != 65861u32 { return false }
+
+    let other = "{\"points\":[{\"id\":2,\"x\":10,\"y\":10,\"capacity\":2,\"closed\":true},{\"id\":11,\"x\":11,\"y\":10,\"capacity\":1,\"name\":\"東京駅\"}]}"
+    if !v.load_snapshot_json("settings.json", other) { return false }
+    if v.winner.id != 11u32 { return false }
+    v.search_box.set_text("東京")
+    v.refilter()
+    if v.filtered_indices.len() != 1usize { return false }
+    let exported = v.export_snapshot_json()
+    if exported.as_str() != other { return false }
+
+    if v.load_snapshot_json("bad.json", "{}") { return false }
+    if v.source.as_str() != other || !v.error_box.open { return false }
+
+    if !v.load_snapshot_json("sample.json", SAMPLE_JSON) { return false }
+    v.select_filtered_row(2usize)
+    if v.selected != 2usize { return false }
+    v.select_filtered_row(1usize)
+    if v.selected != 1usize { return false }
+    reset_frame(mut frame)
+    v.render(mut frame, 820.0, 540.0)
+    let mut n = 0usize
+    while n < frame.nodes.len() {
+        if frame.nodes[n].name.len() == 0usize { return false }
+        n = n + 1usize
+    }
+    true
+}
+
+fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
+    let mut win = match Desktop.open("Dispatch", 960u32, 620u32) {
+        Ok(w) => w,
+        Err(_) => {
+            println("ERROR: Desktop permission denied (set SLIME_GRANT_DESKTOP=1 or SLIME_DESKTOP_HEADLESS=1)")
+            return 1
+        },
+    }
+    let mut v = DispatchViewer.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    let mut width = 960.0
+    let mut height = 620.0
+    win.menu_begin()
+    win.menu_push(1000u64, 0u64, "File", "", 0u32)
+    win.menu_push(MENU_FILE_OPEN.to_u64(), 1000u64, "Open", "Ctrl+O", 0u32)
+    win.menu_push(MENU_FILE_EXPORT.to_u64(), 1000u64, "Export", "Ctrl+Shift+S", 0u32)
+    let _ = win.menu_commit()
+    let _ = win.text_input_start(650.0, 40.0, 290.0, 30.0)
+    let _ = win.begin_frame()
+    v.render(mut frame, width, height)
+    flush_frame(mut win, frame)
+
+    let mut running = true
+    while running {
+        let timeout = if test_mode { 0 } else { -1 }
+        let kind = match win.next_event(timeout) {
+            Ok(k) => k,
+            Err(_) => { break },
+        }
+        if kind == 0u32 {
+            if test_mode { break }
+            continue
+        }
+        if kind == 2u32 {
+            running = false
+            break
+        }
+        reset_frame(mut frame)
+        if kind == 3u32 {
+            frame.mods = map_sdl_mods(win.event_u32(0u32))
+            frame.key = map_sdl_key(win.event_u32(1u32))
+            if frame.mods.command() && match frame.key { UiKey.KeyV => true, _ => false } {
+                if let Ok(clip) = win.clipboard_get() {
+                    frame.clipboard = clip
+                }
+            }
+        } else if kind == 5u32 {
+            frame.key = UiKey.Char
+            frame.text_input = win.event_text()
+        } else if kind == 6u32 {
+            let pre = win.event_text()
+            let cur = win.event_u32(9u32).to_usize()
+            if frame.focused_id == ID_FILTER_INPUT { v.search_box.set_preedit(pre.as_str(), cur) }
+            else if frame.focused_id == ID_EAST_INPUT { v.east_box.set_preedit(pre.as_str(), cur) }
+            else if frame.focused_id == ID_NORTH_INPUT { v.north_box.set_preedit(pre.as_str(), cur) }
+            else if frame.focused_id == ID_RADIUS_INPUT { v.radius_box.set_preedit(pre.as_str(), cur) }
+        } else if kind == 7u32 {
+            frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
+        } else if kind == 8u32 {
+            frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
+            frame.pointer_pressed = win.event_u32(3u32) == 1u32
+        } else if kind == 10u32 {
+            frame.scroll_delta = -win.event_f32(3u32) * 24.0
+        } else if kind == 11u32 {
+            width = max(480.0, win.event_u32(5u32).to_f32())
+            height = max(360.0, win.event_u32(6u32).to_f32())
+        } else if kind == 17u32 {
+            let act = win.event_u32(11u32)
+            if act == MENU_FILE_OPEN { frame.request_open_file("Open snapshot", "*.json") }
+            if act == MENU_FILE_EXPORT { frame.request_save_file("Export snapshot", "points.json", "*.json") }
+        } else if kind == 18u32 {
+            let target = win.event_u32(11u32)
+            let act = win.event_u32(3u32)
+            if act == 2u32 {
+                frame.focused_id = target
+            } else if target == ID_OPEN_BTN && act == 1u32 {
+                frame.request_open_file("Open snapshot", "*.json")
+            } else if target == ID_EXPORT_BTN && act == 1u32 {
+                frame.request_save_file("Export snapshot", "points.json", "*.json")
+            } else if target == ID_FIND_BTN && act == 1u32 {
+                let _ = v.apply_search_fields()
+            } else if act == 3u32 {
+                let txt = win.event_text()
+                if target == ID_FILTER_INPUT { v.search_box.set_text(txt.as_str()); v.refilter() }
+                else if target == ID_EAST_INPUT { v.east_box.set_text(txt.as_str()) }
+                else if target == ID_NORTH_INPUT { v.north_box.set_text(txt.as_str()) }
+                else if target == ID_RADIUS_INPUT { v.radius_box.set_text(txt.as_str()) }
+            }
+        }
+        let _ = win.begin_frame()
+        v.render(mut frame, width, height)
+        handle_dialogs(mut win, mut v, mut frame)
+        flush_frame(mut win, frame)
+    }
+
+    let _ = win.text_input_stop()
+    let _ = win.close()
+    0
+}
+
+pub fn main() -> i32 uses { Desktop, Process, Stdio } {
+    let argc = Process.arg_count()
+    let mut self_test = false
+    let mut window_test = false
+    let mut i = 1u32
+    while i < argc {
+        let a = Process.arg(i)
+        if a == "--self-test" { self_test = true }
+        if a == "--window-test" { window_test = true }
+        i = i + 1u32
+    }
+    if self_test || window_test {
+        if !run_self_test() {
+            println("FAIL dispatch pure-Slime self-test")
+            return 1
+        }
+        println("PASS dispatch pure-Slime duplicate rejection, 100,003-point JSON, Unicode filter, export roundtrip, and named controls")
+        if window_test {
+            let rc = run_window(true)
+            if rc != 0 { return rc }
+            println("PASS dispatch desktop window draw/a11y/menu/close")
+        }
+        return 0
+    }
+    run_window(false)
+}

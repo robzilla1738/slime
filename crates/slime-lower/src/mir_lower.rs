@@ -1592,7 +1592,8 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::File | BuiltinSym::TcpListener | BuiltinSym::TcpStream
                     | BuiltinSym::DbConn | BuiltinSym::DbStmt | BuiltinSym::DbTx | BuiltinSym::DbRows
                     | BuiltinSym::HttpReq | BuiltinSym::WsSession | BuiltinSym::WsFrame
-                    | BuiltinSym::TlsServerCtx | BuiltinSym::TlsClientCtx | BuiltinSym::TlsStream => Type::U64,
+                    | BuiltinSym::TlsServerCtx | BuiltinSym::TlsClientCtx | BuiltinSym::TlsStream
+                    | BuiltinSym::DesktopWindow | BuiltinSym::PickedFile => Type::U64,
                     BuiltinSym::FsMeta => Type::Tuple(vec![Type::U64, Type::U64, Type::U64, Type::U64]),
                     BuiltinSym::SockAddr => Type::Tuple(vec![Type::U32, Type::U32]),
                     BuiltinSym::DiffWitness => {

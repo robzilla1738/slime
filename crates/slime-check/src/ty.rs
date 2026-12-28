@@ -251,6 +251,10 @@ pub enum HandleKind {
     TlsClientCtx,
     /// Owned established TLS stream handle under capability `Tls`.
     TlsStream,
+    /// Owned native desktop window handle under capability `Desktop`.
+    DesktopWindow,
+    /// Single-file handle granted by a desktop file dialog under capability `Desktop`.
+    PickedFile,
 }
 
 impl HandleKind {
@@ -270,6 +274,8 @@ impl HandleKind {
             Self::TlsServerCtx => "TlsServerCtx",
             Self::TlsClientCtx => "TlsClientCtx",
             Self::TlsStream => "TlsStream",
+            Self::DesktopWindow => "DesktopWindow",
+            Self::PickedFile => "PickedFile",
         }
     }
 
@@ -282,6 +288,7 @@ impl HandleKind {
             Self::HttpReq => "Http",
             Self::WsSession | Self::WsFrame => "Ws",
             Self::TlsServerCtx | Self::TlsClientCtx | Self::TlsStream => "Tls",
+            Self::DesktopWindow | Self::PickedFile => "Desktop",
         }
     }
 
@@ -607,6 +614,8 @@ impl Ty {
             BuiltinSym::TlsServerCtx => Self::BuiltinHandle(HandleKind::TlsServerCtx),
             BuiltinSym::TlsClientCtx => Self::BuiltinHandle(HandleKind::TlsClientCtx),
             BuiltinSym::TlsStream => Self::BuiltinHandle(HandleKind::TlsStream),
+            BuiltinSym::DesktopWindow => Self::BuiltinHandle(HandleKind::DesktopWindow),
+            BuiltinSym::PickedFile => Self::BuiltinHandle(HandleKind::PickedFile),
             BuiltinSym::Lock => Self::Lock(Box::new(arg0(Self::Error))),
             BuiltinSym::AtomicU64 => Self::AtomicU64,
             BuiltinSym::AtomicBool => Self::AtomicBool,

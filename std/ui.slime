@@ -322,3 +322,1901 @@ test "ui layout hit-testing and widgets emit flat quads" {
     let _ = toggle(mut ui, mut quads, 3u32, c0, true)
     assert quads.len() >= 6usize
 }
+
+// =============================================================================
+// Stage C: Pure-Slime desktop controls, themes, keyboard navigation, and IME
+// text editing (built text-box first). Every control carries a required `name`
+// and `UiRole` so Stage D accessibility hooks straight into `UiNode`.
+// =============================================================================
+
+@copy
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+@copy
+pub struct UiTheme {
+    pub mode: ThemeMode,
+    pub bg: vec4,
+    pub surface: vec4,
+    pub surface_hover: vec4,
+    pub surface_active: vec4,
+    pub border: vec4,
+    pub border_focus: vec4,
+    pub text: vec4,
+    pub text_muted: vec4,
+    pub accent: vec4,
+    pub accent_text: vec4,
+    pub selection: vec4,
+    pub danger: vec4,
+    pub menu_bg: vec4,
+    pub preedit_bg: vec4,
+}
+
+impl UiTheme {
+    @no_alloc
+    pub fn light() -> UiTheme {
+        UiTheme {
+            mode: ThemeMode.Light,
+            bg: vec4(0.96, 0.97, 0.98, 1.0),
+            surface: vec4(1.0, 1.0, 1.0, 1.0),
+            surface_hover: vec4(0.92, 0.94, 0.96, 1.0),
+            surface_active: vec4(0.86, 0.90, 0.95, 1.0),
+            border: vec4(0.78, 0.82, 0.86, 1.0),
+            border_focus: vec4(0.0, 0.44, 0.91, 1.0),
+            text: vec4(0.10, 0.12, 0.15, 1.0),
+            text_muted: vec4(0.40, 0.45, 0.50, 1.0),
+            accent: vec4(0.0, 0.44, 0.91, 1.0),
+            accent_text: vec4(1.0, 1.0, 1.0, 1.0),
+            selection: vec4(0.0, 0.44, 0.91, 0.25),
+            danger: vec4(0.82, 0.18, 0.20, 1.0),
+            menu_bg: vec4(0.98, 0.99, 1.0, 1.0),
+            preedit_bg: vec4(1.0, 0.94, 0.70, 0.55),
+        }
+    }
+
+    @no_alloc
+    pub fn dark() -> UiTheme {
+        UiTheme {
+            mode: ThemeMode.Dark,
+            bg: vec4(0.09, 0.10, 0.12, 1.0),
+            surface: vec4(0.13, 0.15, 0.18, 1.0),
+            surface_hover: vec4(0.18, 0.21, 0.25, 1.0),
+            surface_active: vec4(0.22, 0.27, 0.33, 1.0),
+            border: vec4(0.26, 0.30, 0.35, 1.0),
+            border_focus: vec4(0.22, 0.66, 1.0, 1.0),
+            text: vec4(0.93, 0.95, 0.97, 1.0),
+            text_muted: vec4(0.60, 0.65, 0.71, 1.0),
+            accent: vec4(0.0, 0.44, 0.91, 1.0),
+            accent_text: vec4(1.0, 1.0, 1.0, 1.0),
+            selection: vec4(0.22, 0.66, 1.0, 0.32),
+            danger: vec4(0.95, 0.36, 0.36, 1.0),
+            menu_bg: vec4(0.15, 0.17, 0.20, 1.0),
+            preedit_bg: vec4(0.60, 0.48, 0.12, 0.45),
+        }
+    }
+}
+
+@copy
+pub enum UiRole {
+    Window,
+    Label,
+    Button,
+    TextBox,
+    MultiLineText,
+    Checkbox,
+    Dropdown,
+    List,
+    ListItem,
+    Table,
+    TabBar,
+    Tab,
+    ScrollView,
+    MenuBar,
+    Menu,
+    MenuItem,
+    ContextMenu,
+    Dialog,
+}
+
+@no_alloc
+pub fn a11y_role_code(role: UiRole) -> u32 {
+    match role {
+        UiRole.Window => 1u32,
+        UiRole.Label => 2u32,
+        UiRole.Button => 3u32,
+        UiRole.TextBox => 4u32,
+        UiRole.MultiLineText => 4u32,
+        UiRole.Checkbox => 5u32,
+        UiRole.Dropdown => 6u32,
+        UiRole.List => 7u32,
+        UiRole.ListItem => 8u32,
+        UiRole.Table => 9u32,
+        UiRole.TabBar => 10u32,
+        UiRole.Tab => 10u32,
+        UiRole.ScrollView => 7u32,
+        UiRole.MenuBar => 11u32,
+        UiRole.Menu => 11u32,
+        UiRole.MenuItem => 12u32,
+        UiRole.ContextMenu => 11u32,
+        UiRole.Dialog => 13u32,
+    }
+}
+
+@no_alloc
+pub fn a11y_flags(node: UiNode) -> u32 {
+    let mut flags = 0u32
+    if node.focused { flags = flags | 1u32 }
+    if !node.enabled { flags = flags | 2u32 }
+    if node.checked { flags = flags | 4u32 }
+    if node.selected { flags = flags | 8u32 }
+    if node.expanded { flags = flags | 16u32 }
+    let is_ml = match node.role { UiRole.MultiLineText => true, _ => false }
+    if is_ml { flags = flags | 32u32 }
+    flags
+}
+
+@copy
+pub enum TextDirection {
+    Ltr,
+    Rtl,
+}
+
+@copy
+pub enum UiKey {
+    None,
+    Char,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Space,
+    KeyA,
+    KeyC,
+    KeyF,
+    KeyO,
+    KeyS,
+    KeyV,
+    KeyX,
+    KeyY,
+    KeyZ,
+}
+
+@copy
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+}
+
+impl KeyModifiers {
+    @no_alloc
+    pub fn none() -> KeyModifiers {
+        KeyModifiers { shift: false, ctrl: false, alt: false, super_key: false }
+    }
+
+    @no_alloc
+    pub fn command(self) -> bool {
+        self.ctrl || self.super_key
+    }
+}
+
+@copy
+pub enum TextAction {
+    None,
+    Changed,
+    Submit,
+    Copy,
+    Cut,
+    CancelledPreedit,
+}
+
+pub enum FileDialogRequest {
+    None,
+    OpenFile { title: String, filter: String },
+    SaveFile { title: String, default_name: String, filter: String },
+}
+
+pub enum UiDrawCmd {
+    Clear { color: vec4 },
+    Box {
+        rect: Rect,
+        fill: vec4,
+        border: vec4,
+        radius: f32,
+        border_width: f32,
+    },
+    Line {
+        p0: vec2,
+        p1: vec2,
+        color: vec4,
+        width: f32,
+    },
+    Circle {
+        center: vec2,
+        radius: f32,
+        fill: vec4,
+        stroke: vec4,
+        stroke_width: f32,
+    },
+    Text {
+        rect: Rect,
+        text: String,
+        color: vec4,
+        font_size: f32,
+        rtl: bool,
+    },
+    ClipPush { rect: Rect },
+    ClipPop,
+}
+
+pub struct UiNode {
+    pub id: u32,
+    pub parent_id: u32,
+    pub name: String,
+    pub role: UiRole,
+    pub bounds: Rect,
+    pub value: String,
+    pub focused: bool,
+    pub checked: bool,
+    pub selected: bool,
+    pub expanded: bool,
+    pub enabled: bool,
+    pub text_sel_start: i32,
+    pub text_sel_end: i32,
+}
+
+pub struct UndoEntry {
+    pub text: String,
+    pub cursor: usize,
+    pub anchor: usize,
+}
+
+pub struct TextBoxState {
+    pub text: String,
+    pub cursor: usize,
+    pub anchor: usize,
+    pub multiline: bool,
+    pub preedit: String,
+    pub preedit_cursor: usize,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub undo_stack: Vec<UndoEntry>,
+    pub redo_stack: Vec<UndoEntry>,
+    pub max_undo: usize,
+}
+
+// ---------- UTF-8 boundary & bidirectional helpers ----------
+
+@no_alloc
+fn is_utf8_cont(b: u8) -> bool {
+    (b & 192u8) == 128u8
+}
+
+@no_alloc
+pub fn utf8_clamp_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let mut i = if pos > n { n } else { pos }
+    while i > 0usize && i < n && is_utf8_cont(s[i]) {
+        i = i - 1usize
+    }
+    i
+}
+
+@no_alloc
+pub fn utf8_prev_boundary(s: str, pos: usize) -> usize {
+    let mut i = utf8_clamp_boundary(s, pos)
+    if i == 0usize {
+        return 0usize
+    }
+    i = i - 1usize
+    while i > 0usize && is_utf8_cont(s[i]) {
+        i = i - 1usize
+    }
+    i
+}
+
+@no_alloc
+pub fn utf8_next_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let mut i = utf8_clamp_boundary(s, pos)
+    if i >= n {
+        return n
+    }
+    i = i + 1usize
+    while i < n && is_utf8_cont(s[i]) {
+        i = i + 1usize
+    }
+    i
+}
+
+@no_alloc
+fn decode_scalar_at(s: str, pos: usize) -> u32 {
+    let n = s.len()
+    if pos >= n {
+        return 0u32
+    }
+    let b0 = s[pos].to_u32()
+    if b0 < 128u32 {
+        return b0
+    }
+    if (b0 & 224u32) == 192u32 && pos + 1usize < n {
+        return ((b0 & 31u32) << 6u32) | (s[pos + 1usize].to_u32() & 63u32)
+    }
+    if (b0 & 240u32) == 224u32 && pos + 2usize < n {
+        let b1 = s[pos + 1usize].to_u32() & 63u32
+        let b2 = s[pos + 2usize].to_u32() & 63u32
+        return ((b0 & 15u32) << 12u32) | (b1 << 6u32) | b2
+    }
+    if (b0 & 248u32) == 240u32 && pos + 3usize < n {
+        let b1 = s[pos + 1usize].to_u32() & 63u32
+        let b2 = s[pos + 2usize].to_u32() & 63u32
+        let b3 = s[pos + 3usize].to_u32() & 63u32
+        return ((b0 & 7u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+    }
+    b0
+}
+
+@no_alloc
+pub fn is_rtl_codepoint(cp: u32) -> bool {
+    let r1 = cp >= 1424u32 && cp <= 1983u32
+    let r2 = cp >= 2208u32 && cp <= 2303u32
+    let r3 = cp >= 64336u32 && cp <= 65023u32
+    let r4 = cp >= 65136u32 && cp <= 65279u32
+    r1 || r2 || r3 || r4
+}
+
+@no_alloc
+fn is_ltr_codepoint(cp: u32) -> bool {
+    let r1 = cp >= 65u32 && cp <= 90u32
+    let r2 = cp >= 97u32 && cp <= 122u32
+    let r3 = cp >= 192u32 && cp <= 687u32
+    let r4 = cp >= 880u32 && cp <= 1327u32
+    let r5 = cp >= 12288u32 && cp <= 40959u32
+    let r6 = cp >= 44032u32 && cp <= 55215u32
+    r1 || r2 || r3 || r4 || r5 || r6
+}
+
+@no_alloc
+pub fn detect_text_direction(s: str) -> TextDirection {
+    let mut i = 0usize
+    let n = s.len()
+    while i < n {
+        let cp = decode_scalar_at(s, i)
+        if is_rtl_codepoint(cp) {
+            return TextDirection.Rtl
+        }
+        if is_ltr_codepoint(cp) {
+            return TextDirection.Ltr
+        }
+        i = utf8_next_boundary(s, i)
+    }
+    TextDirection.Ltr
+}
+
+fn push_bytes(mut dst: String, src: str, start: usize, end: usize) {
+    let lim = min(end, src.len())
+    if start < lim {
+        dst.push_str(src[start..lim])
+    }
+}
+
+fn strip_newlines_to_string(src: str) -> String {
+    let mut out = String.new()
+    let mut i = 0usize
+    let mut seg = 0usize
+    while i < src.len() {
+        let b = src[i]
+        if b == 10u8 || b == 13u8 {
+            if seg < i {
+                out.push_str(src[seg..i])
+            }
+            seg = i + 1usize
+        }
+        i = i + 1usize
+    }
+    if seg < src.len() {
+        out.push_str(src[seg..src.len()])
+    }
+    out
+}
+
+fn line_start_at(s: str, pos: usize) -> usize {
+    let mut i = utf8_clamp_boundary(s, pos)
+    while i > 0usize {
+        if s[i - 1usize] == 10u8 {
+            return i
+        }
+        i = i - 1usize
+    }
+    0usize
+}
+
+fn line_end_at(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let mut i = utf8_clamp_boundary(s, pos)
+    while i < n {
+        if s[i] == 10u8 {
+            return i
+        }
+        i = i + 1usize
+    }
+    n
+}
+
+fn scalar_count_between(s: str, start: usize, end: usize) -> usize {
+    let mut i = utf8_clamp_boundary(s, start)
+    let lim = utf8_clamp_boundary(s, end)
+    let mut count = 0usize
+    while i < lim {
+        count = count + 1usize
+        i = utf8_next_boundary(s, i)
+    }
+    count
+}
+
+fn advance_scalars(s: str, start: usize, end: usize, count: usize) -> usize {
+    let mut i = utf8_clamp_boundary(s, start)
+    let lim = utf8_clamp_boundary(s, end)
+    let mut left = count
+    while left > 0usize && i < lim {
+        i = utf8_next_boundary(s, i)
+        left = left - 1usize
+    }
+    i
+}
+
+// ---------- TextBoxState implementation ----------
+
+impl TextBoxState {
+    pub fn new(multiline: bool) -> TextBoxState {
+        TextBoxState {
+            text: String.new(),
+            cursor: 0usize,
+            anchor: 0usize,
+            multiline,
+            preedit: String.new(),
+            preedit_cursor: 0usize,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            undo_stack: Vec.new(),
+            redo_stack: Vec.new(),
+            max_undo: 128usize,
+        }
+    }
+
+    pub fn from_text(initial: str, multiline: bool) -> TextBoxState {
+        let mut st = TextBoxState.new(multiline)
+        st.set_text(initial)
+        st
+    }
+
+    pub fn set_text(mut self, s: str) {
+        let clean = if self.multiline { String.from(s) } else { strip_newlines_to_string(s) }
+        let n = clean.len()
+        self.text = clean
+        self.cursor = n
+        self.anchor = n
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+    }
+
+    pub fn direction(self) -> TextDirection {
+        detect_text_direction(self.text.as_str())
+    }
+
+    pub fn selection_range(self) -> (usize, usize) {
+        let a = utf8_clamp_boundary(self.text.as_str(), self.anchor)
+        let b = utf8_clamp_boundary(self.text.as_str(), self.cursor)
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    pub fn has_selection(self) -> bool {
+        self.cursor != self.anchor
+    }
+
+    pub fn selected_text(self) -> String {
+        let (lo, hi) = self.selection_range()
+        let mut out = String.new()
+        push_bytes(mut out, self.text.as_str(), lo, hi)
+        out
+    }
+
+    pub fn display_text(self) -> String {
+        if self.preedit.len() == 0usize {
+            return self.text.clone()
+        }
+        let s = self.text.as_str()
+        let c = utf8_clamp_boundary(s, self.cursor)
+        let mut out = String.new()
+        push_bytes(mut out, s, 0usize, c)
+        push_bytes(mut out, self.preedit.as_str(), 0usize, self.preedit.len())
+        push_bytes(mut out, s, c, s.len())
+        out
+    }
+
+    fn record_undo(mut self) {
+        let entry = UndoEntry {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        }
+        if self.undo_stack.len() >= self.max_undo && self.max_undo > 0usize {
+            let mut trimmed: Vec<UndoEntry> = Vec.new()
+            let mut i = 1usize
+            while i < self.undo_stack.len() {
+                trimmed.push(UndoEntry {
+                    text: self.undo_stack[i].text.clone(),
+                    cursor: self.undo_stack[i].cursor,
+                    anchor: self.undo_stack[i].anchor,
+                })
+                i = i + 1usize
+            }
+            self.undo_stack = trimmed
+        }
+        self.undo_stack.push(entry)
+        self.redo_stack.clear()
+    }
+
+    pub fn select_all(mut self) {
+        self.anchor = 0usize
+        self.cursor = self.text.len()
+    }
+
+    fn apply_cursor(mut self, next: usize, extend: bool) {
+        let clamped = utf8_clamp_boundary(self.text.as_str(), next)
+        self.cursor = clamped
+        if !extend {
+            self.anchor = clamped
+        }
+    }
+
+    pub fn move_prev(mut self, extend: bool) {
+        if !extend && self.has_selection() {
+            let (lo, _) = self.selection_range()
+            self.apply_cursor(lo, false)
+            return
+        }
+        let prev = utf8_prev_boundary(self.text.as_str(), self.cursor)
+        self.apply_cursor(prev, extend)
+    }
+
+    pub fn move_next(mut self, extend: bool) {
+        if !extend && self.has_selection() {
+            let (_, hi) = self.selection_range()
+            self.apply_cursor(hi, false)
+            return
+        }
+        let next = utf8_next_boundary(self.text.as_str(), self.cursor)
+        self.apply_cursor(next, extend)
+    }
+
+    pub fn move_left(mut self, extend: bool) {
+        match self.direction() {
+            TextDirection.Rtl => self.move_next(extend),
+            TextDirection.Ltr => self.move_prev(extend),
+        }
+    }
+
+    pub fn move_right(mut self, extend: bool) {
+        match self.direction() {
+            TextDirection.Rtl => self.move_prev(extend),
+            TextDirection.Ltr => self.move_next(extend),
+        }
+    }
+
+    pub fn move_home(mut self, extend: bool) {
+        let target = if self.multiline {
+            line_start_at(self.text.as_str(), self.cursor)
+        } else {
+            0usize
+        }
+        self.apply_cursor(target, extend)
+    }
+
+    pub fn move_end(mut self, extend: bool) {
+        let target = if self.multiline {
+            line_end_at(self.text.as_str(), self.cursor)
+        } else {
+            self.text.len()
+        }
+        self.apply_cursor(target, extend)
+    }
+
+    pub fn move_up(mut self, extend: bool) {
+        if !self.multiline {
+            return
+        }
+        let s = self.text.as_str()
+        let cur_start = line_start_at(s, self.cursor)
+        if cur_start == 0usize {
+            self.apply_cursor(0usize, extend)
+            return
+        }
+        let col = scalar_count_between(s, cur_start, self.cursor)
+        let prev_end = cur_start - 1usize
+        let prev_start = line_start_at(s, prev_end)
+        let target = advance_scalars(s, prev_start, prev_end, col)
+        self.apply_cursor(target, extend)
+    }
+
+    pub fn move_down(mut self, extend: bool) {
+        if !self.multiline {
+            return
+        }
+        let s = self.text.as_str()
+        let total = s.len()
+        let cur_start = line_start_at(s, self.cursor)
+        let cur_end = line_end_at(s, self.cursor)
+        if cur_end >= total {
+            self.apply_cursor(total, extend)
+            return
+        }
+        let col = scalar_count_between(s, cur_start, self.cursor)
+        let next_start = cur_end + 1usize
+        let next_end = line_end_at(s, next_start)
+        let target = advance_scalars(s, next_start, next_end, col)
+        self.apply_cursor(target, extend)
+    }
+
+    fn replace_range(mut self, lo: usize, hi: usize, replacement: str) {
+        let s = self.text.as_str()
+        let mut out = String.new()
+        push_bytes(mut out, s, 0usize, lo)
+        push_bytes(mut out, replacement, 0usize, replacement.len())
+        push_bytes(mut out, s, hi, s.len())
+        let next_pos = lo + replacement.len()
+        self.text = out
+        self.cursor = next_pos
+        self.anchor = next_pos
+    }
+
+    pub fn insert_text(mut self, incoming: str) {
+        let clean = if self.multiline {
+            String.from(incoming)
+        } else {
+            strip_newlines_to_string(incoming)
+        }
+        if clean.len() == 0usize && !self.has_selection() {
+            self.preedit = String.new()
+            self.preedit_cursor = 0usize
+            return
+        }
+        self.record_undo()
+        let (lo, hi) = self.selection_range()
+        self.replace_range(lo, hi, clean.as_str())
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+    }
+
+    pub fn set_preedit(mut self, text: str, preedit_cursor: usize) {
+        let clean = if self.multiline { String.from(text) } else { strip_newlines_to_string(text) }
+        let clamped = utf8_clamp_boundary(clean.as_str(), preedit_cursor)
+        self.preedit = clean
+        self.preedit_cursor = clamped
+    }
+
+    pub fn commit_preedit(mut self, committed: str) {
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+        self.insert_text(committed)
+    }
+
+    pub fn cancel_preedit(mut self) -> bool {
+        if self.preedit.len() == 0usize {
+            return false
+        }
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+        true
+    }
+
+    pub fn backspace(mut self) -> bool {
+        if self.has_selection() {
+            self.record_undo()
+            let (lo, hi) = self.selection_range()
+            self.replace_range(lo, hi, "")
+            return true
+        }
+        let cur = utf8_clamp_boundary(self.text.as_str(), self.cursor)
+        if cur == 0usize {
+            return false
+        }
+        let prev = utf8_prev_boundary(self.text.as_str(), cur)
+        self.record_undo()
+        self.replace_range(prev, cur, "")
+        true
+    }
+
+    pub fn delete_forward(mut self) -> bool {
+        if self.has_selection() {
+            self.record_undo()
+            let (lo, hi) = self.selection_range()
+            self.replace_range(lo, hi, "")
+            return true
+        }
+        let cur = utf8_clamp_boundary(self.text.as_str(), self.cursor)
+        if cur >= self.text.len() {
+            return false
+        }
+        let next = utf8_next_boundary(self.text.as_str(), cur)
+        self.record_undo()
+        self.replace_range(cur, next, "")
+        true
+    }
+
+    pub fn copy(self) -> String {
+        self.selected_text()
+    }
+
+    pub fn cut(mut self) -> String {
+        if !self.has_selection() {
+            return String.new()
+        }
+        let copied = self.selected_text()
+        self.record_undo()
+        let (lo, hi) = self.selection_range()
+        self.replace_range(lo, hi, "")
+        copied
+    }
+
+    pub fn paste(mut self, clip: str) {
+        self.insert_text(clip)
+    }
+
+    pub fn undo(mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false
+        }
+        self.redo_stack.push(UndoEntry {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        self.text = prev.text
+        self.cursor = prev.cursor
+        self.anchor = prev.anchor
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+        true
+    }
+
+    pub fn redo(mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false
+        }
+        self.undo_stack.push(UndoEntry {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        self.text = next.text
+        self.cursor = next.cursor
+        self.anchor = next.anchor
+        self.preedit = String.new()
+        self.preedit_cursor = 0usize
+        true
+    }
+
+    pub fn handle_key(
+        mut self,
+        key: UiKey,
+        mods: KeyModifiers,
+        text_in: str,
+        clipboard: str,
+    ) -> TextAction {
+        if mods.command() {
+            return match key {
+                UiKey.KeyA => {
+                    self.select_all()
+                    TextAction.None
+                },
+                UiKey.KeyC => TextAction.Copy,
+                UiKey.KeyX => if self.has_selection() { TextAction.Cut } else { TextAction.None },
+                UiKey.KeyV => {
+                    self.paste(clipboard)
+                    TextAction.Changed
+                },
+                UiKey.KeyZ => if mods.shift {
+                    if self.redo() { TextAction.Changed } else { TextAction.None }
+                } else {
+                    if self.undo() { TextAction.Changed } else { TextAction.None }
+                },
+                UiKey.KeyY => if self.redo() { TextAction.Changed } else { TextAction.None },
+                UiKey.Left if mods.super_key => {
+                    self.move_home(mods.shift)
+                    TextAction.None
+                },
+                UiKey.Right if mods.super_key => {
+                    self.move_end(mods.shift)
+                    TextAction.None
+                },
+                UiKey.Up if mods.super_key => {
+                    self.apply_cursor(0usize, mods.shift)
+                    TextAction.None
+                },
+                UiKey.Down if mods.super_key => {
+                    let total = self.text.len()
+                    self.apply_cursor(total, mods.shift)
+                    TextAction.None
+                },
+                _ => TextAction.None,
+            }
+        }
+        match key {
+            UiKey.Char => {
+                self.insert_text(text_in)
+                TextAction.Changed
+            },
+            UiKey.Space => {
+                self.insert_text(" ")
+                TextAction.Changed
+            },
+            UiKey.Enter => {
+                if self.multiline {
+                    self.insert_text("\n")
+                    TextAction.Changed
+                } else {
+                    TextAction.Submit
+                }
+            },
+            UiKey.Escape => {
+                if self.cancel_preedit() {
+                    TextAction.CancelledPreedit
+                } else {
+                    TextAction.None
+                }
+            },
+            UiKey.Backspace => if self.backspace() { TextAction.Changed } else { TextAction.None },
+            UiKey.Delete => if self.delete_forward() { TextAction.Changed } else { TextAction.None },
+            UiKey.Left => {
+                self.move_left(mods.shift)
+                TextAction.None
+            },
+            UiKey.Right => {
+                self.move_right(mods.shift)
+                TextAction.None
+            },
+            UiKey.Up => {
+                self.move_up(mods.shift)
+                TextAction.None
+            },
+            UiKey.Down => {
+                self.move_down(mods.shift)
+                TextAction.None
+            },
+            UiKey.Home => {
+                self.move_home(mods.shift)
+                TextAction.None
+            },
+            UiKey.End => {
+                self.move_end(mods.shift)
+                TextAction.None
+            },
+            _ => TextAction.None,
+        }
+    }
+}
+
+// ---------- Control state types ----------
+
+pub struct MenuItem {
+    pub id: u32,
+    pub label: String,
+    pub shortcut: String,
+    pub enabled: bool,
+    pub checked: bool,
+}
+
+impl MenuItem {
+    pub fn new(id: u32, label: str, shortcut: str) -> MenuItem {
+        MenuItem {
+            id,
+            label: String.from(label),
+            shortcut: String.from(shortcut),
+            enabled: true,
+            checked: false,
+        }
+    }
+}
+
+pub struct MenuDef {
+    pub title: String,
+    pub items: Vec<MenuItem>,
+}
+
+pub struct ContextMenuState {
+    pub open: bool,
+    pub position: vec2,
+    pub highlighted: usize,
+}
+
+impl ContextMenuState {
+    @no_alloc
+    pub fn closed() -> ContextMenuState {
+        ContextMenuState { open: false, position: vec2(0.0, 0.0), highlighted: 0usize }
+    }
+
+    pub fn open_at(mut self, pos: vec2) {
+        self.open = true
+        self.position = pos
+        self.highlighted = 0usize
+    }
+
+    pub fn close(mut self) {
+        self.open = false
+    }
+}
+
+pub struct MessageBoxState {
+    pub open: bool,
+    pub title: String,
+    pub body: String,
+}
+
+impl MessageBoxState {
+    pub fn closed() -> MessageBoxState {
+        MessageBoxState { open: false, title: String.new(), body: String.new() }
+    }
+
+    pub fn show(mut self, title: str, body: str) {
+        self.open = true
+        self.title = String.from(title)
+        self.body = String.from(body)
+    }
+
+    pub fn close(mut self) {
+        self.open = false
+    }
+}
+
+pub struct ScrollState {
+    pub offset_y: f32,
+    pub content_height: f32,
+}
+
+impl ScrollState {
+    @no_alloc
+    pub fn new() -> ScrollState {
+        ScrollState { offset_y: 0.0, content_height: 0.0 }
+    }
+
+    @no_alloc
+    pub fn clamp(mut self, view_height: f32) {
+        let max_scroll = max(0.0, self.content_height - max(0.0, view_height))
+        self.offset_y = clamp(self.offset_y, 0.0, max_scroll)
+    }
+
+    @no_alloc
+    pub fn scroll_by(mut self, delta_y: f32, view_height: f32) {
+        self.offset_y = self.offset_y + delta_y
+        self.clamp(view_height)
+    }
+}
+
+@copy
+pub struct VisibleRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+@no_alloc
+pub fn virtual_visible_range(
+    item_count: usize,
+    row_height: f32,
+    scroll_y: f32,
+    view_height: f32,
+) -> VisibleRange {
+    if item_count == 0usize || row_height <= 0.0 || view_height <= 0.0 {
+        return VisibleRange { start: 0usize, end: 0usize }
+    }
+    let start_f = max(0.0, scroll_y / row_height).floor()
+    let visible_f = (view_height / row_height).ceil() + 1.0
+    let start = min(item_count, max(0, start_f.trunc_i32()).to_usize())
+    let end = min(item_count, start + max(0, visible_f.trunc_i32()).to_usize())
+    VisibleRange { start, end }
+}
+
+// ---------- Desktop immediate-mode frame & controls ----------
+
+pub struct UiFrame {
+    pub theme: UiTheme,
+    pub scale: f32,
+    pub pointer: vec2,
+    pub pointer_down: bool,
+    pub pointer_pressed: bool,
+    pub right_pressed: bool,
+    pub scroll_delta: f32,
+    pub key: UiKey,
+    pub mods: KeyModifiers,
+    pub text_input: String,
+    pub clipboard: String,
+    pub focused_id: u32,
+    pub focus_order: Vec<u32>,
+    pub nodes: Vec<UiNode>,
+    pub draw_cmds: Vec<UiDrawCmd>,
+    pub file_dialog: FileDialogRequest,
+    pub native_menu_bar: bool,
+    pub last_copied: String,
+    pub key_consumed: bool,
+}
+
+impl UiFrame {
+    pub fn new(theme: UiTheme) -> UiFrame {
+        UiFrame {
+            theme,
+            scale: 1.0,
+            pointer: vec2(-1.0, -1.0),
+            pointer_down: false,
+            pointer_pressed: false,
+            right_pressed: false,
+            scroll_delta: 0.0,
+            key: UiKey.None,
+            mods: KeyModifiers.none(),
+            text_input: String.new(),
+            clipboard: String.new(),
+            focused_id: 0u32,
+            focus_order: Vec.new(),
+            nodes: Vec.new(),
+            draw_cmds: Vec.new(),
+            file_dialog: FileDialogRequest.None,
+            native_menu_bar: false,
+            last_copied: String.new(),
+            key_consumed: false,
+        }
+    }
+
+    pub fn begin_frame(mut self) {
+        self.focus_order.clear()
+        self.nodes.clear()
+        self.draw_cmds.clear()
+        self.file_dialog = FileDialogRequest.None
+        self.key_consumed = false
+    }
+
+    pub fn finish_frame(mut self) {
+        let is_tab = match self.key { UiKey.Tab => true, _ => false }
+        if !self.key_consumed && is_tab && self.focus_order.len() > 0usize {
+            let n = self.focus_order.len()
+            let mut pos = 0usize
+            let mut found = false
+            let mut i = 0usize
+            while i < n {
+                if self.focus_order[i] == self.focused_id {
+                    pos = i
+                    found = true
+                    break
+                }
+                i = i + 1usize
+            }
+            let next = if !found {
+                if self.mods.shift { n - 1usize } else { 0usize }
+            } else if self.mods.shift {
+                if pos == 0usize { n - 1usize } else { pos - 1usize }
+            } else {
+                (pos + 1usize) % n
+            }
+            self.focused_id = self.focus_order[next]
+            self.key_consumed = true
+        }
+    }
+
+    fn push_node(mut self, id: u32, name: str, role: UiRole, bounds: Rect, value: str, checked: bool, focusable: bool) {
+        self.push_node_full(id, 0u32, name, role, bounds, value, checked, false, false, focusable, -1, -1)
+    }
+
+    fn push_node_full(
+        mut self,
+        id: u32,
+        parent_id: u32,
+        name: str,
+        role: UiRole,
+        bounds: Rect,
+        value: str,
+        checked: bool,
+        selected: bool,
+        expanded: bool,
+        focusable: bool,
+        text_sel_start: i32,
+        text_sel_end: i32,
+    ) {
+        if focusable {
+            self.focus_order.push(id)
+        }
+        self.nodes.push(UiNode {
+            id,
+            parent_id,
+            name: String.from(name),
+            role,
+            bounds,
+            value: String.from(value),
+            focused: focusable && self.focused_id == id,
+            checked,
+            selected,
+            expanded,
+            enabled: true,
+            text_sel_start,
+            text_sel_end,
+        })
+    }
+
+    pub fn clear(mut self, color: vec4) {
+        self.draw_cmds.push(UiDrawCmd.Clear { color })
+    }
+
+    pub fn draw_box(mut self, rect: Rect, fill: vec4, border: vec4, radius: f32, bw: f32) {
+        self.draw_cmds.push(UiDrawCmd.Box { rect, fill, border, radius, border_width: bw })
+    }
+
+    pub fn draw_line(mut self, p0: vec2, p1: vec2, color: vec4, width: f32) {
+        self.draw_cmds.push(UiDrawCmd.Line { p0, p1, color, width })
+    }
+
+    pub fn draw_circle(mut self, center: vec2, radius: f32, fill: vec4, stroke: vec4, stroke_width: f32) {
+        self.draw_cmds.push(UiDrawCmd.Circle { center, radius, fill, stroke, stroke_width })
+    }
+
+    pub fn draw_text(mut self, rect: Rect, text: str, color: vec4, font_size: f32) {
+        let rtl = match detect_text_direction(text) {
+            TextDirection.Rtl => true,
+            _ => false,
+        }
+        self.draw_cmds.push(UiDrawCmd.Text {
+            rect,
+            text: String.from(text),
+            color,
+            font_size,
+            rtl,
+        })
+    }
+
+    pub fn label(mut self, id: u32, name: str, bounds: Rect, text: str) {
+        let th = self.theme
+        self.push_node(id, name, UiRole.Label, bounds, text, false, false)
+        self.draw_text(bounds, text, th.text, 14.0)
+    }
+
+    pub fn button(mut self, id: u32, name: str, bounds: Rect, text: str) -> bool {
+        let th = self.theme
+        let hovered = bounds.contains(self.pointer)
+        let focused = self.focused_id == id
+        let mut clicked = false
+        let activate_key = match self.key { UiKey.Enter | UiKey.Space => true, _ => false }
+        if hovered && self.pointer_pressed {
+            self.focused_id = id
+            clicked = true
+        } else if focused && !self.key_consumed && activate_key {
+            self.key_consumed = true
+            clicked = true
+        }
+        let fill = if clicked {
+            th.surface_active
+        } else if hovered {
+            th.surface_hover
+        } else {
+            th.surface
+        }
+        let border = if focused { th.border_focus } else { th.border }
+        self.draw_box(bounds, fill, border, 6.0, if focused { 2.0 } else { 1.0 })
+        self.draw_text(bounds.inset(Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }), text, th.text, 14.0)
+        self.push_node(id, name, UiRole.Button, bounds, text, false, true)
+        clicked
+    }
+
+    pub fn checkbox(mut self, id: u32, name: str, bounds: Rect, mut checked: bool) -> bool {
+        let th = self.theme
+        let hovered = bounds.contains(self.pointer)
+        let focused = self.focused_id == id
+        let mut toggled = false
+        let toggle_key = match self.key { UiKey.Space | UiKey.Enter => true, _ => false }
+        if hovered && self.pointer_pressed {
+            self.focused_id = id
+            checked = !checked
+            toggled = true
+        } else if focused && !self.key_consumed && toggle_key {
+            self.key_consumed = true
+            checked = !checked
+            toggled = true
+        }
+        let box_sz = min(18.0, bounds.h)
+        let box_r = Rect { x: bounds.x, y: bounds.y + (bounds.h - box_sz) * 0.5, w: box_sz, h: box_sz }
+        let fill = if checked { th.accent } else { th.surface }
+        let border = if focused { th.border_focus } else { th.border }
+        self.draw_box(box_r, fill, border, 4.0, if focused { 2.0 } else { 1.0 })
+        let label_r = Rect { x: bounds.x + box_sz + 8.0, y: bounds.y, w: max(0.0, bounds.w - box_sz - 8.0), h: bounds.h }
+        self.draw_text(label_r, name, th.text, 14.0)
+        self.push_node(id, name, UiRole.Checkbox, bounds, if checked { "true" } else { "false" }, checked, true)
+        toggled
+    }
+
+    pub fn text_box(mut self, id: u32, name: str, bounds: Rect, mut state: TextBoxState) -> TextAction {
+        let th = self.theme
+        let hovered = bounds.contains(self.pointer)
+        if hovered && self.pointer_pressed {
+            self.focused_id = id
+        }
+        let focused = self.focused_id == id
+        let mut action = TextAction.None
+        let handles_key = match self.key { UiKey.None | UiKey.Tab => false, _ => true }
+        if focused && !self.key_consumed && handles_key {
+            action = state.handle_key(self.key, self.mods, self.text_input.as_str(), self.clipboard.as_str())
+            match action {
+                TextAction.Copy => {
+                    self.last_copied = state.copy()
+                },
+                TextAction.Cut => {
+                    self.last_copied = state.cut()
+                },
+                _ => {},
+            }
+            self.key_consumed = true
+        }
+        let border = if focused { th.border_focus } else { th.border }
+        self.draw_box(bounds, th.surface, border, 5.0, if focused { 2.0 } else { 1.0 })
+        let inner = bounds.inset(Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 })
+        let shown = state.display_text()
+        self.draw_cmds.push(UiDrawCmd.ClipPush { rect: inner })
+        if state.preedit.len() > 0usize {
+            self.draw_box(inner, th.preedit_bg, th.preedit_bg, 2.0, 0.0)
+        }
+        self.draw_text(inner, shown.as_str(), th.text, 14.0)
+        self.draw_cmds.push(UiDrawCmd.ClipPop)
+        let role = if state.multiline { UiRole.MultiLineText } else { UiRole.TextBox }
+        let (sel_lo, sel_hi) = state.selection_range()
+        self.push_node_full(id, 0u32, name, role, bounds, shown.as_str(), false, false, false, true, sel_lo.to_i32(), sel_hi.to_i32())
+        action
+    }
+
+    pub fn dropdown(
+        mut self,
+        id: u32,
+        name: str,
+        bounds: Rect,
+        items: [String],
+        mut selected: usize,
+        mut open: bool,
+    ) -> bool {
+        let th = self.theme
+        let hovered = bounds.contains(self.pointer)
+        let focused = self.focused_id == id
+        let mut changed = false
+        if hovered && self.pointer_pressed {
+            self.focused_id = id
+            open = !open
+        } else if focused && !self.key_consumed {
+            match self.key {
+                UiKey.Enter | UiKey.Space => {
+                    open = !open
+                    self.key_consumed = true
+                },
+                UiKey.Escape if open => {
+                    open = false
+                    self.key_consumed = true
+                },
+                UiKey.Down if items.len() > 0usize => {
+                    selected = min(items.len() - 1usize, selected + 1usize)
+                    changed = true
+                    self.key_consumed = true
+                },
+                UiKey.Up if items.len() > 0usize => {
+                    selected = if selected > 0usize { selected - 1usize } else { 0usize }
+                    changed = true
+                    self.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+        let current = if selected < items.len() { items[selected].as_str() } else { "" }
+        let border = if focused { th.border_focus } else { th.border }
+        self.draw_box(bounds, th.surface, border, 5.0, if focused { 2.0 } else { 1.0 })
+        self.draw_text(bounds.inset(Insets { left: 8.0, top: 6.0, right: 24.0, bottom: 6.0 }), current, th.text, 14.0)
+        self.push_node_full(id, 0u32, name, UiRole.Dropdown, bounds, current, false, false, open, true, -1, -1)
+        if open {
+            let mut i = 0usize
+            while i < items.len() {
+                let row = Rect {
+                    x: bounds.x,
+                    y: bounds.y + bounds.h + i.to_f32() * bounds.h,
+                    w: bounds.w,
+                    h: bounds.h,
+                }
+                let row_hov = row.contains(self.pointer)
+                if row_hov && self.pointer_pressed {
+                    selected = i
+                    open = false
+                    changed = true
+                }
+                let rfill = if i == selected {
+                    th.selection
+                } else if row_hov {
+                    th.surface_hover
+                } else {
+                    th.menu_bg
+                }
+                self.draw_box(row, rfill, th.border, 0.0, 1.0)
+                self.draw_text(row.inset(Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }), items[i].as_str(), th.text, 14.0)
+                i = i + 1usize
+            }
+        }
+        changed
+    }
+
+    pub fn tabs(mut self, id: u32, name: str, bounds: Rect, labels: [String], mut active: usize) -> bool {
+        let th = self.theme
+        let count = labels.len()
+        let focused = self.focused_id == id
+        let mut changed = false
+        if focused && !self.key_consumed && count > 0usize {
+            match self.key {
+                UiKey.Right => {
+                    active = (active + 1usize) % count
+                    changed = true
+                    self.key_consumed = true
+                },
+                UiKey.Left => {
+                    active = if active == 0usize { count - 1usize } else { active - 1usize }
+                    changed = true
+                    self.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+        let active_label = if active < count { labels[active].as_str() } else { "" }
+        self.push_node(id, name, UiRole.TabBar, bounds, active_label, false, true)
+        let mut i = 0usize
+        while i < count {
+            let tab_r = split_row(bounds, i.to_u32(), count.to_u32(), 4.0)
+            if tab_r.contains(self.pointer) && self.pointer_pressed {
+                self.focused_id = id
+                active = i
+                changed = true
+            }
+            let is_active = i == active
+            let fill = if is_active { th.surface_active } else { th.surface }
+            let border = if is_active { th.accent } else { th.border }
+            self.draw_box(tab_r, fill, border, 5.0, if is_active { 2.0 } else { 1.0 })
+            self.draw_text(tab_r.inset(Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }), labels[i].as_str(), th.text, 13.0)
+            self.push_node_full(id + 1u32 + i.to_u32(), id, labels[i].as_str(), UiRole.Tab, tab_r, if is_active { "selected" } else { "" }, false, is_active, false, false, -1, -1)
+            i = i + 1usize
+        }
+        changed
+    }
+
+    pub fn scroll_panel(
+        mut self,
+        id: u32,
+        name: str,
+        bounds: Rect,
+        content_height: f32,
+        mut scroll: ScrollState,
+    ) -> Rect {
+        let th = self.theme
+        scroll.content_height = max(0.0, content_height)
+        if bounds.contains(self.pointer) && self.scroll_delta != 0.0 {
+            scroll.scroll_by(self.scroll_delta, bounds.h)
+        } else {
+            scroll.clamp(bounds.h)
+        }
+        let focused = self.focused_id == id
+        if focused && !self.key_consumed {
+            match self.key {
+                UiKey.Down => {
+                    scroll.scroll_by(24.0, bounds.h)
+                    self.key_consumed = true
+                },
+                UiKey.Up => {
+                    scroll.scroll_by(-24.0, bounds.h)
+                    self.key_consumed = true
+                },
+                UiKey.PageDown => {
+                    scroll.scroll_by(bounds.h, bounds.h)
+                    self.key_consumed = true
+                },
+                UiKey.PageUp => {
+                    scroll.scroll_by(-bounds.h, bounds.h)
+                    self.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+        self.push_node(id, name, UiRole.ScrollView, bounds, "", false, true)
+        self.draw_cmds.push(UiDrawCmd.ClipPush { rect: bounds })
+        if content_height > bounds.h && bounds.h > 0.0 {
+            let ratio = clamp(bounds.h / content_height, 0.08, 1.0)
+            let thumb_h = bounds.h * ratio
+            let track = max(1.0, content_height - bounds.h)
+            let thumb_y = bounds.y + (scroll.offset_y / track) * max(0.0, bounds.h - thumb_h)
+            let bar_r = Rect { x: bounds.x + bounds.w - 6.0, y: thumb_y, w: 4.0, h: thumb_h }
+            self.draw_box(bar_r, th.text_muted, th.text_muted, 2.0, 0.0)
+        }
+        Rect { x: bounds.x, y: bounds.y - scroll.offset_y, w: bounds.w, h: content_height }
+    }
+
+    pub fn end_scroll_panel(mut self) {
+        self.draw_cmds.push(UiDrawCmd.ClipPop)
+    }
+
+    pub fn virtual_list(
+        mut self,
+        id: u32,
+        name: str,
+        bounds: Rect,
+        item_count: usize,
+        row_height: f32,
+        mut scroll: ScrollState,
+        mut selected: usize,
+        visible_labels: [String],
+    ) -> VisibleRange {
+        let th = self.theme
+        scroll.content_height = item_count.to_f32() * max(1.0, row_height)
+        if bounds.contains(self.pointer) && self.scroll_delta != 0.0 {
+            scroll.scroll_by(self.scroll_delta, bounds.h)
+        } else {
+            scroll.clamp(bounds.h)
+        }
+        let focused = self.focused_id == id
+        if focused && !self.key_consumed && item_count > 0usize {
+            match self.key {
+                UiKey.Down => {
+                    selected = min(item_count - 1usize, selected + 1usize)
+                    self.key_consumed = true
+                },
+                UiKey.Up => {
+                    selected = if selected > 0usize { selected - 1usize } else { 0usize }
+                    self.key_consumed = true
+                },
+                UiKey.PageDown => {
+                    let step = max(1, (bounds.h / max(1.0, row_height)).floor().trunc_i32()).to_usize()
+                    selected = min(item_count - 1usize, selected + step)
+                    scroll.scroll_by(bounds.h, bounds.h)
+                    self.key_consumed = true
+                },
+                UiKey.PageUp => {
+                    let step = max(1, (bounds.h / max(1.0, row_height)).floor().trunc_i32()).to_usize()
+                    selected = if selected > step { selected - step } else { 0usize }
+                    scroll.scroll_by(-bounds.h, bounds.h)
+                    self.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+        let border = if focused { th.border_focus } else { th.border }
+        self.draw_box(bounds, th.surface, border, 5.0, if focused { 2.0 } else { 1.0 })
+        self.push_node(id, name, UiRole.List, bounds, "", false, true)
+        let range = virtual_visible_range(item_count, row_height, scroll.offset_y, bounds.h)
+        self.draw_cmds.push(UiDrawCmd.ClipPush { rect: bounds })
+        let mut idx = range.start
+        while idx < range.end {
+            let y = bounds.y + idx.to_f32() * row_height - scroll.offset_y
+            let row_r = Rect { x: bounds.x, y, w: bounds.w, h: row_height }
+            if row_r.contains(self.pointer) && self.pointer_pressed {
+                self.focused_id = id
+                selected = idx
+            }
+            if idx == selected {
+                self.draw_box(row_r, th.selection, th.selection, 0.0, 0.0)
+            }
+            let local_i = idx - range.start
+            if local_i < visible_labels.len() {
+                let txt = visible_labels[local_i].as_str()
+                let item_name = if txt.len() > 0usize { txt } else { name }
+                self.draw_text(row_r.inset(Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }), txt, th.text, 13.0)
+                self.push_node_full(id + 1u32 + local_i.to_u32(), id, item_name, UiRole.ListItem, row_r, txt, false, idx == selected, false, false, -1, -1)
+            }
+            idx = idx + 1usize
+        }
+        self.draw_cmds.push(UiDrawCmd.ClipPop)
+        range
+    }
+
+    pub fn table_view(
+        mut self,
+        id: u32,
+        name: str,
+        bounds: Rect,
+        headers: [String],
+        row_count: usize,
+        row_height: f32,
+        mut scroll: ScrollState,
+        mut selected_row: usize,
+        visible_cells: [String],
+    ) -> VisibleRange {
+        let th = self.theme
+        let header_h = min(bounds.h, max(24.0, row_height))
+        let header_r = Rect { x: bounds.x, y: bounds.y, w: bounds.w, h: header_h }
+        self.draw_box(header_r, th.surface_hover, th.border, 0.0, 1.0)
+        let cols = max(1usize, headers.len())
+        let mut c = 0usize
+        while c < headers.len() {
+            let cell_r = split_row(header_r, c.to_u32(), cols.to_u32(), 1.0)
+            self.draw_text(cell_r.inset(Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }), headers[c].as_str(), th.text_muted, 12.0)
+            c = c + 1usize
+        }
+        self.push_node(id, name, UiRole.Table, bounds, "", false, false)
+        let body_r = Rect { x: bounds.x, y: bounds.y + header_h, w: bounds.w, h: max(0.0, bounds.h - header_h) }
+        self.virtual_list(id + 1000u32, name, body_r, row_count, row_height, mut scroll, mut selected_row, visible_cells)
+    }
+
+    pub fn menu_bar(mut self, id: u32, name: str, bounds: Rect, menus: [MenuDef], mut open_menu: i32) -> i32 {
+        let th = self.theme
+        self.push_node(id, name, UiRole.MenuBar, bounds, "", false, false)
+        if self.native_menu_bar {
+            // macOS Stage F binds `MenuDef` directly to the native `NSMenu` bar.
+            return -1
+        }
+        self.draw_box(bounds, th.menu_bg, th.border, 0.0, 1.0)
+        let mut chosen = -1
+        let count = menus.len()
+        let mut i = 0usize
+        while i < count {
+            let w = min(110.0, bounds.w / max(1.0, count.to_f32()))
+            let item_r = Rect { x: bounds.x + i.to_f32() * w, y: bounds.y, w, h: bounds.h }
+            let is_open = open_menu == i.to_i32()
+            if item_r.contains(self.pointer) && self.pointer_pressed {
+                open_menu = if is_open { -1 } else { i.to_i32() }
+            }
+            if is_open {
+                self.draw_box(item_r, th.selection, th.accent, 0.0, 1.0)
+            }
+            self.draw_text(item_r.inset(Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }), menus[i].title.as_str(), th.text, 13.0)
+            let menu_node_id = id + 1u32 + i.to_u32() * 32u32
+            self.push_node_full(menu_node_id, id, menus[i].title.as_str(), UiRole.Menu, item_r, "", false, false, is_open, false, -1, -1)
+            if is_open {
+                let mut j = 0usize
+                while j < menus[i].items.len() {
+                    let dd_r = Rect { x: item_r.x, y: bounds.y + bounds.h + j.to_f32() * 26.0, w: 180.0, h: 26.0 }
+                    let hov = dd_r.contains(self.pointer)
+                    let item_enabled = menus[i].items[j].enabled
+                    let item_checked = menus[i].items[j].checked
+                    let item_id = menus[i].items[j].id
+                    if hov && self.pointer_pressed && item_enabled {
+                        chosen = item_id.to_i32()
+                        open_menu = -1
+                    }
+                    self.draw_box(dd_r, if hov && item_enabled { th.surface_hover } else { th.menu_bg }, th.border, 0.0, 1.0)
+                    let label_col = if item_enabled { th.text } else { th.text_muted }
+                    self.draw_text(dd_r.inset(Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }), menus[i].items[j].label.as_str(), label_col, 13.0)
+                    self.push_node_full(item_id, menu_node_id, menus[i].items[j].label.as_str(), UiRole.MenuItem, dd_r, menus[i].items[j].shortcut.as_str(), item_checked, false, false, false, -1, -1)
+                    j = j + 1usize
+                }
+            }
+            i = i + 1usize
+        }
+        let is_esc = match self.key { UiKey.Escape => true, _ => false }
+        if open_menu >= 0 && !self.key_consumed && is_esc {
+            open_menu = -1
+            self.key_consumed = true
+        }
+        chosen
+    }
+
+    pub fn context_menu(mut self, id: u32, name: str, items: [String], mut state: ContextMenuState) -> i32 {
+        let th = self.theme
+        if self.right_pressed {
+            state.open_at(self.pointer)
+        }
+        if !state.open {
+            return -1
+        }
+        let mut chosen = -1
+        let menu_r = Rect { x: state.position.x, y: state.position.y, w: 170.0, h: items.len().to_f32() * 26.0 }
+        self.push_node(id, name, UiRole.ContextMenu, menu_r, "", true, false)
+        if !self.key_consumed {
+            match self.key {
+                UiKey.Escape => {
+                    state.close()
+                    self.key_consumed = true
+                    return -1
+                },
+                UiKey.Down if items.len() > 0usize => {
+                    state.highlighted = (state.highlighted + 1usize) % items.len()
+                    self.key_consumed = true
+                },
+                UiKey.Up if items.len() > 0usize => {
+                    state.highlighted = if state.highlighted == 0usize { items.len() - 1usize } else { state.highlighted - 1usize }
+                    self.key_consumed = true
+                },
+                UiKey.Enter if state.highlighted < items.len() => {
+                    chosen = state.highlighted.to_i32()
+                    state.close()
+                    self.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+        let mut i = 0usize
+        while i < items.len() {
+            let row_r = Rect { x: state.position.x, y: state.position.y + i.to_f32() * 26.0, w: 170.0, h: 26.0 }
+            let hov = row_r.contains(self.pointer) || i == state.highlighted
+            if row_r.contains(self.pointer) && self.pointer_pressed {
+                chosen = i.to_i32()
+                state.close()
+            }
+            self.draw_box(row_r, if hov { th.surface_hover } else { th.menu_bg }, th.border, 0.0, 1.0)
+            let lbl = items[i].as_str()
+            self.draw_text(row_r.inset(Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }), lbl, th.text, 13.0)
+            self.push_node(id + 1u32 + i.to_u32(), lbl, UiRole.MenuItem, row_r, "", false, false)
+            i = i + 1usize
+        }
+        chosen
+    }
+
+    pub fn message_box(mut self, id: u32, viewport: Rect, mut state: MessageBoxState, ok_label: str) -> bool {
+        let th = self.theme
+        if !state.open {
+            return false
+        }
+        let w = min(420.0, max(200.0, viewport.w - 40.0))
+        let h = 160.0
+        let box_r = Rect {
+            x: viewport.x + (viewport.w - w) * 0.5,
+            y: viewport.y + (viewport.h - h) * 0.5,
+            w,
+            h,
+        }
+        self.draw_box(box_r, th.menu_bg, th.border_focus, 8.0, 2.0)
+        self.draw_text(Rect { x: box_r.x + 16.0, y: box_r.y + 14.0, w: w - 32.0, h: 26.0 }, state.title.as_str(), th.text, 16.0)
+        self.draw_text(Rect { x: box_r.x + 16.0, y: box_r.y + 46.0, w: w - 32.0, h: 56.0 }, state.body.as_str(), th.text_muted, 14.0)
+        self.push_node(id, state.title.as_str(), UiRole.Dialog, box_r, state.body.as_str(), true, false)
+        let btn_r = Rect { x: box_r.x + w - 108.0, y: box_r.y + h - 44.0, w: 92.0, h: 30.0 }
+        let esc_key = match self.key { UiKey.Escape => true, _ => false }
+        let esc = !self.key_consumed && esc_key
+        if esc {
+            self.key_consumed = true
+        }
+        let dismissed = esc || self.button(id + 1u32, ok_label, btn_r, ok_label)
+        if dismissed {
+            state.close()
+        }
+        dismissed
+    }
+
+    pub fn request_open_file(mut self, title: str, filter: str) {
+        self.file_dialog = FileDialogRequest.OpenFile {
+            title: String.from(title),
+            filter: String.from(filter),
+        }
+    }
+
+    pub fn request_save_file(mut self, title: str, default_name: str, filter: str) {
+        self.file_dialog = FileDialogRequest.SaveFile {
+            title: String.from(title),
+            default_name: String.from(default_name),
+            filter: String.from(filter),
+        }
+    }
+
+    pub fn has_open_file_request(self) -> bool {
+        match self.file_dialog {
+            FileDialogRequest.OpenFile { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn has_save_file_request(self) -> bool {
+        match self.file_dialog {
+            FileDialogRequest.SaveFile { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+@no_alloc
+pub fn rgba_u32(c: vec4) -> u32 {
+    let r = clamp(c.x * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    let g = clamp(c.y * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    let b = clamp(c.z * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    let a = clamp(c.w * 255.0 + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+@no_alloc
+pub fn map_sdl_mods(mods: u32) -> KeyModifiers {
+    KeyModifiers {
+        shift: (mods & 1u32) != 0u32,
+        ctrl: (mods & 2u32) != 0u32,
+        alt: (mods & 4u32) != 0u32,
+        super_key: (mods & 8u32) != 0u32,
+    }
+}
+
+@no_alloc
+pub fn map_sdl_key(keycode: u32) -> UiKey {
+    if keycode == 13u32 { return UiKey.Enter }
+    if keycode == 27u32 { return UiKey.Escape }
+    if keycode == 8u32 { return UiKey.Backspace }
+    if keycode == 127u32 { return UiKey.Delete }
+    if keycode == 9u32 { return UiKey.Tab }
+    if keycode == 32u32 { return UiKey.Space }
+    if keycode == 97u32 { return UiKey.KeyA }
+    if keycode == 99u32 { return UiKey.KeyC }
+    if keycode == 102u32 { return UiKey.KeyF }
+    if keycode == 111u32 { return UiKey.KeyO }
+    if keycode == 115u32 { return UiKey.KeyS }
+    if keycode == 118u32 { return UiKey.KeyV }
+    if keycode == 120u32 { return UiKey.KeyX }
+    if keycode == 121u32 { return UiKey.KeyY }
+    if keycode == 122u32 { return UiKey.KeyZ }
+    if keycode == 1073741903u32 { return UiKey.Right }
+    if keycode == 1073741904u32 { return UiKey.Left }
+    if keycode == 1073741905u32 { return UiKey.Down }
+    if keycode == 1073741906u32 { return UiKey.Up }
+    if keycode == 1073741898u32 { return UiKey.Home }
+    if keycode == 1073741901u32 { return UiKey.End }
+    if keycode == 1073741899u32 { return UiKey.PageUp }
+    if keycode == 1073741902u32 { return UiKey.PageDown }
+    UiKey.None
+}
+
+test "text box handles utf8, french, arabic rtl, japanese ime, undo, selection, and clipboard" {
+    let mut tb = TextBoxState.new(false)
+    tb.insert_text("Zoë, ")
+    // Japanese IME composition must not pollute text or undo history until committed.
+    tb.set_preedit("とうきょう", 5usize)
+    assert tb.text.as_str() == "Zoë, "
+    assert tb.display_text().as_str() == "Zoë, とうきょう"
+    assert tb.undo_stack.len() == 1usize
+    tb.commit_preedit("東京")
+    assert tb.text.as_str() == "Zoë, 東京"
+    assert tb.preedit.len() == 0usize
+    assert tb.undo_stack.len() == 2usize
+    assert tb.undo()
+    assert tb.text.as_str() == "Zoë, "
+    assert tb.redo()
+    assert tb.text.as_str() == "Zoë, 東京"
+    // Backspace deletes the full 3-byte UTF-8 scalar '京', never splitting bytes.
+    assert tb.backspace()
+    assert tb.text.as_str() == "Zoë, 東"
+    // Select all, cut, paste roundtrip.
+    tb.select_all()
+    let cut_buf = tb.cut()
+    assert cut_buf.as_str() == "Zoë, 東"
+    assert tb.text.as_str() == ""
+    tb.paste(cut_buf.as_str())
+    assert tb.text.as_str() == "Zoë, 東"
+    // Arabic RTL detection and visual arrow direction.
+    let mut rtl = TextBoxState.from_text("مرحبا", false)
+    let is_rtl = match rtl.direction() { TextDirection.Rtl => true, _ => false }
+    assert is_rtl
+    rtl.move_home(false)
+    assert rtl.cursor == 0usize
+    rtl.move_left(false)
+    assert rtl.cursor > 0usize
+    rtl.move_right(false)
+    assert rtl.cursor == 0usize
+}
+
+test "multiline text box, virtualized 10k list, keyboard focus, themes, and named controls" {
+    let mut ml = TextBoxState.from_text("ab\ncdef\ng", true)
+    ml.move_home(false)
+    ml.move_up(false)
+    ml.move_end(false)
+    ml.move_up(false)
+    assert ml.text.as_str() == "ab\ncdef\ng"
+
+    let mut frame = UiFrame.new(UiTheme.dark())
+    frame.begin_frame()
+    frame.label(1u32, "Title", Rect { x: 0.0, y: 0.0, w: 200.0, h: 24.0 }, "Notes")
+    let mut checked = false
+    let _ = frame.checkbox(2u32, "Dark mode", Rect { x: 0.0, y: 30.0, w: 160.0, h: 24.0 }, mut checked)
+    let _ = frame.button(3u32, "Save", Rect { x: 0.0, y: 60.0, w: 100.0, h: 30.0 }, "Save")
+    let mut scroll = ScrollState.new()
+    scroll.offset_y = 2400.0
+    let mut sel = 0usize
+    let vis_labels: Vec<String> = Vec.new()
+    let range = frame.virtual_list(10u32, "Rows", Rect { x: 0.0, y: 100.0, w: 300.0, h: 240.0 }, 10000usize, 24.0, mut scroll, mut sel, vis_labels.as_slice())
+    assert range.start == 100usize && range.end <= 112usize
+    frame.key = UiKey.Tab
+    frame.finish_frame()
+    assert frame.focused_id == 2u32
+    let mut i = 0usize
+    while i < frame.nodes.len() {
+        assert frame.nodes[i].name.len() > 0usize
+        i = i + 1usize
+    }
+    let light = UiTheme.light()
+    assert light.bg.x > 0.9 && frame.theme.bg.x < 0.2
+}
+
+test "all desktop controls, keyboard shortcuts, ime cancel, menu bar, context menu, and message box" {
+    let mut tb = TextBoxState.new(true)
+    let cmd = KeyModifiers { shift: false, ctrl: true, alt: false, super_key: false }
+    let cmd_shift = KeyModifiers { shift: true, ctrl: true, alt: false, super_key: false }
+    let no_mod = KeyModifiers.none()
+    let _ = tb.handle_key(UiKey.Char, no_mod, "hello", "")
+    let _ = tb.handle_key(UiKey.Enter, no_mod, "", "")
+    let _ = tb.handle_key(UiKey.Char, no_mod, "world", "")
+    assert tb.text.as_str() == "hello\nworld"
+    tb.set_preedit("にほん", 3usize)
+    let cancel_act = tb.handle_key(UiKey.Escape, no_mod, "", "")
+    let is_cancelled = match cancel_act { TextAction.CancelledPreedit => true, _ => false }
+    assert is_cancelled && tb.preedit.len() == 0usize
+    let _ = tb.handle_key(UiKey.KeyZ, cmd, "", "")
+    assert tb.text.as_str() == "hello\n"
+    let _ = tb.handle_key(UiKey.KeyZ, cmd_shift, "", "")
+    assert tb.text.as_str() == "hello\nworld"
+    let _ = tb.handle_key(UiKey.KeyA, cmd, "", "")
+    let _ = tb.handle_key(UiKey.KeyV, cmd, "", "replaced")
+    assert tb.text.as_str() == "replaced"
+    let _ = tb.handle_key(UiKey.KeyZ, cmd, "", "")
+    assert tb.text.as_str() == "hello\nworld"
+    let _ = tb.handle_key(UiKey.KeyY, cmd, "", "")
+    assert tb.text.as_str() == "replaced"
+
+    let mut frame = UiFrame.new(UiTheme.light())
+    let th = frame.theme
+    frame.begin_frame()
+    frame.clear(th.bg)
+    frame.draw_line(vec2(0.0, 0.0), vec2(10.0, 10.0), th.border, 1.0)
+    frame.draw_circle(vec2(5.0, 5.0), 4.0, th.accent, th.border, 1.0)
+    let mut dd_sel = 0usize
+    let mut dd_open = true
+    let mut dd_items: Vec<String> = Vec.new()
+    dd_items.push(String.from("Light"))
+    dd_items.push(String.from("Dark"))
+    let _ = frame.dropdown(1u32, "Theme", Rect { x: 0.0, y: 0.0, w: 120.0, h: 28.0 }, dd_items.as_slice(), mut dd_sel, mut dd_open)
+    let mut tab_idx = 0usize
+    let mut tab_labels: Vec<String> = Vec.new()
+    tab_labels.push(String.from("Edit"))
+    tab_labels.push(String.from("Preview"))
+    let _ = frame.tabs(2u32, "View tabs", Rect { x: 0.0, y: 40.0, w: 200.0, h: 28.0 }, tab_labels.as_slice(), mut tab_idx)
+    let mut sc = ScrollState.new()
+    let inner = frame.scroll_panel(3u32, "Editor scroll", Rect { x: 0.0, y: 80.0, w: 300.0, h: 120.0 }, 400.0, mut sc)
+    assert inner.h == 400.0
+    frame.end_scroll_panel()
+    let mut headers: Vec<String> = Vec.new()
+    headers.push(String.from("ID"))
+    headers.push(String.from("Name"))
+    let mut cells: Vec<String> = Vec.new()
+    cells.push(String.from("7  Point #7"))
+    let mut tsel = 0usize
+    let _ = frame.table_view(4u32, "Points table", Rect { x: 0.0, y: 210.0, w: 300.0, h: 100.0 }, headers.as_slice(), 1usize, 24.0, mut sc, mut tsel, cells.as_slice())
+    let mut file_items: Vec<MenuItem> = Vec.new()
+    file_items.push(MenuItem.new(101u32, "Open", "Ctrl+O"))
+    file_items.push(MenuItem.new(102u32, "Save", "Ctrl+S"))
+    let mut menus: Vec<MenuDef> = Vec.new()
+    menus.push(MenuDef { title: String.from("File"), items: file_items })
+    let mut open_menu = 0
+    frame.pointer = vec2(20.0, 32.0)
+    frame.pointer_pressed = true
+    let chosen_menu = frame.menu_bar(50u32, "Menu bar", Rect { x: 0.0, y: 0.0, w: 400.0, h: 24.0 }, menus.as_slice(), mut open_menu)
+    assert chosen_menu == 101
+    let mut ctx = ContextMenuState.closed()
+    ctx.open_at(vec2(10.0, 10.0))
+    frame.pointer_pressed = false
+    frame.key = UiKey.Enter
+    let chosen_ctx = frame.context_menu(60u32, "Note menu", dd_items.as_slice(), mut ctx)
+    assert chosen_ctx == 0
+    let mut mb = MessageBoxState.closed()
+    mb.show("Error", "Invalid JSON")
+    frame.key = UiKey.Escape
+    frame.key_consumed = false
+    assert frame.message_box(70u32, Rect { x: 0.0, y: 0.0, w: 640.0, h: 480.0 }, mut mb, "OK")
+    assert !mb.open
+    frame.request_save_file("Save note", "note.txt", "*.txt")
+    let has_save = match frame.file_dialog { FileDialogRequest.SaveFile { .. } => true, _ => false }
+    assert has_save
+    assert a11y_role_code(UiRole.Button) == 3u32
+    assert a11y_role_code(UiRole.TextBox) == 4u32
+    assert a11y_role_code(UiRole.Dialog) == 13u32
+    let mut i = 0usize
+    while i < frame.nodes.len() {
+        assert frame.nodes[i].name.len() > 0usize
+        i = i + 1usize
+    }
+    frame.native_menu_bar = true
+    let before = frame.draw_cmds.len()
+    let _ = frame.menu_bar(90u32, "Mac menu", Rect { x: 0.0, y: 0.0, w: 400.0, h: 24.0 }, menus.as_slice(), mut open_menu)
+    assert frame.draw_cmds.len() == before
+}

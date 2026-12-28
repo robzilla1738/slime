@@ -2108,7 +2108,7 @@ mod tests {
         "Ptr", "MutPtr", "Secret", "Chan", "RecvState", "SendOwnedResult", "RecvWaitResult",
         "SendWaitResult", "IoError", "DbError", "FsMeta", "SockAddr", "File", "TcpListener",
         "TcpStream", "DbConn", "DbStmt", "DbTx", "DbRows", "HttpReq", "WsSession", "WsFrame",
-        "TlsServerCtx", "TlsClientCtx", "TlsStream", "Lock", "AtomicU64", "AtomicBool",
+        "TlsServerCtx", "TlsClientCtx", "TlsStream", "DesktopWindow", "PickedFile", "Lock", "AtomicU64", "AtomicBool",
         "embed", "sql_check", "Tape", "Run", "Branch", "DiffWitness", "TableStats",
         "CapacityError", "HistoryError", "TapeError", "CheckError", "Some", "None", "Ok",
         "Err", "Copy", "Eq", "Ord", "Hash", "Default", "Display", "Debug", "Sized",
