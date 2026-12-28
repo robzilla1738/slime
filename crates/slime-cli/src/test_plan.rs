@@ -69,10 +69,12 @@ impl Plan {
         Read::by_ref(&mut store)
             .take(LIMIT + 1)
             .read_to_end(&mut data)?;
-        // Invalidate before executing. A killed runner cannot resurrect an older pass.
+        // Truncate before executing so a killed runner leaves an empty slot and
+        // cannot resurrect an older pass. This is a disposable local cache:
+        // process crashes observe the truncation in the page cache, and torn
+        // writes fail the BLAKE3 checksum on read and fall back to cold runs.
         store.set_len(0)?;
         store.rewind()?;
-        store.sync_data()?;
         static BUILD: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
         let build = if let Some(build) = BUILD.get() {
             *build
@@ -151,7 +153,7 @@ impl Plan {
         self.store
             .write_all(blake3::hash(data.as_bytes()).as_bytes())?;
         self.store.write_all(data.as_bytes())?;
-        self.store.sync_data()
+        Ok(())
     }
 }
 

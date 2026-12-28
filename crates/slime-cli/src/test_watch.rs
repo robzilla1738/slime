@@ -48,6 +48,14 @@ impl Revision for TestProgram {
             WatchMode::Test,
         )?;
         self.bodies.invalidate(id);
+        debug_assert!({
+            let f = &self.mir.functions[id.index()];
+            !f.is_step
+                && f.intrinsic.is_none()
+                && !f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+                    matches!(s, slime_mir::Statement::Assign { rvalue: slime_mir::Rvalue::StaticBytes(_), .. })
+                })
+        });
         if let Some(lock) = self.lockfile.as_mut() {
             for p in &mut lock.packages {
                 let root = self.inputs.roots.get(&p.name)?;

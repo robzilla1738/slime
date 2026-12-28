@@ -1362,6 +1362,9 @@ pub(crate) struct TestProgram {
     pub lockfile: Option<slime_pkg::Lockfile>,
     pub inputs: crate::source_watch::Inputs,
     pub bodies: crate::test_plan::BodyCache,
+    // Valid across TestProgram::patch because closed_leaf and patch_release
+    // never alter StaticBytes literals, is_step flags, or parking intrinsics.
+    vm_cache: Option<slime_vm::VmImageCache>,
     pub(crate) pending_empty: Option<(u64, usize)>,
     ast_names: Vec<(String, Option<u64>)>,
     pub(crate) gpu: Option<slime_gpu::GpuModule>,
@@ -1453,7 +1456,7 @@ fn compile_tests(
         sources.add_file(file, source);
         (names, mir, gpu, Vec::new())
     };
-    Ok(TestProgram { bodies: Default::default(), pending_empty: None, mir, sources, lockfile, inputs, ast_names, gpu, _loaded_libs })
+    Ok(TestProgram { bodies: Default::default(), vm_cache: None, pending_empty: None, mir, sources, lockfile, inputs, ast_names, gpu, _loaded_libs })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1476,8 +1479,8 @@ fn run_tests(
     total_start: Instant,
     summary: &mut String,
 ) -> Result<i32, String> {
-    let bodies = &mut program.bodies;
-    let (ast_names, mir, sources, lockfile) = (&program.ast_names, &program.mir, &program.sources, &program.lockfile);
+    let TestProgram { bodies, vm_cache, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, .. } = program;
+    let (ast_names, mir, sources, lockfile) = (&*ast_names, &*mir, &*sources, &*lockfile);
     let mut tests = Vec::new();
     let mut budgets = Vec::new();
     for f in &mir.functions {
@@ -1533,8 +1536,8 @@ fn run_tests(
         && !gpu_oracle && filter.is_empty() && save_run.is_none();
     // Opening the store invalidates prior verdicts before execution. An
     // empty watched suite executes nothing, so defer eviction to publication.
-    let mut cache = if can_plan && tests.is_empty() && !program.inputs.files.is_empty() {
-        program.pending_empty = Some((seed, fuzz_cases));
+    let mut cache = if can_plan && tests.is_empty() && !inputs.files.is_empty() {
+        *pending_empty = Some((seed, fuzz_cases));
         None
     } else if can_plan {
         match Plan::open(file, seed, fuzz_cases) {
@@ -1556,7 +1559,10 @@ fn run_tests(
     let mut failed = 0usize;
     let mut results_json = String::from("[");
 
-    let image = std::cell::LazyCell::new(|| slime_vm::VmImage::new(mir));
+    let image = std::cell::LazyCell::new(|| {
+        let cache = vm_cache.get_or_insert_with(|| slime_vm::VmImageCache::new(mir));
+        slime_vm::VmImage::from_cache(mir, cache)
+    });
     // A package is lowered and compiled once, even for repeated --filter.
     // FFI may carry process-global state, so keep those suites serial.
     if backend == TestBackend::Jit && jobs > 1 && !mir.extern_fns.is_empty() {
@@ -1760,7 +1766,7 @@ fn run_tests(
             json_escape(test_name)
         );
     }
-    if let Some(gpu) = program.gpu.as_ref().filter(|_| gpu_oracle) {
+    if let Some(gpu) = gpu.as_ref().filter(|_| gpu_oracle) {
         run_gpu_oracle(
             gpu,
             &mut passed,

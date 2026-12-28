@@ -199,7 +199,7 @@ impl Releases {
     }
 }
 
-type LiteralPool<'m> = Option<Arc<HashMap<&'m [u8], Arc<[u8]>>>>;
+type LiteralPool = Option<Arc<std::collections::HashSet<Arc<[u8]>>>>;
 
 fn requires_parking(function: &slime_mir::Function) -> bool {
     matches!(
@@ -214,18 +214,19 @@ fn parked_task_error() -> VmError {
     )
 }
 
-/// Read-only data compiled once for a group of isolated VM invocations.
-/// The borrowed module pins the exact revision used for the literal pool.
-pub struct VmImage<'m> {
-    module: &'m Module,
-    literals: LiteralPool<'m>,
+/// Cached `VmImage` metadata (`StaticBytes` literal set, first `is_step`
+/// `FuncId`, and `requires_parking`). Valid only for the module it was built
+/// from, or after leaf-only patches that preserve all three invariants.
+#[derive(Clone)]
+pub struct VmImageCache {
+    literals: LiteralPool,
     step: Option<FuncId>,
     needs_parking: bool,
 }
 
-impl<'m> VmImage<'m> {
-    pub fn new(module: &'m Module) -> Self {
-        let mut pool = HashMap::new();
+impl VmImageCache {
+    pub fn new(module: &Module) -> Self {
+        let mut pool = std::collections::HashSet::new();
         let mut step = None;
         let mut needs_parking = false;
         for function in &module.functions {
@@ -235,12 +236,41 @@ impl<'m> VmImage<'m> {
             }
             for stmt in function.blocks.iter().flat_map(|b| &b.stmts) {
                 if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
-                    pool.entry(bytes.as_slice()).or_insert_with(|| Arc::from(bytes.as_slice()));
+                    if !pool.contains(bytes.as_slice()) {
+                        pool.insert(Arc::from(bytes.as_slice()));
+                    }
                 }
             }
         }
         let literals = (!pool.is_empty()).then(|| Arc::new(pool));
-        Self { module, literals, step, needs_parking }
+        Self { literals, step, needs_parking }
+    }
+}
+
+/// Read-only data compiled once for a group of isolated VM invocations.
+pub struct VmImage<'m> {
+    module: &'m Module,
+    literals: LiteralPool,
+    step: Option<FuncId>,
+    needs_parking: bool,
+}
+
+impl<'m> VmImage<'m> {
+    pub fn new(module: &'m Module) -> Self {
+        Self::from_cache(module, &VmImageCache::new(module))
+    }
+
+    /// Bind `cache` to `module`. Callers must guarantee `cache` matches
+    /// `module`'s `StaticBytes` literals, first `is_step` function, and
+    /// parking-intrinsic presence; otherwise `Vm::call` may return stale
+    /// metadata or panic on a missing literal.
+    pub fn from_cache(module: &'m Module, cache: &VmImageCache) -> Self {
+        Self {
+            module,
+            literals: cache.literals.clone(),
+            step: cache.step,
+            needs_parking: cache.needs_parking,
+        }
     }
 
     pub fn module(&self) -> &'m Module {
@@ -273,7 +303,7 @@ pub struct Vm<'m> {
     pub drop_count: u64,
     collection_trace: Option<Box<CollectionTrace>>,
     frames: Vec<Frame>,
-    literals: LiteralPool<'m>,
+    literals: LiteralPool,
     temp_cells: HashMap<u64, Value>,
     next_temp_id: u64,
     heap_cells: HashMap<u64, Value>,
@@ -2572,7 +2602,12 @@ impl<'m> Vm<'m> {
             }
             Rvalue::StaticBytes(bytes) => Ok(Value::Slice {
                 target: RefTarget::StaticBytes {
-                    bytes: self.literals.as_ref().expect("module literal pool")[bytes.as_slice()].clone(),
+                    bytes: self
+                        .literals
+                        .as_ref()
+                        .and_then(|pool| pool.get(bytes.as_slice()))
+                        .expect("module literal pool")
+                        .clone(),
                     steps: Vec::new(),
                 },
                 start: 0,
@@ -4576,5 +4611,86 @@ mod tests {
             assert_eq!(vm.temp_cells.len(), 1);
             assert_eq!(vm.temp_cells.get(&saved), Some(&Value::I32(99)));
         }
+    }
+
+    #[test]
+    fn vm_image_cache_reuses_literals_step_and_parking_metadata() {
+        let span = slime_mir::Span::default();
+        let mut module = Module::new("cache");
+        let mut first = Function::new("lit_a", Type::U64, span);
+        let a_local = first.add_local(
+            "s",
+            Type::Slice {
+                mutable: false,
+                elem: Box::new(Type::U32),
+            },
+            false,
+            span,
+        );
+        let a_entry = first.add_block();
+        first.block_mut(a_entry).push(Statement::Assign {
+            place: Place::local(a_local),
+            rvalue: Rvalue::StaticBytes(b"abc".to_vec()),
+            span,
+        });
+        first.block_mut(a_entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::U64(3)),
+            span,
+        });
+        let a_id = module.add_function(first);
+
+        let mut second = Function::new("step_fn", Type::Unit, span);
+        second.is_step = true;
+        let b_local = second.add_local(
+            "s",
+            Type::Slice {
+                mutable: false,
+                elem: Box::new(Type::U32),
+            },
+            false,
+            span,
+        );
+        let b_entry = second.add_block();
+        second.block_mut(b_entry).push(Statement::Assign {
+            place: Place::local(b_local),
+            rvalue: Rvalue::StaticBytes(b"abc".to_vec()),
+            span,
+        });
+        second.block_mut(b_entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span,
+        });
+        let step_id = module.add_function(second);
+
+        let cache = VmImageCache::new(&module);
+        assert_eq!(cache.literals.as_ref().map(|p| p.len()), Some(1));
+        assert_eq!(cache.step, Some(step_id));
+        assert!(!cache.needs_parking);
+
+        let image = VmImage::from_cache(&module, &cache);
+        assert_eq!(image.default_step(), Some(step_id));
+        let mut vm = image.instantiate();
+        assert_eq!(
+            vm.call(a_id, Vec::new(), &mut NullCapabilities, None)
+                .expect("cached literal call"),
+            Value::U64(3)
+        );
+
+        let mut parked = Module::new("parked");
+        let mut wait_fn = Function::new("wait_fn", Type::Unit, span);
+        wait_fn.intrinsic = Some(MirIntrinsic::ChanRecvWait { elem_ty: Type::I32 });
+        let wait_entry = wait_fn.add_block();
+        wait_fn.block_mut(wait_entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span,
+        });
+        let wait_id = parked.add_function(wait_fn);
+        let parked_cache = VmImageCache::new(&parked);
+        assert!(parked_cache.needs_parking);
+        let mut parked_vm = VmImage::from_cache(&parked, &parked_cache).instantiate();
+        assert!(matches!(
+            parked_vm.call(wait_id, Vec::new(), &mut NullCapabilities, None),
+            Err(VmError::Runtime(msg)) if msg.contains("parked-task resumption")
+        ));
     }
 }
