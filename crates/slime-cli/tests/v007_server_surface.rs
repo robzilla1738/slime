@@ -133,7 +133,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         return 13
     }
 
-    let canon = match Db.canon_json("{  \"b\" : 2, \"a\" : 1 }") {
+    let canon = match Db.canon_json("{{  \"b\" : 2, \"a\" : 1 }}") {
         Ok(s) => s,
         Err(_) => { return 14 }
     }
@@ -166,13 +166,13 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     }
 
     tasks {
-        spawn { Console.eprintln("{\"event\":\"task_a\"}") }
-        spawn { Console.eprintln("{\"event\":\"task_b\"}") }
+        spawn { Console.eprintln("{{\"event\":\"task_a\"}}") }
+        spawn { Console.eprintln("{{\"event\":\"task_b\"}}") }
     }
 
     print("PORT=")
     println(local.port())
-    Console.eprintln("{\"event\":\"listening\"}")
+    Console.eprintln("{{\"event\":\"listening\"}}")
 
     let mut served = 0i32
     while !Process.shutdown_requested() {
@@ -235,7 +235,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
 
     let _ = listener.close()
     let _ = conn.close()
-    Console.eprintln("{\"event\":\"shutdown\"}")
+    Console.eprintln("{{\"event\":\"shutdown\"}}")
     if served >= 4i32 { 0 } else { 30 + served }
 }
 "#,
@@ -1083,7 +1083,7 @@ fn server_surface_ops_vm_jit_native_parity() {
         Err(_) => { return 3 }
     }
     if items.len() != 1usize { return 4 }
-    let cj = match Db.canon_json("{ \"z\": 9, \"a\": 1 }") {
+    let cj = match Db.canon_json("{{ \"z\": 9, \"a\": 1 }}") {
         Ok(s) => s,
         Err(_) => { return 5 }
     }
