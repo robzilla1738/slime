@@ -9,6 +9,8 @@
 //!
 //! Default release build links ZERO GPU, TLS, recorder, or barrier symbols.
 
+use std.http.{read_request_buffered, write_response_to_stream, HttpServerOptions, HttpServerResp, HttpError}
+
 @copy
 struct Order {
     id: u32,
@@ -49,11 +51,6 @@ const MAX_BODY_BYTES: u32 = 4096u32
 const DEFAULT_TIMEOUT_NS: u64 = 3000000000u64
 const ACCEPT_IDLE_NS: u64 = 50000000u64
 const MAX_DL: u64 = 18446744073709551615u64
-
-const HTTP_ERR_INCOMPLETE: i32 = -1i32
-const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
-const HTTP_ERR_BODY_LIMIT: i32 = -4i32
-const HTTP_ERR_DEADLINE: i32 = -5i32
 
 fn push_u64_dec(mut out: String, val: u64) {
     if val == 0u64 {
@@ -173,54 +170,6 @@ fn ascii_eq_slice(b: [u8], start: usize, end: usize, lit: str) -> bool {
         i = i + 1usize
     }
     true
-}
-
-fn to_lower_ascii(ch: u8) -> u8 {
-    if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
-}
-
-fn has_duplicate_content_length(raw: [u8]) -> bool {
-    let mut count = 0u32
-    let mut i = 0usize
-    while i < raw.len() && raw[i] != 10u8 {
-        i = i + 1usize
-    }
-    if i < raw.len() { i = i + 1usize }
-    let name = "content-length".as_bytes()
-    while i < raw.len() {
-        if raw[i] == 10u8 { break }
-        if raw[i] == 13u8 && i + 1usize < raw.len() && raw[i + 1usize] == 10u8 { break }
-        let line_start = i
-        while i < raw.len() && raw[i] != 10u8 {
-            i = i + 1usize
-        }
-        let line_end = i
-        if i < raw.len() { i = i + 1usize }
-        let mut colon = line_start
-        while colon < line_end && raw[colon] != 58u8 {
-            colon = colon + 1usize
-        }
-        let mut hlen = colon - line_start
-        while hlen > 0usize && (raw[line_start + hlen - 1usize] == 32u8 || raw[line_start + hlen - 1usize] == 9u8) {
-            hlen = hlen - 1usize
-        }
-        if hlen == name.len() {
-            let mut matched = true
-            let mut k = 0usize
-            while k < name.len() {
-                if to_lower_ascii(raw[line_start + k]) != name[k] {
-                    matched = false
-                    break
-                }
-                k = k + 1usize
-            }
-            if matched {
-                count = count + 1u32
-                if count > 1u32 { return true }
-            }
-        }
-    }
-    false
 }
 
 /// Validates RFC 3629 UTF-8 bytes and returns an owned String for `Db.canon_json`.
@@ -367,21 +316,6 @@ fn parse_order_path_id(path: str) -> Option<u32> {
     Some(acc.to_u32())
 }
 
-fn status_reason(status: u32) -> str {
-    if status == 200u32 { return "OK" }
-    if status == 201u32 { return "Created" }
-    if status == 400u32 { return "Bad Request" }
-    if status == 404u32 { return "Not Found" }
-    if status == 405u32 { return "Method Not Allowed" }
-    if status == 409u32 { return "Conflict" }
-    if status == 413u32 { return "Payload Too Large" }
-    if status == 429u32 { return "Too Many Requests" }
-    if status == 499u32 { return "Client Closed Request" }
-    if status == 503u32 { return "Service Unavailable" }
-    if status == 504u32 { return "Gateway Timeout" }
-    "Error"
-}
-
 fn receipt_json(order_id: u32, sku: u32, qty: u32, amount: i64, stock: i64, reserved: i64, ledger: i64) -> String {
     let mut s = String.new()
     s.push_str("{\"order\":{\"id\":")
@@ -434,17 +368,6 @@ fn log_event(event: str, req_trace_id: u64, tx_id: u64, status: u32, detail: str
     line.push_str(detail)
     line.push_str("\"}")
     Console.eprintln(line.as_str())
-}
-
-fn write_all_stream(mut stream: TcpStream, data: [u8], dl: u64) uses { Net } {
-    let mut off = 0usize
-    while off < data.len() {
-        match stream.write(data[off..data.len()], dl) {
-            Ok(0usize) => { return }
-            Ok(n) => { off = off + n }
-            Err(_) => { return }
-        }
-    }
 }
 
 fn client_disconnected(mut stream: TcpStream, until: u64) -> bool uses { Net } {
@@ -843,7 +766,6 @@ fn route_request(
     conn: DbConn,
     checkout: Checkout,
     mut stream: TcpStream,
-    raw: [u8],
     method: str,
     path: str,
     body: [u8],
@@ -857,7 +779,7 @@ fn route_request(
     m.trace_seq = m.trace_seq + 1u64
     let trace_id = m.trace_seq
 
-    if chunked || has_te || has_duplicate_content_length(raw) {
+    if chunked || has_te {
         return err_reply(400u32)
     }
     if path == "/health" {
@@ -916,118 +838,62 @@ fn read_and_handle_conn(
 ) uses { Db, Net, Http, Clock, Console, Process } {
     let mut stream = s
     let dl = Clock.deadline_after_ns(timeout_ns)
-    let mut raw: Vec<u8> = Vec.new()
-    let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize()
-    let mut responded = false
-    let mut reply = err_reply(400u32)
-    let mut read_more = true
-
-    while read_more {
-        if Clock.is_expired(dl) {
-            m.abandoned = m.abandoned + 1u64
-            reply = err_reply(504u32)
-            responded = true
-            read_more = false
-        } else {
-            let mut chunk = [0u8; 4096]
-            match stream.read(chunk.as_slice(), dl) {
-                Ok(0usize) => {
-                    read_more = false
-                    if raw.len() > 0usize {
-                        reply = err_reply(400u32)
-                        responded = true
-                    }
-                }
-                Ok(n) => {
-                    let mut k = 0usize
-                    while k < n {
-                        raw.push(chunk[k])
-                        k = k + 1usize
-                    }
-                    if raw.len() > max_raw {
-                        reply = err_reply(413u32)
-                        responded = true
-                        read_more = false
-                    } else {
-                        match Http.parse_request(raw.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
-                            Ok(req) => {
-                                let method = req.method()
-                                let path = req.path()
-                                let chunked = req.chunked()
-                                let te = req.header("transfer-encoding")
-                                let has_te = match te { Some(_) => true, None => false }
-                                // Scope a cooperative replay barrier to one wire request.
-                                // Ordinary service traffic does not look up a selector.
-                                let selected = if stop_stage == "before_commit" {
-                                    match Process.env("SLIME_STOP_REQUEST") {
-                                        Some(id) => match req.header("x-request-id") {
-                                            Some(v) => v.as_str() == id.as_str(),
-                                            None => false,
-                                        },
-                                        None => true,
-                                    }
-                                } else { true }
-                                let body = req.body()
-                                let _ = req.free()
-                                reply = route_request(
-                                    conn,
-                                    checkout,
-                                    mut stream,
-                                    raw.as_slice(),
-                                    method.as_str(),
-                                    path.as_str(),
-                                    body.as_slice(),
-                                    chunked,
-                                    has_te,
-                                    dl,
-                                    if selected { stop_stage } else { "none" },
-                                    mut m,
-                                    stopping,
-                                )
-                                responded = true
-                                read_more = false
-                            }
-                            Err(code) => {
-                                if code == HTTP_ERR_INCOMPLETE {
-                                    // Continue reading fragmented bytes until request is complete or deadline expires.
-                                } else if code == HTTP_ERR_BODY_LIMIT || code == HTTP_ERR_HEADER_LIMIT {
-                                    reply = err_reply(413u32)
-                                    responded = true
-                                    read_more = false
-                                } else if code == HTTP_ERR_DEADLINE {
-                                    m.abandoned = m.abandoned + 1u64
-                                    reply = err_reply(504u32)
-                                    responded = true
-                                    read_more = false
-                                } else {
-                                    reply = err_reply(400u32)
-                                    responded = true
-                                    read_more = false
-                                }
-                            }
+    let timeout_ms = timeout_ns / 1000000u64
+    let opts = HttpServerOptions {
+        max_connections: 1u32,
+        read_timeout_ms: timeout_ms,
+        write_timeout_ms: 1000u64,
+        idle_timeout_ms: timeout_ms,
+        max_headers: MAX_HEADER_COUNT,
+        max_header_bytes: MAX_HEADER_BYTES,
+        max_body_bytes: MAX_BODY_BYTES,
+        timeout_status: 504u32,
+        keep_alive: false,
+    }
+    let mut buf: Vec<u8> = Vec.new()
+    match read_request_buffered(mut stream, mut buf, opts, true) {
+        Ok(pair) => {
+            let (maybe_req, _rem) = pair
+            match maybe_req {
+                Some(req) => {
+                    let has_te = req.transfer_encoding.len() > 0usize
+                    let selected = if stop_stage == "before_commit" {
+                        match Process.env("SLIME_STOP_REQUEST") {
+                            Some(id) => req.request_id.as_str() == id.as_str(),
+                            None => true,
                         }
+                    } else { true }
+                    let reply = route_request(
+                        conn,
+                        checkout,
+                        mut stream,
+                        req.method.as_str(),
+                        req.path.as_str(),
+                        req.body.as_slice(),
+                        req.chunked,
+                        has_te,
+                        dl,
+                        if selected { stop_stage } else { "none" },
+                        mut m,
+                        stopping,
+                    )
+                    let resp = HttpServerResp {
+                        status: reply.status,
+                        content_type: String.from("application/json"),
+                        extra_headers: String.new(),
+                        body: reply.body,
                     }
+                    let _ = write_response_to_stream(mut stream, resp, false, 1000u64)
+                    let _ = stream.shutdown_write()
                 }
-                Err(e) => {
-                    m.abandoned = m.abandoned + 1u64
-                    if e == IoError.TimedOut {
-                        reply = err_reply(504u32)
-                        responded = true
-                    }
-                    read_more = false
-                }
+                None => {}
             }
         }
-    }
-
-    if responded {
-        let write_dl = Clock.deadline_after_ns(1000000000u64)
-        match Http.encode_response(reply.status, status_reason(reply.status), "application/json", "", reply.body.as_slice(), false) {
-            Ok(resp) => {
-                write_all_stream(mut stream, resp.as_slice(), write_dl)
-                let _ = stream.shutdown_write()
+        Err(e) => {
+            match e {
+                .Timeout => { m.abandoned = m.abandoned + 1u64 }
+                _ => {}
             }
-            Err(_) => {}
         }
     }
     let _ = stream.close()

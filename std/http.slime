@@ -415,7 +415,9 @@ pub fn status_reason_str(code: u32) -> str {
     if code == 408u32 { return "Request Timeout" }
     if code == 409u32 { return "Conflict" }
     if code == 413u32 { return "Payload Too Large" }
+    if code == 429u32 { return "Too Many Requests" }
     if code == 431u32 { return "Request Header Fields Too Large" }
+    if code == 499u32 { return "Client Closed Request" }
     if code == 500u32 { return "Internal Server Error" }
     if code == 503u32 { return "Service Unavailable" }
     if code == 504u32 { return "Gateway Timeout" }
@@ -954,6 +956,44 @@ pub fn write_error_to_stream(mut stream: TcpStream, status: u32, write_timeout_m
     let _ = write_response_to_stream(mut stream, resp, false, write_timeout_ms)
 }
 
+fn has_duplicate_content_length(raw: [u8]) -> bool {
+    let mut count = 0u32
+    let mut i = 0usize
+    while i < raw.len() && raw[i] != 10u8 { i = i + 1usize }
+    if i < raw.len() { i = i + 1usize }
+    let name = "content-length".as_bytes()
+    while i < raw.len() {
+        if raw[i] == 10u8 { break }
+        if raw[i] == 13u8 && i + 1usize < raw.len() && raw[i + 1usize] == 10u8 { break }
+        let line_start = i
+        while i < raw.len() && raw[i] != 10u8 { i = i + 1usize }
+        let line_end = i
+        if i < raw.len() { i = i + 1usize }
+        let mut colon = line_start
+        while colon < line_end && raw[colon] != 58u8 { colon = colon + 1usize }
+        let mut hlen = colon - line_start
+        while hlen > 0usize && (raw[line_start + hlen - 1usize] == 32u8 || raw[line_start + hlen - 1usize] == 9u8) {
+            hlen = hlen - 1usize
+        }
+        if hlen == name.len() {
+            let mut matched = true
+            let mut k = 0usize
+            while k < name.len() {
+                if to_lower_ascii(raw[line_start + k]) != name[k] {
+                    matched = false
+                    break
+                }
+                k = k + 1usize
+            }
+            if matched {
+                count = count + 1u32
+                if count > 1u32 { return true }
+            }
+        }
+    }
+    false
+}
+
 /// Reads one HTTP/1.1 request from `stream`, preserving pipelined bytes in `leftover`.
 /// Enforces idle, read, header, and body limits, responding with 400/413/431/408 on error.
 pub fn read_request_buffered(
@@ -977,6 +1017,7 @@ pub fn read_request_buffered(
         if leftover.len() > 0usize {
             match Http.parse_request(leftover.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
                 Ok(req) => {
+                    let dup_cl = has_duplicate_content_length(leftover.as_slice())
                     let method = req.method()
                     let path = req.path()
                     let body = req.body()
@@ -987,6 +1028,10 @@ pub fn read_request_buffered(
                     let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
                     let transfer_encoding = match req.header("transfer-encoding") { Some(v) => v, None => String.new() }
                     let _ = req.free()
+                    if dup_cl {
+                        write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
+                        return Err(HttpError.Malformed)
+                    }
                     let rem = drain_prefix(leftover, consumed)
                     return Ok((
                         Some(HttpServerReq { method, path, body, content_type, request_id, transfer_encoding, keep_alive, chunked }),
