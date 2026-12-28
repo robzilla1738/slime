@@ -564,6 +564,72 @@ pub(crate) fn bf_ln2(len: usize) -> Bf {
     Bf::from_fixed_be(&LN2_WORDS, 4, len)
 }
 
+/// Fast fixed-size Payne-Hanek reduction modulo `pi/2` for `|x| > 1024.0` (or near-multiples).
+/// Returns `(quadrant & 3, f_hi, f_lo)` where `x = (4*m + quadrant + f_hi + f_lo) * pi/2`
+/// and `|f_hi + f_lo| <= 0.5`, retaining at least `128 - max_lz` exact bits of the fraction.
+#[inline]
+pub(crate) fn ph_reduce_pio2_frac(x: f64, max_lz: u32) -> Option<(i64, f64, f64)> {
+    let bits = x.abs().to_bits();
+    let e_raw = ((bits >> 52) & 0x7ff) as i64;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    let e_lsb = e_raw - 1023 - 52;
+    let mant = frac | (1u64 << 52);
+    let start = if e_lsb >= 62 { ((e_lsb + 2) / 64) as usize } else { 0 };
+    let mut acc = [0u64; 5];
+    let mut carry = 0u128;
+    for i in (0..4).rev() {
+        let p = u128::from(mant) * u128::from(TWO_OVER_PI_WORDS[start + i]) + carry;
+        acc[i + 1] = p as u64;
+        carry = p >> 64;
+    }
+    acc[0] = carry as u64;
+    let bit_pos_0 = (e_lsb + 67 - 64 * (start as i64)) as usize;
+    let q_wi1 = (bit_pos_0 - 1) / 64;
+    let q_bi1 = 63 - ((bit_pos_0 - 1) % 64);
+    let q_wi0 = bit_pos_0 / 64;
+    let q_bi0 = 63 - (bit_pos_0 % 64);
+    let mut quad = ((((acc[q_wi1] >> q_bi1) & 1) << 1) | ((acc[q_wi0] >> q_bi0) & 1)) as i64;
+    let fb = bit_pos_0 + 1;
+    let fwi = fb / 64;
+    let fbi = fb % 64;
+    let (f0, f1) = if fbi == 0 {
+        (acc[fwi], acc[fwi + 1])
+    } else {
+        (
+            (acc[fwi] << fbi) | (acc[fwi + 1] >> (64 - fbi)),
+            (acc[fwi + 1] << fbi) | (acc[fwi + 2] >> (64 - fbi)),
+        )
+    };
+    let mut f128 = (u128::from(f0) << 64) | u128::from(f1);
+    let f_neg = (f0 >> 63) != 0;
+    if f_neg {
+        quad = (quad + 1) & 3;
+        f128 = f128.wrapping_neg();
+    }
+    if f128 == 0 {
+        return None;
+    }
+    let lz = f128.leading_zeros();
+    if lz > max_lz {
+        return None;
+    }
+    let norm = f128 << lz;
+    let top = (norm >> 64) as u64;
+    let bot = norm as u64;
+    let hi = ((top >> 11) as f64) * f64::from_bits(((1023i64 - 53 - lz as i64) as u64) << 52);
+    let lo_u64 = ((top & 0x7ff) << 42) | (bot >> 22);
+    let lo = (lo_u64 as f64) * f64::from_bits(((1023i64 - 106 - lz as i64) as u64) << 52);
+    let neg_r = f_neg ^ (x < 0.0);
+    if x < 0.0 {
+        quad = (-quad) & 3;
+    }
+    if neg_r {
+        Some((quad, -hi, -lo))
+    } else {
+        Some((quad, hi, lo))
+    }
+}
+
 /// Exact Payne-Hanek range reduction modulo `pi/2` using 5,372-bit `TWO_OVER_PI_WORDS`.
 /// Returns `(quadrant & 3, r, r_err_exp)` where `x = (4*m + quadrant) * pi/2 + r`, `|r| <= pi/4`.
 pub(crate) fn bf_reduce_pio2(x: f64, len: usize) -> (u8, Bf, i64) {

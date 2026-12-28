@@ -16,8 +16,8 @@ const CR_FLAGS: &[&str] = &[
 /// Stage only the correctly-rounded freestanding C math sources needed by `ir`.
 /// Returns empty lists when no `__slime_cr_*` call is present (0 B overhead).
 pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
-    let need_f32 = ir.contains("call float @__slime_cr_");
-    let need_f64 = ir.contains("call double @__slime_cr_");
+    let need_f32 = ir.contains("float @__slime_cr_");
+    let need_f64 = ir.contains("double @__slime_cr_");
     if !need_f32 && !need_f64 {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -44,8 +44,8 @@ pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>
 }
 
 pub fn prepare(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
-    let need_round_f32 = ir.contains("call float @__slime_roundf(");
-    let need_round_f64 = ir.contains("call double @__slime_round(");
+    let need_round_f32 = ir.contains("float @__slime_roundf(");
+    let need_round_f64 = ir.contains("double @__slime_round(");
     if !need_round_f32 && !need_round_f64 {
         return Ok((Vec::new(), Vec::new()));
     }

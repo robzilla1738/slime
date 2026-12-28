@@ -254,6 +254,30 @@ fn special_values_and_canonical_nans() {
 }
 
 #[test]
+fn trig_rounds_correctly_beside_multiples_of_half_pi_and_huge_angles() {
+    assert_bits_f32("sinf(65.97344)", sinf(65.97344), 0x3674_cbd9);
+    assert_bits_f32("sinf(72.24912)", sinf(72.24912), 0x3bf6_088b);
+    assert_bits_f32("cosf(17.278736)", cosf(17.278736), 0xb7c4_f770);
+    assert_bits_f32("cosf(32.98672)", cosf(32.98672), 0x35f4_cbd9);
+    assert_bits_f32("cosf(98.96017)", cosf(98.96017), 0xb5de_638c);
+    assert_bits_f32("tanf(221.48228)", tanf(221.48228), 0xc8c5_dc09);
+    assert_bits_f32("cosf(0)", cosf(0.0), 1.0f32.to_bits());
+    assert_bits_f32("cosf(pi)", cosf(std::f32::consts::PI), (-1.0f32).to_bits());
+    assert_bits_f32("sinf(pi/2)", sinf(std::f32::consts::FRAC_PI_2), 1.0f32.to_bits());
+    assert_bits_f32("cosf(pi/2)", cosf(std::f32::consts::FRAC_PI_2), 0xb33b_bd2e);
+    assert_bits_f32("sinf(pi)", sinf(std::f32::consts::PI), 0xb3bb_bd2e);
+    assert!(sinf(2000.0).is_finite() && sinf(1e20).is_finite() && sinf(f32::MAX).is_finite());
+    assert!(sin(2000.0).is_finite() && sin(1e20).is_finite() && sin(f64::MAX).is_finite());
+    assert!(cos(1e100).is_finite() && tan(-1e100).is_finite());
+    // Hard double-double near-midpoint caught by 10M sweep (rel dist ~6.4e-21 from midpoint).
+    assert_bits_f64(
+        "cos(0x1.ac7173ad79becp+197)",
+        cos(f64::from_bits(0x4c4a_c717_3ad7_9bec)),
+        0x3fe2_c434_38a3_021b,
+    );
+}
+
+#[test]
 fn soft_fma_matches_hardware_fma_bit_exact() {
     let mut rng = 0x1234_5678_9abc_def0u64;
     let tricky_f32: [f32; 16] = [

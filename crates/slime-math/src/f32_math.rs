@@ -5,7 +5,8 @@
 //! escalating `Bf` engine on near-midpoint inputs, subnormals, or huge trig arguments.
 
 use crate::bf::{
-    bf_atan, bf_exp, bf_ln2, bf_log, bf_pi, bf_pow_ziv_f32, bf_reduce_pio2, bf_sincos, Bf,
+    bf_atan, bf_exp, bf_ln2, bf_log, bf_pi, bf_pow_ziv_f32, bf_reduce_pio2, bf_sincos,
+    ph_reduce_pio2_frac, Bf,
 };
 use crate::tables::{
     EXP2_TBL, INV_LN2_HI, LN2_HI, LN2_LO, LOG2_TBL, LOG_INV_C, LOG_TBL, PI_2_HI, PI_2_LO, PI_HI,
@@ -15,6 +16,9 @@ use crate::{canon_f32, CANON_NAN_F32_BITS};
 
 const NAN32: f32 = f32::from_bits(CANON_NAN_F32_BITS);
 const MAGIC_ROUND: f64 = 6_755_399_441_055_744.0; // 2^52 + 2^51
+// First 25 bits of pi/2 and the remaining 54 bits so `q * PI_2_HEAD` cancels `f32` inputs exactly.
+const PI_2_HEAD: f64 = f64::from_bits(0x3ff9_21fb_5000_0000);
+const PI_2_REST: f64 = f64::from_bits(0x3e51_10b4_611a_6263);
 
 #[inline(always)]
 fn round_nearest_f64(x: f64) -> f64 {
@@ -23,13 +27,13 @@ fn round_nearest_f64(x: f64) -> f64 {
 
 /// Fast integer bit-window rounding check for normal `f32` results.
 /// Accepts when `y` is strictly further than `0x100` `f64`-ULPs (`2^-44`) from every
-/// `f32` representable value and rounding midpoint (all fast paths achieve `<= 2^-48`).
+/// rounding midpoint between two `f32` values (all fast paths achieve `<= 2^-47`).
 #[inline(always)]
 fn round_f32_fast(y: f64, rel_margin: f64) -> Option<f32> {
     let b = y.to_bits();
     let exp = (b >> 52) & 0x7ff;
     if exp > (1023 - 125) && exp < (1023 + 127) {
-        if (b.wrapping_add(0x100) & 0x0fff_ffff) > 0x200 {
+        if (b.wrapping_sub(0x0fff_ff00) & 0x1fff_ffff) > 0x200 {
             return Some(y as f32);
         }
         return None;
@@ -296,10 +300,16 @@ fn cos_poly_f64(r: f64) -> f64 {
 }
 
 #[inline(always)]
-fn reduce_small_f32(xd: f64) -> (i64, f64) {
-    let q = round_nearest_f64(xd * TWO_OVER_PI_HI);
-    let r = (xd - q * PI_2_HI) - q * PI_2_LO;
-    (q as i64, r)
+fn reduce_pio2_f32(xd: f64, ax: f32) -> Option<(i64, f64)> {
+    if ax <= 1_048_576.0 {
+        let q = round_nearest_f64(xd * TWO_OVER_PI_HI);
+        let r = (xd - q * PI_2_HEAD) - q * PI_2_REST;
+        if r.abs() > q.abs() * 1e-8 {
+            return Some((q as i64, r));
+        }
+    }
+    let (q, f_hi, _) = ph_reduce_pio2_frac(xd, 60)?;
+    Some((q, f_hi * PI_2_HI))
 }
 
 /// Correctly-rounded `f32` sine.
@@ -320,18 +330,15 @@ pub fn sinf(x: f32) -> f32 {
         }
         return trigf_slow(xd, TrigKind::Sin);
     }
-    if ax <= 1024.0 {
-        let (q, r) = reduce_small_f32(xd);
+    if let Some((q, r)) = reduce_pio2_f32(xd, ax) {
         let y = match q & 3 {
             0 => sin_poly_f64(r),
             1 => cos_poly_f64(r),
             2 => -sin_poly_f64(r),
             _ => -cos_poly_f64(r),
         };
-        if y.abs() > 1e-6 {
-            if let Some(res) = round_f32_fast(y, 1e-11) {
-                return res;
-            }
+        if let Some(res) = round_f32_fast(y, 1e-11) {
+            return res;
         }
     }
     trigf_slow(xd, TrigKind::Sin)
@@ -352,18 +359,15 @@ pub fn cosf(x: f32) -> f32 {
         }
         return trigf_slow(xd, TrigKind::Cos);
     }
-    if ax <= 1024.0 {
-        let (q, r) = reduce_small_f32(xd);
+    if let Some((q, r)) = reduce_pio2_f32(xd, ax) {
         let y = match q & 3 {
             0 => cos_poly_f64(r),
             1 => -sin_poly_f64(r),
             2 => -cos_poly_f64(r),
             _ => sin_poly_f64(r),
         };
-        if y.abs() > 1e-6 {
-            if let Some(res) = round_f32_fast(y, 1e-11) {
-                return res;
-            }
+        if let Some(res) = round_f32_fast(y, 1e-11) {
+            return res;
         }
     }
     trigf_slow(xd, TrigKind::Cos)
@@ -387,15 +391,12 @@ pub fn tanf(x: f32) -> f32 {
         }
         return trigf_slow(xd, TrigKind::Tan);
     }
-    if ax <= 1024.0 {
-        let (q, r) = reduce_small_f32(xd);
+    if let Some((q, r)) = reduce_pio2_f32(xd, ax) {
         let s = sin_poly_f64(r);
         let c = cos_poly_f64(r);
         let y = if (q & 1) == 0 { s / c } else { -c / s };
-        if y.abs() > 1e-6 && y.abs() < 1e6 {
-            if let Some(res) = round_f32_fast(y, 1e-11) {
-                return res;
-            }
+        if let Some(res) = round_f32_fast(y, 1e-11) {
+            return res;
         }
     }
     trigf_slow(xd, TrigKind::Tan)

@@ -8,6 +8,9 @@
 #define NINF32 slime_u32_to_f32(0xff800000u)
 #define FRAC_PI_4_F 0.7853981633974483f
 #define MAGIC_ROUND 6755399441055744.0
+/* First 25 bits of pi/2 and the rest, so q * PI_2_HEAD cancels f32 inputs exactly. */
+#define PI_2_HEAD 0x1.921fb50000000p+0
+#define PI_2_REST 0x1.110b4611a6263p-26
 
 static inline double round_nearest_f64(double x) {
     return (x + MAGIC_ROUND) - MAGIC_ROUND;
@@ -17,7 +20,7 @@ static inline int round_f32_fast(double y, double rel_margin, float *out) {
     uint64_t b = slime_f64_to_u64(y);
     uint64_t exp = (b >> 52) & 0x7ffULL;
     if (exp > (1023 - 125) && exp < (1023 + 127)) {
-        if (((b + 0x100ULL) & 0x0fffffffULL) > 0x200ULL) {
+        if (((b - 0x0fffff00ULL) & 0x1fffffffULL) > 0x200ULL) {
             *out = (float)y;
             return 1;
         }
@@ -198,6 +201,72 @@ static inline double cos_poly_f64(double r) {
     return (p01 + r4 * p23) + (r4 * r4) * (p45 + r4 * p67);
 }
 
+static inline void ph_mul64(uint64_t a, uint64_t b, uint64_t *hi_out, uint64_t *lo_out) {
+    uint64_t al = a & 0xffffffffULL, ah = a >> 32;
+    uint64_t bl = b & 0xffffffffULL, bh = b >> 32;
+    uint64_t p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffULL) + (p2 & 0xffffffffULL);
+    *lo_out = (p0 & 0xffffffffULL) | (mid << 32);
+    *hi_out = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
+static inline int reduce_pio2_f32(double xd, float ax, int64_t *q_out, double *r_out) {
+    if (ax <= 1048576.0f) {
+        double n = round_nearest_f64(xd * TWO_OVER_PI_HI);
+        double r = (xd - n * PI_2_HEAD) - n * PI_2_REST;
+        if (__builtin_fabs(r) > __builtin_fabs(n) * 1e-8) {
+            *q_out = (int64_t)n;
+            *r_out = r;
+            return 1;
+        }
+    }
+    uint64_t bits = slime_f64_to_u64(__builtin_fabs(xd));
+    int64_t e_raw = (int64_t)((bits >> 52) & 0x7ffULL);
+    int64_t e_lsb = e_raw - 1023 - 52;
+    uint64_t mant = (bits & 0x000fffffffffffffULL) | (1ULL << 52);
+    int start = (e_lsb >= 62) ? (int)((e_lsb + 2) / 64) : 0;
+    uint64_t acc[5];
+    uint64_t carry = 0ULL;
+    for (int i = 3; i >= 0; i--) {
+        uint64_t hi, lo;
+        ph_mul64(mant, TWO_OVER_PI_WORDS[start + i], &hi, &lo);
+        uint64_t s = lo + carry;
+        acc[i + 1] = s;
+        carry = hi + (s < lo ? 1ULL : 0ULL);
+    }
+    acc[0] = carry;
+    int bit_pos_0 = (int)(e_lsb + 67 - 64 * (int64_t)start);
+    int q_wi1 = (bit_pos_0 - 1) / 64, q_bi1 = 63 - ((bit_pos_0 - 1) % 64);
+    int q_wi0 = bit_pos_0 / 64, q_bi0 = 63 - (bit_pos_0 % 64);
+    int64_t quad = (int64_t)((((acc[q_wi1] >> q_bi1) & 1ULL) << 1) | ((acc[q_wi0] >> q_bi0) & 1ULL));
+    int fb = bit_pos_0 + 1;
+    int fwi = fb / 64, fbi = fb % 64;
+    uint64_t f0, f1;
+    if (fbi == 0) {
+        f0 = acc[fwi];
+        f1 = acc[fwi + 1];
+    } else {
+        f0 = (acc[fwi] << fbi) | (acc[fwi + 1] >> (64 - fbi));
+        f1 = (acc[fwi + 1] << fbi) | (acc[fwi + 2] >> (64 - fbi));
+    }
+    int f_neg = (int)(f0 >> 63);
+    if (f_neg) {
+        quad = (quad + 1) & 3;
+        f1 = (~f1) + 1ULL;
+        f0 = (~f0) + (f1 == 0ULL ? 1ULL : 0ULL);
+    }
+    if (f0 == 0ULL && f1 == 0ULL) return 0;
+    int lz = (f0 != 0ULL) ? __builtin_clzll(f0) : (64 + __builtin_clzll(f1));
+    if (lz > 60) return 0;
+    uint64_t top = (lz == 0) ? f0 : ((f0 << lz) | (f1 >> (64 - lz)));
+    double mag = (double)(top >> 11) * slime_u64_to_f64((uint64_t)(1023 - 53 - lz) << 52);
+    int neg_r = f_neg ^ (xd < 0.0);
+    if (xd < 0.0) quad = (-quad) & 3;
+    *q_out = quad;
+    *r_out = (neg_r ? -mag : mag) * PI_2_HI;
+    return 1;
+}
+
 static float trigf_slow(double xd, int kind) {
     static const int lens[3] = { 4, 8, 16 };
     slime_bf_t r, s, c, val, num, den;
@@ -246,17 +315,16 @@ float __slime_cr_sinf(float x) {
         if (round_f32_fast(sin_poly_f64(xd), 1e-12, &res)) return res;
         return trigf_slow(xd, 0);
     }
-    if (ax <= 1024.0f) {
-        double q = round_nearest_f64(xd * TWO_OVER_PI_HI);
-        double r = (xd - q * PI_2_HI) - q * PI_2_LO;
+    int64_t q; double r;
+    if (reduce_pio2_f32(xd, ax, &q, &r)) {
         double y;
-        switch (((int64_t)q) & 3) {
+        switch (q & 3) {
             case 0: y = sin_poly_f64(r); break;
             case 1: y = cos_poly_f64(r); break;
             case 2: y = -sin_poly_f64(r); break;
             default: y = -cos_poly_f64(r); break;
         }
-        if (__builtin_fabs(y) > 1e-6 && round_f32_fast(y, 1e-11, &res)) return res;
+        if (round_f32_fast(y, 1e-11, &res)) return res;
     }
     return trigf_slow(xd, 0);
 }
@@ -270,17 +338,16 @@ float __slime_cr_cosf(float x) {
         if (round_f32_fast(cos_poly_f64(xd), 1e-12, &res)) return res;
         return trigf_slow(xd, 1);
     }
-    if (ax <= 1024.0f) {
-        double q = round_nearest_f64(xd * TWO_OVER_PI_HI);
-        double r = (xd - q * PI_2_HI) - q * PI_2_LO;
+    int64_t q; double r;
+    if (reduce_pio2_f32(xd, ax, &q, &r)) {
         double y;
-        switch (((int64_t)q) & 3) {
+        switch (q & 3) {
             case 0: y = cos_poly_f64(r); break;
             case 1: y = -sin_poly_f64(r); break;
             case 2: y = -cos_poly_f64(r); break;
             default: y = sin_poly_f64(r); break;
         }
-        if (__builtin_fabs(y) > 1e-6 && round_f32_fast(y, 1e-11, &res)) return res;
+        if (round_f32_fast(y, 1e-11, &res)) return res;
     }
     return trigf_slow(xd, 1);
 }
@@ -296,12 +363,11 @@ float __slime_cr_tanf(float x) {
         if (round_f32_fast(y, 1e-12, &res)) return res;
         return trigf_slow(xd, 2);
     }
-    if (ax <= 1024.0f) {
-        double q = round_nearest_f64(xd * TWO_OVER_PI_HI);
-        double r = (xd - q * PI_2_HI) - q * PI_2_LO;
+    int64_t q; double r;
+    if (reduce_pio2_f32(xd, ax, &q, &r)) {
         double s = sin_poly_f64(r), c = cos_poly_f64(r);
-        double y = (((int64_t)q & 1) == 0) ? (s / c) : (-c / s);
-        if (__builtin_fabs(y) > 1e-6 && __builtin_fabs(y) < 1e6 && round_f32_fast(y, 1e-11, &res)) return res;
+        double y = ((q & 1) == 0) ? (s / c) : (-c / s);
+        if (round_f32_fast(y, 1e-11, &res)) return res;
     }
     return trigf_slow(xd, 2);
 }

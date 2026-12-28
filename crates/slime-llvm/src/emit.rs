@@ -939,16 +939,9 @@ pub fn emit_module_with_record_sites(
     for name in ["exp", "log", "log2", "tan", "atan2", "sin", "cos", "asin", "acos", "pow", "round"] {
         for (suffix, ty) in [("f", "float"), ("", "double")] {
             let symbol = math_symbol(options.target, name, suffix == "f");
-            if out.contains(&format!("call {ty} @{symbol}(")) {
+            if out.contains(&format!(" {ty} @{symbol}(")) {
                 let second = if matches!(name, "atan2" | "pow") { format!(", {ty}") } else { String::new() };
                 let _ = writeln!(out, "declare {ty} @{symbol}({ty}{second})");
-            }
-        }
-    }
-    for name in ["asin", "acos"] {
-        for (suffix, ty) in [("f32", "float"), ("f64", "double")] {
-            if out.contains(&format!("@llvm.{name}.{suffix}(")) {
-                let _ = writeln!(out, "declare {ty} @llvm.{name}.{suffix}({ty})");
             }
         }
     }
@@ -9251,18 +9244,15 @@ fn emit_intrinsic_function(
     }
     match intr {
         MirIntrinsic::FAsinF32 | MirIntrinsic::FAcosF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::FAcosF64 => {
-            let (name, single, ty, suffix) = match intr {
-                MirIntrinsic::FAsinF32 => ("asin", true, "float", "f32"),
-                MirIntrinsic::FAcosF32 => ("acos", true, "float", "f32"),
-                MirIntrinsic::FAsinF64 => ("asin", false, "double", "f64"),
-                _ => ("acos", false, "double", "f64"),
+            let (name, single, ty) = match intr {
+                MirIntrinsic::FAsinF32 => ("asin", true, "float"),
+                MirIntrinsic::FAcosF32 => ("acos", true, "float"),
+                MirIntrinsic::FAsinF64 => ("asin", false, "double"),
+                _ => ("acos", false, "double"),
             };
-            if f.is_fast_math && !is_wasm {
-                let _ = writeln!(out, "  %r = call fast {ty} @llvm.{name}.{suffix}({ty} %p0)");
-            } else {
-                let symbol = math_symbol(target, name, single);
-                let _ = writeln!(out, "  %r = call {ty} @{symbol}({ty} %p0)");
-            }
+            let symbol = math_symbol(target, name, single);
+            let ff = if f.is_fast_math { " fast" } else { "" };
+            let _ = writeln!(out, "  %r = call{ff} {ty} @{symbol}({ty} %p0)");
             let _ = writeln!(out, "  ret {ty} %r");
         }
         MirIntrinsic::SharedNew { inner_ty, .. } => {
