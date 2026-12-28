@@ -629,9 +629,9 @@ fn t10_negative_diagnostics_and_format_roundtrip() {
             "E0311",
         ),
         (
-            "Box.new missing annotation",
-            "trait T { fn g(self) -> i32 }\nstruct S { v: i32 }\nimpl T for S { fn g(self) -> i32 { self.v } }\nfn f() { let _ = Box.new(S { v: 1i32 }) }",
-            "E0301",
+            "@no_alloc enum wrapping Box<T>",
+            "enum Wrap { B(Box<i32>) }\n@no_alloc\nfn bad(w: Wrap) {}",
+            "E0331",
         ),
         (
             "return local dyn Trait UAF",

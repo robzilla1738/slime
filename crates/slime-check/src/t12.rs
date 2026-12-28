@@ -61,7 +61,7 @@ pub(super) fn transfer_error(
         Ty::ColumnsView { .. } => Some("column projection view"),
         Ty::Fn { .. } => Some("unboxed closure"),
         Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) | Ty::Table(t)
-        | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Secret(t) => {
+        | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) | Ty::Secret(t) => {
             transfer_error(hir, t, boundary, visited, require)
         }
         Ty::Result(a, b) | Ty::Map(a, b) => {

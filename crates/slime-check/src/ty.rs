@@ -363,6 +363,8 @@ pub enum Ty {
     DynTrait(DefId),
     /// Owned heap fat-pointer trait object `Box<dyn Trait>`.
     BoxDyn(DefId),
+    /// Uniquely owned heap-allocated value `Box<T>` (enables recursive types).
+    Box(Box<Ty>),
     /// Stored/returned heap closure (`Fn` / `FnMut` / `FnOnce`).
     Closure {
         /// Ownership kind (`Fn` / `FnMut` / `FnOnce`).
@@ -685,6 +687,7 @@ impl Ty {
             Self::StrSpan64 => "StrSpan64".to_owned(),
             Self::Owned(v) => format!("Owned<{}>", v.display(hir)),
             Self::Shared(t) => format!("Shared<{}>", t.display(hir)),
+            Self::Box(t) => format!("Box<{}>", t.display(hir)),
             Self::DynTrait(tid) => {
                 let name = hir.traits.get(tid).map_or("?", |t| t.name.as_str());
                 format!("dyn {name}")
@@ -842,6 +845,7 @@ impl Ty {
             | Self::Set(_)
             | Self::Owned(_)
             | Self::Shared(_)
+            | Self::Box(_)
             | Self::Secret(_)
             | Self::Chan(_)
             | Self::BuiltinHandle(_)
@@ -1066,6 +1070,7 @@ impl TypeCtx {
             | Ty::Set(t)
             | Ty::Owned(t)
             | Ty::Shared(t)
+            | Ty::Box(t)
             | Ty::Ptr(t)
             | Ty::MutPtr(t)
             | Ty::Secret(t)
@@ -1154,6 +1159,7 @@ impl TypeCtx {
             (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
             (Ty::Owned(a), Ty::Owned(b)) => self.unify(&a, &b),
             (Ty::Shared(a), Ty::Shared(b)) => self.unify(&a, &b),
+            (Ty::Box(a), Ty::Box(b)) => self.unify(&a, &b),
             (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(&a, &b),
             (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(&a, &b),
             (Ty::Secret(a), Ty::Secret(b)) => self.unify(&a, &b),
@@ -1321,6 +1327,7 @@ impl TypeCtx {
             | Ty::DiffWitness(t)
             | Ty::Owned(t)
             | Ty::Shared(t)
+            | Ty::Box(t)
             | Ty::Ptr(t)
             | Ty::MutPtr(t)
             | Ty::Secret(t)
@@ -1390,6 +1397,7 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_ty(v, args))),
         Ty::Shared(t) => Ty::Shared(Box::new(subst_ty(t, args))),
+        Ty::Box(t) => Ty::Box(Box::new(subst_ty(t, args))),
         Ty::Ptr(t) => Ty::Ptr(Box::new(subst_ty(t, args))),
         Ty::MutPtr(t) => Ty::MutPtr(Box::new(subst_ty(t, args))),
         Ty::Secret(t) => Ty::Secret(Box::new(subst_ty(t, args))),

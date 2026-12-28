@@ -240,6 +240,23 @@ impl<'a> Matrix<'a, '_> {
     fn cases(&self, ty: &Ty, rows: &[Row<'_>]) -> Vec<Case<'a>> {
         use BuiltinSym as B;
         match ty {
+            Ty::View(inner) | Ty::MutView(inner) => {
+                let is_mut = matches!(ty, Ty::MutView(_));
+                let mut cases = self.cases(inner, rows);
+                for case in &mut cases {
+                    for (_, fty) in &mut case.fields {
+                        if !fty.is_copy(self.hir) {
+                            let inner_f = std::mem::replace(fty, Ty::Error);
+                            *fty = if is_mut {
+                                Ty::MutView(Box::new(inner_f))
+                            } else {
+                                Ty::View(Box::new(inner_f))
+                            };
+                        }
+                    }
+                }
+                cases
+            }
             Ty::Bool => vec![
                 Case::unit(Tag::Bool(true), "true"),
                 Case::unit(Tag::Bool(false), "false"),
