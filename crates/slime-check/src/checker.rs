@@ -1228,6 +1228,8 @@ struct Checker<'a> {
     in_test: bool,
     /// Whether inside `fn main()` or a `test` block (requires active target runtime providers).
     in_entry_point: bool,
+    /// Whether binding a pattern inside a `match` arm (rejects unknown capitalized names).
+    in_match_arm: bool,
     /// Currently checked function `DefId` (for entry-point capability reachability).
     current_fn_id: Option<DefId>,
     /// Direct callees of the currently checked `test` item.
@@ -1323,6 +1325,7 @@ impl<'a> Checker<'a> {
             active_const_params: HashSet::new(),
             in_test: false,
             in_entry_point: false,
+            in_match_arm: false,
             current_fn_id: None,
             current_test_callees: Vec::new(),
             fn_direct_callees: HashMap::new(),
@@ -2249,7 +2252,28 @@ impl<'a> Checker<'a> {
             }
         }
         self.in_test = false;
-        self.in_entry_point = f.name == "main";
+        self.in_entry_point = f.name == "main" && f.owner.is_none() && f.trait_id.is_none();
+        if self.in_entry_point && f.attrs.gpu_stage.is_none() && !f.params.is_empty() {
+            let valid_c_main = sig.as_ref().is_some_and(|s| {
+                s.params.len() == 2
+                    && s.params[0].2 == Ty::Int(IntTy::I32)
+                    && s.params[1].2 == Ty::Int(IntTy::Usize)
+                    && s.ret == Ty::Int(IntTy::I32)
+            });
+            if !valid_c_main {
+                self.diagnostics.push(
+                    Diagnostic::error("invalid `main` signature")
+                        .with_code("E0301")
+                        .with_primary(
+                            f.span,
+                            "expected `fn main()`, `fn main() -> T`, or `fn main(argc: i32, argv: usize) -> i32`",
+                        )
+                        .with_help(
+                            "add `-> i32` and return an exit code (e.g. `0`), or remove the parameters",
+                        ),
+                );
+            }
+        }
         self.current_fn_id = Some(f.def_id);
         self.transfer_owner = Some((f.def_id, f.node_ids.start, f.span.start));
         self.in_scope_locals.clear();
@@ -6329,7 +6353,10 @@ impl<'a> Checker<'a> {
         for arm in arms {
             let saved_scope = self.in_scope_locals.len();
             self.moved_locals = before_moved.clone();
+            let prev_match_arm = self.in_match_arm;
+            self.in_match_arm = true;
             self.bind_pattern(&arm.pattern, &sc_resolved);
+            self.in_match_arm = prev_match_arm;
             let depth = self.split_owners.len();
             if let Some((owner, mutable)) = split {
                 let mut locals = HashSet::new();
@@ -6701,8 +6728,30 @@ impl<'a> Checker<'a> {
         match &pat.kind {
             HirPatternKind::Wildcard | HirPatternKind::Error => {}
             HirPatternKind::Binding {
-                local, subpattern, ..
+                local,
+                name,
+                is_mut,
+                subpattern,
             } => {
+                if self.in_match_arm
+                    && !*is_mut
+                    && subpattern.is_none()
+                    && name.starts_with(|c: char| c.is_ascii_uppercase())
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "unknown constant or enum variant `{name}` in `match` pattern"
+                        ))
+                        .with_code("E0211")
+                        .with_primary(
+                            pat.span,
+                            "capitalized names in `match` arms must refer to a constant or enum variant",
+                        )
+                        .with_help(
+                            "check the spelling, qualify an enum variant as `Type.Variant`, or use a lowercase name to bind a variable",
+                        ),
+                    );
+                }
                 self.local_types.insert(*local, resolved.clone());
                 self.push_scope_local(*local);
                 if let Some(sub) = subpattern {

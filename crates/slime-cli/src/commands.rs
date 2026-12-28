@@ -26,7 +26,7 @@ use slime_interop::size_report::{
     format_size_table_with_checks,
 };
 use slime_llvm::driver::{compile_native_with_units, NativeUnits};
-use slime_llvm::{compile_native, emit_module, CodegenOptions, OptLevel, Target};
+use slime_llvm::{compile_native, CodegenOptions, OptLevel, Target};
 use slime_lower::{
     compile_source_with_edition, compile_to_mir_for_target_with_edition, BuildProfile,
 };
@@ -1126,14 +1126,15 @@ pub fn cmd_run(
                             Err(e) => saved_note = format!(" (failed to save .slimerun: {e})"),
                         }
                     }
-                    return Err(format!("vm trap {code:?} ({}): {message}{saved_note}", code as u32));
+                    let loc = format_source_loc(&sources, span);
+                    return Err(format!("vm trap {code:?} ({}): {message}{loc}{saved_note}", code as u32));
                 }
                 Err(e) => {
                     let stdout = vm.take_stdout();
                     if !json && !stdout.is_empty() {
                         print!("{stdout}");
                     }
-                    return Err(e.to_string());
+                    return Err(format_trap_spans(&e.to_string(), &sources));
                 }
             }
         }
@@ -1157,7 +1158,7 @@ pub fn cmd_run(
                     if !json && !stdout.is_empty() {
                         print!("{stdout}");
                     }
-                    return Err(e.to_string());
+                    return Err(format_trap_spans(&e.to_string(), &sources));
                 }
             }
         }
@@ -1170,7 +1171,8 @@ pub fn cmd_run(
                 wasm_exports: vec![target_name.clone()],
                 ..CodegenOptions::default()
             };
-            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let emitted = slime_llvm::emit::emit_module_with_trap_sources(&mir, &opts, None, Some(&sources))
+                .map_err(|e| e.to_string())?;
             // The harness owns C main even when --fn reaches Slime main
             // indirectly through another function.
             let entry_sym = if target_name == "main" { "__slime_user_main" } else { &target_name };
@@ -1220,6 +1222,10 @@ pub fn cmd_run(
                     print!("{stdout}");
                 }
                 if code >= 100 {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.trim().is_empty() {
+                        return Err(stderr.trim_end().to_owned());
+                    }
                     return Err(format!(
                         "native trap code {} ({:?})",
                         code - 100,
@@ -1305,6 +1311,43 @@ pub fn cmd_run(
         println!("{val_str}");
     }
     Ok(0)
+}
+
+fn format_source_loc(sources: &slime_diagnostics::SourceMap, span: slime_mir::Span) -> String {
+    if span.is_synthetic() {
+        return String::new();
+    }
+    let Some(file) = sources.get(slime_diagnostics::FileId(span.file)) else {
+        return String::new();
+    };
+    let pos = file.line_col(span.start);
+    format!(" at {}:{}:{}", file.name(), pos.line, pos.column)
+}
+
+fn format_trap_spans(message: &str, sources: &slime_diagnostics::SourceMap) -> String {
+    let Some(idx) = message.rfind(" at file#") else {
+        return message.to_owned();
+    };
+    let tail = &message[idx + " at file#".len()..];
+    let Some((file_s, rest)) = tail.split_once(':') else {
+        return message.to_owned();
+    };
+    let Some((start_s, end_s)) = rest.split_once("..") else {
+        return message.to_owned();
+    };
+    let (Ok(file_id), Ok(start), Ok(end)) = (
+        file_s.parse::<u32>(),
+        start_s.parse::<u32>(),
+        end_s.trim_end().parse::<u32>(),
+    ) else {
+        return message.to_owned();
+    };
+    let loc = format_source_loc(sources, slime_mir::Span::new(file_id, start, end));
+    if loc.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{}{loc}", &message[..idx])
+    }
 }
 
 fn recorded_trap_kind(code: TrapCode) -> slime_debug::TrapKind {
@@ -2458,13 +2501,14 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
     };
     let mut emit_build = |options: &CodegenOptions| {
         let batches = compute.as_ref().map_or(&[][..], |c| c.batches.as_slice());
-        let mut emitted = slime_llvm::emit::emit_module_with_record_sites(
+        let mut emitted = slime_llvm::emit::emit_module_with_build_sources(
             &mir,
             options,
             req.debug.then_some(&sources),
             batches,
             req.fault_inject,
             req.record.then_some(&sources),
+            Some(&sources),
         )
             .map_err(|error| error.to_string())?;
         // Multi-slice cartridges emit the primary object first. A secondary
@@ -3062,10 +3106,11 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                         // the same registers as Slime's (i32, usize).
                         (emitted.llvm_ir, String::new())
                     } else {
-                        (
-                            rename_llvm_main(&emitted.llvm_ir),
-                            "int main(void) { return 0; }\n".to_owned(),
-                        )
+                        return Err(
+                            "invalid `main` signature: expected `fn main()`, `fn main() -> T`, or `fn main(argc: i32, argv: usize) -> i32`"
+                                .to_owned()
+                                .into(),
+                        );
                     }
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
