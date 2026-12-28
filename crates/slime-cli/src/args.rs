@@ -415,6 +415,13 @@ pub enum Command {
         allow_trusted: bool,
         json: bool,
     },
+    /// `slime add --c <lib> [client_path] [--path DIR] [--name PKG] [--json]`
+    AddC {
+        lib_name: String,
+        client_path: String,
+        pkg_name: Option<String>,
+        json: bool,
+    },
     /// `slime publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]`
     Publish {
         pkg_path: String,
@@ -1945,7 +1952,10 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
 
 fn parse_add(args: &[String]) -> Result<Command, String> {
     let mut source = None;
+    let mut c_lib = None;
+    let mut pkg_name = None;
     let mut client_path = ".".to_owned();
+    let mut has_path = false;
     let mut rev = None;
     let mut registry = None;
     let mut pubkey = None;
@@ -1955,7 +1965,12 @@ fn parse_add(args: &[String]) -> Result<Command, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--path" => client_path = next_arg(args, &mut i, "--path")?,
+            "--c" => c_lib = Some(next_arg(args, &mut i, "--c")?),
+            "--name" => pkg_name = Some(next_arg(args, &mut i, "--name")?),
+            "--path" => {
+                client_path = next_arg(args, &mut i, "--path")?;
+                has_path = true;
+            }
             "--rev" => rev = Some(next_arg(args, &mut i, "--rev")?),
             "--registry" => registry = Some(next_arg(args, &mut i, "--registry")?),
             "--pubkey" => pubkey = Some(next_arg(args, &mut i, "--pubkey")?),
@@ -1964,13 +1979,41 @@ fn parse_add(args: &[String]) -> Result<Command, String> {
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime add`")),
             p => {
-                if source.is_some() {
-                    return Err(format!("unexpected extra argument `{p}`"));
+                if c_lib.is_some() {
+                    if has_path {
+                        return Err(format!("unexpected extra argument `{p}`"));
+                    }
+                    client_path = p.to_owned();
+                    has_path = true;
+                } else {
+                    if source.is_some() {
+                        return Err(format!("unexpected extra argument `{p}`"));
+                    }
+                    source = Some(p.to_owned());
                 }
-                source = Some(p.to_owned());
             }
         }
         i += 1;
+    }
+    if let Some(lib_name) = c_lib {
+        if rev.is_some() || registry.is_some() || pubkey.is_some() || !caps.is_empty() || allow_trusted {
+            return Err("`slime add --c` cannot be combined with `--rev`, `--registry`, `--pubkey`, `--cap`, or `--allow-trusted`".to_owned());
+        }
+        if let Some(src) = source {
+            if has_path {
+                return Err(format!("unexpected extra argument `{src}`"));
+            }
+            client_path = src;
+        }
+        return Ok(Command::AddC {
+            lib_name,
+            client_path,
+            pkg_name,
+            json,
+        });
+    }
+    if pkg_name.is_some() {
+        return Err("`--name` is only valid with `slime add --c <lib>`".to_owned());
     }
     Ok(Command::Add {
         source: source.ok_or_else(|| "missing <source> for `slime add`".to_owned())?,

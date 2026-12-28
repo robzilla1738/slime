@@ -9384,6 +9384,83 @@ fn emit_intrinsic_function(
             let _ = writeln!(out, "  %r = call{ff} {ty} @{symbol}({ty} %p0)");
             let _ = writeln!(out, "  ret {ty} %r");
         }
+        MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
+            let ext = &m.extern_fns[extern_id.index()];
+            let mut call_args = Vec::with_capacity(ext_modes.len());
+            let mut scalar_writebacks: Vec<(usize, u32, bool)> = Vec::new();
+            for (i, (l, mode)) in f.param_locals().iter().zip(ext_modes.iter()).enumerate() {
+                if matches!(l.ty, Type::Unit) {
+                    continue;
+                }
+                let target_lty = llvm_type(m, &ext.params[i]);
+                match mode {
+                    slime_mir::ExternArgMode::Slice { .. } => {
+                        let ptr_tmp = if abi::indirect(m, &l.ty, options).is_some() {
+                            let hdr = format!("%ehdr{i}");
+                            let _ = writeln!(out, "  {hdr} = load %slime.Slice, ptr %p{i}");
+                            let p = format!("%eptr{i}");
+                            let _ = writeln!(out, "  {p} = extractvalue %slime.Slice {hdr}, 0");
+                            p
+                        } else {
+                            let p = format!("%eptr{i}");
+                            let _ = writeln!(out, "  {p} = extractvalue %slime.Slice %p{i}, 0");
+                            p
+                        };
+                        if target_lty == "ptr" {
+                            call_args.push(format!("ptr {ptr_tmp}"));
+                        } else {
+                            let iv = format!("%eint{i}");
+                            let _ = writeln!(out, "  {iv} = ptrtoint ptr {ptr_tmp} to {target_lty}");
+                            call_args.push(format!("{target_lty} {iv}"));
+                        }
+                    }
+                    slime_mir::ExternArgMode::ScalarRef { mutable, narrow_bits, signed, .. } => {
+                        let pass_ptr = if let Some(bits) = narrow_bits {
+                            let align = bits / 8;
+                            let slot = format!("%eslot{i}");
+                            let _ = writeln!(out, "  {slot} = alloca i{bits}, align {align}");
+                            let _ = writeln!(out, "  %ew{i} = load i32, ptr %p{i}");
+                            let _ = writeln!(out, "  %en{i} = trunc i32 %ew{i} to i{bits}");
+                            let _ = writeln!(out, "  store i{bits} %en{i}, ptr {slot}, align {align}");
+                            if *mutable {
+                                scalar_writebacks.push((i, *bits, *signed));
+                            }
+                            slot
+                        } else {
+                            format!("%p{i}")
+                        };
+                        if target_lty == "ptr" {
+                            call_args.push(format!("ptr {pass_ptr}"));
+                        } else {
+                            let iv = format!("%eint{i}");
+                            let _ = writeln!(out, "  {iv} = ptrtoint ptr {pass_ptr} to {target_lty}");
+                            call_args.push(format!("{target_lty} {iv}"));
+                        }
+                    }
+                    slime_mir::ExternArgMode::Direct => {
+                        call_args.push(format!("{} %p{i}", llvm_type(m, &l.ty)));
+                    }
+                }
+            }
+            let ext_ret = llvm_type(m, &ext.ret);
+            if ext_ret == "{}" {
+                let _ = writeln!(out, "  call void @{}({})", ext.symbol, call_args.join(", "));
+            } else {
+                let _ = writeln!(out, "  %rv = call {ext_ret} @{}({})", ext.symbol, call_args.join(", "));
+            }
+            for (i, bits, signed) in scalar_writebacks {
+                let align = bits / 8;
+                let ext_op = if signed { "sext" } else { "zext" };
+                let _ = writeln!(out, "  %eo{i} = load i{bits}, ptr %eslot{i}, align {align}");
+                let _ = writeln!(out, "  %ex{i} = {ext_op} i{bits} %eo{i} to i32");
+                let _ = writeln!(out, "  store i32 %ex{i}, ptr %p{i}");
+            }
+            if ext_ret == "{}" {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(out, "  ret {ext_ret} %rv");
+            }
+        }
         MirIntrinsic::SharedNew { inner_ty, .. } => {
             let (sz, al) = llvm_type_size_align(m, inner_ty, target);
             let pay_off = slime_mir::align_up(8, al.max(1));

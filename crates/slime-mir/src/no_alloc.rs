@@ -176,6 +176,7 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             // establish allocation freedom. No foreign summary is currently
             // bound to the implementation that will be linked at runtime.
             _ if f.extern_c.is_some() => Some("ForeignCall"),
+            Some(MirIntrinsic::ExternCall { .. }) => Some("ForeignCall"),
             Some(MirIntrinsic::SharedNew { .. }) => Some("SharedNew"),
             Some(MirIntrinsic::SharedClone { .. }) => Some("SharedClone"),
             Some(MirIntrinsic::SharedGet { .. }) => Some("SharedGet"),

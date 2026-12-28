@@ -942,6 +942,52 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
             | crate::ir::MirIntrinsic::FAcosF32
             | crate::ir::MirIntrinsic::FAsinF64
             | crate::ir::MirIntrinsic::FAcosF64 => {}
+            crate::ir::MirIntrinsic::ExternCall { extern_id, args } => {
+                match module.extern_fns.get(extern_id.index()) {
+                    None => diags.push(
+                        MirDiagnostic::error(
+                            "E_BAD_EXTERN_FN",
+                            format!("ExternCall references missing extern fn {extern_id:?}"),
+                            func.span,
+                        )
+                        .with_func(&func.name),
+                    ),
+                    Some(ext) if ext.params.len() != args.len() => diags.push(
+                        MirDiagnostic::error(
+                            "E_BAD_EXTERN_FN",
+                            format!(
+                                "ExternCall for `{}` has {} arg mode(s), expected {}",
+                                ext.symbol,
+                                args.len(),
+                                ext.params.len()
+                            ),
+                            func.span,
+                        )
+                        .with_func(&func.name),
+                    ),
+                    Some(_) => {
+                        for mode in args {
+                            let bad_bits = match mode {
+                                crate::ir::ExternArgMode::Slice { narrow_bits: Some(b), .. }
+                                | crate::ir::ExternArgMode::ScalarRef { narrow_bits: Some(b), .. } => {
+                                    !matches!(b, 8 | 16)
+                                }
+                                _ => false,
+                            };
+                            if bad_bits {
+                                diags.push(
+                                    MirDiagnostic::error(
+                                        "E_BAD_EXTERN_FN",
+                                        "ExternCall narrow_bits must be 8 or 16",
+                                        func.span,
+                                    )
+                                    .with_func(&func.name),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         if func.blocks.is_empty() {
             return;

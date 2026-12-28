@@ -4,8 +4,8 @@
 use slime_check::Ty;
 use slime_hir::{BuiltinSym, DefId, DefKind, HirCallArg, HirExpr, HirExprKind};
 use slime_mir::{
-    ConstValue, ExternFnDef, ExternFnId, FuncId, Function, MirIntrinsic, Operand, Place, Rvalue,
-    Span as MirSpan, Terminator, Type,
+    ConstValue, ExternArgMode, ExternFnDef, ExternFnId, FuncId, Function, MirIntrinsic, Operand,
+    Place, Rvalue, Span as MirSpan, Terminator, Type,
 };
 use slime_syntax::ast::Literal;
 
@@ -57,6 +57,171 @@ impl<'a> MirLowerCtx<'a> {
         let fid = self.module.add_function(f);
         self.func_map.insert(did, fid);
         Some(fid)
+    }
+
+    /// Lowers a trusted `extern "c"` call that lends one or more Slime slices/buffers or
+    /// scalar places strictly for the duration of the single call (`MirIntrinsic::ExternCall`).
+    pub(super) fn lower_extern_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        did: DefId,
+        hfn: &slime_hir::HirFn,
+        args: &[HirCallArg],
+        call_hir_id: slime_hir::HirId,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        let lends = self.check.extern_lends.as_deref()?;
+        let has_any = (0..hfn.params.len()).any(|i| lends.contains_key(&(call_hir_id, i)));
+        if !has_any {
+            return None;
+        }
+        let base_fid = self.lookup_func(&did)?;
+        let eid = self.module.functions[base_fid.index()].extern_c?;
+        let mut ordered: Vec<Option<&HirCallArg>> = vec![None; hfn.params.len()];
+        let mut pos = 0usize;
+        for arg in args {
+            let slot = if let Some(ref label) = arg.label {
+                hfn.params.iter().position(|p| p.name == *label)
+            } else {
+                let s = pos;
+                pos += 1;
+                Some(s)
+            };
+            if let Some(i) = slot.filter(|&i| i < ordered.len()) {
+                ordered[i] = Some(arg);
+            }
+        }
+        let mut call_ops = Vec::with_capacity(hfn.params.len());
+        let mut modes = Vec::with_capacity(hfn.params.len());
+        let mut param_tys = Vec::with_capacity(hfn.params.len());
+        for (idx, slot) in ordered.into_iter().enumerate() {
+            let arg = slot?;
+            match lends.get(&(call_hir_id, idx)) {
+                Some(slime_check::ExternLend::Slice { mutable, elem, narrow_bits, signed }) => {
+                    let mir_elem = self.lower_checked_ty(elem);
+                    let expr_ty = self.effective_expr_ty(&arg.value).map(|t| match t {
+                        Ty::View(inner) | Ty::MutView(inner) => *inner,
+                        other => other,
+                    });
+                    let op = match expr_ty {
+                        Some(Ty::VecList(_) | Ty::String) => {
+                            let view_place = self.as_view(bc, &arg.value, *mutable, span);
+                            if *mutable && view_place.is_plain_local() {
+                                Operand::move_local(view_place.local)
+                            } else {
+                                self.read_place_op(&bc.func, view_place)
+                            }
+                        }
+                        Some(Ty::Array(_, _)) => {
+                            let src = self.slice_source(bc, &arg.value, span);
+                            let (pl, ty) = self.storage_place(&bc.func, src);
+                            self.full_slice(bc, pl, &ty, *mutable, span)
+                        }
+                        _ => {
+                            let src = self.as_view(bc, &arg.value, *mutable, span);
+                            let (pl, ty) = self.storage_place(&bc.func, src);
+                            match ty {
+                                Type::Slice { .. } if *mutable && pl.is_plain_local() => {
+                                    Operand::move_local(pl.local)
+                                }
+                                Type::Slice { .. } => self.read_place_op(&bc.func, pl),
+                                Type::Array(_, _) => self.full_slice(bc, pl, &ty, *mutable, span),
+                                _ => self.lower_expr(bc, &arg.value),
+                            }
+                        }
+                    };
+                    let op_ty = self.operand_ty(&bc.func, &op);
+                    call_ops.push(op);
+                    param_tys.push(op_ty);
+                    modes.push(ExternArgMode::Slice {
+                        mutable: *mutable,
+                        elem: mir_elem,
+                        narrow_bits: *narrow_bits,
+                        signed: *signed,
+                    });
+                }
+                Some(slime_check::ExternLend::ScalarRef { mutable, elem, narrow_bits, signed }) => {
+                    let mir_elem = self.lower_checked_ty(elem);
+                    let place = if *mutable {
+                        let Some(p) = self.place_for_access(bc, &arg.value, true) else {
+                            return Some(self.unsupported_value(span, "expected mutable scalar place for extern call"));
+                        };
+                        p
+                    } else if let Some(p) = self.place_for_access(bc, &arg.value, false) {
+                        p
+                    } else {
+                        let v = self.lower_expr(bc, &arg.value);
+                        let tmp = bc.new_temp(mir_elem.clone(), span);
+                        bc.emit(slime_mir::Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::Use(v),
+                            span,
+                        });
+                        Place::local(tmp)
+                    };
+                    let ref_ty = Type::Ref {
+                        mutable: *mutable,
+                        inner: Box::new(mir_elem.clone()),
+                    };
+                    let tmp = bc.new_temp(ref_ty.clone(), span);
+                    bc.emit(slime_mir::Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Borrow { mutable: *mutable, place },
+                        span,
+                    });
+                    let op = if *mutable {
+                        Operand::move_local(tmp)
+                    } else {
+                        Operand::copy_local(tmp)
+                    };
+                    call_ops.push(op);
+                    param_tys.push(ref_ty);
+                    modes.push(ExternArgMode::ScalarRef {
+                        mutable: *mutable,
+                        elem: mir_elem,
+                        narrow_bits: *narrow_bits,
+                        signed: *signed,
+                    });
+                }
+                None => {
+                    let op = self.lower_expr(bc, &arg.value);
+                    let op_ty = self.operand_ty(&bc.func, &op);
+                    call_ops.push(op);
+                    param_tys.push(op_ty);
+                    modes.push(ExternArgMode::Direct);
+                }
+            }
+        }
+        let key = (eid, modes.clone());
+        let ret_ty = self.module.extern_fns[eid.index()].ret.clone();
+        let fid = if let Some(&existing) = self.extern_call_stubs.get(&key) {
+            existing
+        } else {
+            let sym = self.module.extern_fns[eid.index()].symbol.clone();
+            let stub_idx = self.extern_call_stubs.len();
+            let mut f = Function::new(format!("__slime_extcall_{sym}_{stub_idx}"), ret_ty.clone(), span);
+            for (i, pty) in param_tys.into_iter().enumerate() {
+                f.add_param(format!("a{i}"), pty, false, span);
+            }
+            f.intrinsic = Some(MirIntrinsic::ExternCall { extern_id: eid, args: modes });
+            let id = self.module.add_function(f);
+            self.extern_call_stubs.insert(key, id);
+            id
+        };
+        let dst = (ret_ty != Type::Unit).then(|| bc.new_temp(ret_ty, span));
+        let next_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(fid),
+            args: call_ops,
+            dst: dst.map(Place::local),
+            next: next_bb,
+            span,
+        });
+        bc.cur_block = next_bb;
+        Some(match dst {
+            Some(l) => self.read_place_op(&bc.func, Place::local(l)),
+            None => Operand::Const(ConstValue::Unit),
+        })
     }
 
     /// Lowers `T18` scalar `f32`/`f64` `asin`/`acos` through `9f3da97`'s `MirIntrinsic`s,

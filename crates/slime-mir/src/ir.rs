@@ -639,6 +639,41 @@ pub enum MirIntrinsic {
     FAsinF64,
     /// T18: Correctly-rounded `acos(f64)` (`0 ULP` CORE-MATH; `llvm.acos.f64 fast` under `@fast_math`).
     FAcosF64,
+    /// Scoped single-call `extern "c"` invocation lending Slime slices/buffers or scalar places
+    /// strictly for the duration of the call (with writeback for mutable arguments).
+    ExternCall {
+        extern_id: ExternFnId,
+        args: Vec<ExternArgMode>,
+    },
+}
+
+/// Argument marshaling mode for a scoped single-call [`MirIntrinsic::ExternCall`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExternArgMode {
+    /// Pass scalar or raw pointer (`Ptr<T>` / `MutPtr<T>`) by value.
+    Direct,
+    /// Lend a slice/buffer (`[T]` / `mut [T]`) as a C pointer for this single call.
+    /// `narrow_bits` is `Some(8)` or `Some(16)` for packed byte/halfword buffers.
+    Slice {
+        mutable: bool,
+        elem: Type,
+        narrow_bits: Option<u32>,
+        signed: bool,
+    },
+    /// Lend a scalar place (`&T` / `&mut T`) as a C pointer for this single call.
+    /// `narrow_bits` is `Some(8)` or `Some(16)` for `i8`/`u8`/`i16`/`u16` scalars stored in 32-bit slots.
+    ScalarRef {
+        mutable: bool,
+        elem: Type,
+        narrow_bits: Option<u32>,
+        signed: bool,
+    },
+}
+
+impl ExternArgMode {
+    pub fn is_mut(&self) -> bool {
+        matches!(self, Self::Slice { mutable: true, .. } | Self::ScalarRef { mutable: true, .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]
