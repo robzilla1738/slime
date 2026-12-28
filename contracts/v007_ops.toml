@@ -39,6 +39,7 @@ Task = 11
 Http = 12
 Tls = 13
 Stdio = 14
+Desktop = 15
 
 [run_event_kinds]
 # Existing v0.0.6 event kinds (immutable).
@@ -1937,6 +1938,558 @@ since = "0.0.8"
 status = "active"
 backends = { vm = "supported", cranelift = "supported", llvm = "supported", wasm = "diagnostic_unsupported" }
 
+# NATIVE DESKTOP OPERATIONS (v0.0.9 Ticket 28)
+
+[[ops]]
+id = 701
+cap = "Desktop"
+cap_id = 15
+op_code = 701
+receiver = "cap"
+method = "open"
+c_abi_symbol = "slime_desktop_open"
+signature = "Desktop.open(title: str, width: u32, height: u32) -> Result<Window, DesktopError>"
+args = ["title: str", "width: u32", "height: u32"]
+returns = "Result<Window, DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "close_on_drop"
+replay_rule = "record_order"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 702
+cap = "Desktop"
+cap_id = 15
+op_code = 702
+receiver = "handle"
+method = "close"
+c_abi_symbol = "slime_desktop_close"
+signature = "Window.close(mut self) -> Result<(), DesktopError>"
+args = []
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_close"
+replay_rule = "record_order"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 703
+cap = "Desktop"
+cap_id = 15
+op_code = 703
+receiver = "handle"
+method = "next_event"
+c_abi_symbol = "slime_desktop_next_event"
+signature = "Window.next_event(mut self, timeout_ms: i32) -> Result<DesktopEvent, DesktopError>"
+args = ["timeout_ms: i32"]
+returns = "Result<DesktopEvent, DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "monotonic"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 704
+cap = "Desktop"
+cap_id = 15
+op_code = 704
+receiver = "handle"
+method = "begin_frame"
+c_abi_symbol = "slime_desktop_begin_frame"
+signature = "Window.begin_frame(mut self) -> Result<u64, DesktopError>"
+args = []
+returns = "Result<u64, DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "monotonic"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 705
+cap = "Desktop"
+cap_id = 15
+op_code = 705
+receiver = "handle"
+method = "end_frame"
+c_abi_symbol = "slime_desktop_end_frame"
+signature = "Window.end_frame(mut self) -> Result<(), DesktopError>"
+args = []
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "monotonic"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 706
+cap = "Desktop"
+cap_id = 15
+op_code = 706
+receiver = "handle"
+method = "clipboard_get"
+c_abi_symbol = "slime_desktop_clipboard_get"
+signature = "Window.clipboard_get(self) -> Result<String, DesktopError>"
+args = []
+returns = "Result<String, DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 707
+cap = "Desktop"
+cap_id = 15
+op_code = 707
+receiver = "handle"
+method = "clipboard_set"
+c_abi_symbol = "slime_desktop_clipboard_set"
+signature = "Window.clipboard_set(mut self, text: str) -> Result<(), DesktopError>"
+args = ["text: str"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 708
+cap = "Desktop"
+cap_id = 15
+op_code = 708
+receiver = "handle"
+method = "open_file_dialog"
+c_abi_symbol = "slime_desktop_open_file_dialog"
+signature = "Window.open_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, DesktopError>"
+args = ["default_name: str", "filter: str"]
+returns = "Result<PickedFile, DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "close_on_drop"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 709
+cap = "Desktop"
+cap_id = 15
+op_code = 709
+receiver = "handle"
+method = "save_file_dialog"
+c_abi_symbol = "slime_desktop_save_file_dialog"
+signature = "Window.save_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, DesktopError>"
+args = ["default_name: str", "filter: str"]
+returns = "Result<PickedFile, DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "close_on_drop"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 710
+cap = "Desktop"
+cap_id = 15
+op_code = 710
+receiver = "handle"
+method = "read"
+c_abi_symbol = "slime_desktop_file_read"
+signature = "PickedFile.read(self, offset: u64, limit: usize) -> Result<Vec<u8>, DesktopError>"
+args = ["offset: u64", "limit: usize"]
+returns = "Result<Vec<u8>, DesktopError>"
+borrow_mode = "none"
+partial_io = "short_read"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 711
+cap = "Desktop"
+cap_id = 15
+op_code = 711
+receiver = "handle"
+method = "write"
+c_abi_symbol = "slime_desktop_file_write"
+signature = "PickedFile.write(mut self, data: [u8]) -> Result<usize, DesktopError>"
+args = ["data: [u8]"]
+returns = "Result<usize, DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 712
+cap = "Desktop"
+cap_id = 15
+op_code = 712
+receiver = "handle"
+method = "close"
+c_abi_symbol = "slime_desktop_file_close"
+signature = "PickedFile.close(mut self) -> Result<(), DesktopError>"
+args = []
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "uninterruptible_finalize"
+close_rollback_linearity = "linear_close"
+replay_rule = "record_order"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 713
+cap = "Desktop"
+cap_id = 15
+op_code = 713
+receiver = "handle"
+method = "clear"
+c_abi_symbol = "slime_desktop_clear"
+signature = "Window.clear(mut self, color: u32) -> Result<(), DesktopError>"
+args = ["color: u32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 714
+cap = "Desktop"
+cap_id = 15
+op_code = 714
+receiver = "handle"
+method = "fill_rect"
+c_abi_symbol = "slime_desktop_fill_rect"
+signature = "Window.fill_rect(mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) -> Result<(), DesktopError>"
+args = ["x: f32", "y: f32", "w: f32", "h: f32", "radius: f32", "color: u32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 715
+cap = "Desktop"
+cap_id = 15
+op_code = 715
+receiver = "handle"
+method = "stroke_rect"
+c_abi_symbol = "slime_desktop_stroke_rect"
+signature = "Window.stroke_rect(mut self, x: f32, y: f32, w: f32, h: f32, thickness: f32, radius: f32, color: u32) -> Result<(), DesktopError>"
+args = ["x: f32", "y: f32", "w: f32", "h: f32", "thickness: f32", "radius: f32", "color: u32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 716
+cap = "Desktop"
+cap_id = 15
+op_code = 716
+receiver = "handle"
+method = "draw_line"
+c_abi_symbol = "slime_desktop_draw_line"
+signature = "Window.draw_line(mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32) -> Result<(), DesktopError>"
+args = ["x0: f32", "y0: f32", "x1: f32", "y1: f32", "thickness: f32", "color: u32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 717
+cap = "Desktop"
+cap_id = 15
+op_code = 717
+receiver = "handle"
+method = "draw_image"
+c_abi_symbol = "slime_desktop_draw_image"
+signature = "Window.draw_image(mut self, rgba: [u8], iw: u32, ih: u32, dx: f32, dy: f32, dw: f32, dh: f32) -> Result<(), DesktopError>"
+args = ["rgba: [u8]", "iw: u32", "ih: u32", "dx: f32", "dy: f32", "dw: f32", "dh: f32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 718
+cap = "Desktop"
+cap_id = 15
+op_code = 718
+receiver = "handle"
+method = "push_clip"
+c_abi_symbol = "slime_desktop_push_clip"
+signature = "Window.push_clip(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), DesktopError>"
+args = ["x: f32", "y: f32", "w: f32", "h: f32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 719
+cap = "Desktop"
+cap_id = 15
+op_code = 719
+receiver = "handle"
+method = "pop_clip"
+c_abi_symbol = "slime_desktop_pop_clip"
+signature = "Window.pop_clip(mut self) -> Result<(), DesktopError>"
+args = []
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 720
+cap = "Desktop"
+cap_id = 15
+op_code = 720
+receiver = "handle"
+method = "draw_text"
+c_abi_symbol = "slime_desktop_draw_text"
+signature = "Window.draw_text(mut self, text: str, x: f32, y: f32, font_px: f32, color: u32, flags: u32) -> Result<(), DesktopError>"
+args = ["text: str", "x: f32", "y: f32", "font_px: f32", "color: u32", "flags: u32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 721
+cap = "Desktop"
+cap_id = 15
+op_code = 721
+receiver = "handle"
+method = "measure_text"
+c_abi_symbol = "slime_desktop_measure_text"
+signature = "Window.measure_text(self, text: str, font_px: f32, flags: u32) -> Result<(f32, f32), DesktopError>"
+args = ["text: str", "font_px: f32", "flags: u32"]
+returns = "Result<(f32, f32), DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "record_input"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 722
+cap = "Desktop"
+cap_id = 15
+op_code = 722
+receiver = "handle"
+method = "a11y_commit"
+c_abi_symbol = "slime_desktop_a11y_commit"
+signature = "Window.a11y_commit(mut self, nodes: [A11yNode], focus_id: u64) -> Result<(), DesktopError>"
+args = ["nodes: [A11yNode]", "focus_id: u64"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 723
+cap = "Desktop"
+cap_id = 15
+op_code = 723
+receiver = "handle"
+method = "menu_set"
+c_abi_symbol = "slime_desktop_menu_set"
+signature = "Window.menu_set(mut self, items: [MenuItem]) -> Result<(), DesktopError>"
+args = ["items: [MenuItem]"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "borrow_buf"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 724
+cap = "Desktop"
+cap_id = 15
+op_code = 724
+receiver = "handle"
+method = "text_input_start"
+c_abi_symbol = "slime_desktop_text_input_start"
+signature = "Window.text_input_start(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), DesktopError>"
+args = ["x: f32", "y: f32", "w: f32", "h: f32"]
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
+[[ops]]
+id = 725
+cap = "Desktop"
+cap_id = 15
+op_code = 725
+receiver = "handle"
+method = "text_input_stop"
+c_abi_symbol = "slime_desktop_text_input_stop"
+signature = "Window.text_input_stop(mut self) -> Result<(), DesktopError>"
+args = []
+returns = "Result<(), DesktopError>"
+borrow_mode = "none"
+partial_io = "all_or_error"
+deadline_unit = "none"
+clock_domain = "none"
+cancellation = "blocking"
+close_rollback_linearity = "n/a"
+replay_rule = "suppress_output"
+since = "0.0.9"
+status = "active"
+backends = { vm = "memory_only", cranelift = "memory_only", llvm = "supported", wasm = "diagnostic_unsupported" }
+
 # ============================================================================
 # BUILT-IN TYPES, METHODS, AND FUNCTIONS (canonical single source of truth)
 # ============================================================================
@@ -2181,6 +2734,11 @@ runtime_active = true
 [builtin_caps.Tls]
 provider_ctors = []
 provider_values = []
+runtime_active = true
+
+[builtin_caps.Desktop]
+provider_ctors = ["Headless", "Replay"]
+provider_values = ["Headless"]
 runtime_active = true
 
 [builtin_caps.Random]
