@@ -1,0 +1,142 @@
+//! Reusable `@no_alloc` state-machine iterators for stored/resumable iteration.
+//! Fused `xs.iter().filter(...).map(...).<terminal>` chains continue to lower
+//! directly to single flat loops for zero-overhead codegen.
+
+/// Half-open `i64` range iterator `[cur, end)` with explicit signed `step`.
+@copy
+pub struct RangeIter {
+    pub cur: i64,
+    pub end: i64,
+    pub step: i64,
+}
+
+impl RangeIter {
+    @no_alloc
+    pub fn new(start: i64, end: i64) -> RangeIter {
+        RangeIter { cur: start, end, step: 1i64 }
+    }
+
+    @no_alloc
+    pub fn with_step(start: i64, end: i64, step: i64) -> RangeIter {
+        assert step != 0i64
+        RangeIter { cur: start, end, step }
+    }
+
+    @no_alloc
+    pub fn next(mut self) -> Option<i64> {
+        if (self.step > 0i64 && self.cur >= self.end) ||
+            (self.step < 0i64 && self.cur <= self.end)
+        {
+            return None
+        }
+        let val = self.cur
+        self.cur += self.step
+        Some(val)
+    }
+
+    @no_alloc
+    pub fn skip(self, count: usize) -> RangeIter {
+        let mut it = self
+        let mut i = 0usize
+        while i < count {
+            if it.next().is_none() {
+                break
+            }
+            i += 1usize
+        }
+        it
+    }
+
+    @no_alloc
+    pub fn rev(self) -> RangeIter {
+        if self.step > 0i64 {
+            if self.cur >= self.end {
+                RangeIter { cur: self.cur, end: self.cur, step: -self.step }
+            } else {
+                let last = self.cur + ((self.end - 1i64 - self.cur) / self.step) * self.step
+                RangeIter { cur: last, end: self.cur - self.step, step: -self.step }
+            }
+        } else {
+            if self.cur <= self.end {
+                RangeIter { cur: self.cur, end: self.cur, step: -self.step }
+            } else {
+                let last = self.cur - ((self.cur - 1i64 - self.end) / (-self.step)) * (-self.step)
+                RangeIter { cur: last, end: self.cur - self.step, step: -self.step }
+            }
+        }
+    }
+
+    @no_alloc
+    pub fn count(self) -> usize {
+        let mut it = self
+        let mut n = 0usize
+        while it.next().is_some() {
+            n += 1usize
+        }
+        n
+    }
+
+    @no_alloc
+    pub fn sum(self) -> i64 {
+        let mut it = self
+        let mut acc = 0i64
+        while let Some(v) = it.next() {
+            acc += v
+        }
+        acc
+    }
+
+    @no_alloc
+    pub fn fold<A>(self, init: A, f: fn(A, i64) -> A) -> A {
+        let mut it = self
+        let mut acc = init
+        while let Some(v) = it.next() {
+            acc = f(acc, v)
+        }
+        acc
+    }
+}
+
+/// Bounded iterator that yields `value` exactly `remaining` times.
+@copy
+pub struct RepeatIter<T> {
+    pub value: T,
+    pub remaining: usize,
+}
+
+impl<T> RepeatIter<T> {
+    @no_alloc
+    pub fn new(value: T, count: usize) -> RepeatIter<T> {
+        RepeatIter { value, remaining: count }
+    }
+
+    @no_alloc
+    pub fn next(mut self) -> Option<T> {
+        if self.remaining == 0usize {
+            return None
+        }
+        self.remaining -= 1usize
+        Some(self.value)
+    }
+}
+
+test "std range and repeat iterators" {
+    let r = RangeIter.new(1i64, 6i64)
+    assert r.count() == 5usize
+    assert r.sum() == 15i64
+    assert r.skip(2usize).sum() == 12i64
+    assert r.fold(0i64, |acc, x| acc + x * x) == 55i64
+    let mut rev = r.rev()
+    assert rev.next() == Some(5i64)
+    assert rev.next() == Some(4i64)
+    let mut stepped = RangeIter.with_step(0i64, 10i64, 3i64)
+    assert stepped.next() == Some(0i64)
+    assert stepped.next() == Some(3i64)
+    assert stepped.next() == Some(6i64)
+    assert stepped.next() == Some(9i64)
+    assert stepped.next() == None
+    let mut rep = RepeatIter.new(7i32, 2usize)
+    assert rep.next() == Some(7i32)
+    assert rep.next() == Some(7i32)
+    assert rep.next() == None
+}

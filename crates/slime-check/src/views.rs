@@ -1029,6 +1029,11 @@ pub(super) fn resolve_method_def(
         Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
         other => other,
     };
+    if let Some((sym, _)) = crate::ty::builtin_method_owner(base_ty) {
+        if let Some(&mid) = hir.builtin_inherent_methods.get(&(sym, method.to_owned())) {
+            return Some(mid);
+        }
+    }
     let owner = match base_ty {
         Ty::Named(did, _) => Some(*did),
         Ty::View(inner) | Ty::MutView(inner) => match inner.as_ref() {

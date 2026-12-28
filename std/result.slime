@@ -1,0 +1,64 @@
+//! Built-in inherent methods for `Result<T, E>`.
+
+impl<T, E> Result<T, E> {
+    @no_alloc
+    pub fn map<U>(take self, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Ok(v) => Ok(f(v)),
+            Err(e) => Err(e),
+        }
+    }
+
+    @no_alloc
+    pub fn map_err<F>(take self, f: fn(E) -> F) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(f(e)),
+        }
+    }
+
+    @no_alloc
+    pub fn and_then<U>(take self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(v) => f(v),
+            Err(e) => Err(e),
+        }
+    }
+
+    @no_alloc
+    pub fn unwrap_or_else(take self, f: fn(E) -> T) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => f(e),
+        }
+    }
+
+    @no_alloc
+    pub fn ok(take self) -> Option<T> {
+        match self {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    @no_alloc
+    pub fn err(take self) -> Option<E> {
+        match self {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+}
+
+test "result std combinators" {
+    let good: Result<i32, i32> = Ok(12)
+    let bad: Result<i32, i32> = Err(5)
+    assert good.map(|x| x + 3).ok() == Some(15)
+    assert bad.map(|x| x + 3).ok() == None
+    assert bad.map_err(|e| e * 10).err() == Some(50)
+    assert good.map_err(|e| e * 10).err() == None
+    assert good.and_then(|x| if x > 10 { Ok(x - 2) } else { Err(1) }).ok() == Some(10)
+    assert bad.and_then(|x| Ok(x)).err() == Some(5)
+    assert good.unwrap_or_else(|e| e + 100) == 12
+    assert bad.unwrap_or_else(|e| e + 100) == 105
+}

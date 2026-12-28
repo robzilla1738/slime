@@ -1,0 +1,171 @@
+//! Built-in inherent methods for `String` and `str`.
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn upper_ascii_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+impl str {
+    pub fn strip_prefix(self, prefix: str) -> Option<str> from self {
+        if !self.starts_with(prefix) {
+            return None
+        }
+        Some(self[prefix.len()..self.len()])
+    }
+
+    pub fn strip_suffix(self, suffix: str) -> Option<str> from self {
+        if !self.ends_with(suffix) {
+            return None
+        }
+        Some(self[0usize..self.len() - suffix.len()])
+    }
+
+    pub fn split_whitespace(self) -> Vec<String> {
+        let mut out: Vec<String> = Vec.new()
+        let bytes = self.as_bytes()
+        let n = bytes.len()
+        let mut i = 0usize
+        while i < n {
+            while i < n && is_ascii_ws(bytes[i]) {
+                i += 1usize
+            }
+            let start = i
+            while i < n && !is_ascii_ws(bytes[i]) {
+                i += 1usize
+            }
+            if i > start {
+                out.push(String.from(self[start..i]))
+            }
+        }
+        out
+    }
+
+    pub fn to_lowercase(self) -> String {
+        let bytes = self.as_bytes()
+        let n = bytes.len()
+        let mut out = String.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            let b = bytes[i]
+            if b < 128u8 {
+                let _ = out.push_scalar(lower_ascii_byte(b).to_u32())
+                i += 1usize
+            } else {
+                let mut end = i + 1usize
+                while end < n && (bytes[end] & 0xc0u8) == 0x80u8 {
+                    end += 1usize
+                }
+                out.push_str(self[i..end])
+                i = end
+            }
+        }
+        out
+    }
+
+    pub fn to_uppercase(self) -> String {
+        let bytes = self.as_bytes()
+        let n = bytes.len()
+        let mut out = String.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            let b = bytes[i]
+            if b < 128u8 {
+                let _ = out.push_scalar(upper_ascii_byte(b).to_u32())
+                i += 1usize
+            } else {
+                let mut end = i + 1usize
+                while end < n && (bytes[end] & 0xc0u8) == 0x80u8 {
+                    end += 1usize
+                }
+                out.push_str(self[i..end])
+                i = end
+            }
+        }
+        out
+    }
+
+    pub fn repeat(self, count: usize) -> String {
+        let mut out = String.with_capacity(self.len() * count)
+        let mut i = 0usize
+        while i < count {
+            out.push_str(self)
+            i += 1usize
+        }
+        out
+    }
+}
+
+impl String {
+    pub fn strip_prefix(self, prefix: str) -> Option<str> from self {
+        self.as_str().strip_prefix(prefix)
+    }
+
+    pub fn strip_suffix(self, suffix: str) -> Option<str> from self {
+        self.as_str().strip_suffix(suffix)
+    }
+
+    pub fn split_whitespace(self) -> Vec<String> {
+        self.as_str().split_whitespace()
+    }
+
+    pub fn to_lowercase(self) -> String {
+        self.as_str().to_lowercase()
+    }
+
+    pub fn to_uppercase(self) -> String {
+        self.as_str().to_uppercase()
+    }
+
+    pub fn repeat(self, count: usize) -> String {
+        self.as_str().repeat(count)
+    }
+
+    pub fn push_u64_dec(mut self, val: u64) {
+        if val == 0u64 {
+            let _ = self.push_scalar(48u32)
+            return
+        }
+        let mut buf: [u8; 20] = [0u8; 20]
+        let mut len = 0usize
+        let mut n = val
+        while n > 0u64 {
+            buf[len] = (48u64 + (n % 10u64)).to_u8()
+            n /= 10u64
+            len += 1usize
+        }
+        while len > 0usize {
+            len -= 1usize
+            let _ = self.push_scalar(buf[len].to_u32())
+        }
+    }
+}
+
+test "str and String std methods" {
+    assert "hello world".strip_prefix("hello ") == Some("world")
+    assert "hello world".strip_prefix("bye") == None
+    assert "file.slime".strip_suffix(".slime") == Some("file")
+    assert "file.slime".strip_suffix(".rs") == None
+    let parts = "  one\ttwo\nthree  ".split_whitespace()
+    assert parts.len() == 3usize
+    assert parts[0usize].as_str() == "one"
+    assert parts[1usize].as_str() == "two"
+    assert parts[2usize].as_str() == "three"
+    assert "AbC!".to_lowercase().as_str() == "abc!"
+    assert "aBc!".to_uppercase().as_str() == "ABC!"
+    assert "ha".repeat(3usize).as_str() == "hahaha"
+    let owned = String.from("Slime")
+    assert owned.to_uppercase().as_str() == "SLIME"
+    assert owned.strip_prefix("Sl") == Some("ime")
+    let mut num = String.new()
+    num.push_u64_dec(0u64)
+    num.push_str(":")
+    num.push_u64_dec(1234567890u64)
+    assert num.as_str() == "0:1234567890"
+}

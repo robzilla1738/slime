@@ -310,6 +310,7 @@ pub fn lower_to_mir_in_place_same_bindings(
         })
         && hir.consts.is_empty()
         && hir.capabilities.is_empty()
+        && hir.builtin_inherent_methods.is_empty()
         && !previous.has_linear_types()
         && previous.functions.len() >= fn_index.def_to_func.len();
     if !pure {
@@ -946,6 +947,8 @@ fn mir_registered_name(hir: &HirModule, function: &HirFn) -> String {
         } else {
             format!("{name}_{}", function.name)
         }
+    } else if let Some(sym) = function.builtin_owner {
+        format!("__builtin_{sym:?}_{}", function.name)
     } else {
         function.name.clone()
     }
@@ -955,6 +958,8 @@ fn fn_key_for_mir(hir: &HirModule, function: &HirFn) -> String {
     if let Some(owner) = function.owner.or(function.trait_id) {
         let name = hir.def(owner).map(|def| def.name.as_str()).unwrap_or("?");
         format!("fn:{name}.{}", function.name)
+    } else if let Some(sym) = function.builtin_owner {
+        format!("fn:builtin.{sym:?}.{}", function.name)
     } else {
         format!("fn:{}", function.name)
     }
@@ -2056,8 +2061,8 @@ impl<'a> MirLowerCtx<'a> {
                 let _ = self.register_extern_fn(did);
                 continue;
             }
-            // Skip generic templates, trait signatures, externs, and `@gpu` entry points.
-            if callbacks::is_template(f) || f.body.is_none() || f.attrs.gpu_stage.is_some()
+            // Skip generic templates, trait signatures, externs, lazy `std/` built-in methods, and `@gpu` entry points.
+            if callbacks::is_template(f) || f.builtin_owner.is_some() || f.body.is_none() || f.attrs.gpu_stage.is_some()
                 || self.check.shader_only.contains(&did) {
                 continue;
             }
@@ -3996,6 +4001,7 @@ impl<'a> MirLowerCtx<'a> {
                         Operand::Copy(l_view),
                         Operand::Copy(r_view),
                         &text_type(),
+                        Some(&Ty::Str),
                         *op == BinaryOp::Eq,
                         span,
                     );
@@ -4031,7 +4037,7 @@ impl<'a> MirLowerCtx<'a> {
                             if self.recursive_comparison(&lty, &mut Vec::new()) {
                                 return self.unsupported_value(span, "recursive collection equality needs a comparison function");
                             }
-                            return self.aggregate_eq(bc, l, r, &lty, *op == BinaryOp::Eq, span);
+                            return self.aggregate_eq(bc, l, r, &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
                         }
                         let b = match op {
                             BinaryOp::Eq => BinOp::Eq,
@@ -6890,6 +6896,38 @@ impl<'a> MirLowerCtx<'a> {
         }
         if let Some(value) = self.owned_or_span_method(bc, base, method, args, call_hir_id, span) {
             return value;
+        }
+        // Embedded `std/` inherent methods attached to built-in types (lazily lowered on demand).
+        if let Some(recv_chk) = self.check.expr_types.get(&base.id) {
+            let concrete = slime_check::ty::subst_ty(recv_chk, &self.type_args);
+            if let Some((sym, recv_args)) = slime_check::ty::builtin_method_owner(&concrete) {
+                if let Some(&mid) = self
+                    .hir
+                    .builtin_inherent_methods
+                    .get(&(sym, method.to_owned()))
+                {
+                    if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                        if hfn.body.is_some() {
+                            let mut actual = Vec::with_capacity(args.len() + 1);
+                            actual.push(HirCallArg {
+                                label: None,
+                                mode: ArgMode::Normal,
+                                value: base.clone(),
+                                span: base.span,
+                            });
+                            actual.extend_from_slice(args);
+                            return self.lower_known_call_with_recv(
+                                bc,
+                                &hfn,
+                                &actual,
+                                call_hir_id,
+                                Some(&recv_args),
+                                span,
+                            );
+                        }
+                    }
+                }
+            }
         }
         if let Some(value) = self.text_method(bc, base, method, args, call_hir_id, span) {
             return value;

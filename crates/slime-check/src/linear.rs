@@ -1419,6 +1419,23 @@ impl<'a> LinearChecker<'a> {
                 }
             }
         }
+        if let Some((sym, _)) = crate::ty::builtin_method_owner(base_ty) {
+            if let Some(mid) = self
+                .hir
+                .builtin_inherent_methods
+                .get(&(sym, method.to_owned()))
+            {
+                if let Some(sig) = self.fn_sigs.get(mid) {
+                    let recv = sig
+                        .params
+                        .first()
+                        .map(|(_, m, _, _, _)| *m)
+                        .unwrap_or(ParamMode::Read);
+                    let rest = sig.params.iter().skip(1).map(|(_, m, _, _, _)| *m).collect();
+                    return (recv, ParamModes::List(rest));
+                }
+            }
+        }
         if let Ty::BuiltinHandle(hk) = base_ty {
             if hk.is_consuming_method(method) {
                 return (ParamMode::Take, ParamModes::List(Vec::new()));

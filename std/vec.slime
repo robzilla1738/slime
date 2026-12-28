@@ -1,0 +1,83 @@
+//! Built-in inherent methods for `Vec<T>`.
+
+impl<T> Vec<T> {
+    pub fn reverse(mut self) {
+        let mut lo = 0usize
+        let n = self.len()
+        if n <= 1usize {
+            return
+        }
+        let mut hi = n - 1usize
+        while lo < hi {
+            self.swap(lo, hi)
+            lo += 1usize
+            hi -= 1usize
+        }
+    }
+
+    pub fn truncate(mut self, new_len: usize) {
+        while self.len() > new_len {
+            let _ = self.pop()
+        }
+    }
+
+    pub fn insert(mut self, index: usize, value: T) {
+        let n = self.len()
+        assert index <= n
+        self.push(value)
+        let mut i = n
+        while i > index {
+            self.swap(i, i - 1usize)
+            i -= 1usize
+        }
+    }
+
+    pub fn extend(mut self, take other: Vec<T>) {
+        let mut src = other
+        src.reverse()
+        self.reserve(src.len())
+        while let Some(v) = src.pop() {
+            self.push(v)
+        }
+    }
+
+    pub fn drain(mut self, start: usize, end: usize) -> Vec<T> {
+        let n = self.len()
+        assert start <= end && end <= n
+        let count = end - start
+        let mut out: Vec<T> = Vec.with_capacity(count)
+        let mut i = 0usize
+        while i < count {
+            if let Some(v) = self.remove(start) {
+                out.push(v)
+            }
+            i += 1usize
+        }
+        out
+    }
+}
+
+test "vec std mutating methods" {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    v.push(3)
+    v.insert(1usize, 2)
+    assert v.len() == 3usize
+    assert v[0usize] == 1 && v[1usize] == 2 && v[2usize] == 3
+
+    let mut extra: Vec<i32> = Vec.new()
+    extra.push(4)
+    extra.push(5)
+    v.extend(take extra)
+    assert v.len() == 5usize && v[4usize] == 5
+
+    v.reverse()
+    assert v[0usize] == 5 && v[4usize] == 1
+
+    let mid = v.drain(1usize, 3usize)
+    assert mid.len() == 2usize && mid[0usize] == 4 && mid[1usize] == 3
+    assert v.len() == 3usize && v[0usize] == 5 && v[1usize] == 2 && v[2usize] == 1
+
+    v.truncate(2usize)
+    assert v.len() == 2usize && v[0usize] == 5 && v[1usize] == 2
+}

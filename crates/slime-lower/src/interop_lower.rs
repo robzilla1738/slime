@@ -95,7 +95,11 @@ fn lower_abi(
         let Some(f) = hir.fns.get(&fid) else {
             continue;
         };
-        if f.attrs.gpu_stage.is_some() || f.owner.is_some() || f.trait_id.is_some() {
+        if f.attrs.gpu_stage.is_some()
+            || f.owner.is_some()
+            || f.builtin_owner.is_some()
+            || f.trait_id.is_some()
+        {
             continue;
         }
         let selected = match scope {

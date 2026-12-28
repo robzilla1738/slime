@@ -24,8 +24,8 @@ pub use hir::{
 };
 pub use ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 pub use lower::{
-    lower_module, lower_module_for_target, lower_scoped_module, relower_module, PointerWidth,
-    RelowerFallback, RelowerSummary,
+    lower_module, lower_module_for_target, lower_scoped_module, lower_std_module,
+    lower_std_module_for_target, relower_module, PointerWidth, RelowerFallback, RelowerSummary,
 };
 
 pub use scopes::ModuleScopes;
