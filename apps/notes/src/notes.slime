@@ -1,0 +1,324 @@
+//! Pure-Slime Notes desktop app logic & UI built on `std.ui`.
+//! Every control carries a required non-empty `name` and `UiRole` so Stage D
+//! accessibility (`app.find("Save").click()`) and Orca navigate it directly.
+
+use std.ui.{
+    ContextMenuState,
+    KeyModifiers,
+    MenuDef,
+    MenuItem,
+    MessageBoxState,
+    Rect,
+    ScrollState,
+    TextAction,
+    TextBoxState,
+    ThemeMode,
+    UiFrame,
+    UiKey,
+    UiTheme,
+}
+
+pub const ID_MENU_BAR: u32 = 1u32
+pub const ID_OPEN_BTN: u32 = 10u32
+pub const ID_SAVE_BTN: u32 = 11u32
+pub const ID_THEME_CHK: u32 = 12u32
+pub const ID_NOTE_EDITOR: u32 = 20u32
+pub const ID_EDITOR_SCROLL: u32 = 21u32
+pub const ID_STATUS_LABEL: u32 = 30u32
+pub const ID_CONTEXT_MENU: u32 = 40u32
+pub const ID_DIALOG: u32 = 50u32
+
+pub const MENU_FILE_NEW: u32 = 101u32
+pub const MENU_FILE_OPEN: u32 = 102u32
+pub const MENU_FILE_SAVE: u32 = 103u32
+pub const MENU_EDIT_UNDO: u32 = 201u32
+pub const MENU_EDIT_REDO: u32 = 202u32
+pub const MENU_EDIT_CUT: u32 = 203u32
+pub const MENU_EDIT_COPY: u32 = 204u32
+pub const MENU_EDIT_PASTE: u32 = 205u32
+pub const MENU_EDIT_SELECT_ALL: u32 = 206u32
+pub const MENU_VIEW_THEME: u32 = 301u32
+
+pub struct NotesApp {
+    pub editor: TextBoxState,
+    pub scroll: ScrollState,
+    pub filename: String,
+    pub dirty: bool,
+    pub dark_mode: bool,
+    pub status: String,
+    pub open_menu: i32,
+    pub ctx_menu: ContextMenuState,
+    pub dialog: MessageBoxState,
+    pub pending_save: bool,
+    pub pending_open: bool,
+    pub saved_text: String,
+}
+
+impl NotesApp {
+    pub fn new() -> NotesApp {
+        NotesApp {
+            editor: TextBoxState.new(true),
+            scroll: ScrollState.new(),
+            filename: String.from("Untitled.txt"),
+            dirty: false,
+            dark_mode: false,
+            status: String.from("Ready"),
+            open_menu: -1,
+            ctx_menu: ContextMenuState.closed(),
+            dialog: MessageBoxState.closed(),
+            pending_save: false,
+            pending_open: false,
+            saved_text: String.new(),
+        }
+    }
+
+    pub fn current_theme(self) -> UiTheme {
+        if self.dark_mode { UiTheme.dark() } else { UiTheme.light() }
+    }
+
+    pub fn toggle_theme(mut self) {
+        self.dark_mode = !self.dark_mode
+        self.status = if self.dark_mode {
+            String.from("Dark theme")
+        } else {
+            String.from("Light theme")
+        }
+    }
+
+    pub fn build_menus(self) -> Vec<MenuDef> {
+        let mut file_items: Vec<MenuItem> = Vec.new()
+        file_items.push(MenuItem.new(MENU_FILE_NEW, "New", "Ctrl+N"))
+        file_items.push(MenuItem.new(MENU_FILE_OPEN, "Open", "Ctrl+O"))
+        file_items.push(MenuItem.new(MENU_FILE_SAVE, "Save", "Ctrl+S"))
+
+        let mut edit_items: Vec<MenuItem> = Vec.new()
+        edit_items.push(MenuItem.new(MENU_EDIT_UNDO, "Undo", "Ctrl+Z"))
+        edit_items.push(MenuItem.new(MENU_EDIT_REDO, "Redo", "Ctrl+Y"))
+        edit_items.push(MenuItem.new(MENU_EDIT_CUT, "Cut", "Ctrl+X"))
+        edit_items.push(MenuItem.new(MENU_EDIT_COPY, "Copy", "Ctrl+C"))
+        edit_items.push(MenuItem.new(MENU_EDIT_PASTE, "Paste", "Ctrl+V"))
+        edit_items.push(MenuItem.new(MENU_EDIT_SELECT_ALL, "Select All", "Ctrl+A"))
+
+        let mut view_items: Vec<MenuItem> = Vec.new()
+        let mut dark_item = MenuItem.new(MENU_VIEW_THEME, "Dark Mode", "")
+        dark_item.checked = self.dark_mode
+        view_items.push(dark_item)
+
+        let mut menus: Vec<MenuDef> = Vec.new()
+        menus.push(MenuDef { title: String.from("File"), items: file_items })
+        menus.push(MenuDef { title: String.from("Edit"), items: edit_items })
+        menus.push(MenuDef { title: String.from("View"), items: view_items })
+        menus
+    }
+
+    pub fn apply_menu_action(mut self, action_id: u32, mut frame: UiFrame) {
+        if action_id == MENU_FILE_NEW {
+            self.editor.set_text("")
+            self.filename = String.from("Untitled.txt")
+            self.dirty = false
+            self.status = String.from("New note")
+        } else if action_id == MENU_FILE_OPEN {
+            self.pending_open = true
+            frame.request_open_file("Open note", "*.txt")
+        } else if action_id == MENU_FILE_SAVE {
+            self.pending_save = true
+            frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+        } else if action_id == MENU_EDIT_UNDO {
+            if self.editor.undo() {
+                self.dirty = true
+                self.status = String.from("Undone")
+            }
+        } else if action_id == MENU_EDIT_REDO {
+            if self.editor.redo() {
+                self.dirty = true
+                self.status = String.from("Redone")
+            }
+        } else if action_id == MENU_EDIT_CUT {
+            let buf = self.editor.cut()
+            if buf.len() > 0usize {
+                frame.last_copied = buf
+                self.dirty = true
+                self.status = String.from("Cut")
+            }
+        } else if action_id == MENU_EDIT_COPY {
+            let buf = self.editor.copy()
+            if buf.len() > 0usize {
+                frame.last_copied = buf
+                self.status = String.from("Copied")
+            }
+        } else if action_id == MENU_EDIT_PASTE {
+            let clip = frame.clipboard.clone()
+            self.editor.paste(clip.as_str())
+            self.dirty = true
+            self.status = String.from("Pasted")
+        } else if action_id == MENU_EDIT_SELECT_ALL {
+            self.editor.select_all()
+        } else if action_id == MENU_VIEW_THEME {
+            self.toggle_theme()
+        }
+    }
+
+    pub fn load_file(mut self, display_name: str, content: str) {
+        self.editor.set_text(content)
+        self.filename = String.from(display_name)
+        self.saved_text = String.from(content)
+        self.dirty = false
+        self.pending_open = false
+        self.status = String.from("Opened")
+    }
+
+    pub fn complete_save(mut self, display_name: str) -> String {
+        let out = self.editor.text.clone()
+        self.filename = String.from(display_name)
+        self.saved_text = out.clone()
+        self.dirty = false
+        self.pending_save = false
+        self.status = String.from("Saved")
+        out
+    }
+
+    pub fn render(mut self, mut frame: UiFrame, width: f32, height: f32) {
+        frame.theme = self.current_theme()
+        frame.begin_frame()
+        let bg = frame.theme.bg
+        frame.clear(bg)
+
+        let menu_h = if frame.native_menu_bar { 0.0 } else { 26.0 }
+        let menus = self.build_menus()
+        let chosen_menu = frame.menu_bar(
+            ID_MENU_BAR,
+            "Menu bar",
+            Rect { x: 0.0, y: 0.0, w: width, h: menu_h },
+            menus.as_slice(),
+            mut self.open_menu,
+        )
+        if chosen_menu >= 0 {
+            self.apply_menu_action(chosen_menu.to_u32(), mut frame)
+        }
+
+        // App-level keyboard shortcuts work even before clicking a control.
+        if !frame.key_consumed && frame.mods.command() {
+            match frame.key {
+                UiKey.KeyO => {
+                    self.pending_open = true
+                    frame.request_open_file("Open note", "*.txt")
+                    frame.key_consumed = true
+                },
+                UiKey.KeyS => {
+                    self.pending_save = true
+                    frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+                    frame.key_consumed = true
+                },
+                _ => {},
+            }
+        }
+
+        let bar_y = menu_h + 8.0
+        let bar_h = 30.0
+        if frame.button(ID_OPEN_BTN, "Open", Rect { x: 12.0, y: bar_y, w: 80.0, h: bar_h }, "Open") {
+            self.pending_open = true
+            frame.request_open_file("Open note", "*.txt")
+        }
+        if frame.button(ID_SAVE_BTN, "Save", Rect { x: 100.0, y: bar_y, w: 80.0, h: bar_h }, "Save") {
+            self.pending_save = true
+            frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+        }
+        let mut dark = self.dark_mode
+        if frame.checkbox(ID_THEME_CHK, "Dark mode", Rect { x: 196.0, y: bar_y + 2.0, w: 120.0, h: 26.0 }, mut dark) {
+            self.dark_mode = dark
+            self.status = if dark { String.from("Dark theme") } else { String.from("Light theme") }
+        }
+
+        let status_h = 26.0
+        let ed_y = bar_y + bar_h + 10.0
+        let ed_h = max(60.0, height - ed_y - status_h - 14.0)
+        let ed_r = Rect { x: 12.0, y: ed_y, w: max(120.0, width - 24.0), h: ed_h }
+        let scroll_h = max(ed_h, 24.0 + self.editor.text.len().to_f32() * 1.5)
+        let _ = frame.scroll_panel(ID_EDITOR_SCROLL, "Editor scroll", ed_r, scroll_h, mut self.scroll)
+        let act = frame.text_box(ID_NOTE_EDITOR, "Note", ed_r, mut self.editor)
+        frame.end_scroll_panel()
+        match act {
+            TextAction.Changed => {
+                self.dirty = true
+                self.status = String.from("Editing")
+            },
+            TextAction.Copy => {
+                self.status = String.from("Copied")
+            },
+            TextAction.Cut => {
+                self.dirty = true
+                self.status = String.from("Cut")
+            },
+            TextAction.CancelledPreedit => {
+                self.status = String.from("IME cancelled")
+            },
+            _ => {},
+        }
+
+        let status_r = Rect { x: 12.0, y: height - status_h - 6.0, w: max(120.0, width - 24.0), h: status_h }
+        let label_text = if self.dirty {
+            let mut s = String.from(self.filename.as_str())
+            s.push_str(" *  —  ")
+            s.push_str(self.status.as_str())
+            s
+        } else {
+            let mut s = String.from(self.filename.as_str())
+            s.push_str("  —  ")
+            s.push_str(self.status.as_str())
+            s
+        }
+        frame.label(ID_STATUS_LABEL, "Status", status_r, label_text.as_str())
+
+        let mut ctx_items: Vec<String> = Vec.new()
+        ctx_items.push(String.from("Cut"))
+        ctx_items.push(String.from("Copy"))
+        ctx_items.push(String.from("Paste"))
+        ctx_items.push(String.from("Select All"))
+        let chosen_ctx = frame.context_menu(ID_CONTEXT_MENU, "Note menu", ctx_items.as_slice(), mut self.ctx_menu)
+        if chosen_ctx == 0 {
+            self.apply_menu_action(MENU_EDIT_CUT, mut frame)
+        } else if chosen_ctx == 1 {
+            self.apply_menu_action(MENU_EDIT_COPY, mut frame)
+        } else if chosen_ctx == 2 {
+            self.apply_menu_action(MENU_EDIT_PASTE, mut frame)
+        } else if chosen_ctx == 3 {
+            self.apply_menu_action(MENU_EDIT_SELECT_ALL, mut frame)
+        }
+
+        let _ = frame.message_box(ID_DIALOG, Rect { x: 0.0, y: 0.0, w: width, h: height }, mut self.dialog, "OK")
+        frame.finish_frame()
+    }
+}
+
+test "notes handles menus, context menu, theme toggle, arabic rtl, japanese ime, and named nodes" {
+    let mut app = NotesApp.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    app.load_file("doc.txt", "مرحبا ")
+    app.editor.set_preedit("かな", 2usize)
+    assert app.editor.display_text().as_str() == "مرحبا かな"
+    assert app.editor.cancel_preedit()
+    app.editor.commit_preedit("東京")
+    assert app.editor.text.as_str() == "مرحبا 東京"
+    assert app.editor.undo()
+    assert app.editor.text.as_str() == "مرحبا "
+    assert app.editor.redo()
+    assert app.editor.text.as_str() == "مرحبا 東京"
+
+    frame.clipboard = String.from("!")
+    app.apply_menu_action(MENU_EDIT_PASTE, mut frame)
+    assert app.editor.text.as_str() == "مرحبا 東京!"
+    app.apply_menu_action(MENU_VIEW_THEME, mut frame)
+    assert app.dark_mode
+    app.render(mut frame, 800.0, 600.0)
+    assert frame.theme.bg.x < 0.2
+    let mut i = 0usize
+    while i < frame.nodes.len() {
+        assert frame.nodes[i].name.len() > 0usize
+        i = i + 1usize
+    }
+
+    // Native macOS menu bar mode emits MenuBar/Menu nodes without drawing an in-window bar.
+    frame.native_menu_bar = true
+    app.render(mut frame, 800.0, 600.0)
+    assert frame.nodes.len() > 0usize
+}

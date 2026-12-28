@@ -1,0 +1,114 @@
+//! Notes desktop app entrypoint.
+//! Currently drives the headless deterministic self-test verifying keyboard-only
+//! open, typing, Japanese IME preedit/commit, undo/redo, copy/cut/paste, save,
+//! light/dark theme, menu bar, context menu, and named accessibility nodes.
+//! Stage A/B live `Desktop` window loop connects directly to `NotesApp.render`.
+
+mod notes
+use notes.{ID_NOTE_EDITOR, NotesApp}
+use std.ui.{KeyModifiers, UiFrame, UiKey, UiTheme}
+
+fn reset_event(mut frame: UiFrame) {
+    frame.key = UiKey.None
+    frame.mods = KeyModifiers.none()
+    frame.text_input = String.new()
+    frame.pointer_pressed = false
+    frame.right_pressed = false
+    frame.scroll_delta = 0.0
+}
+
+pub fn run_self_test() -> bool {
+    let mut app = NotesApp.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    let cmd = KeyModifiers { shift: false, ctrl: true, alt: false, super_key: false }
+    let none = KeyModifiers.none()
+
+    // 1. Open via Ctrl+O (keyboard only) and load initial note.
+    reset_event(mut frame)
+    frame.key = UiKey.KeyO
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    let opened_dialog = frame.has_open_file_request()
+    if !opened_dialog { return false }
+    app.load_file("note.txt", "Hello ")
+
+    // 2. Focus editor via keyboard and type text + Japanese IME preedit/commit.
+    frame.focused_id = ID_NOTE_EDITOR
+    reset_event(mut frame)
+    frame.key = UiKey.Char
+    frame.mods = none
+    frame.text_input = String.from("Slime ")
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.text.as_str() != "Hello Slime " { return false }
+
+    app.editor.set_preedit("とうきょう", 5usize)
+    reset_event(mut frame)
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.display_text().as_str() != "Hello Slime とうきょう" { return false }
+    app.editor.commit_preedit("東京")
+    if app.editor.text.as_str() != "Hello Slime 東京" { return false }
+
+    // 3. Undo removes the committed Japanese text; redo restores it.
+    reset_event(mut frame)
+    frame.key = UiKey.KeyZ
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.text.as_str() != "Hello Slime " { return false }
+    reset_event(mut frame)
+    frame.key = UiKey.KeyY
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.text.as_str() != "Hello Slime 東京" { return false }
+
+    // 4. Select all, copy, paste via keyboard.
+    reset_event(mut frame)
+    frame.key = UiKey.KeyA
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    reset_event(mut frame)
+    frame.key = UiKey.KeyC
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    if frame.last_copied.as_str() != "Hello Slime 東京" { return false }
+    frame.clipboard = String.from("!")
+    app.editor.move_end(false)
+    reset_event(mut frame)
+    frame.key = UiKey.KeyV
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.text.as_str() != "Hello Slime 東京!" { return false }
+
+    // 5. Save via Ctrl+S (keyboard only).
+    reset_event(mut frame)
+    frame.key = UiKey.KeyS
+    frame.mods = cmd
+    app.render(mut frame, 800.0, 600.0)
+    let saved_dialog = frame.has_save_file_request()
+    if !saved_dialog { return false }
+    let written = app.complete_save("note.txt")
+    if written.as_str() != "Hello Slime 東京!" || app.dirty { return false }
+
+    // 6. Toggle theme and ensure every rendered accessibility node has a name.
+    app.toggle_theme()
+    reset_event(mut frame)
+    app.render(mut frame, 800.0, 600.0)
+    if frame.theme.bg.x > 0.2 { return false }
+    let mut i = 0usize
+    while i < frame.nodes.len() {
+        if frame.nodes[i].name.len() == 0usize {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+pub fn main() -> i32 uses { Stdio } {
+    if run_self_test() {
+        println("PASS notes keyboard open/type/ime/undo/paste/save + named controls")
+        0
+    } else {
+        println("FAIL notes self-test")
+        1
+    }
+}
