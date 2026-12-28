@@ -209,6 +209,27 @@ def assert_shop_v007_rewind_match(previous_report, current_report):
     assert curr_copy == prev_copy, (curr_copy, prev_copy)
 
 
+def assert_w5_v008_reverse_rewind_match(previous_report, current_report, *, has_deltas=True):
+    """Compare 0.0.7 vs 0.0.8 rewind on a 0.0.8 W5 tape.
+
+    On Linux (`has_deltas=True`), 0.0.8 emits SLMP v2 row-delta snapshots
+    (`delta_version: 1`) which the released 0.0.7 reader predates, yielding
+    `"db_state": {}` while agreeing on request/outcome/header fields. Pin that
+    exact difference and require exact equality everywhere else. On full-snapshot
+    (`has_deltas=False`) tapes, require exact equality across the entire report.
+    """
+    prev_copy = copy.deepcopy(previous_report)
+    curr_copy = copy.deepcopy(current_report)
+    assert curr_copy["confidence_scope"]["compiler_version"] == "0.0.8"
+    assert curr_copy["db_state"]["ledger"][0]["cols"]["total"] == 18
+    assert {row["pk"]: row["cols"]["cents"] for row in curr_copy["db_state"]["orders"]} == {"7": 8, "11": 12}
+    assert {row["pk"] for row in curr_copy["db_state"]["requests"]} == {"A", "B"}
+    if has_deltas:
+        assert prev_copy["db_state"] == {}, prev_copy["db_state"]
+        prev_copy["db_state"] = curr_copy["db_state"]
+    assert curr_copy == prev_copy, (curr_copy, prev_copy)
+
+
 def compare_rewind(previous, current, tape, *args, compare=None):
     def rewind(cli):
         result = run(cli, "rewind", tape, *args, "--json")
@@ -263,7 +284,11 @@ def verify_services(previous, current, work):
 
     faulty = w5.build(current, work, True)
     tape = w5.capture(faulty, work, True)
-    report = compare_rewind(previous, current, tape, "--request", "A_retry", "--at", "commit")
+    has_deltas = b'"delta_version":1' in tape.read_bytes()
+    report = compare_rewind(
+        previous, current, tape, "--request", "A_retry", "--at", "commit",
+        compare=lambda p, c: assert_w5_v008_reverse_rewind_match(p, c, has_deltas=has_deltas),
+    )
     assert report["confidence_scope"]["compiler_version"] == "0.0.8"
     assert report["db_state"]["ledger"][0]["cols"]["total"] == 18
     assert {row["pk"]: row["cols"]["cents"] for row in report["db_state"]["orders"]} == {"7": 8, "11": 12}

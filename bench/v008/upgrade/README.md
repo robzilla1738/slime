@@ -65,9 +65,12 @@ a version-printing script. They provide no compiler compatibility result.
   toolchain omits the static HTTP library and its original build directory
   is unavailable. The fixture came from the preserved native recorder.
 - **SLMRUN02 W5** tests the reverse direction. The installed 0.0.8 compiler
-  builds a real W5 service with a planted one-cent error per order. The
-  0.0.7 reader must agree with 0.0.8 on a ledger of 18 and two wrong rows
-  worth 8 and 12. This check makes no claim about a 0.0.7 W5 writer.
+  builds a real W5 service with a planted one-cent error per order. On Linux,
+  `0.0.8` emits `SLMP v2` row-delta snapshots (`delta_version: 1`), which
+  predate `0.0.7`: the `0.0.7` reader must still agree on every header,
+  request, scope and outcome field while returning `"db_state": {}`, and
+  `0.0.8` must reconstruct the ledger of 18, two wrong orders worth 8 and 12,
+  and receipts `A` and `B`. This check makes no claim about a 0.0.7 W5 writer.
 
 For both services the installed 0.0.8 CLI builds candidates, proves them
 against the recording, retains a case and tests it offline over loopback and
