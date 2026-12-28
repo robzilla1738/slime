@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 pub mod app_adapter;
+pub mod cgu;
 mod debug;
 pub mod driver;
 pub mod emit;

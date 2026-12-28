@@ -178,14 +178,7 @@ test "chosen fourth" { assert false }
 #[cfg(unix)]
 #[test]
 fn native_split_cache_and_profiles() {
-    if Command::new("llvm-split")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
-    let src = "fn square(n: i32) -> i32 { n * n }\npub fn main() -> i32 { square(7) }";
+    let src = "fn f0(n: i32) -> i32 { n * n }\nfn f1(n: i32) -> i32 { n + 1 }\nfn f2(n: i32) -> i32 { n + 2 }\nfn f3(n: i32) -> i32 { n + 3 }\nfn f4(n: i32) -> i32 { n + 4 }\nfn f5(n: i32) -> i32 { n + 5 }\npub fn main() -> i32 { f0(7) + f1(0) + f2(0) + f3(0) + f4(0) + f5(0) - 15 }";
     let f = Fixture::new(src);
     let build = |args: &[&str], expected: &str| {
         let out = f
@@ -207,6 +200,13 @@ fn native_split_cache_and_profiles() {
         dev.contains("\"optimization\":\"-O0\"") && dev.contains("\"reused_units\":0"),
         "{dev}"
     );
+    let dev_units: usize = dev
+        .split("\"codegen_units\":")
+        .nth(1)
+        .and_then(|s| s.split([',', '}']).next())
+        .and_then(|s| s.parse().ok())
+        .expect("codegen_units");
+    assert!(dev_units >= 2, "{dev}");
     if [
         "CPATH",
         "C_INCLUDE_PATH",
@@ -216,15 +216,23 @@ fn native_split_cache_and_profiles() {
     .iter()
     .all(|k| std::env::var_os(k).is_none())
     {
-        assert!(build(&["--dev"], "49").contains("\"reused_units\":3"));
-        let cache = fs::read_dir(f.0.join("cache/llvm-units-v1"))
+        let warm = build(&["--dev"], "49");
+        assert!(
+            warm.contains(&format!("\"reused_units\":{dev_units}")),
+            "{warm}"
+        );
+        let cache = fs::read_dir(f.0.join("cache/llvm-units-v2"))
             .expect("cache")
             .next()
             .expect("one slot")
             .expect("slot")
             .path();
         fs::write(cache.join("unit0"), [0; 256]).expect("corrupt cache");
-        assert!(build(&["--dev"], "49").contains("\"reused_units\":2"));
+        let repaired = build(&["--dev"], "49");
+        assert!(
+            repaired.contains(&format!("\"reused_units\":{}", dev_units - 1)),
+            "{repaired}"
+        );
     }
     let release = build(&["--release", "--opt", "speed"], "49");
     assert!(
@@ -233,10 +241,80 @@ fn native_split_cache_and_profiles() {
     );
     fs::write(
         f.0.join("case.slime"),
-        src.replace("square(7)", "square(8)"),
+        src.replace("f0(7)", "f0(8)"),
     )
     .expect("edit");
-    assert!(!build(&["--release"], "64").contains("\"reused_units\":3"));
+    assert!(!build(&["--release"], "64").contains(&format!("\"reused_units\":{dev_units}")));
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_package_edit_reuses_unchanged_package_units() {
+    let f = Fixture::new("pub fn main() -> i32 { 0 }\n");
+    let cache_dir = f.0.join("cache");
+    let mut deps = String::new();
+    let mut uses = String::new();
+    let mut body = String::from("pub fn main() -> i32 {\n    let mut s: i64 = 0\n");
+    for m in 0..4 {
+        let pkg = f.0.join(format!("m{m}"));
+        fs::create_dir_all(pkg.join("src")).expect("pkg dir");
+        fs::write(
+            pkg.join("slime.toml"),
+            format!("[package]\nname = \"m{m}\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n"),
+        )
+        .expect("manifest");
+        fs::write(
+            pkg.join("src/lib.slime"),
+            format!("pub fn calc_{m}(x: i64) -> i64 {{ x + {} }}\n", m + 1),
+        )
+        .expect("lib");
+        deps.push_str(&format!("m{m} = {{ path = \"../m{m}\" }}\n"));
+        uses.push_str(&format!("use m{m}.{{calc_{m}}}\n"));
+        body.push_str(&format!("    s = s + calc_{m}(s)\n"));
+    }
+    body.push_str("    println(\"{s}\")\n    0\n}\n");
+    let app = f.0.join("app");
+    fs::create_dir_all(app.join("src")).expect("app dir");
+    fs::write(
+        app.join("slime.toml"),
+        format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[dependencies]\n{deps}"),
+    )
+    .expect("app manifest");
+    fs::write(app.join("src/main.slime"), format!("{uses}{body}")).expect("main");
+
+    let run_build = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .env("SLIME_CACHE_DIR", &cache_dir)
+            .args(["build", app.to_str().expect("utf8"), "--target", "native", "--codegen-units", "4", "--json", "--out"])
+            .arg(f.0.join("out"))
+            .args(args)
+            .output()
+            .expect("build");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("stdout")
+    };
+    let cold = run_build(&["--dev"]);
+    assert!(cold.contains("\"codegen_units\":4") && cold.contains("\"reused_units\":0"), "{cold}");
+
+    // Changing one package leaves the other three package CGUs byte-identical and reused.
+    fs::write(
+        f.0.join("m0/src/lib.slime"),
+        "pub fn calc_0(x: i64) -> i64 { x + 10 }\n",
+    )
+    .expect("edit m0");
+    let inc = run_build(&["--dev"]);
+    if ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(inc.contains("\"codegen_units\":4") && inc.contains("\"reused_units\":3"), "{inc}");
+        // Changing flags (--release vs --dev) must miss all cached dev units.
+        let rel = run_build(&["--release"]);
+        assert!(rel.contains("\"reused_units\":0"), "{rel}");
+    }
+    let exe = Command::new(f.0.join("out/app")).output().expect("run");
+    assert!(exe.status.success());
+    assert_eq!(String::from_utf8_lossy(&exe.stdout).trim(), "98\n0");
 }
 
 #[test]

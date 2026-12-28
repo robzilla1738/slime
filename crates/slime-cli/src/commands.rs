@@ -62,7 +62,7 @@ pub struct BuildRequest<'a> {
     /// Opt-in fault-injection barrier linking for `--target native` (`0 B` linked when omitted).
     pub fault_inject: bool,
     pub opt: Option<OptLevel>,
-    pub codegen_units: usize,
+    pub codegen_units: Option<usize>,
     pub target_cpu: slime_llvm::TargetCpu,
     pub simd128: Option<bool>,
     pub host_allocator: bool,
@@ -2465,7 +2465,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
     // Keep MIR unused warnings quiet for mut.
     let _ = &mut mir;
 
-    let units = (req.codegen_units > 1).then(|| crate::native_reuse::Units::new(&req, &mir));
+    let default_triple = CodegenOptions::default().native_triple;
+    let units = (req.target == BuildTarget::Native && !req.lib && !req.window && req.codegen_units != Some(1))
+        .then(|| crate::native_reuse::Units::new(&req, &mir, default_triple.contains("windows")));
     let mut reuse_slot = None;
     let mut reused = false;
     let mut reused_ir = None;
@@ -3190,8 +3192,8 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
     }
     let reuse = if reused { "hit" } else if reuse_slot.is_some() { "miss" } else { "bypass" };
     if req.json {
-        let reuse_json = if let Some(units) = &units {
-            format!(r#","codegen_units":{},"reused_units":{}"#, req.codegen_units, units.hits())
+        let reuse_json = if let Some(units) = units.as_ref().filter(|u| u.effective_count() > 1 || req.codegen_units.is_some()) {
+            format!(r#","codegen_units":{},"reused_units":{}"#, units.effective_count(), units.hits())
         } else if req.reuse && is_web {
             format!(r#","wasm_reuse":"{}""#, wasm_backend.status)
         } else if req.reuse {
@@ -3239,8 +3241,8 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             size_rep.raw_bytes
         );
     } else {
-        if let Some(units) = &units {
-            println!("{} LLVM units ({} reused)", req.codegen_units, units.hits());
+        if let Some(units) = units.as_ref().filter(|u| u.effective_count() > 1 || req.codegen_units.is_some()) {
+            println!("{} LLVM units ({} reused)", units.effective_count(), units.hits());
         } else if req.reuse && is_web {
             println!("Wasm backend reuse: {}", wasm_backend.status);
         } else if req.reuse { println!("Native library reuse: {reuse}"); }

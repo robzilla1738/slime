@@ -468,7 +468,11 @@ pub fn compile_native_with_units(
         let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
             let _ = fs::remove_dir_all(&tmp);
         })?;
-        cmd.args(["-x", "none"]).args(objects);
+        if objects.is_empty() {
+            cmd.args(["-x", "ir"]).arg(&ll_path);
+        } else {
+            cmd.args(["-x", "none"]).args(objects);
+        }
     } else {
         cmd.args(["-x", "ir"]).arg(&ll_path);
     }

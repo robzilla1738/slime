@@ -1,0 +1,29 @@
+{
+  "compiler_bytes": 40722312,
+  "targets": {
+    "dispatch": {
+      "binary_bytes": 394776,
+      "cache_bytes": 65760,
+      "check_ms": 15.34,
+      "release_build_ms": 1513.47
+    },
+    "hello": {
+      "binary_bytes": 14568,
+      "cache_bytes": 0,
+      "check_ms": 3.58,
+      "release_build_ms": 138.39
+    },
+    "order_service": {
+      "binary_bytes": 792432,
+      "cache_bytes": 502008,
+      "check_ms": 178.07,
+      "release_build_ms": 12157.56
+    },
+    "shop": {
+      "binary_bytes": 411168,
+      "cache_bytes": 98280,
+      "check_ms": 21.01,
+      "release_build_ms": 1620.08
+    }
+  }
+}

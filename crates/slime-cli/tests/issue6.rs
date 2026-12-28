@@ -194,11 +194,11 @@ fn stale_lockfile_warns_in_check_logs_in_build_and_clarifies_path_e0221() {
 
 #[cfg(unix)]
 #[test]
-fn codegen_units_auto_falls_back_and_explicit_errors_without_llvm_split() {
+fn codegen_units_auto_and_explicit_work_without_llvm_split() {
     use std::os::unix::fs::symlink;
 
     let tmp = TempDir::new("cgu");
-    let src = tmp.write("one.slime", "pub fn main() -> i32 { 5 }\n");
+    let src = tmp.write("one.slime", "fn helper(x: i32) -> i32 { x + 5 }\npub fn main() -> i32 { helper(0) }\n");
     let bin_dir = tmp.0.join("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
     for tool in ["clang", "ar", "strip", "ld"] {
@@ -220,60 +220,38 @@ fn codegen_units_auto_falls_back_and_explicit_errors_without_llvm_split() {
     }
     let out_dir = tmp.0.join("out");
 
-    // Explicit N > 1 fails with clear platform hint before emitting output.
-    let explicit = slime()
-        .env("PATH", &bin_dir)
-        .args([
-            "build",
-            src.to_str().expect("utf8"),
-            "--target",
-            "native",
-            "--codegen-units",
-            "4",
-            "--out",
-            out_dir.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("explicit cgu");
-    assert!(!explicit.status.success(), "{explicit:?}");
-    let exp_err = String::from_utf8_lossy(&explicit.stderr);
-    let expected_hint = if cfg!(target_os = "macos") { "brew install llvm" } else { "apt install llvm" };
-    assert!(
-        exp_err.contains("llvm-split") && exp_err.contains(expected_hint),
-        "expected install hint, got: {exp_err}"
-    );
-
-    // `auto` warns on stderr and falls back cleanly to 1 codegen unit.
-    let auto = slime()
-        .env("PATH", &bin_dir)
-        .args([
-            "build",
-            src.to_str().expect("utf8"),
-            "--target",
-            "native",
-            "--dev",
-            "--codegen-units",
-            "auto",
-            "--json",
-            "--out",
-            out_dir.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("auto cgu");
-    assert!(auto.status.success(), "{auto:?}");
-    let auto_err = String::from_utf8_lossy(&auto.stderr);
-    let auto_out = String::from_utf8(auto.stdout).expect("utf8 stdout");
-    let parsed = parse_json(&auto_out).expect("valid json");
-    if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
+    // Both explicit N > 1 and `auto` work cleanly with our built-in IR partitioner (no llvm-split required).
+    for mode in ["4", "auto"] {
+        let res = slime()
+            .env("PATH", &bin_dir)
+            .env("SLIME_CACHE_DIR", tmp.0.join("cache"))
+            .args([
+                "build",
+                src.to_str().expect("utf8"),
+                "--target",
+                "native",
+                "--dev",
+                "--codegen-units",
+                mode,
+                "--json",
+                "--out",
+                out_dir.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("cgu build");
+        assert!(res.status.success(), "{mode}: {res:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
         assert!(
-            auto_err.contains("falling back to 1 unit") && auto_err.contains(expected_hint),
-            "expected fallback warning, got: {auto_err}"
+            !stderr.contains("llvm-split") && !stderr.contains("falling back"),
+            "unexpected llvm-split warning for {mode}: {stderr}"
         );
+        let stdout = String::from_utf8(res.stdout).expect("utf8 stdout");
+        let parsed = parse_json(&stdout).expect("valid json");
+        assert_eq!(parsed.get("ok"), Some(&slime_lsp::json::JsonValue::Bool(true)));
+        let run = Command::new(out_dir.join("one")).output().expect("run");
+        assert!(run.status.success(), "{mode}: {run:?}");
+        assert_eq!(run.stdout, b"5\n");
     }
-    assert!(
-        parsed.get("ok") == Some(&slime_lsp::json::JsonValue::Bool(true)),
-        "expected ok json, got: {auto_out}"
-    );
 }
 
 #[test]
