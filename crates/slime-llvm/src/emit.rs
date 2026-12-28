@@ -5629,8 +5629,22 @@ impl<'a> FnEmitter<'a> {
             }
             Statement::CapabilityCall { cap, method, args, dst, span, .. } => {
                 if self.opts.target == Target::Native {
-                    let site = cap == "Db" && (method != "barrier" || self.fault_inject)
-                        && self.begin_db_site(*span);
+                    let emits_record = cap == "Db"
+                        && (matches!(
+                            method.as_str(),
+                            "open"
+                                | "dbconn_prepare"
+                                | "dbconn_begin_tx"
+                                | "dbconn_set_busy_deadline"
+                                | "dbconn_schema_version"
+                                | "dbconn_close"
+                                | "dbstmt_query"
+                                | "dbstmt_exec"
+                                | "dbstmt_finalize"
+                                | "dbtx_commit"
+                                | "dbtx_rollback"
+                        ) || (self.fault_inject && method == "barrier"));
+                    let site = emits_record && self.begin_db_site(*span);
                     let emitted = self.emit_native_cap_call(cap, method, args, dst.as_ref())?;
                     if site { self.end_db_site(); }
                     if emitted { return Ok(()); }

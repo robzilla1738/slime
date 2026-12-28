@@ -1065,17 +1065,19 @@ static void check_free_release_and_drop_batching(const char *output) {
     slime_runtime_record_free_release(trigger);
     assert(t->free_n == 0u);
 
-    /* 2. Alloc flushes pending free_q so peak_live_bytes stays exact. */
+    /* 2. Alloc after missed free stays TLS-buffered in causal order (REC_OP_FREE already in t->raw). */
     void *miss = malloc(8);
     void *a = malloc(16);
     assert(miss && a);
     slime_runtime_record_free_release(miss);
     assert(t->free_n == 1u);
     slime_runtime_record_alloc(a, 16);
-    assert(t->free_n == 0u);
+    assert(t->free_n == 1u);
     slime_runtime_record_free_release(a);
+    rec_drain_encoder();
+    assert(t->free_n == 0u);
 
-    /* 3. Net read flushes pending free_q before staging the HTTP frame. */
+    /* 3. Net read stages pending heap batch after the already-staged REC_OP_FREE without flushing s_q_mu. */
     void *miss2 = malloc(8);
     assert(miss2);
     slime_runtime_record_free_release(miss2);
@@ -1084,6 +1086,8 @@ static void check_free_release_and_drop_batching(const char *output) {
     const char *req = "GET /fr HTTP/1.1\r\nX-Request-Id: fr\r\n\r\n";
     slime_runtime_record_net_accept(h);
     slime_runtime_record_net_read(h, (const uint8_t *)req, strlen(req));
+    assert(t->free_n == 1u);
+    rec_drain_encoder();
     assert(t->free_n == 0u);
 
     /* 4. Saturated exit drains free_q without leaking. */

@@ -476,7 +476,7 @@ struct v1_tx {
     uint8_t captured_mask;
     size_t prestate_bytes_used;
     bool prestate_incomplete;
-    bool reconcile, untracked_write;
+    bool reconcile, untracked_write, saw_pragma_write;
     bool versions_valid;
     uint64_t user_version;
     uint64_t intent_schema;
@@ -1937,7 +1937,10 @@ static void capture_stmt_prestate(v1_conn_t *conn, v1_stmt_t *stmt) {
     if (!conn->recorder_cb) return;
     if (stmt->saw_pragma_write) conn->queries.user_observed = false;
     if (!conn->active_tx) return;
-    if (stmt->saw_pragma_write) conn->active_tx->versions_valid = false;
+    if (stmt->saw_pragma_write) {
+        conn->active_tx->versions_valid = false;
+        conn->active_tx->saw_pragma_write = true;
+    }
     if (stmt->tx_control || stmt->saw_ddl) {
         conn->active_tx->reconcile = true;
         conn->active_tx->versions_valid = false;
@@ -2647,6 +2650,9 @@ static int exec_sql_recorded_locked(v1_conn_t *conn, const char *sql, uint64_t *
             }
         } else if (tmp.saw_pragma_write) {
             conn->queries.user_observed = false;
+        }
+        if (conn->active_tx && tmp.saw_pragma_write) {
+            conn->active_tx->saw_pragma_write = true;
         }
         bool is_ro = sqlite3_stmt_readonly(tmp.raw) != 0;
         sqlite3_int64 before = changes_before_statement(conn);
@@ -3637,8 +3643,12 @@ int slime_store_v1_rollback(slime_store_handle_t tx_h) {
     int fin_err = finalize_tx_stmts_locked(conn, tx_h);
     int rrc = sqlite3_get_autocommit(conn->raw) ? SLIME_DB_OK : exec_pragma_checked(conn, "ROLLBACK;");
 #ifdef SLIME_STORE_RECORDING
-    conn->queries.user_observed = false;
     uint8_t outcome = rrc == SLIME_DB_OK ? (uint8_t)SLIME_DB_OUTCOME_ROLLED_BACK : (uint8_t)SLIME_DB_OUTCOME_UNCERTAIN;
+    /* A clean rollback without DDL, pragma writes, or staleness cannot change
+     * user_version; external writers still invalidate it via data_version. */
+    if (outcome != SLIME_DB_OUTCOME_ROLLED_BACK || tx->reconcile || tx->saw_pragma_write || conn->queries.stale) {
+        conn->queries.user_observed = false;
+    }
     emit_tx_end(conn, tx, SLIME_DB_OP_ROLLBACK, rrc, conn->last_sqlite_ext_err,
                 outcome, 0, "rollback");
 #endif
