@@ -1450,6 +1450,7 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
     let _ = writeln!(out, "declare ptr @malloc(i64)");
     let _ = writeln!(out, "declare void @free(ptr)");
     if record {
+        out.push_str("@slime_record_heap_active = external global i8\n");
         out.push_str("declare void @slime_runtime_record_alloc(ptr, i64)\n");
         out.push_str("declare void @slime_runtime_record_free(ptr)\n");
     }
@@ -1461,7 +1462,13 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
     let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
     let _ = writeln!(out, "ok:");
     if record {
+        out.push_str("  %ra = load atomic i8, ptr @slime_record_heap_active monotonic, align 1\n");
+        out.push_str("  %rn = icmp ne i8 %ra, 0\n");
+        out.push_str("  br i1 %rn, label %rec_alloc, label %done\n");
+        out.push_str("rec_alloc:\n");
         out.push_str("  call void @slime_runtime_record_alloc(ptr %p, i64 %bytes)\n");
+        out.push_str("  br label %done\n");
+        out.push_str("done:\n");
     }
     let _ = writeln!(out, "  ret ptr %p");
     let _ = writeln!(out, "oom:");
@@ -1473,7 +1480,13 @@ pub(super) fn emit_native_allocator(out: &mut String, record: bool) {
     let _ = writeln!(out, "  br i1 %null, label %done, label %do_free");
     let _ = writeln!(out, "do_free:");
     if record {
+        out.push_str("  %ra = load atomic i8, ptr @slime_record_heap_active monotonic, align 1\n");
+        out.push_str("  %rn = icmp ne i8 %ra, 0\n");
+        out.push_str("  br i1 %rn, label %rec_free, label %call_free\n");
+        out.push_str("rec_free:\n");
         out.push_str("  call void @slime_runtime_record_free(ptr %p)\n");
+        out.push_str("  br label %call_free\n");
+        out.push_str("call_free:\n");
     }
     let _ = writeln!(out, "  call void @free(ptr %p)");
     let _ = writeln!(out, "  br label %done");

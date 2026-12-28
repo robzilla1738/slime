@@ -857,6 +857,43 @@ static void test_five_barrier_crash_reopen(char *program) {
     }
 }
 
+static bool never_full(void) { return false; }
+static bool all_public_col(const char *name) { (void)name; return true; }
+
+static void test_user_version_rollback_invalidates_cache(void) {
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/slime_store_uver_rb_%ld.db", (long)getpid());
+    unlink(path);
+    slime_store_handle_t conn = 0, tx = 0;
+    assert(slime_store_v1_open(path, 0, &conn) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(
+        conn, "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES(1, 'seed');",
+        0, NULL) == SLIME_DB_OK);
+    rec_log_t log = {0};
+    assert(slime_store_v1_set_native_recorder(conn, on_record, &log, 4096u, never_full, all_public_col) == SLIME_DB_OK);
+
+    /* Uncommitted PRAGMA user_version=7 is observed inside tx1, then rolled back. */
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "PRAGMA user_version = 7;", 0, NULL) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "INSERT INTO items VALUES(2, 'tmp');", 0, NULL) == SLIME_DB_OK);
+    assert(log.saw_prestate && log.prestate_user_ver == 7u);
+    assert(slime_store_v1_rollback(tx) == SLIME_DB_OK);
+
+    /* tx2 must not inherit the rolled-back uncommitted user_version=7. */
+    log.saw_prestate = false;
+    log.prestate_user_ver = 999u;
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "INSERT INTO items VALUES(3, 'real');", 0, NULL) == SLIME_DB_OK);
+    assert(log.saw_prestate && log.prestate_user_ver == 0u);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+    unlink(path);
+    char aux[512];
+    snprintf(aux, sizeof(aux), "%s-wal", path); unlink(aux);
+    snprintf(aux, sizeof(aux), "%s-shm", path); unlink(aux);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--crash-order")) {
         char tmp[256];
@@ -877,6 +914,7 @@ int main(int argc, char **argv) {
     test_commit_evidence(0, true);
     test_table_discovery();
     test_exec_sql_recording_and_gap();
+    test_user_version_rollback_invalidates_cache();
     test_concurrent_close_cleanup_and_cancel_interrupt();
     test_five_barrier_crash_reopen(argv[0]);
     printf("slime-rt-store recording/prestate + fault matrix + 5-barrier crash-reopen tests PASS\n");

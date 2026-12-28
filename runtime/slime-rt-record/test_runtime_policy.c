@@ -228,7 +228,15 @@ static void check_serializers(void) {
             .heap_start = 12, .heap_new_peak = 4567, .heap_new_live = 0};
     json_buf out = {0};
     assert(!s_heap_invalid && !s_heap_live);
-    heap_write_locked(&out, &c);
+    heap_snap_t snap = {
+        .has_copy = c.heap_index && !c.http_copy_invalid,
+        .has_heap = !s_heap_invalid && c.heap_index,
+        .copy_ops = c.http_copy_count, .copy_bytes = c.http_copy_bytes,
+        .count = c.heap_count, .bytes = c.heap_bytes, .peak = c.heap_peak,
+        .start = c.heap_start, .live_end = s_heap_live,
+        .new_peak = c.heap_new_peak, .new_live = c.heap_new_live,
+    };
+    write_heap_snap(&out, &snap);
     assert(json_finish(&out) && !strcmp(out.data,
             ",\"http_copies\":{\"operations\":9,\"bytes\":10}"
             ",\"slime_heap\":{\"allocations\":99,\"allocated_bytes\":18446744073709551615,"
