@@ -5257,7 +5257,11 @@ impl<'a> Checker<'a> {
             }
         }
         if method == "iter" && args.is_empty() {
-            if let Ty::Array(ref elem, _) | Ty::Slice(ref elem) | Ty::VecList(ref elem) = resolved {
+            let inner = match &resolved {
+                Ty::View(t) | Ty::MutView(t) => t.as_ref(),
+                other => other,
+            };
+            if let Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) = inner {
                 return Ty::Iter(elem.clone());
             }
         }
@@ -6413,19 +6417,29 @@ impl<'a> Checker<'a> {
         };
         let mut pushed_mut_iter = false;
 
-        if matches!(iter_res, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String) {
+        let iter_place = match &iter.kind {
+            HirExprKind::MethodCall { base, method, args, .. }
+                if method == "iter"
+                    && args.is_empty()
+                    && matches!(iter_res, Ty::Iter(_)) =>
+            {
+                base.as_ref()
+            }
+            _ => iter,
+        };
+        if matches!(iter_res, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String | Ty::Iter(_)) {
             if let Some((mutable, _)) = binders.first() {
-                if *mutable && (binders.len() > 1 || matches!(iter_res, Ty::String | Ty::Set(_))) {
+                if *mutable && (binders.len() > 1 || matches!(iter_res, Ty::String | Ty::Set(_) | Ty::Iter(_))) {
                     self.diagnostics.push(Diagnostic::error("cannot mutate a collection key, index or UTF-8 byte")
                         .with_code("E0405").with_primary(for_span, "read-only binding"));
                 }
             }
-            if binders.iter().any(|(m, _)| *m) && !self.place_root_local(iter)
+            if binders.iter().any(|(m, _)| *m) && !self.place_root_local(iter_place)
                 .is_some_and(|id| self.hir.local(id).is_some_and(|l| l.is_mut)) {
                 self.diagnostics.push(Diagnostic::error("mutable iteration requires a mutable collection")
                     .with_code("E0405").with_primary(iter.span, "read-only collection"));
             }
-            if let Some(place) = self.extract_place_path(iter) {
+            if let Some(place) = self.extract_place_path(iter_place) {
                 self.active_mut_iters.push(ActiveMutIter { place, binder: "collection".into(), for_span });
                 pushed_mut_iter = true;
             }
@@ -6489,6 +6503,13 @@ impl<'a> Checker<'a> {
                         pushed_mut_iter = true;
                     }
                 }
+            }
+            (Ty::Iter(elem), 1) => {
+                self.bind_pattern(&binders[0].1, elem);
+            }
+            (Ty::Iter(elem), 2) => {
+                self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
+                self.bind_pattern(&binders[1].1, elem);
             }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), n) => {
                 if n > 1 {

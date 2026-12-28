@@ -5323,15 +5323,31 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Const(ConstValue::Unit);
         }
 
-        // Array / slice iteration: `for item in xs { ... }`.
+        // Array / slice / collection iteration: `for item in xs { ... }` or `for item in xs.iter() { ... }`.
         {
+            let iter = match &iter.kind {
+                HirExprKind::MethodCall { base, method, args, .. }
+                    if method == "iter"
+                        && args.is_empty()
+                        && matches!(self.check.expr_types.get(&iter.id), Some(Ty::Iter(_))) =>
+                {
+                    base.as_ref()
+                }
+                _ => iter,
+            };
             let place = self.lower_place(bc, iter).unwrap_or_else(|| {
                 let value = self.lower_expr(bc, iter);
                 let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
                 bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(value), span });
                 Place::local(tmp)
             });
-            let source = match self.check.expr_types.get(&iter.id).cloned().unwrap_or(Ty::Unit) {
+            let source = match self
+                .check
+                .expr_types
+                .get(&iter.id)
+                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+                .unwrap_or(Ty::Unit)
+            {
                 Ty::View(inner) | Ty::MutView(inner) => *inner,
                 other => other,
             };
@@ -5448,21 +5464,39 @@ impl<'a> MirLowerCtx<'a> {
                     } else if let Some((is_item_mut, pat)) = binders.first() {
                         if let HirPatternKind::Binding { local, name, is_mut, .. } = &pat.kind {
                             let is_m = *is_item_mut || *is_mut;
-                            let ml = bc.func.add_local(name.clone(), (*elem).clone(), is_m, span);
-                            bc.locals.insert(*local, ml);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(ml),
-                                rvalue: Rvalue::Use(
-                                    self.read_place_op(&bc.func, place.clone().index(idx_local)),
-                                ),
-                                span,
-                            });
-                            if is_m {
-                                idx_wb = Some(LoopWriteback::Index {
-                                    target: place,
-                                    idx: idx_local,
-                                    row: ml,
+                            if !is_m && !self.module.is_type_copy(&elem) {
+                                let ref_ty = Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new((*elem).clone()),
+                                };
+                                let ml = bc.func.add_local(name.clone(), ref_ty.clone(), false, span);
+                                bc.locals.insert(*local, ml);
+                                bc.is_ref_param.insert(ml, true);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(ml),
+                                    rvalue: Rvalue::Borrow {
+                                        mutable: false,
+                                        place: place.clone().index(idx_local),
+                                    },
+                                    span,
                                 });
+                            } else {
+                                let ml = bc.func.add_local(name.clone(), (*elem).clone(), is_m, span);
+                                bc.locals.insert(*local, ml);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(ml),
+                                    rvalue: Rvalue::Use(
+                                        self.read_place_op(&bc.func, place.clone().index(idx_local)),
+                                    ),
+                                    span,
+                                });
+                                if is_m {
+                                    idx_wb = Some(LoopWriteback::Index {
+                                        target: place,
+                                        idx: idx_local,
+                                        row: ml,
+                                    });
+                                }
                             }
                         }
                     }
