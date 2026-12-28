@@ -84,6 +84,9 @@ pub struct CodegenOptions {
     pub profile: BuildProfile,
     /// Optional single-owner `@world` host adapter emitting flat `slime_app_*` entry points.
     pub app_adapter: Option<AppAdapterSpec>,
+    /// When `Some(print_ok)` on `Target::Native` and `main` returns `Result<T, E>`,
+    /// emits `@__slime_result_main() -> i32` using post-shake enum/struct IDs.
+    pub result_main: Option<bool>,
 }
 
 /// Canonical default LLVM triple for the current host platform.
@@ -113,6 +116,7 @@ impl Default for CodegenOptions {
             export_aliases: Vec::new(),
             profile: BuildProfile::Dev,
             app_adapter: None,
+            result_main: None,
         }
     }
 }
@@ -938,6 +942,16 @@ fn emit_module_inner(
     }
     for helper in pending_retain_fns {
         out.push_str(&helper);
+    }
+
+    if let Some(print_ok) = options.result_main {
+        if options.target == Target::Native {
+            if let Some(main_fn) = m.func_by_name("main") {
+                if let Some(eid) = crate::result_main::result_enum_id(m, &main_fn.ret_ty) {
+                    crate::result_main::emit_result_main_wrapper(m, "main", eid, print_ok, &mut out)?;
+                }
+            }
+        }
     }
 
     // Emit external symbol aliases for `@export("custom_sym")`, skipping any symbol owned by `app_adapter`.
@@ -2955,11 +2969,11 @@ fn math_symbol(target: Target, name: &str, single: bool) -> String {
     format!("__slime_cr_{name}{suffix}")
 }
 
-fn field_width(m: &Module, id: slime_mir::StructId, i: usize, target: Target) -> Option<u32> {
+pub(crate) fn field_width(m: &Module, id: slime_mir::StructId, i: usize, target: Target) -> Option<u32> {
     if target == Target::Native { m.narrow_fields.get(&(id, i)).copied() } else { None }
 }
 
-fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String {
+pub(crate) fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String {
     match (width, ty) {
         (Some(bits), Type::Array(_, n)) => format!("[{n} x i{bits}]"),
         (Some(bits), ty) if ty.is_int() => format!("i{bits}"),
@@ -3187,7 +3201,7 @@ fn collect_funcrefs_in_rvalue(rv: &Rvalue, out: &mut std::collections::HashSet<s
     }
 }
 
-fn enum_max_payload_bytes(m: &Module, enum_id: u32, target: Target) -> u32 {
+pub(crate) fn enum_max_payload_bytes(m: &Module, enum_id: u32, target: Target) -> u32 {
     let e = &m.enums[enum_id as usize];
     let mut max_bytes = 0u32;
     for v in &e.variants {
