@@ -1,0 +1,43 @@
+@copy
+enum BracketErr {
+    Mismatch(usize),
+    Unclosed(usize),
+}
+
+fn check_brackets(s: str) -> Result<(), BracketErr> {
+    let bytes = s.as_bytes()
+    let mut stack: Vec<(u8, usize)> = Vec.new()
+    for i in 0usize..bytes.len() {
+        let b = bytes[i]
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            stack.push((b, i))
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            let expected = if b == 41u8 { 40u8 } else if b == 93u8 { 91u8 } else { 123u8 }
+            match stack.pop() {
+                Some((open, _)) if open == expected => {},
+                _ => { return Err(BracketErr.Mismatch(i)) }
+            }
+        }
+    }
+    match stack.pop() {
+        Some((_, idx)) => Err(BracketErr.Unclosed(idx)),
+        None => Ok(()),
+    }
+}
+
+pub fn main() {
+    let cases = ["({[]})", "([)]", "((a+b)", "a+(b*c)"]
+    for s in cases {
+        match check_brackets(s) {
+            Ok(_) => println("ok"),
+            Err(BracketErr.Mismatch(i)) => {
+                print("mismatch:")
+                println(i)
+            }
+            Err(BracketErr.Unclosed(i)) => {
+                print("unclosed:")
+                println(i)
+            }
+        }
+    }
+}

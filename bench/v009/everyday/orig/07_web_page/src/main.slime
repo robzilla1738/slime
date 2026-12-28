@@ -1,0 +1,51 @@
+fn html_page(title: str, heading: str) -> String {
+    "<!doctype html><html><head><title>{title}</title></head><body><h1>{heading}</h1></body></html>"
+}
+
+pub fn main() uses { Net, Clock } {
+    let deadline = Clock.now_ns() + 3000000000u64
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) {
+        Ok(l) => l,
+        Err(e) => {
+            println("listen_err={e}")
+            return
+        }
+    }
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => {
+            let _ = listener.close()
+            println("addr_err={e}")
+            return
+        }
+    }
+    let body = html_page("Slime", "Hello, world!")
+    tasks {
+        spawn {
+            if let Ok((mut stream, _peer)) = listener.accept(deadline) {
+                let mut req = [0u8; 256]
+                let _ = stream.read(mut req.as_mut_slice(), deadline)
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}"
+                let _ = stream.write(resp.as_bytes(), deadline)
+                let _ = stream.shutdown_write()
+                let _ = stream.close()
+            }
+        }
+        spawn {
+            if let Ok(mut cli) = Net.tcp_connect(SockAddr.loopback(port.to_u32()), deadline) {
+                let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                let _ = cli.write(req.as_bytes(), deadline)
+                let mut buf = [0u8; 512]
+                if let Ok(n) = cli.read(mut buf.as_mut_slice(), deadline) {
+                    if let Ok(text) = str.from_utf8(buf[0usize..n]) {
+                        if let Some((_, page)) = text.split_once("\r\n\r\n") {
+                            println(page)
+                        }
+                    }
+                }
+                let _ = cli.close()
+            }
+        }
+    }
+    let _ = listener.close()
+}

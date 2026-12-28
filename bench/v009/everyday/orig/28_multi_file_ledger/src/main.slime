@@ -1,0 +1,21 @@
+mod ledger
+use crate.ledger.{Ledger, LedgerError}
+
+pub fn main() {
+    let mut book = Ledger.new()
+    book.open("alice", 500i64)
+    book.open("bob", 200i64)
+    let _ = book.deposit("alice", 150i64)
+    let r1 = book.transfer("alice", "bob", 250i64)
+    let r2 = book.transfer("bob", "alice", 900i64)
+    let a = match book.balance("alice") { Some(v) => v, None => -1i64 }
+    let b = match book.balance("bob") { Some(v) => v, None => -1i64 }
+    let ok1 = match r1 { Ok(_) => "ok", Err(_) => "err" }
+    let res2 = match r2 {
+        Ok(_) => "ok",
+        Err(LedgerError.InsufficientFunds) => "insufficient",
+        Err(LedgerError.MissingAccount) => "missing",
+        Err(LedgerError.InvalidAmount) => "invalid",
+    }
+    println("t1={ok1} t2={res2} alice={a} bob={b}")
+}

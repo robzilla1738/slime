@@ -1,0 +1,46 @@
+fn render(tpl: str, vars: Map<String, String>) -> Result<String, String> {
+    let bytes = tpl.as_bytes()
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        if i + 1usize < bytes.len() && bytes[i] == 123u8 && bytes[i + 1usize] == 123u8 {
+            let start = i + 2usize
+            let mut end = start
+            while end + 1usize < bytes.len()
+                && !(bytes[end] == 125u8 && bytes[end + 1usize] == 125u8) {
+                end += 1usize
+            }
+            if end + 1usize >= bytes.len() {
+                return Err(String.from("unclosed"))
+            }
+            let key = tpl[start..end].trim()
+            match vars.get(key) {
+                Some(v) => out.push_str(v),
+                None => {
+                    let mut msg = String.from("missing:")
+                    msg.push_str(key)
+                    return Err(msg)
+                }
+            }
+            i = end + 2usize
+        } else {
+            out.push(bytes[i].to_char())
+            i += 1usize
+        }
+    }
+    Ok(out)
+}
+
+pub fn main() {
+    let mut vars: Map<String, String> = Map.new()
+    vars.insert(String.from("name"), String.from("Ada"))
+    vars.insert(String.from("count"), String.from("3"))
+    match render("Hello {{name}}, you have {{count}} items.", vars) {
+        Ok(s) => println(s),
+        Err(e) => println(e),
+    }
+    match render("Hello {{missing}}!", vars) {
+        Ok(s) => println(s),
+        Err(e) => println(e),
+    }
+}

@@ -1,0 +1,51 @@
+@copy
+struct Interval {
+    start: i32,
+    end: i32,
+}
+
+pub fn main() {
+    let mut raw: Vec<Interval> = Vec.new()
+    raw.push(Interval { start: 8, end: 11 })
+    raw.push(Interval { start: 1, end: 3 })
+    raw.push(Interval { start: 2, end: 6 })
+    raw.push(Interval { start: 15, end: 18 })
+    raw.push(Interval { start: 10, end: 12 })
+
+    for i in 1usize..raw.len() {
+        let key = raw[i]
+        let mut j = i
+        while j > 0usize && (raw[j - 1usize].start > key.start
+            || (raw[j - 1usize].start == key.start && raw[j - 1usize].end > key.end)) {
+            raw[j] = raw[j - 1usize]
+            j -= 1usize
+        }
+        raw[j] = key
+    }
+
+    let mut merged: Vec<Interval> = Vec.new()
+    for iv in raw {
+        if merged.len() == 0usize {
+            merged.push(iv)
+        } else {
+            let last = merged.len() - 1usize
+            if iv.start <= merged[last].end {
+                if iv.end > merged[last].end {
+                    merged[last].end = iv.end
+                }
+            } else {
+                merged.push(iv)
+            }
+        }
+    }
+
+    let mut covered = 0
+    for iv in merged {
+        print(iv.start)
+        print("-")
+        println(iv.end)
+        covered += iv.end - iv.start
+    }
+    print("covered=")
+    println(covered)
+}
