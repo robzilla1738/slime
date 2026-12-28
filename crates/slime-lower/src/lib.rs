@@ -57,7 +57,7 @@ pub fn compile_source_for_target(
     source: &str,
     pointer_width: PointerWidth,
 ) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
-    compile_source_for_target_with_edition(source, pointer_width, slime_syntax::Edition::V04)
+    compile_source_for_target_with_edition(source, pointer_width, slime_syntax::Edition::V05)
 }
 
 /// Checks source with an explicit [`slime_syntax::Edition`] (`V04` or `V05`).
@@ -113,7 +113,7 @@ pub fn compile_to_mir_for_target(
     profile: BuildProfile,
     pointer_width: PointerWidth,
 ) -> Result<slime_mir::Module, Vec<Diagnostic>> {
-    compile_to_mir_for_target_with_edition(name, source, profile, pointer_width, slime_syntax::Edition::V04)
+    compile_to_mir_for_target_with_edition(name, source, profile, pointer_width, slime_syntax::Edition::V05)
 }
 
 /// Compiles with explicit profile, pointer width, and [`slime_syntax::Edition`].

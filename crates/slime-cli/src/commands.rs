@@ -950,6 +950,9 @@ pub fn cmd_run(
             &mut sources,
         )
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
+        if !pkg.graph.warnings.is_empty() {
+            eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
+        }
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         let bytes = pkg.lockfile.to_toml().into_bytes();
         (Some(pkg.lockfile), pkg.mir, libs, bytes)
