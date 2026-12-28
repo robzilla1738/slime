@@ -209,15 +209,20 @@ impl JitSyncState {
 }
 
 impl JitHostState {
-    fn task_cancelled(&self) -> bool {
+    pub(super) fn task_cancelled(&self) -> bool {
         self.scope_failure.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
     }
 }
 
-fn spawn_child_host(module: Arc<Module>, sync: Arc<JitSyncState>) -> JitHostState {
+fn spawn_child_host(
+    module: Arc<Module>,
+    sync: Arc<JitSyncState>,
+    caps_slot: crate::trampoline::ScopedCapsSlot,
+) -> JitHostState {
     let mut child = JitHostState::new_with_verify(module, false).unwrap_or_else(|_| unreachable!());
     child.collection_trace = sync.release_log.get().map(super::CollectionTrace::new);
     child.sync = sync;
+    child.caps_slot = caps_slot;
     child
 }
 
@@ -1000,12 +1005,12 @@ pub(super) extern "C" fn rt_lock_with(
     let Some(hdr) = snapshot_dispatch_header(ctx) else {
         return TrapCode::Panic as u32;
     };
-    let (lk, module, sync) = match with_host_mut(ctx, |host| {
+    let (lk, module, sync, parent_caps) = match with_host_mut(ctx, |host| {
         let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        (lk, Arc::clone(&host.module), Arc::clone(&host.sync))
+        (lk, Arc::clone(&host.module), Arc::clone(&host.sync), host.caps_slot.share())
     }) {
-        Some((Some(lk), m, s)) => (lk, m, s),
-        Some((None, _, _)) => return TrapCode::StaleHandle as u32,
+        Some((Some(lk), m, s, c)) => (lk, m, s, c),
+        Some((None, _, _, _)) => return TrapCode::StaleHandle as u32,
         None => return TrapCode::Panic as u32,
     };
     let tid = sync.next_task_id();
@@ -1014,12 +1019,18 @@ pub(super) extern "C" fn rt_lock_with(
     }
     let n = ret_sz as usize;
     let mut ret_bytes = vec![0u8; n];
+    let mut child_out = String::new();
     let st = lk.with_owner(tid, |data| {
         let data_ptr = data.as_mut_ptr() as usize as u64;
-        let mut child = spawn_child_host(module, sync);
-        call_dispatch_with_child(hdr, &mut child, callback_fid, &[data_ptr, extra], &mut ret_bytes)
+        let mut child = spawn_child_host(module, sync, parent_caps);
+        let rc = call_dispatch_with_child(hdr, &mut child, callback_fid, &[data_ptr, extra], &mut ret_bytes);
+        child_out = child.stdout;
+        rc
     });
     let _ = lk.release(tid);
+    if !child_out.is_empty() {
+        let _ = with_host_mut(ctx, |host| host.stdout.push_str(&child_out));
+    }
     match st {
         Ok(0) => {
             if n > 0 && with_bytes_mut(out, n, |dst| dst.copy_from_slice(&ret_bytes)).is_none() {
@@ -1080,19 +1091,22 @@ fn run_batch_with_host_inputs(
     sync: Arc<JitSyncState>,
     items: &[ScopeItem],
 ) -> Result<i32, u32> {
-    let inputs = with_host_mut(ctx, |host| {
-        if host.buffers.is_empty() && host.type_pool.is_empty() && host.parent_inputs.is_none() {
-            return None;
-        }
-        Some(Arc::new(ScopedInputs {
-            types: std::mem::take(&mut host.type_pool),
-            buffers: std::mem::take(&mut host.buffers),
-            parent: host.parent_inputs.clone(),
-            next_handle: host.next_table_handle,
-        }))
+    let (inputs, parent_caps) = with_host_mut(ctx, |host| {
+        let shared_caps = host.caps_slot.share();
+        let inputs = if host.buffers.is_empty() && host.type_pool.is_empty() && host.parent_inputs.is_none() {
+            None
+        } else {
+            Some(Arc::new(ScopedInputs {
+                types: std::mem::take(&mut host.type_pool),
+                buffers: std::mem::take(&mut host.buffers),
+                parent: host.parent_inputs.clone(),
+                next_handle: host.next_table_handle,
+            }))
+        };
+        (inputs, shared_caps)
     })
-    .flatten();
-    let trap_rc = run_tasks_on_pool(hdr, module, sync, items, inputs.as_ref());
+    .unwrap_or_else(|| (None, crate::trampoline::ScopedCapsSlot::default()));
+    let trap_rc = run_tasks_on_pool(hdr, module, sync, parent_caps, items, inputs.as_ref(), ctx);
     if let Some(shared) = inputs {
         let Ok(layer) = Arc::try_unwrap(shared) else {
             return Err(TrapCode::Panic as u32);
@@ -1184,8 +1198,10 @@ fn run_tasks_on_pool(
     hdr: crate::trampoline::DispatchHeader,
     module: Arc<Module>,
     sync: Arc<JitSyncState>,
+    parent_caps: crate::trampoline::ScopedCapsSlot,
     items: &[ScopeItem],
     inputs: Option<&Arc<ScopedInputs>>,
+    parent_ctx: *mut JitContext,
 ) -> i32 {
     if items.is_empty() {
         return 0;
@@ -1194,12 +1210,17 @@ fn run_tasks_on_pool(
     let mut scope = pool.scope();
     let cancel_scope = scope.cancel_callback();
     let first_trap = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let mut task_outs = Vec::with_capacity(items.len());
     for &(tf, _, ctx_arg) in items {
         let parent_inputs = inputs.cloned();
         let mod_c = Arc::clone(&module);
         let sync_c = Arc::clone(&sync);
+        let caps_c = parent_caps.share();
         let trap_c = Arc::clone(&first_trap);
         let cancel_c = Arc::clone(&cancel_scope);
+        let out_slot = Arc::new(Mutex::new(String::new()));
+        let out_c = Arc::clone(&out_slot);
+        task_outs.push(out_slot);
         let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
         let _ = scope.spawn(0, move |_f| {}, Box::new(move |frame| {
             let fib = match fiber.as_mut() {
@@ -1208,15 +1229,20 @@ fn run_tasks_on_pool(
                     let inputs = parent_inputs.clone();
                     let mod_f = Arc::clone(&mod_c);
                     let sync_f = Arc::clone(&sync_c);
+                    let caps_f = caps_c.share();
                     let trap_f = Arc::clone(&trap_c);
                     let cancel_f = Arc::clone(&cancel_c);
+                    let out_f = Arc::clone(&out_c);
                     let created = crate::trampoline::fiber::TaskFiber::new(frame.id, Box::new(move |handle| {
                         let mut ret = [0u8; 4];
-                        let mut child = spawn_child_host(mod_f, sync_f);
+                        let mut child = spawn_child_host(mod_f, sync_f, caps_f);
                         child.inherit_inputs(inputs);
                         child.scope_failure = Some(Arc::clone(&trap_f));
                         child.fiber = Some(handle);
                         let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
+                        if !child.stdout.is_empty() {
+                            out_f.lock().unwrap_or_else(|e| e.into_inner()).push_str(&child.stdout);
+                        }
                         let rc = if st != 0 {
                             st as i32
                         } else {
@@ -1254,14 +1280,25 @@ fn run_tasks_on_pool(
     };
     if scope.join_blocking(fail).is_err() { fail(); }
     let trap_rc = first_trap.load(Ordering::Acquire);
+    let mut captured = String::new();
+    for out_slot in task_outs {
+        let chunk = out_slot.lock().unwrap_or_else(|e| e.into_inner());
+        captured.push_str(&chunk);
+    }
     if trap_rc != 0 {
         for &(_, cleanup, ctx_arg) in items.iter().rev() {
             let Some(cf) = cleanup else { continue };
             let mut ret = [0u8; 4];
-            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync), parent_caps.share());
             child.inherit_inputs(inputs.cloned());
             let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[ctx_arg], &mut ret);
+            captured.push_str(&child.stdout);
         }
+    }
+    if !captured.is_empty() {
+        let _ = with_host_mut(parent_ctx, |host| {
+            host.stdout.push_str(&captured);
+        });
     }
     trap_rc
 }
@@ -1300,7 +1337,11 @@ pub(super) extern "C" fn rt_par_for_reduce(
         |range| {
             let mut acc = identity.clone();
             let acc_ptr = acc.as_mut_ptr() as usize as u64;
-            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            let mut child = spawn_child_host(
+                Arc::clone(&module),
+                Arc::clone(&sync),
+                crate::trampoline::ScopedCapsSlot::default(),
+            );
             let mut dummy = [0u8; 8];
             let st = call_dispatch_with_child(
                 hdr,
@@ -1319,7 +1360,11 @@ pub(super) extern "C" fn rt_par_for_reduce(
             let lptr = left.as_mut_ptr() as usize as u64;
             let rptr = right.as_mut_ptr() as usize as u64;
             let optr = out.as_mut_ptr() as usize as u64;
-            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync));
+            let mut child = spawn_child_host(
+                Arc::clone(&module),
+                Arc::clone(&sync),
+                crate::trampoline::ScopedCapsSlot::default(),
+            );
             let mut dummy = [0u8; 8];
             let st = call_dispatch_with_child(
                 hdr,
@@ -1355,12 +1400,12 @@ mod tests {
 
         let module = Arc::new(Module::new("worker_trace"));
         let mut parent = JitHostState::new(module.clone()).expect("host");
-        let ordinary = spawn_child_host(module.clone(), parent.sync.clone());
+        let ordinary = spawn_child_host(module.clone(), parent.sync.clone(), crate::trampoline::ScopedCapsSlot::default());
         assert!(ordinary.collection_trace.is_none());
 
         parent.trace_collections();
-        let mut first = spawn_child_host(module.clone(), parent.sync.clone());
-        let mut second = spawn_child_host(module, parent.sync.clone());
+        let mut first = spawn_child_host(module.clone(), parent.sync.clone(), crate::trampoline::ScopedCapsSlot::default());
+        let mut second = spawn_child_host(module, parent.sync.clone(), crate::trampoline::ScopedCapsSlot::default());
         let one = first.collection_trace.as_mut().expect("first worker");
         let two = second.collection_trace.as_mut().expect("second worker");
         let handle = CollectionHandle::Table(1);

@@ -275,58 +275,68 @@ impl DispatchTable {
     }
 }
 
-/// Type-erased scoped capability provider pointer that automatically clears on drop.
+/// Type-erased raw capability provider pointer serialized by `ScopedCapsSlot`'s mutex.
+struct RawCapsPtr(NonNull<dyn CapabilityProvider + 'static>);
+
+// SAFETY: Every dereference occurs strictly while holding `ScopedCapsSlot`'s mutex,
+// and `Guard::drop` clears the pointer under the same mutex before the borrowed
+// `&mut dyn CapabilityProvider` lifetime can end.
+unsafe impl Send for RawCapsPtr {}
+
+/// Type-erased scoped capability provider pointer shared with structured `tasks` workers.
+/// Lazily allocates its backing mutex slot once on first `with_caps` so `default()` and
+/// warm callback invocations allocate zero bytes.
 #[derive(Default)]
 pub struct ScopedCapsSlot {
-    ptr: Option<NonNull<dyn CapabilityProvider + 'static>>,
+    inner: Option<std::sync::Arc<std::sync::Mutex<Option<RawCapsPtr>>>>,
 }
 
 impl ScopedCapsSlot {
+    /// Shares this active slot with child worker fibers for a structured task scope
+    /// that strictly joins before `with_caps` returns.
+    pub(crate) fn share(&self) -> Self {
+        Self { inner: self.inner.as_ref().map(std::sync::Arc::clone) }
+    }
+
     /// Runs `f` with `caps` installed for the dynamic extent of `f`.
-    /// The slot is restored even if `f` unwinds.
+    /// The slot is restored under the lock even if `f` unwinds.
     pub(crate) fn with_caps<R>(&mut self, caps: &mut dyn CapabilityProvider, f: impl FnOnce(&mut Self) -> R) -> R {
-        struct Guard<'a> {
-            slot: *mut ScopedCapsSlot,
-            prev: Option<NonNull<dyn CapabilityProvider + 'static>>,
-            _marker: std::marker::PhantomData<&'a mut ()>,
+        struct Guard {
+            inner: std::sync::Arc<std::sync::Mutex<Option<RawCapsPtr>>>,
+            prev: Option<RawCapsPtr>,
         }
-        impl Drop for Guard<'_> {
+        impl Drop for Guard {
             fn drop(&mut self) {
-                // SAFETY: `Guard` lives strictly inside `with_caps`, where `slot`
-                // points to the caller's `&mut ScopedCapsSlot` and no other reference
-                // to it is held across `drop`.
-                unsafe {
-                    (*self.slot).ptr = self.prev;
-                }
+                let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = self.prev.take();
             }
         }
         let raw: *mut (dyn CapabilityProvider + '_) = caps;
         // SAFETY: We erase the lifetime solely while `Guard` is alive on this stack
-        // frame; `Guard::drop` unconditionally restores `prev` before `caps` can end.
+        // frame; `Guard::drop` unconditionally restores `prev` under the mutex before
+        // `caps` can end.
         let erased: *mut (dyn CapabilityProvider + 'static) =
             unsafe { std::mem::transmute::<*mut (dyn CapabilityProvider + '_), *mut (dyn CapabilityProvider + 'static)>(raw) };
         let Some(nn) = NonNull::new(erased) else {
             return f(self);
         };
-        let prev = self.ptr.replace(nn);
-        let slot_ptr: *mut ScopedCapsSlot = self;
-        let guard = Guard {
-            slot: slot_ptr,
+        let arc = self
+            .inner
+            .get_or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let prev = arc.lock().unwrap_or_else(|e| e.into_inner()).replace(RawCapsPtr(nn));
+        let _guard = Guard {
+            inner: std::sync::Arc::clone(arc),
             prev,
-            _marker: std::marker::PhantomData,
         };
-        // SAFETY: `guard.slot` is valid for the entire duration of `f`; callers access
-        // it only through `call_provider` when no outer borrow overlaps.
-        let result = unsafe { f(&mut *guard.slot) };
-        drop(guard);
-        result
+        f(self)
     }
 
     /// Temporarily lends `&mut dyn CapabilityProvider` to `f` if a provider is active.
     pub(crate) fn call_provider<R>(&mut self, f: impl FnOnce(&mut dyn CapabilityProvider) -> R) -> Option<R> {
-        let ptr = self.ptr?;
+        let slot = self.inner.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = slot.as_ref()?.0;
         // SAFETY: `ptr` was installed by `with_caps` for a dynamic scope strictly
-        // enclosing this call, and we yield `&mut` solely inside `f`.
+        // enclosing this call, and `slot`'s mutex guarantees exclusive `&mut` access.
         let caps = unsafe { &mut *ptr.as_ptr() };
         Some(f(caps))
     }
