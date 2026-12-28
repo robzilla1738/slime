@@ -4836,11 +4836,16 @@ impl<'a> Checker<'a> {
                         } else {
                             format!("cannot pass immutable binding `{}` as `mut`", linfo.name)
                         };
-                        self.diagnostics.push(
-                            Diagnostic::error(msg)
-                                .with_code("E0405")
-                                .with_primary(arg.span, "binding is not mutable"),
-                        );
+                        let mut diag = Diagnostic::error(msg)
+                            .with_code("E0405")
+                            .with_primary(arg.span, "binding is not mutable");
+                        if !is_read_view && !linfo.is_mut && !is_mut_view {
+                            diag = diag.with_help(format!(
+                                "bind a mutable copy (e.g. `let mut {0}_mut = {0}`) or declare `{0}` as `mut`",
+                                linfo.name
+                            ));
+                        }
+                        self.diagnostics.push(diag);
                     }
                 }
                 let proj = self.expr_projected_fields(&arg.value);

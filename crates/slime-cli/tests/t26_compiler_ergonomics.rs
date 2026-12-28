@@ -336,6 +336,12 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
         "fn dec_sum(mut n: i32) -> i32 {\n    let mut s = 0\n    while n > 0 {\n        s += n\n        n -= 1\n    }\n    s\n}\nfn main() {\n    let nums = [3, 4]\n    for n in nums {\n        println(dec_sum(n))\n    }\n}\n",
     )
     .unwrap();
+    let chk1 = Command::new(slime_bin()).args(["check", f1.to_str().unwrap()]).output().unwrap();
+    let chk1_err = String::from_utf8_lossy(&chk1.stderr);
+    assert!(!chk1.status.success(), "{chk1_err}");
+    assert!(chk1_err.contains("E0405"), "{chk1_err}");
+    assert!(chk1_err.contains("let mut n_mut = n"), "expected E0405 help hint:\n{chk1_err}");
+
     let fix1 = Command::new(slime_bin()).args(["fix", f1.to_str().unwrap()]).output().unwrap();
     let fix1_out = String::from_utf8_lossy(&fix1.stdout);
     let fix1_src = fs::read_to_string(&f1).unwrap();
