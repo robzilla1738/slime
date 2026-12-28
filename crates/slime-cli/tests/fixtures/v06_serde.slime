@@ -50,7 +50,7 @@ impl JsonRecord for Batch {
 fn verify_enums_and_limits() -> i32 {
     let supported = Supported { payload: Payload.Count(2u32) }
     let Ok(s_enc) = try_json_encode_struct(supported) else { return 35 }
-    if s_enc != "{\"payload\":{\"Count\":[2]}}" { return 36 }
+    if s_enc != "{{\"payload\":{{\"Count\":[2]}}}}" { return 36 }
     let mut s_dec = Supported { payload: Payload.Count(0u32) }
     let Ok(_) = try_json_decode_struct(s_enc.as_str(), mut s_dec) else { return 37 }
     if json_encode_struct(s_dec) != s_enc { return 38 }
@@ -91,12 +91,12 @@ fn verify_enums_and_limits() -> i32 {
     if json_encode_struct(env_dec) != env_wire { return 41 }
     // Malformed payload-bearing enum inputs must fail and roll back cleanly.
     let bad_envs = [
-        "{\"payload\":{\"Move\":[1]}}",
-        "{\"payload\":{\"Count\":[1,2]}}",
-        "{\"payload\":{\"Count\":[1,]}}",
-        "{\"payload\":{\"Count\":[1],\"extra\":0}}",
-        "{\"payload\":\"Count\"}",
-        "{\"payload\":{\"Count\":2}}",
+        "{{\"payload\":{{\"Move\":[1]}}}}",
+        "{{\"payload\":{{\"Count\":[1,2]}}}}",
+        "{{\"payload\":{{\"Count\":[1,]}}}}",
+        "{{\"payload\":{{\"Count\":[1],\"extra\":0}}}}",
+        "{{\"payload\":\"Count\"}}",
+        "{{\"payload\":{{\"Count\":2}}}}",
     ]
     for i in 0usize..bad_envs.len() {
         if let Ok(_) = try_json_decode_struct(bad_envs[i], mut s_dec) { return 42 }
@@ -104,20 +104,20 @@ fn verify_enums_and_limits() -> i32 {
     }
     // Struct variant missing/duplicate/unknown fields must fail and roll back.
     let bad_events = [
-        "{\"event\":{\"Resize\":{\"w\":1}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
-        "{\"event\":{\"Resize\":{\"w\":1,\"w\":2,\"h\":3}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
-        "{\"event\":{\"Resize\":{\"w\":1,\"h\":2,\"z\":3}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
-        "{\"event\":{\"Missing\":[]},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}",
+        "{{\"event\":{{\"Resize\":{{\"w\":1}}}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}}",
+        "{{\"event\":{{\"Resize\":{{\"w\":1,\"w\":2,\"h\":3}}}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}}",
+        "{{\"event\":{{\"Resize\":{{\"w\":1,\"h\":2,\"z\":3}}}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}}",
+        "{{\"event\":{{\"Missing\":[]}},\"events\":[],\"opt_event\":null,\"opt_item\":null,\"opt_nums\":null,\"matrix\":[]}}",
     ]
     for i in 0usize..bad_events.len() {
         if let Ok(_) = try_json_decode_struct_strict(bad_events[i], mut env_dec) { return 44 }
         if json_encode_struct(env_dec) != env_wire { return 45 }
     }
     // Depth limit guard on deeply nested arrays.
-    let mut deep = String.from("{\"bins\":")
+    let mut deep = String.from("{{\"bins\":")
     for _ in 0usize..70usize { deep.push_str("[") }
     for _ in 0usize..70usize { deep.push_str("]") }
-    deep.push_str("}")
+    deep.push_str("}}")
     let mut b = Batch { lines: Vec.new(), bins: Vec.new(), names: Vec.new(), groups: Vec.new() }
     let Err(derr) = try_json_decode_struct(deep.as_str(), mut b) else { return 46 }
     match derr.kind { JsonDecodeKind.DepthLimit => (), _ => { return 47 } }
@@ -125,12 +125,12 @@ fn verify_enums_and_limits() -> i32 {
 }
 
 fn verify_batch() -> i32 {
-    let wire = "{\"lines\":[{\"sku\":\"mug\",\"qty\":2,\"price\":1.25}],\"bins\":[[1,2],[],[3,4]],\"names\":[[\"a,b\",\"c\"]],\"groups\":[[[9],[2]],[[3,4]]]}"
+    let wire = "{{\"lines\":[{{\"sku\":\"mug\",\"qty\":2,\"price\":1.25}}],\"bins\":[[1,2],[],[3,4]],\"names\":[[\"a,b\",\"c\"]],\"groups\":[[[9],[2]],[[3,4]]]}}"
     let Ok(mut batch) = try_json_decode.<Batch>(wire) else { return 26 }
     if json_encode_struct(batch) != wire { return 27 }
-    let Err(bad) = try_json_decode_struct("{\"bins\":[[1],[2,3,256]]}", mut batch) else { return 28 }
+    let Err(bad) = try_json_decode_struct("{{\"bins\":[[1],[2,3,256]]}}", mut batch) else { return 28 }
     if bad.path != "$.bins[1][2]" || bad.byte_offset != 18usize { return 29 }
-    let Err(missing) = try_json_decode_struct("{\"lines\":[{\"sku\":\"mug\",\"qty\":2}]}", mut batch) else { return 30 }
+    let Err(missing) = try_json_decode_struct("{{\"lines\":[{{\"sku\":\"mug\",\"qty\":2}}]}}", mut batch) else { return 30 }
     if missing.path != "$.lines[0].price" { return 31 }
     if json_encode_struct(batch) != wire { return 32 }
     let Ok(_) = try_json_decode_struct(wire, mut batch) else { return 33 }
@@ -148,22 +148,22 @@ fn rejects(s: str, mut item: Item) -> bool {
 @export("verify_json")
 pub fn verify_json() -> i32 {
     let mut receipt = Receipt { id: String.new(), item: Item { qty: 0u32, price: 0.0f64 }, tax: 0.0f32 }
-    let input = "{\"item\":{\"price\":125e-2,\"qty\":2},\"tax\":0.5,\"id\":\"\\u03bb\\uD83D\\uDE00\\/\\b\\f\"}"
+    let input = "{{\"item\":{{\"price\":125e-2,\"qty\":2}},\"tax\":0.5,\"id\":\"\\u03bb\\uD83D\\uDE00\\/\\b\\f\"}}"
     let Ok(_) = json_decode_struct(input, mut receipt) else { return 1 }
     if receipt.id != "λ😀/\x08\x0c" || receipt.tax != 0.5f32 { return 2 }
-    if json_encode_struct(receipt.item) != "{\"qty\":2,\"price\":1.25}" { return 3 }
+    if json_encode_struct(receipt.item) != "{{\"qty\":2,\"price\":1.25}}" { return 3 }
     let wire = json_encode_struct(receipt)
     let Ok(_) = json_decode_struct(wire.as_str(), mut receipt) else { return 4 }
     let mut item = Item { qty: 7u32, price: 3.5f64 }
     let invalid = [
-        "{\"qty\":2,\"price\":}",
-        "{\"qty\":2,\"price\":1.}",
-        "{\"qty\":2,\"price\":01}",
-        "{\"qty\":2,\"price\":1e309}",
-        "{\"qty\":2,\"price\":1,\"extra\":0}",
-        "{\"qty\":2,\"qty\":9,\"price\":1}",
-        "{\"qty\":2,\"price\":1,}",
-        "{\"qty\":2}",
+        "{{\"qty\":2,\"price\":}}",
+        "{{\"qty\":2,\"price\":1.}}",
+        "{{\"qty\":2,\"price\":01}}",
+        "{{\"qty\":2,\"price\":1e309}}",
+        "{{\"qty\":2,\"price\":1,\"extra\":0}}",
+        "{{\"qty\":2,\"qty\":9,\"price\":1}}",
+        "{{\"qty\":2,\"price\":1,}}",
+        "{{\"qty\":2}}",
     ]
     for i in 0usize..invalid.len() {
         if !rejects(invalid[i], mut item) { return 5 }
@@ -174,23 +174,23 @@ pub fn verify_json() -> i32 {
     let mut text = String.from("ok")
     if text.push_scalar(55296u32) || text.push_scalar(1114112u32) || text != "ok" { return 8 }
     let mut widths = Widths { byte: 0u8, offset: 0i16 }
-    let limits = "{\"byte\":255,\"offset\":-32768}"
+    let limits = "{{\"byte\":255,\"offset\":-32768}}"
     let Ok(_) = json_decode_struct(limits, mut widths) else { return 9 }
     if json_encode_struct(widths) != limits { return 10 }
-    if let Ok(_) = json_decode_struct("{\"byte\":256,\"offset\":0}", mut widths) { return 11 }
+    if let Ok(_) = json_decode_struct("{{\"byte\":256,\"offset\":0}}", mut widths) { return 11 }
     let mut cart = Cart { status: Status.Open, units: Vec.new(), flags: [true,true], discount: None, tags: Vec.new(), note: None, history: Vec.new() }
-    let wire_cart = "{\"status\":\"Closed\",\"units\":[1,255],\"flags\":[true,false],\"discount\":-3,\"tags\":[\"A,B\",\"C\"],\"note\":\"paid\",\"history\":[\"Open\",\"Closed\"]}"
+    let wire_cart = "{{\"status\":\"Closed\",\"units\":[1,255],\"flags\":[true,false],\"discount\":-3,\"tags\":[\"A,B\",\"C\"],\"note\":\"paid\",\"history\":[\"Open\",\"Closed\"]}}"
     let Ok(_) = try_json_decode_struct(wire_cart, mut cart) else { return 12 }
     if json_encode_struct(cart) != wire_cart { return 13 }
-    let Err(bad) = try_json_decode_struct("{\"units\":[0, 256]}", mut cart) else { return 14 }
+    let Err(bad) = try_json_decode_struct("{{\"units\":[0, 256]}}", mut cart) else { return 14 }
     if bad.path != "$.units[1]" || bad.byte_offset != 13usize { return 15 }
-    if let Ok(_) = try_json_decode_struct("{\"flags\":[false]}", mut cart) { return 16 }
-    if let Ok(_) = try_json_decode_struct("{\"status\":\"Deleted\"}", mut cart) { return 17 }
+    if let Ok(_) = try_json_decode_struct("{{\"flags\":[false]}}", mut cart) { return 16 }
+    if let Ok(_) = try_json_decode_struct("{{\"status\":\"Deleted\"}}", mut cart) { return 17 }
     if json_encode_struct(cart) != wire_cart { return 18 }
-    let empty_cart = "{\"status\":\"Open\",\"units\":[],\"flags\":[false,false],\"discount\":null,\"tags\":[],\"note\":null,\"history\":[]}"
+    let empty_cart = "{{\"status\":\"Open\",\"units\":[],\"flags\":[false,false],\"discount\":null,\"tags\":[],\"note\":null,\"history\":[]}}"
     let Ok(_) = try_json_decode_struct(empty_cart, mut cart) else { return 19 }
     if json_encode_struct(cart) != empty_cart { return 20 }
-    let Err(missing) = try_json_decode_struct("{\"item\":{\"qty\":1}}", mut receipt) else { return 21 }
+    let Err(missing) = try_json_decode_struct("{{\"item\":{{\"qty\":1}}}}", mut receipt) else { return 21 }
     if missing.path != "$.item.price" || missing.byte_offset != 16usize { return 22 }
     match missing.kind { JsonDecodeKind.MissingField => (), _ => { return 23 } }
     let mut id = SqlId { id: 0u32 }
