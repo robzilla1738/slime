@@ -116,6 +116,7 @@ fn diamond_dependency_symlink_alias_disambiguation_and_vm_exec() {
             profile: BuildProfile::Release,
             locked: false,
             offline: true,
+            ..Default::default()
         },
     )
     .expect("compile diamond app");
@@ -138,6 +139,7 @@ fn diamond_dependency_symlink_alias_disambiguation_and_vm_exec() {
             profile: BuildProfile::Release,
             locked: true,
             offline: true,
+            ..Default::default()
         },
     );
     assert!(locked_ok.is_ok(), "locked offline build must pass: {locked_ok:?}");
@@ -154,6 +156,7 @@ fn diamond_dependency_symlink_alias_disambiguation_and_vm_exec() {
             profile: BuildProfile::Release,
             locked: true,
             offline: true,
+            ..Default::default()
         },
     )
     .expect_err("corrupt cache must fail --locked");
@@ -334,6 +337,7 @@ pub fn decide_cents(existing_cents: i64, incoming_cents: i64) -> i32 {
             profile: BuildProfile::Release,
             locked: false,
             offline: true,
+            ..Default::default()
         },
     )
     .expect("compile native workspace");
@@ -358,6 +362,7 @@ pub fn decide_cents(existing_cents: i64, incoming_cents: i64) -> i32 {
             profile: BuildProfile::Release,
             locked: false,
             offline: true,
+            ..Default::default()
         },
     )
     .expect("compile web_client");
@@ -493,6 +498,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
             profile: BuildProfile::Release,
             locked: false,
             offline: true,
+            ..Default::default()
         },
     )
     .expect("compile native shared");
@@ -511,6 +517,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
                 profile: BuildProfile::Release,
                 locked: true,
                 offline: true,
+                ..Default::default()
             },
         )
         .unwrap_or_else(|e| panic!("expected locked {target:?} build to pass: {e:?}"));
@@ -531,6 +538,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
             profile: BuildProfile::Release,
             locked: true,
             offline: true,
+            ..Default::default()
         },
     )
     .is_ok());
@@ -541,6 +549,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
             profile: BuildProfile::Release,
             locked: true,
             offline: true,
+            ..Default::default()
         },
     )
     .expect_err("legacy native-only lock must reject web");
@@ -560,6 +569,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
             profile: BuildProfile::Release,
             locked: true,
             offline: true,
+            ..Default::default()
         },
     )
     .expect_err("narrowed targets must fail against multi-target lock");
@@ -583,6 +593,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
             profile: BuildProfile::Release,
             locked: false,
             offline: true,
+            ..Default::default()
         },
     )
     .expect("compile scoped native");
@@ -595,6 +606,7 @@ fn multi_target_lockfile_allows_both_targets_when_independent_and_rejects_mismat
             profile: BuildProfile::Release,
             locked: true,
             offline: true,
+            ..Default::default()
         },
     )
     .expect_err("target-specific native lock must reject web");
@@ -776,6 +788,7 @@ fn imported_names_end_ranges_and_fields_keep_their_names() {
             profile: BuildProfile::Release,
             locked: false,
             offline: true,
+            ..Default::default()
         },
     )
     .expect("compile app");

@@ -320,6 +320,7 @@ fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
             profile: slime_lower::BuildProfile::Dev,
             locked: false,
             offline: false,
+            ..Default::default()
         };
         return match slime_pkg::compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
             Ok(pkg) => Ok((

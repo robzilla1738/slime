@@ -350,7 +350,10 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     }
 
     // Physical layouts come from the ABI emitter, including private fields observable via FFI.
-    let abi = &pkg.interop;
+    // `checked` already rejected invalid `@export` items; fall back to explicit exports when a
+    // Slime-only library exposes non-C-ABI `pub` items such as `Vec`.
+    let fallback = slime_lower::lower_to_interop(&pkg.graph.root_name, &pkg.hir, &pkg.check);
+    let abi = fallback.as_ref().unwrap_or(&pkg.interop);
     let target = match pkg.graph.target {
         TargetKind::Native => TargetAbi::NATIVE64,
         TargetKind::Web => TargetAbi::WASM32,

@@ -1,6 +1,6 @@
 //! Package names must respect lexical bindings, file spans and module privacy.
 use slime_diagnostics::SourceMap;
-use slime_pkg::{compile_package, compile_package_with_sources, CompilePkgOptions};
+use slime_pkg::{compile_package, compile_package_with_sources, AbiExports, CompilePkgOptions};
 use slime_vm::{Value, Vm};
 use std::{fs, path::PathBuf};
 
@@ -217,7 +217,14 @@ fn imported_exports_do_not_replace_the_root_abi() {
         "use dep.{value}\npub fn main() -> u32 { value() }",
         "@export(\"dep_export\") pub fn value() -> u32 { 42u32 }",
     );
-    let pkg = compile_package(&root, &CompilePkgOptions::default()).expect("compile importing package");
+    let pkg = compile_package(
+        &root,
+        &CompilePkgOptions {
+            abi_exports: AbiExports::PublicFallback,
+            ..Default::default()
+        },
+    )
+    .expect("compile importing package");
     assert_eq!(pkg.interop.functions.len(), 1);
     assert_eq!(pkg.interop.functions[0].name, "main");
     assert_eq!(

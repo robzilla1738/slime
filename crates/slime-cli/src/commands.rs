@@ -32,7 +32,7 @@ use slime_lower::{
 };
 use slime_lsp::LspServer;
 use slime_mir::{ Module as MirModule, TrapCode, Type as MirType};
-use slime_pkg::{compile_package_with_sources, CompilePkgOptions, Manifest, TargetKind};
+use slime_pkg::{compile_package_with_sources, AbiExports, CompilePkgOptions, Manifest, TargetKind};
 use slime_syntax::format_source_with_edition;
 use slime_vm::{Value, Vm, VmError};
 
@@ -740,6 +740,7 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
             profile: BuildProfile::Dev,
             locked,
             offline,
+            ..Default::default()
         };
         let mut sources = SourceMap::new();
         return match compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
@@ -946,6 +947,7 @@ pub fn cmd_run(
                 profile: BuildProfile::Dev,
                 locked: false,
                 offline: false,
+                ..Default::default()
             },
             &mut sources,
         )
@@ -1465,6 +1467,7 @@ fn compile_tests(
                 profile: BuildProfile::Dev,
                 locked,
                 offline,
+                ..Default::default()
             },
             &mut sources,
         )
@@ -2032,12 +2035,19 @@ fn interop_module_name(stem: &str) -> String {
     cleaned
 }
 
-pub(crate) fn try_compile_interop(file: &str, source: &str) -> Result<Option<slime_interop::ExportModule>, String> {
+pub(crate) fn try_compile_interop(
+    file: &str,
+    source: &str,
+    abi_exports: AbiExports,
+) -> Result<Option<slime_interop::ExportModule>, String> {
     let name = interop_module_name(&module_stem(file));
     let edition = Manifest::source_edition(Path::new(file))?;
-    let interop = match compile_source_with_edition(source, edition)
-        .and_then(|(hir, check)| slime_lower::lower_to_interop(&name, &hir, &check))
-    {
+    let interop = match compile_source_with_edition(source, edition).and_then(|(hir, check)| {
+        match abi_exports {
+            AbiExports::ExplicitOnly => slime_lower::lower_exports_to_interop(&name, &hir, &check),
+            AbiExports::PublicFallback => slime_lower::lower_to_interop(&name, &hir, &check),
+        }
+    }) {
         Ok(m) => m,
         Err(diags) => {
             if diags.is_empty() {
@@ -2102,6 +2112,11 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
         | BuildTarget::WindowsX86_64Msvc => TargetKind::Native,
     };
 
+    let abi_exports = if req.lib || !matches!(req.target, BuildTarget::Native) {
+        AbiExports::PublicFallback
+    } else {
+        AbiExports::ExplicitOnly
+    };
     let mut sources = SourceMap::new();
     let pkg_dir_opt = resolve_package_dir(req.file);
     let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces, pkg_links) =
@@ -2113,6 +2128,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                     profile,
                     locked: req.locked,
                     offline: req.offline,
+                    abi_exports,
                 },
                 &mut sources,
             )
@@ -2166,7 +2182,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             sources.add_file(req.file, src.clone());
             let stem = module_stem(req.file);
             let m = compile_build_mir(req.file, &src, profile, target_kind, req.json)?;
-            let interop = try_compile_interop(req.file, &src)?;
+            let interop = try_compile_interop(req.file, &src, abi_exports)?;
             (stem, Some(src), None, m, interop, None, Vec::new())
         };
 

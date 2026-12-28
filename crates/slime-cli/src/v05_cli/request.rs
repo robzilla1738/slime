@@ -46,6 +46,7 @@ fn load_module(path: &str) -> Result<(MirModule, String), String> {
                 profile: BuildProfile::Dev,
                 locked: false,
                 offline: true,
+                ..Default::default()
             },
             &mut sources,
         )

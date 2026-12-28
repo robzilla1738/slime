@@ -341,6 +341,7 @@ fn load_program(args: &CodegenArgs) -> Result<LoadedProgram, String> {
                 profile,
                 locked: false,
                 offline: true,
+                ..Default::default()
             },
             &mut sources,
         )
@@ -363,7 +364,7 @@ fn load_program(args: &CodegenArgs) -> Result<LoadedProgram, String> {
         )
             .map_err(|diags| render_diags(&args.file, &src, &diags, args.json))?;
         verify_mir(&mut mir).map_err(|diags| render_diags(&args.file, &src, &diags, args.json))?;
-        let interop = try_compile_interop(&args.file, &src).ok().flatten();
+        let interop = try_compile_interop(&args.file, &src, slime_pkg::AbiExports::ExplicitOnly).ok().flatten();
         Ok(LoadedProgram {
             stem,
             sources,

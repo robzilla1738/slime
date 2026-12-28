@@ -1265,6 +1265,7 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
                 profile: slime_lower::BuildProfile::Dev,
                 locked,
                 offline,
+                ..Default::default()
             };
             let mut index = slime_check::DirectCalls::default();
             let pkg = compile_package_tracking_calls(&root, &opts, &mut sources, &mut index)
