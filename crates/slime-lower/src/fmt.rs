@@ -1,42 +1,9 @@
 //! Universal `print`/`println`, dev-only `dbg`, pre-sized Edition 0.5 string
 //! interpolation, and `@no_alloc` `fmt_into(mut buf: [u8], "...") -> Result<str, FmtError>`.
 use super::*;
+use slime_syntax::{FormatAlign, FormatRadix, FormatSpec};
 
-#[derive(Clone, Copy)]
-enum IntRadix {
-    Dec,
-    HexLower,
-    HexUpper,
-    Bin,
-}
-
-#[derive(Clone, Copy)]
-struct FmtSpec {
-    radix: IntRadix,
-    precision: Option<u32>,
-}
-
-impl FmtSpec {
-    fn parse(spec: Option<&str>) -> Self {
-        let mut out = Self {
-            radix: IntRadix::Dec,
-            precision: None,
-        };
-        let Some(s) = spec else { return out };
-        if let Some(rest) = s.strip_prefix('.') {
-            if let Ok(p) = rest.parse::<u32>() {
-                out.precision = Some(p.min(12));
-            }
-        }
-        match s {
-            "x" => out.radix = IntRadix::HexLower,
-            "X" => out.radix = IntRadix::HexUpper,
-            "b" => out.radix = IntRadix::Bin,
-            _ => {}
-        }
-        out
-    }
-}
+const FMT_BUF_CAP: u32 = 128;
 
 enum ByteSink {
     Owned {
@@ -49,6 +16,11 @@ enum ByteSink {
         pos: LocalId,
         cap: Operand,
         err_bb: BlockId,
+        span: MirSpan,
+    },
+    Array {
+        buf: LocalId,
+        pos: LocalId,
         span: MirSpan,
     },
     Print,
@@ -102,6 +74,38 @@ impl ByteSink {
                     },
                     span: s,
                 });
+            }
+            Self::Array { buf, pos, span } => {
+                let s = *span;
+                let ok_bb = bc.func.add_block();
+                let skip_bb = bc.func.add_block();
+                let cond = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Lt,
+                        lhs: Operand::copy_local(*pos),
+                        rhs: Operand::Const(ConstValue::U32(FMT_BUF_CAP)),
+                    },
+                    s,
+                );
+                bc.fork(cond, ok_bb, skip_bb, s);
+                bc.cur_block = ok_bb;
+                bc.emit(Statement::Assign {
+                    place: Place::local(*buf).index(*pos),
+                    rvalue: Rvalue::Use(byte),
+                    span: s,
+                });
+                bc.emit(Statement::Assign {
+                    place: Place::local(*pos),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::CheckedAdd,
+                        lhs: Operand::copy_local(*pos),
+                        rhs: Operand::Const(ConstValue::U32(1)),
+                    },
+                    span: s,
+                });
+                bc.jumps(skip_bb);
+                bc.cur_block = skip_bb;
             }
             Self::Print => {}
         }
@@ -181,8 +185,8 @@ impl ByteSink {
         bc.cur_block = done;
     }
 
-    fn push_unsigned(&mut self, bc: &mut BodyCtx, val: Operand, radix: IntRadix, is_u64: bool, span: MirSpan) {
-        if matches!(self, Self::Print) && matches!(radix, IntRadix::Dec) {
+    fn push_unsigned(&mut self, bc: &mut BodyCtx, val: Operand, radix: FormatRadix, is_u64: bool, span: MirSpan) {
+        if matches!(self, Self::Print) && matches!(radix, FormatRadix::Dec) {
             bc.emit(Statement::Print {
                 format: slime_mir::PrintFormat::Unsigned,
                 value: Some(val),
@@ -192,11 +196,11 @@ impl ByteSink {
             return;
         }
         let base_u64 = match radix {
-            IntRadix::Dec => 10u64,
-            IntRadix::HexLower | IntRadix::HexUpper => 16u64,
-            IntRadix::Bin => 2u64,
+            FormatRadix::Dec => 10u64,
+            FormatRadix::HexLower | FormatRadix::HexUpper => 16u64,
+            FormatRadix::Bin => 2u64,
         };
-        let is_upper = matches!(radix, IntRadix::HexUpper);
+        let is_upper = matches!(radix, FormatRadix::HexUpper);
         let v64 = if is_u64 {
             val
         } else {
@@ -331,8 +335,8 @@ impl ByteSink {
         bc.cur_block = done_bb;
     }
 
-    fn push_signed(&mut self, bc: &mut BodyCtx, val: Operand, is_i64: bool, spec: FmtSpec, span: MirSpan) {
-        if matches!(self, Self::Print) && matches!(spec.radix, IntRadix::Dec) {
+    fn push_signed(&mut self, bc: &mut BodyCtx, val: Operand, is_i64: bool, spec: FormatSpec, span: MirSpan) {
+        if matches!(self, Self::Print) && matches!(spec.radix, FormatRadix::Dec) {
             bc.emit(Statement::Print {
                 format: slime_mir::PrintFormat::Signed,
                 value: Some(val),
@@ -346,7 +350,7 @@ impl ByteSink {
         } else {
             emit_cast(bc, CastKind::I32ToI64, val, Type::I64, span)
         };
-        if !matches!(spec.radix, IntRadix::Dec) {
+        if !matches!(spec.radix, FormatRadix::Dec) {
             let bits = emit_cast(bc, CastKind::I64ToU64Wrap, v64, Type::U64, span);
             self.push_unsigned(bc, bits, spec.radix, true, span);
             return;
@@ -379,10 +383,173 @@ impl ByteSink {
         bc.jumps(after_bb);
 
         bc.cur_block = after_bb;
-        self.push_unsigned(bc, Operand::copy_local(mag), IntRadix::Dec, true, span);
+        self.push_unsigned(bc, Operand::copy_local(mag), FormatRadix::Dec, true, span);
     }
 
-    fn push_float(&mut self, bc: &mut BodyCtx, val: Operand, is_f64: bool, spec: FmtSpec, span: MirSpan) {
+    fn emit_pad_loop(&mut self, bc: &mut BodyCtx, fill: char, count: Operand, span: MirSpan) {
+        let mut fbuf = [0u8; 4];
+        let fill_str = fill.encode_utf8(&mut fbuf);
+        let i = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+            span,
+        });
+        let head = bc.func.add_block();
+        let body = bc.func.add_block();
+        let done = bc.func.add_block();
+        bc.jumps(head);
+        bc.cur_block = head;
+        let cond = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: count },
+            span,
+        );
+        bc.fork(cond, body, done, span);
+        bc.cur_block = body;
+        self.push_lit(bc, fill_str, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(i),
+                rhs: Operand::Const(ConstValue::U32(1)),
+            },
+            span,
+        });
+        bc.jumps(head);
+        bc.cur_block = done;
+    }
+
+    fn emit_sign_byte(&mut self, bc: &mut BodyCtx, sign: LocalId, span: MirSpan) {
+        let is_neg = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: Operand::copy_local(sign),
+                rhs: Operand::Const(ConstValue::U32(u32::from(b'-'))),
+            },
+            span,
+        );
+        let is_pos = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: Operand::copy_local(sign),
+                rhs: Operand::Const(ConstValue::U32(u32::from(b'+'))),
+            },
+            span,
+        );
+        let neg_bb = bc.func.add_block();
+        let chk_pos_bb = bc.func.add_block();
+        let pos_bb = bc.func.add_block();
+        let done_bb = bc.func.add_block();
+        bc.fork(is_neg, neg_bb, chk_pos_bb, span);
+        bc.cur_block = neg_bb;
+        self.push_lit(bc, "-", span);
+        bc.jumps(done_bb);
+        bc.cur_block = chk_pos_bb;
+        bc.fork(is_pos, pos_bb, done_bb, span);
+        bc.cur_block = pos_bb;
+        self.push_lit(bc, "+", span);
+        bc.jumps(done_bb);
+        bc.cur_block = done_bb;
+    }
+
+    fn emit_aligned(
+        &mut self,
+        bc: &mut BodyCtx,
+        sign: Option<LocalId>,
+        body_view: &Place,
+        body_chars: Operand,
+        spec: FormatSpec,
+        default_align: FormatAlign,
+        span: MirSpan,
+    ) {
+        let pad = if let Some(width) = spec.width {
+            let total = if let Some(s) = sign {
+                let has_sign = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Ne,
+                        lhs: Operand::copy_local(s),
+                        rhs: Operand::Const(ConstValue::U32(0)),
+                    },
+                    span,
+                );
+                let pref = bc.select_operand(
+                    Type::U32,
+                    has_sign,
+                    span,
+                    |_| Operand::Const(ConstValue::U32(1)),
+                    |_| Operand::Const(ConstValue::U32(0)),
+                );
+                bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: body_chars, rhs: pref }, span)
+            } else {
+                body_chars
+            };
+            let need_pad = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp { op: BinOp::Lt, lhs: total.clone(), rhs: Operand::Const(ConstValue::U32(width)) },
+                span,
+            );
+            bc.select_operand(
+                Type::U32,
+                need_pad,
+                span,
+                |b| b.value(Type::U32, Rvalue::BinaryOp { op: BinOp::CheckedSub, lhs: Operand::Const(ConstValue::U32(width)), rhs: total }, span),
+                |_| Operand::Const(ConstValue::U32(0)),
+            )
+        } else {
+            Operand::Const(ConstValue::U32(0))
+        };
+
+        let align = spec.align.unwrap_or(default_align);
+        if spec.zero_pad {
+            if let Some(s) = sign {
+                self.emit_sign_byte(bc, s, span);
+            }
+            self.emit_pad_loop(bc, '0', pad, span);
+            self.push_slice(bc, body_view, span);
+            return;
+        }
+        match align {
+            FormatAlign::Left => {
+                if let Some(s) = sign {
+                    self.emit_sign_byte(bc, s, span);
+                }
+                self.push_slice(bc, body_view, span);
+                self.emit_pad_loop(bc, spec.fill, pad, span);
+            }
+            FormatAlign::Right => {
+                self.emit_pad_loop(bc, spec.fill, pad, span);
+                if let Some(s) = sign {
+                    self.emit_sign_byte(bc, s, span);
+                }
+                self.push_slice(bc, body_view, span);
+            }
+            FormatAlign::Center => {
+                let left = bc.value(
+                    Type::U32,
+                    Rvalue::BinaryOp { op: BinOp::CheckedDiv, lhs: pad.clone(), rhs: Operand::Const(ConstValue::U32(2)) },
+                    span,
+                );
+                let right = bc.value(
+                    Type::U32,
+                    Rvalue::BinaryOp { op: BinOp::CheckedSub, lhs: pad, rhs: left.clone() },
+                    span,
+                );
+                self.emit_pad_loop(bc, spec.fill, left, span);
+                if let Some(s) = sign {
+                    self.emit_sign_byte(bc, s, span);
+                }
+                self.push_slice(bc, body_view, span);
+                self.emit_pad_loop(bc, spec.fill, right, span);
+            }
+        }
+    }
+
+    fn push_float(&mut self, bc: &mut BodyCtx, val: Operand, is_f64: bool, spec: FormatSpec, span: MirSpan) {
         if matches!(self, Self::Print) && spec.precision.is_none() {
             bc.emit(Statement::Print {
                 format: if is_f64 { slime_mir::PrintFormat::F64 } else { slime_mir::PrintFormat::F32 },
@@ -487,7 +654,7 @@ impl ByteSink {
             Rvalue::BinaryOp { op: BinOp::CheckedDiv, lhs: total_u.clone(), rhs: Operand::Const(ConstValue::U64(scale_u)) },
             span,
         );
-        self.push_unsigned(bc, whole, IntRadix::Dec, true, span);
+        self.push_unsigned(bc, whole, FormatRadix::Dec, true, span);
         if prec > 0 {
             self.push_byte(bc, Operand::Const(ConstValue::U32(u32::from(b'.'))));
             let frac = bc.value(
@@ -628,7 +795,7 @@ impl MirLowerCtx<'_> {
                 _ => {
                     let place = self.materialize_place(bc, &arg.value, false, span);
                     let mut sink = ByteSink::Print;
-                    self.emit_fmt_place(bc, &place, &arg_ty, FmtSpec::parse(None), &mut sink, span, 0);
+                    self.emit_fmt_place(bc, &place, &arg_ty, FormatSpec::default(), &mut sink, span, 0);
                     if newline {
                         bc.emit(Statement::Print {
                             format: slime_mir::PrintFormat::Empty,
@@ -681,7 +848,7 @@ impl MirLowerCtx<'_> {
         let label = format!("dbg@{}: ", arg.span.start);
         let mut sink = ByteSink::Print;
         sink.push_lit(bc, &label, span);
-        self.emit_fmt_place(bc, &Place::local(tmp), &arg_ty, FmtSpec::parse(None), &mut sink, span, 0);
+        self.emit_fmt_place(bc, &Place::local(tmp), &arg_ty, FormatSpec::default(), &mut sink, span, 0);
         bc.emit(Statement::Print {
             format: slime_mir::PrintFormat::Empty,
             value: None,
@@ -751,16 +918,28 @@ impl MirLowerCtx<'_> {
                 slime_hir::HirFormatPart::Literal(s) => sink.push_lit(bc, s, span),
                 slime_hir::HirFormatPart::Expr { expr, spec, .. } => {
                     let ty = self.resolve_fmt_ty(expr);
+                    let parsed = match spec.as_deref() {
+                        Some(raw) => match FormatSpec::parse(raw) {
+                            Ok(s) => s,
+                            Err(reason) => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!("{reason} in string interpolation"))
+                                        .with_code("E0102")
+                                        .with_primary(
+                                            SrcSpan::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                                            "invalid format specifier",
+                                        ),
+                                );
+                                continue;
+                            }
+                        },
+                        None => FormatSpec::default(),
+                    };
+                    if !self.validate_spec_for_ty(&ty, parsed, span) {
+                        continue;
+                    }
                     let place = self.materialize_place(bc, expr, false, span);
-                    self.emit_fmt_place(
-                        bc,
-                        &place,
-                        &ty,
-                        FmtSpec::parse(spec.as_deref()),
-                        sink,
-                        span,
-                        0,
-                    );
+                    self.emit_fmt_place(bc, &place, &ty, parsed, sink, span, 0);
                 }
             }
         }
@@ -899,7 +1078,7 @@ impl MirLowerCtx<'_> {
         bc.fork(high, valid, done, span);
         bc.cur_block = valid;
         let mut sink = ByteSink::Owned { table, table_id, span };
-        self.emit_fmt_place(bc, &Place::local(cp), &Ty::Char, FmtSpec::parse(None), &mut sink, span, 0);
+        self.emit_fmt_place(bc, &Place::local(cp), &Ty::Char, FormatSpec::default(), &mut sink, span, 0);
         bc.emit(Statement::Assign {
             place: Place::local(result),
             rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
@@ -974,13 +1153,136 @@ impl MirLowerCtx<'_> {
         );
     }
 
+    fn validate_spec_for_ty(&mut self, ty: &Ty, spec: FormatSpec, span: MirSpan) -> bool {
+        if !spec.has_layout() && !spec.has_numeric_only() {
+            return true;
+        }
+        let mut inner = ty;
+        while let Ty::View(t) | Ty::MutView(t) = inner {
+            inner = t.as_ref();
+        }
+        let err = match inner {
+            Ty::Int(it) => {
+                if spec.precision.is_some() {
+                    Some("precision `:.N` requires a float value")
+                } else if spec.plus && (!it.is_signed() || spec.radix != FormatRadix::Dec) {
+                    Some("sign flag `+` requires a signed decimal integer or float")
+                } else {
+                    None
+                }
+            }
+            Ty::Float(_) => {
+                if spec.radix != FormatRadix::Dec {
+                    Some("integer radix (`:x`, `:X`, `:b`) requires an integer value")
+                } else {
+                    None
+                }
+            }
+            Ty::Str | Ty::String | Ty::Bool | Ty::Char => {
+                if spec.has_numeric_only() {
+                    Some("numeric format specifier cannot be applied to non-numeric value")
+                } else {
+                    None
+                }
+            }
+            Ty::Error => return false,
+            _ => Some("format specifier cannot be applied to composite value"),
+        };
+        if let Some(msg) = err {
+            self.diagnostics.push(
+                Diagnostic::error(format!("{msg} (found `{}`)", inner.display(self.hir)))
+                    .with_code("E0302")
+                    .with_primary(
+                        SrcSpan::new(slime_diagnostics::FileId(span.file), span.start, span.end),
+                        "incompatible format specifier",
+                    )
+                    .with_help("if this is literal text containing braces, escape them as `{{` and `}}`"),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn new_fmt_buf(bc: &mut BodyCtx, span: MirSpan) -> (LocalId, LocalId) {
+        let buf = bc.new_temp(Type::Array(Box::new(Type::U32), FMT_BUF_CAP), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(buf),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Array(Type::U32),
+                operands: vec![Operand::Const(ConstValue::U32(0)); FMT_BUF_CAP as usize],
+            },
+            span,
+        });
+        let pos = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(pos),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+            span,
+        });
+        (buf, pos)
+    }
+
+    fn subslice_fmt_buf(bc: &mut BodyCtx, buf: LocalId, pos: LocalId, span: MirSpan) -> LocalId {
+        let end64 = emit_cast(bc, CastKind::U32ToU64, Operand::copy_local(pos), Type::U64, span);
+        let sl = bc.new_temp(text_type(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(sl),
+            rvalue: Rvalue::Subslice {
+                place: Place::local(buf),
+                start: Operand::Const(ConstValue::U64(0)),
+                end: end64,
+                mutable: false,
+            },
+            span,
+        });
+        sl
+    }
+
+    fn count_utf8_chars(bc: &mut BodyCtx, view: &Place, span: MirSpan) -> Operand {
+        let n = bc.value(Type::U32, Rvalue::Len(view.clone()), span);
+        let i = bc.new_temp(Type::U32, span);
+        let chars = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))), span });
+        bc.emit(Statement::Assign { place: Place::local(chars), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))), span });
+        let head = bc.func.add_block();
+        let body = bc.func.add_block();
+        let inc_bb = bc.func.add_block();
+        let step_bb = bc.func.add_block();
+        let done = bc.func.add_block();
+        bc.jumps(head);
+        bc.cur_block = head;
+        let more = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: n }, span);
+        bc.fork(more, body, done, span);
+        bc.cur_block = body;
+        let b = Operand::Copy(view.clone().index(i));
+        let masked = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: b, rhs: Operand::Const(ConstValue::U32(0xC0)) }, span);
+        let is_lead = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: masked, rhs: Operand::Const(ConstValue::U32(0x80)) }, span);
+        bc.fork(is_lead, inc_bb, step_bb, span);
+        bc.cur_block = inc_bb;
+        bc.emit(Statement::Assign {
+            place: Place::local(chars),
+            rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(chars), rhs: Operand::Const(ConstValue::U32(1)) },
+            span,
+        });
+        bc.jumps(step_bb);
+        bc.cur_block = step_bb;
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U32(1)) },
+            span,
+        });
+        bc.jumps(head);
+        bc.cur_block = done;
+        Operand::copy_local(chars)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_fmt_place(
         &mut self,
         bc: &mut BodyCtx,
         place: &Place,
         ty: &Ty,
-        spec: FmtSpec,
+        spec: FormatSpec,
         sink: &mut ByteSink,
         span: MirSpan,
         depth: usize,
@@ -1001,6 +1303,24 @@ impl MirLowerCtx<'_> {
             Ty::IoError | Ty::DbError => self.emit_error_name(bc, place, ty, sink, span),
             Ty::FmtError => sink.push_lit(bc, "FmtError.BufferTooSmall", span),
             Ty::Bool => {
+                if spec.has_layout() {
+                    let (buf, pos) = Self::new_fmt_buf(bc, span);
+                    let mut tmp_sink = ByteSink::Array { buf, pos, span };
+                    let t_bb = bc.func.add_block();
+                    let f_bb = bc.func.add_block();
+                    let d_bb = bc.func.add_block();
+                    bc.fork(Operand::Copy(place.clone()), t_bb, f_bb, span);
+                    bc.cur_block = t_bb;
+                    tmp_sink.push_lit(bc, "true", span);
+                    bc.jumps(d_bb);
+                    bc.cur_block = f_bb;
+                    tmp_sink.push_lit(bc, "false", span);
+                    bc.jumps(d_bb);
+                    bc.cur_block = d_bb;
+                    let sl = Self::subslice_fmt_buf(bc, buf, pos, span);
+                    sink.emit_aligned(bc, None, &Place::local(sl), Operand::copy_local(pos), spec, FormatAlign::Left, span);
+                    return;
+                }
                 let t_bb = bc.func.add_block();
                 let f_bb = bc.func.add_block();
                 let d_bb = bc.func.add_block();
@@ -1108,10 +1428,19 @@ impl MirLowerCtx<'_> {
                     },
                     span,
                 });
-                sink.push_slice(bc, &Place::local(sl), span);
+                if spec.has_layout() {
+                    sink.emit_aligned(bc, None, &Place::local(sl), Operand::Const(ConstValue::U32(1)), spec, FormatAlign::Left, span);
+                } else {
+                    sink.push_slice(bc, &Place::local(sl), span);
+                }
             }
             Ty::Str => {
-                sink.push_slice(bc, place, span);
+                if spec.has_layout() {
+                    let chars = Self::count_utf8_chars(bc, place, span);
+                    sink.emit_aligned(bc, None, place, chars, spec, FormatAlign::Left, span);
+                } else {
+                    sink.push_slice(bc, place, span);
+                }
             }
             Ty::String => {
                 let mut p = place.clone();
@@ -1119,21 +1448,145 @@ impl MirLowerCtx<'_> {
                     p = p.deref();
                 }
                 let view = self.buffer_view(bc, p, false, span);
-                sink.push_slice(bc, &Place::local(view), span);
+                if spec.has_layout() {
+                    let chars = Self::count_utf8_chars(bc, &Place::local(view), span);
+                    sink.emit_aligned(bc, None, &Place::local(view), chars, spec, FormatAlign::Left, span);
+                } else {
+                    sink.push_slice(bc, &Place::local(view), span);
+                }
             }
             Ty::Int(it) => {
                 let val = Operand::Copy(place.clone());
+                let is_64 = matches!(it, IntTy::I64 | IntTy::U64)
+                    || (matches!(it, IntTy::Isize | IntTy::Usize) && self.check.pointer_width == PointerWidth::W64);
+                if spec.has_layout() {
+                    let (buf, pos) = Self::new_fmt_buf(bc, span);
+                    let sign = bc.new_temp(Type::U32, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(sign),
+                        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                        span,
+                    });
+                    let mut tmp_sink = ByteSink::Array { buf, pos, span };
+                    if it.is_signed() {
+                        let v64 = if is_64 { val } else { emit_cast(bc, CastKind::I32ToI64, val, Type::I64, span) };
+                        if spec.radix != FormatRadix::Dec {
+                            let bits = emit_cast(bc, CastKind::I64ToU64Wrap, v64, Type::U64, span);
+                            tmp_sink.push_unsigned(bc, bits, spec.radix, true, span);
+                        } else {
+                            let is_neg = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: v64.clone(), rhs: Operand::Const(ConstValue::I64(0)) }, span);
+                            let neg_bb = bc.func.add_block();
+                            let pos_bb = bc.func.add_block();
+                            let after_bb = bc.func.add_block();
+                            let mag = bc.new_temp(Type::U64, span);
+                            bc.fork(is_neg, neg_bb, pos_bb, span);
+                            bc.cur_block = neg_bb;
+                            bc.emit(Statement::Assign { place: Place::local(sign), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'-')))), span });
+                            let u_raw = emit_cast(bc, CastKind::I64ToU64Wrap, v64.clone(), Type::U64, span);
+                            let neg_u = bc.value(Type::U64, Rvalue::BinaryOp { op: BinOp::WrapSub, lhs: Operand::Const(ConstValue::U64(0)), rhs: u_raw }, span);
+                            bc.emit(Statement::Assign { place: Place::local(mag), rvalue: Rvalue::Use(neg_u), span });
+                            bc.jumps(after_bb);
+                            bc.cur_block = pos_bb;
+                            if spec.plus {
+                                bc.emit(Statement::Assign { place: Place::local(sign), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'+')))), span });
+                            }
+                            let u_pos = emit_cast(bc, CastKind::I64ToU64Wrap, v64, Type::U64, span);
+                            bc.emit(Statement::Assign { place: Place::local(mag), rvalue: Rvalue::Use(u_pos), span });
+                            bc.jumps(after_bb);
+                            bc.cur_block = after_bb;
+                            tmp_sink.push_unsigned(bc, Operand::copy_local(mag), FormatRadix::Dec, true, span);
+                        }
+                    } else {
+                        tmp_sink.push_unsigned(bc, val, spec.radix, is_64, span);
+                    }
+                    let sl = Self::subslice_fmt_buf(bc, buf, pos, span);
+                    sink.emit_aligned(bc, Some(sign), &Place::local(sl), Operand::copy_local(pos), spec, FormatAlign::Right, span);
+                    return;
+                }
                 if it.is_signed() {
-                    let is_64 = matches!(it, IntTy::I64)
-                        || (matches!(it, IntTy::Isize) && self.check.pointer_width == PointerWidth::W64);
                     sink.push_signed(bc, val, is_64, spec, span);
                 } else {
-                    let is_64 = matches!(it, IntTy::U64)
-                        || (matches!(it, IntTy::Usize) && self.check.pointer_width == PointerWidth::W64);
                     sink.push_unsigned(bc, val, spec.radix, is_64, span);
                 }
             }
             Ty::Float(ft) => {
+                if spec.has_layout() {
+                    let (buf, pos) = Self::new_fmt_buf(bc, span);
+                    let sign = bc.new_temp(Type::U32, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(sign),
+                        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                        span,
+                    });
+                    let mut tmp_sink = ByteSink::Array { buf, pos, span };
+                    let f = if *ft == FloatTy::F64 {
+                        Operand::Copy(place.clone())
+                    } else {
+                        emit_cast(bc, CastKind::F32ToF64, Operand::Copy(place.clone()), Type::F64, span)
+                    };
+                    let is_nan = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: f.clone(), rhs: f.clone() }, span);
+                    let nan_bb = bc.func.add_block();
+                    let not_nan_bb = bc.func.add_block();
+                    let done_bb = bc.func.add_block();
+                    bc.fork(is_nan, nan_bb, not_nan_bb, span);
+                    bc.cur_block = nan_bb;
+                    tmp_sink.push_lit(bc, "NaN", span);
+                    bc.jumps(done_bb);
+                    bc.cur_block = not_nan_bb;
+                    let neg = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: f.clone(), rhs: Operand::Const(ConstValue::F64(0.0)) }, span);
+                    let neg_bb = bc.func.add_block();
+                    let pos_bb = bc.func.add_block();
+                    let mid_bb = bc.func.add_block();
+                    let abs_f = bc.new_temp(Type::F64, span);
+                    bc.fork(neg, neg_bb, pos_bb, span);
+                    bc.cur_block = neg_bb;
+                    bc.emit(Statement::Assign { place: Place::local(sign), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'-')))), span });
+                    let nf = bc.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FNeg, operand: f.clone() }, span);
+                    bc.emit(Statement::Assign { place: Place::local(abs_f), rvalue: Rvalue::Use(nf), span });
+                    bc.jumps(mid_bb);
+                    bc.cur_block = pos_bb;
+                    if spec.plus {
+                        bc.emit(Statement::Assign { place: Place::local(sign), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'+')))), span });
+                    }
+                    bc.emit(Statement::Assign { place: Place::local(abs_f), rvalue: Rvalue::Use(f), span });
+                    bc.jumps(mid_bb);
+                    bc.cur_block = mid_bb;
+                    let mag_spec = FormatSpec {
+                        precision: spec.precision,
+                        ..FormatSpec::default()
+                    };
+                    tmp_sink.push_float(bc, Operand::copy_local(abs_f), true, mag_spec, span);
+                    if spec.precision.is_none() {
+                        // Trim trailing fractional zeros when precision wasn't explicitly fixed.
+                        let trim_head = bc.func.add_block();
+                        let trim_chk = bc.func.add_block();
+                        let trim_dec = bc.func.add_block();
+                        let trim_dot = bc.func.add_block();
+                        let trim_dot_dec = bc.func.add_block();
+                        bc.jumps(trim_head);
+                        bc.cur_block = trim_head;
+                        let gt0 = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Gt, lhs: Operand::copy_local(pos), rhs: Operand::Const(ConstValue::U32(0)) }, span);
+                        bc.fork(gt0, trim_chk, done_bb, span);
+                        bc.cur_block = trim_chk;
+                        let prev_pos = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::CheckedSub, lhs: Operand::copy_local(pos), rhs: Operand::Const(ConstValue::U32(1)) }, span);
+                        let last_idx = bc.value_local(prev_pos, Type::U32, span);
+                        let is_zero = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::Copy(Place::local(buf).index(last_idx)), rhs: Operand::Const(ConstValue::U32(u32::from(b'0'))) }, span);
+                        bc.fork(is_zero, trim_dec, trim_dot, span);
+                        bc.cur_block = trim_dec;
+                        bc.emit(Statement::Assign { place: Place::local(pos), rvalue: Rvalue::Use(Operand::copy_local(last_idx)), span });
+                        bc.jumps(trim_head);
+                        bc.cur_block = trim_dot;
+                        let is_dot = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::Copy(Place::local(buf).index(last_idx)), rhs: Operand::Const(ConstValue::U32(u32::from(b'.'))) }, span);
+                        bc.fork(is_dot, trim_dot_dec, done_bb, span);
+                        bc.cur_block = trim_dot_dec;
+                        bc.emit(Statement::Assign { place: Place::local(pos), rvalue: Rvalue::Use(Operand::copy_local(last_idx)), span });
+                    }
+                    bc.jumps(done_bb);
+                    bc.cur_block = done_bb;
+                    let sl = Self::subslice_fmt_buf(bc, buf, pos, span);
+                    sink.emit_aligned(bc, Some(sign), &Place::local(sl), Operand::copy_local(pos), spec, FormatAlign::Right, span);
+                    return;
+                }
                 sink.push_float(bc, Operand::Copy(place.clone()), *ft == FloatTy::F64, spec, span);
             }
             Ty::Vec(_, n) => {
@@ -1225,7 +1678,7 @@ impl MirLowerCtx<'_> {
                 let _ = elem;
                 sink.push_lit(bc, "table(len=", span);
                 let n = bc.value(Type::U32, Rvalue::TableLen { table: place.clone() }, span);
-                sink.push_unsigned(bc, n, IntRadix::Dec, false, span);
+                sink.push_unsigned(bc, n, FormatRadix::Dec, false, span);
                 sink.push_lit(bc, ")", span);
             }
             Ty::Map(k, _) => {
@@ -1233,14 +1686,14 @@ impl MirLowerCtx<'_> {
                 sink.push_lit(bc, "Map(len=", span);
                 let rows = place.clone().field(0);
                 let n = bc.value(Type::U32, Rvalue::TableLen { table: rows }, span);
-                sink.push_unsigned(bc, n, IntRadix::Dec, false, span);
+                sink.push_unsigned(bc, n, FormatRadix::Dec, false, span);
                 sink.push_lit(bc, ")", span);
             }
             Ty::Set(_) => {
                 sink.push_lit(bc, "Set(len=", span);
                 let rows = place.clone().field(0);
                 let n = bc.value(Type::U32, Rvalue::TableLen { table: rows }, span);
-                sink.push_unsigned(bc, n, IntRadix::Dec, false, span);
+                sink.push_unsigned(bc, n, FormatRadix::Dec, false, span);
                 sink.push_lit(bc, ")", span);
             }
             Ty::Option(inner) => {
@@ -1285,9 +1738,9 @@ impl MirLowerCtx<'_> {
             Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => {
                 sink.push_lit(bc, "Span(", span);
                 let sty = if matches!(ty, Ty::StrSpan64) { Ty::Int(IntTy::U64) } else { Ty::Int(IntTy::U32) };
-                self.emit_fmt_place(bc, &place.clone().field(0), &sty, FmtSpec::parse(None), sink, span, depth + 1);
+                self.emit_fmt_place(bc, &place.clone().field(0), &sty, FormatSpec::default(), sink, span, depth + 1);
                 sink.push_lit(bc, "..+", span);
-                self.emit_fmt_place(bc, &place.clone().field(1), &sty, FmtSpec::parse(None), sink, span, depth + 1);
+                self.emit_fmt_place(bc, &place.clone().field(1), &sty, FormatSpec::default(), sink, span, depth + 1);
                 sink.push_lit(bc, ")", span);
             }
             Ty::Named(did, args) => {

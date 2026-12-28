@@ -8,11 +8,14 @@ use std::fmt;
 use std::str::FromStr;
 
 pub mod ast;
+mod fmt_spec;
 mod format;
 mod incremental;
 mod lexer;
 mod parser;
 pub mod token;
+
+pub use fmt_spec::{FormatAlign, FormatRadix, FormatSpec};
 
 /// Language edition controlling backward-compatible syntax and diagnostic rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

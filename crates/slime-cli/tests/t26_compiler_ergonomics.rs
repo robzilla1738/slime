@@ -76,30 +76,131 @@ fn main() {
 }
 
 #[test]
-fn format_string_rejects_json_spec_and_hints_escaping() {
-    let dir = temp_dir("fmt_specs");
+fn format_string_json_literals_layout_specs_and_strict_checks() {
+    // Option B JSON object literals print verbatim across all 3 backends (never truncated to key).
+    assert_all3_stdout(
+        r#"
+fn helper(s: str) -> str { s }
+fn main() {
+    let x = 26u32
+    let n = 42
+    let neg = -42
+    let f = 3.14159
+    let f2 = 3.5
+    let s = "hi"
+    let z = "Zoë"
+    let b = true
+    let c = 'A'
+    println("{\"a\":1}")
+    println("{\"a\":x}")
+    println("{\"a\":b}")
+    println("{\"a\":>8}")
+    println("{\"a\":{\"b\":2}}")
+    println("{\"id\":42,\"name\":\"Ada\",\"active\":true,\"score\":98.5}")
+    println("{ \"spaced\" : 1 }")
+    println("{\"k\":1}|{x:>8}|{helper(\"ok\")}")
+    println("{{{x:x},{x:X},{x:b},{f:.2}}}")
+    println("[{n:>8}][{n:<8}][{n:^8}][{n:05}][{neg:05}][{n:+05}][{n:+8}]")
+    println("[{x:08x}][{x:08X}][{x:08b}][{f:>8.2}][{f2:>8}][{f:+8.1}][{f:08.2}][{-f:08.2}]")
+    println("[{s:>6}][{s:<6}][{s:^6}][{s:*>6}][{z:<6}][{b:>7}][{c:>4}]")
+    println("{{literal}}")
+}
+"#,
+        concat!(
+            "{\"a\":1}\n",
+            "{\"a\":x}\n",
+            "{\"a\":b}\n",
+            "{\"a\":>8}\n",
+            "{\"a\":{\"b\":2}}\n",
+            "{\"id\":42,\"name\":\"Ada\",\"active\":true,\"score\":98.5}\n",
+            "{ \"spaced\" : 1 }\n",
+            "{\"k\":1}|      26|ok\n",
+            "{1a,1A,11010,3.14}\n",
+            "[      42][42      ][   42   ][00042][-0042][+0042][     +42]\n",
+            "[0000001a][0000001A][00011010][    3.14][     3.5][    +3.1][00003.14][-0003.14]\n",
+            "[    hi][hi    ][  hi  ][****hi][Zoë   ][   true][   A]\n",
+            "{literal}",
+        ),
+        "fmt_json_and_layout",
+    );
 
-    let json = dir.join("json.slime");
-    fs::write(&json, "fn main() {\n    let s = \"{\\\"id\\\":42,\\\"name\\\":\\\"Ada\\\"}\"\n    println(s)\n}\n").unwrap();
-    let o1 = Command::new(slime_bin()).args(["check", json.to_str().unwrap()]).output().unwrap();
-    let e1 = String::from_utf8_lossy(&o1.stderr);
-    assert!(!o1.status.success(), "JSON unescaped braces must not silently evaluate");
-    assert!(e1.contains("E0102") && e1.contains("{{") && e1.contains("}}"), "{e1}");
+    // @no_alloc `fmt_into` also supports layout specifiers with zero heap allocations.
+    assert_all3_stdout(
+        r#"
+@no_alloc
+fn render(x: i32, y: u32) -> i32 {
+    let mut buf = [0u8; 64]
+    match fmt_into(mut buf, "{x:05}:{y:08x}:{x:>6}") {
+        Ok(s) => {
+            if s == "-0042:0000001a:   -42" { 1 } else { 0 }
+        }
+        Err(_) => -1,
+    }
+}
+fn main() {
+    println(render(-42, 26u32))
+}
+"#,
+        "1",
+        "fmt_into_layout",
+    );
 
-    let arr = dir.join("arr.slime");
-    fs::write(&arr, "fn main() {\n    let cases = [\"({[]})\", \"ok\"]\n    println(cases[1usize])\n}\n").unwrap();
-    let o2 = Command::new(slime_bin()).args(["check", arr.to_str().unwrap()]).output().unwrap();
-    let e2 = String::from_utf8_lossy(&o2.stderr);
-    assert!(!o2.status.success());
-    assert!(e2.contains("E0302") && e2.contains("{{") && e2.contains("}}"), "{e2}");
+    let dir = temp_dir("fmt_specs_err");
+    let check_err = |name: &str, src: &str, code: &str| {
+        let p = dir.join(name);
+        fs::write(&p, src).unwrap();
+        let o = Command::new(slime_bin()).args(["check", p.to_str().unwrap()]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{name} should fail check:\n{err}");
+        assert!(err.contains(code), "{name} expected {code}:\n{err}");
+        err.into_owned()
+    };
+
+    // Nested unescaped `{expr}` inside JSON object MUST error (never print literal `{x}`).
+    let e_nested = check_err(
+        "nested_json_expr.slime",
+        "fn main() {\n    let x = 1\n    println(\"{\\\"a\\\":{x}}\")\n}\n",
+        "E0102",
+    );
+    assert!(e_nested.contains("{{") && e_nested.contains("}}"), "{e_nested}");
+
+    // Unprintable format placeholder `({[]})` hints escaping.
+    let e_arr = check_err(
+        "arr.slime",
+        "fn main() {\n    let cases = [\"({[]})\", \"ok\"]\n    println(cases[1usize])\n}\n",
+        "E0302",
+    );
+    assert!(e_arr.contains("{{") && e_arr.contains("}}"), "{e_arr}");
+
+    // Malformed specifiers rejected with E0102.
+    for (name, spec) in [
+        ("empty_spec.slime", ""),
+        ("bad_spec.slime", "z"),
+        ("zero_only.slime", "0"),
+        ("left_zero.slime", "<05"),
+        ("bad_prec.slime", "."),
+        ("huge_width.slime", "2000"),
+    ] {
+        check_err(name, &format!("fn main() {{\n    let x = 1\n    println(\"{{x:{spec}}}\")\n}}\n"), "E0102");
+    }
+
+    // Type-mismatched specifiers rejected with E0302.
+    for (name, src) in [
+        ("str_hex.slime", "fn main() {\n    let s = \"hi\"\n    println(\"{s:x}\")\n}\n"),
+        ("str_bin.slime", "fn main() {\n    let s = \"hi\"\n    println(\"{s:b}\")\n}\n"),
+        ("str_zero.slime", "fn main() {\n    let s = \"hi\"\n    println(\"{s:05}\")\n}\n"),
+        ("str_plus.slime", "fn main() {\n    let s = \"hi\"\n    println(\"{s:+5}\")\n}\n"),
+        ("str_prec.slime", "fn main() {\n    let s = \"hi\"\n    println(\"{s:.2}\")\n}\n"),
+        ("string_hex.slime", "fn main() {\n    let s = String.from(\"hi\")\n    println(\"{s:X}\")\n}\n"),
+        ("bool_zero.slime", "fn main() {\n    let b = true\n    println(\"{b:05}\")\n}\n"),
+        ("int_prec.slime", "fn main() {\n    let x = 42\n    println(\"{x:.2}\")\n}\n"),
+        ("uint_plus.slime", "fn main() {\n    let x = 42u32\n    println(\"{x:+5}\")\n}\n"),
+        ("float_hex.slime", "fn main() {\n    let f = 1.5\n    println(\"{f:x}\")\n}\n"),
+    ] {
+        check_err(name, src, "E0302");
+    }
 
     let _ = fs::remove_dir_all(&dir);
-
-    assert_all3_stdout(
-        "fn main() {\n    let x = 26u32\n    let y = 3.14159\n    println(\"{{{x:x},{x:X},{x:b},{y:.2}}}\")\n}\n",
-        "{1a,1A,11010,3.14}",
-        "valid_fmt_specs",
-    );
 }
 
 #[test]
