@@ -1286,7 +1286,8 @@ impl<'m> Vm<'m> {
             MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
                 let _threads = arg_u64(&args, 0, "ParForReduce")?;
                 let len = arg_u64(&args, 1, "ParForReduce")? as usize;
-                let leaf = arg_u64(&args, 2, "ParForReduce")?.max(1) as usize;
+                let raw_leaf = arg_u64(&args, 2, "ParForReduce")? as usize;
+                let leaf = if raw_leaf > 0 { raw_leaf } else { len.div_ceil(256).max(1) };
                 let identity = args.get(3).cloned().ok_or_else(|| VmError::Runtime("ParForReduce expects identity".into()))?;
                 let user_ctx = arg_u64(&args, 4, "ParForReduce")?;
                 if len == 0 {

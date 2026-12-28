@@ -602,7 +602,7 @@ pub fn run_par_for_array() -> i32 {
         true,
     );
 
-    // Also verify bit-identical `f64` `ParForReduce` across threads = 1, 2, 4, 8, 16 on VM + native!
+    // Also verify bit-identical `f64` `ParForReduce` across threads = 0 (auto), 1, 2, 4, 8, 16 on VM + JIT + native!
     let f64_src = r#"
 pub fn par_f64_sum() -> u64 {
     let s = par for i in 0u64..1000u64 {
@@ -610,36 +610,54 @@ pub fn par_f64_sum() -> u64 {
     }
     s.to_bits()
 }
+pub fn par_f32_short() -> u64 {
+    let s = par for i in 0usize..4usize {
+        1.0f32 / (i.to_f32() + 1.0f32)
+    }
+    s.to_bits().to_u64()
+}
 "#;
     let fmir = compile_mir_opts("t12_f64", f64_src, PointerWidth::W64, Edition::V05, None, false);
     let mut vm = Vm::new(&fmir);
     let vm_bits = as_u64(vm.call_by_name("par_f64_sum", vec![]).expect("vm f64"));
-    let par_fn = fmir.functions.iter().find(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ParForReduce { .. }))).expect("par fn");
+    let vm_short_bits = as_u64(vm.call_by_name("par_f32_short", vec![]).expect("vm short f32"));
+    let par_fns: Vec<_> = fmir
+        .functions
+        .iter()
+        .filter(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ParForReduce { .. })))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(par_fns.len(), 2);
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let mut prev_bits = None;
-    for threads in [1u64, 2, 4, 8, 16] {
+    for threads in [0u64, 1, 2, 4, 8, 16] {
         let mut tm = fmir.clone();
-        // Patch the `threads` argument inside `par_f64_sum`'s call to `par_fn` to test 1..16 threads.
+        // Patch the `threads` argument inside both functions to test auto (0) and 1..16 threads.
         for f in &mut tm.functions {
-            if f.name == "par_f64_sum" {
+            if f.name == "par_f64_sum" || f.name == "par_f32_short" {
                 for bb in &mut f.blocks {
                     if let slime_mir::Terminator::Call { callee: slime_mir::Operand::FuncRef(fid), args, .. } = &mut bb.terminator {
-                        if *fid == par_fn.id {
+                        if par_fns.contains(fid) {
                             args[0] = slime_mir::Operand::Const(slime_mir::ConstValue::U64(threads));
                         }
                     }
                 }
             }
         }
+        let mut jit = LiveSession::new(tm.clone(), JitOptions::default()).expect("jit compile");
+        let jit_bits = as_u64(jit.call_by_name("par_f64_sum", vec![]).expect("jit f64"));
+        let jit_short_bits = as_u64(jit.call_by_name("par_f32_short", vec![]).expect("jit short f32"));
+        assert_eq!(jit_bits, vm_bits, "JIT par_f64_sum mismatch on threads={threads}");
+        assert_eq!(jit_short_bits, vm_short_bits, "JIT par_f32_short mismatch on threads={threads}");
         let ir = emit_module(&tm, &opts).expect("emit");
         let c_src = format!(
-            "#include <stdint.h>\nextern uint64_t par_f64_sum(void);\nint main(void) {{ return par_f64_sum() == {vm_bits}ULL ? 0 : 1; }}\n"
+            "#include <stdint.h>\nextern uint64_t par_f64_sum(void);\nextern uint64_t par_f32_short(void);\nint main(void) {{ return (par_f64_sum() == {vm_bits}ULL && par_f32_short() == {vm_short_bits}ULL) ? 0 : 1; }}\n"
         );
         let out_bin = std::env::temp_dir().join(format!("slime_pf_t{threads}_{}", std::process::id()));
         let bin = compile_native(&ir.llvm_ir, &out_bin, &opts, Some(&c_src)).expect("compile");
         let r = Command::new(&bin.path).output().expect("run");
         let _ = fs::remove_file(&bin.path);
-        assert!(r.status.success(), "par_f64_sum mismatch on threads={threads} vs VM bits {vm_bits}");
+        assert!(r.status.success(), "native par_for mismatch on threads={threads} vs VM bits {vm_bits}/{vm_short_bits}");
         if let Some(pb) = prev_bits {
             assert_eq!(pb, vm_bits);
         }

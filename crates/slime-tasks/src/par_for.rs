@@ -8,8 +8,14 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+const PAR_TARGET_CHUNKS: usize = 256;
+
 /// Partition `0..len` into deterministic leaves of at most `leaf_size` elements,
 /// run `map_leaf` across `threads` scoped workers, and reduce in fixed binary-tree order.
+///
+/// Passing `threads == 0` uses detected hardware parallelism (respecting OS affinity
+/// and cgroup quotas). Passing `leaf_size == 0` derives the chunk size from `len` alone
+/// so the binary reduction tree stays independent of `threads`.
 pub fn par_for_reduce<T, M, R>(
     threads: usize,
     len: usize,
@@ -26,11 +32,20 @@ where
     if len == 0 {
         return identity;
     }
-    let leaf = leaf_size.max(1);
+    let leaf = if leaf_size > 0 {
+        leaf_size
+    } else {
+        len.div_ceil(PAR_TARGET_CHUNKS).max(1)
+    };
     let mut ranges = Vec::new();
     build_tree_ranges(0..len, leaf, &mut ranges);
 
-    let workers = threads.max(1).min(ranges.len());
+    let requested = if threads == 0 {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        threads
+    };
+    let workers = requested.min(ranges.len());
     if workers == 1 {
         let mut results: Vec<Option<T>> = ranges.into_iter().map(|r| Some(map_leaf(r))).collect();
         let n = results.len();

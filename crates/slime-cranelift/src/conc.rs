@@ -1051,9 +1051,9 @@ pub(super) extern "C" fn rt_par_for_reduce(
     };
     let trapped = Arc::new(AtomicU64::new(0));
     let res = par_for_reduce(
-        threads.max(1) as usize,
+        threads as usize,
         len as usize,
-        leaf.max(1) as usize,
+        leaf as usize,
         identity.clone(),
         |range| {
             let mut acc = identity.clone();

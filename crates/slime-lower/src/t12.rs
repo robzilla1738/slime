@@ -1222,7 +1222,7 @@ impl<'a> MirLowerCtx<'a> {
             vec![
                 Operand::Const(ConstValue::U64(0)),
                 len_u64,
-                Operand::Const(ConstValue::U64(64)),
+                Operand::Const(ConstValue::U64(0)),
                 Operand::Const(zero),
                 ctx_op,
             ],

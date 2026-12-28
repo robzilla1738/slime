@@ -1,10 +1,20 @@
 #ifndef _WIN32
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdatomic.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#include <stdio.h>
+#endif
 #endif
 
 #include "slime_tasks.h"
@@ -13,7 +23,6 @@
 #include <string.h>
 
 #if defined(SLIME_RECORD_HEAP) && !defined(_WIN32)
-#include <stdatomic.h>
 extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_tls_flush(void);
 #define SLIME_REC_TLS_FLUSH() do { \
@@ -3286,6 +3295,146 @@ bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id) {
 }
 
 /* Deterministic fixed-arity binary chunk-tree parallel reduction */
+#define ST_PAR_TARGET_CHUNKS 256u
+
+#ifdef _WIN32
+typedef volatile LONG64 st_atomic_idx_t;
+static inline void st_atomic_idx_init(st_atomic_idx_t *p) { *p = 0; }
+static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
+    return (size_t)InterlockedExchangeAdd64(p, 1);
+}
+#else
+typedef _Atomic size_t st_atomic_idx_t;
+static inline void st_atomic_idx_init(st_atomic_idx_t *p) { atomic_init(p, 0); }
+static inline size_t st_atomic_idx_next(st_atomic_idx_t *p) {
+    return atomic_fetch_add_explicit(p, 1, memory_order_relaxed);
+}
+#endif
+
+static size_t st_resolve_leaf_size(size_t len, size_t leaf_size) {
+    if (leaf_size > 0) {
+        return leaf_size;
+    }
+    return len / ST_PAR_TARGET_CHUNKS + (len % ST_PAR_TARGET_CHUNKS != 0 ? 1u : 0u);
+}
+
+#ifdef __linux__
+static bool st_read_first_line(const char *path, char *buf, size_t buf_sz) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return false;
+    }
+    bool ok = fgets(buf, (int)buf_sz, f) != NULL;
+    fclose(f);
+    return ok;
+}
+
+static size_t st_quota_to_cpus(long long quota, long long period) {
+    if (quota <= 0 || period <= 0) {
+        return 0;
+    }
+    uint64_t q = (uint64_t)quota;
+    uint64_t p = (uint64_t)period;
+    size_t cpus = (size_t)(q / p + (q % p != 0 ? 1u : 0u));
+    return cpus > 0 ? cpus : 1u;
+}
+
+static size_t st_cgroup_cpu_limit(void) {
+    size_t limit = 0;
+    char line[512];
+    char cg_rel[400] = "";
+    bool has_v2 = false;
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (f) {
+        while (fgets(line, (int)sizeof(line), f)) {
+            if (strncmp(line, "0::/", 4) == 0) {
+                has_v2 = true;
+                size_t len = strcspn(line + 3, "\r\n");
+                if (len < sizeof(cg_rel)) {
+                    memcpy(cg_rel, line + 3, len);
+                    cg_rel[len] = '\0';
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (has_v2) {
+        const char *root = "/sys/fs/cgroup";
+        size_t root_len = strlen(root);
+        char dir[512];
+        int n = (cg_rel[0] == '\0' || strcmp(cg_rel, "/") == 0)
+            ? snprintf(dir, sizeof(dir), "%s", root)
+            : snprintf(dir, sizeof(dir), "%s%s", root, cg_rel);
+        if (n > 0 && (size_t)n < sizeof(dir)) {
+            for (;;) {
+                char path[544];
+                int pn = snprintf(path, sizeof(path), "%s/cpu.max", dir);
+                if (pn > 0 && (size_t)pn < sizeof(path) && st_read_first_line(path, line, sizeof(line))) {
+                    long long quota = 0, period = 0;
+                    if (sscanf(line, "%lld %lld", &quota, &period) == 2) {
+                        size_t cpus = st_quota_to_cpus(quota, period);
+                        if (cpus > 0 && (limit == 0 || cpus < limit)) {
+                            limit = cpus;
+                        }
+                    }
+                }
+                if (strlen(dir) <= root_len) {
+                    break;
+                }
+                char *slash = strrchr(dir, '/');
+                if (!slash || (size_t)(slash - dir) < root_len) {
+                    break;
+                }
+                *slash = '\0';
+            }
+        }
+        if (limit > 0) {
+            return limit;
+        }
+    }
+    char qbuf[64], pbuf[64];
+    if (st_read_first_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", qbuf, sizeof(qbuf))
+        && st_read_first_line("/sys/fs/cgroup/cpu/cpu.cfs_period_us", pbuf, sizeof(pbuf))) {
+        long long quota = 0, period = 0;
+        if (sscanf(qbuf, "%lld", &quota) == 1 && sscanf(pbuf, "%lld", &period) == 1) {
+            return st_quota_to_cpus(quota, period);
+        }
+    }
+    return 0;
+}
+#endif
+
+static size_t st_detect_hw_threads(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (size_t)si.dwNumberOfProcessors : 1u;
+#elif defined(__linux__)
+    size_t count = 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int c = CPU_COUNT(&set);
+        if (c > 0) {
+            count = (size_t)c;
+        }
+    }
+    if (count == 0) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        count = n > 0 ? (size_t)n : 1u;
+    }
+    size_t cg = st_cgroup_cpu_limit();
+    if (cg > 0 && cg < count) {
+        count = cg;
+    }
+    return count > 0 ? count : 1u;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (size_t)n : 1u;
+#endif
+}
+
 typedef struct st_range_t {
     size_t start;
     size_t end;
@@ -3296,8 +3445,7 @@ typedef struct st_pf_ctx_t {
     size_t n_ranges;
     size_t accum_size;
     uint8_t *results;
-    st_mutex_t idx_mu;
-    size_t next_idx;
+    st_atomic_idx_t next_idx;
     slime_reduce_leaf_fn map_leaf;
     void *user_ctx;
 } st_pf_ctx_t;
@@ -3327,10 +3475,7 @@ static bool build_ranges(size_t lo, size_t hi, size_t leaf, st_range_t **out, si
 static st_thread_ret_t ST_THREAD_CALL pf_worker(void *arg) {
     st_pf_ctx_t *ctx = (st_pf_ctx_t *)arg;
     for (;;) {
-        size_t idx;
-        st_mutex_lock(&ctx->idx_mu);
-        idx = ctx->next_idx++;
-        st_mutex_unlock(&ctx->idx_mu);
+        size_t idx = st_atomic_idx_next(&ctx->next_idx);
         if (idx >= ctx->n_ranges) {
             break;
         }
@@ -3356,11 +3501,12 @@ static bool reduce_tree(
         return true;
     }
     size_t mid = lo + (hi - lo) / 2;
-    uint8_t *left = (uint8_t *)malloc(accum_size);
-    uint8_t *right = (uint8_t *)malloc(accum_size);
+    uint64_t lstack[8], rstack[8];
+    uint8_t *left = accum_size <= sizeof(lstack) ? (uint8_t *)lstack : (uint8_t *)malloc(accum_size);
+    uint8_t *right = accum_size <= sizeof(rstack) ? (uint8_t *)rstack : (uint8_t *)malloc(accum_size);
     if (!left || !right) {
-        free(left);
-        free(right);
+        if (accum_size > sizeof(lstack)) free(left);
+        if (accum_size > sizeof(rstack)) free(right);
         return false;
     }
     bool ok = reduce_tree(results, lo, mid, accum_size, left, merge, user_ctx)
@@ -3368,8 +3514,8 @@ static bool reduce_tree(
     if (ok) {
         merge(left, right, out, user_ctx);
     }
-    free(left);
-    free(right);
+    if (accum_size > sizeof(lstack)) free(left);
+    if (accum_size > sizeof(rstack)) free(right);
     return ok;
 }
 
@@ -3390,7 +3536,7 @@ bool slime_par_for_reduce(
         memcpy(out_result, identity, accum_size);
         return true;
     }
-    size_t leaf = leaf_size == 0 ? 1 : leaf_size;
+    size_t leaf = st_resolve_leaf_size(len, leaf_size);
     st_range_t *ranges = NULL;
     size_t n_ranges = 0, rcap = 0;
     if (!build_ranges(0, len, leaf, &ranges, &n_ranges, &rcap)) {
@@ -3402,7 +3548,10 @@ bool slime_par_for_reduce(
         free(ranges);
         return false;
     }
-    size_t workers = threads == 0 ? 1 : threads;
+    size_t workers = threads == 0 ? st_detect_hw_threads() : threads;
+    if (workers == 0) {
+        workers = 1;
+    }
     if (workers > n_ranges) {
         workers = n_ranges;
     }
@@ -3416,32 +3565,27 @@ bool slime_par_for_reduce(
         ctx.n_ranges = n_ranges;
         ctx.accum_size = accum_size;
         ctx.results = results;
-        ctx.next_idx = 0;
+        st_atomic_idx_init(&ctx.next_idx);
         ctx.map_leaf = map_leaf;
         ctx.user_ctx = user_ctx;
-        st_mutex_init(&ctx.idx_mu);
-        st_thread_t *ts = (st_thread_t *)calloc(workers, sizeof(st_thread_t));
+        size_t spawn = workers - 1;
+        st_thread_t *ts = (st_thread_t *)calloc(spawn, sizeof(st_thread_t));
         if (!ts) {
-            st_mutex_destroy(&ctx.idx_mu);
             free(results);
             free(ranges);
             return false;
         }
         size_t started = 0;
-        for (size_t i = 0; i < workers; i++) {
+        for (size_t i = 0; i < spawn; i++) {
             if (st_thread_start(&ts[started], pf_worker, &ctx)) {
                 started++;
             }
         }
-        /* Run remaining work on calling thread if any spawn failed, then join. */
-        if (started < workers) {
-            (void)pf_worker(&ctx);
-        }
+        (void)pf_worker(&ctx);
         for (size_t i = 0; i < started; i++) {
             st_thread_join(ts[i]);
         }
         free(ts);
-        st_mutex_destroy(&ctx.idx_mu);
     }
     bool ok = reduce_tree(results, 0, n_ranges, accum_size, out_result, merge, user_ctx);
     free(results);

@@ -244,7 +244,10 @@ void slime_lock_destroy(slime_lock_t *lock);
 bool slime_lock_poll_acquire(slime_lock_t *lock, slime_task_id_t task_id);
 bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id);
 
-/* Deterministic fixed-arity binary chunk-tree parallel reduction. */
+/* Deterministic fixed-arity binary chunk-tree parallel reduction.
+ * `threads == 0` uses detected hardware parallelism (respecting Linux affinity
+ * and cgroup CPU limits). `leaf_size == 0` derives a deterministic chunk size
+ * from `len` alone so results stay bit-exact across thread counts. */
 typedef void (*slime_reduce_leaf_fn)(size_t start, size_t end, void *out_accum, void *user_ctx);
 typedef void (*slime_reduce_merge_fn)(const void *left, const void *right, void *out_accum, void *user_ctx);
 bool slime_par_for_reduce(

@@ -168,6 +168,26 @@ fn par_for_reduce_bit_exact_f64_across_thread_counts() {
             _ => unreachable!(),
         }
     }
+    // Auto threads (0) and auto leaf (0) must match explicit 1, 2, 4 threads bit-for-bit,
+    // including short loops (len = 4) that previously collapsed into a single leaf.
+    for len in [4usize, 1000usize] {
+        let mut expected = None;
+        for threads in [0usize, 1, 2, 4] {
+            let bits = par_for_reduce(
+                threads,
+                len,
+                0,
+                0.0f64,
+                |r| r.fold(0.0f64, |acc, i| acc + 1.0f64 / (i as f64 + 1.0f64)),
+                |a, b| a + b,
+            )
+            .to_bits();
+            match expected {
+                None => expected = Some(bits),
+                Some(want) => assert_eq!(bits, want, "auto mismatch len={len} threads={threads}"),
+            }
+        }
+    }
     // Also verify disarm_on_cancel suppresses handlers for normally consumed resources.
     let mut f = TaskFrame::new(TaskId(99), 0);
     let fired = Arc::new(AtomicUsize::new(0));
