@@ -1,0 +1,2214 @@
+{
+  "binary_sha256": {
+    "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+    "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+  },
+  "pairs": 5,
+  "orders": 2000,
+  "window": 100,
+  "budgets": {
+    "growth": 50331648,
+    "full": 65536
+  },
+  "clients": 1,
+  "smoke": false,
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.14",
+  "blocks": [
+    {
+      "default": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1031665.0,
+            "elapsed_ns": 148009584,
+            "rps": 675.6319239435197
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1131042.5,
+            "elapsed_ns": 123823026,
+            "rps": 807.6042334807744
+          },
+          {
+            "end_order": 300,
+            "median_ns": 799642.0,
+            "elapsed_ns": 84792738,
+            "rps": 1179.3462784513456
+          },
+          {
+            "end_order": 400,
+            "median_ns": 683057.5,
+            "elapsed_ns": 172003009,
+            "rps": 581.3851779767411
+          },
+          {
+            "end_order": 500,
+            "median_ns": 593443.5,
+            "elapsed_ns": 64105605,
+            "rps": 1559.926000230401
+          },
+          {
+            "end_order": 600,
+            "median_ns": 611855.0,
+            "elapsed_ns": 72040832,
+            "rps": 1388.1016810022404
+          },
+          {
+            "end_order": 700,
+            "median_ns": 611869.0,
+            "elapsed_ns": 68327943,
+            "rps": 1463.5300816826873
+          },
+          {
+            "end_order": 800,
+            "median_ns": 665167.5,
+            "elapsed_ns": 76917980,
+            "rps": 1300.086143707882
+          },
+          {
+            "end_order": 900,
+            "median_ns": 623586.0,
+            "elapsed_ns": 72808069,
+            "rps": 1373.4741406203204
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 638851.0,
+            "elapsed_ns": 71436215,
+            "rps": 1399.8502020298808
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 662530.5,
+            "elapsed_ns": 85223687,
+            "rps": 1173.3827005161136
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 659595.0,
+            "elapsed_ns": 77291700,
+            "rps": 1293.7999811105203
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 648940.5,
+            "elapsed_ns": 69702473,
+            "rps": 1434.669326581856
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 671650.0,
+            "elapsed_ns": 76257451,
+            "rps": 1311.347267560779
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 786538.0,
+            "elapsed_ns": 89094715,
+            "rps": 1122.4010313069637
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 580160.5,
+            "elapsed_ns": 66044725,
+            "rps": 1514.12546573553
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 629473.5,
+            "elapsed_ns": 65656633,
+            "rps": 1523.0753608702414
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 692597.5,
+            "elapsed_ns": 73539279,
+            "rps": 1359.8175201037802
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 657889.0,
+            "elapsed_ns": 74058428,
+            "rps": 1350.2852099426145
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 673307.5,
+            "elapsed_ns": 75891586,
+            "rps": 1317.6691286962957
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1218.7173739336652,
+        "median_post_window_rps": 1350.2852099426145,
+        "archive": null
+      },
+      "growth": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1196293.5,
+            "elapsed_ns": 133031844,
+            "rps": 751.699720857812
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1139124.0,
+            "elapsed_ns": 131668156,
+            "rps": 759.4850800523097
+          },
+          {
+            "end_order": 300,
+            "median_ns": 851471.0,
+            "elapsed_ns": 136924892,
+            "rps": 730.3273973004119
+          },
+          {
+            "end_order": 400,
+            "median_ns": 917394.0,
+            "elapsed_ns": 110828220,
+            "rps": 902.2972668874407
+          },
+          {
+            "end_order": 500,
+            "median_ns": 769103.5,
+            "elapsed_ns": 91048079,
+            "rps": 1098.3208113594576
+          },
+          {
+            "end_order": 600,
+            "median_ns": 688025.5,
+            "elapsed_ns": 73944084,
+            "rps": 1352.3732338073185
+          },
+          {
+            "end_order": 700,
+            "median_ns": 683580.5,
+            "elapsed_ns": 83842886,
+            "rps": 1192.7070353947502
+          },
+          {
+            "end_order": 800,
+            "median_ns": 774862.5,
+            "elapsed_ns": 86226509,
+            "rps": 1159.7361549219163
+          },
+          {
+            "end_order": 900,
+            "median_ns": 726274.5,
+            "elapsed_ns": 78063384,
+            "rps": 1281.0103133627924
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 764842.5,
+            "elapsed_ns": 83995425,
+            "rps": 1190.5410324431361
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 751952.0,
+            "elapsed_ns": 88804657,
+            "rps": 1126.0670710095756
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 762083.5,
+            "elapsed_ns": 81096482,
+            "rps": 1233.0991127333982
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 787538.0,
+            "elapsed_ns": 82736150,
+            "rps": 1208.6615101137772
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 819618.0,
+            "elapsed_ns": 138263408,
+            "rps": 723.2571614320399
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 914219.5,
+            "elapsed_ns": 108286156,
+            "rps": 923.4790825892832
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 845774.0,
+            "elapsed_ns": 95354035,
+            "rps": 1048.7233183157903
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 747764.0,
+            "elapsed_ns": 81922001,
+            "rps": 1220.673308504757
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 893432.5,
+            "elapsed_ns": 113655177,
+            "rps": 879.8543334282081
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 858169.0,
+            "elapsed_ns": 106313448,
+            "rps": 940.614775282239
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 852592.0,
+            "elapsed_ns": 101787426,
+            "rps": 982.4396188189296
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1013.4627457695498,
+        "median_post_window_rps": 1098.3208113594576,
+        "archive": {
+          "exchanges": 2000,
+          "tx_outcomes": {
+            "committed": 2000
+          },
+          "events": 36058,
+          "snapshots": {
+            "orders": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "requests": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "ledger": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            }
+          },
+          "committed_batches": 2000,
+          "sha256": "a3c6042f972bf86b9fe347e9d3f225bee855dac5079ed90d1cef044e028f4948",
+          "bytes": 19446892,
+          "frame_bytes": 19446359,
+          "warnings": 0,
+          "complete": true,
+          "incomplete_reason": null,
+          "dropped_events": 0,
+          "dropped_bytes": 0
+        }
+      },
+      "full": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1099602.5,
+            "elapsed_ns": 120046645,
+            "rps": 833.0095355851053
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1198517.0,
+            "elapsed_ns": 136072639,
+            "rps": 734.9015991377958
+          },
+          {
+            "end_order": 300,
+            "median_ns": 884760.0,
+            "elapsed_ns": 110866973,
+            "rps": 901.9818733573613
+          },
+          {
+            "end_order": 400,
+            "median_ns": 854032.0,
+            "elapsed_ns": 93180457,
+            "rps": 1073.1864086049718
+          },
+          {
+            "end_order": 500,
+            "median_ns": 731180.5,
+            "elapsed_ns": 76675391,
+            "rps": 1304.199413864091
+          },
+          {
+            "end_order": 600,
+            "median_ns": 801070.0,
+            "elapsed_ns": 101507207,
+            "rps": 985.1517242514612
+          },
+          {
+            "end_order": 700,
+            "median_ns": 683475.5,
+            "elapsed_ns": 75877043,
+            "rps": 1317.9216802109697
+          },
+          {
+            "end_order": 800,
+            "median_ns": 748766.5,
+            "elapsed_ns": 85034992,
+            "rps": 1175.9864691937644
+          },
+          {
+            "end_order": 900,
+            "median_ns": 701845.0,
+            "elapsed_ns": 78809062,
+            "rps": 1268.8896106896946
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 693277.5,
+            "elapsed_ns": 76792819,
+            "rps": 1302.2050929006787
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 706738.5,
+            "elapsed_ns": 75341966,
+            "rps": 1327.281531251786
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 808654.5,
+            "elapsed_ns": 96671960,
+            "rps": 1034.4261148734338
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 655901.0,
+            "elapsed_ns": 76324007,
+            "rps": 1310.2037475574364
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 813910.0,
+            "elapsed_ns": 89335201,
+            "rps": 1119.3795825231311
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 779917.5,
+            "elapsed_ns": 93125333,
+            "rps": 1073.8216635424005
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 719151.5,
+            "elapsed_ns": 79745819,
+            "rps": 1253.9842370921037
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 661306.5,
+            "elapsed_ns": 71004231,
+            "rps": 1408.3667774671062
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 652646.0,
+            "elapsed_ns": 73611195,
+            "rps": 1358.4890178728929
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 689073.0,
+            "elapsed_ns": 73244384,
+            "rps": 1365.2923888335247
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 695680.5,
+            "elapsed_ns": 79067348,
+            "rps": 1264.7445820492171
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1156.9225183177932,
+        "median_post_window_rps": 1264.7445820492171,
+        "archive": {
+          "events": 129,
+          "requests_started": 6,
+          "exchanges": 5,
+          "sha256": "b2803212cbd4d5d1ee62e5f9984db6564ee236dfa297886118abdc9730993faa",
+          "bytes": 65971,
+          "frame_bytes": 65411,
+          "warnings": 1,
+          "complete": false,
+          "incomplete_reason": "byte_limit_exceeded",
+          "dropped_events": 35929,
+          "dropped_bytes": 790960
+        }
+      }
+    },
+    {
+      "default": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1011196.5,
+            "elapsed_ns": 110116078,
+            "rps": 908.132598038953
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1001013.5,
+            "elapsed_ns": 109020908,
+            "rps": 917.255247956658
+          },
+          {
+            "end_order": 300,
+            "median_ns": 640366.5,
+            "elapsed_ns": 71124004,
+            "rps": 1405.9950843037464
+          },
+          {
+            "end_order": 400,
+            "median_ns": 578488.0,
+            "elapsed_ns": 66276918,
+            "rps": 1508.8209140925956
+          },
+          {
+            "end_order": 500,
+            "median_ns": 652550.5,
+            "elapsed_ns": 69731808,
+            "rps": 1434.0657853013076
+          },
+          {
+            "end_order": 600,
+            "median_ns": 683295.0,
+            "elapsed_ns": 82111275,
+            "rps": 1217.8595448676201
+          },
+          {
+            "end_order": 700,
+            "median_ns": 726729.0,
+            "elapsed_ns": 121137842,
+            "rps": 825.5058728881764
+          },
+          {
+            "end_order": 800,
+            "median_ns": 783815.5,
+            "elapsed_ns": 90148664,
+            "rps": 1109.2787797720441
+          },
+          {
+            "end_order": 900,
+            "median_ns": 756282.0,
+            "elapsed_ns": 81198490,
+            "rps": 1231.5499955725777
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 756055.5,
+            "elapsed_ns": 85504628,
+            "rps": 1169.5273383330782
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 754165.5,
+            "elapsed_ns": 78923675,
+            "rps": 1267.0469285673785
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 734535.5,
+            "elapsed_ns": 80120845,
+            "rps": 1248.1146448218312
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 720644.0,
+            "elapsed_ns": 77559648,
+            "rps": 1289.3302455421149
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 682572.5,
+            "elapsed_ns": 74451385,
+            "rps": 1343.1583576316277
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 707010.5,
+            "elapsed_ns": 78385495,
+            "rps": 1275.7462334070863
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 723449.5,
+            "elapsed_ns": 84228470,
+            "rps": 1187.2470199209365
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 721585.0,
+            "elapsed_ns": 76213693,
+            "rps": 1312.1001760143024
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 738271.0,
+            "elapsed_ns": 84685435,
+            "rps": 1180.840601456437
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 721006.5,
+            "elapsed_ns": 78436714,
+            "rps": 1274.913173950658
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 704298.0,
+            "elapsed_ns": 73874763,
+            "rps": 1353.6422445104831
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1215.5062827408613,
+        "median_post_window_rps": 1267.0469285673785,
+        "archive": null
+      },
+      "growth": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1174881.5,
+            "elapsed_ns": 121287282,
+            "rps": 824.4887538991928
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1368066.5,
+            "elapsed_ns": 139099682,
+            "rps": 718.9089044790196
+          },
+          {
+            "end_order": 300,
+            "median_ns": 789279.5,
+            "elapsed_ns": 83227276,
+            "rps": 1201.5291717585471
+          },
+          {
+            "end_order": 400,
+            "median_ns": 943128.0,
+            "elapsed_ns": 115986464,
+            "rps": 862.1695717872734
+          },
+          {
+            "end_order": 500,
+            "median_ns": 856375.5,
+            "elapsed_ns": 90246889,
+            "rps": 1108.07143723259
+          },
+          {
+            "end_order": 600,
+            "median_ns": 839598.0,
+            "elapsed_ns": 91211652,
+            "rps": 1096.3511547844787
+          },
+          {
+            "end_order": 700,
+            "median_ns": 961867.0,
+            "elapsed_ns": 135523086,
+            "rps": 737.8816624645044
+          },
+          {
+            "end_order": 800,
+            "median_ns": 877107.0,
+            "elapsed_ns": 108010045,
+            "rps": 925.8398142506097
+          },
+          {
+            "end_order": 900,
+            "median_ns": 878381.0,
+            "elapsed_ns": 100445038,
+            "rps": 995.5693381289775
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 830712.0,
+            "elapsed_ns": 94190995,
+            "rps": 1061.672615306803
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 810602.5,
+            "elapsed_ns": 101257787,
+            "rps": 987.5783676765521
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 759977.5,
+            "elapsed_ns": 79120713,
+            "rps": 1263.8915425345067
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 667499.5,
+            "elapsed_ns": 81159316,
+            "rps": 1232.1444404484632
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 711221.5,
+            "elapsed_ns": 82587428,
+            "rps": 1210.838046681875
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 794939.0,
+            "elapsed_ns": 88968807,
+            "rps": 1123.989444974799
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 685203.0,
+            "elapsed_ns": 82492331,
+            "rps": 1212.2338984456628
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 862714.0,
+            "elapsed_ns": 106111010,
+            "rps": 942.409274965906
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 749057.0,
+            "elapsed_ns": 86868130,
+            "rps": 1151.1701702338937
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 783965.5,
+            "elapsed_ns": 94066381,
+            "rps": 1063.079061157886
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 824219.0,
+            "elapsed_ns": 91864724,
+            "rps": 1088.5571266724755
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1025.675489444813,
+        "median_post_window_rps": 1088.5571266724755,
+        "archive": {
+          "exchanges": 2000,
+          "tx_outcomes": {
+            "committed": 2000
+          },
+          "events": 36058,
+          "snapshots": {
+            "orders": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "requests": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "ledger": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            }
+          },
+          "committed_batches": 2000,
+          "sha256": "384750a20e0bccc8d41c0d29ebedf242389d866a95686e86b77a1ac3f3f17886",
+          "bytes": 19446889,
+          "frame_bytes": 19446356,
+          "warnings": 0,
+          "complete": true,
+          "incomplete_reason": null,
+          "dropped_events": 0,
+          "dropped_bytes": 0
+        }
+      },
+      "full": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1060709.5,
+            "elapsed_ns": 111475905,
+            "rps": 897.0548388909693
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1057422.0,
+            "elapsed_ns": 113816342,
+            "rps": 878.6084514998734
+          },
+          {
+            "end_order": 300,
+            "median_ns": 739204.5,
+            "elapsed_ns": 81150863,
+            "rps": 1232.2727855648313
+          },
+          {
+            "end_order": 400,
+            "median_ns": 659269.5,
+            "elapsed_ns": 81126254,
+            "rps": 1232.6465856540103
+          },
+          {
+            "end_order": 500,
+            "median_ns": 887921.0,
+            "elapsed_ns": 134807097,
+            "rps": 741.800708014653
+          },
+          {
+            "end_order": 600,
+            "median_ns": 771028.0,
+            "elapsed_ns": 101001132,
+            "rps": 990.0879130740832
+          },
+          {
+            "end_order": 700,
+            "median_ns": 639936.0,
+            "elapsed_ns": 68039301,
+            "rps": 1469.738791114271
+          },
+          {
+            "end_order": 800,
+            "median_ns": 705780.0,
+            "elapsed_ns": 76076931,
+            "rps": 1314.4589126498806
+          },
+          {
+            "end_order": 900,
+            "median_ns": 717273.5,
+            "elapsed_ns": 78874423,
+            "rps": 1267.8381178141867
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 677891.5,
+            "elapsed_ns": 83666789,
+            "rps": 1195.2173759172233
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 709881.5,
+            "elapsed_ns": 81335415,
+            "rps": 1229.4767291714193
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 714648.5,
+            "elapsed_ns": 100206798,
+            "rps": 997.9362877157296
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 692039.0,
+            "elapsed_ns": 80303819,
+            "rps": 1245.270788429128
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 732565.5,
+            "elapsed_ns": 104691352,
+            "rps": 955.1887342136913
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 718227.0,
+            "elapsed_ns": 93335645,
+            "rps": 1071.4020350960236
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 746602.0,
+            "elapsed_ns": 82006708,
+            "rps": 1219.4124412359047
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 697232.5,
+            "elapsed_ns": 80943677,
+            "rps": 1235.4269500260039
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 665543.0,
+            "elapsed_ns": 75095964,
+            "rps": 1331.6294867724182
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 658398.0,
+            "elapsed_ns": 71420574,
+            "rps": 1400.1567671522773
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 713382.0,
+            "elapsed_ns": 83352409,
+            "rps": 1199.7253732642569
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1136.872581989071,
+        "median_post_window_rps": 1229.4767291714193,
+        "archive": {
+          "events": 129,
+          "requests_started": 6,
+          "exchanges": 5,
+          "sha256": "0de8120a705507a6f2d7dc638f72bbffd4228da07db3af8ee37767e3005b0bc8",
+          "bytes": 65971,
+          "frame_bytes": 65411,
+          "warnings": 1,
+          "complete": false,
+          "incomplete_reason": "byte_limit_exceeded",
+          "dropped_events": 35929,
+          "dropped_bytes": 790960
+        }
+      }
+    },
+    {
+      "default": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1044355.0,
+            "elapsed_ns": 114977384,
+            "rps": 869.7362604805828
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1068534.5,
+            "elapsed_ns": 115744326,
+            "rps": 863.9732370120674
+          },
+          {
+            "end_order": 300,
+            "median_ns": 726569.0,
+            "elapsed_ns": 82893088,
+            "rps": 1206.3732020696345
+          },
+          {
+            "end_order": 400,
+            "median_ns": 675553.5,
+            "elapsed_ns": 187796215,
+            "rps": 532.4920952214079
+          },
+          {
+            "end_order": 500,
+            "median_ns": 681751.5,
+            "elapsed_ns": 71611882,
+            "rps": 1396.416309796187
+          },
+          {
+            "end_order": 600,
+            "median_ns": 774589.5,
+            "elapsed_ns": 99077444,
+            "rps": 1009.3114634648831
+          },
+          {
+            "end_order": 700,
+            "median_ns": 776765.0,
+            "elapsed_ns": 85294265,
+            "rps": 1172.4117676610497
+          },
+          {
+            "end_order": 800,
+            "median_ns": 740222.5,
+            "elapsed_ns": 82735849,
+            "rps": 1208.6659073263393
+          },
+          {
+            "end_order": 900,
+            "median_ns": 701905.5,
+            "elapsed_ns": 80168341,
+            "rps": 1247.3751951534084
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 701429.0,
+            "elapsed_ns": 76171262,
+            "rps": 1312.8310779464307
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 729158.0,
+            "elapsed_ns": 81426550,
+            "rps": 1228.1006624989025
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 735098.5,
+            "elapsed_ns": 81999629,
+            "rps": 1219.5177126959927
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 782312.0,
+            "elapsed_ns": 81839958,
+            "rps": 1221.8970102599515
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 709919.0,
+            "elapsed_ns": 76055997,
+            "rps": 1314.8207103247887
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 717535.5,
+            "elapsed_ns": 92496697,
+            "rps": 1081.1196858197002
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 811726.0,
+            "elapsed_ns": 158871870,
+            "rps": 629.4380496685789
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 700266.0,
+            "elapsed_ns": 75230862,
+            "rps": 1329.2417146569449
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 739062.0,
+            "elapsed_ns": 81747020,
+            "rps": 1223.2861821752035
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 748359.0,
+            "elapsed_ns": 91013049,
+            "rps": 1098.7435439065446
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 677896.5,
+            "elapsed_ns": 73315398,
+            "rps": 1363.9699534878062
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1070.1272994485664,
+        "median_post_window_rps": 1219.5177126959927,
+        "archive": null
+      },
+      "growth": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 933865.5,
+            "elapsed_ns": 100100270,
+            "rps": 998.998304400178
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1000024.5,
+            "elapsed_ns": 107192493,
+            "rps": 932.9011500833366
+          },
+          {
+            "end_order": 300,
+            "median_ns": 810596.5,
+            "elapsed_ns": 90627555,
+            "rps": 1103.4171671077302
+          },
+          {
+            "end_order": 400,
+            "median_ns": 848103.5,
+            "elapsed_ns": 91721922,
+            "rps": 1090.2519029202201
+          },
+          {
+            "end_order": 500,
+            "median_ns": 790143.0,
+            "elapsed_ns": 87723782,
+            "rps": 1139.9417321063518
+          },
+          {
+            "end_order": 600,
+            "median_ns": 771209.5,
+            "elapsed_ns": 82115547,
+            "rps": 1217.7961866344262
+          },
+          {
+            "end_order": 700,
+            "median_ns": 832296.0,
+            "elapsed_ns": 94141875,
+            "rps": 1062.2265596473408
+          },
+          {
+            "end_order": 800,
+            "median_ns": 940173.0,
+            "elapsed_ns": 116023855,
+            "rps": 861.8917204569698
+          },
+          {
+            "end_order": 900,
+            "median_ns": 1089561.5,
+            "elapsed_ns": 136361231,
+            "rps": 733.3462690726222
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 828146.5,
+            "elapsed_ns": 109284213,
+            "rps": 915.0452499484074
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 823078.5,
+            "elapsed_ns": 109437512,
+            "rps": 913.7634634822473
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 928073.5,
+            "elapsed_ns": 101007436,
+            "rps": 990.0261204531516
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 938810.0,
+            "elapsed_ns": 115457913,
+            "rps": 866.1164696437913
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 878948.0,
+            "elapsed_ns": 98240593,
+            "rps": 1017.90916510449
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 873459.0,
+            "elapsed_ns": 97805690,
+            "rps": 1022.4354022756754
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 888907.0,
+            "elapsed_ns": 96226540,
+            "rps": 1039.2143373335464
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 855137.0,
+            "elapsed_ns": 87764619,
+            "rps": 1139.4113156236683
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 897185.0,
+            "elapsed_ns": 110264372,
+            "rps": 906.9112550697699
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 869558.0,
+            "elapsed_ns": 101700858,
+            "rps": 983.2758736411054
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 813892.0,
+            "elapsed_ns": 84999198,
+            "rps": 1176.4816886860508
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 990.565022480477,
+        "median_post_window_rps": 1017.90916510449,
+        "archive": {
+          "exchanges": 2000,
+          "tx_outcomes": {
+            "committed": 2000
+          },
+          "events": 36058,
+          "snapshots": {
+            "orders": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "requests": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "ledger": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            }
+          },
+          "committed_batches": 2000,
+          "sha256": "a21076560bd11d3e0309cb565c6480fb4886713208a06457cfd5315d6ec6d57a",
+          "bytes": 19446893,
+          "frame_bytes": 19446360,
+          "warnings": 0,
+          "complete": true,
+          "incomplete_reason": null,
+          "dropped_events": 0,
+          "dropped_bytes": 0
+        }
+      },
+      "full": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1017069.0,
+            "elapsed_ns": 110901108,
+            "rps": 901.7042462731752
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1103850.5,
+            "elapsed_ns": 119810333,
+            "rps": 834.65255037727
+          },
+          {
+            "end_order": 300,
+            "median_ns": 678026.0,
+            "elapsed_ns": 71380236,
+            "rps": 1400.94801591858
+          },
+          {
+            "end_order": 400,
+            "median_ns": 671013.5,
+            "elapsed_ns": 73750963,
+            "rps": 1355.9144983639062
+          },
+          {
+            "end_order": 500,
+            "median_ns": 709812.0,
+            "elapsed_ns": 74990305,
+            "rps": 1333.5057111715973
+          },
+          {
+            "end_order": 600,
+            "median_ns": 658322.5,
+            "elapsed_ns": 73014236,
+            "rps": 1369.5959237319144
+          },
+          {
+            "end_order": 700,
+            "median_ns": 729748.0,
+            "elapsed_ns": 77928182,
+            "rps": 1283.2328104356393
+          },
+          {
+            "end_order": 800,
+            "median_ns": 739809.5,
+            "elapsed_ns": 82744159,
+            "rps": 1208.5445209492068
+          },
+          {
+            "end_order": 900,
+            "median_ns": 673467.5,
+            "elapsed_ns": 73544082,
+            "rps": 1359.7287134537896
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 668332.0,
+            "elapsed_ns": 72567839,
+            "rps": 1378.0209164007213
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 718699.5,
+            "elapsed_ns": 83694387,
+            "rps": 1194.8232561880166
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 720674.5,
+            "elapsed_ns": 79654470,
+            "rps": 1255.4223259535843
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 696753.0,
+            "elapsed_ns": 76823969,
+            "rps": 1301.6770846609083
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 717571.0,
+            "elapsed_ns": 79586055,
+            "rps": 1256.5015315811295
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 692719.0,
+            "elapsed_ns": 78576257,
+            "rps": 1272.6490649713692
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 708303.0,
+            "elapsed_ns": 79275266,
+            "rps": 1261.4274924034944
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 773839.5,
+            "elapsed_ns": 88403605,
+            "rps": 1131.1755895022607
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 788064.5,
+            "elapsed_ns": 89504335,
+            "rps": 1117.2643202142108
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 693781.0,
+            "elapsed_ns": 82423657,
+            "rps": 1213.243911271736
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 727734.5,
+            "elapsed_ns": 79858717,
+            "rps": 1252.2114523828375
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1235.747399242934,
+        "median_post_window_rps": 1261.4274924034944,
+        "archive": {
+          "events": 129,
+          "requests_started": 6,
+          "exchanges": 5,
+          "sha256": "226deb4d43d1ba4143eb81c06ddc746116f0142be6349c4738af81bbbeb3a3bb",
+          "bytes": 65971,
+          "frame_bytes": 65411,
+          "warnings": 1,
+          "complete": false,
+          "incomplete_reason": "byte_limit_exceeded",
+          "dropped_events": 35929,
+          "dropped_bytes": 790960
+        }
+      }
+    },
+    {
+      "default": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 951929.5,
+            "elapsed_ns": 108322395,
+            "rps": 923.1701348553086
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1027944.5,
+            "elapsed_ns": 110704237,
+            "rps": 903.3077929980223
+          },
+          {
+            "end_order": 300,
+            "median_ns": 612073.5,
+            "elapsed_ns": 66389561,
+            "rps": 1506.2609014691332
+          },
+          {
+            "end_order": 400,
+            "median_ns": 668214.5,
+            "elapsed_ns": 79506706,
+            "rps": 1257.7555407716175
+          },
+          {
+            "end_order": 500,
+            "median_ns": 839124.0,
+            "elapsed_ns": 105284059,
+            "rps": 949.811404972523
+          },
+          {
+            "end_order": 600,
+            "median_ns": 799285.5,
+            "elapsed_ns": 91372983,
+            "rps": 1094.4154028549117
+          },
+          {
+            "end_order": 700,
+            "median_ns": 694680.0,
+            "elapsed_ns": 76329596,
+            "rps": 1310.1078119161014
+          },
+          {
+            "end_order": 800,
+            "median_ns": 702332.0,
+            "elapsed_ns": 75834852,
+            "rps": 1318.6549108053907
+          },
+          {
+            "end_order": 900,
+            "median_ns": 634624.0,
+            "elapsed_ns": 72302234,
+            "rps": 1383.0831285240786
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 650777.0,
+            "elapsed_ns": 75982895,
+            "rps": 1316.0856795466927
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 666667.0,
+            "elapsed_ns": 71890981,
+            "rps": 1390.9950679348776
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 700993.5,
+            "elapsed_ns": 86841677,
+            "rps": 1151.5208302575732
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 708286.0,
+            "elapsed_ns": 78225729,
+            "rps": 1278.3517811639697
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 741112.0,
+            "elapsed_ns": 81520080,
+            "rps": 1226.691632294767
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 630228.0,
+            "elapsed_ns": 67725648,
+            "rps": 1476.5454883502923
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 931041.0,
+            "elapsed_ns": 118431562,
+            "rps": 844.3695102155285
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 616686.0,
+            "elapsed_ns": 67190585,
+            "rps": 1488.3037556526706
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 619010.5,
+            "elapsed_ns": 69203810,
+            "rps": 1445.0071462828419
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 640687.5,
+            "elapsed_ns": 74615281,
+            "rps": 1340.20804666004
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 603167.0,
+            "elapsed_ns": 69130605,
+            "rps": 1446.5373187461616
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1234.9827069693984,
+        "median_post_window_rps": 1316.0856795466927,
+        "archive": null
+      },
+      "growth": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1167313.0,
+            "elapsed_ns": 136962504,
+            "rps": 730.1268382184368
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1366082.5,
+            "elapsed_ns": 154279401,
+            "rps": 648.1746710955923
+          },
+          {
+            "end_order": 300,
+            "median_ns": 867317.5,
+            "elapsed_ns": 90318779,
+            "rps": 1107.1894583517344
+          },
+          {
+            "end_order": 400,
+            "median_ns": 859410.5,
+            "elapsed_ns": 93372936,
+            "rps": 1070.974141800575
+          },
+          {
+            "end_order": 500,
+            "median_ns": 865008.5,
+            "elapsed_ns": 89790036,
+            "rps": 1113.7093207090372
+          },
+          {
+            "end_order": 600,
+            "median_ns": 894994.5,
+            "elapsed_ns": 96311877,
+            "rps": 1038.2935429656302
+          },
+          {
+            "end_order": 700,
+            "median_ns": 848025.5,
+            "elapsed_ns": 90636276,
+            "rps": 1103.3109965815454
+          },
+          {
+            "end_order": 800,
+            "median_ns": 902931.0,
+            "elapsed_ns": 101384890,
+            "rps": 986.3402722042703
+          },
+          {
+            "end_order": 900,
+            "median_ns": 884852.5,
+            "elapsed_ns": 99511906,
+            "rps": 1004.9048804270717
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 907010.5,
+            "elapsed_ns": 96209226,
+            "rps": 1039.4013563730364
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 869032.5,
+            "elapsed_ns": 93311503,
+            "rps": 1071.6792333738317
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 946278.5,
+            "elapsed_ns": 111022757,
+            "rps": 900.7162378430216
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 841710.0,
+            "elapsed_ns": 94439644,
+            "rps": 1058.8773502788722
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 889451.5,
+            "elapsed_ns": 98896385,
+            "rps": 1011.1593057724001
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 897498.0,
+            "elapsed_ns": 93470796,
+            "rps": 1069.8528768279666
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 925708.5,
+            "elapsed_ns": 102075606,
+            "rps": 979.6659938516555
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 936360.0,
+            "elapsed_ns": 97136662,
+            "rps": 1029.4774181142852
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 940108.0,
+            "elapsed_ns": 99668559,
+            "rps": 1003.32543184456
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 1005091.5,
+            "elapsed_ns": 144580589,
+            "rps": 691.6557796012298
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 752989.0,
+            "elapsed_ns": 85170592,
+            "rps": 1174.11418251032
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 983.6464022703138,
+        "median_post_window_rps": 1038.2935429656302,
+        "archive": {
+          "exchanges": 2000,
+          "tx_outcomes": {
+            "committed": 2000
+          },
+          "events": 36058,
+          "snapshots": {
+            "orders": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "requests": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "ledger": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            }
+          },
+          "committed_batches": 2000,
+          "sha256": "9ac43454efb06151bfd1c1a3156a84b4549f0a5d388e78898ccbe88151f54ea5",
+          "bytes": 19446897,
+          "frame_bytes": 19446364,
+          "warnings": 0,
+          "complete": true,
+          "incomplete_reason": null,
+          "dropped_events": 0,
+          "dropped_bytes": 0
+        }
+      },
+      "full": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1015078.5,
+            "elapsed_ns": 136119070,
+            "rps": 734.6509199629413
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1002072.0,
+            "elapsed_ns": 109222529,
+            "rps": 915.5620265851928
+          },
+          {
+            "end_order": 300,
+            "median_ns": 785463.0,
+            "elapsed_ns": 83443506,
+            "rps": 1198.4156082799302
+          },
+          {
+            "end_order": 400,
+            "median_ns": 813271.5,
+            "elapsed_ns": 93231949,
+            "rps": 1072.5936878140346
+          },
+          {
+            "end_order": 500,
+            "median_ns": 787276.5,
+            "elapsed_ns": 85654796,
+            "rps": 1167.4769501523301
+          },
+          {
+            "end_order": 600,
+            "median_ns": 769129.0,
+            "elapsed_ns": 85274781,
+            "rps": 1172.6796460491644
+          },
+          {
+            "end_order": 700,
+            "median_ns": 769052.0,
+            "elapsed_ns": 80974395,
+            "rps": 1234.9582852703006
+          },
+          {
+            "end_order": 800,
+            "median_ns": 802818.0,
+            "elapsed_ns": 88703650,
+            "rps": 1127.3493255350822
+          },
+          {
+            "end_order": 900,
+            "median_ns": 819208.0,
+            "elapsed_ns": 101259763,
+            "rps": 987.5590959066337
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 846876.0,
+            "elapsed_ns": 95305110,
+            "rps": 1049.2616817713133
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 861910.5,
+            "elapsed_ns": 103264481,
+            "rps": 968.3871843601287
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 1009263.0,
+            "elapsed_ns": 202328947,
+            "rps": 494.2446520022664
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 820134.0,
+            "elapsed_ns": 84156576,
+            "rps": 1188.2612714661775
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 809823.0,
+            "elapsed_ns": 93210649,
+            "rps": 1072.8387911986322
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 833429.0,
+            "elapsed_ns": 101756255,
+            "rps": 982.7405696092097
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 752658.0,
+            "elapsed_ns": 83437829,
+            "rps": 1198.4971468996396
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 764797.0,
+            "elapsed_ns": 80989440,
+            "rps": 1234.7288732950863
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 786554.5,
+            "elapsed_ns": 89095257,
+            "rps": 1122.394203318814
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 790593.5,
+            "elapsed_ns": 85964856,
+            "rps": 1163.2660677056215
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 824809.5,
+            "elapsed_ns": 88295378,
+            "rps": 1132.562114406487
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1035.1007304761968,
+        "median_post_window_rps": 1127.3493255350822,
+        "archive": {
+          "events": 129,
+          "requests_started": 6,
+          "exchanges": 5,
+          "sha256": "3231a4956527afc55ce0d368d92c7028ea91db8e07f8ac2767c20357db85e2c7",
+          "bytes": 65971,
+          "frame_bytes": 65411,
+          "warnings": 1,
+          "complete": false,
+          "incomplete_reason": "byte_limit_exceeded",
+          "dropped_events": 35929,
+          "dropped_bytes": 790960
+        }
+      }
+    },
+    {
+      "default": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 893373.5,
+            "elapsed_ns": 93367810,
+            "rps": 1071.0329395109513
+          },
+          {
+            "end_order": 200,
+            "median_ns": 900738.0,
+            "elapsed_ns": 106421459,
+            "rps": 939.6601112187345
+          },
+          {
+            "end_order": 300,
+            "median_ns": 689732.0,
+            "elapsed_ns": 89944760,
+            "rps": 1111.7935052581163
+          },
+          {
+            "end_order": 400,
+            "median_ns": 795838.5,
+            "elapsed_ns": 111407328,
+            "rps": 897.6070227624524
+          },
+          {
+            "end_order": 500,
+            "median_ns": 731508.0,
+            "elapsed_ns": 85685657,
+            "rps": 1167.0564654712282
+          },
+          {
+            "end_order": 600,
+            "median_ns": 628951.0,
+            "elapsed_ns": 67269146,
+            "rps": 1486.5656240083679
+          },
+          {
+            "end_order": 700,
+            "median_ns": 724993.5,
+            "elapsed_ns": 84531319,
+            "rps": 1182.9934890759246
+          },
+          {
+            "end_order": 800,
+            "median_ns": 738169.0,
+            "elapsed_ns": 79542190,
+            "rps": 1257.1944524031837
+          },
+          {
+            "end_order": 900,
+            "median_ns": 670899.0,
+            "elapsed_ns": 73421001,
+            "rps": 1362.0081262580443
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 691625.5,
+            "elapsed_ns": 77433821,
+            "rps": 1291.4253579195065
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 673646.0,
+            "elapsed_ns": 74864216,
+            "rps": 1335.7516493594217
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 685648.5,
+            "elapsed_ns": 73299901,
+            "rps": 1364.258322804556
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 626886.0,
+            "elapsed_ns": 67884548,
+            "rps": 1473.0892809362153
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 652317.5,
+            "elapsed_ns": 72687118,
+            "rps": 1375.759594705626
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 694115.5,
+            "elapsed_ns": 75140068,
+            "rps": 1330.8478773269144
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 685058.5,
+            "elapsed_ns": 76221687,
+            "rps": 1311.9625651948638
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 650616.0,
+            "elapsed_ns": 68571585,
+            "rps": 1458.330006518006
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 689133.5,
+            "elapsed_ns": 75059044,
+            "rps": 1332.2844879292627
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 679904.0,
+            "elapsed_ns": 72289625,
+            "rps": 1383.3243705441826
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 656505.0,
+            "elapsed_ns": 70228549,
+            "rps": 1423.922342465028
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1265.0617064941227,
+        "median_post_window_rps": 1332.2844879292627,
+        "archive": null
+      },
+      "growth": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1078287.5,
+            "elapsed_ns": 114861786,
+            "rps": 870.6115713715265
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1130172.5,
+            "elapsed_ns": 120207190,
+            "rps": 831.896993848704
+          },
+          {
+            "end_order": 300,
+            "median_ns": 880749.5,
+            "elapsed_ns": 111853341,
+            "rps": 894.027832391703
+          },
+          {
+            "end_order": 400,
+            "median_ns": 812755.5,
+            "elapsed_ns": 88136314,
+            "rps": 1134.6061057193747
+          },
+          {
+            "end_order": 500,
+            "median_ns": 794040.5,
+            "elapsed_ns": 88075620,
+            "rps": 1135.3879768317272
+          },
+          {
+            "end_order": 600,
+            "median_ns": 781859.0,
+            "elapsed_ns": 85538964,
+            "rps": 1169.0578810376987
+          },
+          {
+            "end_order": 700,
+            "median_ns": 826590.5,
+            "elapsed_ns": 98782479,
+            "rps": 1012.3252727844581
+          },
+          {
+            "end_order": 800,
+            "median_ns": 910604.5,
+            "elapsed_ns": 114458121,
+            "rps": 873.6819993751252
+          },
+          {
+            "end_order": 900,
+            "median_ns": 757327.5,
+            "elapsed_ns": 93350078,
+            "rps": 1071.2363839695988
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 804100.5,
+            "elapsed_ns": 86689517,
+            "rps": 1153.5420136208627
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 742878.0,
+            "elapsed_ns": 81164833,
+            "rps": 1232.0606881554231
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 812976.0,
+            "elapsed_ns": 87999703,
+            "rps": 1136.3674716038531
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 841175.5,
+            "elapsed_ns": 90730792,
+            "rps": 1102.1616564308179
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 816951.0,
+            "elapsed_ns": 88912689,
+            "rps": 1124.6988604742344
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 812717.5,
+            "elapsed_ns": 83576827,
+            "rps": 1196.5039065194471
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 861639.5,
+            "elapsed_ns": 87812436,
+            "rps": 1138.7908655671504
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 817528.0,
+            "elapsed_ns": 86626097,
+            "rps": 1154.3865355032676
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 799655.0,
+            "elapsed_ns": 91553016,
+            "rps": 1092.2633067598779
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 830696.5,
+            "elapsed_ns": 92811585,
+            "rps": 1077.4516995911663
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 850058.0,
+            "elapsed_ns": 90458836,
+            "rps": 1105.4752020023782
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1074.2119689265214,
+        "median_post_window_rps": 1124.6988604742344,
+        "archive": {
+          "exchanges": 2000,
+          "tx_outcomes": {
+            "committed": 2000
+          },
+          "events": 36058,
+          "snapshots": {
+            "orders": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "requests": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            },
+            "ledger": {
+              "base": 1,
+              "changes": 2000,
+              "ref": 1999
+            }
+          },
+          "committed_batches": 2000,
+          "sha256": "d2ffbc83c769e425711214b933621e40d28f28e130e70847f17c97205c469e22",
+          "bytes": 19446882,
+          "frame_bytes": 19446349,
+          "warnings": 0,
+          "complete": true,
+          "incomplete_reason": null,
+          "dropped_events": 0,
+          "dropped_bytes": 0
+        }
+      },
+      "full": {
+        "windows": [
+          {
+            "end_order": 100,
+            "median_ns": 1076191.0,
+            "elapsed_ns": 115560634,
+            "rps": 865.3465850663298
+          },
+          {
+            "end_order": 200,
+            "median_ns": 1048403.0,
+            "elapsed_ns": 106709438,
+            "rps": 937.1242307545467
+          },
+          {
+            "end_order": 300,
+            "median_ns": 613010.0,
+            "elapsed_ns": 66783230,
+            "rps": 1497.3819026123774
+          },
+          {
+            "end_order": 400,
+            "median_ns": 650127.5,
+            "elapsed_ns": 73889071,
+            "rps": 1353.3801230225238
+          },
+          {
+            "end_order": 500,
+            "median_ns": 668164.0,
+            "elapsed_ns": 72878032,
+            "rps": 1372.155603762736
+          },
+          {
+            "end_order": 600,
+            "median_ns": 644418.5,
+            "elapsed_ns": 75646081,
+            "rps": 1321.9455479788835
+          },
+          {
+            "end_order": 700,
+            "median_ns": 642083.0,
+            "elapsed_ns": 69182602,
+            "rps": 1445.45011475573
+          },
+          {
+            "end_order": 800,
+            "median_ns": 659048.0,
+            "elapsed_ns": 93403854,
+            "rps": 1070.6196341748382
+          },
+          {
+            "end_order": 900,
+            "median_ns": 714053.0,
+            "elapsed_ns": 76173572,
+            "rps": 1312.7912657161462
+          },
+          {
+            "end_order": 1000,
+            "median_ns": 704966.5,
+            "elapsed_ns": 80223548,
+            "rps": 1246.5167957916794
+          },
+          {
+            "end_order": 1100,
+            "median_ns": 648693.5,
+            "elapsed_ns": 72728673,
+            "rps": 1374.9735266034622
+          },
+          {
+            "end_order": 1200,
+            "median_ns": 723828.0,
+            "elapsed_ns": 82328126,
+            "rps": 1214.6517218186164
+          },
+          {
+            "end_order": 1300,
+            "median_ns": 651666.0,
+            "elapsed_ns": 71402774,
+            "rps": 1400.5058122811868
+          },
+          {
+            "end_order": 1400,
+            "median_ns": 615738.0,
+            "elapsed_ns": 66763296,
+            "rps": 1497.8289867534402
+          },
+          {
+            "end_order": 1500,
+            "median_ns": 751368.5,
+            "elapsed_ns": 90199717,
+            "rps": 1108.6509284724252
+          },
+          {
+            "end_order": 1600,
+            "median_ns": 712891.5,
+            "elapsed_ns": 79708907,
+            "rps": 1254.5649383951531
+          },
+          {
+            "end_order": 1700,
+            "median_ns": 631225.5,
+            "elapsed_ns": 71344963,
+            "rps": 1401.6406456052125
+          },
+          {
+            "end_order": 1800,
+            "median_ns": 759213.5,
+            "elapsed_ns": 93748625,
+            "rps": 1066.6823113405662
+          },
+          {
+            "end_order": 1900,
+            "median_ns": 758000.0,
+            "elapsed_ns": 91436428,
+            "rps": 1093.6560207710652
+          },
+          {
+            "end_order": 2000,
+            "median_ns": 665676.5,
+            "elapsed_ns": 85210240,
+            "rps": 1173.567871654862
+          }
+        ],
+        "orders": 2000,
+        "connections": 8,
+        "post_window_rps": 1250.1964313567935,
+        "median_post_window_rps": 1312.7912657161462,
+        "archive": {
+          "events": 129,
+          "requests_started": 6,
+          "exchanges": 5,
+          "sha256": "ed88b35108437965c64807841e23c48b1ce05747529c1ea8e5a2b20af8a2e0f1",
+          "bytes": 65971,
+          "frame_bytes": 65411,
+          "warnings": 1,
+          "complete": false,
+          "incomplete_reason": "byte_limit_exceeded",
+          "dropped_events": 35929,
+          "dropped_bytes": 790960
+        }
+      }
+    }
+  ],
+  "summary": {
+    "growth_latency_ratios": [
+      0.7126946689921829,
+      0.7015337291463012,
+      0.8715302150041949,
+      0.6450617786317808,
+      0.7883407718256958
+    ],
+    "median_growth_latency_ratio": 0.7126946689921829,
+    "default_latency_ratios": [
+      0.6526416036213306,
+      0.6964996417610227,
+      0.6491054287095863,
+      0.6336257044245398,
+      0.7348606154088967
+    ],
+    "full_rps_ratios": [
+      0.9492951713518154,
+      0.9353078615320045,
+      1.154766727173217,
+      0.8381499794570366,
+      0.9882493675517809
+    ],
+    "median_full_rps_ratio": 0.9492951713518154,
+    "median_full_window_rps_ratio": 0.9703482179318812,
+    "growth_passed": true,
+    "full_passed": true,
+    "passed": true
+  },
+  "passed": true
+}

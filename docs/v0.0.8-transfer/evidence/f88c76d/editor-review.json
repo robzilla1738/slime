@@ -1,0 +1,34 @@
+{
+  "scope": "Local compiler, services, recording, growth, saturation, F100 and Dispatch resources",
+  "inputs": {
+    "revision": "f88c76d73626eae541b02035bd25f92937e8e281",
+    "compiler": "29f8bd8569461bd536ae163889025d2bc229965715adf1d9bbb71ae991434c28",
+    "host": "Linux-6.18.64-x86_64-with-glibc2.41"
+  },
+  "checks": {
+    "qualification": {
+      "status": "missing"
+    },
+    "recording": {
+      "status": "missing"
+    },
+    "growth": {
+      "status": "missing"
+    },
+    "editor": {
+      "status": "pass",
+      "within": {
+        "test": true,
+        "save": true
+      },
+      "files": {
+        "watch.jsonl": "8fcfc8128a05aa0613e622c2fcdc274153944b9d8ea11db22899a8e11c8d870c",
+        "saves.jsonl": "4c0d43c5bb5499829c864200f23cd0651baffe763a5d0ed21939a7d9b2150ac8"
+      }
+    },
+    "resources": {
+      "status": "missing"
+    }
+  },
+  "release_authorized": false
+}

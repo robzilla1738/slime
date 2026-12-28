@@ -1,0 +1,83 @@
+{
+  "scope": "Local compiler, services, recording, growth, saturation, F100 and Dispatch resources",
+  "inputs": {
+    "revision": "d6fae6ceaacd555e24676d834d31f893bf766aaa",
+    "compiler": "25c7425c629144fe269021ad060e3504cf4b0fa5ca0d4c1189aea5959bda235d",
+    "host": "Linux-6.18.64-x86_64-with-glibc2.41"
+  },
+  "checks": {
+    "qualification": {
+      "status": "missing"
+    },
+    "recording": {
+      "status": "fail",
+      "matrix": "b030edcfa128889e1130226985375494569fc9b0bd5e9a59e47bc3e045e921ca",
+      "calibration": null,
+      "w5_binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "misses": [
+        [
+          "w5",
+          1
+        ],
+        [
+          "w5",
+          4
+        ],
+        [
+          "w5",
+          16
+        ],
+        [
+          "w5",
+          32
+        ],
+        [
+          "shop",
+          1
+        ],
+        [
+          "shop",
+          4
+        ],
+        [
+          "shop",
+          16
+        ],
+        [
+          "shop",
+          32
+        ]
+      ]
+    },
+    "growth": {
+      "status": "pass",
+      "report": "1bfec6ca1c073bd0104ecbd2977bacbe872fff4390be99149e0107c1d562083b",
+      "w5_binary_sha256": {
+        "default": "fe9d4b6b6c6643c57ee1f3511ec9134b942f5aaddbde8d55a608570eac8537d8",
+        "record": "eb0099238e35010ddc28092ac51e109628243edeb75f58332bccde933d2e1f65"
+      },
+      "latency_ratio": 0.717530049955197,
+      "saturated_rps_ratio": 0.9821480448879588
+    },
+    "editor": {
+      "status": "pass",
+      "within": {
+        "test": true,
+        "save": true
+      },
+      "files": {
+        "watch.jsonl": "33a20f78f4ce65ee2ed9b7a663cd807aec1a90985fc4d19032be0ecee402a11a",
+        "saves.jsonl": "3e678e9ed6a20e763242e4d9ecc75553b82f709d58f22e704dc4acf57683147d"
+      }
+    },
+    "resources": {
+      "status": "pass",
+      "report": "a1fca20cfc7e00ca76fbb34e0fd558f98a2a71c012f025cee8e996013e0ed0fd",
+      "failures": []
+    }
+  },
+  "release_authorized": false
+}
