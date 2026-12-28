@@ -5554,6 +5554,19 @@ doc = "Writes encrypted bytes to a TLS stream."
 
 [[builtins]]
 receiver = "TlsStream"
+method = "set_timeout"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.set_timeout(mut self, read_ms: u32, write_ms: u32) -> Result<(), i32>"
+params = ["u32", "u32"]
+returns = "Result<Unit, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.set_timeout(150u32, 150u32); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Sets per-operation socket read and write timeouts (in milliseconds; 0 clears) on the underlying TLS socket."
+
+[[builtins]]
+receiver = "TlsStream"
 method = "shutdown"
 kind = "handle"
 cap = "Tls"

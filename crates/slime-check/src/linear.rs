@@ -1488,7 +1488,7 @@ impl<'a> LinearChecker<'a> {
                         "bind_i64" | "bind_f64" | "bind_text" | "bind_blob" | "bind_null" | "query" | "exec"
                     )
                     | (crate::ty::HandleKind::TlsServerCtx, "rotate")
-                    | (crate::ty::HandleKind::TlsStream, "read" | "write" | "shutdown")
+                    | (crate::ty::HandleKind::TlsStream, "read" | "write" | "shutdown" | "set_timeout")
             ) {
                 ParamMode::Mut
             } else {

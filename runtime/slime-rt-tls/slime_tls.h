@@ -15,6 +15,7 @@ extern "C" {
 #define SLIME_TLS_ERR_VERIFY -3
 #define SLIME_TLS_ERR_IO -4
 #define SLIME_TLS_ERR_UNSUPPORTED -5
+#define SLIME_TLS_ERR_TIMEOUT -6
 
 /* TLS 1.3 record framing types (RFC 8446 §5.1). */
 #define SLIME_TLS_REC_ALERT 21U
@@ -122,6 +123,7 @@ int slime_tls_connect_fd(
 
 int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t *out_read);
 int slime_tls_conn_write(slime_tls_conn_t *conn, const uint8_t *buf, size_t len, size_t *out_written);
+int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms, uint32_t write_timeout_ms);
 int slime_tls_conn_shutdown(slime_tls_conn_t *conn);
 uint16_t slime_tls_conn_version(const slime_tls_conn_t *conn);
 int slime_tls_conn_alpn(const slime_tls_conn_t *conn, char *buf, size_t cap);

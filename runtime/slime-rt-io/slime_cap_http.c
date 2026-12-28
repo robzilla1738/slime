@@ -468,33 +468,36 @@ int32_t slime_cap_http_httpreq_free(uint64_t h) {
     return SLIME_HTTP_V1_OK;
 }
 
-static size_t parse_extra_headers(
-    const uint8_t *buf, size_t len, slime_http_header_kv_t *out, size_t max_hdrs) {
+static int parse_extra_headers(
+    const uint8_t *buf, size_t len, slime_http_header_kv_t *out, size_t max_hdrs, size_t *out_count) {
     size_t count = 0u;
     size_t pos = 0u;
-    while (pos < len && count < max_hdrs) {
+    while (pos < len) {
         size_t end = pos;
         while (end < len && buf[end] != '\r' && buf[end] != '\n') end++;
-        if (end > pos) {
-            const uint8_t *line = buf + pos;
-            size_t llen = end - pos;
-            const uint8_t *colon = (const uint8_t *)memchr(line, ':', llen);
-            if (colon) {
-                size_t klen = (size_t)(colon - line);
-                const uint8_t *v = colon + 1u;
-                size_t vlen = llen - klen - 1u;
-                while (vlen > 0u && (*v == ' ' || *v == '\t')) { v++; vlen--; }
-                out[count].name_ptr = line;
-                out[count].name_len = klen;
-                out[count].val_ptr = v;
-                out[count].val_len = vlen;
-                count++;
-            }
+        if (end == pos || count >= max_hdrs) return -1;
+        const uint8_t *line = buf + pos;
+        size_t llen = end - pos;
+        const uint8_t *colon = (const uint8_t *)memchr(line, ':', llen);
+        if (!colon || colon == line) return -1;
+        size_t klen = (size_t)(colon - line);
+        const uint8_t *v = colon + 1u;
+        size_t vlen = llen - klen - 1u;
+        while (vlen > 0u && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+        out[count].name_ptr = line;
+        out[count].name_len = klen;
+        out[count].val_ptr = v;
+        out[count].val_len = vlen;
+        count++;
+        if (end < len) {
+            if (buf[end] != '\r' || end + 1u >= len || buf[end + 1u] != '\n') return -1;
+            pos = end + 2u;
+        } else {
+            pos = end;
         }
-        pos = end;
-        while (pos < len && (buf[pos] == '\r' || buf[pos] == '\n')) pos++;
     }
-    return count;
+    *out_count = count;
+    return 0;
 }
 
 int32_t slime_cap_http_encode_response(
@@ -522,7 +525,11 @@ int32_t slime_cap_http_encode_response(
         hcount++;
     }
     if (eh_len > 0u && extra_headers) {
-        hcount += parse_extra_headers(extra_headers, (size_t)eh_len, kvs + hcount, 64u - hcount);
+        size_t added = 0u;
+        if (parse_extra_headers(extra_headers, (size_t)eh_len, kvs + hcount, 64u - hcount, &added) != 0) {
+            return SLIME_HTTP_V1_ERR_INVALID_ARG;
+        }
+        hcount += added;
     }
     size_t cap = 256u;
     if (reason_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;

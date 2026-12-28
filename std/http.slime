@@ -303,6 +303,7 @@ pub const HTTP_V1_ERR_MALFORMED: i32 = -2i32
 pub const HTTP_V1_ERR_HEADER_LIMIT: i32 = -3i32
 pub const HTTP_V1_ERR_BODY_LIMIT: i32 = -4i32
 pub const HTTP_V1_ERR_DEADLINE: i32 = -5i32
+pub const TLS_ERR_TIMEOUT: i32 = -6i32
 
 @copy
 pub enum HttpError {
@@ -597,23 +598,22 @@ fn validate_extra_headers_str(eh: str) -> bool {
         while end < b.len() && b[end] != 13u8 && b[end] != 10u8 {
             end = end + 1usize
         }
-        if end > pos {
-            let mut colon = pos
-            while colon < end && b[colon] != 58u8 {
-                colon = colon + 1usize
-            }
-            if colon == pos || colon >= end { return false }
-            let mut k = pos
-            while k < colon {
-                if !is_tchar(b[k]) { return false }
-                k = k + 1usize
-            }
-            let mut v = colon + 1usize
-            while v < end {
-                let c = b[v]
-                if (c < 32u8 && c != 9u8) || c == 127u8 { return false }
-                v = v + 1usize
-            }
+        if end == pos { return false }
+        let mut colon = pos
+        while colon < end && b[colon] != 58u8 {
+            colon = colon + 1usize
+        }
+        if colon == pos || colon >= end { return false }
+        let mut k = pos
+        while k < colon {
+            if !is_tchar(b[k]) { return false }
+            k = k + 1usize
+        }
+        let mut v = colon + 1usize
+        while v < end {
+            let c = b[v]
+            if (c < 32u8 && c != 9u8) || c == 127u8 { return false }
+            v = v + 1usize
         }
         if end < b.len() {
             if b[end] == 13u8 {
@@ -726,13 +726,26 @@ fn write_all_tcp(mut stream: TcpStream, data: [u8], dl: u64) -> Result<(), HttpE
     Ok(())
 }
 
-fn write_all_tls(mut stream: TlsStream, data: [u8]) -> Result<(), HttpError> uses { Tls } {
+fn remaining_ms(dl: u64) -> Result<u32, HttpError> uses { Clock } {
+    let now = Clock.now_ns()
+    if now >= dl { return Err(HttpError.Timeout) }
+    let diff = dl - now
+    let rem = (diff / 1000000u64) + (if (diff % 1000000u64) != 0u64 { 1u64 } else { 0u64 })
+    if rem > 4294967295u64 { Ok(4294967295u32) } else { Ok(rem.to_u32()) }
+}
+
+fn write_all_tls(mut stream: TlsStream, data: [u8], write_dl: u64) -> Result<(), HttpError> uses { Tls, Clock } {
     let mut off = 0usize
     while off < data.len() {
+        let wms = remaining_ms(write_dl)?
+        let _ = stream.set_timeout(wms, wms)
         match stream.write(data[off..data.len()]) {
             Ok(0usize) => { return Err(HttpError.IoError(-1i32)) }
             Ok(n) => { off = off + n }
-            Err(code) => { return Err(HttpError.IoError(code)) }
+            Err(code) => {
+                if code == TLS_ERR_TIMEOUT { return Err(HttpError.Timeout) }
+                return Err(HttpError.IoError(code))
+            }
         }
     }
     Ok(())
@@ -813,9 +826,8 @@ fn read_tls_response(
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
     loop {
-        if Clock.is_expired(read_dl) {
-            return Err(HttpError.Timeout)
-        }
+        let rms = remaining_ms(read_dl)?
+        let _ = tstream.set_timeout(rms, rms)
         match tstream.read(chunk.as_slice()) {
             Ok(0usize) => {
                 if raw.len() == 0usize { return Err(HttpError.Malformed) }
@@ -845,6 +857,7 @@ fn read_tls_response(
                 }
             }
             Err(code) => {
+                if code == TLS_ERR_TIMEOUT { return Err(HttpError.Timeout) }
                 return Err(HttpError.IoError(code))
             }
         }
@@ -852,7 +865,11 @@ fn read_tls_response(
 }
 
 fn request_tls(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
-    let conn_dl = Clock.deadline_after_ns(opts.connect_timeout_ms * 1000000u64)
+    let conn_dl = if opts.connect_timeout_ms == 0u64 {
+        18446744073709551615u64
+    } else {
+        Clock.deadline_after_ns(opts.connect_timeout_ms * 1000000u64)
+    }
     let raw_stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
         Ok(s) => s,
         Err(e) => { return Err(map_net_err(e)) }
@@ -873,7 +890,8 @@ fn request_tls(u: ParsedUrl, wire: [u8], opts: HttpClientOptions) -> Result<Http
         }
     }
     let _ = ctx.free()
-    let out = match write_all_tls(mut tstream, wire) {
+    let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+    let out = match write_all_tls(mut tstream, wire, write_dl) {
         Ok(_) => {
             let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
             let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 4096usize
@@ -1133,7 +1151,7 @@ pub fn serve<H: HttpHandler>(
                         let mut s = stream
                         let mut buf: Vec<u8> = Vec.new()
                         let mut first = true
-                        loop {
+                        while !Process.shutdown_requested() {
                             match read_request_buffered(mut s, mut buf, HttpServerOptions {
                                 max_connections: max_c,
                                 read_timeout_ms: r_ms,

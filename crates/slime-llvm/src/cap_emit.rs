@@ -129,6 +129,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Tls", "tlsclientctx_free") => "slime_cap_tls_tlsclientctx_free",
         ("Tls", "tlsstream_read") => "slime_cap_tls_tlsstream_read",
         ("Tls", "tlsstream_write") => "slime_cap_tls_tlsstream_write",
+        ("Tls", "tlsstream_set_timeout") => "slime_cap_tls_tlsstream_set_timeout",
         ("Tls", "tlsstream_shutdown") => "slime_cap_tls_tlsstream_shutdown",
         ("Tls", "tlsstream_version") => "slime_cap_tls_tlsstream_version",
         ("Tls", "tlsstream_alpn") => "slime_cap_tls_tlsstream_alpn",
@@ -353,6 +354,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_tls_tlsstream_read" | "slime_cap_tls_tlsstream_write" => {
                 format!("declare i32 @{sym}(i64, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_tls_tlsstream_set_timeout" => {
+                format!("declare i32 @{sym}(i64, i32, i32) nounwind")
             }
             _ => continue,
         };
@@ -1672,6 +1676,16 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {bp}, i64 {bl}, ptr {out_n})");
                 if let Some(d) = dst {
                     self.cap_store_result_scalar(d, &rc, &out_n, "i64")?;
+                }
+            }
+            ("Tls", "tlsstream_set_timeout") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (rm, _) = self.eval_operand(&args[1])?;
+                let (wm, _) = self.eval_operand(&args[2])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {rm}, i32 {wm})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
                 }
             }
             _ => {

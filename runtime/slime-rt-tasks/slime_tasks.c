@@ -3917,11 +3917,11 @@ static st_thread_ret_t ST_THREAD_CALL io_poller_main(void *arg) {
 }
 
 static bool ensure_io_poller_locked(slime_task_pool_t *pool) {
-    if (pool->io_started) {
-        return true;
-    }
     if (pool->io_stop || pool->deterministic) {
         return false;
+    }
+    if (pool->io_started) {
+        return true;
     }
     int pfd[2];
     if (pipe(pfd) != 0) {
@@ -4005,6 +4005,13 @@ int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_re
     if (!ensure_io_poller_locked(pool)) {
         st_mutex_unlock(&pool->io_mu);
         return 1;
+    }
+    for (st_io_wait_t *cur = pool->io_all; cur; cur = cur->all_next) {
+        if (cur->fd == fd) {
+            /* Fall back to poll(2) so concurrent waiters on one fd never clobber wait_id. */
+            st_mutex_unlock(&pool->io_mu);
+            return 1;
+        }
     }
     node.wait_id = ++pool->io_next_id;
     if (node.wait_id == 0u) node.wait_id = ++pool->io_next_id;

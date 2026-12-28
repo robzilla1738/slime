@@ -330,10 +330,75 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
     let wrong_bin = make_tls_srv("tls_wrong", &cert_dir.join("wrong.pem").display().to_string(), &cert_dir.join("wrong.key").display().to_string(), "127.0.0.1:0");
     let self_bin = make_tls_srv("tls_self", &cert_dir.join("self.pem").display().to_string(), &cert_dir.join("self.key").display().to_string(), "127.0.0.1:0");
 
+    let slow_tls_srv_src = format!(
+        r#"
+pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
+    let cert = "{}"
+    let key = "{}"
+    let ctx = match Tls.server_ctx(cert, key, 0x0303u32, "http/1.1") {{ Ok(c) => c, Err(_) => {{ return 1i32 }} }}
+    let listener = match Net.tcp_listen_addr("127.0.0.1:0") {{ Ok(l) => l, Err(_) => {{ let _ = ctx.free(); return 2i32 }} }}
+    let local = match listener.local_addr() {{ Ok(a) => a, Err(_) => {{ let _ = listener.close(); let _ = ctx.free(); return 3i32 }} }}
+    println(local.port())
+    let mut served = 0u32
+    let mut tries = 0u32
+    while served < 3u32 && tries < 16u32 {{
+        match listener.accept(Clock.deadline_after_ns(10000000000u64)) {{
+            Ok(pair) => {{
+                let (s, _) = pair
+                match ctx.accept(take s, 5000u32) {{
+                    Ok(mut ts) => {{
+                        let mut buf = [0u8; 2048]
+                        match ts.read(buf.as_slice()) {{
+                            Ok(n) if n > 0usize => {{
+                                if served < 2u32 {{
+                                    let _ = ts.set_timeout(2500u32, 2500u32)
+                                    let mut wait_buf = [0u8; 1]
+                                    let _ = ts.read(wait_buf.as_slice())
+                                }} else {{
+                                    let mut k = 0u32
+                                    let mut wait_buf = [0u8; 1]
+                                    let _ = ts.set_timeout(60u32, 60u32)
+                                    while k < 10u32 {{
+                                        match ts.write("H".as_bytes()) {{
+                                            Ok(_) => {{}}
+                                            Err(_) => {{ break }}
+                                        }}
+                                        match ts.read(wait_buf.as_slice()) {{
+                                            Ok(0usize) => {{ break }}
+                                            _ => {{}}
+                                        }}
+                                        k = k + 1u32
+                                    }}
+                                }}
+                                let _ = ts.close()
+                                served = served + 1u32
+                            }}
+                            _ => {{ let _ = ts.close() }}
+                        }}
+                    }}
+                    Err(_) => {{}}
+                }}
+            }}
+            Err(_) => {{}}
+        }}
+        tries = tries + 1u32
+    }}
+    let _ = listener.close()
+    let _ = ctx.free()
+    0i32
+}}
+"#,
+        cert_dir.join("good.pem").display(),
+        cert_dir.join("good.key").display(),
+    );
+    let slow_tls_pkg = write_pkg(&dir, "tls_slow", &slow_tls_srv_src);
+    let slow_tls_bin = build_native(&slow_tls_pkg, &dir.join("out"), "tls_slow");
+
     let (mut g_ch, g_port) = spawn_tls(&good_bin, "listen:127.0.0.1:*");
     let (mut g6_ch, g6_port) = spawn_tls(&good6_bin, "listen:[::1]:*");
     let (mut w_ch, w_port) = spawn_tls(&wrong_bin, "listen:127.0.0.1:*");
     let (mut s_ch, s_port) = spawn_tls(&self_bin, "listen:127.0.0.1:*");
+    let (mut sl_ch, sl_port) = spawn_tls(&slow_tls_bin, "listen:127.0.0.1:*");
 
     let client_src = format!(
         r#"
@@ -377,12 +442,44 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     let po = match post("http://127.0.0.1:{port}/echo", "text/plain", "slime-post") {{ Ok(p) => p, Err(_) => {{ return 14i32 }} }}
     if po.status != 201u32 || po.body.as_str() != "slime-post" {{ return 15i32 }}
 
-    // CRLF / bare-LF header injection rejected.
+    // CRLF / bare-LF / blank-line header smuggling rejected in client and Http.encode_response.
     let mut bad_opts = default_client_options()
     bad_opts.headers = String.from("X-A: 1\nEvil: injected")
     match get_with("http://127.0.0.1:{port}/ok", bad_opts) {{
         Err(_) => {{}}
         Ok(_) => {{ return 16i32 }}
+    }}
+    let mut bad_split1 = default_client_options()
+    bad_split1.headers = String.from("X-A: 1\r\n\r\nEvil: 2")
+    match get_with("http://127.0.0.1:{port}/ok", bad_split1) {{
+        Err(_) => {{}}
+        Ok(_) => {{ return 31i32 }}
+    }}
+    let mut bad_split2 = default_client_options()
+    bad_split2.headers = String.from("\r\nEvil: 2")
+    match get_with("http://127.0.0.1:{port}/ok", bad_split2) {{
+        Err(_) => {{}}
+        Ok(_) => {{ return 32i32 }}
+    }}
+    let mut bad_split3 = default_client_options()
+    bad_split3.headers = String.from("X-A: 1\r\n\r\n")
+    match get_with("http://127.0.0.1:{port}/ok", bad_split3) {{
+        Err(_) => {{}}
+        Ok(_) => {{ return 33i32 }}
+    }}
+    let mut good_hdr_opts = default_client_options()
+    good_hdr_opts.headers = String.from("X-A: 1\r\nX-B: 2\r\n")
+    match get_with("http://127.0.0.1:{port}/ok", good_hdr_opts) {{
+        Ok(p) => {{ if p.status != 200u32 {{ return 34i32 }} }}
+        Err(_) => {{ return 35i32 }}
+    }}
+    match Http.encode_response(200u32, "OK", "text/plain", "X-A: 1\nEvil: 2", "ok".as_bytes(), false) {{
+        Err(_) => {{}}
+        Ok(_) => {{ return 36i32 }}
+    }}
+    match Http.encode_response(200u32, "OK", "text/plain", "X-A: 1\r\n\r\nEvil: 2", "ok".as_bytes(), false) {{
+        Err(_) => {{}}
+        Ok(_) => {{ return 37i32 }}
     }}
 
     // Oversized body cut off.
@@ -444,6 +541,41 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
         Ok(_) => {{ return 28i32 }}
     }}
 
+    // Slow HTTPS responses MUST return HttpError.Timeout near read_timeout_ms:
+    // (a) connect_timeout_ms >> read_timeout_ms, (b) connect_timeout_ms == 0, (c) slow trickle.
+    let mut tls_to1 = default_client_options()
+    tls_to1.ca_pem_path = String.from(ca)
+    tls_to1.connect_timeout_ms = 3000u64
+    tls_to1.read_timeout_ms = 150u64
+    let t1_start = Clock.now_ns()
+    match get_with("https://127.0.0.1:{sl_port}/slow", tls_to1) {{
+        Err(e) => match e {{ .Timeout => {{}}, _ => {{ return 40i32 }} }}
+        Ok(_) => {{ return 41i32 }}
+    }}
+    if Clock.now_ns() - t1_start > 1000000000u64 {{ return 42i32 }}
+
+    let mut tls_to2 = default_client_options()
+    tls_to2.ca_pem_path = String.from(ca)
+    tls_to2.connect_timeout_ms = 0u64
+    tls_to2.read_timeout_ms = 150u64
+    let t2_start = Clock.now_ns()
+    match get_with("https://127.0.0.1:{sl_port}/slow", tls_to2) {{
+        Err(e) => match e {{ .Timeout => {{}}, _ => {{ return 43i32 }} }}
+        Ok(_) => {{ return 44i32 }}
+    }}
+    if Clock.now_ns() - t2_start > 1000000000u64 {{ return 45i32 }}
+
+    let mut tls_to3 = default_client_options()
+    tls_to3.ca_pem_path = String.from(ca)
+    tls_to3.connect_timeout_ms = 3000u64
+    tls_to3.read_timeout_ms = 180u64
+    let t3_start = Clock.now_ns()
+    match get_with("https://127.0.0.1:{sl_port}/trickle", tls_to3) {{
+        Err(e) => match e {{ .Timeout => {{}}, _ => {{ return 46i32 }} }}
+        Ok(_) => {{ return 47i32 }}
+    }}
+    if Clock.now_ns() - t3_start > 1000000000u64 {{ return 48i32 }}
+
     // Anti-SSRF hostname pointing to loopback refused even when granted.
     match get("http://localhost:{port}/ok") {{
         Err(e) => match e {{ .Denied => {{}}, _ => {{ return 29i32 }} }}
@@ -463,7 +595,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     assert_eq!(String::from_utf8_lossy(&deny_out.stdout).trim(), "10", "expected denied on first HTTP call without grant");
 
     // Granted run covering all checks above.
-    let grant = format!("connect:127.0.0.1:{port},connect:127.0.0.1:{g_port},connect:[::1]:{g6_port},connect:127.0.0.1:{w_port},connect:127.0.0.1:{s_port},connect:localhost:{port}");
+    let grant = format!("connect:127.0.0.1:{port},connect:127.0.0.1:{g_port},connect:[::1]:{g6_port},connect:127.0.0.1:{w_port},connect:127.0.0.1:{s_port},connect:127.0.0.1:{sl_port},connect:localhost:{port}");
     let ok_out = run_bin(&cli_bin, Some(&grant));
     assert!(ok_out.status.success());
     assert_eq!(
@@ -478,6 +610,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     let _ = g6_ch.wait();
     let _ = w_ch.wait();
     let _ = s_ch.wait();
+    let _ = sl_ch.wait();
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     let _ = fs::remove_dir_all(&dir);
@@ -635,16 +768,10 @@ test "forall urls and header fields never trap" (forall s: String) {
 "#;
     let prop_pkg = write_pkg(&dir, "http_forall", prop_src);
     let prop_out = Command::new(slime_bin())
-        .args(["test", "--count", "2000"])
+        .args(["test", "--fuzz-cases", "2000"])
         .arg(&prop_pkg)
         .output()
         .expect("slime test forall");
-    let _ = prop_out; // Check `--count` flag vs default `slime test` below.
-    let prop_out = if prop_out.status.success() {
-        prop_out
-    } else {
-        Command::new(slime_bin()).args(["test"]).arg(&prop_pkg).output().expect("slime test")
-    };
     assert!(
         prop_out.status.success(),
         "slime forall failed:\nstdout: {}\nstderr: {}",
