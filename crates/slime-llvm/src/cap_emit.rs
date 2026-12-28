@@ -90,6 +90,8 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Process", "exit") => "slime_cap_process_exit",
 
         ("Http", "parse_request") => "slime_cap_http_parse_request",
+        ("Http", "parse_response") => "slime_cap_http_parse_response",
+        ("Http", "httpreq_status") => "slime_cap_http_httpreq_status",
         ("Http", "encode_response") => "slime_cap_http_encode_response",
         ("Http", "httpreq_method") => "slime_cap_http_httpreq_method",
         ("Http", "httpreq_path") => "slime_cap_http_httpreq_path",
@@ -127,6 +129,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Tls", "tlsclientctx_free") => "slime_cap_tls_tlsclientctx_free",
         ("Tls", "tlsstream_read") => "slime_cap_tls_tlsstream_read",
         ("Tls", "tlsstream_write") => "slime_cap_tls_tlsstream_write",
+        ("Tls", "tlsstream_set_timeout") => "slime_cap_tls_tlsstream_set_timeout",
         ("Tls", "tlsstream_shutdown") => "slime_cap_tls_tlsstream_shutdown",
         ("Tls", "tlsstream_version") => "slime_cap_tls_tlsstream_version",
         ("Tls", "tlsstream_alpn") => "slime_cap_tls_tlsstream_alpn",
@@ -280,7 +283,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_process_exit" => format!("declare void @{sym}(i32) nounwind"),
 
-            "slime_cap_http_parse_request" => {
+            "slime_cap_http_parse_request" | "slime_cap_http_parse_response" => {
                 format!("declare i32 @{sym}(ptr, i64, i32, i32, i32, ptr) nounwind")
             }
             "slime_cap_http_encode_response" => {
@@ -305,6 +308,7 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             | "slime_cap_http_httpreq_chunked"
             | "slime_cap_ws_wsframe_fin" => format!("declare i8 @{sym}(i64) nounwind"),
             "slime_cap_http_httpreq_free"
+            | "slime_cap_http_httpreq_status"
             | "slime_cap_ws_wssession_close"
             | "slime_cap_ws_wsframe_opcode"
             | "slime_cap_ws_wsframe_close_code"
@@ -350,6 +354,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_tls_tlsstream_read" | "slime_cap_tls_tlsstream_write" => {
                 format!("declare i32 @{sym}(i64, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_tls_tlsstream_set_timeout" => {
+                format!("declare i32 @{sym}(i64, i32, i32) nounwind")
             }
             _ => continue,
         };
@@ -1377,7 +1384,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @{sym}(i32 {code})");
             }
 
-            ("Http", "parse_request") => {
+            ("Http", "parse_request" | "parse_response") => {
                 let (rp, rl) = self.cap_slice_parts(&args[0])?;
                 let (mh, _) = self.eval_operand(&args[1])?;
                 let (mhb, _) = self.eval_operand(&args[2])?;
@@ -1463,7 +1470,9 @@ impl<'a> FnEmitter<'a> {
                     self.store_place(d, &dp, &dty, &r1);
                 }
             }
-            ("Ws", "wsframe_opcode" | "wsframe_close_code") | ("Tls", "tlsstream_version") => {
+            ("Http", "httpreq_status")
+            | ("Ws", "wsframe_opcode" | "wsframe_close_code")
+            | ("Tls", "tlsstream_version") => {
                 let (h, _) = self.eval_operand(&args[0])?;
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h})");
@@ -1667,6 +1676,16 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {bp}, i64 {bl}, ptr {out_n})");
                 if let Some(d) = dst {
                     self.cap_store_result_scalar(d, &rc, &out_n, "i64")?;
+                }
+            }
+            ("Tls", "tlsstream_set_timeout") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (rm, _) = self.eval_operand(&args[1])?;
+                let (wm, _) = self.eval_operand(&args[2])?;
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, i32 {rm}, i32 {wm})");
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
                 }
             }
             _ => {

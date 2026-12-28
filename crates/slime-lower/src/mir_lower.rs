@@ -2441,6 +2441,7 @@ impl<'a> MirLowerCtx<'a> {
                 loop_stack: Vec::new(),
                 terminated: false,
                 task_worker: false,
+            active_task_scope: None,
                 fixed_clock: None,
                 temp_counter: 0,
                 owned_scopes: vec![Vec::new()],
@@ -2490,6 +2491,7 @@ impl<'a> MirLowerCtx<'a> {
             loop_stack: Vec::new(),
             terminated: false,
             task_worker: false,
+            active_task_scope: None,
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
@@ -5913,8 +5915,18 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::FnTasks => {
                         if let Some(a0) = args.first() {
                             if let HirExprKind::Block(b) = &a0.value.kind {
-                                return self.lower_tasks_scope(bc, b, span);
+                                return self.lower_tasks_scope(bc, b, args.get(1).map(|a| &a.value), span);
                             }
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    BuiltinSym::FnSpawn => {
+                        if let (Some(scope_ml), Some(a0)) = (bc.active_task_scope, args.first()) {
+                            let body = match &a0.value.kind {
+                                HirExprKind::Closure { body, .. } => body.as_ref(),
+                                _ => &a0.value,
+                            };
+                            self.lower_dynamic_spawn(bc, scope_ml, body, span);
                         }
                         Operand::Const(ConstValue::Unit)
                     }
@@ -8772,6 +8784,7 @@ impl<'a> MirLowerCtx<'a> {
             loop_stack: Vec::new(),
             terminated: false,
             task_worker: false,
+            active_task_scope: None,
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
@@ -9253,6 +9266,7 @@ struct BodyCtx {
     loop_stack: Vec<LoopFrame>,
     terminated: bool,
     task_worker: bool,
+    active_task_scope: Option<LocalId>,
     fixed_clock: Option<LocalId>,
     temp_counter: u32,
     owned_scopes: Vec<Vec<LocalId>>,
@@ -9274,6 +9288,7 @@ impl BodyCtx {
             loop_stack: Vec::new(),
             terminated: false,
             task_worker: false,
+            active_task_scope: None,
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: Vec::new(),

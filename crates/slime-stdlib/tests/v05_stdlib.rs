@@ -45,6 +45,11 @@ fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
         );
 
         for f in hir.fns.values() {
+            if *name == "http" && !f.attrs.is_no_alloc {
+                // Ticket 21 adds allocating/capability HTTP client/server helpers
+                // alongside the pure @no_alloc validators checked below.
+                continue;
+            }
             assert!(
                 f.needs.is_empty(),
                 "{}::{} must not require host capabilities",

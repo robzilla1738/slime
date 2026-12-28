@@ -4243,6 +4243,12 @@ fn compile_intrinsic_stub(
             let st = call_helper(&mut fb, jit, Helper::TaskScopeNew, &[ctx_ptr, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
+        MirIntrinsic::TaskScopeSetLimit => {
+            let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
+            let lim = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
+            let st = call_helper(&mut fb, jit, Helper::TaskScopeSetLimit, &[ctx_ptr, sid, lim])?;
+            emit_stub_check_status(&mut fb, st);
+        }
         MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
             let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let c_arg = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);

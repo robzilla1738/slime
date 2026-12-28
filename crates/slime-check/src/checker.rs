@@ -1299,6 +1299,8 @@ struct Checker<'a> {
     cur_is_no_alloc: bool,
     try_from_impls: HashMap<HirId, DefId>,
     in_tasks_scope: bool,
+    in_bounded_tasks_scope: bool,
+    tasks_allowed_spawns: HashSet<HirId>,
     task_captures: Vec<t12::TaskCapture>,
     task_body: Option<HirId>,
     cur_fn_has_on_cancel: bool,
@@ -1389,6 +1391,8 @@ impl<'a> Checker<'a> {
             cur_is_no_alloc: false,
             try_from_impls: HashMap::new(),
             in_tasks_scope: false,
+            in_bounded_tasks_scope: false,
+            tasks_allowed_spawns: HashSet::new(),
             task_captures: Vec::new(),
             task_body: None,
             cur_fn_has_on_cancel: false,
@@ -4546,34 +4550,76 @@ impl<'a> Checker<'a> {
                 BuiltinSym::FnEmbed => return self.check_embed_call(args, call_span),
                 BuiltinSym::FnSqlCheck => return self.check_sql_check_call(type_args, args, call_span),
                 BuiltinSym::FnTasks => {
+                    let limit = args.get(1);
+                    if let Some(lim_arg) = limit {
+                        let lim_ty = self.check_expr(&lim_arg.value, None);
+                        let lim_ty = self.tctx.zonk(&lim_ty, true);
+                        if !matches!(lim_ty, Ty::Int(_) | Ty::Error) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`tasks(max: ...)` limit must be an integer, found `{}`",
+                                    lim_ty.display(self.hir)
+                                ))
+                                .with_code("E0424")
+                                .with_primary(lim_arg.span, "expected positive integer limit"),
+                            );
+                        } else if matches!(
+                            &lim_arg.value.kind,
+                            HirExprKind::Literal(Literal::Int { text, .. })
+                                if text.bytes().all(|b| b == b'0' || b == b'_')
+                        ) || matches!(
+                            &lim_arg.value.kind,
+                            HirExprKind::Unary { op: UnaryOp::Neg, .. }
+                        ) {
+                            self.diagnostics.push(
+                                Diagnostic::error("`tasks(max: ...)` limit must be at least 1")
+                                    .with_code("E0424")
+                                    .with_primary(lim_arg.span, "concurrency limit must be >= 1"),
+                            );
+                        }
+                    }
                     if let Some(a0) = args.first() {
                         if let HirExprKind::Block(b) = &a0.value.kind {
-                            return self.check_tasks_scope(b);
+                            return self.check_tasks_scope(b, limit.is_some());
                         }
                     }
                     return Ty::Unit;
                 }
                 BuiltinSym::FnSpawn => {
-                    if !self.in_tasks_scope {
+                    let allowed = self.in_tasks_scope || self.tasks_allowed_spawns.contains(&call_id);
+                    if !allowed {
+                        let msg = if self.in_bounded_tasks_scope {
+                            "place `spawn { ... }` directly in `tasks(max: N) { ... }` or directly inside its `for` loop"
+                        } else {
+                            "wrap in `tasks { spawn { ... } }`, or use `tasks(max: N) { for ... { spawn { ... } } }`"
+                        };
                         self.diagnostics.push(
-                            Diagnostic::error("`spawn { ... }` is only allowed inside a `tasks { ... }` scope")
+                            Diagnostic::error("`spawn { ... }` is only allowed inside a `tasks { ... }` scope (or bounded `tasks(max: N) { for ... { spawn { ... } } }`)")
                                 .with_code("E0424")
-                                .with_primary(call_span, "wrap in `tasks { spawn { ... } }`"),
+                                .with_primary(call_span, msg),
                         );
                     }
                     if let Some(a0) = args.first() {
                         let prev = self.in_tasks_scope;
-                        if prev {
-                            self.capture_task_inputs(&a0.value);
-                        }
+                        let prev_bounded = self.in_bounded_tasks_scope;
+                        let prev_allowed = std::mem::take(&mut self.tasks_allowed_spawns);
+                        let deferred = if allowed {
+                            self.capture_task_inputs(&a0.value)
+                        } else {
+                            Vec::new()
+                        };
                         self.in_tasks_scope = false;
+                        self.in_bounded_tasks_scope = false;
                         let outer_body = self.task_body;
                         if let HirExprKind::Closure { body, .. } = &a0.value.kind {
                             self.task_body = Some(body.id);
                         }
                         let _ = self.check_expr(&a0.value, None);
+                        self.task_captures.extend(deferred);
                         self.task_body = outer_body;
                         self.in_tasks_scope = prev;
+                        self.in_bounded_tasks_scope = prev_bounded;
+                        self.tasks_allowed_spawns = prev_allowed;
                     }
                     return Ty::Unit;
                 }
@@ -10134,7 +10180,7 @@ fn collect_block_free_locals(
     }
 }
 
-fn collect_expr_free_locals(
+pub(super) fn collect_expr_free_locals(
     expr: &HirExpr,
     bound: &HashSet<LocalId>,
     out: &mut Vec<(LocalId, Span)>,

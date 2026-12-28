@@ -312,6 +312,14 @@ int32_t slime_cap_tls_tlsstream_write(uint64_t h, const uint8_t *buf, uint64_t l
     return rc;
 }
 
+int32_t slime_cap_tls_tlsstream_set_timeout(uint64_t h, uint32_t read_ms, uint32_t write_ms) {
+    pthread_mutex_lock(&s_stm.mu);
+    tls_slot_t *s = lookup_locked(&s_stm, h);
+    slime_tls_conn_t *conn = s ? (slime_tls_conn_t *)s->ptr : NULL;
+    pthread_mutex_unlock(&s_stm.mu);
+    return conn ? slime_tls_conn_set_timeouts(conn, read_ms, write_ms) : SLIME_TLS_ERR_INVAL;
+}
+
 int32_t slime_cap_tls_tlsstream_shutdown(uint64_t h) {
     pthread_mutex_lock(&s_stm.mu);
     tls_slot_t *s = lookup_locked(&s_stm, h);

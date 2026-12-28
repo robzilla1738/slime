@@ -5420,6 +5420,18 @@ doc = "Parses an HTTP/1.1 request into a linear HttpReq handle."
 
 [[builtins]]
 receiver = "Http"
+method = "parse_response"
+kind = "cap"
+cap = "Http"
+signature = "Http.parse_response(raw: [u8], max_headers: u32, max_header_bytes: u32, max_body_bytes: u32) -> Result<HttpReq, i32>"
+params = ["[u8]", "U32", "U32", "U32"]
+returns = "Result<HttpReq, I32>"
+example = "pub fn main() uses { Http } { match Http.parse_response(\"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.status() == 200u32; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Parses an HTTP/1.1 response into a linear HttpReq handle."
+
+[[builtins]]
+receiver = "Http"
 method = "encode_response"
 kind = "cap"
 cap = "Http"
@@ -5429,6 +5441,18 @@ returns = "Result<Vec<U8>, I32>"
 example = "pub fn main() uses { Http } { assert Http.encode_response(200u32, \"OK\", \"text/plain\", \"\", \"ok\".as_bytes(), false).is_ok() }"
 targets = ["native"]
 doc = "Encodes an HTTP/1.1 response into raw bytes."
+
+[[builtins]]
+receiver = "HttpReq"
+method = "status"
+kind = "handle"
+cap = "Http"
+signature = "HttpReq.status(self) -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Http } { match Http.parse_response(\"HTTP/1.1 201 Created\\r\\nContent-Length: 0\\r\\n\\r\\n\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.status() == 201u32; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Returns the HTTP response status code (0 for parsed requests)."
 
 [[builtins]]
 receiver = "HttpReq"
@@ -5845,6 +5869,19 @@ mutates = true
 example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.write(\"x\".as_bytes()); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
 targets = ["native"]
 doc = "Writes encrypted bytes to a TLS stream."
+
+[[builtins]]
+receiver = "TlsStream"
+method = "set_timeout"
+kind = "handle"
+cap = "Tls"
+signature = "TlsStream.set_timeout(mut self, read_ms: u32, write_ms: u32) -> Result<(), i32>"
+params = ["u32", "u32"]
+returns = "Result<Unit, I32>"
+mutates = true
+example = "pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx(\"\", true, 771u32, \"\") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, \"localhost\", 100u32) { Ok(mut ts) => { let _ = ts.set_timeout(150u32, 150u32); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }"
+targets = ["native"]
+doc = "Sets per-operation socket read and write timeouts (in milliseconds; 0 clears) on the underlying TLS socket."
 
 [[builtins]]
 receiver = "TlsStream"

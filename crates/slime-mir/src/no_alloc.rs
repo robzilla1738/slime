@@ -192,6 +192,7 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             Some(MirIntrinsic::LockNew { .. }) => Some("LockNew"),
             Some(MirIntrinsic::TaskScopeRun { .. })
             | Some(MirIntrinsic::TaskScopeNew)
+            | Some(MirIntrinsic::TaskScopeSetLimit)
             | Some(MirIntrinsic::TaskSpawn { .. })
             | Some(MirIntrinsic::TaskScopeJoin) => Some("TaskScope"),
             Some(MirIntrinsic::ParForReduce { .. }) => Some("ParForReduce"),

@@ -26,6 +26,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -562,7 +563,20 @@ static int alloc_net_slot(net_slot_t *arr, size_t cap, int fd, uint64_t *out_han
     return 0;
 }
 
+static _Atomic(slime_net_wait_fn) g_wait_hook = NULL;
+
+void slime_net_v1_set_wait_hook(slime_net_wait_fn hook) {
+    atomic_store_explicit(&g_wait_hook, hook, memory_order_release);
+}
+
 static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    if (deadline_ns != 0) {
+        slime_net_wait_fn hook = atomic_load_explicit(&g_wait_hook, memory_order_acquire);
+        if (hook) {
+            int hrc = hook(fd, events, deadline_ns, out_revents);
+            if (hrc != 1) return hrc;
+        }
+    }
     for (;;) {
         int timeout_ms = -1;
         if (deadline_ns == 0) {
@@ -736,7 +750,7 @@ static slime_io_err_t listen_ss(
     struct sockaddr_storage ss;
     socklen_t slen = 0;
     to_ss(is_v6, ip, port, &ss, &slen);
-    if (bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, 256) != 0 || set_nonblock(fd) != 0) {
+    if (bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, 1024) != 0 || set_nonblock(fd) != 0) {
         int e = errno;
         close(fd);
         return map_net_errno(e);

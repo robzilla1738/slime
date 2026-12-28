@@ -29,12 +29,19 @@ extern void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, 
 extern void slime_runtime_record_net_close(uint64_t handle);
 #endif
 
+#ifdef SLIME_HAS_TASKS
+extern int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
+#endif
+
 static slime_net_v1_t *s_net = NULL;
 static pthread_once_t s_net_once = PTHREAD_ONCE_INIT;
 
 static void init_net(void) {
+#ifdef SLIME_HAS_TASKS
+    slime_net_v1_set_wait_hook(slime_task_wait_fd);
+#endif
     const char *grant = getenv("SLIME_GRANT_NET");
-    if (grant && grant[0] != '\0' && slime_net_v1_create_with_grant(grant, 256u, &s_net) == SLIME_IO_OK) {
+    if (grant && grant[0] != '\0' && slime_net_v1_create_with_grant(grant, 4096u, &s_net) == SLIME_IO_OK) {
         return;
     }
     (void)slime_net_v1_create_denied(&s_net);
