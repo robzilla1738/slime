@@ -93,7 +93,9 @@ impl NativeUnits for Units {
         dir: &Path,
     ) -> Result<Vec<PathBuf>, CodegenError> {
         // Keep input filenames independent of staging paths (also in bitcode).
-        let mut split = Command::new("llvm-split");
+        let split_bin = find_llvm_split()
+            .ok_or_else(|| CodegenError::new(missing_llvm_split_message()))?;
+        let mut split = Command::new(split_bin);
         split
             .current_dir(dir)
             .arg("-j")
@@ -110,10 +112,7 @@ impl NativeUnits for Units {
                     .map_err(|e| CodegenError::new(e.to_string()))?,
             );
         }
-        run(
-            &mut split,
-            "llvm-split (install the LLVM tools matching clang)",
-        )?;
+        run(&mut split, "llvm-split")?;
         std::thread::scope(|scope| {
             let mut jobs = Vec::with_capacity(self.count);
             for index in 0..self.count {
@@ -133,6 +132,36 @@ impl NativeUnits for Units {
                 .collect()
         })
     }
+}
+
+pub(crate) fn find_llvm_split() -> Option<PathBuf> {
+    let name = format!("llvm-split{}", env::consts::EXE_SUFFIX);
+    let dirs = env::var_os("PATH")?;
+    env::split_paths(&dirs).map(|dir| dir.join(&name)).find(|path| {
+        if !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
+pub(crate) fn missing_llvm_split_message() -> String {
+    let hint = if cfg!(target_os = "macos") {
+        "install LLVM with `brew install llvm` and add `$(brew --prefix llvm)/bin` to PATH"
+    } else if cfg!(target_os = "linux") {
+        "install your distribution's LLVM tools package matching clang (e.g. `apt install llvm`)"
+    } else {
+        "install the LLVM tools matching clang and ensure `llvm-split` is on PATH"
+    };
+    format!("`llvm-split` not found on PATH (required for --codegen-units > 1; {hint}, or pass --codegen-units 1)")
 }
 
 fn run(command: &mut Command, label: &str) -> Result<(), CodegenError> {

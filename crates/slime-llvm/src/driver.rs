@@ -560,6 +560,35 @@ pub fn compile_native_with_units(
     })
 }
 
+/// Strip symbol tables from a release native executable, reporting any failure.
+pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError> {
+    let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
+    if is_win {
+        return Ok(());
+    }
+    let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
+    // Prefer Xcode's system strip on macOS so unrelated user tools on PATH cannot shadow it.
+    let tool = if is_apple && Path::new("/usr/bin/strip").is_file() {
+        "/usr/bin/strip"
+    } else {
+        "strip"
+    };
+    let output = Command::new(tool)
+        .arg(path)
+        .output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke `{tool}` on `{}`: {e}", path.display())))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CodegenError::new(format!(
+            "`{tool}` failed on `{}` ({}): {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Write a `TrapTable` sidecar file (`<artifact>.traps.json`) next to a compiled
 /// `.wasm` or native binary so release artifacts incur 0 bytes of embedded metadata.
 pub fn write_trap_sidecar(

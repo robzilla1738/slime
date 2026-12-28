@@ -11,11 +11,16 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(src: &str) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("slime-scale-{}-{nonce}", std::process::id()));
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slime-scale-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir(&dir).expect("fixture");
         fs::write(dir.join("case.slime"), src).expect("source");
         Self(dir)

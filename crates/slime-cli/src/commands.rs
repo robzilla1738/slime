@@ -68,6 +68,8 @@ pub struct BuildRequest<'a> {
     pub host_allocator: bool,
     /// Attach native symbols or emit a WebAssembly source map.
     pub debug: bool,
+    /// Retain symbol tables in native `--release` executables.
+    pub no_strip: bool,
     /// Verify `slime.lock` for package inputs.
     pub locked: bool,
     /// Forbid non-local package fetches.
@@ -663,7 +665,8 @@ pub(crate) struct PackageCheck {
 
 impl PackageCheck {
     pub(crate) fn new(pkg: &slime_pkg::CompiledPackage) -> Self {
-        let mut diagnostics = pkg.hir.diagnostics.as_slice().to_vec();
+        let mut diagnostics = pkg.graph.warnings.clone();
+        diagnostics.extend_from_slice(pkg.hir.diagnostics.as_slice());
         diagnostics.extend_from_slice(pkg.check.diagnostics.as_slice());
         Self {
             name: pkg.graph.root_name.clone(),
@@ -697,6 +700,39 @@ impl PackageCheck {
     }
 }
 
+fn stale_lockfile_warning(
+    pkg_dir: &Path,
+    actual: &slime_pkg::Lockfile,
+    target: TargetKind,
+) -> Option<Diagnostic> {
+    let lock_path = pkg_dir.join("slime.lock");
+    if !lock_path.is_file() {
+        return None;
+    }
+    let expected = match slime_pkg::Lockfile::load(&lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return Some(Diagnostic::warning(format!(
+                "slime.lock is invalid or unreadable ({err}); run `slime build` to refresh it"
+            )));
+        }
+    };
+    let errs = slime_pkg::verify_lockfile_for_target(actual, &expected, target).err()?;
+    Some(Diagnostic::warning(format!(
+        "slime.lock is out of date: {} (run `slime build` to update or `slime check --locked` to enforce)",
+        errs.join("; ")
+    )))
+}
+
+fn lockfile_update_note(lock_path: &Path, next: &slime_pkg::Lockfile) -> Option<String> {
+    let next_toml = next.to_toml();
+    match fs::read_to_string(lock_path) {
+        Ok(prev) if prev == next_toml => None,
+        Ok(_) => Some(format!("note: updated stale {}", lock_path.display())),
+        Err(_) => Some(format!("note: wrote {}", lock_path.display())),
+    }
+}
+
 pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<i32, String> {
     if let Some(pkg_dir) = resolve_package_dir(file) {
         let opts = CompilePkgOptions {
@@ -708,7 +744,13 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
         let mut sources = SourceMap::new();
         return match compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
             Ok(pkg) => {
-                let report = PackageCheck::new(&pkg).render(&sources, json);
+                let mut check = PackageCheck::new(&pkg);
+                if !locked {
+                    if let Some(warning) = stale_lockfile_warning(&pkg_dir, &pkg.lockfile, opts.target) {
+                        check.diagnostics.push(warning);
+                    }
+                }
+                let report = check.render(&sources, json);
                 if json {
                     println!("{report}");
                 } else {
@@ -1422,6 +1464,9 @@ fn compile_tests(
             &mut sources,
         )
         .map_err(|diags| CompileError::Diagnostics(render_mapped_diags(&sources, &diags, json)))?;
+        if !pkg.graph.warnings.is_empty() {
+            eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
+        }
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         if watch {
             inputs = crate::source_watch::Inputs::package(&pkg, locked)?;
@@ -1528,6 +1573,7 @@ fn run_tests(
     };
     if jit_verify {
         jit_opts = jit_opts.with_verify(true);
+        jit_opts.opt_level = "none";
     }
     let effective_verify = backend == TestBackend::Jit && jit_opts.verify_memory;
 
@@ -1568,8 +1614,15 @@ fn run_tests(
     if backend == TestBackend::Jit && jobs > 1 && !mir.extern_fns.is_empty() {
         return Err("--jobs > 1 requires a module without foreign calls".into());
     }
-    let jit = std::cell::LazyCell::new(|| crate::jit_tests::compile(mir, &tests, jit_opts));
+    let jit_compile_ms = std::cell::Cell::new(None);
+    let jit = std::cell::LazyCell::new(|| {
+        let start = Instant::now();
+        let compiled = crate::jit_tests::compile(mir, &tests, jit_opts);
+        jit_compile_ms.set(Some(start.elapsed().as_secs_f64() * 1000.0));
+        compiled
+    });
     let mut batch = std::collections::VecDeque::new();
+    let mut run_ms = 0.0f64;
     for (i, (test_name, fn_name, fid)) in tests.iter().enumerate() {
         let t0 = Instant::now();
         let max_steps = budgets[i];
@@ -1589,7 +1642,10 @@ fn run_tests(
             if batch.is_empty() {
                 let count = tests[i..].iter().take(jobs)
                     .take_while(|(_, name, _)| !mir.forall_tests.contains_key(name)).count();
+                let _ = &*jit;
+                let batch_start = Instant::now();
                 batch = crate::jit_tests::batch(&jit, &image, sources, &tests[i..i + count])?;
+                run_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
             }
             let result = batch.pop_front().ok_or("missing JIT test result")?;
             jit_ms = Some(result.ms);
@@ -1793,10 +1849,17 @@ fn run_tests(
         } else {
             String::new()
         };
+        let timing_extra = match jit_compile_ms.get() {
+            Some(compile_ms) => format!(r#","compile_ms":{compile_ms:.3},"run_ms":{run_ms:.3}"#),
+            None => String::new(),
+        };
         *summary = format!(
-            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"gpu_oracle\":{gpu_oracle},\"passed\":{passed},\"failed\":{failed},\"executed\":{executed},\"reused\":{reused},\"elapsed_ms\":{total_ms:.3}{plan_extra},\"tests\":{results_json}}}",
+            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"gpu_oracle\":{gpu_oracle},\"passed\":{passed},\"failed\":{failed},\"executed\":{executed},\"reused\":{reused},\"elapsed_ms\":{total_ms:.3}{timing_extra}{plan_extra},\"tests\":{results_json}}}",
             json_escape(file)
         );
+    } else if let Some(compile_ms) = jit_compile_ms.get() {
+        let mode = if effective_verify { "; jit-verify enabled" } else { "" };
+        println!("test result: {passed} passed; {failed} failed ({total_ms:.2} ms; compile {compile_ms:.2} ms, run {run_ms:.2} ms{mode})");
     } else {
         println!("test result: {passed} passed; {failed} failed ({total_ms:.2} ms)");
     }
@@ -2023,6 +2086,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
         _ => None,
     };
     let mut pending_lock = None;
+    let mut pending_lock_note = None;
     let target_kind = match req.target {
         BuildTarget::Web | BuildTarget::WebWorklet => TargetKind::Web,
         BuildTarget::Native
@@ -2048,6 +2112,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                 &mut sources,
             )
             .map_err(|diags| CompileError::Diagnostics(render_mapped_diags(&sources, &diags, req.json)))?;
+            if !pkg.graph.warnings.is_empty() {
+                eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
+            }
             if req.debug { sources = crate::debugging::package_sources(&sources, &pkg.graph); }
             let pkg_links = if target_kind == TargetKind::Native {
                 crate::ffi_links::collect_trusted_links(&pkg.graph)?
@@ -2071,10 +2138,15 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             };
             if !entry && !req.locked {
                 let lock_path = pkg_dir.join("slime.lock");
+                let note = lockfile_update_note(&lock_path, &pkg.lockfile);
                 if product.is_some() {
                     pending_lock = Some((lock_path, pkg.lockfile));
+                    pending_lock_note = note;
                 } else {
                     pkg.lockfile.save(&lock_path)?;
+                    if let Some(note) = note {
+                        eprintln!("{note}");
+                    }
                     artifacts.push(lock_path.display().to_string());
                 }
             }
@@ -2806,8 +2878,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                     String::from_utf8_lossy(&output.stderr)
                 ).into());
             }
-            if req.release && !req.debug {
-                let _ = ProcessCommand::new("strip").arg(&bin_out).output();
+            if req.release && !req.debug && !req.record && !req.no_strip {
+                slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
+                    .map_err(|e| e.to_string())?;
             }
             if !req.emit_llvm {
                 let _ = fs::remove_file(&ll);
@@ -2926,8 +2999,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                         String::from_utf8_lossy(&output.stderr)
                     ).into());
                 }
-                if req.release && !req.debug {
-                    let _ = ProcessCommand::new("strip").arg(&bin_out).output();
+                if req.release && !req.debug && !req.record && !req.no_strip {
+                    slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
+                        .map_err(|e| e.to_string())?;
                 }
                 if !req.emit_llvm {
                     let _ = fs::remove_file(&ll);
@@ -2981,6 +3055,15 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,
                     units.as_ref().map(|u| u as &dyn NativeUnits),
                 ).map_err(|e| if pkg_links.is_empty() { e.to_string() } else { format!("native link failed:\n{e}") })?;
+                if req.release
+                    && !req.debug
+                    && !req.record
+                    && !req.no_strip
+                    && !ir_for_link.contains("@slime_cap_db_barrier(")
+                {
+                    slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
+                        .map_err(|e| e.to_string())?;
+                }
                 if let Some(source) = compiled.debug_harness {
                     debug_bytes += source.metadata().map_err(|e| e.to_string())?.len();
                     artifacts.push(source.display().to_string());
@@ -3030,6 +3113,9 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             }
         }
         if let Some((path, _)) = pending_lock {
+            if let Some(note) = pending_lock_note {
+                eprintln!("{note}");
+            }
             artifacts.insert(0, path.display().to_string());
         }
     }

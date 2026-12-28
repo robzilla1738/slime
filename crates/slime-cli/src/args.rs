@@ -205,6 +205,8 @@ pub enum Command {
         host_allocator: bool,
         /// Emit native DWARF or a WebAssembly source map.
         debug: bool,
+        /// Retain symbol tables in native `--release` executables (for auditing).
+        no_strip: bool,
         /// Enforce `slime.lock` verification.
         locked: bool,
         /// Forbid non-local fetches.
@@ -1038,6 +1040,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut simd128 = None;
     let mut host_allocator = false;
     let mut debug = false;
+    let mut no_strip = false;
     let mut locked = false;
     let mut offline = false;
     let mut emit_iface = false;
@@ -1107,6 +1110,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                 });
             }
             "--debug" => debug = true,
+            "--no-strip" => no_strip = true,
             "--dev" => dev = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
@@ -1184,7 +1188,18 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if codegen_units.is_some() && (target != BuildTarget::Native || lib || window) {
         return Err("--codegen-units requires a native executable without --window".into());
     }
-    let codegen_units = codegen_units.unwrap_or(1);
+    let mut codegen_units = codegen_units.unwrap_or(1);
+    if codegen_units > 1 && crate::native_reuse::find_llvm_split().is_none() {
+        if auto_units {
+            eprintln!(
+                "warning: --codegen-units auto requested {codegen_units} units, but {}; falling back to 1 unit",
+                crate::native_reuse::missing_llvm_split_message()
+            );
+            codegen_units = 1;
+        } else {
+            return Err(crate::native_reuse::missing_llvm_split_message());
+        }
+    }
     // A portable --codegen-units auto --reuse command also works on one CPU.
     if auto_units && codegen_units == 1 {
         reuse = false;
@@ -1199,6 +1214,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     }
     if record && target != BuildTarget::Native {
         return Err("--record requires --target native".into());
+    }
+    if no_strip && target != BuildTarget::Native {
+        return Err("--no-strip requires --target native".into());
     }
     if fault_inject && target != BuildTarget::Native {
         return Err("--fault-inject requires --target native".into());
@@ -1220,6 +1238,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         record,
         fault_inject,
         debug,
+        no_strip,
         locked,
         offline,
         emit_iface,
@@ -1802,7 +1821,7 @@ Commands:
                                                  --plan predicts reuse and runs all requested tests
                                                  --reuse accepts eligible local VM passes
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
-                   [--release|--dev] [--debug] [--opt size|speed] [--codegen-units auto|N]
+                   [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
