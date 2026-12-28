@@ -838,6 +838,22 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     );
     drop(slow);
 
+    // Pipelined keep-alive request arriving behind a short-written 4 MiB response must be served immediately.
+    let mut pipe = TcpStream::connect(("127.0.0.1", port)).expect("pipe connect");
+    pipe.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let pt0 = Instant::now();
+    pipe.write_all(
+        b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\nGET /after HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let mut pbuf = Vec::new();
+    pipe.read_to_end(&mut pbuf).expect("pipe read");
+    let pipe_ms = pt0.elapsed().as_millis();
+    let p_200 = pbuf.windows(15).filter(|w| *w == b"HTTP/1.1 200 OK").count();
+    assert_eq!(p_200, 2, "expected 2 pipelined 200 OK responses, got {p_200} (len={}, ms={pipe_ms})", pbuf.len());
+    assert!(pbuf.ends_with(b"fast"), "expected pipelined /after body at end (len={}, ms={pipe_ms})", pbuf.len());
+    drop(pipe);
+
     let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
     let status = child.wait().expect("wait srv_hol");
     assert!(status.success(), "srv_hol exited abnormally: {status:?}");

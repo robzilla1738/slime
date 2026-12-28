@@ -1265,7 +1265,10 @@ fn service_http_slot<H: HttpHandler>(
     if ci_i < 0i32 { return false }
     let ci = ci_i.to_usize()
     if out_bufs[slot].len() > 0usize {
-        return flush_http_out_slot(slot, ci, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+        let closed = flush_http_out_slot(slot, ci, mut conns, bufs, mut out_bufs, mut out_offs, mut out_close, mut started, mut deadlines, opts)
+        if closed || out_bufs[slot].len() > 0usize {
+            return closed
+        }
     }
     let mut close_now = false
     let mut chunk = [0u8; 4096]
