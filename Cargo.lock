@@ -811,6 +811,7 @@ dependencies = [
  "slime-lower",
  "slime-lsp",
  "slime-mir",
+ "slime-net",
  "slime-pkg",
  "slime-replay",
  "slime-syntax",

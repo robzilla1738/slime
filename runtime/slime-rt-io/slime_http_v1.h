@@ -119,6 +119,20 @@ int32_t slime_http_v1_parse_response(
     size_t body_cap,
     size_t *out_body_len);
 
+int32_t slime_http_v1_parse_response_eof(
+    const slime_http_config_v1_t *cfg,
+    const uint8_t *in_buf,
+    size_t in_len,
+    uint16_t *out_status,
+    uint32_t *out_flags,
+    size_t *out_consumed,
+    slime_http_header_span_v1_t *out_headers,
+    size_t max_headers_out,
+    size_t *out_header_count,
+    uint8_t *out_body,
+    size_t body_cap,
+    size_t *out_body_len);
+
 int32_t slime_ws_v1_accept_key(
     const uint8_t *key_ptr,
     size_t key_len,

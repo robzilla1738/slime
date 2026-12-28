@@ -267,13 +267,14 @@ int32_t slime_cap_http_parse_request(
     return SLIME_HTTP_V1_OK;
 }
 
-int32_t slime_cap_http_parse_response(
+static int32_t parse_response_impl(
     const uint8_t *raw,
     uint64_t raw_len,
     uint32_t max_headers,
     uint32_t max_header_bytes,
     uint32_t max_body_bytes,
-    uint64_t *out_h) {
+    uint64_t *out_h,
+    int eof) {
     if (!out_h || (raw_len > 0 && !raw)) return SLIME_HTTP_V1_ERR_INVALID_ARG;
     slime_http_config_v1_t cfg = slime_http_v1_config_default();
     if (max_headers > 0u) cfg.max_headers = (size_t)max_headers;
@@ -299,9 +300,13 @@ int32_t slime_cap_http_parse_response(
     size_t consumed = 0u;
     size_t hcount = 0u;
     size_t body_len = 0u;
-    int32_t rc = slime_http_v1_parse_response(
-        &cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
-        spans, hdr_cap, &hcount, body_buf, body_cap, &body_len);
+    int32_t rc = eof
+        ? slime_http_v1_parse_response_eof(
+            &cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
+            spans, hdr_cap, &hcount, body_buf, body_cap, &body_len)
+        : slime_http_v1_parse_response(
+            &cfg, raw, (size_t)raw_len, &status, &flags, &consumed,
+            spans, hdr_cap, &hcount, body_buf, body_cap, &body_len);
     if (rc != SLIME_HTTP_V1_OK) {
         if (spans != local_spans) free(spans);
         free(body_buf);
@@ -357,6 +362,26 @@ int32_t slime_cap_http_parse_response(
         return SLIME_HTTP_V1_ERR_LIMIT;
     }
     return SLIME_HTTP_V1_OK;
+}
+
+int32_t slime_cap_http_parse_response(
+    const uint8_t *raw,
+    uint64_t raw_len,
+    uint32_t max_headers,
+    uint32_t max_header_bytes,
+    uint32_t max_body_bytes,
+    uint64_t *out_h) {
+    return parse_response_impl(raw, raw_len, max_headers, max_header_bytes, max_body_bytes, out_h, 0);
+}
+
+int32_t slime_cap_http_parse_response_eof(
+    const uint8_t *raw,
+    uint64_t raw_len,
+    uint32_t max_headers,
+    uint32_t max_header_bytes,
+    uint32_t max_body_bytes,
+    uint64_t *out_h) {
+    return parse_response_impl(raw, raw_len, max_headers, max_header_bytes, max_body_bytes, out_h, 1);
 }
 
 uint32_t slime_cap_http_httpreq_status(uint64_t h) {

@@ -2630,6 +2630,7 @@ extern "C" fn rt_capability_call(
 
         let read_wb = if (cap == "Fs" && method == "file_read")
             || (cap == "Net" && method == "tcpstream_read")
+            || (cap == "Tls" && method == "tlsstream_read")
         {
             slice_ptrs.get(1).copied().flatten()
         } else {
@@ -2642,7 +2643,12 @@ extern "C" fn rt_capability_call(
                     cv.push(dl.clone());
                 }
             }
-            (if cap == "Fs" { "file_read_into" } else { "tcpstream_read_into" }, cv)
+            let mname = match cap.as_str() {
+                "Fs" => "file_read_into",
+                "Net" => "tcpstream_read_into",
+                _ => "tlsstream_read_into",
+            };
+            (mname, cv)
         } else {
             (method.as_str(), vals)
         };

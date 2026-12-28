@@ -8,7 +8,7 @@
 //! - `IoMode::Memory` uses `MemFs`, `LoopbackNet`, `FixedClock`, and `:memory:` SQLite.
 //! - `IoMode::Recorded` replays a captured JSONL/TSV transcript offline (zero live I/O).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
@@ -21,9 +21,11 @@ use slime_io::{
     OpenMode, RandomCap, SocketAddr, StreamHandle, StreamId,
 };
 use slime_mir::{EnumId, TrapCode};
+use slime_net::http1::{Http1Config, Http1Error, Http1Request, Http1Response};
 use slime_vm::{CapabilityProvider, Value};
 
 use crate::db_rpc::DbRpcClient;
+use crate::net_tls_rpc::NetTlsRpcClient;
 
 /// I/O provider mode for `slime run`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +45,8 @@ pub(crate) struct RunIoConfig {
     pub db_grant: Option<String>,
     pub record_io: Option<PathBuf>,
     pub replay_io: Option<PathBuf>,
+    /// Route `Net` and `Tls` through the C11 OpenSSL RPC helper when a VM/JIT run uses `Tls`.
+    pub use_native_net_tls: bool,
 }
 
 impl RunIoConfig {
@@ -88,9 +92,196 @@ pub(crate) struct MemoryCaps {
     args: MemArgs,
     console: CaptureConsole,
     db: DbRpcClient,
+    http: HttpCaps,
     desktop: HeadlessDesktop,
     trace: Vec<RecordedCapCall>,
     io_log: Option<Vec<String>>,
+}
+
+struct ParsedHttp {
+    status: u32,
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+    chunked: bool,
+    consumed: u64,
+    body_offset: u64,
+}
+
+#[derive(Default)]
+struct HttpCaps {
+    next_id: u64,
+    entries: BTreeMap<u64, ParsedHttp>,
+}
+
+impl HttpCaps {
+    fn insert(&mut self, entry: ParsedHttp) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.entries.insert(id, entry);
+        id
+    }
+
+    fn cfg_from_args(args: &[Value]) -> Http1Config {
+        let mut cfg = Http1Config::default();
+        if let Ok(mh) = val_to_u64(args.get(1)) {
+            if mh > 0 { cfg.max_headers = mh as usize; }
+        }
+        if let Ok(mhb) = val_to_u64(args.get(2)) {
+            if mhb > 0 { cfg.max_header_bytes = mhb as usize; }
+        }
+        if let Ok(mbb) = val_to_u64(args.get(3)) {
+            if mbb > 0 { cfg.max_body_bytes = mbb as usize; }
+        }
+        cfg
+    }
+
+    fn map_err(e: Http1Error) -> i32 {
+        match e {
+            Http1Error::Incomplete => -1,
+            Http1Error::Malformed(_) => -2,
+            Http1Error::HeaderLimit => -3,
+            Http1Error::BodyLimit => -4,
+            Http1Error::DeadlineExceeded => -5,
+        }
+    }
+
+    fn header_end_offset(raw: &[u8]) -> u64 {
+        raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |i| (i + 4) as u64)
+    }
+
+    fn parse_extra_headers(raw: &[u8]) -> Result<Vec<(String, String)>, i32> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let mut end = pos;
+            while end < raw.len() && raw[end] != b'\r' && raw[end] != b'\n' {
+                end += 1;
+            }
+            if end == pos || out.len() >= 64 {
+                return Err(-7);
+            }
+            let line = &raw[pos..end];
+            let Some(colon) = line.iter().position(|&b| b == b':') else { return Err(-7) };
+            if colon == 0 { return Err(-7); }
+            let name = std::str::from_utf8(&line[..colon]).map_err(|_| -7)?;
+            let mut vstart = colon + 1;
+            while vstart < line.len() && (line[vstart] == b' ' || line[vstart] == b'\t') {
+                vstart += 1;
+            }
+            let val = std::str::from_utf8(&line[vstart..]).map_err(|_| -7)?;
+            out.push((name.to_owned(), val.to_owned()));
+            if end < raw.len() {
+                if raw[end] != b'\r' || end + 1 >= raw.len() || raw[end + 1] != b'\n' {
+                    return Err(-7);
+                }
+                pos = end + 2;
+            } else {
+                pos = end;
+            }
+        }
+        Ok(out)
+    }
+
+    fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        match method {
+            "parse_request" => {
+                let raw = val_to_bytes(args.first())?;
+                let cfg = Self::cfg_from_args(args);
+                match Http1Request::parse(&raw, &cfg, None) {
+                    Ok(req) => {
+                        let id = self.insert(ParsedHttp {
+                            status: 0,
+                            method: req.method.to_owned(),
+                            path: req.target.to_owned(),
+                            headers: req.headers.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+                            body: req.body,
+                            keep_alive: req.keep_alive,
+                            chunked: req.chunked,
+                            consumed: req.consumed as u64,
+                            body_offset: Self::header_end_offset(&raw),
+                        });
+                        Ok(res_ok(Value::U64(id)))
+                    }
+                    Err(e) => Ok(i32_res_err(Self::map_err(e))),
+                }
+            }
+            "parse_response" | "parse_response_eof" => {
+                let raw = val_to_bytes(args.first())?;
+                let cfg = Self::cfg_from_args(args);
+                let eof = method == "parse_response_eof";
+                match Http1Response::parse_with_eof(&raw, &cfg, eof) {
+                    Ok((resp, consumed)) => {
+                        let id = self.insert(ParsedHttp {
+                            status: u32::from(resp.status),
+                            method: String::new(),
+                            path: String::new(),
+                            headers: resp.headers,
+                            body: resp.body,
+                            keep_alive: resp.keep_alive,
+                            chunked: resp.chunked,
+                            consumed: consumed as u64,
+                            body_offset: Self::header_end_offset(&raw),
+                        });
+                        Ok(res_ok(Value::U64(id)))
+                    }
+                    Err(e) => Ok(i32_res_err(Self::map_err(e))),
+                }
+            }
+            "encode_response" => {
+                let status = val_to_u64(args.first())? as u16;
+                let reason = val_to_string(args.get(1))?;
+                let ct = val_to_string(args.get(2))?;
+                let eh = val_to_bytes(args.get(3))?;
+                let body = val_to_bytes(args.get(4))?;
+                let keep_alive = val_to_bool(args.get(5))?;
+                let mut headers = Vec::new();
+                if !ct.is_empty() {
+                    headers.push(("Content-Type".to_owned(), ct));
+                }
+                if !eh.is_empty() {
+                    match Self::parse_extra_headers(&eh) {
+                        Ok(extra) => headers.extend(extra),
+                        Err(code) => return Ok(i32_res_err(code)),
+                    }
+                }
+                if headers.len() > 64 {
+                    return Ok(i32_res_err(-7));
+                }
+                let mut resp = Http1Response::new(status, reason, body);
+                resp.headers = headers;
+                resp.keep_alive = keep_alive;
+                Ok(res_ok(bytes_to_val(&resp.encode())))
+            }
+            "httpreq_status" => Ok(Value::U32(self.entries.get(&val_to_u64(args.first())?).map_or(0, |r| r.status))),
+            "httpreq_method" => Ok(bytes_to_val(self.entries.get(&val_to_u64(args.first())?).map_or("", |r| r.method.as_str()).as_bytes())),
+            "httpreq_path" => Ok(bytes_to_val(self.entries.get(&val_to_u64(args.first())?).map_or("", |r| r.path.as_str()).as_bytes())),
+            "httpreq_header" => {
+                let h = val_to_u64(args.first())?;
+                let name = val_to_string(args.get(1))?;
+                Ok(match self.entries.get(&h).and_then(|r| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name))) {
+                    Some((_, v)) => opt_some_bytes(v.as_bytes()),
+                    None => opt_none(),
+                })
+            }
+            "httpreq_body" => Ok(bytes_to_val(self.entries.get(&val_to_u64(args.first())?).map_or(&[][..], |r| r.body.as_slice()))),
+            "httpreq_content_length" => Ok(Value::U64(self.entries.get(&val_to_u64(args.first())?).map_or(0, |r| r.body.len() as u64))),
+            "httpreq_keep_alive" => Ok(Value::Bool(self.entries.get(&val_to_u64(args.first())?).is_some_and(|r| r.keep_alive))),
+            "httpreq_chunked" => Ok(Value::Bool(self.entries.get(&val_to_u64(args.first())?).is_some_and(|r| r.chunked))),
+            "httpreq_consumed" => Ok(Value::U64(self.entries.get(&val_to_u64(args.first())?).map_or(0, |r| r.consumed))),
+            "httpreq_body_offset" => Ok(Value::U64(self.entries.get(&val_to_u64(args.first())?).map_or(0, |r| r.body_offset))),
+            "httpreq_free" => {
+                if self.entries.remove(&val_to_u64(args.first())?).is_some() {
+                    Ok(res_ok(Value::Unit))
+                } else {
+                    Ok(i32_res_err(-8))
+                }
+            }
+            _ => Err(TrapCode::MissingCapability),
+        }
+    }
 }
 
 /// Minimal deterministic virtual-screen `Desktop` state for VM & Cranelift JIT.
@@ -292,6 +483,8 @@ pub(crate) struct OsProviders {
     env: OsEnv,
     args: OsArgs,
     db: DbRpcClient,
+    http: HttpCaps,
+    net_tls: Option<NetTlsRpcClient>,
     desktop: HeadlessDesktop,
     // Keep the actual provider that refused the operation. Fs and Net share
     // an IoError code, and the return value alone cannot distinguish them.
@@ -330,6 +523,8 @@ impl HostCapabilities {
                 env: OsEnv,
                 args: OsArgs,
                 db: DbRpcClient::denied(),
+                http: HttpCaps::default(),
+                net_tls: None,
                 desktop: HeadlessDesktop::new(false),
                 denied: Default::default(),
             }),
@@ -357,6 +552,9 @@ impl HostCapabilities {
                 };
                 let desktop_ok = std::env::var_os("SLIME_DESKTOP_HEADLESS")
                     .is_some_and(|v| !v.is_empty() && v != "0");
+                let net_tls = cfg
+                    .use_native_net_tls
+                    .then(|| NetTlsRpcClient::new(cfg.net_grant.clone()));
                 Ok(Self::RealOs {
                     providers: Box::new(OsProviders {
                         fs,
@@ -366,6 +564,8 @@ impl HostCapabilities {
                         env: OsEnv,
                         args: OsArgs,
                         db,
+                        http: HttpCaps::default(),
+                        net_tls,
                         desktop: HeadlessDesktop::new(desktop_ok),
                         denied: Default::default(),
                     }),
@@ -401,6 +601,7 @@ impl HostCapabilities {
                     args: MemArgs::new(Vec::new()),
                     console: CaptureConsole::new(),
                     db,
+                    http: HttpCaps::default(),
                     desktop: HeadlessDesktop::new(true),
                     trace: Vec::new(),
                     io_log,
@@ -453,6 +654,7 @@ impl HostCapabilities {
             args: MemArgs::new(Vec::new()),
             console: CaptureConsole::new(),
             db: DbRpcClient::with_grant(":memory:".to_owned()),
+            http: HttpCaps::default(),
             desktop: HeadlessDesktop::new(true),
             trace: Vec::new(),
             io_log: None,
@@ -549,10 +751,15 @@ impl CapabilityProvider for HostCapabilities {
                 },
             },
             Self::RealOs { providers, io_log, .. } => {
-                let OsProviders { fs, net, clock, rng, env, args: os_args, db, desktop, .. } = providers.as_mut();
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
                     "Desktop" => desktop.call(method, args),
+                    "Http" => http.call(method, args),
+                    "Tls" => net_tls
+                        .as_mut()
+                        .map_or(Err(TrapCode::MissingCapability), |rpc| call_tls_rpc(rpc, method, args)),
+                    "Net" if net_tls.is_some() => call_net_rpc(net_tls.as_mut().expect("checked"), method, args),
                     "Net" if method == "tcp_connect_host" => {
                         let (res, dns_ips) = call_net_connect_host_os(net, clock, args);
                         if let (Some(log), Some(ips)) = (io_log.as_mut(), dns_ips) {
@@ -575,6 +782,7 @@ impl CapabilityProvider for HostCapabilities {
             Self::Memory(m) => match cap {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Desktop" => m.desktop.call(method, args),
+                "Http" => m.http.call(method, args),
                 "Net" if method == "tcp_connect_host" => {
                     let (res, dns_ips) = call_net_connect_host_mem(&mut m.net, args);
                     if let (Some(log), Some(ips)) = (m.io_log.as_mut(), dns_ips) {
@@ -625,6 +833,10 @@ fn res_err(code: IoErrorKind) -> Value {
 
 fn db_res_err(code: u32) -> Value {
     Value::Enum { id: EnumId(0), variant: 1, payload: vec![Value::U32(code)] }
+}
+
+fn i32_res_err(code: i32) -> Value {
+    Value::Enum { id: EnumId(0), variant: 1, payload: vec![Value::I32(code)] }
 }
 
 fn pack_sockaddr_val(a: SocketAddr) -> Value {
@@ -1009,6 +1221,284 @@ fn call_net_mem<C: ClockCap>(
         }
         _ => call_net(net, method, args),
     }
+}
+
+fn call_net_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    let mut pay = Vec::new();
+    let rd_u64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap_or([0; 8]));
+    let rd_u32 = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap_or([0; 4]));
+    let dl_of = |v: Option<&Value>| -> Result<u64, TrapCode> {
+        Ok(DbRpcClient::translate_deadline(val_to_u64(v)?))
+    };
+    let res = match method {
+        "tcp_listen" => {
+            let a = parse_sockaddr_val(args.first())?;
+            pay.extend_from_slice(&u32::from_be_bytes(a.ip).to_le_bytes());
+            pay.extend_from_slice(&u32::from(a.port).to_le_bytes());
+            match rpc.call(1, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcp_listen_addr" => {
+            pay.extend_from_slice(&val_to_bytes(args.first())?);
+            match rpc.call(2, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcp_connect" => {
+            let a = parse_sockaddr_val(args.first())?;
+            pay.extend_from_slice(&u32::from_be_bytes(a.ip).to_le_bytes());
+            pay.extend_from_slice(&u32::from(a.port).to_le_bytes());
+            pay.extend_from_slice(&dl_of(args.get(1))?.to_le_bytes());
+            match rpc.call(3, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcp_connect_host" => {
+            let (host, port_res, dl) = parse_host_port_dl(args)?;
+            let port = match port_res {
+                Ok(p) => p,
+                Err(kind) => return Ok(res_err(kind)),
+            };
+            pay.extend_from_slice(&u32::from(port).to_le_bytes());
+            pay.extend_from_slice(&DbRpcClient::translate_deadline(dl).to_le_bytes());
+            pay.extend_from_slice(host.as_bytes());
+            match rpc.call(4, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcplistener_local_addr" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(5, &pay) {
+                Ok((0, b)) => res_ok(Value::Tuple(vec![Value::U32(rd_u32(&b, 0)), Value::U32(rd_u32(&b, 4))])),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcplistener_accept" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&dl_of(args.get(1))?.to_le_bytes());
+            match rpc.call(6, &pay) {
+                Ok((0, b)) => res_ok(Value::Tuple(vec![
+                    Value::U64(rd_u64(&b, 0)),
+                    Value::Tuple(vec![Value::U32(rd_u32(&b, 8)), Value::U32(rd_u32(&b, 12))]),
+                ])),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcplistener_close" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(7, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_read_into" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(1))?.min(1_048_576) as u32).to_le_bytes());
+            pay.extend_from_slice(&dl_of(args.get(2))?.to_le_bytes());
+            match rpc.call(8, &pay) {
+                Ok((0, b)) => res_ok(bytes_to_val(&b)),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_write" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&dl_of(args.get(2))?.to_le_bytes());
+            pay.extend_from_slice(&val_to_bytes(args.get(1))?);
+            match rpc.call(9, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_poll_ready" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(1))? as u32).to_le_bytes());
+            pay.extend_from_slice(&dl_of(args.get(2))?.to_le_bytes());
+            match rpc.call(10, &pay) {
+                Ok((0, b)) => res_ok(Value::U32(rd_u32(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_shutdown_write" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(11, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_close" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(12, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        _ => return Err(TrapCode::MissingCapability),
+    };
+    Ok(res)
+}
+
+fn call_tls_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+    let mut pay = Vec::new();
+    let rd_u64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap_or([0; 8]));
+    let rd_u32 = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap_or([0; 4]));
+    let res = match method {
+        "server_ctx" => {
+            let cert = val_to_bytes(args.first())?;
+            let key = val_to_bytes(args.get(1))?;
+            let min_v = val_to_u64(args.get(2))? as u32;
+            let alpn = val_to_bytes(args.get(3))?;
+            pay.extend_from_slice(&min_v.to_le_bytes());
+            pay.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+            pay.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            pay.extend_from_slice(&cert);
+            pay.extend_from_slice(&key);
+            pay.extend_from_slice(&alpn);
+            match rpc.call(20, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "client_ctx" => {
+            let ca = val_to_bytes(args.first())?;
+            let use_sys = u8::from(val_to_bool(args.get(1))?);
+            let min_v = val_to_u64(args.get(2))? as u32;
+            let alpn = val_to_bytes(args.get(3))?;
+            pay.extend_from_slice(&min_v.to_le_bytes());
+            pay.push(use_sys);
+            pay.extend_from_slice(&(ca.len() as u32).to_le_bytes());
+            pay.extend_from_slice(&ca);
+            pay.extend_from_slice(&alpn);
+            match rpc.call(21, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsserverctx_rotate" => {
+            let cert = val_to_bytes(args.get(1))?;
+            let key = val_to_bytes(args.get(2))?;
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+            pay.extend_from_slice(&cert);
+            pay.extend_from_slice(&key);
+            match rpc.call(22, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsserverctx_epoch" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(23, &pay) {
+                Ok((0, b)) => Value::U64(rd_u64(&b, 0)),
+                _ => Value::U64(0),
+            }
+        }
+        "tlsserverctx_accept" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&val_to_u64(args.get(1))?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(2))? as u32).to_le_bytes());
+            match rpc.call(24, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsserverctx_free" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(25, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsclientctx_connect" => {
+            let sni = val_to_bytes(args.get(2))?;
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&val_to_u64(args.get(1))?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(3))? as u32).to_le_bytes());
+            pay.extend_from_slice(&sni);
+            match rpc.call(26, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsclientctx_free" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(27, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_read_into" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(1))?.min(1_048_576) as u32).to_le_bytes());
+            match rpc.call(28, &pay) {
+                Ok((0, b)) => res_ok(bytes_to_val(&b)),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_write" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&val_to_bytes(args.get(1))?);
+            match rpc.call(29, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_set_timeout" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(1))? as u32).to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(2))? as u32).to_le_bytes());
+            match rpc.call(30, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_shutdown" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(31, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_version" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(32, &pay) {
+                Ok((0, b)) => Value::U32(rd_u32(&b, 0)),
+                _ => Value::U32(0),
+            }
+        }
+        "tlsstream_alpn" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(33, &pay) {
+                Ok((0, b)) => bytes_to_val(&b),
+                _ => bytes_to_val(b""),
+            }
+        }
+        "tlsstream_close" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(34, &pay) {
+                Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        _ => return Err(TrapCode::MissingCapability),
+    };
+    Ok(res)
 }
 
 fn call_db(db: &mut DbRpcClient, translate_dl: bool, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
@@ -1434,6 +1924,13 @@ fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[
         "stdin_readline" => Ok(opt_none()),
         "exit" => Err(TrapCode::Panic),
         _ => Err(TrapCode::MissingCapability),
+    }
+}
+
+fn val_to_bool(v: Option<&Value>) -> Result<bool, TrapCode> {
+    match v {
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(TrapCode::Panic),
     }
 }
 

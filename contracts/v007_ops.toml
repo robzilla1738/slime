@@ -6355,6 +6355,18 @@ doc = "Parses an HTTP/1.1 response into a linear HttpReq handle."
 
 [[builtins]]
 receiver = "Http"
+method = "parse_response_eof"
+kind = "cap"
+cap = "Http"
+signature = "Http.parse_response_eof(raw: [u8], max_headers: u32, max_header_bytes: u32, max_body_bytes: u32) -> Result<HttpReq, i32>"
+params = ["[u8]", "U32", "U32", "U32"]
+returns = "Result<HttpReq, I32>"
+example = "pub fn main() uses { Http } { match Http.parse_response_eof(\"HTTP/1.1 200 OK\\r\\nConnection: close\\r\\n\\r\\nok\".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.status() == 200u32; let _ = r.free() }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Parses an HTTP/1.1 response at connection EOF, accepting close-delimited bodies while rejecting truncated Content-Length or chunked bodies."
+
+[[builtins]]
+receiver = "Http"
 method = "encode_response"
 kind = "cap"
 cap = "Http"

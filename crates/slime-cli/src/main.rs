@@ -24,6 +24,7 @@ mod handles;
 mod map;
 mod mcp;
 mod native_output;
+mod net_tls_rpc;
 mod package;
 mod native_reuse;
 mod native_values;
