@@ -874,6 +874,132 @@ static void check_notes_precedence(void) {
     s_incomplete_reason[0] = '\0';
 }
 
+typedef struct {
+    uint64_t handle;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int ready;
+} stage_handoff_t;
+
+static void *stage_producer(void *arg) {
+    stage_handoff_t *h = (stage_handoff_t *)arg;
+    const char *req = "GET /staged HTTP/1.1\r\nX-Request-Id: staged-1\r\n\r\n";
+    uint8_t tmp[16];
+    slime_runtime_record_net_accept(h->handle);
+    slime_runtime_record_alloc(tmp, sizeof(tmp));
+    slime_runtime_record_net_read(h->handle, (const uint8_t *)req, strlen(req));
+    slime_runtime_record_free(tmp);
+    slime_runtime_record_tls_flush();
+    assert(!pthread_mutex_lock(&h->mu));
+    h->ready = 1;
+    assert(!pthread_cond_signal(&h->cv));
+    assert(!pthread_mutex_unlock(&h->mu));
+    return NULL;
+}
+
+static void *stage_consumer(void *arg) {
+    stage_handoff_t *h = (stage_handoff_t *)arg;
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    assert(!pthread_mutex_lock(&h->mu));
+    while (!h->ready) assert(!pthread_cond_wait(&h->cv, &h->mu));
+    assert(!pthread_mutex_unlock(&h->mu));
+    slime_runtime_record_net_write(h->handle, (const uint8_t *)resp, strlen(resp));
+    slime_runtime_record_net_close(h->handle);
+    return NULL;
+}
+
+static size_t count_slab_list(const rec_slab_t *s) {
+    size_t n = 0u;
+    while (s) { n++; s = s->next; }
+    return n;
+}
+
+static void *slab_stress_worker(void *arg) {
+    unsigned id = (unsigned)(uintptr_t)arg;
+    const char *req = "GET /bp HTTP/1.1\r\nX-Request-Id: bp\r\n\r\n";
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    for (uint64_t i = 0; i < 500; i++) {
+        uint64_t h = ((UINT64_C(10) + i) << 32) | (id + 1u);
+        slime_runtime_record_net_accept(h);
+        slime_runtime_record_net_read(h, (const uint8_t *)req, strlen(req));
+        slime_runtime_record_net_write(h, (const uint8_t *)resp, strlen(resp));
+        slime_runtime_record_net_close(h);
+    }
+    return NULL;
+}
+
+static void check_watermark_and_staging(const char *output) {
+    char *args[] = {"probe", "--record-out", (char *)output};
+    slime_runtime_record_init(3, args);
+    assert(s_rec_enabled && s_q_alloc_slabs == 0u);
+    assert(s_q_watermark_bytes == 8u * 1024u * 1024u && s_q_max_slabs == REC_SLAB_MAX_CAP);
+
+    /* Cross-thread handoff with TLS raw staging + heap batching. */
+    stage_handoff_t sh = {
+        .handle = (UINT64_C(1) << 32) | 55u,
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+    };
+    pthread_t prod, cons;
+    assert(!pthread_create(&cons, NULL, stage_consumer, &sh));
+    assert(!pthread_create(&prod, NULL, stage_producer, &sh));
+    assert(!pthread_join(prod, NULL));
+    assert(!pthread_join(cons, NULL));
+    rec_drain_encoder();
+    assert(s_rec_complete && s_frames_len == 4u && !s_active_requests && !s_window_count);
+    assert(s_frames[0].kind == SLIME_EV_HANDLE_OPEN);
+    assert(s_frames[1].kind == SLIME_EV_REQUEST_START);
+    assert(s_frames[2].kind == SLIME_EV_RESPONSE_SENT);
+    assert(s_frames[3].kind == SLIME_EV_HANDLE_CLOSE);
+    assert(strstr(s_frames[1].json, "\"request_id\":\"staged-1\""));
+    assert(strstr(s_frames[2].json, "\"request_id\":\"staged-1\""));
+
+    /* Small policy: bounded lazy pool + watermark wake + single saturation warning. */
+    assert(parse_policy("max_bytes = 262144"));
+    assert(s_q_max_slabs == 4u && s_q_watermark_bytes == 65536u);
+    const char *req = "GET /wm HTTP/1.1\r\nX-Request-Id: wm\r\n\r\n";
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    for (uint64_t i = 1; i <= 300; i++) {
+        uint64_t h = (UINT64_C(2) + i) << 32 | 1u;
+        slime_runtime_record_net_accept(h);
+        slime_runtime_record_net_read(h, (const uint8_t *)req, strlen(req));
+        slime_runtime_record_net_write(h, (const uint8_t *)resp, strlen(resp));
+        slime_runtime_record_net_close(h);
+    }
+    rec_drain_encoder();
+    assert(s_q_alloc_slabs <= 4u && !s_rec_complete);
+    assert(!strcmp(s_incomplete_reason, "byte_limit_exceeded"));
+    assert(s_rec_bytes <= 262144u && s_rec_dropped_events > 0u);
+    on_exit_flush();
+
+    /* 4-thread backpressure stress at max_slabs = 2 (65536 & 131072): proves
+     * waking producers never overwrite s_q_cur, leak slabs, lose events, or deadlock. */
+    const size_t budgets[] = {65536u, 131072u};
+    for (size_t b = 0; b < 2; b++) {
+        char pol[64];
+        snprintf(pol, sizeof(pol), "%s.bp%zu.toml", output, b);
+        FILE *pf = fopen(pol, "wb");
+        assert(pf && fprintf(pf, "max_bytes = %zu\n", budgets[b]) > 0 && fclose(pf) == 0);
+        char *bargs[] = {"probe", "--record-out", (char *)output, "--record-policy", pol};
+        unlink(output);
+        slime_runtime_record_init(5, bargs);
+        assert(s_rec_enabled && s_q_max_slabs == 2u && s_q_watermark_bytes == 65536u);
+        pthread_t ws[4];
+        for (unsigned k = 0; k < 4; k++)
+            assert(!pthread_create(&ws[k], NULL, slab_stress_worker, (void *)(uintptr_t)k));
+        for (unsigned k = 0; k < 4; k++) assert(!pthread_join(ws[k], NULL));
+        rec_drain_encoder();
+        size_t accounted = count_slab_list(s_q_free) + count_slab_list(s_q_head) + (s_q_cur ? 1u : 0u);
+        assert(s_q_alloc_slabs <= 2u && accounted == s_q_alloc_slabs);
+        assert(s_frames_len + s_rec_dropped_events == 8000u);
+        assert(!s_rec_complete && !strcmp(s_incomplete_reason, "byte_limit_exceeded"));
+        assert(s_rec_bytes <= budgets[b]);
+        on_exit_flush();
+        unlink(pol);
+        unlink(output);
+    }
+}
+
 static void check_concurrent_teardown(const char *output) {
     char policy_path[256];
     snprintf(policy_path, sizeof(policy_path), "%s.policy.toml", output);
@@ -962,6 +1088,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[1], "pool.slimerun")) check_reuse();
         else if (!strcmp(argv[1], "whole.slimerun")) check_whole_messages(argv[1]);
         else if (!strcmp(argv[1], "splits.slimerun")) check_splits(argv[1]);
+        else if (!strcmp(argv[1], "watermark.slimerun")) check_watermark_and_staging(argv[1]);
         else if (!strcmp(argv[1], "tsan-teardown.slimerun")) {
             check_notes_precedence();
             check_concurrent_teardown(argv[1]);

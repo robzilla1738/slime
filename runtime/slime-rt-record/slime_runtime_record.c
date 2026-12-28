@@ -242,8 +242,8 @@ static atomic_bool s_rec_enabled_atomic;
  * Producers only copy compact raw events and batch heap ops in TLS. */
 enum {
     REC_SLAB_BYTES = 65536u,
-    REC_SLAB_COUNT = 64u,
-    REC_TLS_HEAP_CAP = 256u,
+    REC_SLAB_MAX_CAP = 256u, /* 16 MiB lazy ceiling */
+    REC_TLS_RAW_BYTES = 16384u,
     REC_OP_NONE = 0u,
     REC_OP_HEAP_BATCH = 1u,
     REC_OP_HTTP_COPY = 2u,
@@ -306,6 +306,8 @@ typedef struct {
  * can hand the address to another thread. Misses flush strictly before free(). */
 typedef struct {
     uint64_t epoch;
+    size_t raw_used;
+    uint8_t *raw;
     uint32_t live_n;
     uint64_t local_live;
     uint64_t local_peak;
@@ -316,6 +318,10 @@ typedef struct {
 
 static inline int rec_tls_has_heap(const rec_tls_t *t) {
     return t && (t->live_n != 0u || t->transient_allocs != 0u || t->local_peak != 0u);
+}
+
+static inline int rec_tls_has_any(const rec_tls_t *t) {
+    return t && (t->raw_used != 0u || rec_tls_has_heap(t));
 }
 
 static void rec_tls_reset_heap(rec_tls_t *t) {
@@ -361,6 +367,11 @@ static rec_slab_t *s_q_free = NULL;
 static rec_slab_t *s_q_cur = NULL;
 static rec_slab_t *s_q_head = NULL;
 static rec_slab_t *s_q_tail = NULL;
+static size_t s_q_max_slabs = REC_SLAB_MAX_CAP;
+static size_t s_q_alloc_slabs = 0u;
+static size_t s_q_queued_bytes = 0u;
+static size_t s_q_watermark_bytes = 8u * 1024u * 1024u;
+static int s_q_woken = 0;
 static int s_q_active = 0;
 static int s_q_stop = 0;
 static uint64_t s_q_flush_req = 0u;
@@ -371,21 +382,35 @@ static int s_enc_running = 0;
 static pthread_once_t s_atexit_once = PTHREAD_ONCE_INIT;
 static _Thread_local rec_tls_t *s_tls_ptr = NULL;
 
-static void rec_push_heap_locked(rec_tls_t *t);
-#ifdef SLIME_RECORD_HEAP
+static void rec_flush_tls_locked(rec_tls_t *t);
+static void rec_sync_queue_limits(size_t budget) {
+    size_t cap_bytes = budget < (16u * 1024u * 1024u) ? budget : (16u * 1024u * 1024u);
+    size_t max_slabs = (cap_bytes + REC_SLAB_BYTES - 1u) / REC_SLAB_BYTES;
+    if (max_slabs < 2u) max_slabs = 2u;
+    if (max_slabs > REC_SLAB_MAX_CAP) max_slabs = REC_SLAB_MAX_CAP;
+    size_t wm = budget / 2u;
+    if (wm > 8u * 1024u * 1024u) wm = 8u * 1024u * 1024u;
+    if (budget <= 256u * 1024u && wm > REC_SLAB_BYTES) wm = REC_SLAB_BYTES;
+    if (wm < REC_SLAB_BYTES) wm = REC_SLAB_BYTES;
+    pthread_mutex_lock(&s_q_mu);
+    s_q_max_slabs = max_slabs;
+    s_q_watermark_bytes = wm;
+    pthread_mutex_unlock(&s_q_mu);
+}
 static pthread_once_t s_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t s_tls_key;
 static void rec_tls_destroy(void *arg) {
     rec_tls_t *t = (rec_tls_t *)arg;
     if (!t) return;
     s_tls_ptr = NULL;
-    if (rec_tls_has_heap(t)) {
+    if (rec_tls_has_any(t)) {
         pthread_mutex_lock(&s_q_mu);
         if (s_q_active && t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_relaxed)) {
-            rec_push_heap_locked(t);
+            rec_flush_tls_locked(t);
         }
         pthread_mutex_unlock(&s_q_mu);
     }
+    free(t->raw);
     free(t);
 }
 static void init_tls_key(void) { (void)pthread_key_create(&s_tls_key, rec_tls_destroy); }
@@ -399,12 +424,12 @@ static rec_tls_t *rec_tls_ensure(uint64_t epoch) {
         s_tls_ptr = t;
         (void)pthread_setspecific(s_tls_key, t);
     } else if (t->epoch != epoch) {
+        t->raw_used = 0u;
         rec_tls_reset_heap(t);
         t->epoch = epoch;
     }
     return t;
 }
-#endif
 static void rec_enqueue(
     uint8_t op, uint8_t flags, uint16_t event_kind, uint64_t handle, uint64_t ns,
     const rec_store_meta_t *meta, const void *p1, size_t len1, const void *p2, size_t len2);
@@ -685,7 +710,7 @@ static void enc_heap_batch(const rec_heap_summary_t *sum, const rec_live_slot_t 
 
 void slime_runtime_record_tls_flush(void) {
     rec_tls_t *t = s_tls_ptr;
-    if (rec_tls_has_heap(t)) {
+    if (rec_tls_has_any(t)) {
         rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
     }
 }
@@ -1071,6 +1096,7 @@ static int parse_policy(const char *p) {
                         return 0;
                     }
                     s_frame_budget = n;
+                    rec_sync_queue_limits(n);
                 }
                 if (i == EVENTS) s_event_budget = n;
                 if (i == RETAINED) { s_retention_enabled = 1; s_retention_limit = n; }
@@ -1857,28 +1883,58 @@ static void rec_push_slab_locked(rec_slab_t *s) {
     if (s_q_tail) s_q_tail->next = s;
     else s_q_head = s;
     s_q_tail = s;
-    pthread_cond_signal(&s_q_not_empty);
+    s_q_queued_bytes += s->used;
+    if (s_q_queued_bytes >= s_q_watermark_bytes || s_q_flush_done < s_q_flush_req || s_q_stop) {
+        if (!s_q_woken) {
+            s_q_woken = 1;
+            pthread_cond_signal(&s_q_not_empty);
+        }
+    }
 }
 
 static rec_slab_t *rec_ensure_cur_locked(size_t need) {
-    if (s_q_cur && s_q_cur->cap - s_q_cur->used >= need) return s_q_cur;
-    if (s_q_cur) {
-        if (s_q_cur->used > 0u) rec_push_slab_locked(s_q_cur);
-        else {
-            s_q_cur->next = s_q_free;
-            s_q_free = s_q_cur;
+    for (;;) {
+        if (!s_q_active) return NULL;
+        if (s_q_cur) {
+            if (s_q_cur->cap - s_q_cur->used >= need) return s_q_cur;
+            if (s_q_cur->used > 0u) rec_push_slab_locked(s_q_cur);
+            else {
+                s_q_cur->next = s_q_free;
+                s_q_free = s_q_cur;
+            }
+            s_q_cur = NULL;
         }
-        s_q_cur = NULL;
-    }
-    while (!s_q_free && s_q_active) {
+        if (s_q_free && s_q_free->cap >= need) {
+            s_q_cur = s_q_free;
+            s_q_free = s_q_cur->next;
+            s_q_cur->next = NULL;
+            s_q_cur->used = 0u;
+            continue;
+        }
+        if (s_q_alloc_slabs < s_q_max_slabs) {
+            size_t cap = need > REC_SLAB_BYTES ? need : REC_SLAB_BYTES;
+            rec_slab_t *s = (rec_slab_t *)malloc(sizeof(rec_slab_t) + cap);
+            if (s) {
+                s->next = NULL;
+                s->used = 0u;
+                s->cap = cap;
+                s->oversized = 0;
+                s_q_alloc_slabs++;
+                s_q_cur = s;
+                continue;
+            }
+            if (s_q_alloc_slabs == 0u) {
+                atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
+                return NULL;
+            }
+        }
+        if (!s_q_woken) {
+            s_q_woken = 1;
+            pthread_cond_signal(&s_q_not_empty);
+        }
         pthread_cond_wait(&s_q_not_full, &s_q_mu);
     }
-    if (!s_q_active) return NULL;
-    s_q_cur = s_q_free;
-    s_q_free = s_q_cur->next;
-    s_q_cur->next = NULL;
-    s_q_cur->used = 0u;
-    return s_q_cur;
 }
 
 static void rec_write_ev_bytes(
@@ -1905,13 +1961,25 @@ static void rec_write_ev_bytes(
     }
 }
 
-static void rec_push_heap_locked(rec_tls_t *t) {
-#ifdef SLIME_RECORD_HEAP
-    if (!rec_tls_has_heap(t)) return;
+/* Flush any staged TLS raw events and then any pending TLS heap batch into
+ * the global FIFO queue in exact causal order. Caller holds s_q_mu. */
+static void rec_flush_tls_locked(rec_tls_t *t) {
+    if (!rec_tls_has_any(t)) return;
     if (t->epoch != atomic_load_explicit(&s_q_epoch, memory_order_relaxed)) {
+        t->raw_used = 0u;
         rec_tls_reset_heap(t);
         return;
     }
+    if (t->raw_used != 0u) {
+        rec_slab_t *cur = rec_ensure_cur_locked(t->raw_used);
+        if (cur) {
+            memcpy(cur->data + cur->used, t->raw, t->raw_used);
+            cur->used += t->raw_used;
+        }
+        t->raw_used = 0u;
+    }
+#ifdef SLIME_RECORD_HEAP
+    if (!rec_tls_has_heap(t)) return;
     rec_heap_summary_t sum = {
         .peak_over_entry = t->local_peak,
         .transient_allocs = t->transient_allocs,
@@ -1940,8 +2008,45 @@ static void rec_push_heap_locked(rec_tls_t *t) {
     rec_write_ev_bytes(cur->data + cur->used, REC_OP_HEAP_BATCH, 0u, 0u, 0u, 0u,
                        NULL, &sum, sizeof(sum), payload2 ? live_out : NULL, payload2);
     cur->used += need;
+#endif
+}
+
+/* Try staging pending TLS heap ops into t->raw so causal order is preserved
+ * without acquiring s_q_mu. Returns 0 if t->raw lacks space. */
+static int rec_stage_heap_in_tls(rec_tls_t *t) {
+#ifdef SLIME_RECORD_HEAP
+    if (!rec_tls_has_heap(t)) return 1;
+    size_t payload2 = (size_t)t->live_n * sizeof(rec_live_slot_t);
+    size_t need = (sizeof(rec_ev_hdr_t) + sizeof(rec_heap_summary_t) + payload2 + 7u) & ~(size_t)7u;
+    if (need > REC_TLS_RAW_BYTES - t->raw_used) return 0;
+    rec_heap_summary_t sum = {
+        .peak_over_entry = t->local_peak,
+        .transient_allocs = t->transient_allocs,
+        .transient_bytes_hi = t->transient_bytes.hi,
+        .transient_bytes_lo = t->transient_bytes.lo,
+    };
+    rec_live_slot_t live_out[REC_TLS_LIVE_MAX];
+    size_t cnt = 0u;
+    if (t->live_n != 0u) {
+        for (size_t i = 0u; i < REC_TLS_LIVE_CAP && cnt < REC_TLS_LIVE_MAX; i++) {
+            if (t->live[i].ptr) {
+                live_out[cnt++] = t->live[i];
+                t->live[i].ptr = 0u;
+            }
+        }
+    }
+    t->live_n = 0u;
+    t->local_live = 0u;
+    t->local_peak = 0u;
+    t->transient_allocs = 0u;
+    t->transient_bytes = (rec_u128_t){0u, 0u};
+    rec_write_ev_bytes(t->raw + t->raw_used, REC_OP_HEAP_BATCH, 0u, 0u, 0u, 0u,
+                       NULL, &sum, sizeof(sum), cnt ? live_out : NULL, cnt * sizeof(rec_live_slot_t));
+    t->raw_used += need;
+    return 1;
 #else
     (void)t;
+    return 1;
 #endif
 }
 
@@ -1962,6 +2067,22 @@ static void rec_enqueue(
         }
         need = (base + len1 + len2 + 7u) & ~(size_t)7u;
     }
+    /* Fast TLS staging for ordinary request/DB events; flush immediately on
+     * explicit syncs, cross-thread-ordering frees, connection close, DB attach,
+     * finish, invalidation, or events exceeding the 16 KiB TLS buffer. */
+    int force_flush = (op == REC_OP_NONE || op == REC_OP_FREE || op == REC_OP_NET_CLOSE ||
+                       op == REC_OP_ATTACH_DB || op == REC_OP_FINISH ||
+                       op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES);
+    if (!force_flush) {
+        uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
+        rec_tls_t *t = rec_tls_ensure(epoch);
+        if (t && !t->raw) t->raw = (uint8_t *)malloc(REC_TLS_RAW_BYTES);
+        if (t && t->raw && rec_stage_heap_in_tls(t) && need <= REC_TLS_RAW_BYTES - t->raw_used) {
+            rec_write_ev_bytes(t->raw + t->raw_used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
+            t->raw_used += need;
+            return;
+        }
+    }
     rec_slab_t *big = NULL;
     if (need > REC_SLAB_BYTES) {
         big = (rec_slab_t *)malloc(sizeof(rec_slab_t) + need);
@@ -1979,12 +2100,15 @@ static void rec_enqueue(
     rec_tls_t *t = s_tls_ptr;
     pthread_mutex_lock(&s_q_mu);
     if (!s_q_active) {
-        if (t) rec_tls_reset_heap(t);
+        if (t) {
+            t->raw_used = 0u;
+            rec_tls_reset_heap(t);
+        }
         pthread_mutex_unlock(&s_q_mu);
         free(big);
         return;
     }
-    if (rec_tls_has_heap(t)) rec_push_heap_locked(t);
+    rec_flush_tls_locked(t);
     if (big) {
         if (s_q_cur && s_q_cur->used > 0u) {
             rec_push_slab_locked(s_q_cur);
@@ -2003,7 +2127,7 @@ static void rec_enqueue(
 
 static void rec_drain_encoder(void) {
     rec_tls_t *t = s_tls_ptr;
-    if (rec_tls_has_heap(t)) {
+    if (rec_tls_has_any(t)) {
         rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
     }
     pthread_mutex_lock(&s_q_mu);
@@ -2016,6 +2140,7 @@ static void rec_drain_encoder(void) {
         s_q_cur = NULL;
     }
     uint64_t target = ++s_q_flush_req;
+    s_q_woken = 1;
     pthread_cond_signal(&s_q_not_empty);
     while (s_q_flush_done < target && s_q_active) {
         pthread_cond_wait(&s_q_flush_cv, &s_q_mu);
@@ -2091,13 +2216,19 @@ static void *encoder_main(void *arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&s_q_mu);
-        while (!s_q_head && !s_q_stop && s_q_flush_done >= s_q_flush_req) {
+        while ((!s_q_head || (!s_q_woken && s_q_queued_bytes < s_q_watermark_bytes))
+               && !s_q_stop && s_q_flush_done >= s_q_flush_req) {
             pthread_cond_wait(&s_q_not_empty, &s_q_mu);
         }
         if (s_q_head) {
             rec_slab_t *s = s_q_head;
             s_q_head = s->next;
-            if (!s_q_head) s_q_tail = NULL;
+            if (!s_q_head) {
+                s_q_tail = NULL;
+                s_q_woken = 0;
+            }
+            if (s_q_queued_bytes >= s->used) s_q_queued_bytes -= s->used;
+            else s_q_queued_bytes = 0u;
             pthread_mutex_unlock(&s_q_mu);
             enc_process_slab(s);
             if (s->oversized) {
@@ -2107,7 +2238,10 @@ static void *encoder_main(void *arg) {
                 s->next = s_q_free;
                 s->used = 0u;
                 s_q_free = s;
-                pthread_cond_signal(&s_q_not_full);
+                /* Broadcast so all blocked producers re-check s_q_cur/s_q_free;
+                 * a single signal can leave peers stranded if the woken thread
+                 * finishes without refilling the slab. */
+                pthread_cond_broadcast(&s_q_not_full);
                 pthread_mutex_unlock(&s_q_mu);
             }
             continue;
@@ -2159,9 +2293,10 @@ static void on_exit_flush(void) {
     if (s_enc_running) {
         rec_tls_t *t = s_tls_ptr;
         pthread_mutex_lock(&s_q_mu);
-        if (rec_tls_has_heap(t)) rec_push_heap_locked(t);
+        rec_flush_tls_locked(t);
         s_q_active = 0;
         s_q_stop = 1;
+        s_q_woken = 1;
         pthread_cond_broadcast(&s_q_not_empty);
         pthread_cond_broadcast(&s_q_not_full);
         pthread_cond_broadcast(&s_q_flush_cv);
@@ -2205,6 +2340,9 @@ static void on_exit_flush(void) {
     free_slab_list(s_q_free); s_q_free = NULL;
     free_slab_list(s_q_cur);  s_q_cur = NULL;
     free_slab_list(s_q_head); s_q_head = s_q_tail = NULL;
+    s_q_alloc_slabs = 0u;
+    s_q_queued_bytes = 0u;
+    s_q_woken = 0;
     s_rec_enabled = 0;
     pthread_mutex_unlock(&s_life_mu);
 }
@@ -2314,41 +2452,20 @@ void slime_runtime_record_init(int argc, char **argv) {
     memset(s_conns, 0, sizeof(s_conns));
     memset(s_pending, 0, sizeof(s_pending));
 
-    rec_slab_t *pool = NULL;
-    for (size_t i = 0u; i < REC_SLAB_COUNT; i++) {
-        rec_slab_t *s = (rec_slab_t *)malloc(sizeof(rec_slab_t) + REC_SLAB_BYTES);
-        if (!s) {
-            free_slab_list(pool);
-            pthread_mutex_lock(&s_pub_mu);
-#ifdef SLIME_CAP_DB_ACTIVE
-            s_pub_active = 0;
-#endif
-            clear_strings_raw(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
-            clear_deny_matcher(&s_deny_matcher);
-            pthread_mutex_unlock(&s_pub_mu);
-            s_rec_enabled = 0;
-            fputs("slime: recording disabled, slab allocation failed\n", stderr);
-            pthread_mutex_unlock(&s_life_mu);
-            return;
-        }
-        s->next = pool;
-        s->used = 0u;
-        s->cap = REC_SLAB_BYTES;
-        s->oversized = 0;
-        pool = s;
-    }
+    rec_sync_queue_limits(s_frame_budget);
     pthread_mutex_lock(&s_q_mu);
-    s_q_free = pool;
+    s_q_free = NULL;
     s_q_cur = NULL;
     s_q_head = s_q_tail = NULL;
+    s_q_alloc_slabs = 0u;
+    s_q_queued_bytes = 0u;
+    s_q_woken = 0;
     s_q_stop = 0;
     s_q_flush_req = s_q_flush_done = 0u;
     s_q_active = 1;
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {
         s_q_active = 0;
-        free_slab_list(s_q_free);
-        s_q_free = NULL;
         pthread_mutex_unlock(&s_q_mu);
         pthread_mutex_lock(&s_pub_mu);
 #ifdef SLIME_CAP_DB_ACTIVE
