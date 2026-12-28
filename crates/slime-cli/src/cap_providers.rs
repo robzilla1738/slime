@@ -231,7 +231,11 @@ impl HttpCaps {
                 }
             }
             "encode_response" => {
-                let status = val_to_u64(args.first())? as u16;
+                let status_u64 = val_to_u64(args.first())?;
+                if !(100..=599).contains(&status_u64) {
+                    return Ok(i32_res_err(-7));
+                }
+                let status = status_u64 as u16;
                 let reason = val_to_string(args.get(1))?;
                 let ct = val_to_string(args.get(2))?;
                 let eh = val_to_bytes(args.get(3))?;
@@ -253,7 +257,10 @@ impl HttpCaps {
                 let mut resp = Http1Response::new(status, reason, body);
                 resp.headers = headers;
                 resp.keep_alive = keep_alive;
-                Ok(res_ok(bytes_to_val(&resp.encode())))
+                match resp.encode_checked() {
+                    Ok(wire) => Ok(res_ok(bytes_to_val(&wire))),
+                    Err(_) => Ok(i32_res_err(-7)),
+                }
             }
             "httpreq_status" => Ok(Value::U32(self.entries.get(&val_to_u64(args.first())?).map_or(0, |r| r.status))),
             "httpreq_method" => Ok(bytes_to_val(self.entries.get(&val_to_u64(args.first())?).map_or("", |r| r.method.as_str()).as_bytes())),

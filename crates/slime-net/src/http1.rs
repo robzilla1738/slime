@@ -405,7 +405,10 @@ impl Http1Response {
             return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
         }
         let body_start = head_end + 4;
-        let (body, consumed) = if chunked {
+        let (body, consumed) = if matches!(status, 100..=199 | 204 | 304) {
+            // RFC 9112 §6.3 rule 1: 1xx/204/304 responses never carry a message body.
+            (Vec::new(), body_start)
+        } else if chunked {
             match decode_chunked_with_limits(
                 &buf[body_start..],
                 cfg.max_body_bytes,
@@ -428,8 +431,6 @@ impl Http1Response {
                 });
             }
             (buf[body_start..end].to_vec(), end)
-        } else if matches!(status, 100..=199 | 204 | 304) {
-            (Vec::new(), body_start)
         } else if eof {
             let body = &buf[body_start..];
             if body.len() > cfg.max_body_bytes {

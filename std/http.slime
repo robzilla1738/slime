@@ -773,6 +773,11 @@ fn resolve_redirect_url(base: ParsedUrl, location: str) -> Result<String, HttpEr
         return Ok(out)
     }
     let pb = base.path.as_bytes()
+    if lb[0] == 35u8 {
+        out.push_str(base.path.as_str())
+        out.push_str(location)
+        return Ok(out)
+    }
     if lb[0] == 63u8 {
         let mut qpos = pb.len()
         let mut k = 0usize

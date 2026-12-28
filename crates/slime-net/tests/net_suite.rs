@@ -1233,15 +1233,20 @@ fn http1_response_eof_trailers_and_transfer_encoding_cases() {
     assert_eq!(r10.body, b"legacy-body");
     assert!(!r10.keep_alive);
 
-    // 1xx / 204 / 304 terminate immediately without EOF.
+    // 1xx / 204 / 304 terminate immediately without EOF, even with CL or TE headers (RFC 9112 §6.3 rule 1).
     for raw in [
         &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
+        &b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
         &b"HTTP/1.1 304 Not Modified\r\n\r\n"[..],
+        &b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"[..],
         &b"HTTP/1.1 100 Continue\r\n\r\n"[..],
     ] {
         let (rn, n) = Http1Response::parse(raw, &cfg).expect("no-body status");
         assert!(rn.body.is_empty());
         assert_eq!(n, raw.len());
+        let (rne, ne) = Http1Response::parse_with_eof(raw, &cfg, true).expect("no-body status eof");
+        assert!(rne.body.is_empty());
+        assert_eq!(ne, raw.len());
     }
 
     // Chunked with RFC 9112 trailers and `identity, chunked` (lowercase header).

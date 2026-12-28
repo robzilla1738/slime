@@ -639,6 +639,48 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
 }
 
 #[test]
+fn http_encode_validation_and_no_body_status_3backend_parity() {
+    let dir = temp_dir("enc_nobady");
+    let src = r#"
+pub fn main() -> i32 uses { Http, Console } {
+    let mut bad = 0u32
+    if Http.encode_response(200u32, "OK\r\nEvil: 1", "text/plain", "", "hi".as_bytes(), false).is_ok() { bad = bad + 1u32 }
+    if Http.encode_response(200u32, "OK", "text/plain\r\nEvil: 2", "", "hi".as_bytes(), false).is_ok() { bad = bad + 1u32 }
+    if Http.encode_response(200u32, "OK", "text/plain", "Bad Name: 1", "hi".as_bytes(), false).is_ok() { bad = bad + 1u32 }
+    if Http.encode_response(99u32, "OK", "text/plain", "", "hi".as_bytes(), false).is_ok() { bad = bad + 1u32 }
+    if Http.encode_response(200u32, "OK", "text/plain", "X-A: 1\r\n\r\nEvil: 3", "hi".as_bytes(), false).is_ok() { bad = bad + 1u32 }
+    let mut nb = 0u32
+    match Http.parse_response_eof("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) {
+        Ok(r) => {
+            if r.status() == 304u32 && r.body().is_empty() { nb = nb + 1u32 }
+            let _ = r.free()
+        }
+        Err(_) => {}
+    }
+    match Http.parse_response_eof("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) {
+        Ok(r) => {
+            if r.status() == 204u32 && r.body().is_empty() { nb = nb + 10u32 }
+            let _ = r.free()
+        }
+        Err(_) => {}
+    }
+    println("BAD:{bad}:NB:{nb}")
+    0i32
+}
+"#;
+    let pkg = write_pkg(&dir, "enc_nobady", src);
+    let bin = build_native(&pkg, &dir.join("out"), "enc_nobady");
+    let runs = run_all_modes(&pkg, &bin, None);
+    for (mode, stdout) in &runs {
+        assert!(
+            stdout.lines().any(|l| l.trim() == "BAD:0:NB:11"),
+            "mode `{mode}` mismatch: {stdout:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore = "requires outbound internet"]
 fn live_https_sites_vm_jit_native_parity() {
     let dir = temp_dir("live");
