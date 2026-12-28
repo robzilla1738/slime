@@ -377,6 +377,7 @@ static void rec_tls_reset_heap(rec_tls_t *t) {
     t->transient_bytes = (rec_u128_t){0u, 0u};
 }
 
+#ifdef SLIME_RECORD_HEAP
 static inline size_t rec_pack_live_slots(rec_tls_t *t, uint8_t *dst) {
     if (t->live_n == 0u) return 0u;
     size_t cnt = 0u;
@@ -395,6 +396,7 @@ static inline size_t rec_pack_live_slots(rec_tls_t *t, uint8_t *dst) {
     t->live_n = 0u;
     return cnt;
 }
+#endif
 
 typedef struct rec_slab {
     struct rec_slab *next;
