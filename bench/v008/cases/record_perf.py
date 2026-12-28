@@ -40,8 +40,8 @@ def request_counts(service, smoke=False):
     if smoke:
         return 32, 100
     # Keep W5 at 1,000 (9.57 MiB < 16 MiB default cap at ~9,723 B/order);
-    # run Shop at 4,000 (~13.6 MiB for 4,110 reqs < 16 MiB default cap, 4x tail stability).
-    return (32, 1000) if service == "w5" else (100, 4000)
+    # run Shop at 3,000 (~11.9 MiB / ~12.5 MB for 3,110 reqs, ~4.1 MiB headroom under 16 MiB cap, 3x tail stability).
+    return (32, 1000) if service == "w5" else (100, 3000)
 
 
 def compile_load_client():
