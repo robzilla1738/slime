@@ -279,16 +279,17 @@ pub fn run_self_test() -> bool {
     true
 }
 
-fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
+fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
     let mut win = match Desktop.open("Notes", 800u32, 600u32) {
         Ok(w) => w,
-        Err(_) => {
+        Err(e) => {
             println("ERROR: Desktop permission denied (set SLIME_GRANT_DESKTOP=1 or SLIME_DESKTOP_HEADLESS=1)")
-            return 1
+            return Err(e)
         },
     }
     let mut app = NotesApp.new()
     let mut frame = UiFrame.new(UiTheme.light())
+    frame.native_menu_bar = win.event_u32(13u32) != 0u32
     frame.focused_id = ID_NOTE_EDITOR
     let mut width = 800.0
     let mut height = 600.0
@@ -381,10 +382,10 @@ fn run_window(test_mode: bool) -> i32 uses { Desktop, Stdio } {
 
     let _ = win.text_input_stop()
     let _ = win.close()
-    0
+    Ok(())
 }
 
-pub fn main() -> i32 uses { Desktop, Process, Stdio } {
+pub fn main() -> Result<(), IoError> uses { Desktop, Process, Stdio } {
     let argc = Process.arg_count()
     let mut self_test = false
     let mut window_test = false
@@ -398,15 +399,14 @@ pub fn main() -> i32 uses { Desktop, Process, Stdio } {
     if self_test || window_test {
         if !run_self_test() {
             println("FAIL notes self-test")
-            return 1
+            return Err(IoError.Other)
         }
         println("PASS notes keyboard open/type/ime/undo/paste/save + named controls")
         if window_test {
-            let rc = run_window(true)
-            if rc != 0 { return rc }
+            run_window(true)?
             println("PASS notes desktop window draw/a11y/menu/close")
         }
-        return 0
+        return Ok(())
     }
     run_window(false)
 }
