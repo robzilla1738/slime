@@ -344,7 +344,7 @@ static slime_io_err_t os_net_tcp_listen(void *ctx, slime_sockaddr_t addr, uint64
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     struct sockaddr_in sin;
     to_in_addr(addr, &sin);
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(fd, 64) != 0 || set_nonblock(fd) != 0) {
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(fd, 256) != 0 || set_nonblock(fd) != 0) {
         int e = errno;
         close(fd);
         return map_errno(e);

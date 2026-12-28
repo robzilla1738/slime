@@ -1597,6 +1597,52 @@ fn compact_prefix(mut buf: Vec<u8>, base: usize, total: usize, consumed: usize) 
     rem
 }
 
+fn ensure_slot_bufs(
+    slot: usize,
+    in_stride: usize,
+    out_stride: usize,
+    mut in_buf: Vec<u8>,
+    mut out_buf: Vec<u8>,
+) {
+    let need_in = (slot + 1usize) * in_stride
+    while in_buf.len() < need_in { in_buf.push(0u8) }
+    let need_out = (slot + 1usize) * out_stride
+    while out_buf.len() < need_out { out_buf.push(0u8) }
+}
+
+fn handle_writer_reply(
+    rep: WriterReply,
+    max_conns: usize,
+    out_stride: usize,
+    shutting_down: bool,
+    mut job_busy: Vec<u32>,
+    mut phases: Vec<u32>,
+    conn_gen: Vec<u64>,
+    mut active_job: Vec<i32>,
+    req_deadline: Vec<u64>,
+    life_deadline: Vec<u64>,
+    mut out_buf: Vec<u8>,
+    mut out_len: Vec<usize>,
+    mut out_pos: Vec<usize>,
+    mut close_after: Vec<u32>,
+    mut progress: Vec<u32>,
+) uses { Clock } {
+    progress[0] = 1u32
+    let js = rep.job_slot.to_usize()
+    if js < 64usize { job_busy[js] = 0u32 }
+    let cs = rep.conn_slot.to_usize()
+    if cs < max_conns && phases[cs] == 2u32 && conn_gen[cs] == rep.conn_gen {
+        active_job[cs] = -1i32
+        let reply_time = Clock.now_ns()
+        if reply_time < req_deadline[cs] {
+            queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after && !shutting_down && reply_time < life_deadline[cs], out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+        } else {
+            queue_http_reply(cs, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+        }
+        phases[cs] = 3u32
+    }
+}
+
 fn step_conn(
     take st: TcpStream,
     slot: usize,
@@ -1626,6 +1672,7 @@ fn step_conn(
     mut live_conns: Vec<usize>,
     mut progress: Vec<u32>,
 ) -> Option<TcpStream> uses { Net, Http, Clock } {
+    ensure_slot_bufs(slot, in_stride, out_stride, mut in_buf, mut out_buf)
     let ibase = slot * in_stride
     let obase = slot * out_stride
     let now = Clock.now_ns()
@@ -2172,14 +2219,8 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
             let mut job_busy: Vec<u32> = Vec.new()
             let mut j = 0usize
             while j < 64usize { job_busy.push(0u32); j = j + 1usize }
-            let mut in_buf: Vec<u8> = Vec.new()
-            let mut bi = 0usize
-            let total_in = cfg_max_conns * in_stride
-            while bi < total_in { in_buf.push(0u8); bi = bi + 1usize }
-            let mut out_buf: Vec<u8> = Vec.new()
-            bi = 0usize
-            let total_out = cfg_max_conns * out_stride
-            while bi < total_out { out_buf.push(0u8); bi = bi + 1usize }
+            let mut in_buf: Vec<u8> = Vec.with_capacity(cfg_max_conns * in_stride)
+            let mut out_buf: Vec<u8> = Vec.with_capacity(cfg_max_conns * out_stride)
             let mut live_conns: Vec<usize> = Vec.new(); live_conns.push(0usize)
             let mut progress: Vec<u32> = Vec.new(); progress.push(0u32); progress.push(0u32); progress.push(0u32)
 
@@ -2329,20 +2370,12 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                 while draining {
                     match reply_ch.recv_state() {
                         RecvState.Item(rep) => {
-                            progress[0] = 1u32
-                            let js = rep.job_slot.to_usize()
-                            if js < 64usize { job_busy[js] = 0u32 }
-                            let cs = rep.conn_slot.to_usize()
-                            if cs < cfg_max_conns && phases[cs] == 2u32 && conn_gen[cs] == rep.conn_gen {
-                                active_job[cs] = -1i32
-                                let reply_time = Clock.now_ns()
-                                if reply_time < req_deadline[cs] {
-                                    queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after && !shutting_down && reply_time < life_deadline[cs], out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                } else {
-                                    queue_http_reply(cs, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                }
-                                phases[cs] = 3u32
-                            }
+                            handle_writer_reply(
+                                rep, cfg_max_conns, out_stride, shutting_down,
+                                mut job_busy, mut phases, conn_gen, mut active_job,
+                                req_deadline, life_deadline, mut out_buf, mut out_len,
+                                mut out_pos, mut close_after, mut progress,
+                            )
                         },
                         _ => { draining = false },
                     }
@@ -2499,7 +2532,8 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                     progress[2] = progress[2] + 1u32
                     if !shutting_down {
                         // Sleep up to 10 ms when idle. With live sockets, poll until
-                        // 2048 quiet spins, then wait at most 1 ms between polls.
+                        // 2048 quiet spins; wake immediately on writer replies when
+                        // jobs are in flight, and cap listener waits at 200 us.
                         let waiting = if live_conns[0] == 0usize {
                             progress[2] = 0u32
                             match listener.accept(Clock.deadline_after_ns(10000000u64)) {
@@ -2510,12 +2544,31 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                                 Err(_) => None,
                             }
                         } else if progress[2] >= 2048u32 {
-                            match listener.accept(Clock.deadline_after_ns(1000000u64)) {
-                                Ok(pair) => {
-                                    let (extra, _) = pair
-                                    Some(extra)
-                                },
-                                Err(_) => None,
+                            let mut busy_jobs = 0u32
+                            let mut ji = 0usize
+                            while ji < cfg_cap { busy_jobs = busy_jobs + job_busy[ji]; ji = ji + 1usize }
+                            if busy_jobs > 0u32 {
+                                match reply_ch.recv_wait(Clock.deadline_after_ns(200000u64)) {
+                                    RecvWaitResult.Item(rep) => {
+                                        handle_writer_reply(
+                                            rep, cfg_max_conns, out_stride, shutting_down,
+                                            mut job_busy, mut phases, conn_gen, mut active_job,
+                                            req_deadline, life_deadline, mut out_buf, mut out_len,
+                                            mut out_pos, mut close_after, mut progress,
+                                        )
+                                        progress[2] = 0u32
+                                    },
+                                    _ => {},
+                                }
+                                None
+                            } else {
+                                match listener.accept(Clock.deadline_after_ns(200000u64)) {
+                                    Ok(pair) => {
+                                        let (extra, _) = pair
+                                        Some(extra)
+                                    },
+                                    Err(_) => None,
+                                }
                             }
                         } else { None }
                         match waiting {
@@ -2670,20 +2723,12 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                     } else {
                         match reply_ch.recv_wait(Clock.deadline_after_ns(500000u64)) {
                             RecvWaitResult.Item(rep) => {
-                                progress[0] = 1u32
-                                let js = rep.job_slot.to_usize()
-                                if js < 64usize { job_busy[js] = 0u32 }
-                                let cs = rep.conn_slot.to_usize()
-                                if cs < cfg_max_conns && phases[cs] == 2u32 && conn_gen[cs] == rep.conn_gen {
-                                    active_job[cs] = -1i32
-                                    let reply_time = Clock.now_ns()
-                                    if reply_time < req_deadline[cs] {
-                                        queue_http_reply(cs, rep.status, rep.body.as_str(), !rep.close_after && !shutting_down && reply_time < life_deadline[cs], out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                    } else {
-                                        queue_http_reply(cs, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                    }
-                                    phases[cs] = 3u32
-                                }
+                                handle_writer_reply(
+                                    rep, cfg_max_conns, out_stride, shutting_down,
+                                    mut job_busy, mut phases, conn_gen, mut active_job,
+                                    req_deadline, life_deadline, mut out_buf, mut out_len,
+                                    mut out_pos, mut close_after, mut progress,
+                                )
                             },
                             _ => {},
                         }

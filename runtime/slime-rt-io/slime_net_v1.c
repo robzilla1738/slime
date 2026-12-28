@@ -314,6 +314,7 @@ slime_io_err_t slime_net_v1_tcp_accept(
     pthread_mutex_unlock(&net->mu);
     if (lfd < 0) return SLIME_IO_ERR_STALE_HANDLE;
     if (full) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    unsigned retries = 0;
     for (;;) {
         struct sockaddr_in sin;
         socklen_t slen = sizeof(sin);
@@ -335,6 +336,18 @@ slime_io_err_t slime_net_v1_tcp_accept(
             return SLIME_IO_OK;
         }
         int e = errno;
+        if (e == EINTR || e == ECONNABORTED
+#ifdef EPROTO
+            || e == EPROTO
+#endif
+        ) {
+            if (deadline_ns == 0) {
+                if (++retries >= 32u) return SLIME_IO_ERR_WOULD_BLOCK;
+            } else if (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns) {
+                return SLIME_IO_ERR_TIMED_OUT;
+            }
+            continue;
+        }
         if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
         if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
         int w = wait_fd(lfd, POLLIN, deadline_ns, NULL);
