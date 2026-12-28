@@ -24,6 +24,7 @@ mod handles;
 mod map;
 mod mcp;
 mod native_output;
+mod package;
 mod native_reuse;
 mod native_values;
 mod native_views;
@@ -93,6 +94,7 @@ fn main() {
         Command::Fix(args) => args.run(),
         Command::Context(args) => args.run(),
         Command::Guide(args) => args.run(),
+        Command::Package(args) => args.run(),
         Command::Mcp => mcp::cmd_mcp(),
         Command::UpgradeDiff(args) => args.run(),
         Command::Usage(usage) => {

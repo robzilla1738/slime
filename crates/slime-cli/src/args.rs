@@ -430,6 +430,8 @@ pub enum Command {
         baseline: Option<String>,
         json: bool,
     },
+    /// `slime package [<file|pkg>] [--format deb|appimage|appdir|nsis|app|all] [--name NAME] [--id ID] [--version VER] [--icon PATH] [--binary PATH] [--include PATH]... [--triple TRIPLE] [--out DIR] [--sign-cmd CMD] [--json]`
+    Package(crate::package::PackageArgs),
     /// `slime open <file.slimerun> [--json]`
     Open { path: String, json: bool },
     /// `slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]`
@@ -606,6 +608,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "audit" => parse_audit(rest),
         "add" => parse_add(rest),
         "publish" => parse_publish(rest),
+        "package" => crate::package::PackageArgs::parse(rest).map(Command::Package),
         "open" => parse_open(rest),
         "dap" => parse_dap(rest),
         "diff" => crate::behavior_diff::DiffArgs::parse(rest).map(Command::BehaviorDiff),
@@ -1784,6 +1787,11 @@ Commands:
   yank NAME@VERSION --registry DIR               Withdraw a local registry version from new adds
   restore NAME                                   Restore an exact signed registry pin from slime.lock
   new <name> [--template app|game|lib|service|dispatch]   Scaffold a new Slime project
+  package [file|pkg] [--format deb|appimage|appdir|nsis|app|all] [--name NAME]
+                     [--id ID] [--version VER] [--description DESC] [--categories LIST]
+                     [--icon PATH] [--binary PATH] [--include PATH]... [--triple TRIPLE]
+                     [--no-window] [--out DIR] [--sign-cmd CMD] [--json]
+                                                 Package a desktop app (.deb, AppImage, NSIS, .app)
   map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
   explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
   explain --list [--json]                        List all error codes and documentation topics
