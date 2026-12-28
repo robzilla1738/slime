@@ -3265,6 +3265,7 @@ extern "C" fn rt_extern_pack_slice(
         if write_raw_u64(out_id_ptr, id) && write_raw_u64(out_ptr, ptr_val) {
             0
         } else {
+            host.extern_scratch.remove(&id);
             TrapCode::Panic as u32
         }
     })
@@ -3277,6 +3278,7 @@ extern "C" fn rt_extern_unpack_slice(
     slice_hdr: *const u8,
     narrow_bits: u32,
     writeback: u32,
+    signed: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
         let Some(buf) = host.extern_scratch.remove(&scratch_id) else {
@@ -3285,21 +3287,33 @@ extern "C" fn rt_extern_unpack_slice(
         if writeback == 0 {
             return 0;
         }
+        let bytes_per_elem = match narrow_bits {
+            8 => 1usize,
+            16 => 2usize,
+            _ => return TrapCode::Panic as u32,
+        };
         let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
             return TrapCode::Panic as u32;
         };
         if count > 0 {
-            let wide_len = match count.checked_mul(4) {
-                Some(n) => n,
-                None => return TrapCode::IntegerOverflow as u32,
+            let Some(packed_len) = count.checked_mul(bytes_per_elem) else {
+                return TrapCode::IntegerOverflow as u32;
+            };
+            let Some(wide_len) = count.checked_mul(4) else {
+                return TrapCode::IntegerOverflow as u32;
             };
             let src = buf.as_bytes();
+            if src.len() < packed_len {
+                return TrapCode::OutOfBounds as u32;
+            }
             let ok = with_bytes_mut(base_addr as *mut u8, wide_len, |dst| {
                 for (i, chunk) in dst.chunks_exact_mut(4).enumerate() {
-                    let word = if narrow_bits == 8 {
-                        u32::from(src[i])
-                    } else {
-                        u32::from(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]))
+                    let word = match (narrow_bits, signed != 0) {
+                        (8, false) => u32::from(src[i]),
+                        (8, true) => src[i] as i8 as i32 as u32,
+                        (16, false) => u32::from(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]])),
+                        (16, true) => i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) as i32 as u32,
+                        _ => unreachable!("narrow_bits validated as 8 or 16"),
                     };
                     chunk.copy_from_slice(&word.to_ne_bytes());
                 }

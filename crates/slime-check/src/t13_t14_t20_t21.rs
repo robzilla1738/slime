@@ -479,12 +479,20 @@ impl Checker<'_> {
                             .with_primary(arg.span, "missing `mut` at call site"),
                         );
                     }
-                    if let Some(root) = self.place_root_local(&arg.value) {
+                    let writable_expr = match &arg.value.kind {
+                        HirExprKind::MethodCall { base, method, args: margs, .. }
+                            if method == "as_mut_slice" && margs.is_empty() =>
+                        {
+                            base.as_ref()
+                        }
+                        _ => &arg.value,
+                    };
+                    if let Some(root) = self.place_root_local(writable_expr) {
                         let root_ty = self.local_types.get(&root).map(|t| self.tctx.resolve(t));
                         if let Some(linfo) = self.hir.local(root) {
                             let is_read_view = matches!(root_ty, Some(Ty::View(_)));
                             let is_mut_view = matches!(root_ty, Some(Ty::MutView(_)));
-                            if is_read_view || self.is_shared_view(&arg.value) || (!linfo.is_mut && !is_mut_view) {
+                            if is_read_view || self.is_shared_view(writable_expr) || (!linfo.is_mut && !is_mut_view) {
                                 let msg = if is_read_view {
                                     format!("cannot pass read-only view `{}` as `mut`", linfo.name)
                                 } else {
@@ -497,11 +505,9 @@ impl Checker<'_> {
                                 );
                             }
                         }
-                        let proj = self.expr_projected_fields(&arg.value);
-                        self.invalidate_place_views(root, &arg.value, proj.as_deref(), arg.span);
-                    } else if matches!(lend, ExternLend::ScalarRef { .. })
-                        || !matches!(arg.value.kind, HirExprKind::MethodCall { .. } | HirExprKind::Index { .. })
-                    {
+                        let proj = self.expr_projected_fields(writable_expr);
+                        self.invalidate_place_views(root, writable_expr, proj.as_deref(), arg.span);
+                    } else {
                         self.diagnostics.push(
                             Diagnostic::error("mutable C pointer argument requires writable storage")
                                 .with_code("E0405")
@@ -558,6 +564,10 @@ fn narrow_bits_for(ty: &Ty) -> Option<u32> {
     }
 }
 
+fn is_signed_narrow(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int(IntTy::I8 | IntTy::I16))
+}
+
 fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLend> {
     let (mutable, raw_inner) = match ptr_ty {
         Ty::Ptr(t) => (false, t.as_ref()),
@@ -586,6 +596,7 @@ fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLe
                 return Some(ExternLend::Slice {
                     mutable,
                     narrow_bits: narrow_bits_for(&elem),
+                    signed: is_signed_narrow(&elem),
                     elem,
                 });
             }
@@ -595,17 +606,21 @@ fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLe
             mutable,
             elem: Ty::Int(IntTy::U8),
             narrow_bits: Some(8),
+            signed: false,
         }),
         Ty::Str if !mutable && matches!(inner, Ty::Int(IntTy::U8 | IntTy::I8)) => {
             Some(ExternLend::Slice {
                 mutable: false,
                 elem: Ty::Int(IntTy::U8),
                 narrow_bits: Some(8),
+                signed: false,
             })
         }
         other if is_c_scalar(other) && c_elem_compat(&inner, other) => {
             Some(ExternLend::ScalarRef {
                 mutable,
+                narrow_bits: narrow_bits_for(&inner),
+                signed: is_signed_narrow(&inner),
                 elem: inner,
             })
         }

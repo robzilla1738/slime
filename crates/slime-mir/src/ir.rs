@@ -658,11 +658,15 @@ pub enum ExternArgMode {
         mutable: bool,
         elem: Type,
         narrow_bits: Option<u32>,
+        signed: bool,
     },
     /// Lend a scalar place (`&T` / `&mut T`) as a C pointer for this single call.
+    /// `narrow_bits` is `Some(8)` or `Some(16)` for `i8`/`u8`/`i16`/`u16` scalars stored in 32-bit slots.
     ScalarRef {
         mutable: bool,
         elem: Type,
+        narrow_bits: Option<u32>,
+        signed: bool,
     },
 }
 

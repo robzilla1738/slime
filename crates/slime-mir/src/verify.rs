@@ -965,7 +965,27 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
                         )
                         .with_func(&func.name),
                     ),
-                    Some(_) => {}
+                    Some(_) => {
+                        for mode in args {
+                            let bad_bits = match mode {
+                                crate::ir::ExternArgMode::Slice { narrow_bits: Some(b), .. }
+                                | crate::ir::ExternArgMode::ScalarRef { narrow_bits: Some(b), .. } => {
+                                    !matches!(b, 8 | 16)
+                                }
+                                _ => false,
+                            };
+                            if bad_bits {
+                                diags.push(
+                                    MirDiagnostic::error(
+                                        "E_BAD_EXTERN_FN",
+                                        "ExternCall narrow_bits must be 8 or 16",
+                                        func.span,
+                                    )
+                                    .with_func(&func.name),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

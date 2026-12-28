@@ -454,9 +454,9 @@ pub(crate) fn cmd_add_c(
         ));
     }
     let pkg_name = pkg_name_override.unwrap_or(lib_name);
-    if !is_safe_c_ident_name(pkg_name) {
+    if !is_safe_pkg_name(pkg_name) {
         return Err(format!(
-            "invalid package name `{pkg_name}` (expected `[A-Za-z0-9_.-]+`, no leading `-`/`.` or `..`)"
+            "invalid package name `{pkg_name}` (expected `[A-Za-z0-9_-]+`, no leading `-` or `.`)"
         ));
     }
     let client = Path::new(client_path);
@@ -527,6 +527,13 @@ fn is_safe_c_ident_name(s: &str) -> bool {
         && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn is_safe_pkg_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn discover_system_c_library(name: &str) -> Result<DiscoveredCLib, String> {
@@ -618,18 +625,22 @@ fn discover_system_c_library(name: &str) -> Result<DiscoveredCLib, String> {
 
 fn upsert_trusted_path_dep(text: &str, dep_name: &str, rel_path: &str) -> Result<String, String> {
     let entry = format!("{dep_name} = {{ path = \"{rel_path}\", allow_trusted = true }}");
+    let table_header = format!("[dependencies.{dep_name}]");
+    let quoted_table_header = format!("[dependencies.\"{dep_name}\"]");
+    let has_table_section = text.lines().any(|l| {
+        let t = l.trim();
+        t == table_header || t == quoted_table_header
+    });
     let mut out = Vec::new();
     let mut in_deps = false;
     let mut saw_deps = false;
     let mut replaced = false;
     let mut in_dep_table = false;
-    let table_header = format!("[dependencies.{dep_name}]");
-    let quoted_table_header = format!("[dependencies.\"{dep_name}\"]");
 
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
-            if in_deps && !replaced {
+            if in_deps && !replaced && !has_table_section {
                 out.push(entry.clone());
                 replaced = true;
             }
@@ -651,7 +662,7 @@ fn upsert_trusted_path_dep(text: &str, dep_name: &str, rel_path: &str) -> Result
         if in_dep_table {
             continue;
         }
-        if in_deps {
+        if in_deps && !has_table_section {
             if let Some((lhs, _)) = t.split_once('=') {
                 if lhs.trim().trim_matches('"') == dep_name {
                     out.push(entry.clone());

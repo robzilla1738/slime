@@ -128,13 +128,16 @@ fn open_dynamic_lib_with_path(name: &str) -> Result<(String, DynamicLib), String
 #[cfg(unix)]
 fn pkg_config_lib_dirs(name: &str) -> Vec<String> {
     let mut dirs = Vec::new();
+    if name.is_empty() || name.starts_with('-') {
+        return dirs;
+    }
     let mut candidates = vec![name];
     if name == "z" {
         candidates.push("zlib");
     }
     for pkg in candidates {
         let Ok(out) = ProcessCommand::new("pkg-config")
-            .args(["--libs-only-L", pkg])
+            .args(["--libs-only-L", "--", pkg])
             .output()
         else {
             continue;

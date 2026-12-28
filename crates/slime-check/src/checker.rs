@@ -284,6 +284,8 @@ pub enum ExternLend {
         elem: Ty,
         /// Packed element width (`Some(8)` / `Some(16)`) for narrow byte/halfword buffers.
         narrow_bits: Option<u32>,
+        /// True when `elem` is signed (`i8`/`i16`) so writeback sign-extends.
+        signed: bool,
     },
     /// Lend a scalar place (`T` / `mut T`) as a pointer for one C call.
     ScalarRef {
@@ -291,6 +293,10 @@ pub enum ExternLend {
         mutable: bool,
         /// Scalar pointee type.
         elem: Ty,
+        /// Packed scalar width (`Some(8)` / `Some(16)`) for narrow integers stored in 32-bit slots.
+        narrow_bits: Option<u32>,
+        /// True when `elem` is signed (`i8`/`i16`) so writeback sign-extends.
+        signed: bool,
     },
 }
 

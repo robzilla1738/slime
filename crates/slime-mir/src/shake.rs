@@ -815,17 +815,20 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         .iter()
                         .map(|mode| match mode {
                             crate::ir::ExternArgMode::Direct => crate::ir::ExternArgMode::Direct,
-                            crate::ir::ExternArgMode::Slice { mutable, elem, narrow_bits } => {
+                            crate::ir::ExternArgMode::Slice { mutable, elem, narrow_bits, signed } => {
                                 crate::ir::ExternArgMode::Slice {
                                     mutable: *mutable,
                                     elem: remap_ty(elem),
                                     narrow_bits: *narrow_bits,
+                                    signed: *signed,
                                 }
                             }
-                            crate::ir::ExternArgMode::ScalarRef { mutable, elem } => {
+                            crate::ir::ExternArgMode::ScalarRef { mutable, elem, narrow_bits, signed } => {
                                 crate::ir::ExternArgMode::ScalarRef {
                                     mutable: *mutable,
                                     elem: remap_ty(elem),
+                                    narrow_bits: *narrow_bits,
+                                    signed: *signed,
                                 }
                             }
                         })

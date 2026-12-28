@@ -4335,7 +4335,8 @@ fn compile_intrinsic_stub(
                 emit_stub_check_status(&mut fb, st);
             }
             let mut call_args = Vec::with_capacity(ext.params.len());
-            let mut unpacks: Vec<(ClValue, ClValue, ClValue, ClValue)> = Vec::new();
+            let mut slice_unpacks: Vec<(ClValue, ClValue, ClValue, ClValue, ClValue)> = Vec::new();
+            let mut scalar_writebacks: Vec<(ClValue, ClValue, ClType, bool)> = Vec::new();
             for (i, (p, mode)) in ext.params.iter().zip(ext_modes.iter()).enumerate() {
                 let raw = fb
                     .ins()
@@ -4356,10 +4357,29 @@ fn compile_intrinsic_stub(
                         }
                         other => return Err(format!("unsupported extern arg {other:?}")),
                     },
-                    slime_mir::ExternArgMode::ScalarRef { .. } => {
-                        call_args.push(raw);
+                    slime_mir::ExternArgMode::ScalarRef { mutable, narrow_bits, signed, .. } => {
+                        if let Some(bits) = narrow_bits {
+                            let c_ty = match bits {
+                                8 => types::I8,
+                                16 => types::I16,
+                                _ => return Err(format!("unsupported narrow scalar width {bits}")),
+                            };
+                            let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot, 4, 2,
+                            ));
+                            let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            let init_w = fb.ins().load(types::I32, MemFlagsData::new(), raw, 0);
+                            let init_n = fb.ins().ireduce(c_ty, init_w);
+                            fb.ins().store(MemFlagsData::new(), init_n, slot_ptr, 0);
+                            call_args.push(slot_ptr);
+                            if *mutable {
+                                scalar_writebacks.push((raw, slot_ptr, c_ty, *signed));
+                            }
+                        } else {
+                            call_args.push(raw);
+                        }
                     }
-                    slime_mir::ExternArgMode::Slice { mutable, narrow_bits, .. } => {
+                    slime_mir::ExternArgMode::Slice { mutable, narrow_bits, signed, .. } => {
                         if let Some(bits) = narrow_bits {
                             let id_slot = fb.create_sized_stack_slot(StackSlotData::new(
                                 StackSlotKind::ExplicitSlot, 8, 3,
@@ -4380,8 +4400,9 @@ fn compile_intrinsic_stub(
                             let sid = fb.ins().load(types::I64, MemFlagsData::new(), id_out, 0);
                             let buf_ptr = fb.ins().load(ptr_ty, MemFlagsData::new(), ptr_out, 0);
                             let wb = fb.ins().iconst(types::I32, i64::from(*mutable));
+                            let sg = fb.ins().iconst(types::I32, i64::from(*signed));
                             call_args.push(buf_ptr);
-                            unpacks.push((sid, raw, bits_v, wb));
+                            slice_unpacks.push((sid, raw, bits_v, wb, sg));
                         } else {
                             let data_ptr = fb.ins().load(
                                 ptr_ty, MemFlagsData::new(), raw, NATIVE_SLICE_PTR_OFF as i32,
@@ -4394,14 +4415,23 @@ fn compile_intrinsic_stub(
             let ext_ref = jit.declare_func_in_func(ext_fid, fb.func);
             let call = fb.ins().call(ext_ref, &call_args);
             let ret_val = ret_cl.map(|_| fb.inst_results(call)[0]);
-            for (sid, slice_hdr, bits_v, wb) in unpacks {
+            for (sid, slice_hdr, bits_v, wb, sg) in slice_unpacks {
                 let st = call_helper(
                     &mut fb,
                     jit,
                     Helper::ExternUnpackSlice,
-                    &[ctx_ptr, sid, slice_hdr, bits_v, wb],
+                    &[ctx_ptr, sid, slice_hdr, bits_v, wb, sg],
                 )?;
                 emit_stub_check_status(&mut fb, st);
+            }
+            for (dst_ptr, slot_ptr, c_ty, is_signed) in scalar_writebacks {
+                let narrowed = fb.ins().load(c_ty, MemFlagsData::new(), slot_ptr, 0);
+                let widened = if is_signed {
+                    fb.ins().sextend(types::I32, narrowed)
+                } else {
+                    fb.ins().uextend(types::I32, narrowed)
+                };
+                fb.ins().store(MemFlagsData::new(), widened, dst_ptr, 0);
             }
             if let (Some(rt), Some(rv)) = (ret_cl, ret_val) {
                 let store_val = if rt == types::F32 {

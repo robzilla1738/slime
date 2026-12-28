@@ -1348,12 +1348,12 @@ impl<'m> Vm<'m> {
                 slime_mir::ExternArgMode::Slice { elem, narrow_bits, .. } => {
                     bufs.push(Some(self.pack_extern_slice(val, elem, *narrow_bits, span)?));
                 }
-                slime_mir::ExternArgMode::ScalarRef { elem, .. } => {
+                slime_mir::ExternArgMode::ScalarRef { elem, narrow_bits, .. } => {
                     let inner = match val {
                         Value::Ref(rt) => self.read_ref_target(rt, span)?,
                         other => return Err(VmError::Runtime(format!("expected ref for extern ScalarRef, got {other:?}"))),
                     };
-                    bufs.push(Some(encode_extern_scalar(&inner, elem, None)?));
+                    bufs.push(Some(encode_extern_scalar(&inner, elem, *narrow_bits)?));
                 }
             }
         }
@@ -1369,14 +1369,14 @@ impl<'m> Vm<'m> {
         for ((val, mode), slot) in args.iter().zip(ext_modes).zip(bufs.iter()) {
             let Some(buf) = slot.as_ref() else { continue };
             match mode {
-                slime_mir::ExternArgMode::Slice { mutable: true, elem, narrow_bits } => {
+                slime_mir::ExternArgMode::Slice { mutable: true, elem, narrow_bits, .. } => {
                     self.unpack_extern_slice(val, elem, *narrow_bits, buf, span)?;
                 }
-                slime_mir::ExternArgMode::ScalarRef { mutable: true, elem } => {
+                slime_mir::ExternArgMode::ScalarRef { mutable: true, elem, narrow_bits, .. } => {
                     let Value::Ref(rt) = val else {
                         return Err(VmError::Runtime("expected ref for mutable extern ScalarRef".into()));
                     };
-                    let decoded = decode_extern_scalar(buf, elem, None)?;
+                    let decoded = decode_extern_scalar(buf, elem, *narrow_bits)?;
                     self.mutate_target(rt, span, |root, steps| {
                         *step_mut(root, steps, span)? = decoded;
                         Ok(())

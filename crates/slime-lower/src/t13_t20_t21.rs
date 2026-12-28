@@ -91,7 +91,7 @@ impl<'a> MirLowerCtx<'a> {
         for (idx, slot) in ordered.into_iter().enumerate() {
             let arg = slot?;
             match lends.get(&(call_hir_id, idx)) {
-                Some(slime_check::ExternLend::Slice { mutable, elem, narrow_bits }) => {
+                Some(slime_check::ExternLend::Slice { mutable, elem, narrow_bits, signed }) => {
                     let mir_elem = self.lower_checked_ty(elem);
                     let expr_ty = self.effective_expr_ty(&arg.value).map(|t| match t {
                         Ty::View(inner) | Ty::MutView(inner) => *inner,
@@ -131,9 +131,10 @@ impl<'a> MirLowerCtx<'a> {
                         mutable: *mutable,
                         elem: mir_elem,
                         narrow_bits: *narrow_bits,
+                        signed: *signed,
                     });
                 }
-                Some(slime_check::ExternLend::ScalarRef { mutable, elem }) => {
+                Some(slime_check::ExternLend::ScalarRef { mutable, elem, narrow_bits, signed }) => {
                     let mir_elem = self.lower_checked_ty(elem);
                     let place = if *mutable {
                         let Some(p) = self.place_for_access(bc, &arg.value, true) else {
@@ -172,6 +173,8 @@ impl<'a> MirLowerCtx<'a> {
                     modes.push(ExternArgMode::ScalarRef {
                         mutable: *mutable,
                         elem: mir_elem,
+                        narrow_bits: *narrow_bits,
+                        signed: *signed,
                     });
                 }
                 None => {
