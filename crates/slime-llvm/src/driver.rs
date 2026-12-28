@@ -506,12 +506,15 @@ pub fn compile_native_with_units(
         cmd.arg("-x").arg("none");
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
-    if options.profile == slime_mir::BuildProfile::Release && !record_enabled {
+    if options.profile == slime_mir::BuildProfile::Release {
         let triple = options.native_triple.as_str();
         let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
         let is_win = triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"));
         if is_apple {
             cmd.arg("-Wl,-dead_strip");
+            if record_enabled {
+                cmd.args(["-Wl,-u,_slime_record_cap", "-Wl,-u,_slime_ckpt_snapshot"]);
+            }
             // ld64 emits N_OSO records for archive members with debug info.
             // Their paths contain the per-link private staging directory,
             // changing even a locked rebuild and disclosing the build path.
@@ -521,6 +524,9 @@ pub fn compile_native_with_units(
             }
         } else if !is_win {
             cmd.arg("-Wl,--gc-sections");
+            if record_enabled {
+                cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
+            }
         }
     }
     if uses_tasks

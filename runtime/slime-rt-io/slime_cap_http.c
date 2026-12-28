@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -80,6 +81,7 @@ static void free_req(http_req_t *r) {
 }
 
 #ifdef SLIME_RECORD_HEAP
+extern _Atomic uint8_t slime_record_events_active;
 extern void slime_runtime_record_http_copy_batch(uint64_t ops, uint64_t bytes);
 #endif
 
@@ -101,7 +103,9 @@ static uint8_t *dup_bytes(const uint8_t *src, size_t len, uint64_t *copy_ops, ui
 
 static void flush_http_copies(uint64_t ops, uint64_t bytes) {
 #ifdef SLIME_RECORD_HEAP
-    if (ops && bytes) slime_runtime_record_http_copy_batch(ops, bytes);
+    if (ops && bytes &&
+        __builtin_expect(atomic_load_explicit(&slime_record_events_active, memory_order_relaxed) != 0, 0))
+        slime_runtime_record_http_copy_batch(ops, bytes);
 #else
     (void)ops;
     (void)bytes;

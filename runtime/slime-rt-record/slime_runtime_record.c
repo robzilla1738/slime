@@ -233,10 +233,13 @@ static size_t s_retention_limit = 0;
 /* Also probed by the heap observer and store while holding their own
  * locks. Never acquire the recorder mutex from a preupdate hook. */
 static atomic_bool s_frame_full;
-/* Inline fast-path gate read by LLVM-emitted @__slime_alloc / @__slime_free.
- * 1 iff recording is enabled, not saturated, and heap tracking is valid. */
+/* Inline fast-path gates read by LLVM IR and capability bridges.
+ * slime_record_enabled: 1 iff recording was initialized (active or full).
+ * slime_record_events_active: 1 iff recording is enabled and not saturated.
+ * slime_record_heap_active: 1 iff enabled, not saturated, and heap is valid. */
+_Atomic uint8_t slime_record_enabled = 0;
+_Atomic uint8_t slime_record_events_active = 0;
 _Atomic uint8_t slime_record_heap_active = 0;
-static atomic_bool s_rec_enabled_atomic;
 
 /* Lossless bounded slab queue feeding one dedicated encoder thread.
  * Producers only copy compact raw events and batch heap ops in TLS. */
@@ -415,19 +418,21 @@ static void rec_tls_destroy(void *arg) {
 }
 static void init_tls_key(void) { (void)pthread_key_create(&s_tls_key, rec_tls_destroy); }
 static rec_tls_t *rec_tls_ensure(uint64_t epoch) {
-    (void)pthread_once(&s_tls_once, init_tls_key);
     rec_tls_t *t = s_tls_ptr;
-    if (!t) {
-        t = (rec_tls_t *)calloc(1u, sizeof(rec_tls_t));
-        if (!t) return NULL;
-        t->epoch = epoch;
-        s_tls_ptr = t;
-        (void)pthread_setspecific(s_tls_key, t);
-    } else if (t->epoch != epoch) {
-        t->raw_used = 0u;
-        rec_tls_reset_heap(t);
-        t->epoch = epoch;
+    if (__builtin_expect(t != NULL, 1)) {
+        if (__builtin_expect(t->epoch != epoch, 0)) {
+            t->raw_used = 0u;
+            rec_tls_reset_heap(t);
+            t->epoch = epoch;
+        }
+        return t;
     }
+    (void)pthread_once(&s_tls_once, init_tls_key);
+    t = (rec_tls_t *)calloc(1u, sizeof(rec_tls_t));
+    if (!t) return NULL;
+    t->epoch = epoch;
+    s_tls_ptr = t;
+    (void)pthread_setspecific(s_tls_key, t);
     return t;
 }
 static void rec_enqueue(
@@ -460,6 +465,14 @@ static char s_incomplete_reason[128];
 /* A synchronous database callback has no connection ID. If requests
  * overlap, don't assign any shared work to the last arrival. */
 static size_t s_active_requests;
+static _Atomic size_t s_active_requests_atomic = 0u;
+static inline void sync_active_requests_locked(void) {
+    atomic_store_explicit(&s_active_requests_atomic, s_active_requests, memory_order_release);
+}
+static inline int rec_full_quiesced(void) {
+    return recording_full()
+        && atomic_load_explicit(&s_active_requests_atomic, memory_order_acquire) == 0u;
+}
 static const char *s_sole_request;
 static int s_saw_http = 0;
 static uint64_t s_http_req_counter = 0u;
@@ -709,6 +722,7 @@ static void enc_heap_batch(const rec_heap_summary_t *sum, const rec_live_slot_t 
 }
 
 void slime_runtime_record_tls_flush(void) {
+    if (!atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
     rec_tls_t *t = s_tls_ptr;
     if (rec_tls_has_any(t)) {
         rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
@@ -790,8 +804,8 @@ void slime_runtime_record_free(const void *ptr) {
 /* Only successful, nonempty copies into Http.parse_request owned fields.
  * These are transfer bytes, not allocations, and must never be added to RSS. */
 void slime_runtime_record_http_copy_batch(uint64_t ops, uint64_t bytes) {
-    if (!ops || !bytes || recording_full() ||
-        !atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!ops || !bytes ||
+        !atomic_load_explicit(&slime_record_events_active, memory_order_relaxed)) return;
     rec_enqueue(REC_OP_HTTP_COPY, 0u, 0u, ops, bytes, NULL, NULL, 0u, NULL, 0u);
 }
 
@@ -1674,6 +1688,7 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
         else if (frame_bytes > s_frame_budget - s_rec_bytes) reason = "byte_limit_exceeded";
         if (reason) {
             atomic_store_explicit(&s_frame_full, 1, memory_order_release);
+            atomic_store_explicit(&slime_record_events_active, 0, memory_order_release);
             atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
             s_rec_complete = 0;
             strcpy(s_incomplete_reason, reason);
@@ -1699,6 +1714,7 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
         rec_frame_t *nf = (rec_frame_t *)realloc(s_frames, ncap * sizeof(rec_frame_t));
         if (!nf) {
             atomic_store_explicit(&s_frame_full, 1, memory_order_release);
+            atomic_store_explicit(&slime_record_events_active, 0, memory_order_release);
             atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
             s_rec_complete = 0;
             atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
@@ -2067,17 +2083,21 @@ static void rec_enqueue(
         }
         need = (base + len1 + len2 + 7u) & ~(size_t)7u;
     }
-    /* Fast TLS staging for ordinary request/DB events; flush immediately on
-     * explicit syncs, cross-thread-ordering frees, connection close, DB attach,
-     * finish, invalidation, or events exceeding the 16 KiB TLS buffer. */
-    int force_flush = (op == REC_OP_NONE || op == REC_OP_FREE || op == REC_OP_NET_CLOSE ||
+    /* Fast TLS staging for ordinary request/DB events including NET_CLOSE;
+     * flush immediately on explicit syncs, cross-thread-ordering frees,
+     * DB attach, finish, invalidation, or events exceeding 16 KiB TLS raw.
+     * Keep t->live intact across DB/copy/accept/close events so request-scoped
+     * alloc+free pairs cancel in TLS without triggering REC_OP_FREE locks. */
+    int force_flush = (op == REC_OP_NONE || op == REC_OP_FREE ||
                        op == REC_OP_ATTACH_DB || op == REC_OP_FINISH ||
                        op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES);
+    int need_heap_flush = (op == REC_OP_NET_READ || op == REC_OP_NET_WRITE);
     if (!force_flush) {
         uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
         rec_tls_t *t = rec_tls_ensure(epoch);
         if (t && !t->raw) t->raw = (uint8_t *)malloc(REC_TLS_RAW_BYTES);
-        if (t && t->raw && rec_stage_heap_in_tls(t) && need <= REC_TLS_RAW_BYTES - t->raw_used) {
+        if (t && t->raw && (!need_heap_flush || rec_stage_heap_in_tls(t)) &&
+            need <= REC_TLS_RAW_BYTES - t->raw_used) {
             rec_write_ev_bytes(t->raw + t->raw_used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
             t->raw_used += need;
             return;
@@ -2288,7 +2308,8 @@ static void on_exit_flush(void) {
         pthread_mutex_unlock(&s_life_mu);
         return;
     }
-    atomic_store_explicit(&s_rec_enabled_atomic, 0, memory_order_seq_cst);
+    atomic_store_explicit(&slime_record_enabled, 0, memory_order_seq_cst);
+    atomic_store_explicit(&slime_record_events_active, 0, memory_order_seq_cst);
     atomic_store_explicit(&slime_record_heap_active, 0, memory_order_seq_cst);
     if (s_enc_running) {
         rec_tls_t *t = s_tls_ptr;
@@ -2446,6 +2467,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_rec_bytes = 0u;
     s_incomplete_reason[0] = '\0';
     s_active_requests = 0;
+    sync_active_requests_locked();
     s_sole_request = NULL;
     s_saw_http = 0;
     s_http_req_counter = 0u;
@@ -2482,7 +2504,8 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_enc_running = 1;
     pthread_mutex_unlock(&s_q_mu);
 
-    atomic_store_explicit(&s_rec_enabled_atomic, 1, memory_order_seq_cst);
+    atomic_store_explicit(&slime_record_enabled, 1, memory_order_seq_cst);
+    atomic_store_explicit(&slime_record_events_active, 1, memory_order_seq_cst);
     sync_heap_active_locked(1, 0, 0);
     pthread_once(&s_atexit_once, register_atexit_once);
     pthread_mutex_unlock(&s_life_mu);
@@ -2870,6 +2893,7 @@ static void end_request_locked(rec_conn_t *c) {
 #endif
     c->active = 0;
     --s_active_requests;
+    sync_active_requests_locked();
     if (s_sole_request == c->req_id) s_sole_request = NULL;
 }
 
@@ -2901,7 +2925,8 @@ static void enc_net_accept(uint64_t handle, uint64_t ns) {
 }
 
 void slime_runtime_record_net_accept(uint64_t handle) {
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
+    if (rec_full_quiesced()) { drop_unbuilt_frame_locked(); return; }
     rec_enqueue(REC_OP_NET_ACCEPT, 0u, 0u, handle, mono_ns(), NULL, NULL, 0u, NULL, 0u);
 }
 
@@ -3109,6 +3134,7 @@ static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
     if (!c->reusable) http_gap_locked("ambiguous_request_framing");
     c->active = 1;
     s_sole_request = ++s_active_requests == 1 ? c->req_id : NULL;
+    sync_active_requests_locked();
     start_heap_window_locked(c);
     finish_handle_event_locked(&frame, SLIME_EV_REQUEST_START, c->req_id);
     return 1;
@@ -3208,7 +3234,8 @@ static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t
 }
 
 void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n) {
-    if (!buf || !atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!buf || !atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
+    if (rec_full_quiesced()) { if (n > 0u) drop_unbuilt_frame_locked(); return; }
     size_t copy_n = n > (SLIME_REC_HTTP_CAP + 1u) ? (SLIME_REC_HTTP_CAP + 1u) : n;
     rec_enqueue(REC_OP_NET_READ, 0u, 0u, handle, mono_ns(), NULL, copy_n ? buf : NULL, copy_n, NULL, 0u);
 }
@@ -3268,6 +3295,7 @@ static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
     if (c->active) {
         c->active = 0;
         --s_active_requests;
+        sync_active_requests_locked();
         if (s_sole_request == c->req_id) s_sole_request = NULL;
     }
     if (!full) finish_handle_event_locked(&frame, SLIME_EV_RESPONSE_SENT, c->req_id);
@@ -3347,7 +3375,8 @@ static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_
 }
 
 void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n) {
-    if (n == 0u || !buf || !atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (n == 0u || !buf || !atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
+    if (rec_full_quiesced()) { drop_unbuilt_frame_locked(); return; }
     size_t copy_n = n > (SLIME_REC_HTTP_CAP + 1u) ? (SLIME_REC_HTTP_CAP + 1u) : n;
     rec_enqueue(REC_OP_NET_WRITE, 0u, 0u, handle, mono_ns(), NULL, buf, copy_n, NULL, 0u);
 }
@@ -3389,7 +3418,8 @@ static void enc_net_close(uint64_t handle, uint64_t ns) {
 }
 
 void slime_runtime_record_net_close(uint64_t handle) {
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
+    if (rec_full_quiesced()) { drop_unbuilt_frame_locked(); return; }
     rec_enqueue(REC_OP_NET_CLOSE, 0u, 0u, handle, mono_ns(), NULL, NULL, 0u, NULL, 0u);
 }
 
@@ -3517,7 +3547,7 @@ static void enc_store_event(const rec_ev_hdr_t *h, const rec_store_meta_t *meta,
 
 static void on_store_event(void *ctx, const slime_store_record_event_t *ev) {
     (void)ctx;
-    if (!ev || !atomic_load_explicit(&s_rec_enabled_atomic, memory_order_relaxed)) return;
+    if (!ev || !atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return;
     if (ev->db_err != 0 || ev->incomplete || ev->outcome == SLIME_DB_OUTCOME_UNCERTAIN
         || ev->event_kind == SLIME_EV_RECORD_GAP) {
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
@@ -3562,7 +3592,7 @@ static void enc_attach_db(uint64_t conn, int ok, uint64_t ns) {
 }
 
 void slime_runtime_record_attach_db(uint64_t conn) {
-    if (!atomic_load_explicit(&s_rec_enabled_atomic, memory_order_acquire)) return;
+    if (!atomic_load_explicit(&slime_record_enabled, memory_order_acquire)) return;
     /* The connection was opened before we could install its callback. */
     int rc = slime_store_v1_set_native_recorder(conn, on_store_event, NULL, 1024u * 1024u,
                                                 recording_full, record_public_column);

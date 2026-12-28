@@ -15,10 +15,12 @@
 #include "slime_io_v1.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef SLIME_STORE_RECORDING
+extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_net_accept(uint64_t handle);
 extern void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n);
 extern void slime_runtime_record_net_write(uint64_t handle, const uint8_t *buf, size_t n);
@@ -103,7 +105,8 @@ uint32_t slime_cap_net_tcplistener_accept(
     if (rc == SLIME_IO_OK) {
         pack_addr(peer, out_addr);
 #ifdef SLIME_STORE_RECORDING
-        if (out_stream) slime_runtime_record_net_accept(*out_stream);
+        if (out_stream && __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
+            slime_runtime_record_net_accept(*out_stream);
 #endif
     }
     return (uint32_t)rc;
@@ -120,7 +123,9 @@ uint32_t slime_cap_net_tcpstream_read(
     if (out_n) *out_n = (uint64_t)n;
 #ifdef SLIME_STORE_RECORDING
     /* Only a positive-length read can distinguish peer EOF from an empty buffer. */
-    if (rc == SLIME_IO_OK && cap > 0u) slime_runtime_record_net_read(h, buf, n);
+    if (rc == SLIME_IO_OK && cap > 0u &&
+        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
+        slime_runtime_record_net_read(h, buf, n);
 #endif
     return (uint32_t)rc;
 }
@@ -131,7 +136,9 @@ uint32_t slime_cap_net_tcpstream_write(
     slime_io_err_t rc = slime_net_v1_tcp_write(cap_net(), h, buf, (size_t)len, dl, &n);
     if (out_n) *out_n = (uint64_t)n;
 #ifdef SLIME_STORE_RECORDING
-    if (rc == SLIME_IO_OK && n > 0u) slime_runtime_record_net_write(h, buf, n);
+    if (rc == SLIME_IO_OK && n > 0u &&
+        __builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
+        slime_runtime_record_net_write(h, buf, n);
 #endif
     return (uint32_t)rc;
 }
@@ -147,7 +154,8 @@ uint32_t slime_cap_net_tcpstream_shutdown_write(uint64_t h) {
 
 uint32_t slime_cap_net_tcpstream_close(uint64_t h) {
 #ifdef SLIME_STORE_RECORDING
-    slime_runtime_record_net_close(h);
+    if (__builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0))
+        slime_runtime_record_net_close(h);
 #endif
     return (uint32_t)slime_net_v1_tcp_close(cap_net(), h);
 }

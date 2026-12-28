@@ -13,8 +13,13 @@
 #include <string.h>
 
 #if defined(SLIME_RECORD_HEAP) && !defined(_WIN32)
+#include <stdatomic.h>
+extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_tls_flush(void);
-#define SLIME_REC_TLS_FLUSH() slime_runtime_record_tls_flush()
+#define SLIME_REC_TLS_FLUSH() do { \
+    if (__builtin_expect(atomic_load_explicit(&slime_record_enabled, memory_order_relaxed) != 0, 0)) \
+        slime_runtime_record_tls_flush(); \
+} while (0)
 #else
 #define SLIME_REC_TLS_FLUSH() ((void)0)
 #endif
