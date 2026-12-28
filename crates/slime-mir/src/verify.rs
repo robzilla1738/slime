@@ -392,7 +392,8 @@ fn verify_world_type(
 
 // A split can be held locally in Option<(Slice, Slice)>. Check its full
 // payload whenever it crosses a storage or return boundary.
-fn contains_borrow(module: &Module, ty: &Type) -> bool {
+/// Returns `true` if `ty` directly or transitively contains a borrowed view or reference.
+pub fn contains_borrow(module: &Module, ty: &Type) -> bool {
     let mut seen_enums = HashSet::new();
     let mut seen_structs = HashSet::new();
     let mut seen_tables = HashSet::new();

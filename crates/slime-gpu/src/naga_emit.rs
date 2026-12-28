@@ -1104,7 +1104,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             },
             GpuExpr::Math { func, args } => match func {
-                GpuMathFn::Dot | GpuMathFn::Length | GpuMathFn::LengthSq => Ok(GpuType::f32()),
+                GpuMathFn::Dot | GpuMathFn::Length | GpuMathFn::LengthSq | GpuMathFn::Distance => Ok(GpuType::f32()),
                 GpuMathFn::Min
                 | GpuMathFn::Max
                 | GpuMathFn::Clamp
@@ -1112,6 +1112,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 | GpuMathFn::Smoothstep
                 | GpuMathFn::Step
                 | GpuMathFn::Atan2
+                | GpuMathFn::Hypot
                 | GpuMathFn::Pow => {
                     let mut first_ty = None;
                     for a in args {
@@ -2102,7 +2103,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             GpuExpr::Math { func, args } => {
                 let broadcast = matches!(func, GpuMathFn::Min | GpuMathFn::Max | GpuMathFn::Clamp
                     | GpuMathFn::Mix | GpuMathFn::Smoothstep | GpuMathFn::Step
-                    | GpuMathFn::Atan2 | GpuMathFn::Pow);
+                    | GpuMathFn::Atan2 | GpuMathFn::Hypot | GpuMathFn::Pow);
                 let vector_ty = if broadcast {
                     args.iter().map(|a| self.infer_expr_type(a)).collect::<Result<Vec<_>, _>>()?
                         .into_iter().find_map(|ty| match ty {
@@ -2158,6 +2159,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Dot => (MathFunction::Dot, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Cross => (MathFunction::Cross, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Length => (MathFunction::Length, pick(0)?, None, None, None),
+                    GpuMathFn::Distance => (MathFunction::Distance, pick(0)?, Some(pick(1)?), None, None),
+                    GpuMathFn::Hypot => {
+                        let a = pick(0)?;
+                        let b = pick(1)?;
+                        let v2 = self.lowerer.naga.types.insert(
+                            naga::Type { name: None, inner: naga::TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 } },
+                            naga::Span::UNDEFINED,
+                        );
+                        let vec = self.emit_expr(block, naga::Expression::Compose { ty: v2, components: vec![a, b] });
+                        (MathFunction::Length, vec, None, None, None)
+                    }
                     GpuMathFn::LengthSq => {
                         let v = pick(0)?;
                         (MathFunction::Dot, v, Some(v), None, None)
@@ -2186,6 +2198,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Sin => (MathFunction::Sin, pick(0)?, None, None, None),
                     GpuMathFn::Cos => (MathFunction::Cos, pick(0)?, None, None, None),
                     GpuMathFn::Tan => (MathFunction::Tan, pick(0)?, None, None, None),
+                    GpuMathFn::Atan => (MathFunction::Atan, pick(0)?, None, None, None),
                     GpuMathFn::Atan2 => (MathFunction::Atan2, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Pow => (MathFunction::Pow, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Exp => (MathFunction::Exp, pick(0)?, None, None, None),

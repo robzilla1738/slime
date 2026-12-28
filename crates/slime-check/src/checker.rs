@@ -4225,12 +4225,10 @@ impl<'a> Checker<'a> {
                 Ty::Bool
             }
             BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                    && matches!(
-                        (&l, &r),
-                        (Ty::String, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::String)
-                    )
-                {
+                if matches!(
+                    (&l, &r),
+                    (Ty::String, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::String)
+                ) {
                     return Ty::Bool;
                 }
                 if !self.tctx.unify(&l, &r) {
@@ -5031,13 +5029,42 @@ impl<'a> Checker<'a> {
                 }
                 Some(incident)
             }
-            BuiltinSym::FnNormalize => {
+            BuiltinSym::FnNormalize | BuiltinSym::FnLength => {
+                let name = if sym == BuiltinSym::FnLength { "length" } else { "normalize" };
                 let ty = args.first().map(|a| self.check_expr(&a.value, None)).unwrap_or(Ty::Error);
                 if args.len() != 1 || !matches!(self.tctx.resolve(&ty), Ty::Vec(VecElem::F32, _)) {
-                    self.diagnostics.push(Diagnostic::error("normalize expects a single floating-point vector")
-                        .with_code("E0309").with_primary(span, "expected vec2, vec3 or vec4"));
+                    let mut diag = Diagnostic::error(format!("{name} expects a single floating-point vector"))
+                        .with_code("E0309")
+                        .with_primary(span, "expected vec2, vec3 or vec4");
+                    if sym == BuiltinSym::FnLength {
+                        diag = diag.with_help("for a collection, slice, or text length, use `.len()`");
+                    }
+                    self.diagnostics.push(diag);
+                    return Some(Ty::Error);
                 }
-                Some(ty)
+                Some(if sym == BuiltinSym::FnLength { Ty::Float(FloatTy::F32) } else { ty })
+            }
+            BuiltinSym::FnDistance => {
+                if args.len() != 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error("distance expects two floating-point vectors")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
+                }
+                let a = self.check_expr(&args[0].value, None);
+                let b = self.check_expr(&args[1].value, Some(&a));
+                if !matches!(self.tctx.resolve(&a), Ty::Vec(VecElem::F32, _) | Ty::Error)
+                    || !self.tctx.unify(&a, &b)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("distance expects two matching floating-point vectors")
+                            .with_code("E0301")
+                            .with_primary(span, "expected two matching vec2, vec3 or vec4 values"),
+                    );
+                }
+                Some(Ty::Float(FloatTy::F32))
             }
             BuiltinSym::Some => {
                 let inner_exp = expected.and_then(|e| match self.tctx.resolve(e) {
@@ -5148,8 +5175,8 @@ impl<'a> Checker<'a> {
             }
             BuiltinSym::FnDivRn | BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnExp2 | BuiltinSym::FnLog | BuiltinSym::FnLog2 | BuiltinSym::FnTan
             | BuiltinSym::FnSqrt | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound
-            | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign | BuiltinSym::FnFract
-            | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
+            | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnAtan | BuiltinSym::FnSign | BuiltinSym::FnFract
+            | BuiltinSym::FnAtan2 | BuiltinSym::FnHypot | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
                 let (name, arity) = match sym {
                     BuiltinSym::FnDivRn => ("div_rn", 2),
                     BuiltinSym::FnPow => ("pow", 2),
@@ -5167,8 +5194,10 @@ impl<'a> Checker<'a> {
                     BuiltinSym::FnCos => ("cos", 1),
                     BuiltinSym::FnAsin => ("asin", 1),
                     BuiltinSym::FnAcos => ("acos", 1),
+                    BuiltinSym::FnAtan => ("atan", 1),
                     BuiltinSym::FnSign => ("sign", 1),
                     BuiltinSym::FnAtan2 => ("atan2", 2),
+                    BuiltinSym::FnHypot => ("hypot", 2),
                     BuiltinSym::FnSmoothstep => ("smoothstep", 3),
                     _ => ("step", 2),
                 };
@@ -5425,7 +5454,7 @@ impl<'a> Checker<'a> {
             return ret;
         }
         if let Ty::Iter(ref elem) = resolved {
-            if let Some(res) = self.check_iter_method(elem, method, args, call_span) {
+            if let Some(res) = self.check_iter_method(elem, method, args, expected, call_span) {
                 return res;
             }
         }
@@ -5585,6 +5614,46 @@ impl<'a> Checker<'a> {
             }
             if let Some(ret) = self.check_builtin_enum_ctor(&inner, method, args, expected, call_span) {
                 return ret;
+            }
+            if let Some((sym, recv_args)) = crate::ty::builtin_method_owner(&inner) {
+                if let Some(&mid) = self
+                    .hir
+                    .builtin_inherent_methods
+                    .get(&(sym, method.to_owned()))
+                {
+                    if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                        if !sig.params.first().is_some_and(|p| p.0 == "self") {
+                            self.record_call_edge(mid);
+                            self.require_capabilities(&sig.needs, call_span);
+                            let mut g_vars: Vec<Ty> = Vec::with_capacity(sig.num_generics);
+                            for i in 0..sig.impl_generics_count {
+                                g_vars.push(
+                                    recv_args
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
+                                );
+                            }
+                            for i in sig.impl_generics_count..sig.num_generics {
+                                let m_idx = i - sig.impl_generics_count;
+                                g_vars.push(
+                                    type_args
+                                        .get(m_idx)
+                                        .map(|t| self.lower_hir_type(t))
+                                        .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
+                                );
+                            }
+                            self.check_call_against_sig(method, &sig, &g_vars, args, false, call_span);
+                            self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
+                            if !g_vars.is_empty() {
+                                self.generic_call(call_id, mid, call_span, g_vars.clone());
+                            }
+                            let ret = subst_ty(&sig.ret, &g_vars);
+                            self.reject_t10_in_restricted_fn(&ret, call_span);
+                            return ret;
+                        }
+                    }
+                }
             }
             match (*inner, method) {
                 (Ty::SockAddr, "loopback") if args.len() == 1 => {
@@ -5875,6 +5944,15 @@ impl<'a> Checker<'a> {
 
         // Trait-bounded generic type parameter method calls (`src.next_byte()` where `S: ByteSource`).
         if let Ty::TypeParam(tp_idx, ref tp_name) = resolved {
+            if method == "clone"
+                && args.is_empty()
+                && self
+                    .current_fn_id
+                    .and_then(|id| self.hir.fns.get(&id))
+                    .is_some_and(|f| f.builtin_owner.is_some())
+            {
+                return resolved;
+            }
             if let Some((trait_id, mid)) =
                 self.resolve_type_param_trait_method(tp_idx, tp_name, method, method_span, args)
             {
@@ -6024,14 +6102,15 @@ impl<'a> Checker<'a> {
         }
 
         // The method and free-function forms must agree on operand precision.
-        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos" | "sqrt"
-            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "to_u32");
+        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos"
+            | "asin" | "acos" | "atan" | "atan2" | "hypot" | "fract" | "sqrt"
+            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" | "to_u32");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
         let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f32" | "to_f64");
         if (float_method && float_receiver) || (scalar_method && (integer_receiver || float_receiver)) {
             let arity = match method {
-                "pow" | "min" | "max" => 1,
+                "pow" | "min" | "max" | "atan2" | "hypot" => 1,
                 "clamp" => 2,
                 _ => 0,
             };
@@ -6050,12 +6129,26 @@ impl<'a> Checker<'a> {
                 }
             }
             return match method {
-                "round_i32" | "trunc_i32" => Ty::Int(IntTy::I32),
+                "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" => Ty::Int(IntTy::I32),
                 "to_u32" => Ty::Int(IntTy::U32),
                 "to_f32" => Ty::Float(FloatTy::F32),
                 "to_f64" => Ty::Float(FloatTy::F64),
                 _ => resolved,
             };
+        }
+
+        if integer_receiver && method == "pow" {
+            if args.len() != 1 {
+                self.diagnostics.push(Diagnostic::error("pow expects 1 u32 exponent argument")
+                    .with_code("E0309").with_primary(call_span, "incorrect argument count"));
+            }
+            for a in args {
+                let got = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                if !self.tctx.unify(&got, &Ty::Int(IntTy::U32)) {
+                    self.type_mismatch(a.span, &Ty::Int(IntTy::U32), &got);
+                }
+            }
+            return resolved;
         }
 
         if integer_receiver && matches!(method,
@@ -6294,9 +6387,9 @@ impl<'a> Checker<'a> {
             (Ty::Int(_) | Ty::Float(_), "clamp_u8" | "wrap_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
 
             // Vector methods
-            (Ty::Vec(VecElem::F32, _), "len" | "len_sq") => Some(Ty::Float(FloatTy::F32)),
+            (Ty::Vec(VecElem::F32, _), "len" | "length" | "len_sq") => Some(Ty::Float(FloatTy::F32)),
             (Ty::Vec(el, n), "normalize") => Some(Ty::Vec(*el, *n)),
-            (Ty::Vec(VecElem::F32, _), "dot") => {
+            (Ty::Vec(VecElem::F32, _), "dot" | "distance") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(recv));
                 }
@@ -6739,9 +6832,27 @@ impl<'a> Checker<'a> {
             (Ty::Iter(elem), 1) => {
                 self.bind_pattern(&binders[0].1, elem);
             }
-            (Ty::Iter(elem), 2) => {
-                self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
-                self.bind_pattern(&binders[1].1, elem);
+            (Ty::Iter(elem), n) => {
+                if let Ty::Tuple(ts) = self.tctx.resolve(elem) {
+                    if ts.len() == n {
+                        for ((_, pat), t) in binders.iter().zip(ts.iter()) {
+                            self.bind_pattern(pat, t);
+                        }
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("expected {} tuple binding(s), got {n}", ts.len()))
+                                .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
+                        );
+                    }
+                } else if n == 2 {
+                    self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
+                    self.bind_pattern(&binders[1].1, elem);
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error("expected one iterator element binding")
+                            .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
+                    );
+                }
             }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), n) => {
                 if n > 1 {
@@ -6774,6 +6885,14 @@ impl<'a> Checker<'a> {
             (Ty::Map(k, v), 2) => {
                 self.bind_pattern(&binders[0].1, k);
                 self.bind_pattern(&binders[1].1, v);
+            }
+            (Ty::Map(k, v), 1)
+                if matches!(&binders[0].1.kind, HirPatternKind::Tuple(ps) if ps.len() == 2) =>
+            {
+                if let HirPatternKind::Tuple(ps) = &binders[0].1.kind {
+                    self.bind_pattern(&ps[0], k);
+                    self.bind_pattern(&ps[1], v);
+                }
             }
             _ => {
                 let err = if matches!(iter_res, Ty::Error) {
@@ -8366,16 +8485,38 @@ impl<'a> Checker<'a> {
                     .is_some_and(|sig| sig.return_loans.is_empty() && matches!(sig.ret, Ty::Str)),
                 _ => false,
             },
-            HirExprKind::MethodCall { base, method, .. } => views::resolve_method_def(
-                self.hir,
-                base,
-                method,
-                expr.id,
-                &self.expr_types,
-                &self.call_trait_ids,
-            )
-            .and_then(|mid| self.fn_sigs.get(&mid))
-            .is_some_and(|sig| sig.return_loans.is_empty() && matches!(sig.ret, Ty::Str)),
+            HirExprKind::MethodCall { base, method, args, .. } => {
+                let Some(mid) = views::resolve_method_def(
+                    self.hir,
+                    base,
+                    method,
+                    expr.id,
+                    &self.expr_types,
+                    &self.call_trait_ids,
+                ) else {
+                    return false;
+                };
+                let Some(sig) = self.fn_sigs.get(&mid) else {
+                    return false;
+                };
+                if sig.return_loans.is_empty() && matches!(sig.ret, Ty::Str) {
+                    return true;
+                }
+                sig.return_loans.is_empty()
+                    && self.hir.fns.get(&mid).is_some_and(|f| f.builtin_owner.is_some())
+                    && (!self
+                        .expr_types
+                        .get(&base.id)
+                        .is_some_and(|t| views::contains_return_view_in(self.hir, t))
+                        || self.is_static_view_expr(base))
+                    && args.iter().all(|a| {
+                        !self
+                            .expr_types
+                            .get(&a.value.id)
+                            .is_some_and(|t| views::contains_return_view_in(self.hir, t))
+                            || self.is_static_view_expr(&a.value)
+                    })
+            }
             HirExprKind::Block(b) => b.tail.as_deref().is_some_and(|t| self.is_static_view_expr(t)),
             HirExprKind::If { then_branch, else_branch, .. } => {
                 then_branch.tail.as_deref().is_some_and(|t| self.is_static_view_expr(t))

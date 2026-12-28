@@ -941,15 +941,19 @@ fn collect_expr_view_origins(
         } => {
             if let Some(mid) = resolve_method_def(hir, base, method, expr.id, expr_types, call_trait_ids) {
                 if let Some(sig) = fn_sigs.get(&mid) {
-                    if sig.return_loans.borrows_param(0) {
-                        collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
-                    }
-                    for (i, arg) in args.iter().enumerate() {
-                        if sig.return_loans.borrows_param(i + 1) {
-                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                    let is_generic_std = sig.return_loans.is_empty()
+                        && hir.fns.get(&mid).is_some_and(|f| f.builtin_owner.is_some());
+                    if !is_generic_std {
+                        if sig.return_loans.borrows_param(0) {
+                            collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
+                        for (i, arg) in args.iter().enumerate() {
+                            if sig.return_loans.borrows_param(i + 1) {
+                                collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                            }
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             if collection_return_loan(hir, expr_types, base, method, expr_types.get(&expr.id)).is_some() {

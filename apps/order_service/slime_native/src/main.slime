@@ -49,25 +49,6 @@ fn parse_u32_str(s: str, fallback: u32) -> u32 {
     acc.to_u32()
 }
 
-fn push_u64_dec(mut out: String, val: u64) {
-    if val == 0u64 {
-        out.push_str("0")
-        return
-    }
-    let mut tmp: Vec<u8> = Vec.new()
-    let mut v = val
-    while v > 0u64 {
-        let d = (v % 10u64).to_u8()
-        tmp.push(48u8 + d)
-        v = v / 10u64
-    }
-    let mut i = tmp.len()
-    while i > 0usize {
-        i = i - 1usize
-        let _ = out.push_scalar(tmp[i].to_u32())
-    }
-}
-
 fn push_i64_dec(mut out: String, val: i64) {
     if val < 0i64 {
         out.push_str("-")
@@ -75,9 +56,9 @@ fn push_i64_dec(mut out: String, val: i64) {
             out.push_str("9223372036854775808")
             return
         }
-        push_u64_dec(mut out, (0i64 - val).to_u64())
+        out.push_u64_dec((0i64 - val).to_u64())
     } else {
-        push_u64_dec(mut out, val.to_u64())
+        out.push_u64_dec(val.to_u64())
     }
 }
 
@@ -701,7 +682,7 @@ fn parse_and_validate_import(
             Some(v) => v,
             None => { err_out.push_str("invalid_csv"); return 400u32 },
         }
-        push_u64_dec(mut canon_csv_out, oid)
+        canon_csv_out.push_u64_dec(oid)
         canon_csv_out.push_str(",")
         push_i64_dec(mut canon_csv_out, cents)
         canon_csv_out.push_str("\n")
@@ -951,7 +932,7 @@ fn exec_simple(conn: DbConn, sql: str, dl: u64) -> Result<u64, DbError> uses { D
 
 fn configure_writer(conn: DbConn, busy_ms: u32, max_dl: u64) -> Result<u64, DbError> uses { Db } {
     let mut busy_pragma = String.from("PRAGMA busy_timeout=")
-    push_u64_dec(mut busy_pragma, busy_ms.to_u64())
+    busy_pragma.push_u64_dec(busy_ms.to_u64())
     let _ = exec_simple(conn, busy_pragma.as_str(), max_dl)?
     let _ = exec_simple(conn, "PRAGMA journal_mode=WAL", max_dl)?
     let _ = exec_simple(conn, "PRAGMA synchronous=FULL", max_dl)?
@@ -1136,7 +1117,7 @@ fn apply_import_in_tx(
             dcode = 4u32
         }
         if row_idx > 0usize { decisions.push_str(",") }
-        push_u64_dec(mut decisions, dcode.to_u64())
+        decisions.push_u64_dec(dcode.to_u64())
         row_idx = row_idx + 1usize
         pos = nl + 1usize
     }
@@ -1840,7 +1821,7 @@ fn step_conn(
                                 match oid_opt {
                                     Some(oid) => {
                                         let mut okey = String.new()
-                                        push_u64_dec(mut okey, oid)
+                                        okey.push_u64_dec(oid)
                                         let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
                                         if jslot < 0i32 {
                                             queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
@@ -2199,7 +2180,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
             let mut progress: Vec<u32> = Vec.new(); progress.push(0u32); progress.push(0u32); progress.push(0u32)
 
             let mut ready = String.from("{\"port\":")
-            push_u64_dec(mut ready, local.port().to_u64())
+            ready.push_u64_dec(local.port().to_u64())
             ready.push_str("}")
             println(ready.as_str())
 

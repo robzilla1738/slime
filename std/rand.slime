@@ -1,0 +1,81 @@
+//! Deterministic `@no_alloc` xorshift32 PRNG (`std.rand.Rng`).
+
+/// Deterministic pseudo-random number generator using explicit wrapping arithmetic.
+@copy
+pub struct Rng {
+    pub state: u32,
+}
+
+impl Rng {
+    @no_alloc
+    pub fn seed(s: u32) -> Rng {
+        Rng { state: if s == 0u32 { 0x6d2b79f5u32 } else { s } }
+    }
+
+    @no_alloc
+    pub fn next_u32(mut self) -> u32 {
+        let mut x = self.state
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ (x << 5u32)
+        self.state = x
+        x
+    }
+
+    @no_alloc
+    pub fn next_u64(mut self) -> u64 {
+        let hi = self.next_u32().to_u64()
+        let lo = self.next_u32().to_u64()
+        (hi << 32u32) | lo
+    }
+
+    @no_alloc
+    pub fn next_i32(mut self) -> i32 {
+        let u = self.next_u32()
+        if u <= 2147483647u32 { u.to_i32() } else { -1 - (0xffffffffu32 - u).to_i32() }
+    }
+
+    @no_alloc
+    pub fn next_bool(mut self) -> bool {
+        (self.next_u32() & 1u32) == 1u32
+    }
+
+    @no_alloc
+    pub fn next_f32(mut self) -> f32 {
+        let n = self.next_u32() & 0x00ffffffu32
+        n.to_f32() / 16777216.0f32
+    }
+
+    @no_alloc
+    pub fn next_f64(mut self) -> f64 {
+        let n = self.next_u64() & 0x001fffffffffffffu64
+        n.to_f64() / 9007199254740992.0f64
+    }
+
+    @no_alloc
+    pub fn range_f32(mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+
+    @no_alloc
+    pub fn range_i32(mut self, lo: i32, hi: i32) -> i32 {
+        if hi <= lo {
+            return lo
+        }
+        let span = (hi.to_i64() - lo.to_i64()).to_u64()
+        let offset = (self.next_u64() % span).to_i64()
+        (lo.to_i64() + offset).to_i32()
+    }
+}
+
+test "std rand determinism and bounds" {
+    let mut a = Rng.seed(42u32)
+    let mut b = Rng.seed(42u32)
+    assert a.next_u32() == b.next_u32()
+    let f = a.next_f32()
+    assert f >= 0.0f32 && f < 1.0f32
+    let r = a.range_i32(10, 20)
+    assert r >= 10 && r < 20
+    let rf = a.range_f32(1.0f32, 2.0f32)
+    assert rf >= 1.0f32 && rf < 2.0f32
+}

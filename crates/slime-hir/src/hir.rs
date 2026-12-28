@@ -318,8 +318,16 @@ pub enum BuiltinSym {
     FnCos,
     /// `tan(x)`
     FnTan,
+    /// `atan(x)`
+    FnAtan,
     /// `atan2(y, x)`
     FnAtan2,
+    /// `hypot(x, y)`
+    FnHypot,
+    /// `length(v)`
+    FnLength,
+    /// `distance(a, b)`
+    FnDistance,
     /// `asin(x)`
     FnAsin,
     /// `acos(x)`
@@ -520,7 +528,11 @@ impl BuiltinSym {
             "sin" => Self::FnSin,
             "cos" => Self::FnCos,
             "tan" => Self::FnTan,
+            "atan" => Self::FnAtan,
             "atan2" => Self::FnAtan2,
+            "hypot" => Self::FnHypot,
+            "length" => Self::FnLength,
+            "distance" => Self::FnDistance,
             "asin" => Self::FnAsin,
             "acos" => Self::FnAcos,
             "sign" => Self::FnSign,

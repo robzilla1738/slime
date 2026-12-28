@@ -98,6 +98,12 @@ pub const VEC_SLIME: &str = include_str!("../../../std/vec.slime");
 pub const STR_SLIME: &str = include_str!("../../../std/str.slime");
 /// Layer 1 reusable `@no_alloc` state-machine iterators (`RangeIter`, `RepeatIter`).
 pub const ITER_SLIME: &str = include_str!("../../../std/iter.slime");
+/// Layer 2 built-in inherent methods for `Map<K, V>`.
+pub const MAP_SLIME: &str = include_str!("../../../std/map.slime");
+/// Layer 2 built-in inherent methods for `Set<K>`.
+pub const SET_SLIME: &str = include_str!("../../../std/set.slime");
+/// Layer 1 deterministic `@no_alloc` xorshift32 PRNG (`Rng`).
+pub const RAND_SLIME: &str = include_str!("../../../std/rand.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -262,6 +268,24 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/iter.slime",
         layer: StdLayer::Freestanding,
         source: ITER_SLIME,
+    },
+    StdModule {
+        name: "map",
+        path: "std/map.slime",
+        layer: StdLayer::Collections,
+        source: MAP_SLIME,
+    },
+    StdModule {
+        name: "set",
+        path: "std/set.slime",
+        layer: StdLayer::Collections,
+        source: SET_SLIME,
+    },
+    StdModule {
+        name: "rand",
+        path: "std/rand.slime",
+        layer: StdLayer::Freestanding,
+        source: RAND_SLIME,
     },
 ];
 

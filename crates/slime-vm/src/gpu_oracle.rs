@@ -1984,6 +1984,7 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         Log2 => map1(f32::log2),
         Asin => map1(f32::asin),
         Acos => map1(f32::acos),
+        Atan => map1(f32::atan),
         Sqrt => map1(f32::sqrt),
         InverseSqrt => map1(|x| 1.0 / x.sqrt()),
         Abs => match &args[0] {
@@ -2023,6 +2024,13 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         Fma => Ok(OracleValue::F32(args[0].as_f32()?.mul_add(args[1].as_f32()?, args[2].as_f32()?))),
         Pow => Ok(OracleValue::F32(args[0].as_f32()?.powf(args[1].as_f32()?))),
         Atan2 => Ok(OracleValue::F32(args[0].as_f32()?.atan2(args[1].as_f32()?))),
+        Hypot => Ok(OracleValue::F32(args[0].as_f32()?.hypot(args[1].as_f32()?))),
+        Distance => match (&args[0], &args[1]) {
+            (OracleValue::Vec { lanes: a, .. }, OracleValue::Vec { lanes: b, .. }) => Ok(
+                OracleValue::F32(a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()),
+            ),
+            _ => Err(OracleError::Execution("distance expects vectors".into())),
+        },
         Step => {
             let edge = args[0].as_f32()?;
             let x = args[1].as_f32()?;

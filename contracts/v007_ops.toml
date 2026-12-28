@@ -2619,11 +2619,11 @@ std_mod = "vec"
 receiver = "Vec"
 method = "extend"
 kind = "method"
-signature = "Vec<T>.extend(mut self, take other: Vec<T>)"
+signature = "Vec<T>.extend(mut self, other: Vec<T>)"
 params = ["Vec<T>"]
 returns = "Unit"
 mutates = true
-example = "let mut a: Vec<i32> = Vec.new()\nlet mut b: Vec<i32> = Vec.new()\nb.push(4)\na.extend(take b)\nassert a.len() == 1usize"
+example = "let mut a: Vec<i32> = Vec.new()\nlet mut b: Vec<i32> = Vec.new()\nb.push(4)\na.extend(b)\nassert a.len() == 1usize"
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Appends all elements from other in order."
 std_mod = "vec"
@@ -2632,14 +2632,86 @@ std_mod = "vec"
 receiver = "Vec"
 method = "drain"
 kind = "method"
-signature = "Vec<T>.drain(mut self, start: usize, end: usize) -> Vec<T>"
-params = ["Usize", "Usize"]
+signature = "Vec<T>.drain(mut self, range: Range<usize>) -> Vec<T>"
+params = ["Range<Usize>"]
 returns = "Vec<T>"
 mutates = true
-example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.push(3)\nlet d = v.drain(1usize, 2usize)\nassert d.len() == 1usize && v.len() == 2usize"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.push(3)\nlet d = v.drain(1usize..2usize)\nassert d.len() == 1usize && v.len() == 2usize"
 targets = ["vm", "jit", "native", "wasm"]
-doc = "Removes and returns elements in start..end."
+doc = "Removes and returns elements in range."
 std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "dedup"
+kind = "method"
+signature = "Vec<T>.dedup(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(1)\nv.push(2)\nv.dedup()\nassert v.len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes consecutive duplicate elements in place."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "min"
+kind = "method"
+signature = "Vec<T>.min(self) -> Option<T>"
+params = []
+returns = "Option<T>"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(5)\nv.push(2)\nassert v.min().unwrap() == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the minimum element, or None if empty."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "max"
+kind = "method"
+signature = "Vec<T>.max(self) -> Option<T>"
+params = []
+returns = "Option<T>"
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(5)\nv.push(2)\nassert v.max().unwrap() == 5"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the maximum element, or None if empty."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "chunks"
+kind = "method"
+signature = "Vec<T>.chunks(self, size: usize) -> Vec<Vec<T>>"
+params = ["Usize"]
+returns = "Vec<Vec<T>>"
+example = "let mut v: Vec<i32> = Vec.new()\nfor i in 1..5 { v.push(i) }\nassert v.chunks(2usize).len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Splits the list into non-overlapping chunks of size."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "windows"
+kind = "method"
+signature = "Vec<T>.windows(self, size: usize) -> Vec<Vec<T>>"
+params = ["Usize"]
+returns = "Vec<Vec<T>>"
+example = "let mut v: Vec<i32> = Vec.new()\nfor i in 1..5 { v.push(i) }\nassert v.windows(2usize).len() == 3usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns overlapping sliding windows of size."
+std_mod = "vec"
+
+[[builtins]]
+receiver = "Vec"
+method = "join"
+kind = "method"
+signature = "Vec<String>.join(self, sep: str) -> String"
+params = ["Str"]
+returns = "String"
+example = "let mut v: Vec<String> = Vec.new()\nv.push(String.from(\"a\"))\nv.push(String.from(\"b\"))\nassert v.join(\",\").as_str() == \"a,b\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Joins text elements with separator sep into a String."
 
 [[builtins]]
 receiver = "Vec"
@@ -2885,6 +2957,30 @@ targets = ["vm", "jit", "native", "wasm"]
 doc = "Removes key in O(1) by swapping with the last entry."
 
 [[builtins]]
+receiver = "Map"
+method = "keys"
+kind = "method"
+signature = "Map<K, V>.keys(self) -> Vec<K>"
+params = []
+returns = "Vec<K>"
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nassert m.keys().len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a Vec of the map's keys in insertion order."
+std_mod = "map"
+
+[[builtins]]
+receiver = "Map"
+method = "values"
+kind = "method"
+signature = "Map<K, V>.values(self) -> Vec<V>"
+params = []
+returns = "Vec<V>"
+example = "let mut m: Map<i32, i32> = Map.new()\nm.insert(1, 2)\nassert m.values()[0usize] == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a Vec of the map's values in insertion order."
+std_mod = "map"
+
+[[builtins]]
 receiver = "MapEntry"
 method = "or_insert"
 kind = "method"
@@ -3010,6 +3106,42 @@ mutates = true
 example = "let mut s: Set<i32> = Set.new()\nlet _ = s.insert(4)\nassert s.swap_remove(4)"
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Removes value in O(1) by swapping with the last entry."
+
+[[builtins]]
+receiver = "Set"
+method = "union"
+kind = "method"
+signature = "Set<K>.union(self, other: Set<K>) -> Set<K>"
+params = ["Set<K>"]
+returns = "Set<K>"
+example = "let mut a: Set<i32> = Set.new()\nlet _ = a.insert(1)\nlet mut b: Set<i32> = Set.new()\nlet _ = b.insert(2)\nassert a.union(b).len() == 2usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new set containing elements from either set."
+std_mod = "set"
+
+[[builtins]]
+receiver = "Set"
+method = "intersection"
+kind = "method"
+signature = "Set<K>.intersection(self, other: Set<K>) -> Set<K>"
+params = ["Set<K>"]
+returns = "Set<K>"
+example = "let mut a: Set<i32> = Set.new()\nlet _ = a.insert(1)\nlet mut b: Set<i32> = Set.new()\nlet _ = b.insert(1)\nassert a.intersection(b).len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new set containing elements present in both sets."
+std_mod = "set"
+
+[[builtins]]
+receiver = "Set"
+method = "difference"
+kind = "method"
+signature = "Set<K>.difference(self, other: Set<K>) -> Set<K>"
+params = ["Set<K>"]
+returns = "Set<K>"
+example = "let mut a: Set<i32> = Set.new()\nlet _ = a.insert(1)\nlet _ = a.insert(2)\nlet mut b: Set<i32> = Set.new()\nlet _ = b.insert(2)\nassert a.difference(b).len() == 1usize"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns a new set containing elements in self but not other."
+std_mod = "set"
 
 # --- String and str ---
 
@@ -3199,6 +3331,30 @@ mutates = true
 example = "let mut s = String.new()\ns.push_u64_dec(42u64)\nassert s.as_str() == \"42\""
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Appends the base-10 decimal digits of val."
+std_mod = "str"
+
+[[builtins]]
+receiver = "String"
+method = "from_utf8"
+kind = "static"
+signature = "String.from_utf8(bytes: [u8]) -> Result<String, str>"
+params = ["Slice<U8>"]
+returns = "Result<String, Str>"
+example = "let mut b: Vec<u8> = Vec.new()\nb.push(104u8)\nb.push(105u8)\nassert String.from_utf8(b.as_slice()).unwrap().as_str() == \"hi\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Validates UTF-8 bytes and returns an owned String."
+std_mod = "str"
+
+[[builtins]]
+receivers = ["String", "str"]
+method = "cmp"
+kind = "method"
+signature = "{R}.cmp(self, other: str) -> i32"
+params = ["Str"]
+returns = "I32"
+example = "assert \"apple\".cmp(\"banana\") < 0"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Lexicographical byte comparison returning -1, 0, or 1."
 std_mod = "str"
 
 [[builtins]]
@@ -4146,6 +4302,17 @@ doc = "Checked remainder returning None on divide-by-zero."
 
 [[builtins]]
 receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+method = "pow"
+kind = "method"
+signature = "{R}.pow(self, exp: u32) -> {R}"
+params = ["U32"]
+returns = "{R}"
+example = "assert (2{R}).pow(3u32) == 8{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Raises integer self to power exp with checked multiplication."
+
+[[builtins]]
+receivers = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
 method = "count_ones"
 kind = "method"
 signature = "{R}.count_ones(self) -> u32"
@@ -4489,6 +4656,94 @@ doc = "Truncates toward zero into i32 with range checking."
 
 [[builtins]]
 receivers = ["f32", "f64"]
+method = "ceil_i32"
+kind = "method"
+signature = "{R}.ceil_i32(self) -> i32"
+params = []
+returns = "I32"
+example = "assert (2.1{R}).ceil_i32() == 3"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Ceils toward positive infinity into i32."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "floor_i32"
+kind = "method"
+signature = "{R}.floor_i32(self) -> i32"
+params = []
+returns = "I32"
+example = "assert (2.9{R}).floor_i32() == 2"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Floors toward negative infinity into i32."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "asin"
+kind = "method"
+signature = "{R}.asin(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0.0{R}).asin() == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inverse sine in radians."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "acos"
+kind = "method"
+signature = "{R}.acos(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (1.0{R}).acos() == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inverse cosine in radians."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "atan"
+kind = "method"
+signature = "{R}.atan(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (0.0{R}).atan() == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Inverse tangent in radians."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "atan2"
+kind = "method"
+signature = "{R}.atan2(self, x: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (0.0{R}).atan2(1.0{R}) == 0.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Four-quadrant inverse tangent atan2(self, x)."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "hypot"
+kind = "method"
+signature = "{R}.hypot(self, y: {R}) -> {R}"
+params = ["{R}"]
+returns = "{R}"
+example = "assert (3.0{R}).hypot(4.0{R}) == 5.0{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Overflow-safe Euclidean norm sqrt(self^2 + y^2)."
+
+[[builtins]]
+receivers = ["f32", "f64"]
+method = "fract"
+kind = "method"
+signature = "{R}.fract(self) -> {R}"
+params = []
+returns = "{R}"
+example = "assert (3.25{R}).fract() == 0.25{R}"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Fractional part self - floor(self)."
+
+[[builtins]]
+receivers = ["f32", "f64"]
 method = "trunc_i64"
 kind = "method"
 signature = "{R}.trunc_i64(self) -> i64"
@@ -4697,6 +4952,28 @@ returns = "F32"
 example = "assert abs(vec2(3.0, 4.0).len() - 5.0) < 0.001"
 targets = ["vm", "jit", "native", "wasm", "gpu"]
 doc = "Euclidean length."
+
+[[builtins]]
+receivers = ["vec2", "vec3", "vec4"]
+method = "length"
+kind = "method"
+signature = "{R}.length(self) -> f32"
+params = []
+returns = "F32"
+example = "assert abs(vec2(3.0, 4.0).length() - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean length (alias for len)."
+
+[[builtins]]
+receivers = ["vec2", "vec3", "vec4"]
+method = "distance"
+kind = "method"
+signature = "{R}.distance(self, other: {R}) -> f32"
+params = ["{R}"]
+returns = "F32"
+example = "assert abs(vec2(0.0, 0.0).distance(vec2(3.0, 4.0)) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean distance between self and other."
 
 [[builtins]]
 receiver = "vec3"
@@ -4950,14 +5227,102 @@ doc = "Returns true if every element satisfies pred."
 
 [[builtins]]
 receiver = "Iter"
+method = "enumerate"
+kind = "method"
+signature = "Iter<T>.enumerate(self) -> Iter<(usize, T)>"
+params = []
+returns = "Iter<(Usize, T)>"
+example = "let a = [10, 20]\nlet mut s = 0\nfor (i, x) in a.iter().enumerate() { if i == 1usize { s = x } }\nassert s == 20"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Pairs each yielded element with its zero-based index."
+
+[[builtins]]
+receiver = "Iter"
+method = "zip"
+kind = "method"
+signature = "Iter<T>.zip(self, other: Iter<U>) -> Iter<(T, U)>"
+params = ["Iter<U>"]
+returns = "Iter<(T, U)>"
+example = "let a = [1, 2]\nlet b = [10, 20]\nlet mut s = 0\nfor (x, y) in a.iter().zip(b.iter()) { s += x * y }\nassert s == 50"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Pairs elements from two iterators until either ends."
+
+[[builtins]]
+receiver = "Iter"
+method = "skip"
+kind = "method"
+signature = "Iter<T>.skip(self, count: usize) -> Iter<T>"
+params = ["Usize"]
+returns = "Iter<T>"
+example = "let a = [1, 2, 3, 4]\nassert a.iter().skip(2usize).sum() == 7"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Skips the first count elements."
+
+[[builtins]]
+receiver = "Iter"
+method = "take"
+kind = "method"
+signature = "Iter<T>.take(self, count: usize) -> Iter<T>"
+params = ["Usize"]
+returns = "Iter<T>"
+example = "let a = [1, 2, 3, 4]\nassert a.iter().take(2usize).sum() == 3"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Yields at most the first count elements."
+
+[[builtins]]
+receiver = "Iter"
+method = "rev"
+kind = "method"
+signature = "Iter<T>.rev(self) -> Iter<T>"
+params = []
+returns = "Iter<T>"
+example = "let a = [1, 2, 3]\nlet v: Vec<i32> = a.iter().rev().collect()\nassert v[0usize] == 3"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Yields elements in reverse order."
+
+[[builtins]]
+receiver = "Iter"
+method = "chain"
+kind = "method"
+signature = "Iter<T>.chain(self, other: Iter<T>) -> Iter<T>"
+params = ["Iter<T>"]
+returns = "Iter<T>"
+example = "let a = [1, 2]\nlet b = [3, 4]\nassert a.iter().chain(b.iter()).sum() == 10"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Yields all elements of self followed by all elements of other."
+
+[[builtins]]
+receiver = "Iter"
+method = "flat_map"
+kind = "method"
+signature = "Iter<T>.flat_map(self, f: Fn(T) -> Seq<U>) -> Iter<U>"
+params = ["Fn(T)->Seq<U>"]
+returns = "Iter<U>"
+example = "let a = [1, 2]\nassert a.iter().flat_map(|x| [x, x * 10]).sum() == 33"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Maps each element to a sequence or Option and flattens the results."
+
+[[builtins]]
+receiver = "Iter"
+method = "find"
+kind = "method"
+signature = "Iter<T>.find(self, pred: Fn(T) -> bool) -> Option<T>"
+params = ["Fn(T)->Bool"]
+returns = "Option<T>"
+example = "let a = [1, 4, 6]\nassert a.iter().find(|x| x > 3).unwrap() == 4"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the first element matching pred."
+
+[[builtins]]
+receiver = "Iter"
 method = "collect"
 kind = "method"
-signature = "Iter<T>.collect(self) -> Vec<T>"
+signature = "Iter<T>.collect(self) -> Vec<T> | Map<K, V> | Set<T> | String"
 params = []
 returns = "Vec<T>"
 example = "let a = [1, 2, 3]\nlet v = a.iter().map(|x| x + 1).collect()\nassert v.len() == 3usize && v[0] == 2"
 targets = ["vm", "jit", "native", "wasm"]
-doc = "Materializes yielded elements into a Vec<T>."
+doc = "Materializes yielded elements into a Vec, Map, Set, or String."
 
 # --- Concurrency and utility primitives ---
 
@@ -6353,6 +6718,58 @@ returns = "Unit"
 example = "assert abs(normalize(vec2(3.0, 4.0)).len() - 1.0) < 0.001"
 targets = ["vm", "jit", "native", "wasm", "gpu"]
 doc = "Unit-length vector in the same direction."
+
+[[builtins]]
+receiver = "builtin"
+method = "length"
+kind = "free"
+signature = "length(v: vecN) -> f32"
+params = []
+min_args = 1
+max_args = 1
+returns = "F32"
+example = "assert abs(length(vec2(3.0, 4.0)) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean length of a float vector."
+
+[[builtins]]
+receiver = "builtin"
+method = "distance"
+kind = "free"
+signature = "distance(a: vecN, b: vecN) -> f32"
+params = []
+min_args = 2
+max_args = 2
+returns = "F32"
+example = "assert abs(distance(vec2(0.0, 0.0), vec2(3.0, 4.0)) - 5.0) < 0.001"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Euclidean distance between two matching float vectors."
+
+[[builtins]]
+receiver = "builtin"
+method = "atan"
+kind = "free"
+signature = "atan(x: Float) -> Float"
+params = []
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "assert atan(0.0) == 0.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Inverse tangent in radians."
+
+[[builtins]]
+receiver = "builtin"
+method = "hypot"
+kind = "free"
+signature = "hypot(x: Float, y: Float) -> Float"
+params = []
+min_args = 2
+max_args = 2
+returns = "Unit"
+example = "assert hypot(3.0, 4.0) == 5.0"
+targets = ["vm", "jit", "native", "wasm", "gpu"]
+doc = "Overflow-safe Euclidean norm sqrt(x^2 + y^2)."
 
 [[builtins]]
 receiver = "builtin"

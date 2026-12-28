@@ -568,7 +568,7 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
                 list.push(row.method.as_str());
             }
         }
-        if !row.std_mod.is_empty() && row.kind == "method" {
+        if !row.std_mod.is_empty() && matches!(row.kind.as_str(), "method" | "static") {
             std_mods_by_method
                 .entry(row.method.as_str())
                 .or_default()

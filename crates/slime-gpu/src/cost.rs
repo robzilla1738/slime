@@ -728,7 +728,9 @@ fn is_transcendental(math_fn: GpuMathFn) -> bool {
             | GpuMathFn::Tan
             | GpuMathFn::Asin
             | GpuMathFn::Acos
+            | GpuMathFn::Atan
             | GpuMathFn::Atan2
+            | GpuMathFn::Hypot
             | GpuMathFn::Pow
             | GpuMathFn::Exp
             | GpuMathFn::Exp2
