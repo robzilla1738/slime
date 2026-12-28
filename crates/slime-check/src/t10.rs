@@ -570,7 +570,7 @@ impl Checker<'_> {
                 }
                 let seq_resolved = self.tctx.resolve(&out_seq);
                 let inner_elem = match seq_resolved {
-                    Ty::VecList(e) | Ty::Array(e, _) | Ty::Slice(e) | Ty::Option(e) | Ty::Iter(e) => *e,
+                    Ty::VecList(e) | Ty::Array(e, _) | Ty::Slice(e) | Ty::Option(e) => *e,
                     Ty::Error => Ty::Error,
                     other => {
                         self.diagnostics.push(

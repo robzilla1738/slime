@@ -49,17 +49,18 @@ fn call_inside_interpolated_string_after_comment_or_blank_lines_works_on_all_bac
 
 #[test]
 fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
-    // 1. String.from_utf8(b) fails with E0310 instead of cascading lowering errors.
-    let d1 = pkg("from_utf8");
+    // 1. Unknown static associated fn on String fails with E0310 instead of cascading lowering errors
+    //    (String.from_utf8 itself was implemented in Ticket 15).
+    let d1 = pkg("unknown_assoc");
     fs::write(
         d1.join("src/main.slime"),
-        "fn main() -> i32 {\n    let b: Vec<u8> = Vec.new()\n    match String.from_utf8(b) {\n        Ok(s) => { println(s); 0 }\n        Err(_) => 1\n    }\n}\n",
+        "fn main() -> i32 {\n    let b: Vec<u8> = Vec.new()\n    match String.no_such_assoc(b) {\n        Ok(s) => { println(s); 0 }\n        Err(_) => 1\n    }\n}\n",
     )
     .unwrap();
     let o1 = Command::new(slime_bin()).current_dir(&d1).args(["check", "."]).output().unwrap();
     let e1 = String::from_utf8_lossy(&o1.stderr);
     assert!(!o1.status.success());
-    assert!(e1.contains("E0310") && e1.contains("from_utf8"), "{e1}");
+    assert!(e1.contains("E0310") && e1.contains("no_such_assoc"), "{e1}");
     assert!(!e1.contains("cannot infer collection type"), "{e1}");
     let _ = fs::remove_dir_all(&d1);
 

@@ -178,6 +178,60 @@ fn main() -> i32 {
     assert 2.pow(3u32) == 8
     assert 2.1f32.ceil_i32() == 3 && 2.9f32.floor_i32() == 2
 
+    // IEEE-754 hypot edge cases
+    let zero_f = 0.0f32
+    let nan_f = zero_f / zero_f
+    let inf_f = 1.0f32 / zero_f
+    let h_nan_l = hypot(nan_f, 1.0f32)
+    let h_nan_r = hypot(1.0f32, nan_f)
+    assert h_nan_l != h_nan_l && h_nan_r != h_nan_r
+    assert hypot(inf_f, inf_f) == inf_f
+    assert hypot(inf_f, nan_f) == inf_f
+
+    // Non-Copy Set<String>, Vec<String>.{extend,min,max}, and iterator zip/find/filter/flat_map
+    let mut s1: Set<String> = Set.new()
+    let _ = s1.insert(String.from("a"))
+    let _ = s1.insert(String.from("b"))
+    let mut s2: Set<String> = Set.new()
+    let _ = s2.insert(String.from("b"))
+    let _ = s2.insert(String.from("c"))
+    let su = s1.union(s2)
+    let si = s1.intersection(s2)
+    let sd = s1.difference(s2)
+    assert su.len() == 3usize && su.contains("c")
+    assert si.len() == 1usize && si.contains("b")
+    assert sd.len() == 1usize && sd.contains("a")
+
+    let mut sv1: Vec<String> = Vec.new()
+    sv1.push(String.from("pear"))
+    sv1.push(String.from("apple"))
+    let mut sv2: Vec<String> = Vec.new()
+    sv2.push(String.from("fig"))
+    sv1.extend(sv2)
+    assert sv1.len() == 3usize && sv1[2usize].as_str() == "fig"
+    assert sv1.min().unwrap().as_str() == "apple"
+    assert sv1.max().unwrap().as_str() == "pear"
+
+    let mut zs = 0usize
+    for (p, q) in sv1.iter().zip(sv1.iter()) {
+        zs += p.len() + q.len()
+    }
+    assert zs == 24usize
+    assert sv1.iter().find(|s| s.as_str() == "fig").unwrap().as_str() == "fig"
+    assert sv1.iter().filter(|s| s.len() >= 4usize).count() == 2usize
+    let mut cz = 0
+    for (p, q) in xs.iter().filter(|n| n > 1).zip(ys.iter()) {
+        cz += p * q
+    }
+    assert cz == 80
+    let fme = sv1.iter().flat_map(|s| {
+        let mut t: Vec<String> = Vec.new()
+        t.push(s.clone())
+        t.push(String.from("z"))
+        t
+    }).take(1usize).count()
+    assert fme == 1usize
+
     // std.rand.Rng
     let mut rng = Rng.seed(42u32)
     let u = rng.next_u32()
@@ -235,6 +289,35 @@ fn k() {
         out.status.success(),
         "gpu check failed:\nstderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flat_map_rejects_iter_return_cleanly() {
+    let src = r#"
+fn main() {
+    let mut v: Vec<Vec<i32>> = Vec.new()
+    let mut inner: Vec<i32> = Vec.new()
+    inner.push(1)
+    v.push(inner)
+    let _ = v.iter().flat_map(|x| x.iter()).collect()
+}
+"#;
+    let dir = std::env::temp_dir().join("slime_t15_flat_map_neg");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("main.slime");
+    fs::write(&path, src).expect("write neg test");
+    let out = Command::new(slime_bin())
+        .args(["check"])
+        .arg(&path)
+        .output()
+        .expect("check neg test");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("E0301"),
+        "expected E0301, got status={:?}\nstderr:\n{stderr}",
+        out.status.code()
     );
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1258,7 +1258,7 @@ impl MirLowerCtx<'_> {
             if !matches!(method, "new" | "with_capacity" | "from") {
                 return None;
             }
-            let ty = self.check.expr_types.get(&id)?.clone();
+            let ty = slime_check::ty::subst_ty(self.check.expr_types.get(&id)?, &self.type_args);
             return Some(self.collection_new(b, &ty, method, args, s));
         }
         // Fast path: inline `map.entry(k).or_insert(v)` / `or_insert_with(f)` with zero MapEntry tuple.

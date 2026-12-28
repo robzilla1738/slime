@@ -4987,8 +4987,14 @@ impl<'a> Checker<'a> {
                 let name = if sym == BuiltinSym::FnLength { "length" } else { "normalize" };
                 let ty = args.first().map(|a| self.check_expr(&a.value, None)).unwrap_or(Ty::Error);
                 if args.len() != 1 || !matches!(self.tctx.resolve(&ty), Ty::Vec(VecElem::F32, _)) {
-                    self.diagnostics.push(Diagnostic::error(format!("{name} expects a single floating-point vector"))
-                        .with_code("E0309").with_primary(span, "expected vec2, vec3 or vec4"));
+                    let mut diag = Diagnostic::error(format!("{name} expects a single floating-point vector"))
+                        .with_code("E0309")
+                        .with_primary(span, "expected vec2, vec3 or vec4");
+                    if sym == BuiltinSym::FnLength {
+                        diag = diag.with_help("for a collection, slice, or text length, use `.len()`");
+                    }
+                    self.diagnostics.push(diag);
+                    return Some(Ty::Error);
                 }
                 Some(if sym == BuiltinSym::FnLength { Ty::Float(FloatTy::F32) } else { ty })
             }
@@ -6780,9 +6786,27 @@ impl<'a> Checker<'a> {
             (Ty::Iter(elem), 1) => {
                 self.bind_pattern(&binders[0].1, elem);
             }
-            (Ty::Iter(elem), 2) => {
-                self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
-                self.bind_pattern(&binders[1].1, elem);
+            (Ty::Iter(elem), n) => {
+                if let Ty::Tuple(ts) = self.tctx.resolve(elem) {
+                    if ts.len() == n {
+                        for ((_, pat), t) in binders.iter().zip(ts.iter()) {
+                            self.bind_pattern(pat, t);
+                        }
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("expected {} tuple binding(s), got {n}", ts.len()))
+                                .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
+                        );
+                    }
+                } else if n == 2 {
+                    self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
+                    self.bind_pattern(&binders[1].1, elem);
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error("expected one iterator element binding")
+                            .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
+                    );
+                }
             }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), n) => {
                 if n > 1 {
@@ -6822,28 +6846,6 @@ impl<'a> Checker<'a> {
                 if let HirPatternKind::Tuple(ps) = &binders[0].1.kind {
                     self.bind_pattern(&ps[0], k);
                     self.bind_pattern(&ps[1], v);
-                }
-            }
-            (Ty::Iter(elem), 1) => {
-                self.bind_pattern(&binders[0].1, elem);
-            }
-            (Ty::Iter(elem), n) => {
-                if let Ty::Tuple(ts) = self.tctx.resolve(elem) {
-                    if ts.len() == n {
-                        for ((_, pat), t) in binders.iter().zip(ts.iter()) {
-                            self.bind_pattern(pat, t);
-                        }
-                    } else {
-                        self.diagnostics.push(
-                            Diagnostic::error(format!("expected {} tuple binding(s), got {n}", ts.len()))
-                                .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
-                        );
-                    }
-                } else {
-                    self.diagnostics.push(
-                        Diagnostic::error("expected one iterator element binding")
-                            .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
-                    );
                 }
             }
             _ => {

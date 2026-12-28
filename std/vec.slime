@@ -35,7 +35,7 @@ impl<T> Vec<T> {
     pub fn extend(mut self, other: Vec<T>) {
         self.reserve(other.len())
         for item in other {
-            self.push(item)
+            self.push(item.clone())
         }
     }
 
@@ -62,11 +62,11 @@ impl<T> Vec<T> {
         if self.is_empty() {
             return None
         }
-        let mut best = self[0usize]
+        let mut best = self[0usize].clone()
         let mut i = 1usize
         while i < self.len() {
             if self[i] < best {
-                best = self[i]
+                best = self[i].clone()
             }
             i += 1usize
         }
@@ -77,11 +77,11 @@ impl<T> Vec<T> {
         if self.is_empty() {
             return None
         }
-        let mut best = self[0usize]
+        let mut best = self[0usize].clone()
         let mut i = 1usize
         while i < self.len() {
             if self[i] > best {
-                best = self[i]
+                best = self[i].clone()
             }
             i += 1usize
         }

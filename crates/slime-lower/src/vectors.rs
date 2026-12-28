@@ -139,16 +139,33 @@ fn scalar_math(
         let y = args[1].clone();
         let ax = bc.value(ty.clone(), Rvalue::UnaryOp { op: UnOp::FAbs, operand: x }, span);
         let ay = bc.value(ty.clone(), Rvalue::UnaryOp { op: UnOp::FAbs, operand: y }, span);
-        let hi = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMax, lhs: ax.clone(), rhs: ay.clone() }, span);
-        let lo = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMin, lhs: ax, rhs: ay }, span);
-        let zero = float_const(&ty, 0.0);
-        let is_zero = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: hi.clone(), rhs: zero.clone() }, span);
-        return bc.select_operand(ty.clone(), is_zero, span, |_| zero, |bc| {
-            let r = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FDiv, lhs: lo, rhs: hi.clone() }, span);
-            let r2 = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMul, lhs: r.clone(), rhs: r }, span);
-            let one_p = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FAdd, lhs: float_const(&ty, 1.0), rhs: r2 }, span);
-            let root = bc.value(ty.clone(), Rvalue::UnaryOp { op: UnOp::FSqrt, operand: one_p }, span);
-            bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMul, lhs: hi, rhs: root }, span)
+        let inf = float_const(&ty, f64::INFINITY);
+        let ax_inf = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: ax.clone(), rhs: inf.clone() }, span);
+        let ay_inf = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: ay.clone(), rhs: inf.clone() }, span);
+        let any_inf = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Or, lhs: ax_inf, rhs: ay_inf }, span);
+        return bc.select_operand(ty.clone(), any_inf, span, |_| inf, |bc| {
+            let ax_nan = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: ax.clone(), rhs: ax.clone() }, span);
+            let ay_nan = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: ay.clone(), rhs: ay.clone() }, span);
+            let any_nan = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Or, lhs: ax_nan, rhs: ay_nan }, span);
+            bc.select_operand(
+                ty.clone(),
+                any_nan,
+                span,
+                |bc| bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FAdd, lhs: ax.clone(), rhs: ay.clone() }, span),
+                |bc| {
+                    let hi = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMax, lhs: ax.clone(), rhs: ay.clone() }, span);
+                    let lo = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMin, lhs: ax.clone(), rhs: ay.clone() }, span);
+                    let zero = float_const(&ty, 0.0);
+                    let is_zero = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: hi.clone(), rhs: zero.clone() }, span);
+                    bc.select_operand(ty.clone(), is_zero, span, |_| zero, |bc| {
+                        let r = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FDiv, lhs: lo.clone(), rhs: hi.clone() }, span);
+                        let r2 = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMul, lhs: r.clone(), rhs: r }, span);
+                        let one_p = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FAdd, lhs: float_const(&ty, 1.0), rhs: r2 }, span);
+                        let root = bc.value(ty.clone(), Rvalue::UnaryOp { op: UnOp::FSqrt, operand: one_p }, span);
+                        bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::FMul, lhs: hi.clone(), rhs: root }, span)
+                    })
+                },
+            )
         });
     }
     if sym == BuiltinSym::FnFract {
