@@ -1012,7 +1012,7 @@ pub(super) fn collection_return_loan(
         | (Ty::Owned(_), "view" | "raw" | "raw_str")
         | (Ty::String | Ty::Str | Ty::VecList(_) | Ty::Slice(_), "slice")
         | (Ty::String | Ty::Str, "trim" | "trim_start" | "trim_end" | "split_once" | "split" | "lines" | "bytes")
-        | (Ty::Str, "as_bytes") => Some(false),
+        | (Ty::Str | Ty::String, "as_bytes") => Some(false),
         (Ty::VecList(_), "get" | "first" | "last" | "find")
         | (Ty::Map(..), "get")
             if ret_has_view =>
@@ -1250,6 +1250,7 @@ pub(super) fn check_caller_loans(
     fn_sigs: &HashMap<DefId, FnSigInfo>,
     call_trait_ids: &crate::checker::HirIdMap<DefId>,
     mut_access_exprs: &HashSet<slime_hir::HirId>,
+    move_access_exprs: &HashSet<slime_hir::HirId>,
     views: &HashMap<LocalId, BorrowedViewInfo>,
     body: &HirBlock,
     diags: &mut Vec<Diagnostic>,
@@ -1298,6 +1299,7 @@ pub(super) fn check_caller_loans(
         fn_sigs,
         call_trait_ids,
         mut_access_exprs,
+        move_access_exprs,
         views,
         name_to_local,
         from_constraints,
@@ -1327,6 +1329,13 @@ pub(super) fn check_caller_loans(
     analyzer.walk_block(body, &mut live, true);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Mutate,
+    Move,
+}
+
 struct LoanAnalyzer<'a> {
     hir: &'a slime_hir::HirModule,
     local_types: &'a HashMap<LocalId, Ty>,
@@ -1334,6 +1343,7 @@ struct LoanAnalyzer<'a> {
     fn_sigs: &'a HashMap<DefId, FnSigInfo>,
     call_trait_ids: &'a crate::checker::HirIdMap<DefId>,
     mut_access_exprs: &'a HashSet<slime_hir::HirId>,
+    move_access_exprs: &'a HashSet<slime_hir::HirId>,
     views: &'a HashMap<LocalId, BorrowedViewInfo>,
     name_to_local: HashMap<String, LocalId>,
     from_constraints: HashMap<LocalId, Vec<LocalId>>,
@@ -2070,6 +2080,20 @@ impl<'a> LoanAnalyzer<'a> {
                     let saved = self.name_to_local.clone();
                     self.register_pat_names(&arm.pattern);
                     self.bind_pat_loans(&arm.pattern, sc_loans.clone());
+                    if matches!(scrutinee.kind, HirExprKind::Index { .. }) {
+                        let mut loans = Vec::new();
+                        self.add_place_loan(scrutinee, false, scrutinee.span, &mut loans);
+                        let mut bound = HashSet::new();
+                        collect_pat_locals(&arm.pattern, &mut bound);
+                        for id in bound {
+                            if self.views.contains_key(&id) && self.local_types.get(&id).is_some_and(|t| !t.is_copy(self.hir)) {
+                                let entry = self.loans_by_local.entry(id).or_default();
+                                for loan in &loans {
+                                    Self::push_loan(entry, loan.clone());
+                                }
+                            }
+                        }
+                    }
                     if let Some(g) = &arm.guard {
                         self.collect_expr(g);
                     }
@@ -2240,7 +2264,8 @@ impl<'a> LoanAnalyzer<'a> {
             participants.push((base, is_mut, base.span, self.expr_loans(base)));
         }
         for a in args {
-            let is_mut = matches!(a.mode, ArgMode::Mut | ArgMode::Take);
+            let is_mut = matches!(a.mode, ArgMode::Mut | ArgMode::Take)
+                || self.move_access_exprs.contains(&a.value.id);
             participants.push((&a.value, is_mut, a.span, self.expr_loans(&a.value)));
         }
         for i in 0..participants.len() {
@@ -2315,7 +2340,7 @@ impl<'a> LoanAnalyzer<'a> {
         owner: LocalId,
         fields: &[String],
         span: Span,
-        is_mut: bool,
+        access: Access,
         live: &Live,
     ) {
         if live.is_empty() || !self.loan_owners.contains(&owner) {
@@ -2329,7 +2354,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             let loan = self.loans_by_local.get(&holder)?.iter().find(|loan| {
                 (loan.slot == 0 || loan.slot == slot) && loan.owner == owner
-                    && (is_mut || loan.mutable) && paths_overlap(&loan.fields, fields)
+                    && (access != Access::Read || loan.mutable) && paths_overlap(&loan.fields, fields)
             })?;
             Some((holder, slot, loan))
         }).min_by_key(|(holder, slot, _)| (holder.0, *slot));
@@ -2339,7 +2364,11 @@ impl<'a> LoanAnalyzer<'a> {
         }
         let holder_name = self.hir.local(holder).map_or("view", |l| l.name.as_str());
         let owner_name = self.hir.local(owner).map_or("?", |l| l.name.as_str());
-        let verb = if is_mut { "mutate" } else { "read" };
+        let verb = match access {
+            Access::Move => "move",
+            Access::Mutate => "mutate",
+            Access::Read => "read",
+        };
         let kind = if loan.mutable { "mutable view" } else { "borrowed view" };
         self.diags.push(
             Diagnostic::error(format!(
@@ -2348,7 +2377,7 @@ impl<'a> LoanAnalyzer<'a> {
             .with_code("E0404")
             .with_primary(span, format!("conflicting access to `{owner_name}` while `{holder_name}` is still live"))
             .with_secondary(loan.origin, format!("`{owner_name}` borrowed by `{holder_name}` here"))
-            .with_help(format!("finish using `{holder_name}` before modifying or reading `{owner_name}`")),
+            .with_help(format!("finish using `{holder_name}` before you {verb} `{owner_name}`")),
         );
     }
 
@@ -2411,7 +2440,7 @@ impl<'a> LoanAnalyzer<'a> {
             HirStmtKind::Assign { target, value, .. } => {
                 if emit {
                     if let Some((root, fields)) = extract_place_path(target) {
-                        self.check_access_against_live(root, &fields, target.span, true, live);
+                        self.check_access_against_live(root, &fields, target.span, Access::Mutate, live);
                     }
                 }
                 if !self.rewind.contains_key(&stmt.id) {
@@ -2453,7 +2482,7 @@ impl<'a> LoanAnalyzer<'a> {
                 if let Some((root, fields)) = extract_place_path(&arg.value) {
                     // Use the same place span as the expression walk so an
                     // explicit mut argument reports the conflict only once.
-                    self.check_access_against_live(root, &fields, arg.value.span, true, live);
+                    self.check_access_against_live(root, &fields, arg.value.span, if arg.mode == ArgMode::Take { Access::Move } else { Access::Mutate }, live);
                 }
             }
             self.walk_expr(&arg.value, live, emit);
@@ -2472,6 +2501,16 @@ impl<'a> LoanAnalyzer<'a> {
         self.conditional_writes = outer;
     }
 
+    fn access(&self, expr: &HirExpr) -> Access {
+        if self.move_access_exprs.contains(&expr.id) {
+            Access::Move
+        } else if self.mut_access_exprs.contains(&expr.id) {
+            Access::Mutate
+        } else {
+            Access::Read
+        }
+    }
+
     fn walk_inner(&mut self, expr: &HirExpr, live: &mut Live, emit: bool) {
         match &expr.kind {
             HirExprKind::Path {
@@ -2479,16 +2518,16 @@ impl<'a> LoanAnalyzer<'a> {
                 res: Resolution::Local(lid),
             } if segments.len() == 1 => {
                 if emit {
-                    let is_mut = self.mut_access_exprs.contains(&expr.id);
-                    self.check_access_against_live(*lid, &[], expr.span, is_mut, live);
+                    let access = self.access(expr);
+                    self.check_access_against_live(*lid, &[], expr.span, access, live);
                 }
                 self.mark_live(live, *lid, &[]);
             }
             HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
                 if let Some((root, fields)) = extract_place_path(expr) {
                     if emit {
-                        let is_mut = self.mut_access_exprs.contains(&expr.id);
-                        self.check_access_against_live(root, &fields, expr.span, is_mut, live);
+                        let access = self.access(expr);
+                        self.check_access_against_live(root, &fields, expr.span, access, live);
                     }
                     // The path records fields, but each subscript is also
                     // an evaluated expression and may use another live loan.
@@ -2622,7 +2661,7 @@ impl<'a> LoanAnalyzer<'a> {
                     .is_some_and(|sig| sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut));
                 if emit && base_is_mut {
                     if let Some((root, fields)) = extract_place_path(base) {
-                        self.check_access_against_live(root, &fields, base.span, true, live);
+                        self.check_access_against_live(root, &fields, base.span, Access::Mutate, live);
                     }
                 }
                 self.walk_expr(base, live, emit);

@@ -1787,29 +1787,30 @@ fn check_stmt(
                     check_place_initialized(func, target, state, *span, diags);
                     check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
                     if destination.is_some() {
+                        let is_view = matches!(rvalue, Rvalue::BufferView { .. });
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
                             borrower_path: Vec::new(),
                             target: target.clone(),
                             mutable: *mutable,
-                            is_view: matches!(rvalue, Rvalue::BufferView { .. }),
+                            is_view,
                             range: None,
                             col_fields: None,
                             span: *span,
                         });
-                        if matches!(rvalue, Rvalue::Borrow { .. }) {
-                            for (loan, _) in state.projected_loans(target) {
-                                let mut inherited = ActiveBorrow {
-                                    borrower: place.local,
-                                    borrower_path: Vec::new(),
-                                    ..loan.clone()
-                                };
-                                if loan.is_view && target.projections.len() > loan.borrower_path.len() {
-                                    inherited.mutable = *mutable;
-                                    inherited.is_view = false;
-                                }
-                                new_borrows.push(inherited);
+                        // A nested buffer view, like a reference, can outlive the
+                        // temporary slice or row reference used to reach its owner.
+                        for (loan, _) in state.projected_loans(target) {
+                            let mut inherited = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                ..loan.clone()
+                            };
+                            if loan.is_view && target.projections.len() > loan.borrower_path.len() {
+                                inherited.mutable = *mutable;
+                                inherited.is_view = is_view;
                             }
+                            new_borrows.push(inherited);
                         }
                     }
                 }

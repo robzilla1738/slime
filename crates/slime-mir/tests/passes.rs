@@ -240,6 +240,99 @@ fn allows_sequential_nll_borrow_then_remove() {
 }
 
 #[test]
+fn nested_buffer_views_keep_the_selected_owner_live_until_last_use() {
+    let span = sp(0, 100);
+    let borrow_span = sp(10, 20);
+    let move_span = sp(40, 50);
+    let mut module = Module::new("nested_views");
+    let mut buffer = |name, elem| {
+        let id = module.add_table_type(name, elem);
+        module.table_types[id.index()].buffer = Some(BufferLayout { narrow_bits: None });
+        Type::Table(id)
+    };
+    let slice = |elem| Type::Slice { mutable: false, elem: Box::new(elem) };
+    let row = Type::Tuple(vec![buffer("text", Type::U32)]);
+    let rows = buffer("rows", row.clone());
+    let pair = Type::Tuple(vec![rows.clone(), rows.clone()]);
+    let signature = module.intern_sig(FuncSig { params: vec![pair.clone()], ret: Type::Unit });
+    let mut f = Function::new("read_name", Type::U32, span);
+    let owner = f.add_param("owner", pair, false, span);
+    let index = f.add_param("index", Type::U32, false, span);
+    let consume = f.add_param("consume", Type::Func(signature), false, span);
+    let view = f.add_local("view", slice(row.clone()), false, span);
+    let reference = Type::Ref { mutable: false, inner: Box::new(row) };
+    let item = f.add_local("item", reference, false, span);
+    let name = f.add_local("name", slice(Type::U32), false, span);
+    let moved = f.add_local("moved", rows, false, span);
+    let len = f.add_local("len", Type::U32, false, span);
+    let entry = f.add_block();
+    let exit = f.add_block();
+    f.block_mut(entry).set_term(Terminator::Goto(exit));
+    f.block_mut(exit).set_term(Terminator::Return { value: Operand::copy_local(len), span });
+    let field = |i| Place::local(owner).field(i);
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(view),
+        rvalue: Rvalue::BufferView { table: field(0), mutable: false },
+        span: borrow_span,
+    });
+    let indexed = Place::local(view).index(index);
+    let mut by_ref = f.clone();
+    by_ref.block_mut(entry).push(Statement::Assign {
+        place: Place::local(item),
+        rvalue: Rvalue::Borrow { place: indexed.clone(), mutable: false },
+        span: sp(20, 25),
+    });
+    let transfer = |i| Statement::Assign {
+        place: Place::local(moved),
+        rvalue: Rvalue::Use(Operand::Move(field(i))),
+        span: move_span,
+    };
+    let read = Statement::Assign {
+        place: Place::local(len),
+        rvalue: Rvalue::Len(Place::local(name)),
+        span: sp(60, 70),
+    };
+    let verify = |f| {
+        let mut m = module.clone();
+        m.add_function(f);
+        verify_all(&mut m)
+    };
+    let rejects = |f| {
+        let errors = verify(f).expect_err("owner still borrowed");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "E_ALIAS_CONFLICT");
+        assert_eq!(errors[0].span, move_span);
+        assert_eq!(errors[0].secondary[0].0, borrow_span);
+    };
+    // Indexing and a row reference from get/match both use the original storage.
+    for (mut body, source) in [(f, indexed), (by_ref, Place::local(item).deref())] {
+        body.block_mut(entry).push(Statement::Assign {
+            place: Place::local(name),
+            rvalue: Rvalue::BufferView { table: source.field(0), mutable: false },
+            span: sp(25, 35),
+        });
+        body.block_mut(exit).push(read.clone());
+        let mut sibling = body.clone();
+        sibling.block_mut(entry).push(transfer(1));
+        verify(sibling).expect("independent sibling");
+        let mut after_read = body.clone();
+        after_read.block_mut(exit).push(transfer(0));
+        verify(after_read).expect("loan ended at last read");
+        let mut before_read = body.clone();
+        before_read.block_mut(entry).push(transfer(0));
+        rejects(before_read);
+        body.block_mut(entry).set_term(Terminator::Call {
+            callee: Operand::copy_local(consume),
+            args: vec![Operand::move_local(owner)],
+            dst: None,
+            next: exit,
+            span: move_span,
+        });
+        rejects(body);
+    }
+}
+
+#[test]
 fn rejects_transitive_allocation_in_no_alloc() {
     let (mut m, pid, etid, _tid) = make_particle_module();
     let sig_id = m.intern_sig(FuncSig {

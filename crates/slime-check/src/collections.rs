@@ -292,6 +292,10 @@ impl Checker<'_> {
             };
             if !ok {
                 self.type_mismatch(a.span, &want, &got);
+            } else if matches!((inner_receiver, method),
+                (Ty::VecList(_), "push") | (Ty::Map(..) | Ty::Set(_), "insert"))
+            {
+                self.record_move(&a.value, &want);
             }
         }
         if matches!(inner_receiver, Ty::MapEntry(..))
@@ -336,11 +340,13 @@ impl Checker<'_> {
                     }
                 }
             } else {
-                self.diagnostics.push(
-                    Diagnostic::error(format!("{method} requires a mutable collection"))
-                        .with_code("E0405")
-                        .with_primary(base.span, "declare the collection with let mut"),
-                );
+                let mut diag = Diagnostic::error(format!("{method} requires a mutable collection"))
+                    .with_code("E0405")
+                    .with_primary(base.span, "declare the collection with let mut");
+                if method == "next" {
+                    diag = diag.with_help("use `v.iter()` to read elements without removing them");
+                }
+                self.diagnostics.push(diag);
             }
         }
         let elem = match inner_receiver {

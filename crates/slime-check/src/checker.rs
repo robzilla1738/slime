@@ -1331,6 +1331,8 @@ struct Checker<'a> {
     temp_row_view_ids: HashSet<HirId>,
     /// Receiver/place expressions mutated during checking (used by closure exclusivity liveness).
     pub(super) mut_access_exprs: HashSet<HirId>,
+    /// Ownership transfers, keyed by the consumed place (including branch results).
+    move_access_exprs: HashSet<HirId>,
     split_scrutinee: Option<HirId>,
     split_owners: Vec<(LocalId, Span)>,
     shared_slices: HashSet<LocalId>,
@@ -1414,6 +1416,7 @@ impl<'a> Checker<'a> {
             non_copy_index_ids: HashSet::new(),
             temp_row_view_ids: HashSet::new(),
             mut_access_exprs: HashSet::new(),
+            move_access_exprs: HashSet::new(),
             split_scrutinee: None,
             split_owners: Vec::new(),
             shared_slices: HashSet::new(),
@@ -2222,6 +2225,7 @@ impl<'a> Checker<'a> {
         self.non_copy_index_ids.clear();
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
+        self.move_access_exprs.clear();
         for p in &t.params {
             let ty = self.lower_hir_type(&p.ty);
             let mut visited = HashSet::new();
@@ -2244,6 +2248,7 @@ impl<'a> Checker<'a> {
                 &self.fn_sigs,
                 &self.call_trait_ids,
                 &self.mut_access_exprs,
+                &self.move_access_exprs,
                 &self.borrowed_views,
                 &t.body,
                 &mut loan_diags,
@@ -2279,6 +2284,7 @@ impl<'a> Checker<'a> {
         self.non_copy_index_ids.clear();
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
+        self.move_access_exprs.clear();
     }
 
     fn check_fn(&mut self, f: &HirFn) {
@@ -2389,6 +2395,7 @@ impl<'a> Checker<'a> {
         self.non_copy_index_ids.clear();
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
+        self.move_access_exprs.clear();
 
         let saved_moved = self.moved_locals.clone();
         let saved_views = self.borrowed_views.clone();
@@ -2460,6 +2467,7 @@ impl<'a> Checker<'a> {
         }
         self.check_function_value_bounds();
         if let Some(ref tail) = body.tail {
+            self.record_move(tail, &ret_ty);
             self.check_escaping_return(tail, &body_ty);
         }
         if !self.closure_captures.is_empty() {
@@ -2475,6 +2483,7 @@ impl<'a> Checker<'a> {
                 &self.fn_sigs,
                 &self.call_trait_ids,
                 &self.mut_access_exprs,
+                &self.move_access_exprs,
                 &self.borrowed_views,
                 body,
                 &mut loan_diags,
@@ -2515,6 +2524,7 @@ impl<'a> Checker<'a> {
         self.non_copy_index_ids.clear();
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
+        self.move_access_exprs.clear();
     }
 
     // -------------------------------------------------------------------------
@@ -2625,11 +2635,11 @@ impl<'a> Checker<'a> {
                     if segments.len() == 1
                         && !matches!(final_ty, Ty::Slice(_) | Ty::Str | Ty::Fn { .. })
                         && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
-                        self.check_task_write(&PlacePath::local(*src_id), init.span);
+                        self.record_move(init, &final_ty);
                         self.moved_locals.insert(*src_id, init.span);
                     }
                 } else {
-                    self.check_task_move(init, &final_ty);
+                    self.record_move(init, &final_ty);
                 }
                 self.bind_pattern(pattern, &final_ty);
                 if else_branch.is_none()
@@ -2691,7 +2701,10 @@ impl<'a> Checker<'a> {
                 self.record_escaping_closure_let(pattern, init);
                 self.record_closure_captures_let(pattern, init);
                 if self.temp_row_view_ids.contains(&init.id) {
-                    let backed_by_local = !is_mut && !self.view_sources(init).is_empty();
+                    // Edition 0.4 row borrows are expression-scoped. Edition
+                    // 0.5 can retain them when a local owner can be tracked.
+                    let edition = self.hir.source_editions.get(&init.span.file).copied().unwrap_or(self.edition);
+                    let backed_by_local = edition == Edition::V05 && !is_mut && !self.view_sources(init).is_empty();
                     if !backed_by_local {
                         self.diagnostics.push(
                             Diagnostic::error("borrowed view of non-Copy Vec element cannot outlive the expression")
@@ -2797,7 +2810,7 @@ impl<'a> Checker<'a> {
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let v_ty = self.check_binary_rhs(op_to_bin(*op), &t_ty, value);
                 if *op == AssignOp::Assign {
-                    self.check_task_move(value, &t_ty);
+                    self.record_move(value, &t_ty);
                 }
                 if is_shift || matches!(op, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign) {
                     let res = self.check_binary_types(op_to_bin(*op), &t_ty, &v_ty, stmt.span);
@@ -2972,7 +2985,7 @@ impl<'a> Checker<'a> {
                     .enumerate()
                     .map(|(i, e)| {
                         let ty = self.check_expr(e, exp_elems.as_ref().and_then(|ts| ts.get(i)));
-                        self.check_task_move(e, &ty);
+                        self.record_move(e, &ty);
                         ty
                     })
                     .collect();
@@ -2987,7 +3000,7 @@ impl<'a> Checker<'a> {
                 let elem_ty = exp_elem.unwrap_or_else(|| self.tctx.fresh(InferKind::General));
                 for e in elems {
                     let et = self.check_expr(e, Some(&elem_ty));
-                    self.check_task_move(e, &et);
+                    self.record_move(e, &et);
                     if !self.tctx.unify(&et, &elem_ty) {
                         self.type_mismatch(e.span, &elem_ty, &et);
                     }
@@ -3009,7 +3022,7 @@ impl<'a> Checker<'a> {
                     _ => None,
                 });
                 let vt = self.check_expr(value, exp_elem.as_ref());
-                self.check_task_move(value, &vt);
+                self.record_move(value, &vt);
                 let repeated = self.tctx.zonk(&vt, true);
                 let arr_len = if let Some((idx, name)) = self.hir.array_const_params.get(&expr.id) {
                     Some(ConstLen::Param(*idx, name.clone()))
@@ -3036,8 +3049,8 @@ impl<'a> Checker<'a> {
                 for (k, v) in entries {
                     let kt = self.check_expr(k, Some(&kty));
                     let vt = self.check_expr(v, Some(&vty));
-                    self.check_task_move(k, &kt);
-                    self.check_task_move(v, &vt);
+                    self.record_move(k, &kt);
+                    self.record_move(v, &vt);
                     let _ = self.tctx.unify(&kt, &kty);
                     let _ = self.tctx.unify(&vt, &vty);
                 }
@@ -3583,6 +3596,7 @@ impl<'a> Checker<'a> {
                             self.type_mismatch(v.span, re, &vt);
                         }
                     }
+                    self.record_move(v, ret_exp.as_ref().unwrap_or(&vt));
                     self.check_escaping_return(v, &vt);
                 } else if let Some(ref re) = ret_exp {
                     if !self.tctx.unify(&Ty::Unit, re) {
@@ -3968,7 +3982,7 @@ impl<'a> Checker<'a> {
         for (arg, field) in args.iter().zip(payload) {
             let expected = subst_ty(&self.lower_hir_type(field), type_args);
             let actual = self.check_expr(&arg.value, Some(&expected));
-            self.check_task_move(&arg.value, &expected);
+            self.record_move(&arg.value, &expected);
             if !self.tctx.unify_coerce(&actual, &expected) {
                 self.type_mismatch(arg.span, &expected, &actual);
             }
@@ -5094,7 +5108,7 @@ impl<'a> Checker<'a> {
                                 return exp.clone();
                             }
                         }
-                        self.check_task_move(&a.value, &got);
+                        self.record_move(&a.value, &got);
                         got
                     })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -5116,7 +5130,7 @@ impl<'a> Checker<'a> {
                                 return exp.clone();
                             }
                         }
-                        self.check_task_move(&a.value, &got);
+                        self.record_move(&a.value, &got);
                         got
                     })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -5144,7 +5158,7 @@ impl<'a> Checker<'a> {
                                 return exp.clone();
                             }
                         }
-                        self.check_task_move(&a.value, &got);
+                        self.record_move(&a.value, &got);
                         got
                     })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -6661,7 +6675,8 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let sc_resolved = self.tctx.resolve(&sc_ty);
-        if matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
+        let indexed = matches!(scrutinee.kind, HirExprKind::Index { .. });
+        if !indexed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
             self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
         }
         let mut out_ty = expected
@@ -6705,6 +6720,19 @@ impl<'a> Checker<'a> {
                 let owners = self.view_sources(scrutinee);
                 if !owners.is_empty() || self.is_static_view_expr(scrutinee) {
                     self.record_borrowed_view_pattern(&arm.pattern, &owners, None);
+                }
+            }
+            // Matching an indexed row borrows non-Copy payloads in place.
+            // Even a binding typed String can be an alias of the collection.
+            if indexed {
+                if let Some(place) = self.extract_place_path(scrutinee) {
+                    let mut bound = HashSet::new();
+                    collect_pat_locals(&arm.pattern, &mut bound);
+                    for id in bound {
+                        if self.local_types.get(&id).is_some_and(|ty| !self.copy_proven(ty)) {
+                            self.borrowed_views.entry(id).or_default().sources.push(place.clone());
+                        }
+                    }
                 }
             }
             if let Some(ref g) = arm.guard {
@@ -9455,6 +9483,42 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // Moving an owner requires exclusive access even if its containing local
+    // stays initialized. Follow only result paths, never conditions or reads.
+    fn record_move(&mut self, expr: &HirExpr, ty: &Ty) {
+        match &expr.kind {
+            HirExprKind::If { then_branch, else_branch, .. } => {
+                if let Some(tail) = &then_branch.tail {
+                    self.record_move(tail, ty);
+                }
+                if let Some(other) = else_branch {
+                    self.record_move(other, ty);
+                }
+            }
+            HirExprKind::Block(block) | HirExprKind::Provide { body: block, .. } => {
+                if let Some(tail) = &block.tail {
+                    self.record_move(tail, ty);
+                }
+            }
+            HirExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.record_move(&arm.body, ty);
+                }
+            }
+            _ => {
+                if let Some(place) = self.extract_place_path(expr) {
+                    let ty = self.tctx.zonk(ty, true);
+                    if !matches!(ty, Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::Fn { .. })
+                        && !self.copy_proven(&ty)
+                    {
+                        self.move_access_exprs.insert(expr.id);
+                        self.check_task_write(&place, expr.span);
+                    }
+                }
+            }
+        }
+    }
+
     fn mark_moved_if_non_copy(&mut self, expr: &HirExpr, ty: &Ty) {
         if let HirExprKind::Path {
             segments,
@@ -9462,11 +9526,12 @@ impl<'a> Checker<'a> {
         } = &expr.kind
         {
             if segments.len() == 1 && !self.copy_proven(&self.tctx.zonk(ty, true)) {
+                self.move_access_exprs.insert(expr.id);
                 self.invalidate_borrowed_views(*lid, expr.span);
                 self.moved_locals.insert(*lid, expr.span);
             }
         } else {
-            self.check_task_move(expr, ty);
+            self.record_move(expr, ty);
         }
     }
 

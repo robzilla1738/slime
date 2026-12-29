@@ -1308,3 +1308,23 @@ fn inspect(mut a: String, mut b: String, mut c: String, i: usize) -> bool {{
         }
     }
 }
+
+
+#[test]
+fn stored_owners_and_conditional_moves_respect_live_views() {
+    for transfer in [
+        "let mut rows: Vec<String> = Vec.new()\nrows.push(text)",
+        "let mut rows: Map<i32, String> = Map.new()\nrows.insert(0, text)",
+        "let mut rows: Map<String, i32> = Map.new()\nrows.insert(text, 0)",
+        "let mut rows: Set<String> = Set.new()\nrows.insert(text)",
+        "let moved = if flag { text } else { String.new() }",
+        "let moved = match flag { true => text, false => String.new() }",
+    ] {
+        let prefix = r#"fn check(flag: bool) {
+            let text = String.from("hello")
+            let bytes = text.as_bytes()"#;
+        let use_view = "let n = bytes.len()";
+        assert_err(&format!("{prefix}\n{transfer}\n{use_view}\n}}"), "E0404", transfer);
+        assert_ok(&format!("{prefix}\n{use_view}\n{transfer}\n}}"));
+    }
+}

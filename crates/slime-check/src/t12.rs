@@ -444,44 +444,6 @@ impl Checker<'_> {
         deferred
     }
 
-    // Moving an owner requires exclusive access even if its containing local
-    // stays initialized. Follow only result paths, never conditions or reads.
-    pub(super) fn check_task_move(&mut self, expr: &HirExpr, ty: &Ty) {
-        if self.task_captures.is_empty() {
-            return;
-        }
-        match &expr.kind {
-            HirExprKind::If { then_branch, else_branch, .. } => {
-                if let Some(tail) = &then_branch.tail {
-                    self.check_task_move(tail, ty);
-                }
-                if let Some(other) = else_branch {
-                    self.check_task_move(other, ty);
-                }
-            }
-            HirExprKind::Block(block) | HirExprKind::Provide { body: block, .. } => {
-                if let Some(tail) = &block.tail {
-                    self.check_task_move(tail, ty);
-                }
-            }
-            HirExprKind::Match { arms, .. } => {
-                for arm in arms {
-                    self.check_task_move(&arm.body, ty);
-                }
-            }
-            _ => {
-                if let Some(place) = self.extract_place_path(expr) {
-                    let ty = self.tctx.zonk(ty, true);
-                    if !matches!(ty, Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::Fn { .. })
-                        && !self.copy_proven(&ty)
-                    {
-                        self.check_task_write(&place, expr.span);
-                    }
-                }
-            }
-        }
-    }
-
     pub(super) fn check_task_write(&mut self, place: &PlacePath, span: Span) {
         if self.task_captures.is_empty() {
             return;

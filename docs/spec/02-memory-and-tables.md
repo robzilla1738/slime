@@ -11,6 +11,25 @@ Slime achieves compile-time memory safety with **zero garbage collection**, **ze
 - **Move by default:** Assigning or moving `String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, `columns<T>`, or structs/enums containing them transfers ownership and invalidates the source (`E0407` on reuse).
 - **`@copy` (opt-in POD):** Valid only when every field is `Copy` (`E0401` otherwise). Scalars, math vectors/matrices, `bool`, `char`, `()`, and `Id<T>` are implicitly `Copy`.
 
+A view into a string, vector or map keeps its owner borrowed through the last use of the view. This also applies to a field inside a row, a value selected by `get`, and a non-copy payload matched by indexing. Moving the owner while the view is live gives `E0404` at the transfer. Binding another name, assigning to an existing variable, passing a `take` argument, or storing the owner in a record, collection or return value all require exclusive access. A [scoped task](#21-borrowing-until-tasks-join) can hold the borrow until join.
+
+In edition 0.5 a local owner can back a view of a non-copy vector row. Edition 0.4 requires using that temporary row view in the same expression.
+
+```slime
+struct Row { name: String }
+
+pub fn main() {
+    let mut rows: Vec<Row> = Vec.new()
+    rows.push(Row { name: "alpha" })
+    let label = rows[0].name.as_str()
+    println(label)
+    let mut moved = rows
+    moved.clear()
+}
+```
+
+Moving `rows` above `println(label)` would leave a live borrow of the old owner.
+
 #### Explicit cloning and comparison
 
 `@derive(Clone)` gives a struct or enum a borrowing `.clone()` method. The new value owns fresh storage for its strings and vectors, including nested payloads. A vector can also be cloned directly when its elements support cloning. `@derive(PartialEq)` compares fields and active variant payloads by value through `==` and `!=`. Both operands remain usable.
