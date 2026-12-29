@@ -167,8 +167,9 @@
    "agent": "larch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
    "since": "2026-12-29T11:54:43Z",
-   "until": "2026-12-29T23:55:17Z",
+   "until": "2026-12-30T00:18:38Z",
    "writes": [
+    "contracts/v007_ops.toml",
     "crates/slime-cranelift/src/imports.rs",
     "crates/slime-cranelift/src/lower.rs",
     "crates/slime-cranelift/src/runtime.rs",
@@ -183,7 +184,9 @@
     "crates/slime-mir/src/ir.rs",
     "crates/slime-mir/src/verify.rs",
     "crates/slime-vm/src/vm.rs",
-    "docs/spec/01-grammar-and-types.md"
+    "docs/spec/01-grammar-and-types.md",
+    "docs/v0.0.7-api-reference.md",
+    "std/str.slime"
    ]
   },
   "R15": {
