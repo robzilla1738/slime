@@ -416,7 +416,7 @@ impl<'a> MirLowerCtx<'a> {
         Some(val)
     }
 
-    fn to_u32_count(&mut self, bc: &mut BodyCtx, expr: &HirExpr, span: MirSpan) -> LocalId {
+    fn lower_u32_count(&mut self, bc: &mut BodyCtx, expr: &HirExpr, span: MirSpan) -> LocalId {
         let raw = self.lower_expr(bc, expr);
         let u32_op = match self.operand_ty(&bc.func, &raw) {
             Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, raw, Type::U32, span),
@@ -772,7 +772,7 @@ impl<'a> MirLowerCtx<'a> {
                 )
             }
             "skip" if args.len() == 1 => {
-                let rem = self.to_u32_count(bc, &args[0].value, span);
+                let rem = self.lower_u32_count(bc, &args[0].value, span);
                 self.emit_iter_stream(
                     bc,
                     base,
@@ -815,7 +815,7 @@ impl<'a> MirLowerCtx<'a> {
                 )
             }
             "take" if args.len() == 1 => {
-                let rem = self.to_u32_count(bc, &args[0].value, span);
+                let rem = self.lower_u32_count(bc, &args[0].value, span);
                 self.emit_iter_stream(
                     bc,
                     base,

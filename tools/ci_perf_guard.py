@@ -279,6 +279,8 @@ def main() -> int:
     if not slime.is_file():
         raise SystemExit(f"slime binary not found: {slime}")
 
+    if not math.isfinite(args.max_growth_pct) or not math.isfinite(args.min_timing_delta_ms):
+        parser.error("limits must be finite")
     if not args.baseline and (os.environ.get("CI") or not args.out):
         parser.error("a baseline is required except for local measurement with --out")
     baseline = None
@@ -313,7 +315,7 @@ def main() -> int:
         )
 
     if not failures:
-        print("ci_perf_guard: OK")
+        print("ci_perf_guard: OK" if baseline else "ci_perf_guard: measurement only")
         return 0
 
     override = find_override_note(repo_root)

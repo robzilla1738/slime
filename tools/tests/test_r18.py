@@ -2,6 +2,7 @@
 
 import copy
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -31,6 +32,12 @@ class Performance(unittest.TestCase):
         self.assertTrue(compare(ref, other))
         self.assertTrue(compare(other, ref))
         self.assertTrue(compare(other, other))
+
+    def test_missing_baseline_fails_before_measurement(self):
+        command = [sys.executable, "-B", TOOLS / "ci_perf_guard.py", "--slime", sys.executable]
+        run = subprocess.run(command, capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("baseline is required", run.stderr)
 
     def test_shop_threshold(self):
         ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
