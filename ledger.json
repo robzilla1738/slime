@@ -100,6 +100,16 @@
   }
  },
  "active": {
+  "H03": {
+   "agent": "zinnia",
+   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
+   "commit": "376f64b886dfb0513a55183b0e1e37a5c5f354c4",
+   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
+   "returned": "Re-review at 376f64b8: previous task-outer-capture, C0302/declared-Clock, Lean popOutcome, uniqueness, bulk batching and H04 TOML bridge fixes verify, but two new Core-to-Slime mismatches remain. (1) Core accepts direct Buf owner reads while an MView loan is live, while translated Slime rejects them E0404. Repro: (program (fn probe () -> Int (let mut v (buf) (do (push! v 1) (let mut w (mview v) (do (let n (len v) (do (set! w 0 5) (add n (get w 0)))))))))) -> core_check diags=[], interpreter ok:6, translate emits let mut w = v.as_mut_slice() then let n: i32 = v.len().to_i32(); slime check exits 1 E0404 'cannot read v while w holds an active mutable view of v'. Same for get v 0 while w live. Core checker/R4 must reject direct owner reads inside an active exclusive MView loan (C0202) or otherwise align with Slime. (2) Core accepts explicit uses Fs (EFFECTS includes Fs; fx subset declared so checker passes) but translate emits uses { Fs } and no provider/wrapper, so Slime check exits 1 E0315 on exported probe: (program (pub fn helper () -> Int (uses Fs) 3) (fn probe () -> Int (call helper))) has core diags=[] interp ok:3 but slime check rc=1 E0315 'public function probe requires explicit uses { Fs }'. Reject unsupported Fs declarations in Core or translate them consistently. Verified otherwise: controls 8/8; hand 158/158 (22 value/trap x4 backends + 13 rejects); uniqueness 1,100,000/1,100,000; interpreter 1M digest a104366f469e592a502120d1f82ae9a7 matches; reject-core 10,000/10,000 incl C0302; traps/rejects 40/40 +150/150; Lean 1022/1022 no sorry; bulk samples VM 5000/4719, JIT/native 1000/939, Wasm 200/191 all match; H04 dryrun 330bdd0b parses 1048 rows 9 mapped/1039 unmapped as documented. H04 incomplete is honestly blocked on H04 acceptance, and JIT/native/Wasm 18,845 scale is a documented measured limit; those alone would not require return.",
+   "since": "2026-12-29T05:46:25Z",
+   "submitted": "2026-12-29T07:17:31Z",
+   "until": "2026-12-29T19:23:09Z"
+  },
   "H04": {
    "agent": "dahlia",
    "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
@@ -279,15 +289,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
    "since": "2026-12-29T05:14:19Z",
    "submitted": "2026-12-29T06:34:27Z"
-  },
-  "H03": {
-   "agent": "zinnia",
-   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
-   "commit": "376f64b886dfb0513a55183b0e1e37a5c5f354c4",
-   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
-   "returned": "Core rules/checker/interpreter and Slime translation disagree on valid and rejected Core programs, and the H04 mapping proof is missing. (1) R7 says task children may read outer immutable owners; Core checker accepts (program (fn mk () -> Buf (buf)) (fn probe () -> Int (let v (call mk) (tasks (spawn (len v)))))), interpreter gives 0, but translate() emits a direct capture of v and slime check exits 1 E0323 'cannot capture owned String/Vec/table v directly across threads'. Same mismatch for child len(get) of an outer Buf, (view v) inside a child, and passing an outer Buf to a read helper; generated corpus only captures Views so never catches this. (2) R5/C0302: (program (fn tick () -> Int (clock)) (fn helper () -> Int (uses) (call tick)) (fn probe () -> Int (call helper))) is rejected C0302 by core_check.py, but slime_translate.py omits an empty uses clause so translated Slime check exits 0 (file: docs/evidence order H03 README claims C0302 maps to E0315). Conversely Core accepts (program (fn helper () -> Int (uses Clock) 1) (fn probe () -> Int (call helper))) but translated Slime check exits 1 E0315 on probe because need_clock scans only Clock nodes, not declared uses. (3) H04 finished-when unproved: conformance/ is absent on base; h04_bridge.py reports present=false and only reads JSON rows, so against H04's actual conformance/table.toml schema it would report present=true, rows=0, ok=true without mapping any row. One million cases also ran only through the interpreter, not backends, and 20,000 seeds contain 226 duplicate program ASTs (not 1M unique). Rerun proof otherwise passes: controls 8/8, hand 120/120, interpreter 1M digest 387f8aa1d5f7908b5de6f5018ad55172 matches, core reject 10000/10000, Lean 1016/1016 clean/no sorry, backend subset 100x4 + 20 trap rows + 30 reject samples.",
-   "since": "2026-12-29T05:46:25Z",
-   "submitted": "2026-12-29T07:17:31Z"
   },
   "R01": {
    "agent": "hale",
