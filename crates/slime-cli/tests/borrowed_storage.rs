@@ -124,6 +124,12 @@ fn stored_text_conflicts_are_reported_at_the_mutation_or_move() {
             "E0404",
             5,
         ),
+        (
+            "nested_mut_view_alias_mutation",
+            "fn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Vec<str>> = Vec.new()\n    outer.push(Vec.new())\n    match outer.get_mut(0usize) {\n        Some(row) => { row.push(s.as_str()) }\n        None => {}\n    }\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0][0])\n}\n",
+            "E0404",
+            9,
+        ),
     ];
     for (label, source, expected_code, expected_line) in cases {
         let path = temp_file(label, source);
