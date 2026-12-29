@@ -106,6 +106,24 @@
    "since": "2026-12-29T05:22:13Z",
    "until": "2026-12-29T17:22:13Z"
   },
+  "R01": {
+   "agent": "hale",
+   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+   "commit": "5185131907782448dfe39849a013fa8f0231c6d8",
+   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
+   "returned": "Missing raised-bar proof and gate holes. (1) No completed exact-commit full CI result: run 52457461393 for 866876d5 was cancelled with 11/12 job artifacts missing; run 52457876511 for 51851319 was still queued/in_progress during review and desktop-package failed at SDL3 MinGW configure (x86_64-w64-mingw32-g++-posix not found; g++-mingw-w64-x86-64 not installed); attack commit 5e804085 run 52455258593 only produced self-check failures on linux+windows (all macOS jobs cancelled, run ended cancelled), so the required three red results and three green ones on revert (58be2887 run 52455522284 cancelled all full Linux/macOS jobs and desktop-package failed) are unproven; no run and no evidence commit has the attached ci-result for all 12 jobs. (2) tools/ci_result.mjs gate accepts a success job result with all counts 0 and steps_recorded=0/steps=[] (exit 0, result pass), so a job that ran no tests/steps promotes; repro: run gate on complete 12-job fixture with linux counts zero/steps empty. (3) parseLogs does not parse real tools/ci.sh summary lines ('  [PASS]/[FAIL] ...' indented two spaces; regex anchors ^\\[(PASS|FAIL)\\]), so record of an actual ci.sh run reports gates_passed=0 gates_failed=0 failed_gates=[] even with passed/failed gates; repro with a step printing the real ci.sh summary format. Minor: BASELINE.md/evidence state check.py 7 PASS/13 FAIL while check.py and baseline.json record 7 pass/12 fail; provenance date for 4df2efce says 2026-12-26 but commit date is 2026-12-28.",
+   "since": "2026-12-29T04:43:30Z",
+   "submitted": "2026-12-29T05:37:34Z",
+   "until": "2026-12-29T17:55:36Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "docs/v0.1.0/BASELINE.md",
+    "docs/v0.1.0/baseline.json",
+    "tools/ci.sh",
+    "tools/ci_result.mjs"
+   ]
+  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
@@ -305,22 +323,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/H05/README.md",
    "since": "2026-12-29T05:03:44Z",
    "submitted": "2026-12-29T05:52:26Z"
-  },
-  "R01": {
-   "agent": "hale",
-   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
-   "commit": "5185131907782448dfe39849a013fa8f0231c6d8",
-   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
-   "since": "2026-12-29T04:43:30Z",
-   "submitted": "2026-12-29T05:37:34Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "docs/v0.1.0/BASELINE.md",
-    "docs/v0.1.0/baseline.json",
-    "tools/ci.sh",
-    "tools/ci_result.mjs"
-   ]
   },
   "R02": {
    "agent": "onyx",
