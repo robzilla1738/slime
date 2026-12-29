@@ -103,15 +103,6 @@
     "tools/ci_result.mjs"
    ]
   },
-  "R02": {
-   "agent": "onyx",
-   "branch": "v0.1.0/work/R02-capture-the-failure-corpus",
-   "since": "2026-12-29T05:06:24Z",
-   "until": "2026-12-29T17:06:24Z",
-   "writes": [
-    "bench/v010/failure-corpus"
-   ]
-  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
@@ -235,6 +226,17 @@
  "held": {},
  "provisional": {},
  "review": {
+  "R02": {
+   "agent": "onyx",
+   "branch": "v0.1.0/work/R02-capture-the-failure-corpus",
+   "commit": "fb965ddf275394060c5ef2b8f359743ae4251647",
+   "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
+   "since": "2026-12-29T05:06:24Z",
+   "submitted": "2026-12-29T05:22:55Z",
+   "writes": [
+    "bench/v010/failure-corpus"
+   ]
+  },
   "R06": {
    "agent": "ember",
    "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
