@@ -578,6 +578,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
     );
     let arch =
         slime_replay::RequestArchive::decode(&bytes).expect("decode SLMRUN02 from native binary");
+    assert_eq!(arch.header.compiler_version, env!("CARGO_PKG_VERSION"));
     assert!(
         !arch.events.is_empty(),
         "expected recorded DB events in native SLMRUN02 capture"

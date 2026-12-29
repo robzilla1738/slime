@@ -8,6 +8,12 @@ for dir in runtime/slime-rt-{c,native,io,tasks,record,checkpoint,store,app,tls};
   cp "$dir"/*.{h,c,hpp,m} "$data/$dir/"
 done
 
+# The installed native app builder also compiles the SDL window adapter.
+desktop=runtime/slime-rt-desktop
+mkdir -p "$data/$desktop/fonts"
+cp "$desktop"/slime_*.{c,h,m} "$data/$desktop/"
+cp "$desktop"/fonts/{DejaVuSans.ttf,LICENSE.DejaVu} "$data/$desktop/fonts/"
+
 clap=runtime/slime-rt-clap
 mkdir -p "$data/$clap" "$data/skills/slime" "$data/contracts"
 cp "$clap"/{slime_clap_shim.c,slime_clap_hotswap.h,LICENSE.clap} "$data/$clap/"

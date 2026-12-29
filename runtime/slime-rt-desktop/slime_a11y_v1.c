@@ -24,6 +24,9 @@
 
 #ifdef SLIME_HAS_ACCESSKIT
 #include <accesskit.h>
+#ifndef SLIME_COMPILER_VERSION
+#include "../slime-rt-c/slime_version.h"
+#endif
 #endif
 
 #define SLIME_A11Y_ACTION_CAP 64u
@@ -337,7 +340,8 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
     struct accesskit_tree_info *tree = accesskit_tree_info_new((accesskit_node_id)root_id);
     if (tree) {
         accesskit_tree_info_set_toolkit_name_with_length(tree, "Slime", 5);
-        accesskit_tree_info_set_toolkit_version_with_length(tree, "0.0.9", 5);
+        accesskit_tree_info_set_toolkit_version_with_length(
+            tree, SLIME_COMPILER_VERSION, sizeof(SLIME_COMPILER_VERSION) - 1);
         accesskit_tree_update_set_tree_info(update, tree);
     }
 

@@ -1,6 +1,6 @@
 # 1-command Windows PowerShell installer for Slime.
 param(
-    [string]$Version = "0.0.8",
+    [string]$Version = "0.0.10",
     [string]$InstallDir = "$env:LOCALAPPDATA\Slime",
     [string]$BaseUrl = "https://github.com/robzilla1738/slime/releases/download/v$Version",
     [switch]$NoPath
@@ -13,7 +13,7 @@ $arch = switch ($machine) {
     "AMD64" { "windows-x86_64" }
     default { throw "Unsupported Windows architecture: $machine" }
 }
-if ($Version -eq "0.0.8" -and !$PSBoundParameters.ContainsKey("BaseUrl")) {
+if ($Version -in @("0.0.8", "0.0.10") -and !$PSBoundParameters.ContainsKey("BaseUrl")) {
     throw "Slime v$Version has no official $arch toolchain. Release hosts are macos-arm64 and linux-x86_64. Use -BaseUrl only with a trusted mirror providing a Windows ZIP."
 }
 if (Test-Path -LiteralPath $InstallDir) {

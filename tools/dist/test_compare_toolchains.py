@@ -1,4 +1,5 @@
 """Check the toolchain comparison independently of the packaging scripts."""
+import gzip
 import hashlib
 import io
 import tarfile
@@ -117,6 +118,21 @@ class Comparison(unittest.TestCase):
                               (tarfile.TarInfo(f"{ROOT}/../escape"), "unexpected path")]:
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, reason):
                 compare(self.standard, package(self.compact, extra=extra))
+
+    def test_record_boundary_and_trailing_data(self):
+        # Shift the last member to leave exactly one block in the record.
+        with tarfile.open(self.standard) as tar:
+            tar.getmembers()
+            extra = (-tar.offset - tarfile.BLOCKSIZE) % tarfile.RECORDSIZE
+        archive = package(self.compact, data=b"x" * (extra + 1))
+        inspect(archive, "compact")
+        raw = gzip.decompress(archive.read_bytes())
+        for invalid in (raw[:-1], raw + b"\0", raw[:-1] + b"x"):
+            archive.write_bytes(gzip.compress(invalid))
+            sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            archive.with_name(archive.name + ".sha256").write_text(f"{sha}  {archive.name}\n")
+            with self.assertRaisesRegex(ValueError, "invalid tar end padding"):
+                inspect(archive, "compact")
 
     def test_limits_are_exclusive(self):
         for profile, limit in LIMITS.items():

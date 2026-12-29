@@ -650,7 +650,10 @@ jobs:
           $payload = Join-Path $fixture "bin"
           New-Item -ItemType Directory -Path $payload -Force | Out-Null
           Set-Content "$payload/slime.exe" "fixture"
-          $zip = Join-Path $fixture "slime-0.0.8-windows-x86_64.zip"
+          $workspace = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = ($workspace.packages | Where-Object name -eq "slime-cli").version
+          if (!$version) { throw "Missing workspace CLI version" }
+          $zip = Join-Path $fixture "slime-$version-windows-x86_64.zip"
           Compress-Archive -LiteralPath $payload -DestinationPath $zip
           (Get-FileHash $zip).Hash | Set-Content "$zip.sha256"
           function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $OutFile) {

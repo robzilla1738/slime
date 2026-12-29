@@ -11,6 +11,11 @@ cli = subprocess.check_output([sys.argv[1], "--version"], text=True).strip()
 if cli != f"slime {version}":
     sys.exit(f"Version mismatch: workspace {version}, CLI {cli!r}")
 
+# Standalone C builds use this header when the compiler is not driving Clang.
+header = root / "runtime/slime-rt-c/slime_version.h"
+if f'#define SLIME_COMPILER_VERSION "{version}"' not in header.read_text().splitlines():
+    sys.exit(f"{header} must identify Slime {version}")
+
 # The browser compiler and native HTTP library are standalone workspaces.
 # A warm host can hide a broken lockfile if an older archive already exists.
 components = {"slime-wasm": "crates/slime-wasm", "slime-net-ffi": "crates/slime-net/ffi"}
@@ -44,4 +49,4 @@ for path, required in inputs.items():
     for line in required:
         if line not in lines:
             sys.exit(f"{path} is missing {line!r}")
-print(f"Slime {version} matches the workspace, lockfiles, browser, native HTTP library and distribution versions")
+print(f"Slime {version} matches the workspace, lockfiles, browser, native runtime, HTTP library and distribution versions")

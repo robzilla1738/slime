@@ -1,9 +1,9 @@
 #!/bin/sh
 # Slime toolchain installer. Custom release mirrors may provide additional targets.
-# Usage: curl -fsSL https://github.com/robzilla1738/slime/releases/download/v0.0.8/install.sh | sh
+# For local builds, set SLIME_DOWNLOAD_BASE to a file:// directory containing the archive and checksum.
 set -eu
 
-VERSION="${SLIME_VERSION:-0.0.8}"
+VERSION="${SLIME_VERSION:-0.0.10}"
 INSTALL_DIR="${SLIME_INSTALL_DIR:-$HOME/.slime}"
 BIN_DIR="${SLIME_BIN_DIR:-$HOME/.local/bin}"
 BASE_URL="${SLIME_DOWNLOAD_BASE:-https://github.com/robzilla1738/slime/releases/download/v${VERSION}}"
@@ -22,7 +22,7 @@ case "${os}_${arch}" in
 esac
 
 case "${VERSION}:${target}" in
-  0.0.8:macos-x86_64|0.0.8:linux-arm64)
+  0.0.8:macos-x86_64|0.0.8:linux-arm64|0.0.10:macos-x86_64|0.0.10:linux-arm64)
     if [ -z "${SLIME_DOWNLOAD_BASE:-}" ]; then
       echo "Slime v${VERSION} has no official ${target} toolchain. Release hosts are macos-arm64 and linux-x86_64. Build from source or set SLIME_DOWNLOAD_BASE to a trusted mirror with this target." >&2
       exit 1

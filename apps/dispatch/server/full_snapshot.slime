@@ -21,7 +21,7 @@ fn points(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
             if col == 2u32 { json.push_str(",\"y\":") }
             if col == 3u32 { json.push_str(",\"capacity\":") }
             if col == 4u32 { json.push_str(",\"version\":") }
-            push_u64_dec(mut json, v.to_u64())
+            json.push_u64_dec(v.to_u64())
             col = col + 1u32
         }
         json.push_str("}")

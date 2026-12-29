@@ -59,7 +59,9 @@ For browser games, [export WebGL2 vertex and fragment shaders](docs/v0.0.8-webgl
 
 ## Install
 
-Download the tested kit archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
+For the unpublished 0.0.10 preview, [build from this checkout](#try-slime-from-source) or [create a local toolchain archive](HANDOFF.md#0010-development-preview).
+
+For a published version, download the tested kit archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
 
 ```sh
 # 1. Verify the checksum (use `shasum -a 256 -c` on macOS)
@@ -87,9 +89,9 @@ The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to older
 
 Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. For WebAssembly builds (`wasm-ld`) or deterministic cross-OS release builds, install LLVM/Clang/LLD 23. See [distribution build prerequisites](tools/dist/README.md#prerequisites).
 
+Run these commands from the repository root to build the CLI and test two examples.
+
 ```sh
-git clone https://github.com/robzilla1738/slime.git
-cd slime
 cargo build --locked --release -p slime-cli
 target/release/slime --version
 target/release/slime test examples/01_hello_math.slime

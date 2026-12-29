@@ -1,6 +1,19 @@
 # Slime contributor handoff
 
-**0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) covers setup, checks, remaining work and release blockers. See also the [0.0.7 checklist](docs/v0.0.7-handoff.md).
+## 0.0.10 development preview
+
+The `v0.0.10/integration` branch builds on the complete `v0.0.9/integration` snapshot at `4df2efce`. That snapshot still printed `0.0.8` in the CLI. Use the commit ID to identify it. The [runtime guide](docs/v0.0.10-runtime.md) and [measurements](bench/v010/README.md) cover the changes to task scheduling and memory.
+
+To build a local toolchain and verify the extracted compiler, run these commands from this checkout.
+
+```fish
+env SLIME_DIST_OUT=dist/development bash tools/dist/package_toolchain.sh --verify-compute
+python3 -B tools/dist/check-version.py target/release/slime
+```
+
+On macOS ARM64, the installed 0.0.10 build and a clean build of `4df2efce` gave identical check results, exit codes and standard output on the [40 frozen programs](bench/v009/everyday/README.md) with `--skip-fix`. Both passed 26 programs across VM, JIT and native. Twelve first drafts failed checking. Two compiled but missed the expected output, one for average rounding and one for template substitution. The [Dispatch replay](apps/dispatch/replay/) also passed from the installed 0.0.10 toolchain. Full release qualification remains open.
+
+Previous development notes include the [0.0.8 handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) and [0.0.7 checklist](docs/v0.0.7-handoff.md).
 
 ## Historical 0.0.6 notes
 

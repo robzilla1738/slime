@@ -1,7 +1,7 @@
 class Slime < Formula
   desc "Zero-GC, lifetime-free systems programming language with deterministic replay"
   homepage "https://github.com/robzilla1738/slime"
-  version "0.0.8"
+  version "0.0.10"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do

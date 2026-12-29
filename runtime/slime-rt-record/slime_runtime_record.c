@@ -12,6 +12,9 @@
 #endif
 
 #include "slime_record.h"
+#ifndef SLIME_COMPILER_VERSION
+#include "../slime-rt-c/slime_version.h"
+#endif
 #ifdef SLIME_CAP_DB_ACTIVE
 #include "slime_store.h"
 #endif
@@ -1957,7 +1960,8 @@ static void flush_archive_locked(void) {
     const char *mode_s = (s_rec_mode == 2) ? "all" : "failed";
     json_format(hmem,
         "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
-        "\"complete\":%s,\"compiler_version\":\"0.0.8\",\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
+        "\"complete\":%s,\"compiler_version\":\"" SLIME_COMPILER_VERSION "\","
+        "\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
         "\"excluded_requests\":0,\"fidelity\":\"exact\",\"format_version\":2,"
         "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
         "\"incomplete_reason\":",

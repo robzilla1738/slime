@@ -14,7 +14,13 @@ LIMITS = {"standard": 15 * 1024 * 1024, "compact": 10_000_000}
 COMPILER = "bin/slime"
 MANIFEST = "SHA256SUMS"
 REQUIRED = {COMPILER, MANIFEST, "LICENSE", "share/slime/lib/libslime_net_ffi.a",
-            "share/slime/skills/slime/SKILL.md", "share/slime/runtime/slime-rt-record/slime_runtime_record.c"}
+            "share/slime/skills/slime/SKILL.md", "share/slime/runtime/slime-rt-record/slime_runtime_record.c",
+            "share/slime/runtime/slime-rt-c/slime_version.h", "share/slime/runtime/slime-rt-tasks/slime_tasks.c"}
+REQUIRED.update(f"share/slime/runtime/slime-rt-desktop/{name}" for name in (
+    "slime_desktop_v1.c", "slime_desktop_v1.h", "slime_cap_desktop.c", "slime_window_sdl.c",
+    "slime_a11y_v1.c", "slime_a11y_v1.h", "slime_menu_macos.m", "slime_menu_macos.h",
+    "fonts/DejaVuSans.ttf", "fonts/LICENSE.DejaVu",
+))
 
 
 def inspect(path, profile):
@@ -57,8 +63,11 @@ def inspect(path, profile):
                 else:
                     files[key] = hashlib.file_digest(src, "sha256").hexdigest()
         stream.seek(tar.offset)
-        padding = stream.read(10241)
-        if not 1024 <= len(padding) <= 10240 or any(padding) or stream.read(1):
+        # tarfile writes two end blocks, then fills the last record. If just
+        # one block is left in this record the second marker starts a new one.
+        markers = 2 * tarfile.BLOCKSIZE
+        padding = markers + (-(tar.offset + markers) % tarfile.RECORDSIZE)
+        if stream.read(padding + 1) != bytes(padding):
             raise ValueError("invalid tar end padding")
 
     for key in sorted(modes):

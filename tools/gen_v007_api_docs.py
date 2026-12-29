@@ -183,7 +183,7 @@ def render_builtins(builtins: list[dict[str, object]]) -> list[str]:
 def render_doc(data: dict[str, object]) -> str:
     contract = data["contract"]
     lines = [
-        "# Slime v0.0.7 API Reference",
+        "# Slime API Reference",
         "",
         "<!-- GENERATED FROM contracts/v007_ops.toml by tools/gen_v007_api_docs.py. Do not edit by hand. -->",
         "",
@@ -192,7 +192,7 @@ def render_doc(data: dict[str, object]) -> str:
         "> [`contracts/v007_ops.toml`](../contracts/v007_ops.toml). Run",
         "> `python3 -B tools/gen_v007_api_docs.py --check` to verify zero drift.",
         "",
-        "This catalog retains the v0.0.7 IDs and includes additions through 0.0.8. An `active`",
+        "This catalog retains the v0.0.7 IDs and shows when each operation was added. An `active`",
         "operation is available on the indicated backends. A `planned_v007` operation has a",
         "reserved contract. For file, TCP and SQLite access, see [runtime grants](spec/04-capabilities-and-worlds.md#runtime-grants)",
         "and the [executable contract test](../crates/slime-cli/tests/contracts_v007_sync.rs).",

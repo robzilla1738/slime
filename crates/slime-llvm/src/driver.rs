@@ -405,6 +405,9 @@ pub fn compile_native_with_units(
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_objc_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_cflags: Vec<String> = Vec::new();
+    if record_enabled || uses_cap_desktop {
+        cap_cflags.push(concat!("-DSLIME_COMPILER_VERSION=\"", env!("CARGO_PKG_VERSION"), "\"").to_owned());
+    }
     let mut cap_link_args: Vec<String> = Vec::new();
     let mut stage_c = |name: &str, content: &str| -> Result<PathBuf, CodegenError> {
         let p = tmp.join(name);

@@ -9,7 +9,8 @@ const json = path => JSON.parse(read(path));
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const prior = "055b99cd12067c7306999b0c153e669794203db79786b303aa920295bc69835c";
 const archived = "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362";
-const current = "f77305c8f5a8d3aa23d2a907923997bc25be92d2fee65eb9e3cd97ddad4742b0";
+const v008 = "f77305c8f5a8d3aa23d2a907923997bc25be92d2fee65eb9e3cd97ddad4742b0";
+const current = "d005998af0771aae41124e5a249a3264ec1c9f7c2a6e248bd2fa669a70e89246";
 const runtime = "runtime/slime-rt-web/slime_host.mjs";
 const lock = "packages/lens_core/slime.lock";
 const fixture = "bench/v03/w8/";
@@ -24,15 +25,19 @@ function pin(path, id) {
 
 const old = pin(fixture + "pins/" + prior + ".json", prior);
 const release = pin(fixture + "pins/" + archived + ".json", archived);
+const previous = pin(fixture + "pins/" + v008 + ".json", v008);
 const live = pin(fixture + "public-pin.json", current);
 for (const [path, expected] of Object.entries(live)) assert.equal(hash(read(path)), expected, path);
 assert.deepEqual(Object.keys(old), Object.keys(release));
-assert.deepEqual(Object.keys(release), Object.keys(live));
+assert.deepEqual(Object.keys(release), Object.keys(previous));
+assert.deepEqual(Object.keys(previous), Object.keys(live));
+assert.deepEqual(Object.keys(live).filter(path => previous[path] !== live[path]), [lock]);
 assert.deepEqual(Object.keys(live).filter(path => release[path] !== live[path]), [lock]);
 assert.deepEqual(Object.keys(live).filter(path => old[path] !== live[path]), [runtime, lock]);
-// Validate the exact legacy lock bytes against both archived inventories.
-// The current lock declares both targets, while the old locks declared one.
-const legacy = read(lock).toString().replace(
+// Reconstruct each archived lock from the exact changes to its toolchain and targets.
+const previousLock = read(lock).toString().replace('toolchain = "slime-0.0.10"', 'toolchain = "slime-0.0.8"');
+assert.equal(hash(previousLock), previous[lock]);
+const legacy = previousLock.replace(
   'toolchain = "slime-0.0.8"\ntargets = ["native", "web"]',
   'toolchain = "slime-0.0.6"\ntarget = "native"',
 );
