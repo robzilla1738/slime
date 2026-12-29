@@ -209,6 +209,37 @@
     "std/http.slime"
    ]
   },
+  "R15": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
+   "since": "2026-12-29T14:06:43Z",
+   "until": "2026-12-30T02:06:43Z",
+   "writes": [
+    ".github/workflows/offline-kits.yml",
+    "apps/dispatch/replay/reproduce.py",
+    "apps/life_of_jesus",
+    "crates/slime-cli/Cargo.toml",
+    "crates/slime-cli/src/commands.rs",
+    "crates/slime-cli/src/v05_cli/request.rs",
+    "crates/slime-cli/src/v05_cli/request/peers.rs",
+    "packages/stream_parser/slime.lock",
+    "runtime/slime-rt-io/slime_net_v1.c",
+    "runtime/slime-rt-record/slime_runtime_record.c",
+    "tools/dist/README.md",
+    "tools/dist/build-compiler.sh",
+    "tools/dist/check-examples.sh",
+    "tools/dist/check-kits.sh",
+    "tools/dist/macos-kit.toml",
+    "tools/dist/pack_archive.py",
+    "tools/dist/package-kit.sh",
+    "tools/dist/package_toolchain.sh",
+    "tools/dist/stage-compiler.sh",
+    "tools/dist/stage-runtime.sh",
+    "tools/dist/test_kit_runtime.py",
+    "tools/dist/test_replay_peers.py",
+    "tools/dist/test_stage_compiler.py"
+   ]
+  },
   "R18": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
