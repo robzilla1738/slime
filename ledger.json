@@ -230,8 +230,9 @@
    "agent": "r19_prep",
    "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
    "since": "2026-12-29T17:34:24Z",
-   "until": "2026-12-30T17:49:18Z",
+   "until": "2026-12-30T17:51:10Z",
    "writes": [
+    ".gitattributes",
     ".github/workflows/ci.yml",
     "HANDOFF.md",
     "crates/slime-cli/src/commands.rs",
