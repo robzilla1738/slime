@@ -3040,7 +3040,17 @@ impl<'a> MirLowerCtx<'a> {
                             self.bind_pattern_mir(bc, Place::local(ml), &ty, inner, span);
                         }
                     }
-                    HirPatternKind::Wildcard => {}
+                    HirPatternKind::Wildcard => {
+                        // An anonymous binding owns the initializer until scope
+                        // exit just like a named let. Reuse its result slot.
+                        if let Operand::Move(place) = init_op {
+                            let result = &mut bc.func.locals[place.local.index()];
+                            if place.projections.is_empty() && result.is_temporary && self.module.type_needs_drop(&result.ty) {
+                                result.name = "_".to_owned();
+                                result.is_temporary = false;
+                            }
+                        }
+                    }
                     // The checker already proved every plain let irrefutable.
                     _ => {
                         let tmp = bc.new_temp(init_ty.clone(), span);
