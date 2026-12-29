@@ -219,20 +219,25 @@ pub(crate) fn resolve_package_dir(input: &str) -> Option<PathBuf> {
 
 // Installed resources belong to the executable, never the caller's project.
 // Source builds use the checked-out resources next to the CLI manifest.
-fn resource_root() -> PathBuf {
+fn resource_root() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(prefix) = exe.parent().and_then(Path::parent) {
             let installed = prefix.join("share/slime");
             if installed.is_dir() {
-                return installed;
+                return Some(installed);
             }
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    // A packaged executable may outlive its installation. Never read the
+    // build host's checkout when its matching installed resources are gone.
+    if option_env!("SLIME_PACKAGED").is_some() {
+        return None;
+    }
+    Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 fn find_repo_runtime_dir() -> Option<PathBuf> {
-    let path = resource_root().join("runtime");
+    let path = resource_root()?.join("runtime");
     path.join("slime-rt-native/slime_native_host.c").is_file().then_some(path)
 }
 
@@ -704,7 +709,7 @@ fn rename_llvm_main(llvm_ir: &str) -> String {
 }
 
 fn find_repo_bundler() -> Option<PathBuf> {
-    let path = resource_root().join("tools/bundle_web.mjs");
+    let path = resource_root()?.join("tools/bundle_web.mjs");
     path.is_file().then_some(path)
 }
 
@@ -718,7 +723,7 @@ pub fn cmd_new(name: &str, scaffold: Scaffold) -> Result<i32, String> {
         return Err(format!("directory `{name}` already exists"));
     }
     let Scaffold::Project(template) = scaffold else {
-        let root = resource_root();
+        let root = resource_root().ok_or("missing Dispatch resources, reinstall the matching SDK")?;
         let files = include_str!("../../../apps/dispatch/example.files");
         let sources = files.lines().map(|rel| {
             let content = fs::read(root.join(rel))

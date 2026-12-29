@@ -150,16 +150,24 @@ def section(text, title):
     return lines
 
 
-def check_rules(repo, ref, top):
+def home(top):
+    """Where the plan lives in a checkout. The tool may run from another copy."""
+    return ROOT.relative_to(top).as_posix() if ROOT.is_relative_to(top) else "docs/v0.1.0"
+
+
+def check_rules(repo, ref, top, commit=None):
     """The scorecard and the rules against nerfs may grow. No line of them may go or change."""
-    here = ROOT.relative_to(top).as_posix()
+    here = home(top)
     watched = ((f"{here}/SCORECARD.md", None), (f"{here}/ROADMAP.md", ["The rules nobody may break"]), ("AGENTS.md", ["No nerfs", "Never"]))
     lost = []
     for path, titles in watched:
         found = git(repo, "show", f"{ref}:{path}", ok=False)
         if found.returncode:
             continue
-        mine = (top / path).read_text(encoding="utf-8") if (top / path).is_file() else ""
+        if commit:
+            mine = git(repo, "show", f"{commit}:{path}", ok=False).stdout
+        else:
+            mine = (top / path).read_text(encoding="utf-8") if (top / path).is_file() else ""
         pairs = [(found.stdout.splitlines(), mine.splitlines())] if titles is None else [(section(found.stdout, t), section(mine, t)) for t in titles]
         for old, new in pairs:
             lost += [f'{path}: "{line[:90]}"' for line in old if line.strip() and line not in set(new)]
@@ -304,7 +312,7 @@ def pick(jobs, state, batch=False, limit=None):
 
 
 def git(repo, *args, data=None, ok=True):
-    run = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True, text=True)
+    run = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=off", *args], input=data, capture_output=True, text=True)
     if ok and run.returncode:
         raise ValueError(f'git {args[0]} failed: {run.stderr.strip()[-400:]}')
     return run
@@ -321,7 +329,7 @@ class Ledger:
     def load(self):
         """Read the newest ledger through a private ref, so parallel agents never share one."""
         ref = f"refs/swarm/{uuid.uuid4().hex}"
-        got = git(self.repo, "fetch", "-q", "--no-tags", self.remote, f"+refs/heads/{LEDGER}:{ref}", ok=False)
+        got = git(self.repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", self.remote, f"+refs/heads/{LEDGER}:{ref}", ok=False)
         if got.returncode:
             if "couldn't find remote ref" in got.stderr:
                 return None, None
@@ -385,9 +393,18 @@ def init(ledger, args):
         require(LEDGER in ledger.heads(), f"could not create the ledger: {sent.stderr.strip()[-400:]}")
 
 
+def newest(ledger, branch):
+    """The newest commit of a branch. Never touches a shared ref, so agents in one clone don't collide."""
+    ref = f"refs/swarm/{uuid.uuid4().hex}"
+    git(ledger.repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", ledger.remote, f"+refs/heads/{branch}:{ref}")
+    try:
+        return git(ledger.repo, "rev-parse", ref).stdout.strip()
+    finally:
+        git(ledger.repo, "update-ref", "-d", ref, ok=False)
+
+
 def merged(ledger, commit, branch):
-    git(ledger.repo, "fetch", "-q", "--no-tags", ledger.remote, f"refs/heads/{branch}")
-    head = ledger.heads()[branch]
+    head = newest(ledger, branch)
     known = git(ledger.repo, "cat-file", "-e", f"{commit}^{{commit}}", ok=False)
     return not known.returncode and not git(ledger.repo, "merge-base", "--is-ancestor", commit, head, ok=False).returncode
 
@@ -418,8 +435,7 @@ def check_work(ledger, jobs, name, record, commit, evidence, where):
     branch = record.get("branch") if isinstance(record, dict) else None
     pushed = ledger.heads().get(branch or work_branch(jobs[name]))
     require(pushed == commit, f"push {commit[:12]} to {branch or work_branch(jobs[name])} first")
-    git(repo, "fetch", "-q", "--no-tags", ledger.remote, f"refs/heads/{where}")
-    base = git(repo, "rev-parse", "FETCH_HEAD").stdout.strip()
+    base = newest(ledger, where)
     require(git(repo, "merge-base", "--is-ancestor", commit, base, ok=False).returncode, f"{commit[:12]} has nothing new. It is already in {where}")
     clean_evidence(repo, name, commit, evidence)
     kinds = [line.split("\t") for line in git(repo, "diff", "--no-renames", "--name-status", f"{base}...{commit}").stdout.splitlines()]
@@ -429,13 +445,62 @@ def check_work(ledger, jobs, name, record, commit, evidence, where):
         added, removed = (int(n) if n.isdigit() else 10**9 for n in counts.get(path, ("-", "-")))
         if not allowed(path, status[0], added, removed, own, name):
             outside.append(path)
+    check_unweakened(repo, git(repo, "merge-base", base, commit).stdout.strip(), commit)
     require(not outside, f"{name} doesn't hold {', '.join(outside[:8])}. Add them with: swarm.py renew {name} --agent YOU --writes PATHS")
+
+
+def check_unweakened(repo, old, new):
+    """The same comparison as verify --against, on the submitted commit itself."""
+    top = Path(git(repo, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    where = f"{home(top)}/plan.json"
+    before, after = (git(repo, "show", f"{ref}:{where}", ok=False) for ref in (old, new))
+    if before.returncode:
+        return
+    require(not after.returncode, "the plan is gone from this commit")
+    if after.stdout != before.stdout:
+        check_kept(parse(after.stdout), parse(before.stdout))
+    else:
+        briefs = git(repo, "diff", "--no-renames", "--name-only", "--diff-filter=MD", old, new, "--", f"{home(top)}/work").stdout.split()
+        require(not briefs, f"a brief was changed without the plan: {', '.join(briefs[:4])}")
+    check_rules(repo, old, top, new)
+
+
+def check_merge(repo, name, work, commit):
+    """The merge brings in the submitted commit. The reviewer may add new tests and nothing else."""
+    line = git(repo, "rev-list", "--first-parent", commit).stdout.split()
+    entry = commit
+    for each in line:  # the oldest commit on the base branch that already holds the work
+        if git(repo, "merge-base", "--is-ancestor", work, each, ok=False).returncode:
+            break
+        entry = each
+    conflicts = set()
+    if work in line:
+        expected = work  # fast forward
+    else:
+        run = git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", f"{entry}^1", work, ok=False)
+        require(run.returncode in (0, 1), "accept needs Git 2.38 or newer")
+        expected, *names = run.stdout.split("\n")
+        conflicts = set(filter(None, names))
+    extra = []
+    for row in git(repo, "diff", "--no-renames", "--numstat", expected, commit).stdout.splitlines():
+        added, removed, path = row.split("\t")
+        kind = "M" if not git(repo, "cat-file", "-e", f"{expected}:{path}", ok=False).returncode else "A"
+        shared = path.split("/")[-1] in REGISTERS | {"Cargo.lock"}
+        if (path in conflicts and shared) or path.startswith(f"{EVIDENCE}/{name}/"):
+            continue
+        if not allowed(path, kind, *(int(n) if n.isdigit() else 10**9 for n in (added, removed)), set(), name):
+            extra.append(path)
+    require(not extra, f"the merge changes more than the submitted work: {', '.join(extra[:8])}. "
+                       "Name the merge commit itself. A reviewer may add new test files and nothing else. For a conflict or a fix, return the order")
 
 
 def clean_evidence(repo, name, commit, evidence):
     path = clean(evidence)
     require(path.startswith(f"{EVIDENCE}/{name}/"), f"evidence for {name} belongs in {EVIDENCE}/{name}/")
-    require(not git(repo, "cat-file", "-e", f"{commit}:{path}", ok=False).returncode, f"{path} is not in {commit[:12]}")
+    text = git(repo, "show", f"{commit}:{path}", ok=False)
+    require(not text.returncode, f"{path} is not in {commit[:12]}")
+    require(len(text.stdout) >= 400 and "```" in text.stdout,
+            f"{path} proves nothing yet. Give the commit, machine, exact commands in a code block and the results before and after")
 
 
 def describe(jobs, name, done):
@@ -459,7 +524,8 @@ def act(args, plan, jobs, ledger):
         if args.action == "claim":
             require(args.agent, "--agent is required")
             if name == "next":
-                ids = pick(jobs, state, limit=1)
+                mine = [n for n, rec in state["active"].items() if isinstance(rec, dict) and rec["agent"] == args.agent]
+                ids = mine or pick(jobs, state, limit=1)  # one order at a time: finish what you hold first
                 require(ids, "nothing can start right now. See: swarm.py status")
                 name = ids[0]
             require(name in jobs, f"unknown work order {name}")
@@ -473,8 +539,10 @@ def act(args, plan, jobs, ledger):
             state["active"].pop(name, None)
             record = {"agent": args.agent, "since": stamp(now()), "until": stamp(now() + timedelta(hours=args.hours)),
                       "branch": work_branch(jobs[name])}
+            if isinstance(old, dict) and old.get("writes"):  # its branch may already touch these
+                record["writes"] = old["writes"]
             if args.writes:
-                record["writes"] = sorted({clean(p) for p in args.writes.split(",") if p.strip()})
+                record["writes"] = sorted(set(record.get("writes", [])) | {clean(p) for p in args.writes.split(",") if p.strip()})
             _, _, held = check_state(state, jobs)
             why = overlap(jobs[name], paths(jobs[name], record), held)
             require(not why, f"{name} can't start yet: {why}")
@@ -519,6 +587,7 @@ def act(args, plan, jobs, ledger):
             require(not git(ledger.repo, "merge-base", "--is-ancestor", record["commit"], commit, ok=False).returncode,
                     f'{commit[:12]} does not contain the submitted {record["commit"][:12]}. Merge that one, without squashing')
             clean_evidence(ledger.repo, name, commit, args.evidence)
+            check_merge(ledger.repo, name, record["commit"], commit)
             entry = {"author": record["agent"], "reviewer": args.reviewer, "commit": commit,
                      "evidence": args.evidence, "at": stamp(now())}
             final = name == plan["decision"]
@@ -660,12 +729,14 @@ def main():
     state, done, _ = check_state(state, jobs)
     if args.action == "show":
         require(args.id in jobs, "unknown work order")
-        print(describe(jobs, args.id, done) + "\n")
+        print(describe(jobs, args.id, done))
+        table = next((t for t in TABLES if args.id in state[t]), None)
+        print(f"  state        {table or 'not started'}\n")
         print((ROOT / "work" / (args.id + ".md")).read_text(encoding="utf-8"))
     elif args.action == "verify":
         print(f'Valid plan with {len(jobs)} work orders, {len(plan["gates"])} gates and {len(plan["inherited"])} inherited tickets.')
         print(f'{sum(len(rows) for rows in plan["coverage"].values())} source items traced, none left over.')
-        print(f'{len(state["accepted"])} accepted, {len(state["active"])} active in {where}. Review evidence separately.')
+        print(f'{len(state["accepted"])} accepted, {len(state["review"])} in review, {len(state["active"])} active in {where}. Review evidence separately.')
     elif args.action == "status":
         print(f"Ledger: {where}")
         status(plan, jobs, state)
@@ -684,6 +755,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except BrokenPipeError:  # the reader stopped early, as in: swarm.py status | head
+        sys.stdout = None
     except (KeyError, ValueError, TypeError, OSError) as exc:
         print(f"Cannot continue: {exc}", file=sys.stderr)
         sys.exit(2)

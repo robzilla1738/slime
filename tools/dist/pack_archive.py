@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("kind", choices=("sdk", "toolchain"))
+parser.add_argument("kind", choices=("sdk", "toolchain", "symbols"))
 parser.add_argument("root", type=pathlib.Path)
 parser.add_argument("epoch", type=int)
 parser.add_argument("archive_path", type=pathlib.Path)
@@ -16,7 +16,7 @@ parser.add_argument("encoder", nargs="?", default="")
 args = parser.parse_args()
 root, epoch, archive_path = args.root, args.epoch, args.archive_path
 prefix = root.name
-manifest = root / ("files.sha256" if args.kind == "sdk" else "SHA256SUMS")
+manifest = root / {"sdk": "files.sha256", "toolchain": "SHA256SUMS", "symbols": "symbols.sha256"}[args.kind]
 files = []
 for p in sorted(root.rglob("*")):
     if p.is_symlink() or not (p.is_dir() or p.is_file()):
