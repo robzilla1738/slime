@@ -70,6 +70,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
    "reviewer": "mint"
   },
+  "H05": {
+   "at": "2026-12-29T13:24:10Z",
+   "author": "larch",
+   "commit": "d077135ac859cba623696bdef78fdea3ab018a65",
+   "evidence": "docs/v0.1.0/evidence/orders/H05/README.md",
+   "reviewer": "alder"
+  },
   "H06": {
    "at": "2026-12-29T07:07:23Z",
    "author": "holly",
@@ -352,14 +359,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "H05": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H05-freeze-slime-s-own-final-exam",
-   "commit": "dd09402a1d3d2e251cd016e320e4dbf837093db9",
-   "evidence": "docs/v0.1.0/evidence/orders/H05/README.md",
-   "since": "2026-12-29T12:39:03Z",
-   "submitted": "2026-12-29T13:21:10Z"
-  }
- }
+ "review": {}
 }
