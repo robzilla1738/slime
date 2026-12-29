@@ -36,6 +36,18 @@ fresh-vs-fresh regression in `crates/slime-db/tests/r19_review_helper_order.rs`
 passed. The 54-file/54-edit attack and full 1,169-file/1,000-edit initial
 corpus passed on the repaired branch, including `21_kv_store`.
 
+A Mac full-suite diagnostic on `bb127579` exposed one R19-authored fixture
+mistake: a Rust `#[cfg(unix)]` line had been inserted into a raw Slime program
+in `ticket23_c_interop.rs`. `83b218e2` removes that line while retaining the
+Rust-side Windows cfg guards. The focused C interop suite then passed 5/5,
+including the expected E0405 negative case. The same loaded run exposed a
+Chrome test that accepted the `CHROME_OK:` script literal even when the
+rendered result was `PENDING`, `CHROME_FAIL` or `CHROME_ERR`. `12a732c4`
+gives Chrome a private profile and checks the rendered `<pre id="out">` while
+retaining its exit-status assertion. An independent DOM mutation established
+the old false pass; the changed test compiled locally. The final full-suite
+run, rather than that diagnostic, determines its candidate verdict.
+
 ```sh
 node --test tools/tests/r19*.test.mjs
 node --test tools/tests/*.test.mjs
@@ -43,6 +55,8 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 SLIME_ENFORCE_TIMING=0 R13_ATTACK_FILES=54 R13_ATTACK_EDITS=54 cargo test --locked --offline -p slime-db --test r13_repo_attack -- --nocapture
 SLIME_ENFORCE_TIMING=0 R13_ATTACK_FILES=1169 R13_ATTACK_EDITS=1000 cargo test --locked --offline -p slime-db --test r13_repo_attack -- --nocapture
 cargo test --locked --offline -p slime-db --test r19_review_helper_order
+cargo test --locked --offline -p slime-cli --test ticket23_c_interop -- --nocapture
+cargo test --locked --offline -p slime-cli --test cartridges_e2e --no-run
 actionlint -shellcheck= .github/workflows/ci.yml
 ```
 
@@ -90,6 +104,34 @@ for the 24 named Rust tests. R02's reconstructed corpus and the full R19
 workspace runs are separate evidence. The original 1,167 ownership corpus
 and 16 everyday programs remain an external R02 inventory check; the current
 R13 attack does not assert that those originals were supplied.
+
+## Pre-merge diagnostic status
+
+These probes are **not** the nine-run qualification. PR CI on `af4b3565`
+reached 236 Windows workspace passes and 19 failures, then a channel liveness
+test ran without completion for more than 20 minutes. The run was cancelled
+after its partial log was preserved. The failures exposed C11 atomics hidden
+from Windows compilation, Unix `-fPIC` passed to MSVC, path serialization and
+repository source-guard assumptions, and missing native Windows SDL support.
+The atomic header and platform flag repairs are in this R19 branch; the
+channel liveness and remaining test portability repairs are tracked as
+separate R19 work. A cancelled probe cannot qualify or excuse a case.
+
+At the recorded snapshot, the Mac full diagnostic on `bb127579` passed the
+unfiltered 100,000-edit R13 attack and 1,094 other cases. It exposed the raw
+fixture marker repaired at `83b218e2`, a Chrome teardown error under load,
+and a watcher test whose second rename was stalled past its 75 ms stimulus
+window by host I/O. Quiet isolated replays of the Chrome and watcher cases
+passed; the full-suite candidate verdict remains unproven. The strict R18
+performance probe on the same pre-merge SHA had a green ten-pair same-host
+verdict but still missed the inherited frozen Dispatch and Shop check latency
+caps (22.22 vs 15.34 ms and 34.27 vs 21.01 ms, respectively).
+
+```sh
+gh run view 52579502322 --repo robzilla1738/slime --json headSha,conclusion,jobs
+gh api --allow-escape-sequences repos/robzilla1738/slime/actions/jobs/162692405489/logs > target/r19-windows-af4-partial.log
+gh run view 52579707313 --repo robzilla1738/slime --json headSha,conclusion,jobs
+```
 
 ## Same-commit qualification
 

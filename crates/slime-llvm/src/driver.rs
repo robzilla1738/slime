@@ -1637,14 +1637,20 @@ pub fn link_c_entries_for_cpu(
         if let Some(flag) = &cpu_flag {
             bc_cmd.arg(flag);
         }
-        run(bc_cmd.args(["-x", "ir", "-fPIC", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
+        if !is_windows_triple(triple) {
+            bc_cmd.arg("-fPIC");
+        }
+        run(bc_cmd.args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
         let mut c_cmd = Command::new("clang");
         c_cmd.current_dir(&tmp);
         if let Some(flag) = &cpu_flag {
             c_cmd.arg(flag);
         }
+        if !is_windows_triple(triple) {
+            c_cmd.arg("-fPIC");
+        }
         let linked = run(c_cmd.args([
-            "-std=c11", "-fPIC", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
+            "-std=c11", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
             "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-",
         ]))?;
         String::from_utf8(linked).map_err(|e| CodegenError::new(format!("invalid LLVM output: {e}")))

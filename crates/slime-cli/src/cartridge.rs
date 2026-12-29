@@ -190,7 +190,7 @@ pub(crate) fn link_c_entries_for_target(
         if let Some(sdk) = sysroot {
             bc_cmd.args(["-isysroot", sdk]);
         }
-        if pic {
+        if pic && !slime_llvm::driver::is_windows_triple(&eff_triple) {
             bc_cmd.arg("-fPIC");
         }
         bc_cmd
@@ -211,7 +211,7 @@ pub(crate) fn link_c_entries_for_target(
         if let Some(sdk) = sysroot {
             c_cmd.args(["-isysroot", sdk]);
         }
-        if pic {
+        if pic && !slime_llvm::driver::is_windows_triple(&eff_triple) {
             c_cmd.arg("-fPIC");
         }
         c_cmd.args([
@@ -880,8 +880,11 @@ pub(crate) fn build_clap_cartridge(
         if let Some(flag) = target_cpu.clang_flag(&opts.native_triple) {
             dsp_cc.arg(flag);
         }
+        if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            dsp_cc.arg("-fPIC");
+        }
         let compile_dsp = dsp_cc
-            .args([opt.as_flag(), "-fPIC", "-c", "-x", "ir"])
+            .args([opt.as_flag(), "-c", "-x", "ir"])
             .arg(&ll)
             .arg("-o")
             .arg(&dsp_obj)
@@ -895,11 +898,14 @@ pub(crate) fn build_clap_cartridge(
         }
 
         let shim_obj = tmp.join("slime_clap_shim.o");
-        let compile_shim = ProcessCommand::new("clang")
+        let mut shim_cc = ProcessCommand::new("clang");
+        if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            shim_cc.arg("-fPIC");
+        }
+        let compile_shim = shim_cc
             .args([
                 "-std=c11",
                 opt.as_flag(),
-                "-fPIC",
                 "-fvisibility=hidden",
                 "-Wall",
                 "-Wextra",
@@ -923,7 +929,12 @@ pub(crate) fn build_clap_cartridge(
             ));
         }
 
-        let cr_objs = slime_llvm::compile_cr_math_objects(&tmp, &lib_ir, None, &["-fPIC"])
+        let pic_flags: &[&str] = if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            &[]
+        } else {
+            &["-fPIC"]
+        };
+        let cr_objs = slime_llvm::compile_cr_math_objects(&tmp, &lib_ir, None, pic_flags)
             .map_err(|e| e.to_string())?;
         let clap_bundle = out_dir.join(format!("{stem}.clap"));
         let primary_bin = if cfg!(target_os = "macos") {
@@ -980,6 +991,28 @@ pub(crate) fn build_clap_cartridge(
                 .map_err(|e| format!("failed to write PkgInfo: {e}"))?;
             artifacts.push(clap_bundle.display().to_string());
             bin
+        } else if cfg!(target_os = "windows") {
+            let mut link_cmd = ProcessCommand::new("clang");
+            link_cmd
+                .args(["-shared", "-Wl,/OPT:REF", "-Wl,/EXPORT:clap_entry"])
+                .arg(&dsp_obj)
+                .arg(&shim_obj);
+            for cr in &cr_objs {
+                link_cmd.arg(cr);
+            }
+            let link = link_cmd
+                .arg("-o")
+                .arg(&clap_bundle)
+                .output()
+                .map_err(|e| format!("failed to link Windows CLAP plugin: {e}"))?;
+            if !link.status.success() {
+                return Err(format!(
+                    "Windows CLAP link failed:\n{}",
+                    String::from_utf8_lossy(&link.stderr)
+                ));
+            }
+            artifacts.push(clap_bundle.display().to_string());
+            clap_bundle
         } else {
             let map_path = tmp.join("clap.map");
             fs::write(&map_path, "{ global: clap_entry; local: *; };\n")

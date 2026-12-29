@@ -1150,7 +1150,9 @@ fn analyze_llvm_in_dir(
         if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
             opt_cmd.arg(flag);
         }
-        opt_cmd.arg("-fPIC");
+        if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            opt_cmd.arg("-fPIC");
+        }
     }
     let opt_out = opt_cmd
         .args([
@@ -1446,8 +1448,11 @@ fn inspect_native_artifact(
     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
         cc.arg(flag);
     }
+    if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+        cc.arg("-fPIC");
+    }
     let out = cc
-        .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
+        .args([opts.opt_level.as_flag(), "-c", "-x", "ir"])
         .arg(ll_path)
         .arg("-o")
         .arg(&obj_path)

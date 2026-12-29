@@ -3056,8 +3056,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                         clang_cmd.arg(flag);
                     }
+                    if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                        clang_cmd.arg("-fPIC");
+                    }
                     let clang_result = clang_cmd
-                        .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
+                        .args([opts.opt_level.as_flag(), "-c", "-x", "ir"])
                         .arg(&ll)
                         .arg("-o")
                         .arg(&obj_out)
@@ -3081,7 +3084,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     }
                     let cr_dir = out_dir.join(".slime_cr_tmp");
                     let _ = fs::create_dir_all(&cr_dir);
-                    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, &["-fPIC"])
+                    let pic_flags: &[&str] = if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                        &[]
+                    } else {
+                        &["-fPIC"]
+                    };
+                    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, pic_flags)
                         .map_err(|e| {
                             let _ = fs::remove_dir_all(&cr_dir);
                             e.to_string()
@@ -3159,7 +3167,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             let ll = out_dir.join(format!("{stem}.ll"));
             fs::write(&ll, &lib_ir)
                 .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
-            let bin_out = out_dir.join(&stem);
+            let bin_out = out_dir.join(if cfg!(target_os = "windows") {
+                format!("{stem}.exe")
+            } else {
+                stem.clone()
+            });
 
             let mut cmd = ProcessCommand::new("clang");
             if req.debug { cmd.arg("-g"); }
@@ -3203,62 +3215,84 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     .arg(rt_dir.join("slime-rt-desktop/slime_menu_macos.m"))
                     .args(["-x", "none"]);
             }
-            let mut pc = ProcessCommand::new("pkg-config");
-            let mut pc_ttf = ProcessCommand::new("pkg-config");
-            if std::env::var_os("PKG_CONFIG_PATH").is_none() {
-                let extra = if cfg!(target_os = "macos") {
-                    let parts = [
-                        "/opt/homebrew/lib/pkgconfig",
-                        "/opt/homebrew/opt/sdl3/lib/pkgconfig",
-                        "/opt/homebrew/opt/sdl3_ttf/lib/pkgconfig",
-                    ];
-                    let found: Vec<&str> = parts
-                        .into_iter()
-                        .filter(|p| Path::new(p).is_dir())
-                        .collect();
-                    if found.is_empty() { None } else { Some(found.join(":")) }
-                } else if Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir() {
-                    Some("/opt/slime-desktop/prefix/lib/pkgconfig".to_owned())
-                } else {
-                    None
+            let mut windows_sdl_bundle = None;
+            if cfg!(target_os = "windows") {
+                let root = std::env::var_os("SLIME_WINDOWS_SDL3_DIR")
+                    .map(PathBuf::from)
+                    .ok_or("native --window build requires SLIME_WINDOWS_SDL3_DIR pointing to the SDL3 MSVC development kit")?;
+                let include = root.join("include/SDL3/SDL.h");
+                let library = root.join("lib/x64/SDL3.lib");
+                let dll = root.join("lib/x64/SDL3.dll");
+                let license = root.join("LICENSE.txt");
+                for required in [&include, &library, &dll, &license] {
+                    if !required.is_file() {
+                        return Err(format!(
+                            "SDL3 MSVC development kit is missing {}",
+                            required.display()
+                        ).into());
+                    }
+                }
+                cmd.arg("-DSLIME_HAS_SDL3")
+                    .arg(format!("-I{}", root.join("include").display()))
+                    .args(["-x", "none"])
+                    .arg(&library);
+                windows_sdl_bundle = Some((dll, license));
+            } else {
+                let mut pc = ProcessCommand::new("pkg-config");
+                let mut pc_ttf = ProcessCommand::new("pkg-config");
+                if std::env::var_os("PKG_CONFIG_PATH").is_none() {
+                    let extra = if cfg!(target_os = "macos") {
+                        let parts = [
+                            "/opt/homebrew/lib/pkgconfig",
+                            "/opt/homebrew/opt/sdl3/lib/pkgconfig",
+                            "/opt/homebrew/opt/sdl3_ttf/lib/pkgconfig",
+                        ];
+                        let found: Vec<&str> = parts
+                            .into_iter()
+                            .filter(|p| Path::new(p).is_dir())
+                            .collect();
+                        if found.is_empty() { None } else { Some(found.join(":")) }
+                    } else if Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir() {
+                        Some("/opt/slime-desktop/prefix/lib/pkgconfig".to_owned())
+                    } else {
+                        None
+                    };
+                    if let Some(p) = extra {
+                        pc.env("PKG_CONFIG_PATH", &p);
+                        pc_ttf.env("PKG_CONFIG_PATH", &p);
+                    }
+                }
+                let (pc_out, has_ttf) = match pc_ttf.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output() {
+                    Ok(o) if o.status.success() => (Ok(o), true),
+                    _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
                 };
-                if let Some(p) = extra {
-                    pc.env("PKG_CONFIG_PATH", &p);
-                    pc_ttf.env("PKG_CONFIG_PATH", &p);
-                }
-            }
-            let (pc_out, has_ttf) = match pc_ttf.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output() {
-                Ok(o) if o.status.success() => (Ok(o), true),
-                _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
-            };
-            match pc_out {
-                Ok(o) if o.status.success() => {
-                    cmd.arg("-DSLIME_HAS_SDL3");
-                    if has_ttf {
-                        cmd.arg("-DSLIME_HAS_SDL3_TTF");
-                    }
-                    let pc_stdout = String::from_utf8_lossy(&o.stdout);
-                    for tok in pc_stdout.split_whitespace() {
-                        cmd.arg(tok);
-                    }
-                    if cfg!(target_os = "macos") {
-                        if Path::new("/opt/homebrew/lib").is_dir()
-                            && !pc_stdout.contains("/opt/homebrew/lib")
-                        {
-                            cmd.arg("-Wl,-rpath,/opt/homebrew/lib");
+                match pc_out {
+                    Ok(o) if o.status.success() => {
+                        cmd.arg("-DSLIME_HAS_SDL3");
+                        if has_ttf {
+                            cmd.arg("-DSLIME_HAS_SDL3_TTF");
                         }
-                    } else if Path::new("/opt/slime-desktop/prefix/lib").is_dir()
-                        && !pc_stdout.contains("/opt/slime-desktop/prefix/lib")
-                    {
-                        cmd.arg("-Wl,-rpath,/opt/slime-desktop/prefix/lib");
+                        let pc_stdout = String::from_utf8_lossy(&o.stdout);
+                        let mut rpaths = Vec::new();
+                        for tok in pc_stdout.split_whitespace() {
+                            cmd.arg(tok);
+                            if let Some(dir) = tok.strip_prefix("-L") {
+                                if Path::new(dir).is_absolute() && !rpaths.contains(&dir) {
+                                    rpaths.push(dir);
+                                }
+                            }
+                        }
+                        for dir in rpaths {
+                            cmd.arg(format!("-Wl,-rpath,{dir}"));
+                        }
                     }
-                }
-                _ => {
-                    return Err(
-                        "native --window build requires SDL3 (install libsdl3-dev / brew install sdl3 or set PKG_CONFIG_PATH)"
-                            .to_owned()
-                            .into(),
-                    );
+                    _ => {
+                        return Err(
+                            "native --window build requires SDL3 (install libsdl3-dev / brew install sdl3 or set PKG_CONFIG_PATH)"
+                                .to_owned()
+                                .into(),
+                        );
+                    }
                 }
             }
             let ak_candidates: Vec<(std::path::PathBuf, std::path::PathBuf)> = {
@@ -3304,6 +3338,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     "-lm", "-pthread",
                     "-Wl,-dead_strip",
                 ]);
+            } else if cfg!(target_os = "windows") {
+                cmd.arg("-Wl,/OPT:REF");
             } else {
                 cmd.args(["-lm", "-pthread", "-Wl,--gc-sections"]);
             }
@@ -3321,6 +3357,18 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             if req.release && !req.debug && !req.record && !req.no_strip {
                 slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
                     .map_err(|e| e.to_string())?;
+            }
+            if let Some((dll, license)) = windows_sdl_bundle {
+                let bundled_dll = out_dir.join("SDL3.dll");
+                let bundled_license = out_dir.join("SDL3.dll.LICENSE");
+                fs::copy(&dll, &bundled_dll).map_err(|e| format!(
+                    "failed to bundle {}: {e}", dll.display()
+                ))?;
+                fs::copy(&license, &bundled_license).map_err(|e| format!(
+                    "failed to bundle {}: {e}", license.display()
+                ))?;
+                artifacts.push(bundled_dll.display().to_string());
+                artifacts.push(bundled_license.display().to_string());
             }
             if !req.emit_llvm {
                 let _ = fs::remove_file(&ll);
