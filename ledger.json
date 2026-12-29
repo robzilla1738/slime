@@ -168,8 +168,9 @@
    "agent": "alder",
    "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
    "since": "2026-12-29T12:46:12Z",
-   "until": "2026-12-30T00:46:12Z",
+   "until": "2026-12-30T00:47:10Z",
    "writes": [
+    "crates/slime-lower/src/slices.rs",
     "crates/slime-lower/src/text.rs",
     "crates/slime-lower/tests/r05_temporary_text.rs"
    ]
