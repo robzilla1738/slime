@@ -1064,12 +1064,21 @@ fn emit_module_inner(
     }
     trap_msgs.emit_ir(&mut out);
     let feat_attr = resolved_cpu.llvm_features_attr();
+    let uwtable = if options.target == Target::Native && triple.contains("windows") {
+        " uwtable(sync)"
+    } else {
+        ""
+    };
     if feat_attr.is_empty() {
-        let _ = writeln!(out, "attributes #0 = {{ \"target-cpu\"=\"{}\" }}", resolved_cpu.cpu);
+        let _ = writeln!(
+            out,
+            "attributes #0 = {{ \"target-cpu\"=\"{}\"{uwtable} }}",
+            resolved_cpu.cpu
+        );
     } else {
         let _ = writeln!(
             out,
-            "attributes #0 = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{feat_attr}\" }}",
+            "attributes #0 = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{feat_attr}\"{uwtable} }}",
             resolved_cpu.cpu
         );
     }
