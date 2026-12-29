@@ -242,6 +242,50 @@ for name in hello dispatch shop order_service checksum_loop unique_filter sort_v
 done
 ```
 
+### Workspace gate
+
+`CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=2 nice -n 12 bash tools/ci.sh`
+started at `f140709c` on integration `93de8585`. **18 stages passed and
+4 failed**. The full log has SHA-256
+`7c435bea4dda42e3b6018f8c210fb7e13e31be4c0bfae83afec27abc484c352e`.
+This was a shared-host diagnostic run. Its workspace binaries were built
+before the example corrections above. The dedicated reruns rebuilt affected
+targets while the other suites continued. The gate itself remains red.
+
+- Workspace tests reported 1,425 passed, 9 failed and 10 ignored. The two
+  R11 failures were the built-in table and the embedded string test, both
+  fixed and rerun above. During contention the context CLI exceeded 150ms
+  on two different commands. A standalone
+  `RUST_TEST_THREADS=1 cargo test --locked -p slime-cli --test ticket13_context_builtins`
+  at `4520bb40` passed 2/2 with the original limit in 9.10s, log SHA-256
+  `7c1264b86ac6b8d55d62f47371ec94213781cf4b41ac7bdd79ebcd93e1e00951`.
+  The other six failures were R06's standard-module import fixture, the
+  specialization fixture's locked JSON dependency, two database tests
+  (relocation and completion), LSP relocation and T06's repository fixture.
+- Workspace Clippy stopped at existing lints in
+  `slime-mir/src/move_states.rs:51` and `ownership.rs:592,1021`.
+- The streaming JSON gate and specialization fixture failed the same
+  locked package hash comparison. The `93de8585` CLI also reported E0221
+  with `build packages/stream_parser --lib --target web --release --out target/r11-checks/parser-base --locked --json`.
+  For T06, building the unmodified `REPO_SRC` string from
+  `crates/slime-lower/tests/t06_repo_bench.rs` as a native release library
+  with `--json` gave byte-identical E_ALIAS_CONFLICT at offset 8109 with
+  both CLIs (SHA-256 `bfa04b134cd36640c58b910974da4959c61070616836ed052e78e97e350e2af8`).
+- The native X11 stage required `xvfb-run`, absent on this host.
+
+Integration `7c1b20db` was merged at `efa4ea9c` after that gate finished.
+The merged tree passed 15/15 checks (four print parity, seven R11 and four
+standard library) with log SHA-256
+`b9b74fa5a682b327094e8047f886523d9955d614f4c15c9dce28eeb70e0676f0`.
+The merged full gate, quiet performance qualification and other platforms
+remain separate checks. The large campaigns above retain their original
+build identities.
+
+```sh
+RUST_TEST_THREADS=2 cargo test --locked -p slime-stdlib -p slime-lower \
+  --test stdlib_check --test r11_number_display --test print_parity --no-fail-fast
+```
+
 ## Original submission at `d356fea0`
 
 **Implementation commit:** `4c91138c66f8af2e1a11ac535c2bd4ef30b56620` on `v0.1.0/work/R11-make-number-display-portable` (base `be386d0b`, `v0.1.0/integration`). This evidence file is added in the following commit on the same branch.
