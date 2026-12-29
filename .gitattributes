@@ -1,0 +1,2 @@
+*.slime text eol=lf
+std/** text eol=lf

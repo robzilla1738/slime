@@ -772,8 +772,9 @@ pub fn asset_len() -> i32 {
         r#"pub fn f() { let _b = embed("") }"#,
         r#"pub fn f(p: str) { let _b = embed(p) }"#,
     ];
-    #[cfg(unix)]
-    bad_paths.push(r#"pub fn f() { let _b = embed("assets/link.txt") }"#);
+    if cfg!(unix) {
+        bad_paths.push(r#"pub fn f() { let _b = embed("assets/link.txt") }"#);
+    }
     for src in bad_paths {
         let codes = diag_codes(&check_diags(src, Edition::V05, Some(root.clone()), false));
         assert!(codes.iter().any(|c| c == "E0333"), "expected E0333 for `{src}`, got {codes:?}");

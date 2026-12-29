@@ -1055,7 +1055,7 @@ pub fn cmd_run(
     json: bool,
 ) -> Result<i32, String> {
     let mut sources = SourceMap::new();
-    let (lockfile, mir, loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (lockfile, mir, _loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
@@ -1212,7 +1212,7 @@ pub fn cmd_run(
             // at the unit-test default step budget; JIT and native have no step limit.
             vm.config.max_steps = u64::MAX;
             #[cfg(unix)]
-            crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &loaded_libs)?;
+            crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &_loaded_libs)?;
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
@@ -1328,9 +1328,12 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
-            let mut mir_jit = mir.clone();
             #[cfg(unix)]
-            crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &loaded_libs);
+            let mut mir_jit = mir.clone();
+            #[cfg(not(unix))]
+            let mir_jit = mir.clone();
+            #[cfg(unix)]
+            crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &_loaded_libs);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut session = LiveSession::new(mir_jit, jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
@@ -1794,7 +1797,7 @@ fn run_tests(
     summary: &mut String,
 ) -> Result<i32, String> {
     let TestProgram { bodies, vm_cache, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, _loaded_libs } = program;
-    let (ast_names, mir, sources, lockfile, loaded_libs) = (&*ast_names, &*mir, &*sources, &*lockfile, &*_loaded_libs);
+    let (ast_names, mir, sources, lockfile, _loaded_libs) = (&*ast_names, &*mir, &*sources, &*lockfile, &*_loaded_libs);
     let mut tests = Vec::new();
     let mut budgets = Vec::new();
     for f in &mir.functions {
@@ -1890,7 +1893,7 @@ fn run_tests(
             #[cfg(unix)]
             {
                 let mut mir_jit = mir.clone();
-                crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, loaded_libs);
+                crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, _loaded_libs);
                 crate::jit_tests::compile(&mir_jit, &tests, jit_opts)
             }
             #[cfg(not(unix))]
@@ -1962,7 +1965,7 @@ fn run_tests(
             let msg = {
                 let mut vm = image.instantiate();
                 #[cfg(unix)]
-                crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, loaded_libs)?;
+                crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, _loaded_libs)?;
                 vm.config.max_steps = max_steps;
                 if releases.is_some() || simulation.is_some() {
                     vm.trace_collections();

@@ -1,6 +1,7 @@
 //! Test-only OS counters. Clock reads bracket the measured wall interval,
 //! including a little extra work. They never reduce the observed duration.
 use std::time::Duration;
+use std::ffi::c_long;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn thread_cpu() -> Option<Duration> {
@@ -20,10 +21,10 @@ pub fn thread_cpu() -> Option<Duration> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Events {
-    voluntary: libc::c_long,
-    involuntary: libc::c_long,
-    minor_faults: libc::c_long,
-    major_faults: libc::c_long,
+    voluntary: c_long,
+    involuntary: c_long,
+    minor_faults: c_long,
+    major_faults: c_long,
 }
 
 impl Events {

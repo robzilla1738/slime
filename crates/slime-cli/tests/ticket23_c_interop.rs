@@ -1,20 +1,27 @@
 //! End-to-end tests for Ticket 23: `slime add --c`, scoped single-call C lending,
 //! VM + Cranelift JIT + LLVM native parity on real system `zlib`, and `E0221` trust gating.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
+#[cfg(unix)]
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
 }
 
+#[cfg(unix)]
 fn p(path: &Path) -> &str {
     path.to_str().expect("utf-8 temp path")
 }
 
+#[cfg(unix)]
 struct TempDir(PathBuf);
 
+#[cfg(unix)]
 impl TempDir {
     fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("slime_ticket23_{label}_{}", std::process::id()));
@@ -24,12 +31,14 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(unix)]
 fn run_slime(cwd: &Path, args: &[&str]) -> std::process::Output {
     Command::new(slime_bin())
         .current_dir(cwd)
@@ -38,6 +47,7 @@ fn run_slime(cwd: &Path, args: &[&str]) -> std::process::Output {
         .expect("invoke slime")
 }
 
+#[cfg(unix)]
 fn assert_ok(out: &std::process::Output, label: &str) {
     assert!(
         out.status.success(),
@@ -339,6 +349,7 @@ pub fn main() -> i32 {
         r#"extern "c" {
     fn write_s8_buf(buf: MutPtr<u8>, n: i32)
 }
+#[cfg(unix)]
 fn make_v() -> Vec<u8> {
     let mut v: Vec<u8> = Vec.new()
     v.push(0u8)

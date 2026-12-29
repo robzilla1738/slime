@@ -774,11 +774,13 @@ fn smallest_binary_size_stays_within_limit() {
         .output()
         .expect("build min");
     assert!(out.status.success(), "{out:?}");
-    let bin = dir.join("out").join("min");
+    let bin = dir.join("out").join(format!("min{}", std::env::consts::EXE_SUFFIX));
     let size = fs::metadata(&bin).expect("read binary metadata").len();
     #[cfg(target_os = "linux")]
     assert!(size <= 14_568, "smallest Linux ELF binary grew to {size} bytes (> 14568 clang-23 baseline; clang-18 checked <= 14520)");
     #[cfg(target_os = "macos")]
     assert!(size <= 33_528, "smallest macOS Mach-O binary grew to {size} bytes (> 33528)");
+    #[cfg(target_os = "windows")]
+    assert!(size <= 1_000_000, "smallest Windows PE binary grew to {size} bytes (> 1000000)");
     let _ = fs::remove_dir_all(&dir);
 }

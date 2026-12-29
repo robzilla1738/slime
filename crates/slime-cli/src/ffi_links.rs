@@ -1,16 +1,21 @@
 //! Native `links = [...]` library resolution for `trusted = true` Slime packages (`T13b`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::process::Command as ProcessCommand;
 
 #[cfg(unix)]
 use slime_cranelift::trampoline::DynamicLib;
+#[cfg(unix)]
 use slime_mir::Module as MirModule;
 use slime_pkg::{verify_package_permissions, PackageGraph};
+#[cfg(unix)]
 use slime_vm::Vm;
 
 /// LLVM-only native memory intrinsics (not resolved via `dlopen`/`dlsym`).
+#[cfg(unix)]
 pub(crate) fn is_native_memory_intrinsic(sym: &str) -> bool {
     matches!(
         sym,
@@ -24,6 +29,7 @@ pub(crate) fn is_native_memory_intrinsic(sym: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn used_extern_ids(mir: &MirModule) -> HashSet<slime_mir::ExternFnId> {
     let mut used = HashSet::new();
     for f in &mir.functions {
