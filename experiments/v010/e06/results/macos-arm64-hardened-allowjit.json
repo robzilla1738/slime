@@ -1,10 +1,10 @@
 {
   "binary": {
     "build": "cc -O2 wrapper; see run.py compile_cmd_harness",
-    "driver_sha256": "a6cfa78dd72ff14eef9de0ed62d09f3b3f2689215af8dbe16db47dfc9dc5bd4f",
+    "driver_sha256": "9d880c8766d390d32f09a9882bc5e1f9d5deb4c370d2d134f7f3452df904b553",
     "edits_sha256": "4e06b1005b5cc12e1789a4ce21a6b6e48817add1fc5492153acc7c3de8113739",
-    "harness_sha256": "1c6ab69ed4fb470c508c09a43ece41df709a6ca8d7e66fc0d32d57b79b336014",
-    "harness_source_sha256": "2065dcebfb14467a0681cd04e212259806ac5f8ba4d6260acdf3b2cd7bcd2d21"
+    "harness_sha256": "24635f463df816fe8be9d351b0bde4f76b86eb6516641a7b86d9bcaaae1e1f74",
+    "harness_source_sha256": "36409cd5b22a4203745dddc09177eb2c2ea5accd16711d68081cb9b47cc3612b"
   },
   "compiler": {
     "command": "cc",
@@ -17,9 +17,9 @@
       "com.apple.security.cs.disable-library-validation (experiment harness only, to dlopen fresh comparison libraries)"
     ],
     "probes_binary_sha256": {
-      "hardened_allowjit_probe_sha256": "669e49ca3cfe557dcdb43874b91bc4b70a609d5a6af1334b65ab5a0e9fd4eb2c",
-      "hardened_allowjit_run_sha256": "1c6ab69ed4fb470c508c09a43ece41df709a6ca8d7e66fc0d32d57b79b336014",
-      "hardened_noent_sha256": "d72722405ed1f85d193f7a044c86920f508e5efc68955930aa0500e47e06df80"
+      "hardened_allowjit_probe_sha256": "b2658307161e3cb30b463732571f32a716e22d2685ac5d8ce2b630458ca4732d",
+      "hardened_allowjit_run_sha256": "24635f463df816fe8be9d351b0bde4f76b86eb6516641a7b86d9bcaaae1e1f74",
+      "hardened_noent_sha256": "f4a31053fc2e106eae7c19fd88d73730556b4c375de6e92e9233ee5c95e3020f"
     },
     "signing": "hardened runtime"
   },
@@ -43,23 +43,23 @@
       "9": 324
     },
     "fresh_build_failures": 0,
-    "fresh_build_wall_ms": 47998.523,
+    "fresh_build_wall_ms": 48807.391,
     "fresh_builds": 1000,
     "fresh_compile": {
-      "max_ms": 600.8355,
-      "max_ns": 600835499.994,
-      "mean_ns": 190361728.638,
-      "min_ms": 86.1911,
-      "min_ns": 86191082.999,
+      "max_ms": 485.7826,
+      "max_ns": 485782583.011,
+      "mean_ns": 192730155.618,
+      "min_ms": 97.6492,
+      "min_ns": 97649167.001,
       "n": 1000,
-      "p50_ms": 177.8727,
-      "p50_ns": 177872667.002,
-      "p90_ns": 264582457.996,
-      "p95_ms": 302.9129,
-      "p95_ns": 302912917.003,
-      "p99_ms": 431.3888,
-      "p99_ns": 431388750.003,
-      "sum_ms": 190361.729
+      "p50_ms": 187.1358,
+      "p50_ns": 187135791.988,
+      "p90_ns": 250629874.994,
+      "p95_ms": 277.0055,
+      "p95_ns": 277005540.993,
+      "p99_ms": 348.1743,
+      "p99_ns": 348174333.005,
+      "sum_ms": 192730.156
     },
     "jobs": 4
   },
@@ -75,9 +75,9 @@
   "probes": {
     "hardened": {
       "binary_hashes": {
-        "hardened_allowjit_probe_sha256": "669e49ca3cfe557dcdb43874b91bc4b70a609d5a6af1334b65ab5a0e9fd4eb2c",
-        "hardened_allowjit_run_sha256": "1c6ab69ed4fb470c508c09a43ece41df709a6ca8d7e66fc0d32d57b79b336014",
-        "hardened_noent_sha256": "d72722405ed1f85d193f7a044c86920f508e5efc68955930aa0500e47e06df80"
+        "hardened_allowjit_probe_sha256": "b2658307161e3cb30b463732571f32a716e22d2685ac5d8ce2b630458ca4732d",
+        "hardened_allowjit_run_sha256": "24635f463df816fe8be9d351b0bde4f76b86eb6516641a7b86d9bcaaae1e1f74",
+        "hardened_noent_sha256": "f4a31053fc2e106eae7c19fd88d73730556b4c375de6e92e9233ee5c95e3020f"
       },
       "hardened_allowjit": {
         "probe_jit": {
@@ -196,7 +196,7 @@
     "fresh_oracle_mismatches": 0,
     "patched_mismatches": 0,
     "samples_csv": "results/macos-arm64-hardened-allowjit.samples.csv",
-    "samples_csv_sha256": "89c98382a233784cad6b7ad4f8415afbe6ef0ab3b9b8a8c7f103d096737418c3",
+    "samples_csv_sha256": "257ffe58b192dfa656c8a4f85b4590df1a366e8a5decf68575cb98df0a1d4482",
     "stale_detected_edits": 1000,
     "stale_mismatch_inputs_total": 7676,
     "stderr": "",
@@ -217,8 +217,8 @@
     "timings": {
       "call_ns": {
         "max_ms": 0.0003,
-        "max_ns": 333.0,
-        "mean_ns": 34.563,
+        "max_ns": 292.0,
+        "mean_ns": 34.996,
         "min_ms": 0.0,
         "min_ns": 0.0,
         "n": 1000,
@@ -228,88 +228,88 @@
         "p95_ms": 0.0001,
         "p95_ns": 83.0,
         "p99_ms": 0.0002,
-        "p99_ns": 167.0,
+        "p99_ns": 208.0,
         "sum_ms": 0.035
       },
       "codegen_ns": {
         "max_ms": 0.0004,
-        "max_ns": 417.0,
-        "mean_ns": 52.864,
+        "max_ns": 375.0,
+        "mean_ns": 47.19,
         "min_ms": 0.0,
         "min_ns": 0.0,
         "n": 1000,
         "p50_ms": 0.0,
         "p50_ns": 42.0,
-        "p90_ns": 84.0,
+        "p90_ns": 83.0,
         "p95_ms": 0.0001,
         "p95_ns": 84.0,
         "p99_ms": 0.0002,
-        "p99_ns": 209.0,
-        "sum_ms": 0.053
+        "p99_ns": 208.0,
+        "sum_ms": 0.047
       },
       "fresh_call_ns": {
         "max_ms": 0.0003,
         "max_ns": 250.0,
-        "mean_ns": 43.323,
+        "mean_ns": 40.599,
         "min_ms": 0.0,
         "min_ns": 0.0,
         "n": 1000,
         "p50_ms": 0.0,
         "p50_ns": 42.0,
         "p90_ns": 42.0,
-        "p95_ms": 0.0001,
-        "p95_ns": 84.0,
+        "p95_ms": 0.0,
+        "p95_ns": 42.0,
         "p99_ms": 0.0002,
-        "p99_ns": 167.0,
-        "sum_ms": 0.043
+        "p99_ns": 166.0,
+        "sum_ms": 0.041
       },
       "fresh_load_ns": {
-        "max_ms": 51.354,
-        "max_ns": 51354000.0,
-        "mean_ns": 343579.945,
-        "min_ms": 0.1435,
-        "min_ns": 143500.0,
+        "max_ms": 33.5033,
+        "max_ns": 33503292.0,
+        "mean_ns": 353995.041,
+        "min_ms": 0.142,
+        "min_ns": 142000.0,
         "n": 1000,
-        "p50_ms": 0.1558,
-        "p50_ns": 155792.0,
-        "p90_ns": 206792.0,
-        "p95_ms": 0.4123,
-        "p95_ns": 412291.0,
-        "p99_ms": 1.6233,
-        "p99_ns": 1623333.0,
-        "sum_ms": 343.58
+        "p50_ms": 0.153,
+        "p50_ns": 153042.0,
+        "p90_ns": 181333.0,
+        "p95_ms": 0.2264,
+        "p95_ns": 226416.0,
+        "p99_ms": 4.901,
+        "p99_ns": 4901000.0,
+        "sum_ms": 353.995
       },
       "live_ns": {
-        "max_ms": 0.0016,
-        "max_ns": 1583.0,
-        "mean_ns": 390.021,
-        "min_ms": 0.0003,
-        "min_ns": 250.0,
-        "n": 1000,
-        "p50_ms": 0.0004,
-        "p50_ns": 375.0,
-        "p90_ns": 500.0,
-        "p95_ms": 0.0007,
-        "p95_ns": 666.0,
-        "p99_ms": 0.001,
-        "p99_ns": 1042.0,
-        "sum_ms": 0.39
-      },
-      "patch_ns": {
-        "max_ms": 0.001,
-        "max_ns": 1042.0,
-        "mean_ns": 302.594,
+        "max_ms": 0.0017,
+        "max_ns": 1708.0,
+        "mean_ns": 382.214,
         "min_ms": 0.0002,
         "min_ns": 208.0,
         "n": 1000,
         "p50_ms": 0.0003,
-        "p50_ns": 291.0,
+        "p50_ns": 334.0,
+        "p90_ns": 458.0,
+        "p95_ms": 0.0006,
+        "p95_ns": 584.0,
+        "p99_ms": 0.001,
+        "p99_ns": 1000.0,
+        "sum_ms": 0.382
+      },
+      "patch_ns": {
+        "max_ms": 0.0012,
+        "max_ns": 1208.0,
+        "mean_ns": 300.028,
+        "min_ms": 0.0002,
+        "min_ns": 208.0,
+        "n": 1000,
+        "p50_ms": 0.0003,
+        "p50_ns": 250.0,
         "p90_ns": 375.0,
         "p95_ms": 0.0005,
-        "p95_ns": 500.0,
+        "p95_ns": 458.0,
         "p99_ms": 0.0008,
-        "p99_ns": 750.0,
-        "sum_ms": 0.303
+        "p99_ns": 792.0,
+        "sum_ms": 0.3
       }
     }
   }

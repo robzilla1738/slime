@@ -1,0 +1,228 @@
+{
+  "binary": {
+    "build": "cl -O2 wrapper; see run.py compile_cmd_harness",
+    "driver_sha256": "abadf88a7a9b9e1f6b74b07854cf01c2e094596c21f1cb54ef000aa9b4de04f1",
+    "edits_sha256": "71c392f8ffd05c0018d03625153c9843631510afa4ae9e863cf92796c05f1597",
+    "harness_sha256": "404525f8520b341f8d0311d8b9454b1c877cc6d154839764e94551b59cf161c1",
+    "harness_source_sha256": "8d884a9e81e66f966a861caa226f52555bdfa0572ee1ce044539447e2182865f"
+  },
+  "compiler": {
+    "command": "cl",
+    "version": "usage: cl [ option... ] filename... [ /link linkoption... ]"
+  },
+  "config": "windows-x86_64",
+  "documented_conditions": {},
+  "edits": 1000,
+  "edits_seed": "0xe06",
+  "experiment": "E06",
+  "fresh_build": {
+    "edit_op_counts": {
+      "0": 346,
+      "1": 327,
+      "10": 315,
+      "11": 287,
+      "12": 295,
+      "2": 318,
+      "3": 297,
+      "4": 287,
+      "5": 322,
+      "6": 299,
+      "7": 331,
+      "8": 300,
+      "9": 324
+    },
+    "fresh_build_failures": 0,
+    "fresh_build_wall_ms": 28550.088,
+    "fresh_builds": 1000,
+    "fresh_compile": {
+      "max_ms": 181.827,
+      "max_ns": 181827000.0,
+      "mean_ns": 113474423.7,
+      "min_ms": 93.1962,
+      "min_ns": 93196200.0,
+      "n": 1000,
+      "p50_ms": 110.9465,
+      "p50_ns": 110946500.0,
+      "p90_ns": 124725100.0,
+      "p95_ms": 132.4151,
+      "p95_ns": 132415100.0,
+      "p99_ms": 154.1706,
+      "p99_ns": 154170600.0,
+      "sum_ms": 113474.424
+    },
+    "jobs": 4
+  },
+  "host": {
+    "cpu_count": 4,
+    "machine": "AMD64",
+    "processor_architecture": "AMD64",
+    "processor_identifier": "AMD64 Family 26 Model 2 Stepping 1, AuthenticAMD",
+    "python": "3.12.10",
+    "release": "2025Server",
+    "system": "Windows"
+  },
+  "probes": {
+    "probe_jit": {
+      "exit_code": 0,
+      "json": {
+        "alloc_err": 0,
+        "alloc_ok": true,
+        "initial_ok": true,
+        "initial_val": 7,
+        "method": "VirtualAlloc RW/WX toggle + FlushInstructionCache",
+        "patch_err": 0,
+        "patched_ok": true,
+        "patched_val": 45,
+        "plain_err": 0,
+        "plain_rwx_ok": true,
+        "probe": "jit"
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"jit\",\"method\":\"VirtualAlloc RW/WX toggle + FlushInstructionCache\",\"plain_rwx_ok\":true,\"plain_err\":0,\"alloc_ok\":true,\"alloc_err\":0,\"patch_err\":0,\"initial_ok\":true,\"initial_val\":7,\"patched_ok\":true,\"patched_val\":45}"
+    },
+    "probe_text": {
+      "exit_code": 0,
+      "json": {
+        "after": 45,
+        "api": "VirtualProtect(PAGE_EXECUTE_READWRITE)",
+        "before": 2087528216623933828,
+        "err": 0,
+        "expected": 45,
+        "patch_ok": true,
+        "probe": "text",
+        "prot_ok": true
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"text\",\"api\":\"VirtualProtect(PAGE_EXECUTE_READWRITE)\",\"prot_ok\":true,\"patch_ok\":true,\"err\":0,\"before\":2087528216623933828,\"after\":45,\"expected\":45}"
+    }
+  },
+  "run": {
+    "code_len_bytes": {
+      "max": 78,
+      "min": 13,
+      "p50": 35
+    },
+    "edits_compared": 1000,
+    "edits_with_mismatch": 0,
+    "exit_code": 0,
+    "fresh_oracle_mismatches": 0,
+    "patched_mismatches": 0,
+    "samples_csv": "results/windows-x86_64.samples.csv",
+    "samples_csv_sha256": "c7dacd2b12bd360c4317bfca6e015b0da378a2e2540ba1192f7b98b9ec87f90c",
+    "stale_detected_edits": 1000,
+    "stale_mismatch_inputs_total": 7676,
+    "stderr": "",
+    "stdout_json": {
+      "edits": 1000,
+      "edits_with_mismatch": 0,
+      "fresh_oracle_mismatch_inputs": 0,
+      "lib_failures": 0,
+      "mode": "run",
+      "ok": true,
+      "patch_failures": 0,
+      "patched_mismatch_inputs": 0,
+      "slot_bytes": 512,
+      "stale_detected_edits": 1000,
+      "stale_mismatch_inputs_total": 7676
+    },
+    "test_inputs_per_edit": 8,
+    "timings": {
+      "call_ns": {
+        "max_ms": 0.0002,
+        "max_ns": 200.0,
+        "mean_ns": 127.0,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 100.0,
+        "p90_ns": 200.0,
+        "p95_ms": 0.0002,
+        "p95_ns": 200.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 200.0,
+        "sum_ms": 0.127
+      },
+      "codegen_ns": {
+        "max_ms": 0.0004,
+        "max_ns": 400.0,
+        "mean_ns": 111.7,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 100.0,
+        "p90_ns": 200.0,
+        "p95_ms": 0.0002,
+        "p95_ns": 200.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 200.0,
+        "sum_ms": 0.112
+      },
+      "fresh_call_ns": {
+        "max_ms": 0.0003,
+        "max_ns": 300.0,
+        "mean_ns": 83.5,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 100.0,
+        "p90_ns": 100.0,
+        "p95_ms": 0.0001,
+        "p95_ns": 100.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 200.0,
+        "sum_ms": 0.084
+      },
+      "fresh_load_ns": {
+        "max_ms": 0.4591,
+        "max_ns": 459100.0,
+        "mean_ns": 242903.4,
+        "min_ms": 0.2081,
+        "min_ns": 208100.0,
+        "n": 1000,
+        "p50_ms": 0.2408,
+        "p50_ns": 240800.0,
+        "p90_ns": 265500.0,
+        "p95_ms": 0.2732,
+        "p95_ns": 273200.0,
+        "p99_ms": 0.3095,
+        "p99_ns": 309500.0,
+        "sum_ms": 242.903
+      },
+      "live_ns": {
+        "max_ms": 0.0137,
+        "max_ns": 13700.0,
+        "mean_ns": 2038.7,
+        "min_ms": 0.0016,
+        "min_ns": 1600.0,
+        "n": 1000,
+        "p50_ms": 0.002,
+        "p50_ns": 2000.0,
+        "p90_ns": 2200.0,
+        "p95_ms": 0.0023,
+        "p95_ns": 2300.0,
+        "p99_ms": 0.0026,
+        "p99_ns": 2600.0,
+        "sum_ms": 2.039
+      },
+      "patch_ns": {
+        "max_ms": 0.0133,
+        "max_ns": 13300.0,
+        "mean_ns": 1800.0,
+        "min_ms": 0.0015,
+        "min_ns": 1500.0,
+        "n": 1000,
+        "p50_ms": 0.0018,
+        "p50_ns": 1800.0,
+        "p90_ns": 1900.0,
+        "p95_ms": 0.002,
+        "p95_ns": 2000.0,
+        "p99_ms": 0.0023,
+        "p99_ns": 2300.0,
+        "sum_ms": 1.8
+      }
+    }
+  }
+}
