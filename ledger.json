@@ -201,23 +201,6 @@
     "crates/slime-lsp/tests/lsp_e2e.rs"
    ]
   },
-  "R14": {
-   "agent": "nix",
-   "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
-   "since": "2026-12-29T05:04:52Z",
-   "until": "2026-12-29T18:09:23Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/tests/builtins_table_verify.rs",
-    "crates/slime-cli/tests/city_diagnostics.rs",
-    "crates/slime-cli/tests/contracts_v007_sync.rs",
-    "crates/slime-cli/tests/ticket27_net_wait.rs",
-    "crates/slime-diagnostics/src/fix.rs",
-    "crates/slime-llvm/tests",
-    "crates/slime-lower/tests/print_parity.rs"
-   ]
-  },
   "R17": {
    "agent": "jade",
    "branch": "v0.1.0/work/R17-eliminate-silent-language-errors",
@@ -320,6 +303,25 @@
     "apps/notes/src",
     "runtime/slime-rt-desktop",
     "std/ui.slime"
+   ]
+  },
+  "R14": {
+   "agent": "nix",
+   "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
+   "commit": "6696afe05d2de67e46e2f0a5cbab6361edb92204",
+   "evidence": "docs/v0.1.0/evidence/orders/R14/README.md",
+   "since": "2026-12-29T05:04:52Z",
+   "submitted": "2026-12-29T06:27:29Z",
+   "writes": [
+    "contracts/v007_ops.toml",
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/tests/builtins_table_verify.rs",
+    "crates/slime-cli/tests/city_diagnostics.rs",
+    "crates/slime-cli/tests/contracts_v007_sync.rs",
+    "crates/slime-cli/tests/ticket27_net_wait.rs",
+    "crates/slime-diagnostics/src/fix.rs",
+    "crates/slime-llvm/tests",
+    "crates/slime-lower/tests/print_parity.rs"
    ]
   },
   "R15": {
