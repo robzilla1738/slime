@@ -144,16 +144,6 @@
     "tools/ci_result.mjs"
    ]
   },
-  "R03": {
-   "agent": "grove",
-   "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
-   "commit": "0b6754935c2c751eb34689ce09bf35cf8498f62d",
-   "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
-   "returned": "Direct helper-returned mut-view chains still bypass storage tracking. slime check accepts (0 errors, exit 0) these programs: (1) `view struct Holder { text: str } fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer { outer.get_mut(0usize).unwrap() } fn bad() { let mut s = String.from(\"alpha\"); let mut outer: Vec<Holder> = Vec.new(); outer.push(Holder { text: \"static\" }); borrow_holder(mut outer).text = s.as_str(); s.clear(); println(outer[0].text) }`; (2) same with `fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer { outer.get_mut(0usize).unwrap() }` and `borrow_row(mut outer)[0usize] = s.as_str()`; (3) same helper with `borrow_row(mut outer).insert(0usize, s.as_str())`. After `s.clear(); s.push_str(\"omega omega omega omega omega omega omega omega\")` all three accepted programs run with stale/corrupt output on VM/JIT/native (VM prints `omega`, JIT/native print garbage bytes). The previous chained-method-base repros are now refused, and named `let row = borrow_row(mut outer); row...` is refused, but collect_storage_place_paths has no branch for a base `HirExprKind::Call`, so a direct call returning a mut view yields no place and record_stored_view_into records nothing. R03 requires helper effects and stored-text mutations through fields/indexed writes/insert to be refused at their actual conflicts; these valid last-use twins are accepted.",
-   "since": "2026-12-29T04:41:59Z",
-   "submitted": "2026-12-29T06:48:30Z",
-   "until": "2026-12-29T18:51:01Z"
-  },
   "R05": {
    "agent": "dawn",
    "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
@@ -271,6 +261,15 @@
    "evidence": "docs/v0.1.0/evidence/orders/H06/README.md",
    "since": "2026-12-29T05:24:12Z",
    "submitted": "2026-12-29T06:36:15Z"
+  },
+  "R03": {
+   "agent": "grove",
+   "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
+   "commit": "e1e7b34e6a6cc217ad40bb343b801bf52d436bea",
+   "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
+   "returned": "Direct helper-returned mut-view chains still bypass storage tracking. slime check accepts (0 errors, exit 0) these programs: (1) `view struct Holder { text: str } fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer { outer.get_mut(0usize).unwrap() } fn bad() { let mut s = String.from(\"alpha\"); let mut outer: Vec<Holder> = Vec.new(); outer.push(Holder { text: \"static\" }); borrow_holder(mut outer).text = s.as_str(); s.clear(); println(outer[0].text) }`; (2) same with `fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer { outer.get_mut(0usize).unwrap() }` and `borrow_row(mut outer)[0usize] = s.as_str()`; (3) same helper with `borrow_row(mut outer).insert(0usize, s.as_str())`. After `s.clear(); s.push_str(\"omega omega omega omega omega omega omega omega\")` all three accepted programs run with stale/corrupt output on VM/JIT/native (VM prints `omega`, JIT/native print garbage bytes). The previous chained-method-base repros are now refused, and named `let row = borrow_row(mut outer); row...` is refused, but collect_storage_place_paths has no branch for a base `HirExprKind::Call`, so a direct call returning a mut view yields no place and record_stored_view_into records nothing. R03 requires helper effects and stored-text mutations through fields/indexed writes/insert to be refused at their actual conflicts; these valid last-use twins are accepted.",
+   "since": "2026-12-29T04:41:59Z",
+   "submitted": "2026-12-29T07:00:43Z"
   },
   "R11": {
    "agent": "birch",
