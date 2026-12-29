@@ -148,6 +148,12 @@
    "since": "2026-12-29T12:33:28Z",
    "until": "2026-12-30T00:33:28Z"
   },
+  "H04": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
+   "since": "2026-12-29T12:39:55Z",
+   "until": "2026-12-30T00:39:55Z"
+  },
   "H05": {
    "agent": "larch",
    "branch": "v0.1.0/work/H05-freeze-slime-s-own-final-exam",
