@@ -636,3 +636,31 @@ pub fn exercise(stop: u32) -> u32 {
         2,
     );
 }
+
+#[test]
+fn standard_helpers_require_the_embedded_definition_not_a_matching_user_name() {
+    let (mut hir, _) = slime_lower::compile_source(
+        r#"
+fn std__collections__stable_order() {}
+fn std__map__erase_index() {}
+pub fn run() {
+    let mut items = [2, 1]
+    items.sort_by(|x, y| x < y)
+    let mut keys: Set<i32> = Set.new()
+    let _ = keys.remove(1)
+}
+"#,
+    )
+    .expect("standard helper imports");
+    for (module, function) in [("collections", "stable_order"), ("map", "erase_index")] {
+        let helper = hir.embedded_fn(module, function).expect("standalone helper");
+        assert!(helper.from_std);
+        let id = helper.def_id;
+        // The package linker mangles symbols before constructing HIR.
+        let package_symbol = format!("__pkg_std.{module}__{function}");
+        hir.fns.get_mut(&id).unwrap().name = package_symbol;
+        assert_eq!(hir.embedded_fn(module, function).unwrap().def_id, id);
+        hir.fns.remove(&id);
+        assert!(hir.embedded_fn(module, function).is_none());
+    }
+}
