@@ -3328,7 +3328,15 @@ impl<'a> Checker<'a> {
                 if self.non_copy_index_ids.contains(&base.id)
                     && matches!(self.tctx.resolve(&ty), Ty::Str | Ty::Slice(_))
                 {
-                    self.temp_row_view_ids.insert(expr.id);
+                    // An indexed str is already a view. Its subviews borrow
+                    // the backing bytes, not the Vec slot holding the descriptor.
+                    let edition = self.hir.source_editions.get(&expr.span.file).copied().unwrap_or(self.edition);
+                    let indexed_str = edition == Edition::V05
+                        && matches!(base.kind, HirExprKind::Index { .. })
+                        && self.expr_types.get(&base.id).is_some_and(|t| self.tctx.resolve(t) == Ty::Str);
+                    if !indexed_str {
+                        self.temp_row_view_ids.insert(expr.id);
+                    }
                 }
                 ty
             }
