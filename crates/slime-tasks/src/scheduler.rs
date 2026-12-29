@@ -176,20 +176,18 @@ impl PoolShared {
         count
     }
 
-    fn next_wait_duration(&self) -> std::time::Duration {
-        let default = std::time::Duration::from_millis(2);
+    /// Absolute next timer wait, or `None` when no timer is armed. Idle
+    /// workers block until explicitly notified instead of polling every 2 ms.
+    fn next_wait_duration(&self) -> Option<std::time::Duration> {
         let next_dl = {
             let timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
             timers.first_key_value().map(|(&(dl, _), _)| dl)
-        };
-        let Some(dl) = next_dl else {
-            return default;
-        };
+        }?;
         let now = monotonic_now_ns();
-        if dl <= now {
-            std::time::Duration::ZERO
+        if next_dl <= now {
+            Some(std::time::Duration::ZERO)
         } else {
-            std::time::Duration::from_nanos(dl - now).min(default)
+            Some(std::time::Duration::from_nanos(next_dl - now))
         }
     }
 
@@ -201,8 +199,16 @@ impl PoolShared {
         let sleep_dur = self.next_wait_duration();
         let guard = self.notify_mu.lock().unwrap_or_else(|e| e.into_inner());
         let stopped = is_worker && self.shutdown.load(Ordering::Acquire);
-        if !stopped && !sleep_dur.is_zero() && self.notify_gen.load(Ordering::SeqCst) == seen_gen {
-            let _ = self.notify_cv.wait_timeout(guard, sleep_dur);
+        if !stopped && self.notify_gen.load(Ordering::SeqCst) == seen_gen {
+            match sleep_dur {
+                Some(dur) if !dur.is_zero() => {
+                    drop(self.notify_cv.wait_timeout(guard, dur));
+                }
+                Some(_) => drop(guard),
+                None => {
+                    drop(self.notify_cv.wait(guard));
+                }
+            }
         } else {
             drop(guard);
         }

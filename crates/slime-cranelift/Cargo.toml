@@ -18,7 +18,7 @@ cranelift-jit = "0.139.1"
 cranelift-module = "0.139.1"
 cranelift-native = "0.139.1"
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [lints.rust]
