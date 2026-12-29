@@ -75,23 +75,6 @@
     "std/http.slime"
    ]
   },
-  "R07": {
-   "agent": "amber",
-   "branch": "v0.1.0/work/R07-make-failed-sqlite-rows-disposable",
-   "commit": "31c3314060515e79f3fed8a88f77536462bddb89",
-   "evidence": "docs/v0.1.0/evidence/orders/R07/README.md",
-   "returned": "Existing bench/v008/cases/snapshot_capacity.c no longer builds clean: 'cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -DSLIME_STORE_FAULT_INJECT -DSLIME_STORE_RECORDING -I runtime/slime-rt-store bench/v008/cases/snapshot_capacity.c -lsqlite3 -o /tmp/snap' fails with runtime/slime-rt-store/slime_store.c:67:9: error: 'realloc' macro redefined [-Werror,-Wmacro-redefined] (previous definition '#define realloc counted_realloc' at snapshot_capacity.c:19 before it includes slime_store.c). Base be386d0b compiles and runs clean with the same command; this branch also emits the warning without -Werror. Avoid redefining standard allocation macro names across this included TU while keeping the fault sweep, and rerun check-snapshots plus check-store.",
-   "since": "2026-12-29T04:41:47Z",
-   "submitted": "2026-12-29T04:56:24Z",
-   "until": "2026-12-29T17:07:00Z",
-   "writes": [
-    "crates/slime-store",
-    "runtime/slime-rt-store/slime_store.c",
-    "runtime/slime-rt-store/slime_store.h",
-    "runtime/slime-rt-store/test_slime_store.c",
-    "runtime/slime-rt-store/test_slime_store_faults.c"
-   ]
-  },
   "R08": {
    "agent": "iris",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
@@ -185,5 +168,22 @@
  },
  "held": {},
  "provisional": {},
- "review": {}
+ "review": {
+  "R07": {
+   "agent": "amber",
+   "branch": "v0.1.0/work/R07-make-failed-sqlite-rows-disposable",
+   "commit": "26abadf018706dce81f1aad8a93719302d93c4e2",
+   "evidence": "docs/v0.1.0/evidence/orders/R07/README.md",
+   "returned": "Existing bench/v008/cases/snapshot_capacity.c no longer builds clean: 'cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -DSLIME_STORE_FAULT_INJECT -DSLIME_STORE_RECORDING -I runtime/slime-rt-store bench/v008/cases/snapshot_capacity.c -lsqlite3 -o /tmp/snap' fails with runtime/slime-rt-store/slime_store.c:67:9: error: 'realloc' macro redefined [-Werror,-Wmacro-redefined] (previous definition '#define realloc counted_realloc' at snapshot_capacity.c:19 before it includes slime_store.c). Base be386d0b compiles and runs clean with the same command; this branch also emits the warning without -Werror. Avoid redefining standard allocation macro names across this included TU while keeping the fault sweep, and rerun check-snapshots plus check-store.",
+   "since": "2026-12-29T04:41:47Z",
+   "submitted": "2026-12-29T05:09:56Z",
+   "writes": [
+    "crates/slime-store",
+    "runtime/slime-rt-store/slime_store.c",
+    "runtime/slime-rt-store/slime_store.h",
+    "runtime/slime-rt-store/test_slime_store.c",
+    "runtime/slime-rt-store/test_slime_store_faults.c"
+   ]
+  }
+ }
 }
