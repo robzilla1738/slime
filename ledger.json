@@ -76,6 +76,12 @@
    "since": "2026-12-29T05:03:44Z",
    "until": "2026-12-29T17:03:44Z"
   },
+  "H06": {
+   "agent": "holly",
+   "branch": "v0.1.0/work/H06-build-a-speed-lab-that-can-t-fool-us",
+   "since": "2026-12-29T05:24:12Z",
+   "until": "2026-12-29T17:24:12Z"
+  },
   "H07": {
    "agent": "elm",
    "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
