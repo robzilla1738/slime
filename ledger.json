@@ -82,12 +82,6 @@
    "since": "2026-12-29T05:46:25Z",
    "until": "2026-12-29T17:46:25Z"
   },
-  "H04": {
-   "agent": "dahlia",
-   "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
-   "since": "2026-12-29T05:22:01Z",
-   "until": "2026-12-29T17:22:01Z"
-  },
   "H06": {
    "agent": "holly",
    "branch": "v0.1.0/work/H06-build-a-speed-lab-that-can-t-fool-us",
@@ -326,6 +320,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
    "since": "2026-12-29T04:43:26Z",
    "submitted": "2026-12-29T05:35:17Z"
+  },
+  "H04": {
+   "agent": "dahlia",
+   "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
+   "commit": "330bdd0bba59f31a87a422297fbaadacb294eb9b",
+   "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
+   "since": "2026-12-29T05:22:01Z",
+   "submitted": "2026-12-29T05:59:59Z"
   },
   "H05": {
    "agent": "quill",
