@@ -59,6 +59,12 @@
       "manifest": "bench/v009/everyday/manifest.json",
       "manifest_sha256": "f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088",
       "role": "frozen everyday reference; originals and reconstructions scored separately"
+    },
+    "v009_comparison_build": {
+      "ref": "v0.0.9/integration",
+      "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+      "historical_parked_readers_commit": "2b3e40cd49043008b37bfe6622b5cb1e72adb283",
+      "role": "frozen 0.0.9 comparison build; preserved unchanged"
     }
   },
   "hosts": {
