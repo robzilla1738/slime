@@ -36,16 +36,12 @@ pub fn find_openssl_prefix() -> Option<String> {
 
 fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
     const LIB: &str = "libslime_net_ffi.a";
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(prefix) = exe.parent().and_then(Path::parent) {
-            let data = prefix.join("share/slime");
-            if data.is_dir() {
-                let path = data.join("lib").join(LIB);
-                return path.is_file().then_some(path).ok_or_else(|| {
-                    CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
-                });
-            }
-        }
+    let data = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent()?.parent().map(|prefix| prefix.join("share/slime")));
+    if option_env!("SLIME_PACKAGED").is_some() || data.as_ref().is_some_and(|path| path.is_dir()) {
+        return data.map(|dir| dir.join("lib").join(LIB)).filter(|path| path.is_file()).ok_or_else(|| {
+            CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
+        });
     }
     // Only source builds use Cargo. Let it validate fingerprints instead of
     // accepting any preexisting archive from a previous checkout.
