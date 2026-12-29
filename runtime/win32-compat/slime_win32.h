@@ -21,6 +21,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
 #include <windows.h>
 #include <io.h>
 #include <direct.h>
@@ -997,6 +998,16 @@ static inline int slime_getpeername(int fd, struct sockaddr *addr, socklen_t *le
 static inline int slime_shutdown(int fd, int how) {
     return shutdown((SOCKET)(intptr_t)fd, how) == 0 ? 0 : slime_wsa_fail();
 }
+static inline ssize_t slime_send(int fd, const void *buf, size_t len, int flags) {
+    int n = send((SOCKET)(intptr_t)fd, (const char *)buf, (int)len, flags);
+    if (n == SOCKET_ERROR) { slime_wsa_fail(); return -1; }
+    return (ssize_t)n;
+}
+static inline ssize_t slime_recv(int fd, void *buf, size_t len, int flags) {
+    int n = recv((SOCKET)(intptr_t)fd, (char *)buf, (int)len, flags);
+    if (n == SOCKET_ERROR) { slime_wsa_fail(); return -1; }
+    return (ssize_t)n;
+}
 static inline int slime_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     int rc = WSAPoll(fds, (ULONG)nfds, timeout);
     if (rc == SOCKET_ERROR) { slime_wsa_fail(); return -1; }
@@ -1075,6 +1086,8 @@ static inline int slime_getaddrinfo(const char *node, const char *service,
 #define getsockname slime_getsockname
 #define getpeername slime_getpeername
 #define shutdown slime_shutdown
+#define send slime_send
+#define recv slime_recv
 #define poll slime_poll
 #define inet_pton slime_inet_pton
 #define getaddrinfo slime_getaddrinfo
