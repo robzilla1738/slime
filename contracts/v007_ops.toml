@@ -3352,10 +3352,13 @@ example = "let mut v: Vec<i32> = Vec.new()\nv.push(1)\nv.push(2)\nv.retain_mut(|
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Keeps only elements for which pred returns true."
 
+# std_helper marks a compiler intrinsic that calls private free functions
+# from std_mod. Resolve those dependencies even within standard modules.
 [[builtins]]
 receiver = "Vec"
 method = "sort_by"
 std_mod = "collections"
+std_helper = true
 kind = "method"
 signature = "Vec<T>.sort_by(mut self, less: Fn(T, T) -> bool)"
 params = ["Fn(T,T)->Bool"]
@@ -3507,6 +3510,7 @@ doc = "Returns true when key is present in the map."
 receiver = "Map"
 method = "remove"
 std_mod = "map"
+std_helper = true
 kind = "method"
 signature = "Map<K, V>.remove(mut self, key: K) -> Option<V>"
 params = ["K"]
@@ -3520,6 +3524,7 @@ doc = "Removes key and returns its value, preserving order."
 receiver = "Map"
 method = "swap_remove"
 std_mod = "map"
+std_helper = true
 kind = "method"
 signature = "Map<K, V>.swap_remove(mut self, key: K) -> Option<V>"
 params = ["K"]
@@ -3660,6 +3665,7 @@ doc = "Inserts value; returns true if it was newly added."
 receiver = "Set"
 method = "remove"
 std_mod = "map"
+std_helper = true
 kind = "method"
 signature = "Set<K>.remove(mut self, value: K) -> bool"
 params = ["K"]
@@ -3673,6 +3679,7 @@ doc = "Removes value; returns true if it was present."
 receiver = "Set"
 method = "swap_remove"
 std_mod = "map"
+std_helper = true
 kind = "method"
 signature = "Set<K>.swap_remove(mut self, value: K) -> bool"
 params = ["K"]
@@ -4377,6 +4384,7 @@ doc = "Swaps elements at i and j."
 receivers = ["Array", "Slice"]
 method = "sort_by"
 std_mod = "collections"
+std_helper = true
 kind = "method"
 signature = "{R}.sort_by(mut self, less: Fn(T, T) -> bool)"
 params = ["Fn(T,T)->Bool"]

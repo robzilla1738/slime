@@ -79,6 +79,7 @@ struct BuiltinRow {
     targets: Vec<String>,
     doc: String,
     std_mod: String,
+    std_helper: bool,
     op_id: u32,
 }
 
@@ -382,6 +383,7 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
             targets,
             doc: String::new(),
             std_mod: String::new(),
+            std_helper: false,
             op_id,
         });
     }
@@ -471,6 +473,14 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
             .unwrap_or("")
             .to_owned();
 
+        let std_helper = item.get("std_helper").is_some_and(|value| {
+            value.as_bool().expect("std_helper must be a boolean")
+        });
+        assert!(
+            !std_helper || (!std_mod.is_empty() && matches!(kind.as_str(), "method" | "static")),
+            "std_helper requires std_mod and a method or static declaration on {method}"
+        );
+
         for receiver in receivers {
             let expand = |s: &str| s.replace("{R}", &receiver);
             let row_params: Vec<String> = params.iter().map(|p| expand(p)).collect();
@@ -495,6 +505,7 @@ fn validate_and_collect_rows(parsed: &ParsedContract) -> Vec<BuiltinRow> {
                 targets: targets.clone(),
                 doc: doc.clone(),
                 std_mod: std_mod.clone(),
+                std_helper,
                 op_id: 0,
             });
         }
@@ -557,6 +568,7 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
     out.push_str("];\n\n");
 
     let mut methods_by_type: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut helpers_by_method: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut std_mods_by_method: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut mutating_methods = BTreeSet::new();
     let mut consuming_handle_methods = BTreeSet::new();
@@ -570,6 +582,12 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
         }
         if !row.std_mod.is_empty() && matches!(row.kind.as_str(), "method" | "static") {
             std_mods_by_method
+                .entry(row.method.as_str())
+                .or_default()
+                .insert(row.std_mod.as_str());
+        }
+        if row.std_helper {
+            helpers_by_method
                 .entry(row.method.as_str())
                 .or_default()
                 .insert(row.std_mod.as_str());
@@ -601,18 +619,19 @@ fn generate_code(parsed: &ParsedContract, rows: &[BuiltinRow]) -> String {
     }
     out.push_str("        _ => &[],\n");
     out.push_str("    }\n}\n\n");
-    out.push_str("/// Returns embedded `std/` module names defining built-in inherent methods named `method`.\n");
-    out.push_str("pub fn std_modules_for_method(method: &str) -> &'static [&'static str] {\n");
-    if std_mods_by_method.is_empty() {
-        out.push_str("    let _ = method;\n    &[]\n}\n\n");
-    } else {
+    for (name, docs, modules) in [
+        ("std_modules_for_method", "all implicit method implementations", std_mods_by_method),
+        ("std_helper_modules_for_method", "private helpers used by compiler intrinsics", helpers_by_method),
+    ] {
+        let _ = writeln!(out, "/// Returns embedded modules providing {docs}.");
+        let _ = writeln!(out, "pub fn {name}(method: &str) -> &'static [&'static str] {{");
+        if modules.is_empty() {
+            out.push_str("    let _ = method;\n    &[]\n}\n\n");
+            continue;
+        }
         out.push_str("    match method {\n");
-        for (method, mods) in &std_mods_by_method {
-            let joined = mods
-                .iter()
-                .map(|m| rust_str(m))
-                .collect::<Vec<_>>()
-                .join(", ");
+        for (method, mods) in modules {
+            let joined = mods.iter().map(|m| rust_str(m)).collect::<Vec<_>>().join(", ");
             let _ = writeln!(out, "        {} => &[{joined}],", rust_str(method));
         }
         out.push_str("        _ => &[],\n    }\n}\n\n");
