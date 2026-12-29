@@ -90,20 +90,6 @@
     "docs/v0.0.8-roadmap.md"
    ]
   },
-  "R01": {
-   "agent": "hale",
-   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
-   "since": "2026-12-29T04:43:30Z",
-   "until": "2026-12-29T16:50:23Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "docs/v0.1.0/BASELINE.md",
-    "docs/v0.1.0/baseline.json",
-    "tools/ci.sh",
-    "tools/ci_result.mjs"
-   ]
-  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
@@ -280,6 +266,22 @@
    "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
    "since": "2026-12-29T04:43:26Z",
    "submitted": "2026-12-29T05:35:17Z"
+  },
+  "R01": {
+   "agent": "hale",
+   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+   "commit": "5185131907782448dfe39849a013fa8f0231c6d8",
+   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
+   "since": "2026-12-29T04:43:30Z",
+   "submitted": "2026-12-29T05:37:34Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "docs/v0.1.0/BASELINE.md",
+    "docs/v0.1.0/baseline.json",
+    "tools/ci.sh",
+    "tools/ci_result.mjs"
+   ]
   },
   "R02": {
    "agent": "onyx",
