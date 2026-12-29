@@ -260,6 +260,32 @@
     "tools/dist/stage-compiler.sh",
     "tools/dist/test_stage_compiler.py"
    ]
+  },
+  "R18": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
+   "since": "2026-12-29T13:18:17Z",
+   "until": "2026-12-30T01:18:17Z",
+   "writes": [
+    ".github/workflows/r18-performance.yml",
+    "Cargo.lock",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/native_reuse/units.rs",
+    "crates/slime-cli/tests/fix_http_run_and_empty_replies.rs",
+    "crates/slime-cli/tests/t26_compiler_ergonomics.rs",
+    "crates/slime-cli/tests/ticket18_language_gaps.rs",
+    "crates/slime-cli/tests/ticket19_diagnostics_and_fuzz.rs",
+    "crates/slime-cli/tests/ticket20_net_security.rs",
+    "crates/slime-cli/tests/ticket21_http.rs",
+    "crates/slime-cli/tests/ticket27_net_wait.rs",
+    "crates/slime-io/tests/ticket20_net_security.rs",
+    "crates/slime-lower/src/iter.rs",
+    "crates/slime-lower/src/patterns.rs",
+    "crates/slime-syntax/src/fmt_spec.rs",
+    "tools/ci_everyday.py",
+    "tools/ci_perf_guard.py",
+    "tools/tests/test_r18.py"
+   ]
   }
  },
  "held": {},
