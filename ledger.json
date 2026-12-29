@@ -136,8 +136,9 @@
    "returned": "Independent 2a2c7880 disjoint first_mut and get_mut sibling collection edits incorrectly report E0404. Preserve projected fields in alias loans and reject overlapping twins.",
    "since": "2026-12-29T12:03:13Z",
    "submitted": "2026-12-29T12:13:42Z",
-   "until": "2026-12-30T00:21:53Z",
+   "until": "2026-12-30T00:22:11Z",
    "writes": [
+    "crates/slime-check/src/views.rs",
     "crates/slime-lower/tests/r04_generated.rs",
     "crates/slime-lower/tests/r04_sort_reborrows.rs",
     "crates/slime-mir/src/move_states.rs",
