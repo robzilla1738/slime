@@ -23,9 +23,14 @@ test('promotion names a reasonless TAP skip and a nested skip from the self-chec
   writeFileSync(sample, `
     import { test } from 'node:test';
     test.skip('tick through midnight', () => {});
-    test('nested autosave', async t => {
-      await t.test('run while locked', { skip: 'IO simulated' }, () => {});
-    });
+    for (const suite of ['nested autosave', 'nested restore']) {
+      test(suite, async t => {
+        await t.test('storage', async child => {
+          await child.test('run while locked λ', { skip: 'IO simulated' }, () => {});
+        });
+      });
+    }
+    test('a literal # SKIP in a passing test', () => {});
   `);
   const run = ci('run', '--job', job, '--label', 'ci-tests', '--',
     process.execPath, '--test', '--test-reporter=tap', sample);
@@ -35,10 +40,11 @@ test('promotion names a reasonless TAP skip and a nested skip from the self-chec
   const gate = ci('gate', '--expected-jobs', job, '--commit', commit, '--out', report);
   assert.equal(gate.status, 1, gate.stderr);
   const result = JSON.parse(readFileSync(report, 'utf8'));
-  assert.equal(result.counts.tests_passed, 1);
-  assert.equal(result.counts.tests_ignored, 2);
+  assert.equal(result.counts.tests_passed, 5);
+  assert.equal(result.counts.tests_ignored, 3);
   assert.deepEqual(result.unexpected_skips.map(skip => [skip.job, skip.name, skip.reason]), [
     [job, 'tick through midnight', ''],
-    [job, 'run while locked', 'IO simulated'],
+    [job, 'run while locked λ', 'IO simulated'],
+    [job, 'run while locked λ', 'IO simulated'],
   ]);
 });
