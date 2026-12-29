@@ -84,6 +84,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
    "reviewer": "harbor"
   },
+  "R01": {
+   "at": "2026-12-29T12:20:21Z",
+   "author": "cypress",
+   "commit": "6344eb49abbd58df450d79e010d0cfcf138fa5bd",
+   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
+   "reviewer": "elmwood"
+  },
   "R03": {
    "at": "2026-12-29T07:27:00Z",
    "author": "grove",
@@ -241,25 +248,6 @@
   }
  },
  "review": {
-  "R01": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
-   "commit": "5754a91ad210f78e812d8cdd679bb778172702ff",
-   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
-   "returned": "Independent Node TAP case 062d8529 reproduces unnamed nested and reasonless skips, two ignored but unexpected_skips empty. Preserve all names.",
-   "since": "2026-12-29T11:54:37Z",
-   "submitted": "2026-12-29T12:18:14Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "docs/v0.1.0/BASELINE.md",
-    "docs/v0.1.0/baseline.json",
-    "tools/ci.sh",
-    "tools/ci_result.mjs",
-    "tools/tests/ci_result.test.mjs",
-    "tools/tests/ci_wiring.test.mjs"
-   ]
-  },
   "R04": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
