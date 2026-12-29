@@ -1,6 +1,12 @@
 {
  "accepted": {},
  "active": {
+  "H01": {
+   "agent": "kestrel",
+   "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
+   "since": "2026-12-29T04:43:26Z",
+   "until": "2026-12-29T16:43:26Z"
+  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
