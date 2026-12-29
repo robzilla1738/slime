@@ -1,0 +1,6 @@
+fn scalar_to_char(v: u32) -> char {
+    let mut s = String.new()
+    let _ = s.push_scalar(v)
+    s.chars()[0usize]
+}
+test "workaround" { assert scalar_to_char(65u32) == 'A' }
