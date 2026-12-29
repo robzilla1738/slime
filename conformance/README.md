@@ -18,7 +18,9 @@ marked only one of:
   or
 - `refused:TRAP_<n>` — execution stops with the standardized runtime trap code
   `<n>` from `docs/spec/02-memory-and-tables.md` (for example trap `14`,
-  `MISSING_CAPABILITY`, when a standalone Wasm module has no host provider).
+  `MISSING_CAPABILITY`, when the backend has no provider for the operation's
+  capability, such as `Tls`/`Ws` in the VM/JIT memory sandbox or standalone
+  Wasm, or `Gpu` outside a GPU host).
 
 `refused:E_JIT_SHARED_LIBRARY` records the current raw Cranelift JIT refusal for
 a standalone module that declares an `extern "c"` symbol without a shared
@@ -86,9 +88,12 @@ python3 conformance/verify.py --slime target/release/slime --update
 ```
 
 `--update` records every cell where `slime check` passes and building or
-running nevertheless fails as a `[[gaps]]` entry with an owner (`V01` by
-default, preserving an earlier owner and reason when one is recorded).
-`--update` never invents a `works` status: it records what the compiler did.
+running fails with a compile/codegen error or a failed program assertion
+(`TRAP_6`) as a `[[gaps]]` entry with an owner (`V01` by default, preserving an
+earlier owner and reason while the observed status still matches). Documented
+runtime refusal traps (`TRAP_14`, `TRAP_5`) remain ordinary `refused:TRAP_<n>`
+cells. `--update` never invents a `works` status: it records what the compiler
+did.
 
 ## Layout
 
@@ -99,7 +104,9 @@ default, preserving an earlier owner and reason when one is recorded).
 | `cases/op/` | Capability/handle operation programs from `contracts/v007_ops.toml#ops` |
 | `cases/library/` | Built-in operation programs expanded from `contracts/v007_ops.toml#builtins` |
 | `verify.py` | Validator, runner, gap recorder and docs generator |
+| `cases/fixtures/` | Test certificate/key copied into each cell work directory |
 | `wasm_runner.mjs` | Node runner for one exported Wasm entry |
+| `test_verify.py` | Failing/passing controls for the static guards |
 | `TABLE.md`, `SPEC_RULES.md` | Generated documentation; do not edit by hand |
 
 ## Adding or changing an entry
