@@ -231,7 +231,7 @@
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
    "since": "2026-12-29T13:46:07Z",
-   "until": "2026-12-30T01:49:36Z",
+   "until": "2026-12-30T01:54:50Z",
    "writes": [
     ".github/workflows/offline-kits.yml",
     "apps/dispatch/replay/reproduce.py",
@@ -253,6 +253,8 @@
     "tools/dist/package-kit.sh",
     "tools/dist/package_toolchain.sh",
     "tools/dist/stage-compiler.sh",
+    "tools/dist/stage-runtime.sh",
+    "tools/dist/test_kit_runtime.py",
     "tools/dist/test_replay_peers.py",
     "tools/dist/test_stage_compiler.py"
    ]
