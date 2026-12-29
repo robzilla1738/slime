@@ -121,24 +121,6 @@
   }
  },
  "active": {
-  "R01": {
-   "agent": "hale",
-   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
-   "commit": "c583c735a2890044e2ef05175b2a1c6a0b03c96f",
-   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
-   "returned": "Re-review of c583c735. Good: run 52469990622 on c583c735 now has all 12 exact-commit job results with 0 missing and 0 stale, and the gate is honestly red on the known base failures. The attack run 52460827858 shows the deliberately broken probe red in all 4 CI self-check jobs. Mingw, concurrency, indented parser and baseline fixes all check out. Local tests pass 20/20 and swarm verify passes. Still blocking: (1) The zero-count half of the earlier gate finding is not fixed. Repro: take the real ci-job-* artifacts from run 52469990622, normalize every job to success, then set linux.json counts tests_passed=0, tests_ignored=0, gates_passed=0, skipped=[] and keep one passing step (ci-suite exit 0). 'node tools/ci_result.mjs gate --dir <that> --baseline docs/v0.1.0/baseline.json --expected-jobs <the 12> --commit c583c735a2890044e2ef05175b2a1c6a0b03c96f --run-id 52469990622 --run-attempt 1' exits 0 and reports green. A Linux, macOS or Windows test job that silently runs no tests (for example an early exit 0 in tools/ci.sh or a filtered cargo test) promotes. Under the raised bar that silent skip must be red. Add per-job minimum test and gate counts, or a required-suite check, to baseline.json and the gate, plus a failing-first test. Also, a malformed NEEDS_JSON silently falls back to {}; it should be red. (2) The evidence README is now wrong. It says attack run 52460827858 and revert run 52466223584 'remain queued/not cancelled' and that full results will attach later. Both completed with one job missing: macos-arm64 in the attack run and ci-self-check-macos-arm64 in the revert run. GitHub cancelled each one ('job was not acquired by Runner of type hosted even after multiple attempts'). The README also never cites the complete run 52469990622 or its ci-result-c583c735 artifact. Update the evidence with the final per-run job and result-file status. Record that the revert-green proof on macOS ARM64 comes from 52469990622 (same code tree as fe488841). Record that wasm-determinism is red because the wasm-linux artifact is missing after the base-red Linux job fails.",
-   "since": "2026-12-29T04:43:30Z",
-   "submitted": "2026-12-29T07:07:04Z",
-   "until": "2026-12-29T23:46:56Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "docs/v0.1.0/BASELINE.md",
-    "docs/v0.1.0/baseline.json",
-    "tools/ci.sh",
-    "tools/ci_result.mjs"
-   ]
-  },
   "R04": {
    "agent": "maple",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
