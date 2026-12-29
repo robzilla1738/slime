@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[path = "support/mod.rs"]
+mod support;
 
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
@@ -667,12 +669,13 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     );
     let srv_pkg = write_pkg(&dir, "srv1000", &srv_src);
     let srv_bin = build_native(&srv_pkg, &dir.join("out"), "srv1000");
-    let mut child = Command::new(&srv_bin)
+    let mut srv_cmd = Command::new(&srv_bin);
+    srv_cmd
         .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn srv1000");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn srv1000");
 
     // Wait until server is accepting.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -754,7 +757,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     drop(slow_conns);
 
     // Clean SIGTERM shutdown.
-    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    support::request_graceful_shutdown(&child);
     let status = child.wait().expect("wait srv1000");
     assert!(status.success(), "srv1000 exited abnormally: {status:?}");
     let _ = fs::remove_dir_all(&dir);
@@ -801,12 +804,13 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     );
     let srv_pkg = write_pkg(&dir, "srv_hol", &srv_src);
     let srv_bin = build_native(&srv_pkg, &dir.join("out"), "srv_hol");
-    let mut child = Command::new(&srv_bin)
+    let mut srv_cmd = Command::new(&srv_bin);
+    srv_cmd
         .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn srv_hol");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn srv_hol");
 
     let start_dl = Instant::now() + Duration::from_secs(5);
     loop {
@@ -862,7 +866,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     assert!(pbuf.ends_with(b"fast"), "expected pipelined /after body at end (len={}, ms={pipe_ms})", pbuf.len());
     drop(pipe);
 
-    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    support::request_graceful_shutdown(&child);
     let status = child.wait().expect("wait srv_hol");
     assert!(status.success(), "srv_hol exited abnormally: {status:?}");
     let _ = fs::remove_dir_all(&dir);

@@ -19,6 +19,7 @@
 #if defined(_WIN32)
 #include <direct.h>
 #include <io.h>
+#include <windows.h>
 #define slime_getcwd _getcwd
 #else
 #include <unistd.h>
@@ -78,10 +79,26 @@ uint32_t slime_cap_process_env(
     return 0u;
 }
 
+#if defined(_WIN32)
+static BOOL WINAPI on_console_ctrl(DWORD type) {
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        s_shutdown_requested = 1;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+#endif
+
 void slime_cap_process_install_shutdown_signals(void) {
 #if defined(_WIN32)
     (void)signal(SIGINT, on_shutdown_signal);
     (void)signal(SIGTERM, on_shutdown_signal);
+    (void)SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 #else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
