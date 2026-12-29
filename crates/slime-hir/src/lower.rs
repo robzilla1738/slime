@@ -1602,12 +1602,14 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             // A standalone standard module supplies its own inherent impls.
-            // These intrinsics instead call private free functions during MIR
-            // lowering, so their contract modules are required in both modes.
-            if self.is_std_source && !matches!(method.as_str(), "sort_by" | "remove" | "swap_remove") {
-                continue;
-            }
-            for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
+            // Intrinsics also call private free functions during MIR lowering.
+            // Resolve their transitive contract dependencies in either mode.
+            let modules = if self.is_std_source {
+                slime_diagnostics::builtins::std_helper_modules_for_method(&method)
+            } else {
+                slime_diagnostics::builtins::std_modules_for_method(&method)
+            };
+            for &mod_name in modules {
                 // Package imports and the currently compiled embedded source
                 // are already present. Never import their inherent impls twice.
                 if crate::std_imports::embedded_file_id(mod_name)
