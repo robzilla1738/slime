@@ -149,6 +149,12 @@ slime run sort-team.slime --backend vm|jit|native --no-record     # prints bo on
 slime run first.slime --backend vm|jit|native --no-record         # prints 8 on all three
 ```
 
+The same four `slime check` cases and three-backend runs were repeated with the
+`cargo build --locked --release -p slime-cli` binary from commit `428a4377`
+with identical results (`sort.slime`, `sort-team.slime`, `first.slime` exit 0;
+`move.slime` exits non-zero with `E0404` at `:6:17`; `sort-team` prints `bo`
+and `first` prints `8` on VM, JIT and native).
+
 ### Engine coverage
 
 - VM, Cranelift JIT and native LLVM `-O3`: new sort/reborrow tests in
@@ -198,11 +204,17 @@ their measurements remain with their owning orders and R19.
 - The full R03 1,167-case unsafe corpus is not available on this base; only the
   144 paired `owner_moves.rs` cases, the slime-check tests and 80 generated
   unsafe twins were rerun here.
-- R03 is an active concurrent claim on `crates/slime-check/src/{checker,views}.rs`
-  in the shared ledger; this branch contains the loop-break fix in those files
-  and cannot renew its claim until R03 releases them. If R03 lands first, its
-  loop-origin changes may cover the same case; otherwise this change needs the
-  path claim released before `swarm.py submit` can accept the diff.
+- **Submission blocker (current):** R03 is an active concurrent claim on
+  `crates/slime-check/src/{checker,views}.rs` in the shared ledger. This branch
+  implements the loop-break fix in those files, but `swarm.py renew R04 --writes ...`
+  was refused with `overlap at R04: R03 holds crates/slime-check/src/checker.rs`,
+  and `swarm.py submit` was refused with `R04 doesn't hold
+  crates/slime-check/src/checker.rs, crates/slime-check/src/views.rs`. R03 is
+  currently in an active returned-review cycle and still owns those paths. A
+  temporary local merge of R03 commit `1e2b37d3` with this branch (taking R03's
+  checker/views files) passed `r04_generated` (200 valid + 80 unsafe) and
+  `r04_sort_reborrows` (5 tests), so the work is ready to submit as soon as
+  those paths are released or R03 is merged into the base.
 - Full workspace `bash tools/ci.sh`, strict workspace clippy and Linux/Windows
   qualification were not run in this order; strict clippy has pre-existing base
   failures in `slime-syntax`, `slime-mir/src/move_states.rs`, and
