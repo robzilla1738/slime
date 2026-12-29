@@ -645,7 +645,6 @@ static int run_mode(const char *edits_path, const char *manifest_path, const cha
     }
     fclose(f);
 
-    char libs[MAX_EDITS][2048];
     memset(libs, 0, sizeof libs);
     int nlibs = 0;
     f = fopen(manifest_path, "r");
