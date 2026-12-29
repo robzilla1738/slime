@@ -10,6 +10,33 @@ fn number(arg: str) -> u32 {
     value
 }
 
+// The zero-one principle lets this enumerate every result pattern of
+// each comparison network. Include partial leaves through whole-sort tests.
+@no_alloc
+fn binary_rows(mut a: [u32], patterns: u32) {
+    for mask in 0u32..patterns {
+        let mut ones = 0usize
+        for i in 0usize..a.len() {
+            let bit = (mask >> i.to_u32()) & 1u32
+            a[i] = bit
+            ones += bit.to_usize()
+        }
+        sort_unstable(mut a)
+        for i in 0usize..a.len() {
+            let expected = if i < a.len() - ones { 0u32 } else { 1u32 }
+            assert a[i] == expected
+        }
+    }
+}
+
+fn networks() uses { Console } {
+    let mut eight = [0u32; 8]
+    let mut sixteen = [0u32; 16]
+    binary_rows(mut eight, 256u32)
+    binary_rows(mut sixteen, 65536u32)
+    println(65792u32)
+}
+
 fn sorting(op: str, n: u32, seed: u32) uses { Clock, Console } {
     let mut random = seed
     let mut data: Vec<u32> = Vec.with_capacity(n.to_usize())
@@ -71,6 +98,7 @@ fn remove_keys(op: str, n: u32) uses { Clock, Console } {
 
 pub fn main() uses { Clock, Console, Process } {
     let op = Process.arg(1u32)
+    if op == "networks" { networks(); return }
     let n = number(Process.arg(2u32).as_str())
     let seed = number(Process.arg(3u32).as_str())
     if op == "map_remove" || op == "set_remove" {

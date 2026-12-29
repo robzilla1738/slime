@@ -74,6 +74,10 @@ def main():
         parser.error("expected at least one trial and one measurement set")
     for path in (args.slime, args.rust):
         print(path, hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
+    patterns = subprocess.check_output([args.slime, "networks"], text=True, timeout=60)
+    if patterns.strip() != "65792":
+        raise ValueError("incomplete sorting network verification")
+    print("All 65,792 binary input patterns passed", flush=True)
     failures = [] if args.pairs_only else growth(args.slime, args.rust, args.runs)
     if not args.growth_only:
         for op in SORTS:
