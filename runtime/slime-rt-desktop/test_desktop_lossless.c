@@ -5,6 +5,9 @@
  * - real-file grants, atomic sibling replacement, read streaming boundaries,
  *   fault injection and crash points (compiled with -DSLIME_DESKTOP_TEST_HOOKS)
  */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_POSIX_C_SOURCE) && !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -37,6 +40,32 @@ int32_t slime_cap_desktop_clipboard_set(uint64_t win, const uint8_t *ptr, uint64
 #define FOUR_MIB (4u * 1024u * 1024u)
 
 static int failures = 0;
+
+static int utf8_ok(const uint8_t *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t b0 = s[i];
+        if (b0 < 0x80u) { i++; continue; }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= n || (s[i + 1u] & 0xC0u) != 0x80u) return 0;
+            i += 2u; continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= n || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12u) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 6u) | (uint32_t)(s[i + 2u] & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
+            i += 3u; continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= n || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18u) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 12u) | ((uint32_t)(s[i + 2u] & 0x3Fu) << 6u) | (uint32_t)(s[i + 3u] & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
+            i += 4u; continue;
+        }
+        return 0;
+    }
+    return 1;
+}
 
 #define CHECK(cond, ...) do { \
     if (!(cond)) { \
@@ -195,6 +224,22 @@ static void test_clipboard_desktop_core(void) {
     st = slime_desktop_clipboard_set(ctx, win, bad, sizeof(bad) - 1u);
     CHECK(st == SLIME_IO_ERR_INVALID_INPUT, "desktop invalid set st=%d", (int)st);
 
+    /* True UTF-8 display names survive long names and safe truncation. */
+    const char *note_name = "note-\xE6\x9D\xB1\xE4\xBA\xAC-\xF0\x9F\x9A\x80.txt";
+    const uint8_t body[] = "body";
+    CHECK(slime_desktop_replay_queue_open_file(ctx, note_name, body, sizeof(body) - 1u) == SLIME_IO_OK, "queue unicode name");
+    uint64_t fh = 0;
+    char cap_name[9];
+    size_t cap_len = 0;
+    CHECK(slime_desktop_open_file_dialog(ctx, win, "x", NULL, &fh, cap_name, sizeof(cap_name), &cap_len) == SLIME_IO_OK,
+          "open unicode replay");
+    CHECK(cap_len == strlen(cap_name) && utf8_ok((const uint8_t *)cap_name, cap_len), "unicode name truncation valid");
+    const char *full_name = NULL; size_t full_len = 0;
+    CHECK(slime_desktop_file_display_name(ctx, fh, &full_name, &full_len) == SLIME_IO_OK &&
+          full_len == strlen(note_name) && memcmp(full_name, note_name, full_len) == 0,
+          "unicode full display name preserved");
+    CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK, "close unicode open");
+
     CHECK(slime_desktop_close(ctx, win) == SLIME_IO_OK, "close win");
     slime_desktop_destroy(ctx);
 }
@@ -209,6 +254,11 @@ static void test_replay_save_staging(void) {
     size_t nlen = 0, wr = 0;
     const uint8_t *saved = NULL;
     size_t saved_len = 0;
+
+    CHECK(slime_desktop_open_file_dialog(ctx, win, "a.txt", NULL, &fh, NULL, 0, NULL) == SLIME_IO_ERR_CANCELLED,
+          "cancelled open dialog when no grant is queued");
+    CHECK(slime_desktop_save_file_dialog(ctx, win, "a.txt", NULL, &fh, NULL, 0, NULL) == SLIME_IO_ERR_CANCELLED,
+          "cancelled save dialog when no grant is queued");
 
     const uint8_t old_data[] = "old-document";
     CHECK(slime_desktop_replay_queue_save_file(ctx, "doc.txt") == SLIME_IO_OK, "queue save old");
@@ -285,10 +335,13 @@ static void test_real_files(void) {
         uint64_t fh = 0;
         char name[256]; size_t nlen = 0, wr = 0;
         CHECK(slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK, "grant save");
-        CHECK(nlen == 11u && memcmp(name, "diary.txt", 9u) == 0, "save display name '%s' len=%zu", name, nlen);
+        CHECK(nlen == 9u && memcmp(name, "diary.txt", 9u) == 0, "save display name '%s' len=%zu", name, nlen);
         const char *fresh = "NEW-CONTENT-0123456789";
         CHECK(slime_desktop_file_write(ctx, fh, (const uint8_t *)fresh, strlen(fresh), &wr) == SLIME_IO_OK &&
               wr == strlen(fresh), "write fresh");
+        char during[512]; test_list_dir(dir, during, sizeof(during));
+        CHECK(strstr(during, ".slime-save-") != NULL && strstr(during, "diary.txt") != NULL,
+              "staged sibling temp exists during save: %s", during);
         char oldbuf[64] = {0};
         fp = fopen(target, "rb");
         CHECK(fp != NULL, "reopen old during save");
@@ -308,6 +361,34 @@ static void test_real_files(void) {
         char listing[512]; test_list_dir(dir, listing, sizeof(listing));
         CHECK(strstr(listing, "diary.txt") != NULL && strchr(listing, ',') == NULL,
               "no stale temp after commit: %s", listing);
+    }
+
+    /* Atomic save of more than 4 MiB through the real-file grant. */
+    {
+        size_t sz = FOUR_MIB + 1u;
+        uint8_t *data = (uint8_t *)malloc(sz);
+        CHECK(data != NULL, "alloc big save");
+        if (data) {
+            for (size_t i = 0; i < sz; i++) data[i] = (uint8_t)('A' + (i % 26u));
+            FILE *fp = fopen(target, "wb");
+            if (fp) { fputs("BIG-OLD", fp); fclose(fp); }
+            uint64_t fh = 0; char name[128]; size_t nlen = 0, wr = 0;
+            CHECK(slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK, "grant big save");
+            CHECK(slime_desktop_file_write(ctx, fh, data, sz, &wr) == SLIME_IO_OK && wr == sz, "write big save %zu", wr);
+            CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK, "close big save");
+            fp = fopen(target, "rb");
+            CHECK(fp != NULL, "open big saved");
+            if (fp) {
+                uint8_t *rb = (uint8_t *)malloc(sz);
+                size_t n = rb ? fread(rb, 1u, sz, fp) : 0u;
+                fclose(fp);
+                if (rb) {
+                    CHECK(n == sz && memcmp(rb, data, sz) == 0, "big saved exact got=%zu want=%zu", n, sz);
+                    free(rb);
+                }
+            }
+            free(data);
+        }
     }
 
     /* Open read boundaries around 4 MiB through the real-file grant. */
@@ -353,7 +434,12 @@ static void test_real_files(void) {
         char small[12]; size_t nlen = 0;
         CHECK(slime_desktop_test_grant_path(ctx, win, 0, path, &fh, small, sizeof(small), &nlen) == SLIME_IO_OK, "long name grant");
         CHECK(strlen(small) <= sizeof(small) - 1u, "name buffer bounded");
-        CHECK(strlen(small) < sizeof(small) - 1u || small[sizeof(small) - 2u] != '\0', "name truncation");
+        CHECK(nlen == strlen(small), "name length matches written");
+        CHECK(utf8_ok((const uint8_t *)small, strlen(small)), "truncated name is complete UTF-8");
+        const char *full_name = NULL; size_t full_len = 0;
+        CHECK(slime_desktop_file_display_name(ctx, fh, &full_name, &full_len) == SLIME_IO_OK &&
+              full_len == strlen(longname) && memcmp(full_name, longname, full_len) == 0,
+              "full display name preserved");
         CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK, "close long name");
         unlink(path);
     }
@@ -388,6 +474,34 @@ static void test_real_files(void) {
         unsetenv("SLIME_DESKTOP_TEST_FAIL_WRITE_AFTER");
         char listing[512]; test_list_dir(dir, listing, sizeof(listing));
         CHECK(strstr(listing, "slime-save") == NULL, "temp removed after failure: %s", listing);
+    }
+
+    /* Real kernel file-size limit causes a short write/EFBIG; old survives. */
+    {
+        FILE *fp = fopen(target, "wb"); if (fp) { fputs("RLIMIT-OLD", fp); fclose(fp); }
+        pid_t pid = fork();
+        CHECK(pid >= 0, "fork rlimit");
+        if (pid == 0) {
+            struct rlimit rl;
+            rl.rlim_cur = 32;
+            rl.rlim_max = 32;
+            (void)setrlimit(RLIMIT_FSIZE, &rl);
+            signal(SIGXFSZ, SIG_IGN);
+            slime_desktop_v1_t *c = NULL; uint64_t w = 0;
+            if (slime_desktop_create_headless(0, &c) != SLIME_IO_OK) _exit(3);
+            if (slime_desktop_open(c, "r", 320, 200, 0, &w) != SLIME_IO_OK) _exit(4);
+            uint64_t fh = 0; char nm[128]; size_t nl = 0, ww = 0;
+            if (slime_desktop_test_grant_path(c, w, 1, target, &fh, nm, sizeof(nm), &nl) != SLIME_IO_OK) _exit(5);
+            char big[256]; memset(big, 'Z', sizeof(big));
+            slime_io_err_t st = slime_desktop_file_write(c, fh, (const uint8_t *)big, sizeof(big), &ww);
+            slime_io_err_t cst = slime_desktop_file_close(c, fh);
+            _exit((st != SLIME_IO_OK && cst != SLIME_IO_OK) ? 0 : 6);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "RLIMIT write should fail cleanly status=%d", status);
+        char rb[64] = {0}; fp = fopen(target, "rb");
+        if (fp) { size_t n = fread(rb, 1u, sizeof(rb) - 1u, fp); fclose(fp); CHECK(n == 10u && memcmp(rb, "RLIMIT-OLD", 10u) == 0, "old survives RLIMIT"); }
     }
 
     /* Injected fsync/rename failure preserves original and removes temp. */
@@ -450,7 +564,7 @@ static void test_crash_points(void) {
         CHECK(pid >= 0, "fork");
         if (pid == 0) {
             setenv("SLIME_DESKTOP_TEST_WRITE_CHUNK", "4", 1);
-            char val[32]; snprintf(val, sizeof(val), "%d", crash_at);
+            char val[32]; snprintf(val, sizeof(val), "write:%d", crash_at);
             setenv("SLIME_DESKTOP_TEST_CRASH_AT", val, 1);
             slime_desktop_v1_t *ctx = NULL; uint64_t win = 0;
             if (slime_desktop_create_headless(0, &ctx) != SLIME_IO_OK) _exit(3);
@@ -470,6 +584,43 @@ static void test_crash_points(void) {
         int is_new = got == strlen(new_content) && memcmp(rb, new_content, got) == 0;
         CHECK(is_old || is_new, "crash_at=%d produced partial target (%zu bytes): %.*s", crash_at, got, (int)got, rb);
         /* Clean orphan temp from a killed writer; target must remain whole. */
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (strncmp(e->d_name, ".slime-save-", 12) == 0) {
+                    char p[512]; make_path(p, sizeof(p), dir, e->d_name); unlink(p);
+                }
+            }
+            closedir(d);
+        }
+    }
+    /* Crash at fsync/before rename/after rename keeps whole old or whole new. */
+    const char *stages[] = { "fsync", "before_rename", "after_rename" };
+    for (int si = 0; si < 3; si++) {
+        FILE *fp = fopen(target, "wb");
+        if (fp) { fputs(old_content, fp); fclose(fp); }
+        pid_t pid = fork();
+        CHECK(pid >= 0, "fork stage");
+        if (pid == 0) {
+            setenv("SLIME_DESKTOP_TEST_CRASH_AT", stages[si], 1);
+            slime_desktop_v1_t *ctx = NULL; uint64_t win = 0;
+            if (slime_desktop_create_headless(0, &ctx) != SLIME_IO_OK) _exit(3);
+            if (slime_desktop_open(ctx, "c", 320, 200, 0, &win) != SLIME_IO_OK) _exit(4);
+            uint64_t fh = 0; char name[128]; size_t nlen = 0, wr = 0;
+            if (slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) != SLIME_IO_OK) _exit(5);
+            (void)slime_desktop_file_write(ctx, fh, (const uint8_t *)new_content, strlen(new_content), &wr);
+            (void)slime_desktop_file_close(ctx, fh);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        char rb[128] = {0}; size_t got = 0;
+        fp = fopen(target, "rb");
+        if (fp) { got = fread(rb, 1u, sizeof(rb) - 1u, fp); fclose(fp); }
+        int is_old = got == strlen(old_content) && memcmp(rb, old_content, got) == 0;
+        int is_new = got == strlen(new_content) && memcmp(rb, new_content, got) == 0;
+        CHECK(is_old || is_new, "stage %s left partial target (%zu bytes)", stages[si], got);
         DIR *d = opendir(dir);
         if (d) {
             struct dirent *e;
