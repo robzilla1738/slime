@@ -522,7 +522,6 @@ fn pure_test_trivia_shift_keeps_hover_lookup_in_sync() {
 }
 
 #[test]
-#[ignore = "R13 10,000 mixed edit differential trial"]
 fn mixed_edits_10k() {
     run_trial(10_000, 0x1234_5678_9abc_def0, 500);
 }

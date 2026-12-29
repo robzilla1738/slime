@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use slime_db::SlimeDb;
 
 fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(root) else { return };
-    for entry in rd.flatten() {
+    for entry in fs::read_dir(root).expect("read repository directory") {
+        let entry = entry.expect("read repository entry");
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -21,14 +21,8 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
             }
             collect_files(&path, out);
         } else if name.ends_with(".slime") {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel.contains("docs/v0.1.0/evidence/0.0.10/check-only") {
-                continue;
-            }
+            // This suite only asks the checker about source and navigation.
+            // It never executes the indexed programs.
             out.push(path);
         }
     }
@@ -223,7 +217,6 @@ fn compare(warm: &SlimeDb, clean: &SlimeDb, id: slime_diagnostics::FileId, ctx: 
 }
 
 #[test]
-#[ignore = "R13 100,000-edit repository attack; set R13_ATTACK_EDITS for a subset"]
 fn repo_files_random_edits_match_clean_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -258,7 +251,7 @@ fn repo_files_random_edits_match_clean_check() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(text) = fs::read_to_string(path) else { continue };
+        let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{rel}: {e}"));
         let edits = base + usize::from(file_index < remainder);
         let mut warm = SlimeDb::new();
         let wr = warm.set_file(&rel, &text);
@@ -292,6 +285,7 @@ fn repo_files_random_edits_match_clean_check() {
             eprintln!("attack progress files={}/{} edits={edits_done}", file_index + 1, files.len());
         }
     }
+    assert_eq!(edits_done, total_edits);
     println!(
         "R13_ATTACK_OK files={} edits={} seed={seed:#x}",
         files.len(),
