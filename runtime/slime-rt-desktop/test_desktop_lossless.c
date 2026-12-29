@@ -146,8 +146,12 @@ static void test_clipboard_cap(void) {
         }
     }
 
-    /* 64 MiB + 1 is above the documented supported limit. */
+    /* 64 MiB + 1 is above the documented supported limit and leaves the previous text. */
     {
+        const char keep[] = "keep-\xE6\x9D\xB1-\xF0\x9F\x9A\x80";
+        const size_t keep_len = sizeof(keep) - 1u;
+        CHECK(slime_cap_desktop_clipboard_set(win, (const uint8_t *)keep, keep_len) == SLIME_IO_OK,
+              "set keep before max+1");
         size_t n = CLIPBOARD_MAX + 1u;
         uint8_t *in = (uint8_t *)malloc(n);
         CHECK(in != NULL, "alloc max+1");
@@ -157,6 +161,12 @@ static void test_clipboard_cap(void) {
             CHECK(st == SLIME_IO_ERR_LIMIT_EXCEEDED, "set max+1 st=%d want=%d", st, SLIME_IO_ERR_LIMIT_EXCEEDED);
             free(in);
         }
+        uint8_t *out = NULL;
+        uint64_t got = 0;
+        int32_t gst = slime_cap_desktop_clipboard_get(win, &out, &got);
+        CHECK(gst == SLIME_IO_OK && got == keep_len && memcmp(out, keep, keep_len) == 0,
+              "clipboard unchanged after max+1 set st=%d got=%llu", gst, (unsigned long long)got);
+        free(out);
     }
 
     /* Invalid UTF-8 must fail and must not replace the previous clipboard. */
@@ -536,6 +546,37 @@ static void test_real_files(void) {
         if (fp) { size_t n = fread(rb, 1u, sizeof(rb) - 1u, fp); fclose(fp); CHECK(n == 11u && memcmp(rb, "ABANDON-OLD", 11u) == 0, "old survives abandoned save"); }
         char listing[512]; test_list_dir(dir, listing, sizeof(listing));
         CHECK(strstr(listing, "slime-save") == NULL, "temp removed after abandon: %s", listing);
+    }
+
+    /* Sequential writes on one save handle stage and append as one unit. */
+    {
+        FILE *fp = fopen(target, "wb"); if (fp) { fputs("MULTI-OLD", fp); fclose(fp); }
+        uint64_t fh = 0; char name[128]; size_t nlen = 0, wr = 0;
+        CHECK(slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK, "grant multiwrite");
+        CHECK(slime_desktop_file_write(ctx, fh, (const uint8_t *)"part-", 5u, &wr) == SLIME_IO_OK && wr == 5u, "multiwrite first");
+        CHECK(slime_desktop_file_write(ctx, fh, (const uint8_t *)"\xE6\x9D\xB1\xF0\x9F\x9A\x80", 7u, &wr) == SLIME_IO_OK && wr == 7u, "multiwrite second");
+        char rb[64] = {0}; fp = fopen(target, "rb");
+        if (fp) { size_t n = fread(rb, 1u, sizeof(rb) - 1u, fp); fclose(fp); CHECK(n == 9u && memcmp(rb, "MULTI-OLD", 9u) == 0, "target old during multiwrite"); }
+        CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK, "multiwrite close");
+        memset(rb, 0, sizeof(rb)); fp = fopen(target, "rb");
+        if (fp) { size_t n = fread(rb, 1u, sizeof(rb) - 1u, fp); fclose(fp); CHECK(n == 12u && memcmp(rb, "part-\xE6\x9D\xB1\xF0\x9F\x9A\x80", 12u) == 0, "multiwrite exact"); }
+    }
+
+    /* A failure on the second write discards the whole staged file. */
+    {
+        FILE *fp = fopen(target, "wb"); if (fp) { fputs("KEEP-MULTI", fp); fclose(fp); }
+        uint64_t fh = 0; char name[128]; size_t nlen = 0, wr = 0;
+        CHECK(slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK, "grant multibfail");
+        CHECK(slime_desktop_file_write(ctx, fh, (const uint8_t *)"first-", 6u, &wr) == SLIME_IO_OK && wr == 6u, "multibfail first");
+        setenv("SLIME_DESKTOP_TEST_FAIL_WRITE_AFTER", "2", 1);
+        slime_io_err_t st = slime_desktop_file_write(ctx, fh, (const uint8_t *)"second", 6u, &wr);
+        unsetenv("SLIME_DESKTOP_TEST_FAIL_WRITE_AFTER");
+        CHECK(st == SLIME_IO_ERR_NO_SPACE && wr == 2u, "multibfail second st=%d wr=%zu", (int)st, wr);
+        CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_ERR_NO_SPACE, "multibfail close");
+        char rb[64] = {0}; fp = fopen(target, "rb");
+        if (fp) { size_t n = fread(rb, 1u, sizeof(rb) - 1u, fp); fclose(fp); CHECK(n == 10u && memcmp(rb, "KEEP-MULTI", 10u) == 0, "old survives multiwrite failure"); }
+        char listing[512]; test_list_dir(dir, listing, sizeof(listing));
+        CHECK(strstr(listing, "slime-save") == NULL, "temp removed after multiwrite failure: %s", listing);
     }
 
     CHECK(slime_desktop_close(ctx, win) == SLIME_IO_OK, "close win");
