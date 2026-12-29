@@ -8,8 +8,13 @@ use slime_fuzz::{
 #[test]
 fn shrink_across_seed_extremes_keeps_both_endpoints_and_rebuilds_answers() {
     for seed in [0, u64::MAX] {
-        let p = generate_positive(seed, 7).unwrap();
-        assert_eq!(p.source, generate_positive(seed, 7).unwrap().source);
+        let p = generate_positive(seed, 7).expect("generate positive program");
+        assert_eq!(
+            p.source,
+            generate_positive(seed, 7)
+                .expect("generate positive program")
+                .source
+        );
         let values: Vec<_> = p
             .sections
             .iter()
@@ -19,7 +24,7 @@ fn shrink_across_seed_extremes_keeps_both_endpoints_and_rebuilds_answers() {
             })
             .collect();
         let (first, a) = values[0];
-        let (last, b) = *values.last().unwrap();
+        let (last, b) = *values.last().expect("last positive section");
         assert_ne!(first, last);
         let shrunk = shrink_sections(&p, |c| {
             [first, last]
