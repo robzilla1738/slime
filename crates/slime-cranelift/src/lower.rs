@@ -1648,16 +1648,6 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         };
                         self.runtime_call(Helper::PrintUnsigned, &[self.ctx_ptr, wide, nl])?
                     }
-                    PrintFormat::F32 => {
-                        let op = value.as_ref().ok_or("missing print f32 operand")?;
-                        let (v, _) = self.eval_operand_scalar(op, *span)?;
-                        self.runtime_call(Helper::PrintF32, &[self.ctx_ptr, v, nl])?
-                    }
-                    PrintFormat::F64 => {
-                        let op = value.as_ref().ok_or("missing print f64 operand")?;
-                        let (v, _) = self.eval_operand_scalar(op, *span)?;
-                        self.runtime_call(Helper::PrintF64, &[self.ctx_ptr, v, nl])?
-                    }
                 };
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span)?;

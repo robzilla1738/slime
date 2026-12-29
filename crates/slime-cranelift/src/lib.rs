@@ -9,6 +9,8 @@
 mod callback;
 mod edit;
 pub mod layout;
+#[cfg(unix)]
+mod net_wait;
 pub mod lower;
 pub mod runtime;
 pub mod session;

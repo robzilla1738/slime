@@ -768,8 +768,6 @@ impl JitHostState {
             ("slime_rt_print_bool", rt_print_bool as *const u8),
             ("slime_rt_print_signed", rt_print_signed as *const u8),
             ("slime_rt_print_unsigned", rt_print_unsigned as *const u8),
-            ("slime_rt_print_f32", rt_print_f32 as *const u8),
-            ("slime_rt_print_f64", rt_print_f64 as *const u8),
             ("slime_rt_shadow_frame_push", rt_shadow_frame_push as *const u8),
             ("slime_rt_shadow_frame_pop", rt_shadow_frame_pop as *const u8),
             ("slime_rt_shadow_register_slot", rt_shadow_register_slot as *const u8),
@@ -2945,30 +2943,6 @@ extern "C" fn rt_print_signed(ctx: *mut JitContext, val: i64, newline: u32) -> u
 }
 
 extern "C" fn rt_print_unsigned(ctx: *mut JitContext, val: u64, newline: u32) -> u32 {
-    use std::fmt::Write as _;
-    with_host_mut(ctx, |host| {
-        let _ = write!(host.stdout, "{val}");
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_f32(ctx: *mut JitContext, val: f32, newline: u32) -> u32 {
-    use std::fmt::Write as _;
-    with_host_mut(ctx, |host| {
-        let _ = write!(host.stdout, "{val}");
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_f64(ctx: *mut JitContext, val: f64, newline: u32) -> u32 {
     use std::fmt::Write as _;
     with_host_mut(ctx, |host| {
         let _ = write!(host.stdout, "{val}");

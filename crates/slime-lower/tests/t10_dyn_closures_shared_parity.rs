@@ -291,7 +291,7 @@ pub fn run_fmt_special_floats() -> i32 {
     let ok1 = if s1 == "NaN" { 1i32 } else { 0i32 }
     let ok2 = if s2 == "Inf" { 2i32 } else { 0i32 }
     let ok3 = if s3 == "-Inf" { 4i32 } else { 0i32 }
-    let ok4 = if s4 == "Inf" { 8i32 } else { 0i32 }
+    let ok4 = if s4 == "100000000000000000000.0" { 8i32 } else { 0i32 }
     ok1 + ok2 + ok3 + ok4
 }
 "#;
@@ -469,7 +469,7 @@ fn t10_flagship_programs_4_backend_parity() {
     // total = 4 + (-21) + 18 + 8 + 107 + 1 = 117
     run_all_4_backends("pratt", PRATT_SRC, &[("run_pratt", 117)]);
 
-    // Fused iterator chains + #189 NaN/Inf/-Inf/huge :.1 formatting:
+    // Fused iterator chains + #189 NaN/Inf/-Inf/finite huge :.1 formatting:
     // positives: 1,3,5,2,4,6,7,8,9 (cnt=9)
     // mapped (3x+1): 4,10,16,7,13,19,22,25,28 -> sum = 144
     // folded (>2): 10+3+5+6+4+7+8+9 = 52

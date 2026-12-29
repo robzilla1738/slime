@@ -1182,7 +1182,13 @@ pub fn cmd_run(
         }
         Ok(Some(0))
     };
-    let uses_tls = mir.functions.iter().any(|f| {
+    // Only the target function's reachable call graph decides whether Net
+    // needs the TLS RPC sidecar. Importing `std.http` for `serve` also pulls
+    // client helpers carrying `Tls` calls into the MIR module; scanning every
+    // function would route server-only sockets through the sidecar and lose
+    // direct host descriptors for readiness parking.
+    let (live_for_tls, _) = slime_mir::tree_shake(&mir, &[func.id]);
+    let uses_tls = live_for_tls.functions.iter().any(|f| {
         f.blocks.iter().any(|b| {
             b.stmts.iter().any(|s| {
                 matches!(s, slime_mir::Statement::CapabilityCall { cap, .. } if cap == "Tls")

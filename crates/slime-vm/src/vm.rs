@@ -2583,22 +2583,6 @@ impl<'m> Vm<'m> {
                             other => return Err(VmError::Runtime(format!("expected unsigned int for print, got {other:?}"))),
                         }
                     }
-                    PrintFormat::F32 => {
-                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
-                        let Value::F32(f) = self.eval_operand(frame_idx, op, *span)? else {
-                            return Err(VmError::Runtime("expected f32 for print".into()));
-                        };
-                        use std::fmt::Write as _;
-                        let _ = write!(self.stdout, "{f}");
-                    }
-                    PrintFormat::F64 => {
-                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
-                        let Value::F64(f) = self.eval_operand(frame_idx, op, *span)? else {
-                            return Err(VmError::Runtime("expected f64 for print".into()));
-                        };
-                        use std::fmt::Write as _;
-                        let _ = write!(self.stdout, "{f}");
-                    }
                 }
                 if *newline {
                     self.stdout.push('\n');
