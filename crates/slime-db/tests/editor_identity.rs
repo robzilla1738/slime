@@ -635,19 +635,24 @@ fn moving_a_callback_out_of_an_error_and_back_preserves_navigation() {
 
 #[test]
 fn moving_module_trust_rechecks_foreign_declarations() {
-    let body = "extern \"c\" fn get_byte() -> u8\nfn lookup() -> u8 { missing }\n";
-    let trusted = format!("@!trusted\n{body}");
+    let trusted = include_str!("../../../apps/slimegrep/native.slime");
+    let body = trusted.strip_prefix("@!trusted\n").unwrap();
+    let (header, funcs) = body.split_once("fn copy_name").unwrap();
+    let (copy, funcs) = funcs.split_once("fn send").unwrap();
+    let (send, fail) = funcs.split_once("fn fail").unwrap();
     let rotated = format!("{body}@!trusted\n");
+    let middle = format!("{header}fn fail{fail}@!trusted\nfn send{send}fn copy_name{copy}");
+    let removed = format!("{header}fn fail{fail}fn copy_name{copy}");
     let mut warm = SlimeDb::new();
-    for text in [&trusted, rotated.as_str(), body, &trusted, body] {
+    for text in [trusted, &rotated, &middle, &removed, trusted, body] {
         let mut clean = SlimeDb::new();
         let id = warm.set_file(PATH, text).file;
         let fresh = clean.set_file(PATH, text).file;
         let expected = clean.diagnostics_json(fresh);
-        if text == body {
-            assert!(expected.contains("E0221"), "{expected}");
+        if text == body || text == removed {
+            assert_eq!(expected.matches("E0221").count(), 18);
         }
-        assert_eq!(warm.diagnostics_json(id), expected, "{text}");
+        assert_eq!(warm.diagnostics_json(id), expected);
         compare_index(&warm, &clean, id, text);
     }
 }
