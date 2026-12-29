@@ -7,7 +7,7 @@ targets = ["native", "web"]
 name = "json"
 version = "0.3.0"
 source = "path:std"
-sha256 = "a1a0fe48c8dfe7d854f14c07cdf9900f542a4c47d12f4eb44438549610870f82"
+sha256 = "b252c7d50fb7e64fa984f20ce58ddd14d9b50c6a5e1e718f078fd824f8655c72"
 dependencies = []
 
 [[package]]
