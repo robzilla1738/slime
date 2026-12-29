@@ -674,3 +674,25 @@ fn switching_trust_in_equal_length_headers_rechecks_the_same_extern() {
         compare_index(&db, &fresh, id, &text);
     }
 }
+
+#[test]
+fn removed_geometry_helper_preserves_the_context_of_none() {
+    let source = include_str!("../../../packages/geom_3d/src/lib.slime");
+    let prefixed = format!("// edit 75144\n{source}");
+    let start = prefixed.find("@no_alloc\nfn slab_axis(").unwrap();
+    let end = prefixed.find("@no_alloc\npub fn ray_aabb(").unwrap();
+    let mut removed = prefixed.clone();
+    removed.replace_range(start..end, "");
+    let mut warm = SlimeDb::new();
+    for text in [source, &prefixed, &removed, source] {
+        let mut cold = SlimeDb::new();
+        let id = warm.set_file(PATH, text).file;
+        let fresh = cold.set_file(PATH, text).file;
+        assert_eq!(warm.diagnostics_json(id), cold.diagnostics_json(fresh));
+        let offset = text.rfind("None").unwrap() as u32;
+        let hover = warm.hover(id, offset).unwrap();
+        assert_eq!(hover, cold.hover(fresh, offset).unwrap());
+        assert_eq!(hover.type_str, "Option<f32>");
+        compare_index(&warm, &cold, id, text);
+    }
+}
