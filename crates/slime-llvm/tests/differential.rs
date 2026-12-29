@@ -2471,7 +2471,8 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
 #endif
                int main(void) {
                    int32_t arr[3] = { 10, 20, 30 };
-                   SliceI32 s = slice_id((SliceI32){ arr, 3 });
+                   SliceI32 arg = { arr, 3 };
+                   SliceI32 s = slice_id(arg);
                    Packet p = { 7, s };
                    printf("%d:%zu\n", pkt_sum(p), s.len);
                    return 0;

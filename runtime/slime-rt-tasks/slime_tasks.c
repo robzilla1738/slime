@@ -49,7 +49,10 @@ extern void slime_runtime_record_tls_flush(void);
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#pragma comment(lib, "ws2_32.lib")
 
 typedef CRITICAL_SECTION st_mutex_t;
 typedef CONDITION_VARIABLE st_cond_t;
@@ -2056,12 +2059,10 @@ struct slime_chan_t {
     uint64_t wait_gen;
     uint32_t os_waiters;
     uint64_t earliest_deadline_ns;
-#ifndef _WIN32
     size_t wake_waiters;
     int wake_read_fd;
     int wake_write_fd;
     bool wake_signaled;
-#endif
     st_blk_node_t *blk_send_head;
     st_blk_node_t *blk_send_tail;
     size_t blk_send_len;
@@ -2109,8 +2110,12 @@ static void chan_notify_locked(slime_chan_t *c) {
 }
 
 static void chan_signal_wake_locked(slime_chan_t *c) {
-#ifndef _WIN32
     if (c->wake_waiters && !c->wake_signaled) {
+#ifdef _WIN32
+        uint64_t one = 1;
+        int wr = send((SOCKET)(intptr_t)c->wake_write_fd, (const char *)&one, 1, 0);
+        c->wake_signaled = wr > 0 || WSAGetLastError() == WSAEWOULDBLOCK;
+#else
         uint64_t one = 1;
         size_t nbytes = (c->wake_write_fd == c->wake_read_fd) ? sizeof(one) : 1u;
         ssize_t wr;
@@ -2118,10 +2123,8 @@ static void chan_signal_wake_locked(slime_chan_t *c) {
             wr = write(c->wake_write_fd, &one, nbytes);
         } while (wr < 0 && errno == EINTR);
         c->wake_signaled = wr > 0 || errno == EAGAIN;
-    }
-#else
-    (void)c;
 #endif
+    }
 }
 
 /* Caller holds c->mu. Updates pool->earliest_timer_ns and wakes workers only
@@ -2278,10 +2281,8 @@ static slime_chan_t *chan_create_internal(
     st_mutex_init(&c->mu);
     st_cond_init(&c->wait_cv);
     c->earliest_deadline_ns = UINT64_MAX;
-#ifndef _WIN32
     c->wake_read_fd = -1;
     c->wake_write_fd = -1;
-#endif
     st_mutex_lock(&pool->mu);
     c->id = ++pool->next_sync_id;
     c->prev_chan = pool->last_chan;
@@ -2347,7 +2348,14 @@ void slime_chan_destroy(slime_chan_t *chan) {
     free(chan->recv_handoffs);
     free(chan->recv_timed_out);
     free(chan->buf);
-#ifndef _WIN32
+#ifdef _WIN32
+    if (chan->wake_read_fd >= 0) {
+        closesocket((SOCKET)(intptr_t)chan->wake_read_fd);
+    }
+    if (chan->wake_write_fd >= 0 && chan->wake_write_fd != chan->wake_read_fd) {
+        closesocket((SOCKET)(intptr_t)chan->wake_write_fd);
+    }
+#else
     if (chan->wake_read_fd >= 0) {
         close(chan->wake_read_fd);
     }
@@ -3874,7 +3882,28 @@ void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task) {
     publish_wakes(&wakes, pool);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+static void st_wake_wsa_startup(void) {
+    static volatile LONG state = 0;
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        WSADATA data;
+        (void)WSAStartup(MAKEWORD(2, 2), &data);
+        InterlockedExchange(&state, 2);
+    } else {
+        while (InterlockedCompareExchange(&state, 2, 2) != 2) Sleep(0);
+    }
+}
+static void wake_drain_fd(int rfd, bool is_eventfd) {
+    (void)is_eventfd;
+    uint8_t buf[64];
+    for (;;) {
+        int n = recvfrom((SOCKET)(intptr_t)rfd, (char *)buf, (int)sizeof(buf), 0, NULL, NULL);
+        if (n > 0) continue;
+        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
+        break;
+    }
+}
+#else
 static void wake_drain_fd(int rfd, bool is_eventfd) {
     if (is_eventfd) {
         uint64_t val = 0;
@@ -3896,51 +3925,80 @@ static void wake_drain_fd(int rfd, bool is_eventfd) {
 #endif
 
 int slime_chan_wake_fd(slime_chan_t *chan) {
-#ifdef _WIN32
-    (void)chan;
-    return -1;
-#else
     if (!chan) return -1;
     st_mutex_lock(&chan->mu);
     if (chan->wake_read_fd < 0) {
-#if defined(__linux__)
-        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (efd >= 0) {
-            chan->wake_read_fd = efd;
-            chan->wake_write_fd = efd;
-        }
-#else
-        int fds[2] = { -1, -1 };
-        if (pipe(fds) == 0) {
-            int ok = 1;
-            for (int i = 0; i < 2; i++) {
-                int fl = fcntl(fds[i], F_GETFL, 0);
-                int fdfl = fcntl(fds[i], F_GETFD, 0);
-                if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
-                    fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) < 0) {
-                    ok = 0;
+#ifdef _WIN32
+        st_wake_wsa_startup();
+        SOCKET rd = socket(AF_INET, SOCK_DGRAM, 0);
+        SOCKET wr = INVALID_SOCKET;
+        if (rd != INVALID_SOCKET) {
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(0x7f000001u);
+            addr.sin_port = 0;
+            if (bind(rd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                int alen = (int)sizeof(addr);
+                if (getsockname(rd, (struct sockaddr *)&addr, &alen) == 0) {
+                    wr = socket(AF_INET, SOCK_DGRAM, 0);
+                    if (wr != INVALID_SOCKET) {
+                        if (connect(wr, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                            u_long one = 1;
+                            (void)ioctlsocket(rd, FIONBIO, &one);
+                            (void)ioctlsocket(wr, FIONBIO, &one);
+                            chan->wake_read_fd = (int)(intptr_t)rd;
+                            chan->wake_write_fd = (int)(intptr_t)wr;
+                            rd = INVALID_SOCKET;
+                            wr = INVALID_SOCKET;
+                        } else {
+                            closesocket(wr);
+                            wr = INVALID_SOCKET;
+                        }
+                    }
                 }
             }
-            if (ok) {
-                chan->wake_read_fd = fds[0];
-                chan->wake_write_fd = fds[1];
-            } else {
-                close(fds[0]);
-                close(fds[1]);
+            if (rd != INVALID_SOCKET) closesocket(rd);
+            if (wr != INVALID_SOCKET) closesocket(wr);
+        }
+#else
+        if (chan->wake_read_fd < 0) {
+#if defined(__linux__)
+            int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (efd >= 0) {
+                chan->wake_read_fd = efd;
+                chan->wake_write_fd = efd;
             }
+#else
+            int fds[2] = { -1, -1 };
+            if (pipe(fds) == 0) {
+                int ok = 1;
+                for (int i = 0; i < 2; i++) {
+                    int fl = fcntl(fds[i], F_GETFL, 0);
+                    int fdfl = fcntl(fds[i], F_GETFD, 0);
+                    if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+                        fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) < 0) {
+                        ok = 0;
+                    }
+                }
+                if (ok) {
+                    chan->wake_read_fd = fds[0];
+                    chan->wake_write_fd = fds[1];
+                } else {
+                    close(fds[0]);
+                    close(fds[1]);
+                }
+            }
+#endif
         }
 #endif
     }
     int rfd = chan->wake_read_fd;
     st_mutex_unlock(&chan->mu);
     return rfd;
-#endif
 }
 
 void slime_chan_wake_arm(slime_chan_t *chan) {
-#ifdef _WIN32
-    (void)chan;
-#else
     if (!chan) return;
     st_mutex_lock(&chan->mu);
     if (chan->wake_read_fd >= 0) {
@@ -3955,18 +4013,13 @@ void slime_chan_wake_arm(slime_chan_t *chan) {
         chan->wake_waiters++;
     }
     st_mutex_unlock(&chan->mu);
-#endif
 }
 
 void slime_chan_wake_disarm(slime_chan_t *chan) {
-#ifdef _WIN32
-    (void)chan;
-#else
     if (!chan) return;
     st_mutex_lock(&chan->mu);
     if (chan->wake_waiters) chan->wake_waiters--;
     st_mutex_unlock(&chan->mu);
-#endif
 }
 
 /* Fair FIFO ticket lock */
@@ -5013,6 +5066,64 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
     return node.result;
 }
 #else
+#ifdef _WIN32
+static int task_wait_fds_win(const int *fds, const short *events, short *out_revents,
+                             size_t count, uint64_t deadline_ns) {
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (deadline_ns == 0) return 1;
+    if (count && (!fds || !events || !out_revents)) return -1;
+    enum { ST_WAIT_STACK = 64 };
+    WSAPOLLFD stack[ST_WAIT_STACK];
+    WSAPOLLFD *pfds = count <= ST_WAIT_STACK ? stack : (WSAPOLLFD *)malloc(count * sizeof(*pfds));
+    if (!pfds) return -1;
+    for (;;) {
+        if (fib->frame->cancelled) { if (pfds != stack) free(pfds); return -2; }
+        uint64_t now = slime_monotonic_now_ns();
+        if (deadline_ns != UINT64_MAX && now >= deadline_ns) {
+            if (pfds != stack) free(pfds);
+            return -2;
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (fds[i] < 0) { if (pfds != stack) free(pfds); return -1; }
+            pfds[i].fd = (SOCKET)(intptr_t)fds[i];
+            pfds[i].events = events[i];
+            pfds[i].revents = 0;
+        }
+        int n = count ? WSAPoll(pfds, (ULONG)count, 0) : 0;
+        if (n > 0) {
+            for (size_t i = 0; i < count; i++) out_revents[i] = pfds[i].revents;
+            if (pfds != stack) free(pfds);
+            return 0;
+        }
+        if (n == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == WSAEINTR) continue;
+            if (pfds != stack) free(pfds);
+            return -1;
+        }
+        /* Requeue this fiber behind other runnable tasks so a sibling can
+         * send the channel wake or make the socket ready before we poll
+         * again. The Windows task pool has no persistent fd poller thread. */
+        Sleep(1);
+        wake_task(fib->pool, fib->tid);
+        st_fiber_yield(fib);
+    }
+}
+int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    int fds[1] = { fd };
+    short evs[1] = { events };
+    short rev[1] = { 0 };
+    if (!out_revents) return -1;
+    int rc = task_wait_fds_win(fds, evs, rev, 1, deadline_ns);
+    if (rc == 0) *out_revents = rev[0];
+    return rc;
+}
+int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
+                        size_t count, uint64_t deadline_ns) {
+    return task_wait_fds_win(fds, events, out_revents, count, deadline_ns);
+}
+#else
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
     (void)fd;
     (void)events;
@@ -5029,4 +5140,5 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
     (void)deadline_ns;
     return 1;
 }
+#endif
 #endif

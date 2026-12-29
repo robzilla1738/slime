@@ -898,9 +898,7 @@ pub fn compile_native_with_units(
             cap_link_args.push("-laccesskit".to_owned());
         }
     }
-    if is_win && (uses_cap_net || uses_cap_tls || uses_cap_http || uses_cap_ws)
-        && !cap_link_args.iter().any(|arg| arg == "-lws2_32")
-    {
+    if is_win && !cap_link_args.iter().any(|arg| arg == "-lws2_32") {
         cap_link_args.push("-lws2_32".to_owned());
     }
     if uses_http_ffi {
