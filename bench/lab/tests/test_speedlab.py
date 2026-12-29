@@ -10,7 +10,7 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LAB))
 
-from speedlab import measure, oracle, plant, stats  # noqa: E402
+from speedlab import build as build_mod, measure, oracle, plant, stats  # noqa: E402
 from speedlab.manifest import load_manifest  # noqa: E402
 
 
@@ -110,6 +110,27 @@ class OracleAndManifestTests(unittest.TestCase):
             pinned["values"]["sort_values"]["10000"],
             str(oracle.sort_values(10000)),
         )
+
+
+class PinnedExpectedTests(unittest.TestCase):
+    def test_pinned_expected_fails_closed_on_missing_corrupt_or_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                build_mod._pinned_expected(root)
+            (root / "expected.json").write_text("{ not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_mod._pinned_expected(root)
+            stale = {"oracle_sha256": "0" * 64, "values": {}}
+            (root / "expected.json").write_text(json.dumps(stale), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_mod._pinned_expected(root)
+            valid = {
+                "oracle_sha256": oracle.source_sha256(),
+                "values": {"checksum_loop": {"20000000": "457922353"}},
+            }
+            (root / "expected.json").write_text(json.dumps(valid), encoding="utf-8")
+            self.assertEqual(build_mod._pinned_expected(root), valid["values"])
 
 
 class PlantTests(unittest.TestCase):

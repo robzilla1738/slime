@@ -110,18 +110,23 @@ def _pick_artifact(out_dir: Path, source_stem: str) -> Path:
     raise RuntimeError(f"could not identify built executable in {out_dir.name}: {[p.name for p in candidates]}")
 
 
-def _pinned_expected(lab_root: Path):
+def _pinned_expected(lab_root: Path) -> dict:
+    """Load pinned expected outputs; refuse missing, corrupt or stale pins."""
     path = Path(lab_root) / "expected.json"
     if not path.is_file():
-        return None
+        raise FileNotFoundError(f"pinned expected outputs missing: {path}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if data.get("oracle_sha256") != oracle.source_sha256():
-        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"pinned expected outputs are unreadable or invalid: {path}") from exc
+    if not isinstance(data, dict) or data.get("oracle_sha256") != oracle.source_sha256():
+        raise ValueError(
+            f"pinned expected outputs are stale or do not match the oracle: {path}"
+        )
     values = data.get("values")
-    return values if isinstance(values, dict) else None
+    if not isinstance(values, dict):
+        raise ValueError(f"pinned expected outputs lack a values table: {path}")
+    return values
 
 
 def build(
@@ -278,10 +283,9 @@ def build(
         seen = sorted(set(sizes))
         expected = {}
         for n in seen:
-            if pinned and name in pinned and str(n) in pinned[name]:
-                expected[str(n)] = str(pinned[name][str(n)])
-            else:
-                expected[str(n)] = oracle.expected_line(name, n, oracle_cache)
+            if name not in pinned or not isinstance(pinned[name], dict) or str(n) not in pinned[name]:
+                raise ValueError(f"pinned expected outputs missing {name}@{n}")
+            expected[str(n)] = str(pinned[name][str(n)])
         entry["expected_outputs"] = expected
         workloads[name] = entry
 
