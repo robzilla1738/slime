@@ -1,5 +1,117 @@
 # H04 · Keep one table of what works where
 
+## Review follow-up
+
+I resumed dahlia's unsent fix `16b2a6cb` after rowan returned the
+previous submission in ledger commit `a79be5e0`. The table schema and
+scope remain unchanged at 70 language features, 97 capability and handle
+operations and 881 expanded builtins. The 77 indexed specification rules
+all have links. The tests below target the revised code, including
+`v0.1.0/next` at `eceb68aac8eb6543b7e7cdfa16d653187334c352` via merge
+`0f2d6f7ce952b102d4b33f89c11d597d58aa2d85`.
+
+| Failure | Root cause | Fix | Control |
+| --- | --- | --- | --- |
+| Four metadata methods were never reached | A stat call on a missing file guarded the actual operation | `16b2a6cb` creates a fixture, writes three bytes, closes and stats it before touching the metadata | Insert a failing assertion immediately after each target call |
+| Process.arg was skipped by the memory providers | The sandbox has zero arguments | `16b2a6cb` calls Process.arg unconditionally | Insert a failing assertion after the call |
+| Dead branches and local names hid missing operations | A text match alone allowed conditional or shadowed calls | `16b2a6cb` and `0838c497` reject constant conditions, gated helpers, local shadows and short-circuit operands | Unit and mutation controls |
+| Unknown runtime failures and missing docs or owners could pass | The accepted status syntax included placeholders and ownership was checked only during updates | `0838c497` requires real diagnostics, both docs and matching owners on normal runs | `dc058daf` failed seven checks across five tests |
+| No CI step ran every cell | The verifier was a manual command | `0838c497` includes all four backends on each routine Linux CI run and records each named result via the R01 wrapper | The 15 result and 9 wiring and TAP controls passed |
+| f32 and f64 table descriptions and expected strings still required two decimals | R11 changed both contract examples and the formatter to shortest round trips | `f4d3fa5c` uses the new contract verbatim for both methods | `a865951b` failed exactly those two description checks |
+
+The gates reject a timeout or an unknown outcome even during updates.
+A recorded refusal must match its cell. Capability and other specified
+runtime traps are ordinary refusal cells. A compile or build failure
+after checking and an assertion failure both need named gap records.
+The static source checks are conservative and do not replace execution.
+The five runtime mutations require the exact assertion trap on VM, JIT
+and native. A single mismatching backend cannot satisfy that control.
+
+### Reproduction
+
+Apple M5 Max, macOS 27.3.1 ARM64, Rust 1.100.1, LLVM/Clang/LLD 23.1.8,
+Python 3.15.3 and Node 26.15.1. One local build job, two verifier workers.
+The GitHub Linux job invokes `bash conformance/check.sh` with four workers.
+
+```sh
+python3 -B -m unittest discover -s conformance -p 'test_*.py'
+python3 -B conformance/verify.py --validate-only
+node --test --test-reporter=tap tools/tests/ci_result.test.mjs
+node --test --test-reporter=tap tools/tests/ci_wiring.test.mjs tools/tests/ci_tap_skips.test.mjs
+CARGO_BUILD_JOBS=1 cargo build --release --locked --offline -p slime-cli --bin slime
+python3 -B conformance/test_mutations.py --slime target/release/slime
+node tools/ci_result.mjs run --job linux --label conformance -- \
+    python3 -B conformance/verify.py --slime target/release/slime --report-gates --jobs 2
+```
+
+### Recorded outcomes
+
+The release CLI built from `f4d3fa5c456b98ba7d2eb1dae64ececb51660226`
+in 258.18 s, SHA-256
+`d2fbffcbda0410961601ab6675758c21b53f873794289af5f014a63857d399d8`.
+The subsequent commits only affect a fixture and a Python test.
+All 12 mutation controls passed in 21.45 s. The first local full run
+took 419.85 s and passed 4,183 cells. All nine mismatches were
+assertion traps in native TLS handshakes. The verifier caught each
+unexpected result and also reported the absence of a gap record.
+
+The prior certificate identified the loopback host only in its common
+name. OpenSSL 4.1.1 rejected the handshake. An instrumented copy reached
+the error arm after `TlsServerCtx.accept`. A control with a certificate
+issued by the runtime interoperability harness worked, as did the
+original key with an explicit DNS name in the certificate.
+`9206de87` failed on the original fixture. `048b23784fed5b5f68c7036d3940f6356a16eeee`
+regenerated just the public certificate with the same validity dates and
+`subjectAltName=DNS:localhost`. The loopback trust settings, assertions,
+key and declared outcomes are unchanged. The fixture expires in December
+2036. No host settings were modified.
+
+Recheck the identity and the affected rows with these commands.
+
+```sh
+openssl x509 -in conformance/cases/fixtures/cert.pem -noout -dates -ext subjectAltName
+python3 -B conformance/verify.py --row library.builtin.Tls --slime target/release/slime --jobs 2
+```
+
+All 26 unit tests and 60 TLS cells passed on the corrected fixture,
+including 15 native successes and 45 documented refusals.
+
+The complete local rerun on `048b2378` passed in 588.99 s. The CI
+wrapper received 4,192 distinct passing gate lines. There were 3,856
+successes (993 VM, 994 JIT, 1,020 native and 849 Wasm) and 336 expected
+refusals. All 12 recorded gaps still have owners (7 V01, 5 X02).
+No expected result was weakened. The 238 missing-capability traps break
+down to 31 VM, 31 JIT, 2 native and 174 Wasm. The other recorded counts
+and owners are in the generated table.
+
+The [Linux job before the fixture change](https://github.com/robzilla1738/slime/actions/runs/52523059180/job/162497102366)
+ran the new step and reported a failure on `0838c497`. Its logs were
+unavailable while the rest of that job was running, so the cause is
+unconfirmed. The [Linux job on the corrected revision](https://github.com/robzilla1738/slime/actions/runs/52527339859/job/162511643450)
+was queued at handoff. These local measurements cover this order's
+A01 and A03 controls. The separate generated-program campaigns and
+elimination of downstream gaps are still required before release.
+
+Local log SHA-256 values follow.
+
+```text
+f397df3e136c96433b637aed1d3924c16bc8bc0d940627cf4122aed6840ac0f5  before.log
+ef0a42ce96af6318de23e17f3a6c1f8d4d979c4fe00523ffff8a8660c6156f8f  after.log
+43475e9c5b284039ad9b92337079660310f9dba633eb274b2dd9397af68e5e21  ci_result.log
+4d260b60dfe4ce33529c541f51dc8de2fa1ad46f26d3062dbb55186b58970981  ci_wiring.log
+4d14442ab26345f785e2f50715fa5e03ef56164cad2e5d7c0aaaddc11e35fad5  r11-before.log
+371ba1cab40b61050db822de5fd7c775f3ca744feb7f6c83fb967a3bf7e65538  r11-after.log
+074b770ad9e67597723bf1d32c3345e8ea22bb4e895020b1167b2f07c10299f3  build2.log
+8c002d24d77df0fc3e0c5e5f586655e353b8cd7dafa9036e7e22b76305e4806f  mutations.log
+a34cf860eeb5824e9a55afc99850601aa4315616a9dcca84f850ffce72ae076c  full.log
+936d393219adf18f00ea3974f268f3d1afd0c96e42daebf6816ff353879c22e1  san-before.log
+0e6208faac0aa3caae84110ec7503ca7979b3bf16021b226203a09ede13d73e2  san-after.log
+0537318e48e0d7919811f58ecd1f61355d3fc572ad615209d76649ad4963e957  tls.log
+6b5d6ef2b5af72107e787100381d7cddeffa88d740b926c380edced544193ea5  full2.log
+```
+
+## Earlier measurements by dahlia
+
 **Status:** corrected and resubmitted for independent review (reviewer rowan's
 findings addressed).
 
