@@ -132,12 +132,12 @@ fn matrix_jit() {
     let mut jit = LiveSession::new(
         module,
         JitOptions {
-            verify_mode: VerifyMode::Structural,
+            verify_mode: VerifyMode::Full,
             verify_memory: true,
             ..Default::default()
         },
     )
-    .expect("structural JIT");
+    .expect("re-verify lowered MIR on JIT entry");
     assert_eq!(
         jit.call_by_name("run_cases", vec![]).expect("JIT"),
         Value::I32(0)
@@ -318,4 +318,42 @@ pub fn probe() {
             .any(|s| matches!(s, Statement::Drop { .. })),
         "the intermediate lines table must drop after its final read and before the next statement"
     );
+}
+
+#[test]
+fn copied_conditional_text_on_jit() {
+    let source = r#"
+fn pair(reverse: bool) -> String {
+    let first = String.from(String.from("ignored|  λé  |tail").as_str().split("|")[1usize].trim())
+    let other = if reverse {
+        String.from("line0\n  β  \n").as_str().lines()[1usize].trim()
+    } else {
+        String.from("ignored,,again").as_str().split(",")[1usize]
+    }
+    let mut result = String.from(other)
+    result.push_str(":")
+    result.push_str(first.as_str())
+    result
+}
+
+pub fn main() {
+    for i in 0u32..12u32 {
+        let value = pair(i % 2u32 == 0u32)
+        println(value.as_str())
+    }
+}
+"#;
+    let module = compile(source, PointerWidth::W64);
+    let mut jit = LiveSession::new(
+        module,
+        JitOptions {
+            verify_mode: VerifyMode::Full,
+            verify_memory: true,
+            ..Default::default()
+        },
+    )
+    .expect("re-verify lowered MIR on JIT entry");
+    jit.call_by_name("main", vec![])
+        .expect("repeated copied strings");
+    assert_eq!(jit.take_stdout(), "β:λé\n:λé\n".repeat(6));
 }
