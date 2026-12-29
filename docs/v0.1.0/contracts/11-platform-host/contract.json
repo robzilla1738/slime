@@ -1,0 +1,10 @@
+{
+  "id": "host",
+  "contract": "slime.host",
+  "title": "Platform host",
+  "version": 1,
+  "encoding": "json",
+  "flow": "handshake",
+  "sides": {"a": "sides/a.py", "b": "sides/b.mjs"},
+  "converters": []
+}
