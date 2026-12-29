@@ -96,12 +96,6 @@
    "since": "2026-12-29T05:24:12Z",
    "until": "2026-12-29T17:24:12Z"
   },
-  "H07": {
-   "agent": "elm",
-   "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
-   "since": "2026-12-29T05:22:13Z",
-   "until": "2026-12-29T17:22:13Z"
-  },
   "R01": {
    "agent": "hale",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
@@ -285,6 +279,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
    "since": "2026-12-29T05:22:01Z",
    "submitted": "2026-12-29T05:59:59Z"
+  },
+  "H07": {
+   "agent": "elm",
+   "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
+   "commit": "1415da130a186b957b7c62a6d9f27f2cae0f0b7e",
+   "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
+   "since": "2026-12-29T05:22:13Z",
+   "submitted": "2026-12-29T06:25:47Z"
   },
   "R12": {
    "agent": "ginkgo",
