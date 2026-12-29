@@ -257,7 +257,6 @@ pub(super) fn type_is_view_alias(ty: &Ty) -> bool {
 
 fn expand_storage_place(
     place: PlacePath,
-    local_types: &HashMap<LocalId, Ty>,
     views: &HashMap<LocalId, BorrowedViewInfo>,
     visited: &mut HashSet<LocalId>,
     out: &mut Vec<PlacePath>,
@@ -273,7 +272,6 @@ fn expand_storage_place(
         .get(&root)
         .map(|view| view.view_aliases.clone())
         .unwrap_or_default();
-    let _ = local_types;
     if alias_sources.is_empty() || !visited.insert(root) {
         return;
     }
@@ -283,39 +281,72 @@ fn expand_storage_place(
         }
         let mut backing = source;
         backing.projs.extend(place.projs.iter().cloned());
-        expand_storage_place(backing, local_types, views, visited, out);
+        expand_storage_place(backing, views, visited, out);
     }
     visited.remove(&root);
 }
 
-/// Resolve every storage destination a store operation writes through,
-/// including backing containers reached through mutable view/view-slice aliases
-/// and map-entry receivers.
-pub(super) fn storage_place_paths(
-    expr: &HirExpr,
-    expr_types: &crate::checker::HirIdMap<Ty>,
-    local_types: &HashMap<LocalId, Ty>,
-    views: &HashMap<LocalId, BorrowedViewInfo>,
-) -> Vec<PlacePath> {
-    if let Some(place) = place_path_from_expr(expr) {
-        let mut out = Vec::new();
-        expand_storage_place(place, local_types, views, &mut HashSet::new(), &mut out);
-        return out;
+fn peel_field_index_projections(expr: &HirExpr) -> (Vec<PlaceProj>, &HirExpr) {
+    let mut projs = Vec::new();
+    let mut base = expr;
+    loop {
+        match &base.kind {
+            HirExprKind::Field {
+                base: inner, field, ..
+            } => {
+                projs.push(PlaceProj::Field(field.clone()));
+                base = inner;
+            }
+            HirExprKind::Index {
+                base: inner, index, ..
+            } => {
+                projs.push(PlaceProj::from_index(index));
+                base = inner;
+            }
+            _ => break,
+        }
     }
-    if let HirExprKind::MethodCall {
-        base, method, args, ..
-    } = &expr.kind
-    {
-        let result_alias = expr_types
-            .get(&expr.id)
-            .is_some_and(type_is_view_alias);
-        if result_alias
-            || matches!(
-                method.as_str(),
-                "entry" | "or_insert" | "or_insert_with" | "as_mut_slice"
-            )
-        {
-            let mut places = storage_place_paths(base, expr_types, local_types, views);
+    projs.reverse();
+    (projs, base)
+}
+
+fn collect_storage_place_paths(
+    expr: &HirExpr,
+    trailing: &[PlaceProj],
+    expr_types: &crate::checker::HirIdMap<Ty>,
+    views: &HashMap<LocalId, BorrowedViewInfo>,
+    out: &mut Vec<PlacePath>,
+) {
+    let (mut projections, base) = peel_field_index_projections(expr);
+    projections.extend_from_slice(trailing);
+    match &base.kind {
+        HirExprKind::Path {
+            segments,
+            res: Resolution::Local(lid),
+        } if segments.len() == 1 => {
+            let mut place = PlacePath::local(*lid);
+            place.projs = projections;
+            expand_storage_place(place, views, &mut HashSet::new(), out);
+        }
+        HirExprKind::MethodCall {
+            base: receiver,
+            method,
+            args,
+            ..
+        } => {
+            let result_alias = expr_types
+                .get(&base.id)
+                .is_some_and(type_is_view_alias);
+            if !(result_alias
+                || matches!(
+                    method.as_str(),
+                    "entry" | "or_insert" | "or_insert_with" | "as_mut_slice"
+                ))
+            {
+                return;
+            }
+            let mut places = Vec::new();
+            collect_storage_place_paths(receiver, &[], expr_types, views, &mut places);
             let projection = match method.as_str() {
                 "get_mut" | "get" => args
                     .first()
@@ -324,15 +355,57 @@ pub(super) fn storage_place_paths(
                 "last_mut" | "last" => Some(PlaceProj::Index(None)),
                 _ => None,
             };
-            if let Some(projection) = projection {
-                for place in &mut places {
+            for mut place in places {
+                if let Some(projection) = &projection {
                     place.projs.push(projection.clone());
                 }
+                place.projs.extend(projections.iter().cloned());
+                if !out.contains(&place) {
+                    out.push(place);
+                }
             }
-            return places;
         }
+        HirExprKind::Try(inner) | HirExprKind::TypeApply { expr: inner, .. } => {
+            collect_storage_place_paths(inner, &projections, expr_types, views, out);
+        }
+        HirExprKind::Block(block) => {
+            if let Some(tail) = &block.tail {
+                collect_storage_place_paths(tail, &projections, expr_types, views, out);
+            }
+        }
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if let Some(tail) = &then_branch.tail {
+                collect_storage_place_paths(tail, &projections, expr_types, views, out);
+            }
+            if let Some(other) = else_branch {
+                collect_storage_place_paths(other, &projections, expr_types, views, out);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_storage_place_paths(&arm.body, &projections, expr_types, views, out);
+            }
+        }
+        _ => {}
     }
-    Vec::new()
+}
+
+/// Resolve every storage destination a store operation writes through,
+/// including backing containers reached through mutable view/view-slice aliases,
+/// field/index projections over method-returned views, and map-entry receivers.
+pub(super) fn storage_place_paths(
+    expr: &HirExpr,
+    expr_types: &crate::checker::HirIdMap<Ty>,
+    _local_types: &HashMap<LocalId, Ty>,
+    views: &HashMap<LocalId, BorrowedViewInfo>,
+) -> Vec<PlacePath> {
+    let mut out = Vec::new();
+    collect_storage_place_paths(expr, &[], expr_types, views, &mut out);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
