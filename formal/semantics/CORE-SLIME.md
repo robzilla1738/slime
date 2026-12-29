@@ -198,7 +198,7 @@ The Core checker (`core_check.py`) emits stable categories:
 | `C0203` | invalid returned view / view escape | `E0409` |
 | `C0301` | public boundary missing effect declaration | `E0315` |
 | `C0302` | declared `uses` misses a transitive effect | `E0315` |
-| `C0303` | unsupported effect declaration (e.g. `Fs`) | `E0315` |
+| `C0303` | unsupported effect declaration (e.g. `Fs`) | `E0315` if the effect reaches the exported entry |
 | `C0401` | invalid task capture/mutation of outer binding | `E0421`, `E0409` |
 | `C0402` | `tasks(max: 0)` or negative limit | `E0424` |
 
@@ -231,17 +231,18 @@ is a resource guard, not a language feature.
 | `(mview x)` | `x.as_mut_slice()` (no type annotation: the compiler's mutable-slice annotation quirk is avoided) |
 | `(move x)` | `x` in a `let`/return; `take x` at a `take` call |
 | `(get v i)` | `v[__core_idx(v.len(), i)]` |
+| `(push! v x)` | evaluate `x` once into a local before `v.push(local)` starts its exclusive loan. Integer literals can be passed directly. |
 | `(set! v i x)` | `v[__core_idx(v.len(), i)] = x` |
 | `(len v)` | `v.len().to_i32()` |
 | `(clock)` | `__core_clock_tick()` (`uses { Clock }`, returns 7 under `Clock.Fixed(0.25f32)`) |
 | `(tasks ...)` | `Chan<i32>` bounded by child count; `tasks { spawn { send } }`; join; `recv` each; checked sum |
 | `probe` | `@export("probe") pub fn probe() -> i32`, Clock provider wrapped when any Clock use or declared `uses Clock` exists |
 | function with explicit `(uses ...)`, including `(uses)` | `pub fn ... uses { ... }` or `uses { }` (enforces `C0302` as E0315) |
-| unsupported `(uses Fs)` (invalid) | `uses { Fs }` plus a public Fs-requiring helper called by `probe` (E0315 for helper or probe declarations) |
+| unsupported `(uses Fs)` (invalid Core) | preserve the declaration and the original call graph. An unprovided call from the entry triggers E0315. |
 | outer `Buf` read in a task child | `let __core_cap_N_bid: [i32] = v.as_slice()` before `tasks`; child references use the alias |
 | read helper call on an outer `Buf` in a child | pass the `[i32]` capture alias to `fn f(x: [i32])` |
 | `(move b)` on a read `Buf` parameter (invalid) | conversion to `Vec<i32>`, rejected as E0301 (`C0104`) |
-| Task batch | one module with `__core_case_N` functions and an FNV-style i64 hash probe |
+| Generated value batch | one module with `__core_case_N` functions. OR the bitwise XOR of each i32 result and its expected value. Only all-equal batches yield zero. |
 
 `__core_idx` triggers a real Slime `OutOfBounds` trap for negative or too-large
 indices before the array access.  The generated tasks pattern is valid on VM,
@@ -252,8 +253,11 @@ JIT, native and Wasm without parked waits.
 Core Slime v1 supports only `Clock` (R5).  `Fs` and every other capability
 name are outside the supported row set: the parser accepts `Fs` only to let
 the checker report `C0303` for an explicit declaration, and no accepted Core
-Slime program can contain an `Fs` operation.  This matches the Slime
-checker's refusal (E0315) for every translated `Fs` declaration.
+Slime program can contain an `Fs` operation. Concrete Slime supports `Fs`.
+It accepts an uncalled function declaring the effect, while Core rejects
+even that declaration. The translator never inserts extra calls to force
+matching diagnostics. When the entry calls the function, both checkers
+reject the program under the fixed provider.
 
 ## 3. Lean 4 statement
 
@@ -269,6 +273,9 @@ rows, traps and task-scope result function, and proves (without `sorry`):
   `read_during_exclusive_loan_conflicts`, `wellFormed_no_conflict` (a
   well-formed loan table forbids conflicting exclusive/shared overlaps);
 - `effectSubset_mem` (declared effect rows contain all used effects);
+- `declared_effect_reaches_callers` (a declared effect contributes even
+  when the current body has no direct operation);
+- `wrapping_add_commutes` (finite modular addition for the H04 projection);
 - `spawn_empty`, `spawn_trap_propagates`, `spawn_cancels_siblings`,
   `spawn_single_value` (task join sums and trap cancellation).
 

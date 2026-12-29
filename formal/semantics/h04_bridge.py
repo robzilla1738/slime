@@ -7,8 +7,8 @@ formal/semantics/.  This audit:
   1. validates formal/semantics/features.json fixtures, tags and rules;
   2. parses conformance/table.toml (TOML, official schema) or a --table
      override;
-  3. looks up every H04 row in h04_map.json and reports exact mapped,
-     unmapped and malformed rows;
+  3. checks every reviewed source, reduction and backend expectation
+     (metadata-only checks use the earlier h04_map.json index);
   4. never reports completion when the table is absent, malformed or has
      unmapped rows.
 """
