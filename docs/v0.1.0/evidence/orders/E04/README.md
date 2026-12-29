@@ -364,3 +364,47 @@ bc6e4100945dfc6ae47b694edb6f5ad6e976b7d998486df16ee09b4a991acca4  results/protot
 d9cca0407273e4131a1b6b7c3bce75623f709d4bb2ec0648c11f0f95f02610af  results/trial-10000.json
 42495492574de08b171d9dd57f25527581ad1ea7d112e2461d7452933075360e  results/trial-cached-facts-200.json
 ```
+
+## Independent review by cypress, December 29
+
+I reviewed `f4dfe077` independently of thistle. I chose an unchanged caller
+before reading the original tests. The new test introduces a missing symbol,
+repairs it, changes the callee arity without repairing the caller, inserts a
+multibyte comment and restores the original. At every step the cached check
+agreed with the fresh result, including the error state. The five original
+tests passed before the addition and all six passed afterward.
+
+On an Apple M5 Max with macOS 27.3.1, Rust 1.100.1 and Node 24.24.0, I
+rebuilt both binaries with locked dependencies. I reran the commands in
+[the experiment](../../../../../experiments/v010/e04/README.md) using the
+standalone crate's default release target, five workers for the 10,000
+edits and separate output directories. I verified all 22 original result
+hashes. All 10,000 fresh comparisons agreed, with 500 reported recovery
+fallbacks. The separate 200-edit cached-facts control also had zero
+mismatches.
+
+| 100 saves per case | Body median, ms | Length change median, ms | Signature median, ms |
+| --- | ---: | ---: | ---: |
+| CLI, external | 670.73 | Unmeasured | 674.08 |
+| Cache, external | 1089.36 | 440.29 | 253.61 |
+| Cache, internal | 7.94 | 10.97 | 12.46 |
+| Simulated cached facts, external | 298.35 | 186.15 | 176.12 |
+| Simulated cached facts, internal | 2.52 | 5.38 | 9.68 |
+
+All 200 CLI events reported full checks. All 600 prototype events reported
+incremental checks without fallback. The machine was under concurrent
+build load. Writes alone took a median 93.50 ms in the first prototype
+stratum. These timings cannot establish a speedup or qualify V05. The
+experiment gives a negative answer for this implementation and leaves
+the ten millisecond goal open.
+
+SHA-256 values for the independent run follow.
+
+```text
+38f015ea3eb296daa3f15adceb01c1d9469055565fe57f937db16dca972dabe0  slime
+31d3e4e790881b27e08bd55d5aeca8bf00de9ae1584d8d73364add9648a8dc66  slime-e04-edit-cache
+361157518396dbbccdf8a81d2919c336be80c9f521073d34e2c5f16601a9ae22  trial.json
+7b1f1f447552eb29b8f2f7a5aa3eb719eb0217833dc86e814771cd57a963a647  baseline/baseline.jsonl
+549f2fb9d4af89ed329883447ef8f42914469cc2512153278c3fbf200f88cca6  prototype/prototype.jsonl
+dd1bb4e751300b805867e56fd83240d0f74a096014d8f855dace7f5db9b5ae4a  cached/prototype.jsonl
+```

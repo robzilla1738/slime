@@ -688,4 +688,27 @@ fn entry() -> i32 { quote(3) }\n";
         let clean = clean_check(FileId(0), Edition::V05, PointerWidth::W64, &edited);
         compare_checks(cache.check(), &clean).expect("simulation equals clean");
     }
+
+    #[test]
+    fn unchanged_caller_tracks_signature_errors_and_recovery() {
+        let original = "fn base(x: i32) -> i32 { x }\n\
+                        fn cost() -> i32 { base(3) }\n\
+                        pub fn entry() -> i32 { cost() }\n";
+        let mut cache = load(original);
+        let wrong_arity = original.replace("x: i32", "x: i32, y: i32");
+        let unknown = original.replace("base(3)", "absent(3)");
+        let shifted = format!("// café ☕\n{wrong_arity}");
+        for (source, invalid) in [
+            (unknown.as_str(), true),
+            (original, false),
+            (&wrong_arity, true),
+            (&shifted, true),
+            (original, false),
+        ] {
+            let clean = clean_check(FileId(0), Edition::V05, PointerWidth::W64, source);
+            assert_eq!(clean.diagnostics.has_errors(), invalid);
+            cache.apply(source);
+            compare_checks(cache.check(), &clean).expect("resident and fresh answers must agree");
+        }
+    }
 }
