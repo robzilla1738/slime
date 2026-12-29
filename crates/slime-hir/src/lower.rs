@@ -1,7 +1,7 @@
 //! Two-pass AST -> HIR lowering with lexical scoping, path resolution, attribute validation,
 //! and deterministic per-definition content hashing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[path = "aliases.rs"]
 mod aliases;
@@ -199,7 +199,7 @@ pub fn relower_module(
             _ => return Err(RelowerFallback),
         }
     }
-    let mut new_method_names = HashSet::new();
+    let mut new_method_names = BTreeSet::new();
     for item in &module.items[first..new_end] {
         collect_method_names_in_item(item, &mut new_method_names);
     }
@@ -1444,7 +1444,7 @@ impl<'a> LowerCtx<'a> {
             loaded.insert(mod_name.to_owned(), None);
             return None;
         }
-        let mut transitive_methods = std::collections::HashSet::new();
+        let mut transitive_methods = BTreeSet::new();
         for item in &parsed.module.items {
             collect_method_names_in_item(item, &mut transitive_methods);
         }
@@ -1547,7 +1547,7 @@ impl<'a> LowerCtx<'a> {
     fn resolve_pending_std_uses(&mut self, module: &Module, width: PointerWidth) {
         let pending = std::mem::take(&mut self.pending_std_uses);
         let mut loaded: HashMap<String, Option<HashMap<String, DefId>>> = HashMap::new();
-        let mut method_set = std::collections::HashSet::new();
+        let mut method_set = BTreeSet::new();
         for item in &module.items {
             collect_method_names_in_item(item, &mut method_set);
         }
@@ -4163,7 +4163,7 @@ fn apply_where_clause(generics: &mut [HirGenericParam], where_clause: Option<&sl
     }
 }
 
-fn collect_method_names_in_item(item: &Item, out: &mut std::collections::HashSet<String>) {
+fn collect_method_names_in_item(item: &Item, out: &mut BTreeSet<String>) {
     match &item.kind {
         ItemKind::Mod(m) => {
             if let Some(items) = &m.body {
@@ -4203,7 +4203,7 @@ fn collect_method_names_in_item(item: &Item, out: &mut std::collections::HashSet
     }
 }
 
-fn collect_method_names_in_block(block: &Block, out: &mut std::collections::HashSet<String>) {
+fn collect_method_names_in_block(block: &Block, out: &mut BTreeSet<String>) {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Let { init, else_branch, .. } => {
@@ -4226,7 +4226,7 @@ fn collect_method_names_in_block(block: &Block, out: &mut std::collections::Hash
     }
 }
 
-fn collect_method_names_in_expr(expr: &Expr, out: &mut std::collections::HashSet<String>) {
+fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match &expr.kind {
         ExprKind::MethodCall { base, method, args, .. } => {
             out.insert(method.name.clone());
