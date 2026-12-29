@@ -625,6 +625,192 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(receipt.observe(world), before)
 
 
+class StrictCanonicalTypeTests(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = {
+            "generation": 0,
+            "locations": [
+                {"capacity": 1, "closed": 0, "id": 7, "version": 0, "x": 9, "y": 10},
+                {"capacity": 1, "closed": 0, "id": 11, "version": 0, "x": 11, "y": 10},
+            ],
+            "tick_seq": 0,
+        }
+        self.query = {"radius": 1, "x": 10, "y": 10}
+
+    def test_check_selection_rejects_noncanonical_fields(self):
+        good = oracle.rank_locations(self.snapshot, self.query)
+        self.assertTrue(oracle.check_selection(self.snapshot, self.query, good))
+        bad_queries = [
+            {"radius": 1.0, "x": 10, "y": 10},
+            {"radius": 1, "x": 10.0, "y": 10},
+            {"radius": 1, "x": 10, "y": 10.0},
+            {"radius": True, "x": 10, "y": 10},
+            {"radius": 1, "x": False, "y": 10},
+            {"radius": 1, "x": 10, "y": True},
+            {"radius": 1, "x": 10, "y": 10, "extra": 0},
+            {"radius": 1, "x": 10},
+            [],
+        ]
+        for bad_query in bad_queries:
+            with self.subTest(bad_query=bad_query):
+                observed = copy.deepcopy(good)
+                observed["query"] = bad_query
+                with self.assertRaises(oracle.LiveError) as caught:
+                    oracle.check_selection(self.snapshot, self.query, observed)
+                self.assertIn(caught.exception.code,
+                              ("MALFORMED_RESULT", "RESULT_HEADER_MISMATCH"))
+        for field, value in (("generation", 0.0), ("generation", False),
+                             ("tick_seq", 0.0), ("tick_seq", False),
+                             ("generation", -1), ("tick_seq", -1)):
+            with self.subTest(field=field, value=value):
+                observed = copy.deepcopy(good)
+                observed[field] = value
+                with self.assertRaises(oracle.LiveError):
+                    oracle.check_selection(self.snapshot, self.query, observed)
+        for row in (
+            {"distance_squared": 1.0, "id": 7},
+            {"distance_squared": 1, "id": 7.0},
+            {"distance_squared": True, "id": 7},
+            {"distance_squared": 1, "id": False},
+            {"distance_squared": -1, "id": 7},
+            {"distance_squared": 1, "id": oracle.U32_MAX + 1},
+            {"distance_squared": "1", "id": 7},
+        ):
+            with self.subTest(row=row):
+                observed = copy.deepcopy(good)
+                observed["results"][0] = row
+                with self.assertRaises(oracle.LiveError):
+                    oracle.check_selection(self.snapshot, self.query, observed)
+
+    def test_check_frame_rejects_noncanonical_fields(self):
+        raster_sha = hashlib.sha256(bytes(8 * 8 * 3)).hexdigest()
+        raster = {"mode": "cpu_reference", "profile": "exact", "sha256": raster_sha}
+        frame = oracle.build_frame(self.snapshot, self.query, 0, 8, 8, raster=raster)
+        self.assertTrue(oracle.check_frame(self.snapshot, self.query, frame, raster_sha))
+        for bad_query in (
+            {"radius": 1.0, "x": 10, "y": 10},
+            {"radius": 1, "x": 10.0, "y": 10},
+            {"radius": 1, "x": 10, "y": 10.0},
+            {"radius": True, "x": 10, "y": 10},
+            {"radius": 1, "x": False, "y": 10},
+            {"radius": 1, "x": 10, "y": 10, "extra": 0},
+            {"radius": 1, "x": 10},
+            [],
+        ):
+            with self.subTest(bad_query=bad_query):
+                broken = copy.deepcopy(frame)
+                broken["query"] = bad_query
+                with self.assertRaises(oracle.LiveError):
+                    oracle.check_frame(self.snapshot, self.query, broken, raster_sha)
+        for bad_ids in ([7.0, 11.0], [7.0, 11], [7, 11.0], [True, 11],
+                        [7, 11, 1, 2, 3, 4, 5, 6, 7], [-1], [oracle.U32_MAX + 1],
+                        "7,11", [7, "11"], [7, None]):
+            with self.subTest(bad_ids=bad_ids):
+                broken = copy.deepcopy(frame)
+                broken["selected_ids"] = bad_ids
+                with self.assertRaises(oracle.LiveError) as caught:
+                    oracle.check_frame(self.snapshot, self.query, broken, raster_sha)
+                self.assertEqual(caught.exception.code, "LOGICAL_FRAME_MISMATCH")
+        # Boolean/float equality must not hide valid IDs 0 and 1.
+        for ident, imposter in ((0, False), (0, 0.0), (1, True), (1, 1.0)):
+            with self.subTest(ident=ident, imposter=imposter):
+                snapshot = {
+                    "generation": 0,
+                    "locations": [{"capacity": 1, "closed": 0, "id": ident,
+                                   "version": 0, "x": 5, "y": 5}],
+                    "tick_seq": 0,
+                }
+                query = {"radius": 0, "x": 5, "y": 5}
+                frame = oracle.build_frame(snapshot, query, 0, 8, 8, raster=raster)
+                self.assertEqual(frame["selected_ids"], [ident])
+                frame["selected_ids"] = [imposter]
+                with self.assertRaises(oracle.LiveError) as caught:
+                    oracle.check_frame(snapshot, query, frame, raster_sha)
+                self.assertEqual(caught.exception.code, "LOGICAL_FRAME_MISMATCH")
+        for field, value in (("frame_id", 0.0), ("frame_id", False),
+                             ("width", 8.0), ("width", True),
+                             ("height", 8.0), ("height", True),
+                             ("generation", 0.0), ("generation", False),
+                             ("tick_seq", 0.0), ("tick_seq", False),
+                             ("state_sha256", 0), ("state_sha256", "0" * 63),
+                             ("state_sha256", "0" * 64), ("extra", 0)):
+            with self.subTest(field=field, value=value):
+                broken = copy.deepcopy(frame)
+                broken[field] = value
+                with self.assertRaises(oracle.LiveError):
+                    oracle.check_frame(self.snapshot, self.query, broken, raster_sha)
+        for raster_value in (
+            None, {"mode": "cpu_reference", "profile": "exact", "sha256": raster_sha}.copy(),
+            1, [],
+        ):
+            with self.subTest(raster_none_or_bad_type=type(raster_value).__name__):
+                broken = copy.deepcopy(frame)
+                if raster_value is None or not isinstance(raster_value, dict):
+                    broken["raster"] = raster_value
+                else:
+                    broken["raster"] = {"mode": "cpu_reference", "profile": "exact",
+                                        "sha256": raster_sha, "extra": 0}
+                with self.assertRaises(oracle.LiveError):
+                    oracle.check_frame(self.snapshot, self.query, broken, None)
+        for raster_change in (
+            {"mode": 1}, {"profile": 1}, {"sha256": 1}, {"sha256": "0" * 63},
+            {"sha256": "A" * 64}, {"extra": 0},
+        ):
+            with self.subTest(raster_change=raster_change):
+                broken = copy.deepcopy(frame)
+                broken["raster"].update(raster_change)
+                with self.assertRaises(oracle.LiveError):
+                    oracle.check_frame(self.snapshot, self.query, broken, raster_sha)
+
+    def test_all_format_validators_reject_noncanonical_numbers(self):
+        good_location = {"capacity": 1, "closed": 0, "id": 0, "version": 0, "x": 0, "y": 0}
+        for field, value in (("x", 0.0), ("y", False), ("id", 0.0),
+                             ("capacity", True), ("version", 0.0), ("closed", False)):
+            with self.subTest(location_field=field, value=value):
+                with self.assertRaises(oracle.LiveError):
+                    oracle.validate_location(dict(good_location, **{field: value}))
+        good_query = {"radius": 1, "x": 10, "y": 10}
+        for field, value in (("x", 10.0), ("y", False), ("radius", True)):
+            with self.subTest(query_field=field, value=value):
+                with self.assertRaises(oracle.LiveError):
+                    oracle.validate_query(dict(good_query, **{field: value}))
+        good_tick = {"count": 1, "events": [{"dx": 1, "dy": 0, "id": 0, "kind": "move"}],
+                     "generation": 0, "seq": 1}
+        for field, value in (("count", 1.0), ("generation", False), ("seq", 1.0)):
+            with self.subTest(tick_field=field, value=value):
+                with self.assertRaises(oracle.LiveError):
+                    oracle.validate_tick(dict(good_tick, **{field: value}))
+        for event_change in ({"dx": 1.0}, {"dy": True}, {"id": 0.0}):
+            with self.subTest(event_change=event_change):
+                tick = copy.deepcopy(good_tick)
+                tick["events"][0].update(event_change)
+                with self.assertRaises(oracle.LiveError):
+                    oracle.validate_tick(tick)
+        good_reserve = {"generation": 0, "id": 1, "point": 0, "radius": 1,
+                        "version": 0, "x": 10, "y": 10}
+        for field, value in (("generation", False), ("id", 1.0), ("point", 0.0),
+                             ("radius", True), ("version", 0.0), ("x", 10.0), ("y", False)):
+            with self.subTest(reserve_field=field, value=value):
+                with self.assertRaises(oracle.LiveError):
+                    receipt.validate_reserve_request(dict(good_reserve, **{field: value}))
+        with self.assertRaises(oracle.LiveError):
+            receipt.validate_cancel_request({"generation": False, "id": 1})
+        with self.assertRaises(oracle.LiveError):
+            receipt.validate_cancel_request({"generation": 0, "id": 1.0})
+        # Trace observations also compare exact JSON types, not Python equality.
+        initial = {"generation": 0, "locations": [dict(good_location)], "tick_seq": 0}
+        trace = trace_from_operations(initial, [
+            ("reserve", {"generation": 0, "id": 1, "point": 0, "radius": 0,
+                         "version": 0, "x": 0, "y": 0}),
+        ])
+        receipt.check_trace(trace)
+        broken = copy.deepcopy(trace)
+        for location in broken["steps"][0]["observation"]["locations"]:
+            location["version"] = 0.0
+        with self.assertRaises(oracle.LiveError):
+            receipt.check_trace(broken)
+
+
 class SeedAndHoldoutTests(unittest.TestCase):
     def test_public_seeds_are_frozen_outside_production(self):
         path = HERE / "live_public_seeds.json"
