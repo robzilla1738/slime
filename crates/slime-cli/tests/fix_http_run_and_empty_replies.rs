@@ -34,6 +34,12 @@ fn temp_dir(label: &str) -> PathBuf {
     d
 }
 
+fn slime_string(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
 fn write_pkg(dir: &Path, name: &str, main_src: &str) -> PathBuf {
     let pkg = dir.join(name);
     fs::create_dir_all(pkg.join("src")).expect("mkdir src");
@@ -60,7 +66,7 @@ fn build_native(pkg: &Path, out_dir: &Path, name: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    out_dir.join(name)
+    out_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn openssl_cmd(args: &[&str], dir: &Path) {
@@ -519,8 +525,8 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock, Console }} {{
     0i32
 }}
 "#,
-        cert_dir.join("good.pem").display(),
-        cert_dir.join("good.key").display(),
+        slime_string(&cert_dir.join("good.pem")),
+        slime_string(&cert_dir.join("good.key")),
     );
     let srv_pkg = write_pkg(&dir, "tls_srv", &tls_srv_src);
     let srv_bin = build_native(&srv_pkg, &dir.join("out"), "tls_srv");
@@ -580,7 +586,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock, Console }} {{
     0i32
 }}
 "#,
-        cert_dir.join("ca.pem").display(),
+        slime_string(&cert_dir.join("ca.pem")),
     );
     let cli_pkg = write_pkg(&dir, "tls_cli", &cli_src);
     let cli_bin = build_native(&cli_pkg, &dir.join("out"), "tls_cli");
@@ -627,7 +633,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     0i32
 }}
 "#,
-        cert_dir.join("ca.pem").display(),
+        slime_string(&cert_dir.join("ca.pem")),
     );
     let stop_pkg = write_pkg(&dir, "tls_stop", &stop_src);
     let _ = Command::new(slime_bin())

@@ -161,7 +161,8 @@ impl<T> Vec<T> { pub fn sneaky(self) {} }
 pub fn main() {}
 "#);
         let (ok, text) = run_check(&fake);
-        assert!(!ok && text.contains("E0316") && text.contains("src/main.slime"), "{text}");
+        let normalized = text.replace('\\', "/");
+        assert!(!ok && normalized.contains("E0316") && normalized.contains("src/main.slime"), "{text}");
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -413,7 +414,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let bin = out_dir.join("pattern_server");
+    let bin = out_dir.join(format!("pattern_server{}", std::env::consts::EXE_SUFFIX));
     let mut child = Command::new(&bin)
         .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
         .stdout(Stdio::null())

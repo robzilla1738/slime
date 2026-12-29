@@ -372,7 +372,7 @@ fn packages_real_slime_binary_end_to_end() -> Result<(), Box<dyn Error>> {
     )?;
     fs::write(pkg.join("src/main.slime"), "pub fn main() -> i32 { 0 }\n")?;
     let out = work.join("dist");
-    let fmt = if cfg!(target_os = "macos") { "app" } else { "deb" };
+    let fmt = if cfg!(windows) { "nsis" } else if cfg!(target_os = "macos") { "app" } else { "deb" };
     let run = Command::new(slime_bin())
         .args([
             "package",

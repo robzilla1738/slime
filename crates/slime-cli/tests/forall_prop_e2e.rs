@@ -67,16 +67,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 fn sha256_file(path: &Path) -> String {
-    let out = Command::new("shasum")
-        .args(["-a", "256", path.to_str().expect("utf8")])
-        .output()
-        .expect("shasum");
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .expect("hex digest")
-        .to_owned()
+    let bytes = fs::read(path).expect("read file for sha256");
+    slime_pkg::sha256_hex(&bytes)
 }
 
 #[test]
@@ -256,7 +248,7 @@ fn exit_gate_shrink_and_keep_replay_for_stream_parser_priority_queue_and_order_p
     let std_path = root.join("std");
     let sp_toml_src = fs::read_to_string(&sp_toml)
         .unwrap()
-        .replace("../../std", std_path.to_str().unwrap());
+        .replace("../../std", &std_path.to_string_lossy().replace('\\', "/"));
     fs::write(&sp_toml, sp_toml_src).unwrap();
     let _ = fs::remove_file(sp_dir.join("slime.lock"));
     let sp_lib = sp_dir.join("lib.slime");

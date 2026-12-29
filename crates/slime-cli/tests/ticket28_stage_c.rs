@@ -157,7 +157,7 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
     {
         let events = tmp.0.join("typing.slmd");
         fs::write(&events, notes_typing_replay()).expect("write Notes replay");
-        let replay = Command::new(notes_out.join("notes"))
+        let replay = Command::new(notes_out.join(format!("notes{}", std::env::consts::EXE_SUFFIX)))
             .args(["--window-test", "--expect-note", ">Zoë, 東京\nZoë, 東京都!"])
             .env("SLIME_DESKTOP_REPLAY", events)
             .output()
@@ -177,9 +177,12 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
     assert!(bd.status.success(), "dispatch build failed:\n{}", String::from_utf8_lossy(&bd.stderr));
 
     for (bin, marker) in [
-        (notes_out.join("notes"), "PASS notes desktop window draw/a11y/menu/close"),
         (
-            dispatch_out.join("dispatch_viewer"),
+            notes_out.join(format!("notes{}", std::env::consts::EXE_SUFFIX)),
+            "PASS notes desktop window draw/a11y/menu/close",
+        ),
+        (
+            dispatch_out.join(format!("dispatch_viewer{}", std::env::consts::EXE_SUFFIX)),
             "PASS dispatch desktop window draw/a11y/menu/close",
         ),
     ] {
@@ -240,15 +243,25 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
         .output()
         .expect("build hello");
     assert!(bh.status.success(), "hello build failed:\n{}", String::from_utf8_lossy(&bh.stderr));
-    let hello_bin = hello_out.join("hello");
-    let ldd_cmd = if cfg!(target_os = "macos") { "otool" } else { "ldd" };
-    let ldd_args: &[&str] = if cfg!(target_os = "macos") { &["-L"] } else { &[] };
-    let ldd = Command::new(ldd_cmd)
-        .args(ldd_args)
-        .arg(&hello_bin)
-        .output()
-        .expect("inspect libs");
-    let libs = String::from_utf8_lossy(&ldd.stdout);
+    let hello_bin = hello_out.join(format!("hello{}", std::env::consts::EXE_SUFFIX));
+    let libs = if cfg!(windows) {
+        let out = Command::new("llvm-objdump")
+            .arg("-p")
+            .arg(&hello_bin)
+            .output()
+            .expect("inspect imports");
+        assert!(out.status.success(), "llvm-objdump -p failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else {
+        let ldd_cmd = if cfg!(target_os = "macos") { "otool" } else { "ldd" };
+        let ldd_args: &[&str] = if cfg!(target_os = "macos") { &["-L"] } else { &[] };
+        let ldd = Command::new(ldd_cmd)
+            .args(ldd_args)
+            .arg(&hello_bin)
+            .output()
+            .expect("inspect libs");
+        String::from_utf8_lossy(&ldd.stdout).into_owned()
+    };
     assert!(
         !libs.to_ascii_lowercase().contains("sdl3"),
         "non-window hello binary unexpectedly linked SDL3:\n{libs}"
