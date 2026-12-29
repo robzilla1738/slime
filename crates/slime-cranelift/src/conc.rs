@@ -399,7 +399,13 @@ impl JitHostState {
     }
 
     fn parking_fiber(&self) -> Option<&crate::trampoline::fiber::FiberHandle> {
-        if cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))) {
+        // Match the fiber implementations in `trampoline::fiber::imp`: Windows
+        // uses CreateFiberEx/SwitchToFiber, and 64-bit Unix uses the stackful
+        // assembly swap. Other hosts keep the cooperative fallback.
+        if cfg!(any(
+            windows,
+            all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))
+        )) {
             self.fiber.as_ref()
         } else {
             None
