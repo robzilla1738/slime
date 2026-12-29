@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct Units {
     requested: Option<usize>,
-    max_auto: usize,
+    parallelism: usize,
     effective: AtomicUsize,
     cache: Option<(PathBuf, Key)>,
     hits: AtomicUsize,
@@ -23,7 +23,7 @@ pub(crate) struct Units {
 
 impl Units {
     pub(crate) fn new(req: &BuildRequest, mir: &Module, is_windows: bool) -> Self {
-        let max_auto = std::thread::available_parallelism()
+        let parallelism = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(16);
         let cache = if !mir.contains_secrets
@@ -37,7 +37,7 @@ impl Units {
         let initial = req.codegen_units.unwrap_or(1);
         Self {
             requested: req.codegen_units,
-            max_auto,
+            parallelism,
             effective: AtomicUsize::new(initial),
             cache,
             hits: AtomicUsize::new(0),
@@ -107,22 +107,28 @@ impl Units {
     fn compile_inputs(&self, inputs: &[PathBuf], clang: &Command, dir: &Path) -> Result<Vec<PathBuf>, CodegenError> {
         self.effective.store(inputs.len(), Ordering::Relaxed);
         std::thread::scope(|scope| {
-            let mut jobs = Vec::with_capacity(inputs.len());
-            for (index, input) in inputs.iter().enumerate() {
+            let workers = self.parallelism.min(inputs.len());
+            let mut jobs = Vec::with_capacity(workers);
+            for worker in 0..workers {
                 jobs.push(
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || self.object(index, input, clang, dir))
+                        .spawn_scoped(scope, move || {
+                            (worker..inputs.len())
+                                .step_by(workers)
+                                .map(|index| (index, self.object(index, &inputs[index], clang, dir)))
+                                .collect::<Vec<_>>()
+                        })
                         .map_err(|e| {
                             CodegenError::new(format!("cannot start codegen worker: {e}"))
                         })?,
                 );
             }
-            jobs.into_iter()
-                .map(|job| {
-                    job.join()
-                        .map_err(|_| CodegenError::new("codegen worker panicked"))?
-                })
-                .collect()
+            let mut outputs = Vec::with_capacity(inputs.len());
+            for job in jobs {
+                outputs.extend(job.join().map_err(|_| CodegenError::new("codegen worker panicked"))?);
+            }
+            outputs.sort_by_key(|(index, _)| *index);
+            outputs.into_iter().map(|(_, result)| result).collect()
         })
     }
 }
@@ -138,7 +144,9 @@ impl NativeUnits for Units {
             .map_err(|e| CodegenError::new(format!("failed to read {}: {e}", ir.display())))?;
         let desired = self
             .requested
-            .unwrap_or_else(|| cgu::auto_codegen_units(&llvm_ir, self.max_auto));
+            // Partitioning must be independent of the build host's CPU count.
+            // Limit concurrent workers separately so small hosts keep bounded load.
+            .unwrap_or_else(|| cgu::auto_codegen_units(&llvm_ir, 8));
         if desired <= 1 {
             self.effective.store(1, Ordering::Relaxed);
             return Ok(Vec::new());

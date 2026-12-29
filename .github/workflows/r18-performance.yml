@@ -2,11 +2,6 @@ name: Linux performance comparison
 on:
   pull_request:
     branches: ['v0.1.0/integration']
-    paths:
-      - '.github/workflows/r18-performance.yml'
-      - 'tools/ci_perf_guard.py'
-      - 'crates/slime-cli/src/native_reuse/units.rs'
-      - 'docs/v0.1.0/evidence/orders/R18/pairs.py'
   workflow_dispatch:
 
 permissions:

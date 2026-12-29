@@ -1,5 +1,49 @@
 # R18 verification in progress
 
+## Performance CI trigger review
+
+An independent review at `7df93a8a` found that the ten-pair Linux job
+ran for only four changed paths. Other compiler and runtime edits could
+change the measured binaries without starting the comparison. The workflow
+now runs on every pull request to `v0.1.0/integration`. The workflow passes
+`actionlint`. Hosted measurements on the final commit are required below.
+
+```sh
+actionlint .github/workflows/r18-performance.yml
+```
+
+## Linux ten-pair result and host-independent code generation
+
+The [hosted ten-pair run at `7df93a8a`](https://github.com/robzilla1738/slime/actions/runs/52555948740)
+used alternating audit and candidate builds on the same Ubuntu runner with
+networking disabled during each trial. All ten candidate scaling ratios were
+below 5 (median 4.400), and every per-sample 15%/25% guard passed. The
+candidate also beat the same-host audit timing medians. Its frozen strict
+verdict still failed three limits:
+
+| Metric | Frozen | Candidate | Strict cap |
+| --- | ---: | ---: | ---: |
+| Dispatch check median | 15.34 ms | 17.175 ms | 15.647 ms |
+| Shop check median | 21.01 ms | 26.6 ms | 21.4302 ms |
+| Shop executable | 411,168 B | 416,200 B | 415,279.68 B |
+
+The Shop size was sensitive to the host's available CPU count because the
+automatic LLVM partition count used that count as its ceiling. On a local
+four-CPU x86 Linux container, the same candidate compiler produced a
+415,928-byte Shop binary with the default four units and a 414,584-byte
+binary with eight explicit units. The source change fixes the automatic
+partition ceiling at eight while limiting simultaneous object workers to
+available CPUs. This makes partitioning repeatable across build hosts and
+keeps small hosts bounded. The final hosted run must verify the actual
+binary size and all timing limits; the local size comparison is diagnostic.
+
+```sh
+gh run view 52555948740 --log
+cargo test --offline --locked -p slime-cli --test issue6 \
+  codegen_units_auto_and_explicit_work_without_llvm_split -- --exact
+actionlint .github/workflows/r18-performance.yml
+```
+
 ## Integration after R15 and R10
 
 At `5c2a3153`, R18 merged the accepted R15 integration commit
