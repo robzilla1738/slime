@@ -204,6 +204,14 @@
  },
  "held": {},
  "provisional": {
+  "E08": {
+   "at": "2026-12-29T06:33:16Z",
+   "author": "yarrow",
+   "commit": "15e3eb72c1a986644d2067eeb96351baf6d98a62",
+   "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
+   "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
+   "reviewer": "wren"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -254,14 +262,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E05/README.md",
    "since": "2026-12-29T05:46:42Z",
    "submitted": "2026-12-29T06:15:03Z"
-  },
-  "E08": {
-   "agent": "yarrow",
-   "branch": "v0.1.0/work/E08-can-a-program-pick-its-fastest-chip-by-i",
-   "commit": "4128efecd5dd078f8b7e94f0b41ad1194f5a6bb8",
-   "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
-   "since": "2026-12-29T05:46:36Z",
-   "submitted": "2026-12-29T06:12:58Z"
   },
   "H02": {
    "agent": "reed",
