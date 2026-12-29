@@ -338,3 +338,35 @@ scoring run above all pass. The frozen tree is unchanged by scoring.
   acceptance, as required, but R19 is not accepted yet and this order awaits
   independent review. No merge, tag, release, publication or push to `main`
   was done.
+
+## Independent review by alder
+
+I recommend accepting the H05 freeze and baseline. A35 remains open at
+185/200 on replay, five below the fresh-solver minimum. The first
+unmodified result remains 181/200. I relied on the recorded reader
+stage and answer digests for those attempts. I did not open private
+inputs or solver packages.
+
+The detached public checkout at `7296cc9f` gave 200/200 references on
+each of VM, JIT and native with compiler `fbac71b9`. All 1,658 cases
+passed, including all 40 Rust shapes. The 241.2 s run recorded native
+RSS for every case at 1,648–2,480 KiB. The SHA-256 of the public log
+was `d3f968f8227be0d5917ec1fae4b6269eb56e63697231a092fd96795c5efa8295`.
+The private report digest appears in the results table above.
+
+Submission `dd09402a1d3d2e251cd016e320e4dbf837093db9` adds only evidence.
+I repeated the freeze, structure, isolation, 17 challenge controls and
+the following independent checks there. All passed. The simulated
+merge with `0c2c873e` was clean.
+
+```sh
+python3 -B docs/v0.1.0/evidence/orders/H05/review.py "$SLIME" fbac71b9
+```
+
+Before reading the submitted tests I selected an incorrect answer and
+an answer one byte over the source limit. Both must fail without reading
+any private case. The checks also require rejection of a missing bundle,
+a mixed known and unknown selection, duplicate IDs and a previously
+populated staging directory. The earlier grader reused that directory,
+accepted duplicate IDs and could accept a missing native RSS observation.
+The final grader rejects all three.
