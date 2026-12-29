@@ -5,6 +5,11 @@ use std::collections::HashSet;
 use slime_hir::{BuiltinSym, DefId, HirModule};
 use slime_syntax::ast::ParamMode;
 
+/// Serialized key accepted in an Input operation's first argument.
+pub fn input_key_code(name: &str) -> Option<u16> {
+    slime_app::KeyCode::from_name(name).map(|key| key as u16)
+}
+
 /// Callable ownership kind for stored/returned closures (`T10`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClosureKind {

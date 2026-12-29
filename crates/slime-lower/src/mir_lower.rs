@@ -3672,6 +3672,12 @@ impl<'a> MirLowerCtx<'a> {
                     return Operand::Const(ConstValue::Unit);
                 };
                 let (eid, vidx) = match chk_ty {
+                    Ty::Int(IntTy::U16) if args.is_none() => {
+                        return match slime_check::ty::input_key_code(name) {
+                            Some(code) => Operand::Const(ConstValue::U32(u32::from(code))),
+                            None => self.unsupported_value(span, "unknown input key"),
+                        };
+                    }
                     Ty::Named(enum_did, args) => {
                         let Some(eid) = self.enum_instance(enum_did, &args) else {
                             return self.unsupported_value(span, "missing concrete enum type");
