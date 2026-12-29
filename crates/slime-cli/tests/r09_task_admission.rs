@@ -477,3 +477,29 @@ pub fn rate(limit: i32) {
         }
     }
 }
+
+#[test]
+fn failed_uncle_cancels_a_parent_waiting_to_admit_a_sender() {
+    let source = r#"pub fn main() {
+        let ch: Chan<u64> = Chan.bounded(1usize)
+        tasks(max: 2u32, running: 1u32) {
+            spawn {
+                tasks(max: 1u32) {
+                    spawn { let _ = ch.recv_wait(18446744073709551615u64) }
+                    spawn { let _ = ch.send(42u64) }
+                }
+            }
+            spawn { assert false }
+        }
+        println(123)
+    }"#;
+    let path = temp_case("nested-admission", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(8));
+        assert!(!result.timed_out, "{backend} hung");
+        assert_ne!(result.code, Some(0));
+        assert!(result.stderr.contains("Panic (5)"), "{backend}: {}", result.stderr);
+        assert!(!result.stderr.contains("task deadlock"), "{backend}: {}", result.stderr);
+        assert!(result.stdout.is_empty());
+    }
+}
