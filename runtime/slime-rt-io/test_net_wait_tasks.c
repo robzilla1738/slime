@@ -208,12 +208,23 @@ static int test_cancel_wakes(void) {
 static void *race_sender(void *arg) {
     slime_chan_t *ch = (slime_chan_t *)arg;
     for (uint64_t i = 1; i <= 20000u; i++) {
-        while (slime_chan_try_send(ch, &i) != 1) {
+        int rc;
+        while ((rc = slime_chan_try_send(ch, &i)) == 0) {
             struct timespec ts = { 0, 200000 };
             nanosleep(&ts, NULL);
         }
+        if (rc != 1) return NULL; /* receiver failed and closed the channel */
     }
     return NULL;
+}
+
+/* A real listener can become readable while the sender races registration.
+ * Queue a connection ourselves and require both event types to make progress. */
+static void queue_visitor(slime_net_v1_t *net, slime_sockaddr_t bound) {
+    uint64_t client;
+    uint64_t deadline = slime_monotonic_now_ns() + 1000000000ULL;
+    assert(slime_net_v1_tcp_connect(net, bound, deadline, &client) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_close(net, client) == SLIME_IO_OK);
 }
 
 static int test_channel_race(void) {
@@ -224,11 +235,12 @@ static int test_channel_race(void) {
     assert(pool);
     slime_chan_t *ch = slime_chan_create(pool, 4, sizeof(uint64_t), "race");
     assert(ch);
+    queue_visitor(net, bound);
     pthread_t sender;
     assert(pthread_create(&sender, NULL, race_sender, ch) == 0);
 
     uint64_t got = 0;
-    int bad = 0;
+    int bad = 0, visited = 0;
     while (got < 20000u) {
         slime_wait_chan_t wc = make_wait_chan(ch);
         uint32_t kind = 99u;
@@ -241,11 +253,16 @@ static int test_channel_race(void) {
         if (kind == SLIME_WAIT_MESSAGE) {
             got++;
             if (msg != got) { bad = 1; break; }
-        } else if (kind != SLIME_WAIT_TIME_UP) {
+        } else if (kind == SLIME_WAIT_VISITOR) {
+            assert(stream && slime_net_v1_tcp_close(net, stream) == SLIME_IO_OK);
+            visited = 1;
+        } else {
             bad = 1; break;
         }
     }
+    if (bad) slime_chan_close(ch, 0);
     pthread_join(sender, NULL);
+    assert(visited);
     if (bad) fprintf(stderr, "FAIL channel race got=%llu\n", (unsigned long long)got);
     slime_chan_destroy(ch);
     slime_task_pool_destroy(pool);
@@ -350,6 +367,7 @@ typedef struct {
 
 static slime_task_poll_t fiber_race_step(slime_task_frame_t *frame, void *arg) {
     fiber_race_ctx_t *ctx = (fiber_race_ctx_t *)arg;
+    int visited = 0;
     while (ctx->got < ctx->count) {
         slime_wait_chan_t wc = make_wait_chan(ctx->chan);
         uint32_t kind = 99u;
@@ -362,11 +380,15 @@ static slime_task_poll_t fiber_race_step(slime_task_frame_t *frame, void *arg) {
         if (kind == SLIME_WAIT_MESSAGE) {
             ctx->got++;
             if (msg != ctx->got) { ctx->bad = 1; break; }
-        } else if (kind != SLIME_WAIT_TIME_UP) {
+        } else if (kind == SLIME_WAIT_VISITOR) {
+            assert(stream && slime_net_v1_tcp_close(ctx->net, stream) == SLIME_IO_OK);
+            visited = 1;
+        } else {
             ctx->bad = 1;
             break;
         }
     }
+    assert(visited);
     (void)frame;
     return SLIME_POLL_COMPLETED;
 }
@@ -380,12 +402,14 @@ static int test_channel_race_parked(void) {
     assert(pool);
     slime_chan_t *ch = slime_chan_create(pool, 4, sizeof(uint64_t), "fiber-race");
     assert(ch);
+    queue_visitor(net, bound);
     slime_task_scope_t *scope = slime_task_scope_create(pool);
     fiber_race_ctx_t ctx = { net, listener, ch, 20000u, 0u, 0 };
     assert(slime_task_scope_spawn_fiber(scope, 0, "wait-race", fiber_race_step, &ctx));
     pthread_t sender;
     assert(pthread_create(&sender, NULL, race_sender, ch) == 0);
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    if (ctx.bad) slime_chan_close(ch, 0);
     pthread_join(sender, NULL);
     int ok = !ctx.bad && ctx.got == ctx.count;
     if (!ok) fprintf(stderr, "FAIL parked channel race got=%llu bad=%d\n",
