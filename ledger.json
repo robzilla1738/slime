@@ -105,6 +105,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R07/README.md",
    "reviewer": "coral"
   },
+  "R08": {
+   "at": "2026-12-29T12:27:44Z",
+   "author": "alder",
+   "commit": "7c1b20dbc344bcf83938d05952d3c832dd69fb87",
+   "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
+   "reviewer": "cypress"
+  },
   "R14": {
    "at": "2026-12-29T07:23:28Z",
    "author": "nix",
@@ -275,35 +282,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "R08": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
-   "commit": "056f2164362a8c6757e5c54113d0332f71958800",
-   "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
-   "since": "2026-12-29T11:58:14Z",
-   "submitted": "2026-12-29T12:18:56Z",
-   "writes": [
-    ".github/workflows/r08-progress.yml",
-    "apps/order_service/slime_native/src/main.slime",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/commands.rs",
-    "crates/slime-cranelift/Cargo.toml",
-    "crates/slime-cranelift/src/conc.rs",
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/net_wait.rs",
-    "crates/slime-cranelift/src/trampoline.rs",
-    "crates/slime-io/src/lib.rs",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-llvm/src/conc.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-vm/src/caps.rs",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-tasks/slime_tasks.c",
-    "runtime/slime-rt-tasks/slime_tasks.h",
-    "runtime/slime-rt-tasks/test_slime_tasks_io.c",
-    "std/http.slime"
-   ]
-  }
- }
+ "review": {}
 }
