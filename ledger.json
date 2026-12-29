@@ -178,18 +178,6 @@
     "docs/spec/01-grammar-and-types.md"
    ]
   },
-  "R12": {
-   "agent": "ginkgo",
-   "branch": "v0.1.0/work/R12-make-text-editing-lossless",
-   "since": "2026-12-29T05:24:16Z",
-   "until": "2026-12-29T17:43:52Z",
-   "writes": [
-    "apps/notes/slime.lock",
-    "apps/notes/src",
-    "runtime/slime-rt-desktop",
-    "std/ui.slime"
-   ]
-  },
   "R13": {
    "agent": "flint",
    "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
@@ -360,6 +348,20 @@
     "crates/slime-stdlib/src/lib.rs",
     "crates/slime-wasm/src/vfs.rs",
     "std/http.slime"
+   ]
+  },
+  "R12": {
+   "agent": "ginkgo",
+   "branch": "v0.1.0/work/R12-make-text-editing-lossless",
+   "commit": "3734ddc5e0b95d7c9c9744a7406085740722822f",
+   "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
+   "since": "2026-12-29T05:24:16Z",
+   "submitted": "2026-12-29T06:02:12Z",
+   "writes": [
+    "apps/notes/slime.lock",
+    "apps/notes/src",
+    "runtime/slime-rt-desktop",
+    "std/ui.slime"
    ]
   }
  }
