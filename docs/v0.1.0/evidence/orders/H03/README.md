@@ -1,5 +1,9 @@
 # H03 evidence — Core Slime meaning, interpreter and Lean rules
 
+[Call argument loan review and compiler repair](call-loans.md) records the
+independent controls added after H04 landed. The complete generated proof
+must be rerun after the integration-to-next sync.
+
 ## Current handoff, 2026-12-29
 
 **Submitted for independent review.** The returned H03 revision now
