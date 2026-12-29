@@ -14,7 +14,7 @@ import tomllib
 import unittest
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[3]
+ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 
 import live_oracle as oracle
@@ -170,10 +170,9 @@ class OracleFormatTests(unittest.TestCase):
         corner_a = {"capacity": 1, "closed": 0, "id": 1, "version": 0, "x": 0, "y": 0}
         corner_b = {"capacity": 1, "closed": 0, "id": 2, "version": 0, "x": 32767, "y": 32767}
         snapshot = {"generation": 0, "locations": [corner_a, corner_b], "tick_seq": 0}
-        center = {"radius": 46340, "x": 0, "y": 0}
-        result = oracle.rank_locations(snapshot, center)
-        self.assertEqual(result["results"], [{"distance_squared": 0, "id": 1}])
-        self.assertEqual(oracle.rank_locations(snapshot, {"radius": 46341, "x": 0, "y": 0})["results"],
+        self.assertEqual(oracle.rank_locations(snapshot, {"radius": 46339, "x": 0, "y": 0})["results"],
+                         [{"distance_squared": 0, "id": 1}])
+        self.assertEqual(oracle.rank_locations(snapshot, {"radius": 46340, "x": 0, "y": 0})["results"],
                          [{"distance_squared": 0, "id": 1},
                           {"distance_squared": 2147352578, "id": 2}])
         # Inclusive boundary and one unit outside.
@@ -272,7 +271,8 @@ class OracleFormatTests(unittest.TestCase):
             "generation": 7,
             "locations": [
                 {"capacity": 1, "closed": 0, "id": 0, "version": 0, "x": 0, "y": 32767},
-                {"capacity": 2, "closed": 1, "id": 5, "version": 4, "x": 100, "y": 200},
+                {"capacity": 2, "closed": 0, "id": 5, "version": 4, "x": 100, "y": 200},
+                {"capacity": 2, "closed": 1, "id": 9, "version": 7, "x": 10, "y": 10},
             ],
             "tick_seq": 3,
         }
@@ -280,8 +280,8 @@ class OracleFormatTests(unittest.TestCase):
             "count": 3,
             "events": [
                 {"dx": -1, "dy": 1, "id": 0, "kind": "move"},
-                {"capacity": 9, "closed": 0, "id": 5, "kind": "capacity"},
                 {"dx": 65534, "dy": -65535, "id": 5, "kind": "move"},
+                {"capacity": 9, "closed": 0, "id": 9, "kind": "capacity"},
             ],
             "generation": 7,
             "seq": 4,
@@ -291,8 +291,9 @@ class OracleFormatTests(unittest.TestCase):
         self.assertEqual(moved["tick_seq"], 4)
         by_id = {row["id"]: row for row in moved["locations"]}
         self.assertEqual((by_id[0]["x"], by_id[0]["y"], by_id[0]["version"]), (1, 32766, 1))
-        self.assertEqual((by_id[5]["x"], by_id[5]["y"]), (100, 200))
-        self.assertEqual((by_id[5]["capacity"], by_id[5]["closed"], by_id[5]["version"]), (9, 0, 6))
+        self.assertEqual((by_id[5]["x"], by_id[5]["y"]), (100, 199))
+        self.assertEqual((by_id[5]["version"],), (5,))
+        self.assertEqual((by_id[9]["capacity"], by_id[9]["closed"], by_id[9]["version"]), (9, 0, 8))
         self.assertEqual(initial["locations"][0]["x"], 0)
         # Reflection over the whole legal line.
         for value in range(0, 32768):
@@ -418,16 +419,12 @@ class ExhaustiveZeroToSevenTests(unittest.TestCase):
                 moved = oracle.apply_tick(snapshot, tick)
                 self.assertEqual(moved["generation"], size + 1)
                 self.assertEqual(moved["tick_seq"], 1)
-                for original, row in zip(subset, moved["locations"]):
-                    self.assertEqual(row["id"], original["id"])
-                    expected_x = 32767 if original["x"] == 0 else 32766
-                    # independent direct calculation for this displacement choice
-                    raw_x = original["x"] + (32767 - original["x"] + 1)
-                    self.assertEqual(expected_x, raw_x - 1 if raw_x == 32768 else 32767)
-                    self.assertEqual(row["x"], expected_x)
-                    raw_y = -original["y"]
-                    expected_y = 0 if original["y"] == 0 else original["y"]
-                    self.assertEqual(row["y"], expected_y)
+                moved_by_id = {row["id"]: row for row in moved["locations"]}
+                for original in subset:
+                    row = moved_by_id[original["id"]]
+                    # x + dx is 32768 before reflection; y + (-y) is zero.
+                    self.assertEqual(row["x"], 32766)
+                    self.assertEqual(row["y"], 0)
                     self.assertEqual(row["version"], original["version"] + 1)
 
 
@@ -468,7 +465,8 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(len(trace["final"]["ledger"]), 2)
         self.assertEqual(trace["final"]["generation"], 2)
         self.assertEqual(trace["final"]["reservations"][0]["cancelled"], 1)
-        self.assertEqual(trace["final"]["locations"][0]["capacity"], 1)
+        by_id = {row["id"]: row for row in trace["final"]["locations"]}
+        self.assertEqual(by_id[7]["capacity"], 1)
         # Reused key with different content fails and does not mutate.
         mutated = self.reserve_request(point=11)
         world = receipt.World(initial)
@@ -618,7 +616,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(good["steps"][0]["response"]["status"], 200)
         self.assertEqual(good["steps"][1]["response"]["body"],
                          '{"error":"repeated_tick","status":409}')
-        truncated = dict(move, generation=0, seq=2)
+        truncated = dict(move, generation=0, seq=3)
         world = receipt.World(initial)
         receipt.apply_tick(world, move)
         before = receipt.observe(world)
