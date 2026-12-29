@@ -217,3 +217,44 @@ The scale test runs 16 clients for five seconds at each core count in
 three rounds. Each HTTP reply must equal the independently computed
 modular result for its request. The 4-to-1 ratio of median goodput
 must reach 3×.
+
+### Supplemental macOS worker comparison
+
+On the same Mac and unmodified server at `5bf0ea87`, worker-count scaling
+was 3.7647×. macOS does not provide the Linux affinity control used in
+the workflow. This comparison measures the worker setting only. Log
+SHA-256 `a6885cd7826dc1eb3f440ad4f0c8cb30c4fe4ee4e63273e757aeb6d42ca29e24`.
+
+```sh
+env PYTHONPATH=docs/v0.1.0/evidence/orders/R10 python3 -B -c 'from load import compare_latency, scale
+from pathlib import Path
+server = Path("target/r10/server")
+latency = compare_latency(server, ())
+throughput = scale(server, ())
+assert latency and throughput'
+```
+
+| Workers | Round 1 req/s | Round 2 req/s | Round 3 req/s | Median req/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1856.99 | 1844.23 | 1841.47 | 1844.23 |
+| 2 | 3572.98 | 3570.22 | 3551.37 | 3570.22 |
+| 3 | 5265.12 | 5254.72 | 5277.30 | 5265.12 |
+| 4 | 6960.69 | 6895.50 | 6943.04 | 6943.04 |
+
+All 264,375 timed responses matched their expected bytes. Pooled p99 was
+0.24258 ms with no blocker and 0.24208 ms beside the one-second handler.
+The pooled ratio was 0.99794 and median paired ratio 0.73429. Two of
+the ten individual ratios exceeded 1.10.
+
+| Pair | No blocker p99 ms | Blocked p99 ms | Ratio |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.17037 | 0.12038 | 0.70653 |
+| 2 | 0.17929 | 0.27725 | 1.54636 |
+| 3 | 0.15175 | 0.10529 | 0.69385 |
+| 4 | 0.29329 | 0.22350 | 0.76204 |
+| 5 | 0.16267 | 0.08883 | 0.54611 |
+| 6 | 0.29679 | 0.29238 | 0.98512 |
+| 7 | 0.16354 | 0.09917 | 0.60637 |
+| 8 | 0.25813 | 0.27992 | 1.08442 |
+| 9 | 0.16829 | 0.09425 | 0.56004 |
+| 10 | 0.16804 | 0.22721 | 1.35209 |
