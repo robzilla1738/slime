@@ -25,6 +25,8 @@ mod generic_structs;
 mod ranges;
 #[path = "numeric.rs"]
 mod numeric;
+#[path = "temporary.rs"]
+mod temporary;
 #[path = "slices.rs"]
 mod slices;
 #[path = "collections.rs"]
@@ -2584,7 +2586,7 @@ impl<'a> MirLowerCtx<'a> {
             if bc.terminated {
                 break;
             }
-            self.lower_stmt(bc, stmt);
+            self.lower_scoped_stmt(bc, stmt);
         }
         if bc.terminated {
             bc.owned_scopes.pop();
