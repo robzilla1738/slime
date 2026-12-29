@@ -358,6 +358,8 @@ pub struct HttpServerOptions {
     pub max_headers: u32,
     pub max_header_bytes: u32,
     pub max_body_bytes: u32,
+    /// Zero selects 504 for stalled uploads and 408 for other read timeouts.
+    /// Any explicit status overrides both defaults.
     pub timeout_status: u32,
     pub keep_alive: bool,
 }
@@ -403,7 +405,7 @@ pub fn default_server_options() -> HttpServerOptions {
         max_headers: 64u32,
         max_header_bytes: 16384u32,
         max_body_bytes: 16777216u32,
-        timeout_status: 408u32,
+        timeout_status: 0u32,
         keep_alive: true,
     }
 }
@@ -1289,8 +1291,30 @@ fn has_duplicate_content_length(raw: [u8]) -> bool {
     false
 }
 
+// The parser needs more bytes. A complete head implies a pending body,
+// regardless of method. Recognize incomplete upload methods from byte one.
+fn timed_out_status(raw: [u8], explicit: u32) -> u32 {
+    if explicit != 0u32 { return explicit }
+    if raw.len() == 0usize { return 408u32 }
+    if upload_method(raw, "POST ".as_bytes()) || upload_method(raw, "PUT ".as_bytes()) || upload_method(raw, "PATCH ".as_bytes()) {
+        return 504u32
+    }
+    let mut i = 3usize
+    while i < raw.len() {
+        if raw[i] == 10u8 && raw[i - 1usize] == 13u8 && raw[i - 2usize] == 10u8 && raw[i - 3usize] == 13u8 {
+            return 504u32
+        }
+        i = i + 1usize
+    }
+    408u32
+}
+
+fn upload_method(raw: [u8], method: [u8]) -> bool {
+    starts_with_bytes(raw, method) || starts_with_bytes(method, raw)
+}
+
 /// Reads one HTTP/1.1 request from `stream`, preserving pipelined bytes in `leftover`.
-/// Enforces idle, read, header, and body limits, responding with 400/413/431/408 on error.
+/// Enforces idle, read, header, and body limits, responding with 400/413/431/408/504 on error.
 pub fn read_request_buffered(
     mut stream: TcpStream,
     mut leftover: Vec<u8>,
@@ -1315,26 +1339,30 @@ fn read_request_until(
     } else {
         Clock.deadline_after_ns(opts.idle_timeout_ms * 1000000u64)
     }
-    let mut started = first_req || leftover.len() > 0usize
+    // The initial wait is bounded too, but an idle connection has no
+    // request to time out. Start its one upload budget on the first byte.
+    let mut started = leftover.len() > 0usize
     loop {
-        if leftover.len() > max_raw {
-            write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
-            return Err(HttpError.BodyLimit)
-        }
         if leftover.len() > 0usize {
             match Http.parse_request(leftover.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
                 Ok(req) => {
+                    // Charge only this request. One read can contain multiple
+                    // complete messages and the start of a following one.
+                    let consumed = req.consumed().to_usize()
                     let dup_cl = has_duplicate_content_length(leftover.as_slice())
                     let method = req.method()
                     let path = req.path()
                     let body = req.body()
                     let keep_alive = opts.keep_alive && req.keep_alive()
                     let chunked = req.chunked()
-                    let consumed = req.consumed().to_usize()
                     let content_type = match req.header("content-type") { Some(v) => v, None => String.new() }
                     let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
                     let transfer_encoding = match req.header("transfer-encoding") { Some(v) => v, None => String.new() }
                     let _ = req.free()
+                    if consumed > max_raw {
+                        write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
+                        return Err(HttpError.BodyLimit)
+                    }
                     if dup_cl {
                         write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
                         return Err(HttpError.Malformed)
@@ -1350,12 +1378,12 @@ fn read_request_until(
                         write_error_to_stream(mut stream, 431u32, opts.write_timeout_ms)
                         return Err(HttpError.HeaderLimit)
                     }
-                    if code == HTTP_V1_ERR_BODY_LIMIT {
+                    if code == HTTP_V1_ERR_BODY_LIMIT || (code == HTTP_V1_ERR_INCOMPLETE && leftover.len() > max_raw) {
                         write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
                         return Err(HttpError.BodyLimit)
                     }
                     if code == HTTP_V1_ERR_DEADLINE {
-                        write_error_to_stream(mut stream, opts.timeout_status, opts.write_timeout_ms)
+                        write_error_to_stream(mut stream, timed_out_status(leftover.as_slice(), opts.timeout_status), opts.write_timeout_ms)
                         return Err(HttpError.Timeout)
                     }
                     if code != HTTP_V1_ERR_INCOMPLETE {
@@ -1367,7 +1395,7 @@ fn read_request_until(
         }
         if Clock.is_expired(dl) {
             if started {
-                write_error_to_stream(mut stream, opts.timeout_status, opts.write_timeout_ms)
+                write_error_to_stream(mut stream, timed_out_status(leftover.as_slice(), opts.timeout_status), opts.write_timeout_ms)
                 return Err(HttpError.Timeout)
             }
             return Ok((None, Vec.new()))
@@ -1399,15 +1427,8 @@ fn read_request_until(
                 }
             }
             Err(e) => {
-                if e == IoError.TimedOut {
-                    if wake < dl { continue }
-                    if started {
-                        write_error_to_stream(mut stream, opts.timeout_status, opts.write_timeout_ms)
-                        return Err(HttpError.Timeout)
-                    }
-                    return Ok((None, Vec.new()))
-                }
-                return Err(map_net_err(e))
+                // Recheck the original deadline or the server shutdown signal.
+                if e != IoError.TimedOut { return Err(map_net_err(e)) }
             }
         }
     }
@@ -1491,6 +1512,7 @@ pub fn serve<H: HttpHandler>(
     let done: Chan<u8> = Chan.bounded(limit.to_usize())
     let stopping = AtomicBool.new(false)
     let mut active = 0u32
+    let mut result: Result<(), HttpError> = Ok(())
     tasks(max: limit) {
         while !Process.shutdown_requested() {
             match listener.accept(Clock.deadline_after_ns(250000000u64)) {
@@ -1517,7 +1539,17 @@ pub fn serve<H: HttpHandler>(
                     }
                 },
                 Err(e) => {
-                    if e != IoError.TimedOut && e != IoError.WouldBlock { break }
+                    if e == IoError.LimitExceeded {
+                        // The process-wide stream pool can fill before the
+                        // listener's own limit. Wait for a slot without spinning.
+                        match done.recv_wait(Clock.deadline_after_ns(250000000u64)) {
+                            RecvWaitResult.Item(_) => { active = active - 1u32 },
+                            _ => {},
+                        }
+                    } else if e != IoError.TimedOut && e != IoError.WouldBlock {
+                        result = Err(map_net_err(e))
+                        break
+                    }
                 },
             }
         }
@@ -1525,5 +1557,5 @@ pub fn serve<H: HttpHandler>(
     }
     done.close()
     let _ = listener.close()
-    Ok(())
+    result
 }
