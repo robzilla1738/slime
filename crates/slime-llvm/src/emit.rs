@@ -1065,7 +1065,7 @@ fn emit_module_inner(
     trap_msgs.emit_ir(&mut out);
     if options.target == Target::Native && triple.contains("windows-msvc") && out.contains("@write(") {
         let decl = "declare i64 @write(i32, ptr, i64)";
-        let wrapper = "declare dllimport i32 @_write(i32, ptr, i32)\n\
+        let wrapper = "declare i32 @_write(i32, ptr, i32)\n\
 define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len) nounwind #0 {\n\
   %len32 = trunc i64 %len to i32\n\
   %n = call i32 @_write(i32 %fd, ptr %buf, i32 %len32)\n\
