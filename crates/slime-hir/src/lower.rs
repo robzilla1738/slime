@@ -48,17 +48,21 @@ pub fn lower_module_for_target(
 }
 
 /// Lowers an embedded `std/` module with permission to attach inherent methods to built-in types.
-pub fn lower_std_module(id: ModuleId, module: &Module) -> crate::hir::HirModule {
-    lower_std_module_for_target(id, module, PointerWidth::W64)
+///
+/// The module name (for example, `"map"`) identifies the declaring library.
+/// A standalone caller can assign any source-map file ID to its syntax tree.
+pub fn lower_std_module(id: ModuleId, name: &str, module: &Module) -> crate::hir::HirModule {
+    lower_std_module_for_target(id, name, module, PointerWidth::W64)
 }
 
 /// Lowers an embedded `std/` module for `width` with built-in inherent `impl` permission.
 pub fn lower_std_module_for_target(
     id: ModuleId,
+    name: &str,
     module: &Module,
     width: PointerWidth,
 ) -> crate::hir::HirModule {
-    lower_scoped_module_inner(id, module, width, &crate::ModuleScopes::default(), true)
+    lower_scoped_module_inner(id, module, width, &crate::ModuleScopes::default(), Some(name))
 }
 
 /// Summary of an incremental AST -> HIR update returned by [`relower_module`].
@@ -552,7 +556,7 @@ pub fn relower_module(
         next_hir_id: old_hir_start,
         pending_std_uses: Vec::new(),
         has_local_std_mod: false,
-        is_std_source: false,
+        std_module: hir.std_module.as_deref(),
         diagnostics: DiagnosticBag::new(),
     };
     // Shift local IDs produced by `alloc_local` so they start at `old_local_start`.
@@ -993,7 +997,7 @@ pub fn lower_scoped_module(
     width: PointerWidth,
     names: &crate::ModuleScopes,
 ) -> crate::hir::HirModule {
-    lower_scoped_module_inner(id, module, width, names, false)
+    lower_scoped_module_inner(id, module, width, names, None)
 }
 
 fn lower_scoped_module_inner(
@@ -1001,10 +1005,10 @@ fn lower_scoped_module_inner(
     module: &Module,
     width: PointerWidth,
     names: &crate::ModuleScopes,
-    is_std_source: bool,
+    std_module: Option<&str>,
 ) -> crate::hir::HirModule {
     let mut ctx = LowerCtx::new(id, module, width, names);
-    ctx.is_std_source = is_std_source;
+    ctx.std_module = std_module;
     ctx.register_top_level(module);
     ctx.resolve_pending_std_uses(module, width);
     ctx.lower_all(module);
@@ -1054,7 +1058,7 @@ struct LowerCtx<'a> {
     next_hir_id: u32,
     pending_std_uses: Vec<(crate::std_imports::StdUseTarget, Span)>,
     has_local_std_mod: bool,
-    is_std_source: bool,
+    std_module: Option<&'a str>,
     diagnostics: DiagnosticBag,
 }
 
@@ -1110,7 +1114,7 @@ impl<'a> LowerCtx<'a> {
             next_hir_id: 0,
             pending_std_uses: Vec::new(),
             has_local_std_mod,
-            is_std_source: false,
+            std_module: None,
             diagnostics,
         }
     }
@@ -1385,7 +1389,7 @@ impl<'a> LowerCtx<'a> {
     // A package combines application and embedded items in a single module.
     // Only the linker can mark an individual file as embedded.
     fn is_std_item(&self, span: Span) -> bool {
-        self.is_std_source || self.names.is_std_file(span.file)
+        self.std_module.is_some() || self.names.is_std_file(span.file)
     }
 
     fn register_std_binding(&mut self, name: &str, def_id: DefId, span: Span) {
@@ -1472,7 +1476,7 @@ impl<'a> LowerCtx<'a> {
         std_ctx.const_generic_args = std::mem::take(&mut self.const_generic_args);
         std_ctx.next_hir_id = self.next_hir_id;
         std_ctx.has_local_std_mod = true;
-        std_ctx.is_std_source = true;
+        std_ctx.std_module = Some(mod_name);
 
         std_ctx.register_top_level(&parsed.module);
         let mut exports = HashMap::new();
@@ -1604,7 +1608,7 @@ impl<'a> LowerCtx<'a> {
             // A standalone standard module supplies its own inherent impls.
             // Intrinsics also call private free functions during MIR lowering.
             // Resolve their transitive contract dependencies in either mode.
-            let modules = if self.is_std_source {
+            let modules = if self.std_module.is_some() {
                 slime_diagnostics::builtins::std_helper_modules_for_method(&method)
             } else {
                 slime_diagnostics::builtins::std_modules_for_method(&method)
@@ -1612,8 +1616,9 @@ impl<'a> LowerCtx<'a> {
             for &mod_name in modules {
                 // Package imports and the currently compiled embedded source
                 // are already present. Never import their inherent impls twice.
-                if crate::std_imports::embedded_file_id(mod_name)
-                    .is_some_and(|id| self.names.is_std_file(id) || (self.is_std_source && file == id))
+                if self.std_module == Some(mod_name)
+                    || crate::std_imports::embedded_file_id(mod_name)
+                        .is_some_and(|id| self.names.is_std_file(id))
                 {
                     continue;
                 }
@@ -3849,6 +3854,7 @@ impl<'a> LowerCtx<'a> {
         };
         crate::hir::HirModule {
             edition,
+            std_module: self.std_module.map(str::to_owned),
             source_roots: HashMap::new(),
             source_editions: HashMap::new(),
             id: self.module_id,

@@ -912,6 +912,7 @@ fn make_error_outcome(
     let mut bad_hir_diags = DiagnosticBag::new();
     bad_hir_diags.extend(bad_hir.diagnostics.as_slice().iter().cloned());
     let empty_hir = HirModule {
+        std_module: None,
         edition: input.new_ast.edition,
         source_roots: HashMap::new(),
         source_editions: HashMap::new(),
