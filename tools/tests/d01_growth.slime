@@ -37,6 +37,52 @@ fn networks() uses { Console } {
     println(65792u32)
 }
 
+// A sorted list of distinct (key, source) pairs, each checked against
+// the original and the same length, proves both stability and permutation.
+@copy struct Row { key: u32, source: u32 }
+
+fn check_payloads(n: u32, keys: u32, seed: u32) {
+    let mut random = seed
+    let mut original: Vec<u32> = Vec.with_capacity(n.to_usize())
+    let mut data: Vec<Row> = Vec.with_capacity(n.to_usize())
+    for i in 0u32..n {
+        random = random.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let key = if seed == 0u32 { n - i } else { random % keys }
+        original.push(key)
+        data.push(Row { key: key, source: i })
+    }
+    data.sort_by(|a, b| a.key < b.key)
+    assert data.len() == original.len()
+    for i in 0usize..data.len() {
+        let row = data[i]
+        assert row.key == original[row.source.to_usize()]
+        if i > 0usize {
+            let prior = data[i - 1usize]
+            assert prior.key < row.key || (prior.key == row.key && prior.source < row.source)
+        }
+    }
+}
+
+fn patterns() uses { Console } {
+    let mut checked = 0u32
+    for n in 0u32..520u32 {
+        for k in 1u32..48u32 {
+            check_payloads(n, k, n + k)
+            checked += 1u32
+        }
+        check_payloads(n, 1u32, 0u32)
+        check_payloads(n, 1000000u32, n)
+        checked += 2u32
+    }
+    for n in [1023u32,1024u32,1025u32,2019u32,2020u32,4097u32,10007u32,51371u32] {
+        for k in [3u32,4u32,5u32,8u32,9u32,11u32,16u32,19u32,27u32,32u32,61u32,90u32,200u32,100001u32] {
+            check_payloads(n, k, n)
+            checked += 1u32
+        }
+    }
+    println(checked)
+}
+
 fn sorting(op: str, n: u32, seed: u32) uses { Clock, Console } {
     let mut random = seed
     let mut data: Vec<u32> = Vec.with_capacity(n.to_usize())
@@ -99,6 +145,7 @@ fn remove_keys(op: str, n: u32) uses { Clock, Console } {
 pub fn main() uses { Clock, Console, Process } {
     let op = Process.arg(1u32)
     if op == "networks" { networks(); return }
+    if op == "patterns" { patterns(); return }
     let n = number(Process.arg(2u32).as_str())
     let seed = number(Process.arg(3u32).as_str())
     if op == "map_remove" || op == "set_remove" {

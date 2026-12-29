@@ -78,6 +78,10 @@ def main():
     if patterns.strip() != "65792":
         raise ValueError("incomplete sorting network verification")
     print("All 65,792 binary input patterns passed", flush=True)
+    payloads = subprocess.check_output([args.slime, "patterns"], text=True, timeout=120)
+    if payloads.strip() != "25592":
+        raise ValueError("incomplete stable payload verification")
+    print("All 25,592 payload permutations passed", flush=True)
     failures = [] if args.pairs_only else growth(args.slime, args.rust, args.runs)
     if not args.growth_only:
         for op in SORTS:
