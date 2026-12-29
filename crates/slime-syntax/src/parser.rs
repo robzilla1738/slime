@@ -2831,7 +2831,9 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(_) | TokenKind::Take | TokenKind::Test => {
-                let name = Self::contextual_ident_name(self.cur_kind()).unwrap().to_owned();
+                let name = Self::contextual_ident_name(self.cur_kind())
+                    .expect("identifier, take and test tokens all have contextual names")
+                    .to_owned();
                 if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_comptime_for_expr();
                 }

@@ -4644,42 +4644,7 @@ impl<'a> Checker<'a> {
                 }
                 BuiltinSym::FnEmbed => return self.check_embed_call(args, call_span),
                 BuiltinSym::FnSqlCheck => return self.check_sql_check_call(type_args, args, call_span),
-                BuiltinSym::FnTasks => {
-                    let limit = args.get(1);
-                    if let Some(lim_arg) = limit {
-                        let lim_ty = self.check_expr(&lim_arg.value, None);
-                        let lim_ty = self.tctx.zonk(&lim_ty, true);
-                        if !matches!(lim_ty, Ty::Int(_) | Ty::Error) {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "`tasks(max: ...)` limit must be an integer, found `{}`",
-                                    lim_ty.display(self.hir)
-                                ))
-                                .with_code("E0424")
-                                .with_primary(lim_arg.span, "expected positive integer limit"),
-                            );
-                        } else if matches!(
-                            &lim_arg.value.kind,
-                            HirExprKind::Literal(Literal::Int { text, .. })
-                                if text.bytes().all(|b| b == b'0' || b == b'_')
-                        ) || matches!(
-                            &lim_arg.value.kind,
-                            HirExprKind::Unary { op: UnaryOp::Neg, .. }
-                        ) {
-                            self.diagnostics.push(
-                                Diagnostic::error("`tasks(max: ...)` limit must be at least 1")
-                                    .with_code("E0424")
-                                    .with_primary(lim_arg.span, "concurrency limit must be >= 1"),
-                            );
-                        }
-                    }
-                    if let Some(a0) = args.first() {
-                        if let HirExprKind::Block(b) = &a0.value.kind {
-                            return self.check_tasks_scope(b, limit.is_some());
-                        }
-                    }
-                    return Ty::Unit;
-                }
+                BuiltinSym::FnTasks => return self.check_tasks_call(args),
                 BuiltinSym::FnSpawn => {
                     let allowed = self.in_tasks_scope || self.tasks_allowed_spawns.contains(&call_id);
                     if !allowed {
