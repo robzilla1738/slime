@@ -1,0 +1,10 @@
+struct Parcel { label: String }
+
+fn consume(take parcel: Parcel) {}
+
+pub fn main() {
+    let parcel = Parcel { label: String.from("holdout-take-holdout-take") }
+    let seen = parcel.label.as_str()
+    consume(take parcel)
+    println(seen)
+}

@@ -1,0 +1,14 @@
+struct Revision { author: String, bytes: i32 }
+struct Document { revisions: Vec<Revision> }
+struct Team { docs: Map<String, Document> }
+struct Repository { teams: Map<String, Team> }
+
+fn reorder(mut repo: Repository, name: str, slug: str) {
+    match repo.teams.get_mut(name) {
+        Some(mut team) => match team.docs.get_mut(slug) {
+            Some(mut doc) => { doc.revisions.sort_by(|a, b| a.bytes < b.bytes) }
+            None => {}
+        },
+        None => {}
+    }
+}
