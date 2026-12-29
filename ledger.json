@@ -162,7 +162,20 @@
    "agent": "pine",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
    "since": "2026-12-29T05:03:48Z",
-   "until": "2026-12-29T17:03:48Z"
+   "until": "2026-12-29T17:13:17Z",
+   "writes": [
+    "apps/life_of_jesus",
+    "crates/slime-llvm/src/driver.rs",
+    "packages/stream_parser/slime.lock",
+    "tools/dist/README.md",
+    "tools/dist/build-compiler.sh",
+    "tools/dist/linux-kit.toml",
+    "tools/dist/macos-kit.toml",
+    "tools/dist/pack_archive.py",
+    "tools/dist/package-kit.sh",
+    "tools/dist/package_toolchain.sh",
+    "tools/dist/stage-runtime.sh"
+   ]
   },
   "R17": {
    "agent": "jade",
