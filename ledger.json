@@ -230,35 +230,6 @@
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
   },
-  "R13": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
-   "commit": "4a65652b9ba8574d0af5718cff529083c93f4322",
-   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
-   "returned": "e14 at cf7573c2 fails the 100000-edit incremental vs fresh hover check on packages/geom_3d/src/lib.slime with seed 4815162342 after R11 and R04. Preserve original seed, update work branch and add reduced regression.",
-   "since": "2026-12-29T12:19:27Z",
-   "submitted": "2026-12-29T12:51:30Z",
-   "until": "2026-12-30T01:05:14Z",
-   "writes": [
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-db/src/codelens.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/fix_ctx.rs",
-    "crates/slime-db/src/hash.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/index/relative.rs",
-    "crates/slime-db/src/index/relocate.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-db/tests/db_suite.rs",
-    "crates/slime-db/tests/editor_identity.rs",
-    "crates/slime-db/tests/r13_repo_attack.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-lower/src/collections.rs",
-    "crates/slime-lsp/tests/lsp_e2e.rs",
-    "tools/ci.sh"
-   ]
-  },
   "R18": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
