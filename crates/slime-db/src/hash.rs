@@ -1511,13 +1511,22 @@ fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
 
 fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     h.write_bool(attrs.is_copy);
+    h.write_bool(attrs.max_steps.is_some());
+    if let Some(steps) = attrs.max_steps {
+        h.write_u64(steps);
+    }
     h.write_bool(attrs.is_linear);
     h.write_bool(attrs.is_world);
     h.write_bool(attrs.is_step);
     h.write_bool(attrs.is_render);
     h.write_bool(attrs.is_params);
     h.write_bool(attrs.is_no_alloc);
+    h.write_bool(attrs.is_fast_math);
+    h.write_bool(attrs.is_on_cancel);
+    h.write_bool(attrs.is_trusted);
     h.write_bool(attrs.is_uniform);
+    h.write_bool(attrs.is_cpu_gpu);
+    h.write_bool(attrs.is_flat_interpolate);
     h.write_u64(match attrs.gpu_stage {
         None => 0,
         Some(slime_hir::GpuStage::Vertex) => 1,
@@ -1568,6 +1577,7 @@ fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     h.write_u64(attrs.budgets.len() as u64);
     for b in &attrs.budgets {
         h.write_str(&b.metric);
+        h.write_u64(b.op as u64);
         h.write_u64(b.limit.to_bits());
     }
     h.write_u64(attrs.derives.len() as u64);

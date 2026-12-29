@@ -135,15 +135,9 @@ pub fn relower_module(
     if first == 0 {
         let mut attr_diags = DiagnosticBag::new();
         let mod_attrs = validate_attrs(&module.attrs, true, &mut attr_diags);
-        if !attr_diags.is_empty()
-            || mod_attrs.is_no_alloc != hir.attrs.is_no_alloc
-            || mod_attrs.budgets.len() != hir.attrs.budgets.len()
-            || mod_attrs
-                .budgets
-                .iter()
-                .zip(&hir.attrs.budgets)
-                .any(|(a, b)| a.metric != b.metric || a.limit.to_bits() != b.limit.to_bits())
-        {
+        // A header edit can change the meaning of every declaration, including
+        // externs whose source is untouched when @!trusted is removed.
+        if !attr_diags.is_empty() || mod_attrs != hir.attrs {
             return Err(RelowerFallback);
         }
     }
