@@ -35,7 +35,14 @@
    "agent": "amber",
    "branch": "v0.1.0/work/R07-make-failed-sqlite-rows-disposable",
    "since": "2026-12-29T04:41:47Z",
-   "until": "2026-12-29T16:41:47Z"
+   "until": "2026-12-29T16:44:33Z",
+   "writes": [
+    "crates/slime-store",
+    "runtime/slime-rt-store/slime_store.c",
+    "runtime/slime-rt-store/slime_store.h",
+    "runtime/slime-rt-store/test_slime_store.c",
+    "runtime/slime-rt-store/test_slime_store_faults.c"
+   ]
   },
   "R08": {
    "agent": "iris",
