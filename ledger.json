@@ -164,24 +164,6 @@
    "since": "2026-12-29T12:39:03Z",
    "until": "2026-12-30T00:39:03Z"
   },
-  "R04": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
-   "commit": "78c6ce89896e0b9876459578b29ca1fd8101edf0",
-   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
-   "returned": "Merge queue e9 hit 5.20x debug ownership scaling, investigate liveness and move-state scaling before re-review.",
-   "since": "2026-12-29T12:03:13Z",
-   "submitted": "2026-12-29T12:32:51Z",
-   "until": "2026-12-30T00:41:19Z",
-   "writes": [
-    "crates/slime-check/src/views.rs",
-    "crates/slime-lower/tests/r04_generated.rs",
-    "crates/slime-lower/tests/r04_sort_reborrows.rs",
-    "crates/slime-mir/src/move_states.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/tests/passes.rs"
-   ]
-  },
   "R09": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R09-admit-the-next-jit-child-immediately",
@@ -306,6 +288,23 @@
    "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
    "since": "2026-12-29T12:25:10Z",
    "submitted": "2026-12-29T12:43:49Z"
+  },
+  "R04": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
+   "commit": "2768dbcaca7f16ac4fd0b55cd73740c6086e983e",
+   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
+   "returned": "Merge queue e9 hit 5.20x debug ownership scaling, investigate liveness and move-state scaling before re-review.",
+   "since": "2026-12-29T12:03:13Z",
+   "submitted": "2026-12-29T12:44:38Z",
+   "writes": [
+    "crates/slime-check/src/views.rs",
+    "crates/slime-lower/tests/r04_generated.rs",
+    "crates/slime-lower/tests/r04_sort_reborrows.rs",
+    "crates/slime-mir/src/move_states.rs",
+    "crates/slime-mir/src/ownership.rs",
+    "crates/slime-mir/tests/passes.rs"
+   ]
   }
  }
 }
