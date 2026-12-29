@@ -239,7 +239,14 @@ impl MirLowerCtx<'_> {
     ) -> Place {
         self.place_for_access(bc, expr, mutable).unwrap_or_else(|| {
             let value = self.lower_expr(bc, expr);
-            let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
+            let ty = self.operand_ty(&bc.func, &value);
+            if matches!(self.effective_expr_ty(expr), Some(Ty::String))
+                && matches!(ty, Type::Table(_))
+                && bc.cur_block != bc.func.entry_block
+            {
+                return self.conditional_buffer(bc, value, ty, span);
+            }
+            let tmp = bc.new_temp(ty, span);
             // A projected slice has its own stride. Its container may hold
             // descriptors, while the temporary points at packed UTF-8 bytes.
             self.record_view_width(bc, tmp, expr);
@@ -250,6 +257,32 @@ impl MirLowerCtx<'_> {
             });
             Place::local(tmp)
         })
+    }
+
+    // A slice can leave the branch that produced its buffer. Keep the
+    // owner in a single stack slot whose empty state is also initialized,
+    // so the merge does not destroy it as a branch-local allocation.
+    fn conditional_buffer(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Operand,
+        ty: Type,
+        span: MirSpan,
+    ) -> Place {
+        let enum_id = self.ensure_option_enum(ty);
+        let slot = Place::local(bc.new_temp(Type::Enum(enum_id), span));
+        let set = |variant, operands| Statement::Assign {
+            place: slot.clone(),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id, variant },
+                operands,
+            },
+            span,
+        };
+        let entry = bc.func.entry_block;
+        bc.func.block_mut(entry).stmts.push(set(0, Vec::new()));
+        bc.emit(set(1, vec![value]));
+        slot.downcast(1).field(0)
     }
 
     pub(super) fn collect_window_mutability(
