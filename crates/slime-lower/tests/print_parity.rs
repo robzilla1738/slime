@@ -346,7 +346,13 @@ fn unused_print_emits_zero_helpers_or_imports() {
             ..CodegenOptions::default()
         };
         let emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
-        for forbidden in ["__slime_print", ".slime.p.", "@write(", "__slime_trap_report"] {
+        for forbidden in [
+            "__slime_print",
+            ".slime.p.",
+            "@write(",
+            "@__slime_write(",
+            "__slime_trap_report",
+        ] {
             assert!(
                 !emitted.llvm_ir.contains(forbidden),
                 "unexpected `{forbidden}` in trap-free {target:?}"
@@ -368,9 +374,15 @@ fn unused_print_emits_zero_helpers_or_imports() {
         if target == Target::Native {
             // Checked overflow is reported by the trap helper writing to stderr, not by print.
             assert!(emitted.llvm_ir.contains("@__slime_trap_report"));
-            assert!(emitted.llvm_ir.contains("@write("));
+            let write_symbol = if cfg!(target_os = "windows") {
+                "@__slime_write("
+            } else {
+                "@write("
+            };
+            assert!(emitted.llvm_ir.contains(write_symbol));
         } else {
             assert!(!emitted.llvm_ir.contains("@write("));
+            assert!(!emitted.llvm_ir.contains("@__slime_write("));
         }
     }
 }
@@ -386,7 +398,14 @@ fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
 
     let trap_free = compile_checked("@export pub fn id(a: i32) -> i32 { a }\n", PointerWidth::W64);
     let free_emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
-    for forbidden in ["__slime_print", "@write(", "__slime_trap_report", ".slime.trap.", ".slime.p."] {
+    for forbidden in [
+        "__slime_print",
+        "@write(",
+        "@__slime_write(",
+        "__slime_trap_report",
+        ".slime.trap.",
+        ".slime.p.",
+    ] {
         assert!(
             !free_emitted.llvm_ir.contains(forbidden),
             "trap-free IR contains `{forbidden}`"
@@ -428,7 +447,7 @@ int main(int argc, char **argv) {
     };
     #[cfg(target_os = "windows")]
     let syms = object_symbols(&free_emitted.llvm_ir, &dir, "id_symbols");
-    for forbidden in ["__slime_print", "__slime_trap_report", "write"] {
+    for forbidden in ["__slime_print", "__slime_trap_report", "write", "_write"] {
         assert!(
             !syms.contains(forbidden),
             "trap-free binary contains `{forbidden}`:\n{syms}"
@@ -445,13 +464,30 @@ int main(int argc, char **argv) {
     assert!(emitted.llvm_ir.contains("define internal void @__slime_trap_report"));
     assert!(emitted.llvm_ir.contains("call void @__slime_trap_report"));
     assert!(emitted.llvm_ir.contains("@.slime.trap.0"));
-    assert!(emitted.llvm_ir.contains("declare i64 @write(i32, ptr, i64)"));
+    let write_symbol = if cfg!(target_os = "windows") {
+        assert!(
+            emitted.llvm_ir.contains("declare i32 @_write(i32, ptr, i32)"),
+            "Windows trap reporter must route through UCRT _write"
+        );
+        "__slime_write"
+    } else {
+        "write"
+    };
+    assert!(emitted
+        .llvm_ir
+        .contains(&format!("declare i64 @{write_symbol}(i32, ptr, i64)")));
     assert_eq!(
-        emitted.llvm_ir.matches("call i64 @write(").count(),
+        emitted
+            .llvm_ir
+            .matches(&format!("call i64 @{write_symbol}("))
+            .count(),
         1,
         "write must be used only by trap reporting"
     );
-    assert!(!emitted.llvm_ir.contains("@write(i32 1"), "trap report must write to stderr");
+    assert!(
+        !emitted.llvm_ir.contains(&format!("@{write_symbol}(i32 1")),
+        "trap report must write to stderr"
+    );
 
     let add_bin = dir.join("add_bin");
     let harness = r#"

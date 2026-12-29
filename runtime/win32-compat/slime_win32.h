@@ -981,7 +981,14 @@ static inline int slime_accept(int fd, struct sockaddr *addr, socklen_t *len) {
     return (int)(intptr_t)s;
 }
 static inline int slime_connect(int fd, const struct sockaddr *addr, socklen_t len) {
-    return connect((SOCKET)(intptr_t)fd, addr, len) == 0 ? 0 : slime_wsa_fail();
+    if (connect((SOCKET)(intptr_t)fd, addr, len) == 0) return 0;
+    int e = WSAGetLastError();
+    if (e == WSAEWOULDBLOCK || e == WSAEINPROGRESS) {
+        errno = EINPROGRESS;
+        return -1;
+    }
+    errno = slime_wsa_to_errno(e);
+    return -1;
 }
 static inline int slime_setsockopt(int fd, int level, int opt, const void *val, socklen_t len) {
     return setsockopt((SOCKET)(intptr_t)fd, level, opt, (const char *)val, (int)len) == 0 ? 0 : slime_wsa_fail();
