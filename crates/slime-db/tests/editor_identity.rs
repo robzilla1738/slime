@@ -363,6 +363,23 @@ fn warning_diagnostics_track_trivia_and_moves_like_clean_build() {
 }
 
 #[test]
+fn pure_test_trivia_shift_keeps_hover_lookup_in_sync() {
+    let base = "test \"t\" {\n    assert missing_call() == 2\n}\n";
+    let mut warm = SlimeDb::new();
+    let id = warm.set_file("pure_test.slime", base).file;
+    for step in 0..4 {
+        let next = format!("// 🍃 {step}\n{}", warm.source(id).unwrap());
+        let report = warm.set_file("pure_test.slime", &next);
+        let mut clean = SlimeDb::new();
+        let cold = clean.set_file("pure_test.slime", &next);
+        assert_eq!(report.file, cold.file);
+        assert_eq!(warm.diagnostics_json(id), clean.diagnostics_json(cold.file));
+        compare_index(&warm, &clean, id, &next);
+        compare_queries(&warm, &clean, id, &next);
+    }
+}
+
+#[test]
 #[ignore = "R13 10,000 mixed edit differential trial"]
 fn mixed_edits_10k() {
     run_trial(10_000, 0x1234_5678_9abc_def0, 500);

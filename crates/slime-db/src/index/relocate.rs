@@ -590,7 +590,7 @@ pub(super) fn restore_same_bindings(
 
     // 1. Remove excluded spans in O(log N + |edited|).
     let _ = remove_sorted_spans(&mut index.symbols, &sorted_spans, |s| s.span);
-    let hover_from = remove_sorted_spans(&mut index.hovers, &sorted_spans, |h| h.span);
+    let mut hover_from = remove_sorted_spans(&mut index.hovers, &sorted_spans, |h| h.span);
     let _ = remove_sorted_spans(&mut index.scopes, &sorted_spans, |sc| sc.0);
     let mut occ_from = remove_sorted_spans(&mut index.occurrences, &sorted_spans, |o| o.span);
 
@@ -606,6 +606,8 @@ pub(super) fn restore_same_bindings(
         for hover in &mut index.hovers[h_split..] {
             overflow |= !checked_shift_span(&mut hover.span, byte_delta);
         }
+        // Shifted suffix hover ends change the prefix-max array from h_split onward.
+        hover_from = hover_from.min(h_split);
         let sc_split = index.scopes.partition_point(|sc| sc.0.start < old_range.end);
         for (span, _) in &mut index.scopes[sc_split..] {
             overflow |= !checked_shift_span(span, byte_delta);
