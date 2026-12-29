@@ -135,12 +135,16 @@ struct ScopeInner {
     scope: Option<TaskScope>,
     items: Vec<Arc<ScopeChild>>,
     limit: Option<usize>,
+    running_limit: Option<usize>,
+    running_live: usize,
     live: usize,
     wait_gen: u64,
     waiters: Vec<TaskId>,
     main_spawn_waiters: usize,
     joining: bool,
 }
+
+const RUNNING_LIMIT_TAG: u64 = 1u64 << 63;
 
 struct ScopeRuntime {
     id: u64,
@@ -1255,6 +1259,8 @@ pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
                 scope: Some(task_scope),
                 items: Vec::new(),
                 limit: None,
+                running_limit: None,
+                running_live: 0,
                 live: 0,
                 wait_gen: 0,
                 waiters: Vec::new(),
@@ -1301,7 +1307,15 @@ pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id:
         if inner.scope.is_none() || inner.joining {
             return TrapCode::StaleHandle as u32;
         }
-        inner.limit = Some(limit as usize);
+        if limit & RUNNING_LIMIT_TAG != 0 {
+            let running = limit & !RUNNING_LIMIT_TAG;
+            if running == 0 {
+                return TrapCode::Panic as u32;
+            }
+            inner.running_limit = Some(running as usize);
+        } else {
+            inner.limit = Some(limit as usize);
+        }
         0
     })
     .unwrap_or(TrapCode::Panic as u32)
@@ -1402,7 +1416,56 @@ fn abort_deadlock(sync: &JitSyncState, current: &Arc<ScopeRuntime>, report: &str
     }
 }
 
-fn finish_child(scope: &Arc<ScopeRuntime>, child: &Arc<ScopeChild>, sync: &JitSyncState) {
+enum RunningPermit {
+    Free,
+    Acquired,
+    Blocked,
+}
+
+fn try_acquire_running(scope: &Arc<ScopeRuntime>, tid: TaskId, priority: bool) -> RunningPermit {
+    let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(limit) = inner.running_limit else {
+        return RunningPermit::Free;
+    };
+    if priority || inner.running_live < limit {
+        inner.running_live += 1;
+        RunningPermit::Acquired
+    } else {
+        if !inner.waiters.contains(&tid) {
+            inner.waiters.push(tid);
+        }
+        RunningPermit::Blocked
+    }
+}
+
+fn release_running(scope: &Arc<ScopeRuntime>) {
+    let waiters = {
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.running_limit.is_none() {
+            return;
+        }
+        inner.running_live = inner.running_live.saturating_sub(1);
+        if inner
+            .running_limit
+            .is_some_and(|limit| inner.running_live < limit)
+        {
+            std::mem::take(&mut inner.waiters)
+        } else {
+            Vec::new()
+        }
+    };
+    scope.cv.notify_all();
+    for tid in waiters {
+        (scope.wake)(tid);
+    }
+}
+
+fn finish_child(
+    scope: &Arc<ScopeRuntime>,
+    child: &Arc<ScopeChild>,
+    sync: &JitSyncState,
+    had_permit: bool,
+) {
     if child.finished.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -1415,6 +1478,9 @@ fn finish_child(scope: &Arc<ScopeRuntime>, child: &Arc<ScopeChild>, sync: &JitSy
     }
     let waiters = {
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if had_permit && inner.running_limit.is_some() {
+            inner.running_live = inner.running_live.saturating_sub(1);
+        }
         inner.live = inner.live.saturating_sub(1);
         inner.wait_gen = inner.wait_gen.wrapping_add(1);
         std::mem::take(&mut inner.waiters)
@@ -1494,6 +1560,7 @@ fn finalize_scope(
     failed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close_scope_and_finalize(
     ctx: *mut JitContext,
     hdr: DispatchHeader,
@@ -1635,9 +1702,33 @@ pub(super) extern "C" fn rt_task_spawn(
             let child_setup = Arc::clone(&child);
             let child_step = Arc::clone(&child);
             let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
+            let mut has_permit = false;
+            let mut waiting_permit = false;
             let step = Box::new(move |frame: &mut slime_tasks::TaskFrame| -> TaskPoll {
                 if child_step.finished.load(Ordering::Acquire) {
                     return TaskPoll::Completed;
+                }
+                let canceled = frame.cancelled || scope_failed.load(Ordering::Acquire) != 0;
+                if !has_permit {
+                    match try_acquire_running(&scope_rt, frame.id, canceled) {
+                        RunningPermit::Free => {}
+                        RunningPermit::Acquired => has_permit = true,
+                        RunningPermit::Blocked => {
+                            if !waiting_permit {
+                                child_step.wait_slot.begin(
+                                    &format!("task running limit in scope #{}", scope_rt.id),
+                                    false,
+                                    false,
+                                );
+                                waiting_permit = true;
+                            }
+                            return TaskPoll::Pending;
+                        }
+                    }
+                }
+                if waiting_permit {
+                    child_step.wait_slot.end();
+                    waiting_permit = false;
                 }
                 if fiber.is_none() {
                     sync_step
@@ -1645,8 +1736,9 @@ pub(super) extern "C" fn rt_task_spawn(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(frame.id, Arc::clone(&child_step.wait_slot));
-                    if frame.cancelled || scope_failed.load(Ordering::Acquire) != 0 {
-                        finish_child(&scope_rt, &child_step, &sync_step);
+                    if canceled {
+                        finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                        has_permit = false;
                         return TaskPoll::Cancelled;
                     }
                     let mod_f = Arc::clone(&module_step);
@@ -1698,7 +1790,8 @@ pub(super) extern "C" fn rt_task_spawn(
                             Ordering::Acquire,
                         );
                         scope_cancel();
-                        finish_child(&scope_rt, &child_step, &sync_step);
+                        finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                        has_permit = false;
                         return TaskPoll::Completed;
                     };
                     fiber = Some(f);
@@ -1709,9 +1802,14 @@ pub(super) extern "C" fn rt_task_spawn(
                 fib.set_cancelled(frame.cancelled || scope_failed.load(Ordering::Acquire) != 0);
                 frame.resumable = true;
                 if fib.resume() {
-                    finish_child(&scope_rt, &child_step, &sync_step);
+                    finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                    has_permit = false;
                     TaskPoll::Completed
                 } else {
+                    if has_permit {
+                        release_running(&scope_rt);
+                        has_permit = false;
+                    }
                     TaskPoll::Pending
                 }
             });
