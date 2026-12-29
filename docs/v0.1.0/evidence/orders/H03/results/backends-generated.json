@@ -1,0 +1,2465 @@
+{
+  "command": "generated",
+  "binary_sha256": "008247c073305b19be2add0321bd2f69328f6d9fdafbab9ec5e9ec7405f187c6",
+  "backends": [
+    "vm",
+    "jit",
+    "native",
+    "wasm"
+  ],
+  "backend_batches": {
+    "rows": [
+      {
+        "batch": "batch_00000",
+        "backend": "vm",
+        "cases": 1000,
+        "expected": 1275644723,
+        "actual": 1275644723,
+        "elapsed_s": 0.449,
+        "source_bytes": 951967
+      },
+      {
+        "batch": "batch_00000",
+        "backend": "jit",
+        "cases": 1000,
+        "expected": 1275644723,
+        "actual": 1275644723,
+        "elapsed_s": 12.378,
+        "source_bytes": 951967
+      },
+      {
+        "batch": "batch_00000",
+        "backend": "native",
+        "cases": 1000,
+        "expected": 1275644723,
+        "actual": 1275644723,
+        "elapsed_s": 19.754,
+        "source_bytes": 951967
+      },
+      {
+        "batch": "batch_00000",
+        "backend": "wasm",
+        "cases": 1000,
+        "expected": 1275644723,
+        "actual": 1275644723,
+        "elapsed_s": 133.0,
+        "codes": 951967
+      }
+    ],
+    "totals": {
+      "vm": {
+        "batches": 1,
+        "cases": 1000,
+        "elapsed_s": 0.449
+      },
+      "jit": {
+        "batches": 1,
+        "cases": 1000,
+        "elapsed_s": 12.378
+      },
+      "native": {
+        "batches": 1,
+        "cases": 1000,
+        "elapsed_s": 19.754
+      },
+      "wasm": {
+        "batches": 1,
+        "cases": 1000,
+        "elapsed_s": 133.0
+      }
+    }
+  },
+  "trap_samples": {
+    "rows": [
+      {
+        "case": "trap_Overflow_500002",
+        "seed": 500002,
+        "expected_trap": "Overflow",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "IntegerOverflow"
+        },
+        "ok": true,
+        "elapsed_s": 0.014
+      },
+      {
+        "case": "trap_Overflow_500002",
+        "seed": 500002,
+        "expected_trap": "Overflow",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "IntegerOverflow"
+        },
+        "ok": true,
+        "elapsed_s": 0.011
+      },
+      {
+        "case": "trap_Overflow_500002",
+        "seed": 500002,
+        "expected_trap": "Overflow",
+        "backend": "native",
+        "actual": {
+          "trap_label": "IntegerOverflow"
+        },
+        "ok": true,
+        "elapsed_s": 0.986
+      },
+      {
+        "case": "trap_Overflow_500002",
+        "seed": 500002,
+        "expected_trap": "Overflow",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.862
+      },
+      {
+        "case": "trap_Overflow_500003",
+        "seed": 500003,
+        "expected_trap": "Overflow",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "IntegerOverflow"
+        },
+        "ok": true,
+        "elapsed_s": 0.012
+      },
+      {
+        "case": "trap_Overflow_500003",
+        "seed": 500003,
+        "expected_trap": "Overflow",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "IntegerOverflow"
+        },
+        "ok": true,
+        "elapsed_s": 0.013
+      },
+      {
+        "case": "trap_Overflow_500003",
+        "seed": 500003,
+        "expected_trap": "Overflow",
+        "backend": "native",
+        "actual": {
+          "trap_label": "IntegerOverflow"
+        },
+        "ok": true,
+        "elapsed_s": 0.821
+      },
+      {
+        "case": "trap_Overflow_500003",
+        "seed": 500003,
+        "expected_trap": "Overflow",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.879
+      },
+      {
+        "case": "trap_DivByZero_500004",
+        "seed": 500004,
+        "expected_trap": "DivByZero",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "DivideByZero"
+        },
+        "ok": true,
+        "elapsed_s": 0.012
+      },
+      {
+        "case": "trap_DivByZero_500004",
+        "seed": 500004,
+        "expected_trap": "DivByZero",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "DivideByZero"
+        },
+        "ok": true,
+        "elapsed_s": 0.013
+      },
+      {
+        "case": "trap_DivByZero_500004",
+        "seed": 500004,
+        "expected_trap": "DivByZero",
+        "backend": "native",
+        "actual": {
+          "trap_label": "DivideByZero"
+        },
+        "ok": true,
+        "elapsed_s": 0.895
+      },
+      {
+        "case": "trap_DivByZero_500004",
+        "seed": 500004,
+        "expected_trap": "DivByZero",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.884
+      },
+      {
+        "case": "trap_DivByZero_500015",
+        "seed": 500015,
+        "expected_trap": "DivByZero",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "DivideByZero"
+        },
+        "ok": true,
+        "elapsed_s": 0.021
+      },
+      {
+        "case": "trap_DivByZero_500015",
+        "seed": 500015,
+        "expected_trap": "DivByZero",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "DivideByZero"
+        },
+        "ok": true,
+        "elapsed_s": 0.011
+      },
+      {
+        "case": "trap_DivByZero_500015",
+        "seed": 500015,
+        "expected_trap": "DivByZero",
+        "backend": "native",
+        "actual": {
+          "trap_label": "DivideByZero"
+        },
+        "ok": true,
+        "elapsed_s": 0.6
+      },
+      {
+        "case": "trap_DivByZero_500015",
+        "seed": 500015,
+        "expected_trap": "DivByZero",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.735
+      },
+      {
+        "case": "trap_Bounds_500006",
+        "seed": 500006,
+        "expected_trap": "Bounds",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "OutOfBounds"
+        },
+        "ok": true,
+        "elapsed_s": 0.011
+      },
+      {
+        "case": "trap_Bounds_500006",
+        "seed": 500006,
+        "expected_trap": "Bounds",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "OutOfBounds"
+        },
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "case": "trap_Bounds_500006",
+        "seed": 500006,
+        "expected_trap": "Bounds",
+        "backend": "native",
+        "actual": {
+          "trap_label": "OutOfBounds"
+        },
+        "ok": true,
+        "elapsed_s": 0.939
+      },
+      {
+        "case": "trap_Bounds_500006",
+        "seed": 500006,
+        "expected_trap": "Bounds",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 1.063
+      },
+      {
+        "case": "trap_Bounds_500012",
+        "seed": 500012,
+        "expected_trap": "Bounds",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "OutOfBounds"
+        },
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "case": "trap_Bounds_500012",
+        "seed": 500012,
+        "expected_trap": "Bounds",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "OutOfBounds"
+        },
+        "ok": true,
+        "elapsed_s": 0.017
+      },
+      {
+        "case": "trap_Bounds_500012",
+        "seed": 500012,
+        "expected_trap": "Bounds",
+        "backend": "native",
+        "actual": {
+          "trap_label": "OutOfBounds"
+        },
+        "ok": true,
+        "elapsed_s": 0.728
+      },
+      {
+        "case": "trap_Bounds_500012",
+        "seed": 500012,
+        "expected_trap": "Bounds",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.833
+      },
+      {
+        "case": "trap_AssertFailed_500000",
+        "seed": 500000,
+        "expected_trap": "AssertFailed",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "AssertFailed"
+        },
+        "ok": true,
+        "elapsed_s": 0.013
+      },
+      {
+        "case": "trap_AssertFailed_500000",
+        "seed": 500000,
+        "expected_trap": "AssertFailed",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "AssertFailed"
+        },
+        "ok": true,
+        "elapsed_s": 0.013
+      },
+      {
+        "case": "trap_AssertFailed_500000",
+        "seed": 500000,
+        "expected_trap": "AssertFailed",
+        "backend": "native",
+        "actual": {
+          "trap_label": "AssertFailed"
+        },
+        "ok": true,
+        "elapsed_s": 0.741
+      },
+      {
+        "case": "trap_AssertFailed_500000",
+        "seed": 500000,
+        "expected_trap": "AssertFailed",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.701
+      },
+      {
+        "case": "trap_AssertFailed_500007",
+        "seed": 500007,
+        "expected_trap": "AssertFailed",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "AssertFailed"
+        },
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "case": "trap_AssertFailed_500007",
+        "seed": 500007,
+        "expected_trap": "AssertFailed",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "AssertFailed"
+        },
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "case": "trap_AssertFailed_500007",
+        "seed": 500007,
+        "expected_trap": "AssertFailed",
+        "backend": "native",
+        "actual": {
+          "trap_label": "AssertFailed"
+        },
+        "ok": true,
+        "elapsed_s": 0.613
+      },
+      {
+        "case": "trap_AssertFailed_500007",
+        "seed": 500007,
+        "expected_trap": "AssertFailed",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.692
+      },
+      {
+        "case": "trap_TaskPanic_500001",
+        "seed": 500001,
+        "expected_trap": "TaskPanic",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "Panic"
+        },
+        "ok": true,
+        "elapsed_s": 0.012
+      },
+      {
+        "case": "trap_TaskPanic_500001",
+        "seed": 500001,
+        "expected_trap": "TaskPanic",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "Panic"
+        },
+        "ok": true,
+        "elapsed_s": 0.026
+      },
+      {
+        "case": "trap_TaskPanic_500001",
+        "seed": 500001,
+        "expected_trap": "TaskPanic",
+        "backend": "native",
+        "actual": {
+          "trap_label": "Panic"
+        },
+        "ok": true,
+        "elapsed_s": 2.07
+      },
+      {
+        "case": "trap_TaskPanic_500001",
+        "seed": 500001,
+        "expected_trap": "TaskPanic",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.597
+      },
+      {
+        "case": "trap_TaskPanic_500005",
+        "seed": 500005,
+        "expected_trap": "TaskPanic",
+        "backend": "vm",
+        "actual": {
+          "trap_label": "Panic"
+        },
+        "ok": true,
+        "elapsed_s": 0.012
+      },
+      {
+        "case": "trap_TaskPanic_500005",
+        "seed": 500005,
+        "expected_trap": "TaskPanic",
+        "backend": "jit",
+        "actual": {
+          "trap_label": "Panic"
+        },
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "case": "trap_TaskPanic_500005",
+        "seed": 500005,
+        "expected_trap": "TaskPanic",
+        "backend": "native",
+        "actual": {
+          "trap_label": "Panic"
+        },
+        "ok": true,
+        "elapsed_s": 2.201
+      },
+      {
+        "case": "trap_TaskPanic_500005",
+        "seed": 500005,
+        "expected_trap": "TaskPanic",
+        "backend": "wasm",
+        "actual": {
+          "trap": "wasm-trap"
+        },
+        "ok": true,
+        "elapsed_s": 0.932
+      }
+    ],
+    "cases": 40
+  },
+  "reject_slime_samples": {
+    "rows": [
+      {
+        "seed": 0,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.011
+      },
+      {
+        "seed": 1,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.014
+      },
+      {
+        "seed": 2,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.027
+      },
+      {
+        "seed": 3,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.025
+      },
+      {
+        "seed": 4,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.033
+      },
+      {
+        "seed": 5,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.013
+      },
+      {
+        "seed": 6,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.024
+      },
+      {
+        "seed": 7,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.028
+      },
+      {
+        "seed": 8,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.035
+      },
+      {
+        "seed": 9,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.027
+      },
+      {
+        "seed": 10,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.021
+      },
+      {
+        "seed": 11,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.028
+      },
+      {
+        "seed": 12,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.014
+      },
+      {
+        "seed": 13,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.026
+      },
+      {
+        "seed": 14,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.035
+      },
+      {
+        "seed": 15,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.022
+      },
+      {
+        "seed": 16,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.062
+      },
+      {
+        "seed": 17,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.049
+      },
+      {
+        "seed": 18,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 19,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.045
+      },
+      {
+        "seed": 20,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.022
+      },
+      {
+        "seed": 21,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.03
+      },
+      {
+        "seed": 22,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.037
+      },
+      {
+        "seed": 23,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.024
+      },
+      {
+        "seed": 24,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "seed": 25,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.031
+      },
+      {
+        "seed": 26,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.094
+      },
+      {
+        "seed": 27,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.023
+      },
+      {
+        "seed": 28,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.08
+      },
+      {
+        "seed": 29,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 30,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.031
+      },
+      {
+        "seed": 31,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.06
+      },
+      {
+        "seed": 32,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 33,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "seed": 34,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.03
+      },
+      {
+        "seed": 35,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.044
+      },
+      {
+        "seed": 36,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 37,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.022
+      },
+      {
+        "seed": 38,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.02
+      },
+      {
+        "seed": 39,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 40,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 41,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.017
+      },
+      {
+        "seed": 42,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.053
+      },
+      {
+        "seed": 43,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.05
+      },
+      {
+        "seed": 44,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.014
+      },
+      {
+        "seed": 45,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 46,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.036
+      },
+      {
+        "seed": 47,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.055
+      },
+      {
+        "seed": 48,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.032
+      },
+      {
+        "seed": 49,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.019
+      },
+      {
+        "seed": 50,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.036
+      },
+      {
+        "seed": 51,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.031
+      },
+      {
+        "seed": 52,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.04
+      },
+      {
+        "seed": 53,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 54,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.028
+      },
+      {
+        "seed": 55,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.028
+      },
+      {
+        "seed": 56,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.024
+      },
+      {
+        "seed": 57,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.056
+      },
+      {
+        "seed": 58,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.022
+      },
+      {
+        "seed": 59,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.043
+      },
+      {
+        "seed": 60,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.025
+      },
+      {
+        "seed": 61,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 62,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 63,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.055
+      },
+      {
+        "seed": 64,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 65,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.017
+      },
+      {
+        "seed": 66,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "seed": 67,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.026
+      },
+      {
+        "seed": 68,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.092
+      },
+      {
+        "seed": 69,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.02
+      },
+      {
+        "seed": 70,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.033
+      },
+      {
+        "seed": 71,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.034
+      },
+      {
+        "seed": 72,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "seed": 73,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.021
+      },
+      {
+        "seed": 74,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.025
+      },
+      {
+        "seed": 75,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.04
+      },
+      {
+        "seed": 76,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.008
+      },
+      {
+        "seed": 77,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.052
+      },
+      {
+        "seed": 78,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.031
+      },
+      {
+        "seed": 79,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.032
+      },
+      {
+        "seed": 80,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.032
+      },
+      {
+        "seed": 81,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.053
+      },
+      {
+        "seed": 82,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.046
+      },
+      {
+        "seed": 83,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 84,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.035
+      },
+      {
+        "seed": 85,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.038
+      },
+      {
+        "seed": 86,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.02
+      },
+      {
+        "seed": 87,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.054
+      },
+      {
+        "seed": 88,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.021
+      },
+      {
+        "seed": 89,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.017
+      },
+      {
+        "seed": 90,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.057
+      },
+      {
+        "seed": 91,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.044
+      },
+      {
+        "seed": 92,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.025
+      },
+      {
+        "seed": 93,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.052
+      },
+      {
+        "seed": 94,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.049
+      },
+      {
+        "seed": 95,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.042
+      },
+      {
+        "seed": 96,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.027
+      },
+      {
+        "seed": 97,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.057
+      },
+      {
+        "seed": 98,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 99,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.025
+      },
+      {
+        "seed": 100,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.035
+      },
+      {
+        "seed": 101,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.056
+      },
+      {
+        "seed": 102,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 103,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.027
+      },
+      {
+        "seed": 104,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.055
+      },
+      {
+        "seed": 105,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 106,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.035
+      },
+      {
+        "seed": 107,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.037
+      },
+      {
+        "seed": 108,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.045
+      },
+      {
+        "seed": 109,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.021
+      },
+      {
+        "seed": 110,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.041
+      },
+      {
+        "seed": 111,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.014
+      },
+      {
+        "seed": 112,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.032
+      },
+      {
+        "seed": 113,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.041
+      },
+      {
+        "seed": 114,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.019
+      },
+      {
+        "seed": 115,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.013
+      },
+      {
+        "seed": 116,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.023
+      },
+      {
+        "seed": 117,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.015
+      },
+      {
+        "seed": 118,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.052
+      },
+      {
+        "seed": 119,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.044
+      },
+      {
+        "seed": 120,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 121,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.023
+      },
+      {
+        "seed": 122,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.033
+      },
+      {
+        "seed": 123,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.071
+      },
+      {
+        "seed": 124,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.043
+      },
+      {
+        "seed": 125,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.015
+      },
+      {
+        "seed": 126,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.053
+      },
+      {
+        "seed": 127,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.025
+      },
+      {
+        "seed": 128,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.037
+      },
+      {
+        "seed": 129,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.019
+      },
+      {
+        "seed": 130,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.053
+      },
+      {
+        "seed": 131,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.019
+      },
+      {
+        "seed": 132,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.068
+      },
+      {
+        "seed": 133,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.036
+      },
+      {
+        "seed": 134,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.014
+      },
+      {
+        "seed": 135,
+        "variant": "move_use",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 136,
+        "variant": "double_move",
+        "expected": [
+          "E0407"
+        ],
+        "codes": [
+          "E0407"
+        ],
+        "ok": true,
+        "elapsed_s": 0.017
+      },
+      {
+        "seed": 137,
+        "variant": "borrow_move",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404"
+        ],
+        "ok": true,
+        "elapsed_s": 0.02
+      },
+      {
+        "seed": 138,
+        "variant": "mutate_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.016
+      },
+      {
+        "seed": 139,
+        "variant": "clear_live_view",
+        "expected": [
+          "E0404",
+          "E0409"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 140,
+        "variant": "mview_overlap",
+        "expected": [
+          "E0404",
+          "E0409",
+          "E_ALIAS_CONFLICT"
+        ],
+        "codes": [
+          "E0404",
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.042
+      },
+      {
+        "seed": 141,
+        "variant": "not_mutable_push",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 142,
+        "variant": "not_mutable_set",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.019
+      },
+      {
+        "seed": 143,
+        "variant": "not_mutable_call",
+        "expected": [
+          "E0405",
+          "E0406"
+        ],
+        "codes": [
+          "E0405"
+        ],
+        "ok": true,
+        "elapsed_s": 0.039
+      },
+      {
+        "seed": 144,
+        "variant": "missing_effect",
+        "expected": [
+          "E0315"
+        ],
+        "codes": [
+          "E0315"
+        ],
+        "ok": true,
+        "elapsed_s": 0.008
+      },
+      {
+        "seed": 145,
+        "variant": "task_move_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.038
+      },
+      {
+        "seed": 146,
+        "variant": "task_mutate_outer",
+        "expected": [
+          "E0421",
+          "E0409"
+        ],
+        "codes": [
+          "E0421"
+        ],
+        "ok": true,
+        "elapsed_s": 0.029
+      },
+      {
+        "seed": 147,
+        "variant": "view_escape",
+        "expected": [
+          "E0409"
+        ],
+        "codes": [
+          "E0409"
+        ],
+        "ok": true,
+        "elapsed_s": 0.018
+      },
+      {
+        "seed": 148,
+        "variant": "tasks_max_zero",
+        "expected": [
+          "E0424"
+        ],
+        "codes": [
+          "E0424"
+        ],
+        "ok": true,
+        "elapsed_s": 0.034
+      },
+      {
+        "seed": 149,
+        "variant": "move_borrowed_param",
+        "expected": [
+          "E_MOVE_OUT_OF_BORROW",
+          "E0407"
+        ],
+        "codes": [
+          "E_MOVE_OUT_OF_BORROW"
+        ],
+        "ok": true,
+        "elapsed_s": 0.042
+      }
+    ],
+    "checked": 150,
+    "passed": 150
+  },
+  "ok": true,
+  "failure_count": 0
+}

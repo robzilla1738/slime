@@ -1,0 +1,1796 @@
+{
+  "command": "hand",
+  "binary_sha256": "008247c073305b19be2add0321bd2f69328f6d9fdafbab9ec5e9ec7405f187c6",
+  "backends": [
+    "vm",
+    "jit",
+    "native",
+    "wasm"
+  ],
+  "rows": [
+    {
+      "case": "arith",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 30,
+        "tags": [
+          "arith"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 30
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "arith"
+      ]
+    },
+    {
+      "case": "copy_view",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 16,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 16
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    {
+      "case": "effects",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "effects",
+          "clock"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 15
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "effects",
+        "clock"
+      ]
+    },
+    {
+      "case": "loans_shared",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 6,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 6
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    {
+      "case": "mixed",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 27,
+        "tags": [
+          "moves",
+          "views",
+          "mviews",
+          "loans",
+          "effects",
+          "tasks"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 27
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "moves",
+        "views",
+        "mviews",
+        "loans",
+        "effects",
+        "tasks"
+      ]
+    },
+    {
+      "case": "moves",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 2,
+        "tags": [
+          "moves",
+          "take_param"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 2
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "moves",
+        "take_param"
+      ]
+    },
+    {
+      "case": "returned_view",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 43,
+        "tags": [
+          "views",
+          "loans",
+          "returned_view"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 43
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "views",
+        "loans",
+        "returned_view"
+      ]
+    },
+    {
+      "case": "tasks_max",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 15
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "tasks"
+      ]
+    },
+    {
+      "case": "tasks_sum",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 15
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "tasks"
+      ]
+    },
+    {
+      "case": "tasks_trap",
+      "stage": "core",
+      "expected": {
+        "status": "trap",
+        "trap": "TaskPanic",
+        "tags": [
+          "tasks",
+          "traps"
+        ]
+      },
+      "actual": {
+        "status": "trap",
+        "trap": "TaskPanic"
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "tasks",
+        "traps"
+      ]
+    },
+    {
+      "case": "tasks_view_capture",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 25,
+        "tags": [
+          "tasks",
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 25
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "tasks",
+        "views",
+        "loans"
+      ]
+    },
+    {
+      "case": "trap_assert",
+      "stage": "core",
+      "expected": {
+        "status": "trap",
+        "trap": "AssertFailed",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "status": "trap",
+        "trap": "AssertFailed"
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "traps"
+      ]
+    },
+    {
+      "case": "trap_bounds",
+      "stage": "core",
+      "expected": {
+        "status": "trap",
+        "trap": "Bounds",
+        "tags": [
+          "traps",
+          "views"
+        ]
+      },
+      "actual": {
+        "status": "trap",
+        "trap": "Bounds"
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "traps",
+        "views"
+      ]
+    },
+    {
+      "case": "trap_divzero",
+      "stage": "core",
+      "expected": {
+        "status": "trap",
+        "trap": "DivByZero",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "status": "trap",
+        "trap": "DivByZero"
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "traps"
+      ]
+    },
+    {
+      "case": "trap_overflow",
+      "stage": "core",
+      "expected": {
+        "status": "trap",
+        "trap": "Overflow",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "status": "trap",
+        "trap": "Overflow"
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "traps"
+      ]
+    },
+    {
+      "case": "views",
+      "stage": "core",
+      "expected": {
+        "status": "ok",
+        "value": 45,
+        "tags": [
+          "views",
+          "mviews",
+          "loans"
+        ]
+      },
+      "actual": {
+        "status": "ok",
+        "value": 45
+      },
+      "diagnostics": [],
+      "ok": true,
+      "tags": [
+        "views",
+        "mviews",
+        "loans"
+      ]
+    },
+    {
+      "case": "reject/borrow_move",
+      "stage": "core",
+      "codes": [
+        "C0202"
+      ],
+      "expected": [
+        "C0202"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/borrow_move",
+      "stage": "slime_check",
+      "codes": [
+        "E0404"
+      ],
+      "expected": [
+        "E0404",
+        "E0409"
+      ],
+      "ok": true,
+      "elapsed_s": 0.755
+    },
+    {
+      "case": "reject/double_move",
+      "stage": "core",
+      "codes": [
+        "C0201"
+      ],
+      "expected": [
+        "C0201"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/double_move",
+      "stage": "slime_check",
+      "codes": [
+        "E0407"
+      ],
+      "expected": [
+        "E0407"
+      ],
+      "ok": true,
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "reject/move_borrowed_param",
+      "stage": "core",
+      "codes": [
+        "C0104"
+      ],
+      "expected": [
+        "C0104"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/move_borrowed_param",
+      "stage": "slime_check",
+      "codes": [
+        "E_MOVE_OUT_OF_BORROW"
+      ],
+      "expected": [
+        "E_MOVE_OUT_OF_BORROW",
+        "E0407"
+      ],
+      "ok": true,
+      "elapsed_s": 0.013
+    },
+    {
+      "case": "reject/move_use",
+      "stage": "core",
+      "codes": [
+        "C0201"
+      ],
+      "expected": [
+        "C0201"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/move_use",
+      "stage": "slime_check",
+      "codes": [
+        "E0407"
+      ],
+      "expected": [
+        "E0407"
+      ],
+      "ok": true,
+      "elapsed_s": 0.008
+    },
+    {
+      "case": "reject/mutate_live_view",
+      "stage": "core",
+      "codes": [
+        "C0202"
+      ],
+      "expected": [
+        "C0202"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/mutate_live_view",
+      "stage": "slime_check",
+      "codes": [
+        "E0404",
+        "E0409"
+      ],
+      "expected": [
+        "E0404",
+        "E0409"
+      ],
+      "ok": true,
+      "elapsed_s": 0.01
+    },
+    {
+      "case": "reject/mview_overlap",
+      "stage": "core",
+      "codes": [
+        "C0202"
+      ],
+      "expected": [
+        "C0202"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/mview_overlap",
+      "stage": "slime_check",
+      "codes": [
+        "E0404",
+        "E0409"
+      ],
+      "expected": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "ok": true,
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "reject/not_mutable_call",
+      "stage": "core",
+      "codes": [
+        "C0103"
+      ],
+      "expected": [
+        "C0103"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/not_mutable_call",
+      "stage": "slime_check",
+      "codes": [
+        "E0405"
+      ],
+      "expected": [
+        "E0405",
+        "E0406"
+      ],
+      "ok": true,
+      "elapsed_s": 0.01
+    },
+    {
+      "case": "reject/not_mutable_push",
+      "stage": "core",
+      "codes": [
+        "C0103"
+      ],
+      "expected": [
+        "C0103"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/not_mutable_push",
+      "stage": "slime_check",
+      "codes": [
+        "E0405"
+      ],
+      "expected": [
+        "E0405",
+        "E0406"
+      ],
+      "ok": true,
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "reject/task_move_outer",
+      "stage": "core",
+      "codes": [
+        "C0401"
+      ],
+      "expected": [
+        "C0401"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/task_move_outer",
+      "stage": "slime_check",
+      "codes": [
+        "E0421"
+      ],
+      "expected": [
+        "E0421",
+        "E0409"
+      ],
+      "ok": true,
+      "elapsed_s": 0.009
+    },
+    {
+      "case": "reject/task_mutate_outer",
+      "stage": "core",
+      "codes": [
+        "C0401"
+      ],
+      "expected": [
+        "C0401"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/task_mutate_outer",
+      "stage": "slime_check",
+      "codes": [
+        "E0421"
+      ],
+      "expected": [
+        "E0421",
+        "E0409"
+      ],
+      "ok": true,
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "reject/tasks_max_zero",
+      "stage": "core",
+      "codes": [
+        "C0402"
+      ],
+      "expected": [
+        "C0402"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/tasks_max_zero",
+      "stage": "slime_check",
+      "codes": [
+        "E0424"
+      ],
+      "expected": [
+        "E0424"
+      ],
+      "ok": true,
+      "elapsed_s": 0.014
+    },
+    {
+      "case": "reject/view_escape",
+      "stage": "core",
+      "codes": [
+        "C0203"
+      ],
+      "expected": [
+        "C0203"
+      ],
+      "ok": true
+    },
+    {
+      "case": "reject/view_escape",
+      "stage": "slime_check",
+      "codes": [
+        "E0409"
+      ],
+      "expected": [
+        "E0409"
+      ],
+      "ok": true,
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "arith",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "arith",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 30,
+        "tags": [
+          "arith"
+        ]
+      },
+      "actual": {
+        "result": 30
+      },
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "arith",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 30,
+        "tags": [
+          "arith"
+        ]
+      },
+      "actual": {
+        "result": 30
+      },
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "arith",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 30,
+        "tags": [
+          "arith"
+        ]
+      },
+      "actual": {
+        "result": 30
+      },
+      "elapsed_s": 0.447
+    },
+    {
+      "case": "arith",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 30,
+        "tags": [
+          "arith"
+        ]
+      },
+      "actual": {
+        "result": 30
+      },
+      "elapsed_s": 0.462
+    },
+    {
+      "case": "copy_view",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "copy_view",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 16,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 16
+      },
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "copy_view",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 16,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 16
+      },
+      "elapsed_s": 0.019
+    },
+    {
+      "case": "copy_view",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 16,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 16
+      },
+      "elapsed_s": 0.45
+    },
+    {
+      "case": "copy_view",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 16,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 16
+      },
+      "elapsed_s": 0.492
+    },
+    {
+      "case": "effects",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "effects",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "effects",
+          "clock"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.014
+    },
+    {
+      "case": "effects",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "effects",
+          "clock"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.013
+    },
+    {
+      "case": "effects",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "effects",
+          "clock"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.455
+    },
+    {
+      "case": "effects",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "effects",
+          "clock"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.436
+    },
+    {
+      "case": "loans_shared",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "loans_shared",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 6,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 6
+      },
+      "elapsed_s": 0.009
+    },
+    {
+      "case": "loans_shared",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 6,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 6
+      },
+      "elapsed_s": 0.017
+    },
+    {
+      "case": "loans_shared",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 6,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 6
+      },
+      "elapsed_s": 0.75
+    },
+    {
+      "case": "loans_shared",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 6,
+        "tags": [
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 6
+      },
+      "elapsed_s": 0.662
+    },
+    {
+      "case": "mixed",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "mixed",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 27,
+        "tags": [
+          "moves",
+          "views",
+          "mviews",
+          "loans",
+          "effects",
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 27
+      },
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "mixed",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 27,
+        "tags": [
+          "moves",
+          "views",
+          "mviews",
+          "loans",
+          "effects",
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 27
+      },
+      "elapsed_s": 0.02
+    },
+    {
+      "case": "mixed",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 27,
+        "tags": [
+          "moves",
+          "views",
+          "mviews",
+          "loans",
+          "effects",
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 27
+      },
+      "elapsed_s": 1.765
+    },
+    {
+      "case": "mixed",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 27,
+        "tags": [
+          "moves",
+          "views",
+          "mviews",
+          "loans",
+          "effects",
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 27
+      },
+      "elapsed_s": 0.455
+    },
+    {
+      "case": "moves",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "moves",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 2,
+        "tags": [
+          "moves",
+          "take_param"
+        ]
+      },
+      "actual": {
+        "result": 2
+      },
+      "elapsed_s": 0.007
+    },
+    {
+      "case": "moves",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 2,
+        "tags": [
+          "moves",
+          "take_param"
+        ]
+      },
+      "actual": {
+        "result": 2
+      },
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "moves",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 2,
+        "tags": [
+          "moves",
+          "take_param"
+        ]
+      },
+      "actual": {
+        "result": 2
+      },
+      "elapsed_s": 0.702
+    },
+    {
+      "case": "moves",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 2,
+        "tags": [
+          "moves",
+          "take_param"
+        ]
+      },
+      "actual": {
+        "result": 2
+      },
+      "elapsed_s": 0.399
+    },
+    {
+      "case": "returned_view",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "returned_view",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 43,
+        "tags": [
+          "views",
+          "loans",
+          "returned_view"
+        ]
+      },
+      "actual": {
+        "result": 43
+      },
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "returned_view",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 43,
+        "tags": [
+          "views",
+          "loans",
+          "returned_view"
+        ]
+      },
+      "actual": {
+        "result": 43
+      },
+      "elapsed_s": 0.014
+    },
+    {
+      "case": "returned_view",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 43,
+        "tags": [
+          "views",
+          "loans",
+          "returned_view"
+        ]
+      },
+      "actual": {
+        "result": 43
+      },
+      "elapsed_s": 0.741
+    },
+    {
+      "case": "returned_view",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 43,
+        "tags": [
+          "views",
+          "loans",
+          "returned_view"
+        ]
+      },
+      "actual": {
+        "result": 43
+      },
+      "elapsed_s": 0.773
+    },
+    {
+      "case": "tasks_max",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "tasks_max",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "tasks_max",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.018
+    },
+    {
+      "case": "tasks_max",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 1.857
+    },
+    {
+      "case": "tasks_max",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.534
+    },
+    {
+      "case": "tasks_sum",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "tasks_sum",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.013
+    },
+    {
+      "case": "tasks_sum",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.015
+    },
+    {
+      "case": "tasks_sum",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 2.172
+    },
+    {
+      "case": "tasks_sum",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 15,
+        "tags": [
+          "tasks"
+        ]
+      },
+      "actual": {
+        "result": 15
+      },
+      "elapsed_s": 0.617
+    },
+    {
+      "case": "tasks_trap",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "tasks_trap",
+      "backend": "vm",
+      "expected": {
+        "status": "trap",
+        "trap": "TaskPanic",
+        "tags": [
+          "tasks",
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "Panic"
+      },
+      "rc": 1,
+      "elapsed_s": 0.01
+    },
+    {
+      "case": "tasks_trap",
+      "backend": "jit",
+      "expected": {
+        "status": "trap",
+        "trap": "TaskPanic",
+        "tags": [
+          "tasks",
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "Panic"
+      },
+      "rc": 1,
+      "elapsed_s": 0.07
+    },
+    {
+      "case": "tasks_trap",
+      "backend": "native",
+      "expected": {
+        "status": "trap",
+        "trap": "TaskPanic",
+        "tags": [
+          "tasks",
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "Panic"
+      },
+      "rc": 1,
+      "elapsed_s": 2.485
+    },
+    {
+      "case": "tasks_trap",
+      "backend": "wasm",
+      "expected": {
+        "status": "trap",
+        "trap": "TaskPanic",
+        "tags": [
+          "tasks",
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap": "wasm-trap"
+      },
+      "elapsed_s": 0.591
+    },
+    {
+      "case": "tasks_view_capture",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "tasks_view_capture",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 25,
+        "tags": [
+          "tasks",
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 25
+      },
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "tasks_view_capture",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 25,
+        "tags": [
+          "tasks",
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 25
+      },
+      "elapsed_s": 0.03
+    },
+    {
+      "case": "tasks_view_capture",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 25,
+        "tags": [
+          "tasks",
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 25
+      },
+      "elapsed_s": 2.264
+    },
+    {
+      "case": "tasks_view_capture",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 25,
+        "tags": [
+          "tasks",
+          "views",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 25
+      },
+      "elapsed_s": 1.097
+    },
+    {
+      "case": "trap_assert",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "trap_assert",
+      "backend": "vm",
+      "expected": {
+        "status": "trap",
+        "trap": "AssertFailed",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "AssertFailed"
+      },
+      "rc": 1,
+      "elapsed_s": 0.012
+    },
+    {
+      "case": "trap_assert",
+      "backend": "jit",
+      "expected": {
+        "status": "trap",
+        "trap": "AssertFailed",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "AssertFailed"
+      },
+      "rc": 1,
+      "elapsed_s": 0.02
+    },
+    {
+      "case": "trap_assert",
+      "backend": "native",
+      "expected": {
+        "status": "trap",
+        "trap": "AssertFailed",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "AssertFailed"
+      },
+      "rc": 1,
+      "elapsed_s": 0.638
+    },
+    {
+      "case": "trap_assert",
+      "backend": "wasm",
+      "expected": {
+        "status": "trap",
+        "trap": "AssertFailed",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap": "wasm-trap"
+      },
+      "elapsed_s": 0.799
+    },
+    {
+      "case": "trap_bounds",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "trap_bounds",
+      "backend": "vm",
+      "expected": {
+        "status": "trap",
+        "trap": "Bounds",
+        "tags": [
+          "traps",
+          "views"
+        ]
+      },
+      "actual": {
+        "trap_label": "OutOfBounds"
+      },
+      "rc": 1,
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "trap_bounds",
+      "backend": "jit",
+      "expected": {
+        "status": "trap",
+        "trap": "Bounds",
+        "tags": [
+          "traps",
+          "views"
+        ]
+      },
+      "actual": {
+        "trap_label": "OutOfBounds"
+      },
+      "rc": 1,
+      "elapsed_s": 0.013
+    },
+    {
+      "case": "trap_bounds",
+      "backend": "native",
+      "expected": {
+        "status": "trap",
+        "trap": "Bounds",
+        "tags": [
+          "traps",
+          "views"
+        ]
+      },
+      "actual": {
+        "trap_label": "OutOfBounds"
+      },
+      "rc": 1,
+      "elapsed_s": 0.535
+    },
+    {
+      "case": "trap_bounds",
+      "backend": "wasm",
+      "expected": {
+        "status": "trap",
+        "trap": "Bounds",
+        "tags": [
+          "traps",
+          "views"
+        ]
+      },
+      "actual": {
+        "trap": "wasm-trap"
+      },
+      "elapsed_s": 0.706
+    },
+    {
+      "case": "trap_divzero",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "trap_divzero",
+      "backend": "vm",
+      "expected": {
+        "status": "trap",
+        "trap": "DivByZero",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "DivideByZero"
+      },
+      "rc": 1,
+      "elapsed_s": 0.009
+    },
+    {
+      "case": "trap_divzero",
+      "backend": "jit",
+      "expected": {
+        "status": "trap",
+        "trap": "DivByZero",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "DivideByZero"
+      },
+      "rc": 1,
+      "elapsed_s": 0.01
+    },
+    {
+      "case": "trap_divzero",
+      "backend": "native",
+      "expected": {
+        "status": "trap",
+        "trap": "DivByZero",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "DivideByZero"
+      },
+      "rc": 1,
+      "elapsed_s": 0.509
+    },
+    {
+      "case": "trap_divzero",
+      "backend": "wasm",
+      "expected": {
+        "status": "trap",
+        "trap": "DivByZero",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap": "wasm-trap"
+      },
+      "elapsed_s": 0.675
+    },
+    {
+      "case": "trap_overflow",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "trap_overflow",
+      "backend": "vm",
+      "expected": {
+        "status": "trap",
+        "trap": "Overflow",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "IntegerOverflow"
+      },
+      "rc": 1,
+      "elapsed_s": 0.011
+    },
+    {
+      "case": "trap_overflow",
+      "backend": "jit",
+      "expected": {
+        "status": "trap",
+        "trap": "Overflow",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "IntegerOverflow"
+      },
+      "rc": 1,
+      "elapsed_s": 0.014
+    },
+    {
+      "case": "trap_overflow",
+      "backend": "native",
+      "expected": {
+        "status": "trap",
+        "trap": "Overflow",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap_label": "IntegerOverflow"
+      },
+      "rc": 1,
+      "elapsed_s": 0.639
+    },
+    {
+      "case": "trap_overflow",
+      "backend": "wasm",
+      "expected": {
+        "status": "trap",
+        "trap": "Overflow",
+        "tags": [
+          "traps"
+        ]
+      },
+      "actual": {
+        "trap": "wasm-trap"
+      },
+      "elapsed_s": 0.727
+    },
+    {
+      "case": "views",
+      "backend": "check",
+      "rc": 0,
+      "codes": []
+    },
+    {
+      "case": "views",
+      "backend": "vm",
+      "expected": {
+        "status": "ok",
+        "value": 45,
+        "tags": [
+          "views",
+          "mviews",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 45
+      },
+      "elapsed_s": 0.038
+    },
+    {
+      "case": "views",
+      "backend": "jit",
+      "expected": {
+        "status": "ok",
+        "value": 45,
+        "tags": [
+          "views",
+          "mviews",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 45
+      },
+      "elapsed_s": 0.021
+    },
+    {
+      "case": "views",
+      "backend": "native",
+      "expected": {
+        "status": "ok",
+        "value": 45,
+        "tags": [
+          "views",
+          "mviews",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 45
+      },
+      "elapsed_s": 0.68
+    },
+    {
+      "case": "views",
+      "backend": "wasm",
+      "expected": {
+        "status": "ok",
+        "value": 45,
+        "tags": [
+          "views",
+          "mviews",
+          "loans"
+        ]
+      },
+      "actual": {
+        "result": 45
+      },
+      "elapsed_s": 1.081
+    }
+  ],
+  "passed": 120,
+  "failed": 0,
+  "failures": [],
+  "ok": true
+}

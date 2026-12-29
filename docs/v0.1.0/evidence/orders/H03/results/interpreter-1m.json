@@ -1,0 +1,62 @@
+{
+  "command": "generated",
+  "binary_sha256": null,
+  "backends": [
+    "vm",
+    "jit",
+    "native",
+    "wasm"
+  ],
+  "interpreter": {
+    "count": 1000000,
+    "seed_start": 0,
+    "workers": 6,
+    "checked_ok": 1000000,
+    "families": {
+      "trap": 59736,
+      "moves": 160450,
+      "mixed": 89809,
+      "tasks": 129974,
+      "views": 180076,
+      "effects": 100598,
+      "pure": 279357
+    },
+    "tags": {
+      "trap": 59770,
+      "task_trap": 10057,
+      "tasks": 229840,
+      "moves": 250259,
+      "take_param": 160450,
+      "buf": 160450,
+      "views": 279905,
+      "mviews": 188855,
+      "loans": 354510,
+      "effects": 190407,
+      "tasks_only": 45349,
+      "clock": 100598,
+      "arith": 309251,
+      "overflow": 20016,
+      "assert": 9765,
+      "returned_view": 62959,
+      "divzero": 9912,
+      "bounds": 10020
+    },
+    "statuses": {
+      "trap": 59770,
+      "ok": 940230
+    },
+    "traps": {
+      "TaskPanic": 10057,
+      "Overflow": 20016,
+      "AssertFailed": 9765,
+      "DivByZero": 9912,
+      "Bounds": 10020
+    },
+    "digest": "387f8aa1d5f7908b5de6f5018ad55172",
+    "mismatches": [],
+    "elapsed_s": 107.703,
+    "ok": true
+  },
+  "ok": true,
+  "failure_count": 0
+}
