@@ -2457,6 +2457,7 @@ impl<'a> MirLowerCtx<'a> {
             let mut bc = BodyCtx {
                 func,
                 cur_block: entry,
+                float_scratch: None,
                 locals: HashMap::new(),
                 selectors: HashMap::new(),
                 callbacks: HashMap::new(),
@@ -2508,6 +2509,7 @@ impl<'a> MirLowerCtx<'a> {
         let mut bc = BodyCtx {
             func,
             cur_block: entry,
+            float_scratch: None,
             locals: HashMap::new(),
             selectors: HashMap::new(),
             callbacks: HashMap::new(),
@@ -8976,6 +8978,7 @@ impl<'a> MirLowerCtx<'a> {
         let mut bc = BodyCtx {
             func,
             cur_block: entry,
+            float_scratch: None,
             locals: HashMap::new(),
             selectors: HashMap::new(),
             callbacks: HashMap::new(),
@@ -9474,6 +9477,7 @@ enum LoopWriteback {
 struct BodyCtx {
     func: Function,
     cur_block: BlockId,
+    float_scratch: Option<LocalId>,
     locals: HashMap<HirLocalId, LocalId>,
     selectors: HashMap<HirId, LocalId>,
     callbacks: HashMap<HirLocalId, (FuncId, Vec<Operand>)>,
@@ -9496,6 +9500,7 @@ impl BodyCtx {
         Self {
             func,
             cur_block,
+            float_scratch: None,
             locals: HashMap::new(),
             selectors: HashMap::new(),
             callbacks: HashMap::new(),

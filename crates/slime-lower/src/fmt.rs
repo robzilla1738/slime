@@ -82,12 +82,13 @@ impl<'a> MirLowerCtx<'a> {
             (false, true) => "__slime_float_fmt_f32_fixed",
         };
         let callee = self.float_fmt_func(name);
-        let scratch_key = slime_hir::LocalId(u32::MAX);
-        let buf = if let Some(&existing) = bc.locals.get(&scratch_key) {
+        let buf = if let Some(existing) = bc.float_scratch {
             existing
         } else {
             let scratch = bc.new_temp(Type::Array(Box::new(Type::U32), FLOAT_FMT_CAP), span);
-            bc.emit(Statement::Assign {
+            // The first format lowered may be in a branch skipped at runtime.
+            // Initialize once in the entry block so every use is dominated.
+            bc.func.block_mut(bc.func.entry_block).push(Statement::Assign {
                 place: Place::local(scratch),
                 rvalue: Rvalue::Aggregate {
                     kind: AggregateKind::Array(Type::U32),
@@ -95,7 +96,7 @@ impl<'a> MirLowerCtx<'a> {
                 },
                 span,
             });
-            bc.locals.insert(scratch_key, scratch);
+            bc.float_scratch = Some(scratch);
             scratch
         };
         let ref_ty = Type::Ref {
