@@ -32,3 +32,12 @@ fn missing_extra_key_fails() {
         .expect("run extras harness");
     assert!(!result.status.success(), "unknown probe passed");
 }
+
+#[test]
+fn source_tags_cannot_certify_an_unrun_feature() {
+    let result = Command::new(env!("CARGO_BIN_EXE_slime-fuzz"))
+        .args(["features", "--slime", "no-such-compiler", "--dir", "missing-compiler"])
+        .output()
+        .expect("run feature audit");
+    assert!(!result.status.success(), "certified an unrun corpus");
+}
