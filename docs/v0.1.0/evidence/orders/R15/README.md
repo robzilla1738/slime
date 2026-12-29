@@ -1,7 +1,12 @@
 # R15 evidence: Restore reproducible kits and locked builds
 
-Status: resubmitted for independent review after merge into current integration.
-No publication or release.
+See the [current verification record](resume.md) for the merged tree,
+the two hosts, symbol archives and remaining limitations. No publication
+or release.
+
+## Previous measurements
+
+The following record covers the earlier submission.
 
 - Original base: `v0.1.0/integration` at `be386d0b9dade3ce6c16d885163c08ee14a66008`.
 - Return-merge base: `v0.1.0/integration` at `f9400fcb6681b41ddc2864521274280e43cb8ff8`
