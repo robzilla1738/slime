@@ -1,5 +1,99 @@
 # H03 evidence — Core Slime meaning, interpreter and Lean rules
 
+## Current handoff, 2026-12-29
+
+**Submitted for independent review.** The returned H03 revision now
+rejects owner reads during a live exclusive view, propagates declared
+effects, preserves argument order, checks all 1,048 H04 examples and
+compares every result bit across four engines. The compiler is the
+locked release build of `e1e96348` for macOS arm64. The exact comparison
+began at `f74a97c6`. All H03 commits affect the proof and semantics only.
+At `d38c62a7` the exact path became mandatory. The old optional
+`--exact` flag is no longer needed. Before and after this cleanup,
+concatenating the emitted Slime modules for value seeds in three
+1,000-seed intervals starting at 0, 500,000 and 1,099,000 gave SHA-256
+`5e380556c117d54cddb1eed77e7cfc08d65e0dea1153d4dcc6180465f3be4d0c`.
+All 24 focused tests and both sign-bit controls on all four engines
+passed on that revision.
+
+[Controls, tool versions, costs and limits](conformance-and-controls.md)
+include the before and after results, H04 source revisions, the H07
+generator and the boundary between Core and concrete Slime.
+[Focused results and raw report hashes](results/core-recheck.json)
+also preserve the earlier digest run. Its 31-bit comparison missed a
+sign-bit change, so it does not count toward the H03 target.
+
+### Exact agreement
+
+The interpreter and independent generator oracle agreed on all
+1,100,000 distinct rendered programs in seeds 0 through 1,099,999.
+The 65,698 dynamic traps were excluded from the value campaign.
+All **1,034,302 non-trapping programs** then matched on each of VM,
+JIT, native and release WebAssembly. Each generated program is called
+once per engine. Within a batch, the bitwise OR of the individual
+actual XOR expected values must be zero. A mismatch cannot cancel
+another one. The formal interpreter shares no compiler code.
+[Checkpoint reconciliation](results/exact-campaign.json) checks
+all 440 engine and seed blocks against the compiler SHA-256,
+the interpreter and the separate uniqueness audit.
+
+| Engine | Matched values | Compiled batches | Worker seconds |
+| --- | ---: | ---: | ---: |
+| VM | 1,034,302 | 1,100 | 391.656 |
+| JIT | 1,034,302 | 1,100 | 2,434.440 |
+| Native | 1,034,302 | 1,100 | 3,446.533 |
+| WebAssembly | 1,034,302 | 2,090 | 10,898.423 |
+
+Each engine scans the same 110 intervals of 10,000 seeds. Each block
+uses one process with up to 1,000 value cases per module or 500 for
+WebAssembly. Worker seconds are summed across blocks. The observed
+wall interval was 13:30–15:05 UTC with two workers initially and
+four later, including a pause between blocks for an unrelated timing
+check. The prior digest campaign finished separately at 14:06 UTC.
+A local smoke test of a deliberately short 15-seed campaign passed
+the engines and failed the coverage gate as expected.
+
+### Reproduction
+
+Run in Bash from the checkout. Set `LEAN` to the Lean 4.33.1 executable.
+Use fresh output directories. The H04 table and example files are unchanged
+at `8f4f043d` relative to the pinned input below. For the H07 generator,
+point `H03_FUZZ` at a locked release build of `slime-fuzz` at
+`2b7f98c0`. The commands use the recorded compiler checkout and the
+current independent proof files on this branch.
+
+```sh
+set -eu
+export OUT="$(mktemp -d)"
+export H04_ROOT="$OUT/h04"
+mkdir -p "$H04_ROOT"
+git archive 3d679af4 conformance/table.toml conformance/cases/{feature,library,op} |
+  tar xf - -C "$H04_ROOT"
+CARGO_BUILD_JOBS=2 cargo build --locked --release -p slime-cli
+export SLIME="$PWD/target/release/slime"
+export LEAN_NUM_THREADS=1
+nice -n 12 bash formal/semantics/run_proof.sh
+python3 -B formal/semantics/campaign.py --blocks "$OUT/blocks" \
+  --interpreter "$OUT/interp.json" --unique "$OUT/uniqueness.json" \
+  --slime "$SLIME" --json-out "$OUT/verified.json"
+```
+
+The measured runs used the component commands in this script, with
+the independent interpreter, Lean, H04, H07, controls and bulk work
+scheduled separately. The 10,000 Slime rejection checks also ran
+separately. H04 reductions model the observations of the pinned
+examples. They do not replace execution of the original programs
+or model general host providers. The hand and sampled trap suites
+remain separate from the non-trapping million. The integrator owns
+workspace CI, historical failures and release qualification.
+
+---
+
+## Historical submission before the current review
+
+The earlier results and limits below are retained for comparison.
+The current handoff above supersedes their status and coverage claims.
+
 **Status:** resubmitted for independent review after reviewer hemlock's
 return.  **Work branch:**
 `v0.1.0/work/H03-write-down-exactly-what-a-slime-program` (base
