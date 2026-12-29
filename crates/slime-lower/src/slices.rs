@@ -240,6 +240,9 @@ impl MirLowerCtx<'_> {
         self.place_for_access(bc, expr, mutable).unwrap_or_else(|| {
             let value = self.lower_expr(bc, expr);
             let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
+            // A projected slice has its own stride. Its container may hold
+            // descriptors, while the temporary points at packed UTF-8 bytes.
+            self.record_view_width(bc, tmp, expr);
             bc.emit(Statement::Assign {
                 place: Place::local(tmp),
                 rvalue: Rvalue::Use(value),
