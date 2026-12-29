@@ -227,22 +227,30 @@ def compare_against_baseline(
     baseline: dict,
     max_growth_pct: float,
     min_timing_delta_ms: float,
+    *,
+    binary_pct: float | None = None,
+    timing_pct: float | None = None,
 ) -> list[str]:
     regressions = invalid_metrics(current, 'current') + invalid_metrics(baseline, 'baseline')
     if regressions:
         return regressions
-    limit = 1 + Decimal(str(max_growth_pct)) / 100
 
     def check_metric(label: str, cur: float, base: float, is_timing: bool) -> None:
         if base <= 0:
             if cur > 0 and not is_timing:
                 regressions.append(f"{label}: {base} -> {cur} (grew from zero)")
             return
+        threshold = max_growth_pct
+        if is_timing and timing_pct is not None:
+            threshold = min(threshold, timing_pct)
+        elif label.endswith(("compiler_bytes", "binary_bytes")) and binary_pct is not None:
+            threshold = min(threshold, binary_pct)
+        limit = 1 + Decimal(str(threshold)) / 100
         if Decimal(str(cur)) > Decimal(str(base)) * limit:
             if is_timing and (cur - base) < min_timing_delta_ms:
                 return
             pct = ((cur - base) / base) * 100.0
-            regressions.append(f"{label}: {base} -> {cur} (+{pct:.1f}% > {max_growth_pct:.1f}%)")
+            regressions.append(f"{label}: {base} -> {cur} (+{pct:.1f}% > {threshold:.1f}%)")
 
     check_metric("compiler_bytes", current["compiler_bytes"], baseline["compiler_bytes"], False)
     for name, base_metrics in baseline.get("targets", {}).items():
@@ -259,6 +267,11 @@ def compare_against_baseline(
                     is_timing=key.endswith("_ms"),
                 )
     return regressions
+
+
+def compare_release(current: dict, baseline: dict) -> list[str]:
+    """Apply the release limits without the single-run CI timing noise floor."""
+    return compare_against_baseline(current, baseline, 15, 0, binary_pct=1, timing_pct=2)
 
 
 def main() -> int:

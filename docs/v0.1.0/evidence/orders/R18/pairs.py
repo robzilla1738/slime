@@ -68,6 +68,24 @@ def main() -> None:
                 failures.extend(errors)
                 if not row["scaling_ok"]:
                     failures.append(f"ownership ratio exceeded 5 in pair {pair}")
+    # Keep each legacy CI check above. Additionally qualify the median cold
+    # timings and the largest binaries and caches across the complete trial.
+    samples = rows["candidate"]
+    summary = {
+        "compiler_bytes": max(sample["compiler_bytes"] for sample in samples),
+        "targets": {
+            name: {
+                key: (statistics.median if key.endswith("_ms") else max)(
+                    sample["targets"][name][key] for sample in samples
+                )
+                for key in guard.METRICS
+            }
+            for name in guard.TARGETS
+        },
+    }
+    errors = guard.compare_release(summary, baseline)
+    print("release limits", json.dumps(summary, sort_keys=True), errors, flush=True)
+    failures.extend(errors)
     if failures:
         raise SystemExit("\n".join(failures))
 
