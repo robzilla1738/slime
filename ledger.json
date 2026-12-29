@@ -135,6 +135,12 @@
   }
  },
  "active": {
+  "H03": {
+   "agent": "larch",
+   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
+   "since": "2026-12-29T12:33:28Z",
+   "until": "2026-12-30T00:33:28Z"
+  },
   "H07": {
    "agent": "alder",
    "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
