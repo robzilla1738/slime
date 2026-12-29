@@ -277,7 +277,12 @@ pub fn failing_call() {
         .output()
         .expect("clang");
     assert!(build.status.success(), "{build:?}");
-    for (args, expected) in [(vec!["trap"], 105), (vec!["index"], 103), (vec!["range"], 103), (vec![], 0)] {
+    for (args, expected) in [
+        (vec!["trap"], 105),
+        (vec!["index"], 103),
+        (vec!["range"], 103),
+        (vec![], 0),
+    ] {
         let run = Command::new(dir.join("matrix"))
             .args(args)
             .env("ASAN_OPTIONS", "halt_on_error=1")

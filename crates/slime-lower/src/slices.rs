@@ -14,6 +14,49 @@ pub(super) struct Window {
     pub(super) span: MirSpan,
 }
 
+// A failed access needs an explicit exit so the shared ownership pass
+// can drop the storage that was just allocated for a temporary view.
+fn require_bounds(bc: &mut BodyCtx, valid: Operand, span: MirSpan) {
+    let success = bc.func.add_block();
+    let fail = bc.func.add_block();
+    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+        cond: valid,
+        then_block: success,
+        else_block: fail,
+        span,
+    });
+    bc.func.trap_cleanup.insert(fail, fail);
+    bc.func.block_mut(fail).set_term(Terminator::Trap {
+        code: TrapCode::OutOfBounds,
+        span,
+    });
+    bc.cur_block = success;
+}
+
+pub(super) fn check_temporary_index(
+    bc: &mut BodyCtx,
+    storage: &Place,
+    index: LocalId,
+    span: MirSpan,
+) {
+    let index_value = Operand::Copy(Place::local(index));
+    let wide = match bc.func.locals[index.index()].ty {
+        Type::U64 => index_value,
+        Type::I32 => {
+            let bits = emit_cast(bc, CastKind::I32ToU32Wrap, index_value, Type::U32, span);
+            emit_cast(bc, CastKind::U32ToU64, bits, Type::U64, span)
+        }
+        _ => emit_cast(bc, CastKind::U32ToU64, index_value, Type::U64, span),
+    };
+    let len = slice_len(bc, storage, span);
+    let valid = bc.value(
+        Type::Bool,
+        Rvalue::BinaryOp { op: BinOp::Lt, lhs: wide, rhs: len },
+        span,
+    );
+    require_bounds(bc, valid, span);
+}
+
 impl Window {
     pub(super) fn emit(self, bc: &mut BodyCtx, place: Place) {
         let Self {
@@ -39,11 +82,7 @@ impl Window {
                 },
                 span,
             );
-            bc.emit(Statement::Assert {
-                cond: valid,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
+            require_bounds(bc, valid, span);
             end = bc.value(
                 Type::U64,
                 Rvalue::BinaryOp {
@@ -65,11 +104,7 @@ impl Window {
                 },
                 span,
             );
-            bc.emit(Statement::Assert {
-                cond: ordered,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
+            require_bounds(bc, ordered, span);
             let bounded = bc.value(
                 Type::Bool,
                 Rvalue::BinaryOp {
@@ -79,11 +114,7 @@ impl Window {
                 },
                 span,
             );
-            bc.emit(Statement::Assert {
-                cond: bounded,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
+            require_bounds(bc, bounded, span);
             for bound in [&start, &end] {
                 let at_end = bc.value(
                     Type::Bool,
@@ -128,11 +159,7 @@ impl Window {
                     },
                     span,
                 );
-                bc.emit(Statement::Assert {
-                    cond: not_cont,
-                    code: TrapCode::OutOfBounds,
-                    span,
-                });
+                require_bounds(bc, not_cont, span);
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(ok_bb));
                 bc.cur_block = ok_bb;
             }

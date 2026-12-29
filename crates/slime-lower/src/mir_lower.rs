@@ -4476,6 +4476,9 @@ impl<'a> MirLowerCtx<'a> {
                 let storage = if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
                     Place::local(self.buffer_view(bc, owner, false, span))
                 } else { owner };
+                if self.place_ty(&bc.func, &storage).is_slice() {
+                    slices::check_temporary_index(bc, &storage, i_tmp, span);
+                }
                 self.read_place_op(&bc.func, storage.index(i_tmp))
             }
             HirExprKind::Block(b) => self
