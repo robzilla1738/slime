@@ -1,5 +1,10 @@
 {
   "hand": {
+    "push_before_mutation": {
+      "status": "ok",
+      "value": 9,
+      "tags": ["buf"]
+    },
     "uses_probe_provider": {
       "status": "ok",
       "value": 10,

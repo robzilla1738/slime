@@ -8,9 +8,11 @@ import json
 from pathlib import Path
 
 from core_ast import parse, render_func
+from h04_collections import collection
 from h04_features import validate
 from h04_model import accept, buffer, eq, matches, program, text
 from h04_numeric import SCALAR, numeric
+from h04_values import value_case
 from lean_bridge import run_lean_corpus
 from runner import run_hand_slime, sha256_file
 
@@ -33,7 +35,7 @@ def builtin(key, source):
                       *matches("bufdata", [104, 105]))
     if SCALAR.fullmatch(receiver):
         return numeric(key, source)
-    return None
+    return collection(receiver, method) or value_case(receiver, method)
 
 
 def check_library(row, root):
