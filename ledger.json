@@ -31,7 +31,11 @@
    "agent": "juniper",
    "branch": "v0.1.0/work/E06-can-running-code-be-patched-in-place-on",
    "since": "2026-12-29T05:24:08Z",
-   "until": "2026-12-29T17:24:08Z"
+   "until": "2026-12-29T17:36:50Z",
+   "writes": [
+    ".github/workflows/e06-windows.yml",
+    "experiments/v010/e06"
+   ]
   },
   "E09": {
    "agent": "ivy",
