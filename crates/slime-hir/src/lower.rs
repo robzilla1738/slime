@@ -1608,10 +1608,10 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
-                // Explicit package imports are already part of the combined AST.
-                // Loading their implicit methods again would define each twice.
+                // Package imports and the currently compiled embedded source
+                // are already present. Never import their inherent impls twice.
                 if crate::std_imports::embedded_file_id(mod_name)
-                    .is_some_and(|id| self.names.is_std_file(id))
+                    .is_some_and(|id| self.names.is_std_file(id) || (self.is_std_source && file == id))
                 {
                     continue;
                 }
