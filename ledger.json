@@ -56,12 +56,6 @@
     "packages/dispatch_score"
    ]
   },
-  "H01": {
-   "agent": "kestrel",
-   "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
-   "since": "2026-12-29T04:43:26Z",
-   "until": "2026-12-29T16:43:26Z"
-  },
   "H02": {
    "agent": "reed",
    "branch": "v0.1.0/work/H02-agree-twelve-shared-interfaces-first",
@@ -258,6 +252,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
    "since": "2026-12-29T05:22:05Z",
    "submitted": "2026-12-29T05:34:23Z"
+  },
+  "H01": {
+   "agent": "kestrel",
+   "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
+   "commit": "3338afd9173584b6fb0ec6b8676971eb738b4578",
+   "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
+   "since": "2026-12-29T04:43:26Z",
+   "submitted": "2026-12-29T05:35:17Z"
   },
   "Q01": {
    "agent": "sage",
