@@ -89,6 +89,16 @@
    "submitted": "2026-12-29T06:15:03Z",
    "until": "2026-12-29T18:35:28Z"
   },
+  "H03": {
+   "agent": "zinnia",
+   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
+   "commit": "0adf272a5c1e2c363cfc73a130154835c347d818",
+   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
+   "returned": "Core rules/checker/interpreter and Slime translation disagree on valid and rejected Core programs, and the H04 mapping proof is missing. (1) R7 says task children may read outer immutable owners; Core checker accepts (program (fn mk () -> Buf (buf)) (fn probe () -> Int (let v (call mk) (tasks (spawn (len v)))))), interpreter gives 0, but translate() emits a direct capture of v and slime check exits 1 E0323 'cannot capture owned String/Vec/table v directly across threads'. Same mismatch for child len(get) of an outer Buf, (view v) inside a child, and passing an outer Buf to a read helper; generated corpus only captures Views so never catches this. (2) R5/C0302: (program (fn tick () -> Int (clock)) (fn helper () -> Int (uses) (call tick)) (fn probe () -> Int (call helper))) is rejected C0302 by core_check.py, but slime_translate.py omits an empty uses clause so translated Slime check exits 0 (file: docs/evidence order H03 README claims C0302 maps to E0315). Conversely Core accepts (program (fn helper () -> Int (uses Clock) 1) (fn probe () -> Int (call helper))) but translated Slime check exits 1 E0315 on probe because need_clock scans only Clock nodes, not declared uses. (3) H04 finished-when unproved: conformance/ is absent on base; h04_bridge.py reports present=false and only reads JSON rows, so against H04's actual conformance/table.toml schema it would report present=true, rows=0, ok=true without mapping any row. One million cases also ran only through the interpreter, not backends, and 20,000 seeds contain 226 duplicate program ASTs (not 1M unique). Rerun proof otherwise passes: controls 8/8, hand 120/120, interpreter 1M digest 387f8aa1d5f7908b5de6f5018ad55172 matches, core reject 10000/10000, Lean 1016/1016 clean/no sorry, backend subset 100x4 + 20 trap rows + 30 reject samples.",
+   "since": "2026-12-29T05:46:25Z",
+   "submitted": "2026-12-29T06:27:36Z",
+   "until": "2026-12-29T18:43:33Z"
+  },
   "H04": {
    "agent": "dahlia",
    "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
@@ -240,14 +250,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
    "since": "2026-12-29T05:14:19Z",
    "submitted": "2026-12-29T06:34:27Z"
-  },
-  "H03": {
-   "agent": "zinnia",
-   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
-   "commit": "0adf272a5c1e2c363cfc73a130154835c347d818",
-   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
-   "since": "2026-12-29T05:46:25Z",
-   "submitted": "2026-12-29T06:27:36Z"
   },
   "H06": {
    "agent": "holly",
