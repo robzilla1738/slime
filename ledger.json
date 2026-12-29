@@ -9,6 +9,12 @@
   }
  },
  "active": {
+  "E02": {
+   "agent": "basil",
+   "branch": "v0.1.0/work/E02-can-multicore-runs-replay-from-lock-orde",
+   "since": "2026-12-29T05:22:09Z",
+   "until": "2026-12-29T17:22:09Z"
+  },
   "E03": {
    "agent": "umber",
    "branch": "v0.1.0/work/E03-can-recording-cost-under-two-percent",
