@@ -109,6 +109,13 @@ def make_synthetic_exam(tmp):
     return manifest_path, hidden, tasks
 
 
+def valid_measurements(tasks):
+    return {
+        task["id"]: {"time_ms": 10, "memory_bytes": 1024, "max_size_bytes": 128}
+        for task in tasks
+    }
+
+
 def test_exam_rules_fixed_before_scoring_and_planted_wrong_answer():
     register = scorer.verify_register(ROOT)
     with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +127,9 @@ def test_exam_rules_fixed_before_scoring_and_planted_wrong_answer():
 
         # Scoring before the H05 manifest hash is bound is refused.
         correct_outputs = {task["id"]: f"answer {task['id']}\n" for task in tasks}
-        attempt = {"attempt_id": "attempt-1", "outputs": correct_outputs}
+        measurements = valid_measurements(tasks)
+        attempt = {"attempt_id": "attempt-1", "outputs": correct_outputs,
+                   "measurements": measurements}
         require_raises(custody.CustodyError, "EXAM_NOT_FROZEN",
                        lambda: custody.score_exam_attempt(
                            binding_path, register, ROOT, manifest_path, hidden,
@@ -172,7 +181,8 @@ def test_exam_rules_fixed_before_scoring_and_planted_wrong_answer():
         # Attack: one planted wrong answer must fail and cannot be accepted.
         planted = dict(correct_outputs)
         planted["task-042"] = "wrong planted answer\n"
-        wrong = {"attempt_id": "attempt-2", "outputs": planted}
+        wrong = {"attempt_id": "attempt-2", "outputs": planted,
+                 "measurements": measurements}
         result = custody.score_exam_attempt(
             binding_path, register, ROOT, manifest_path, hidden,
             [ROOT, workspace], wrong)
@@ -188,6 +198,81 @@ def test_exam_rules_fixed_before_scoring_and_planted_wrong_answer():
                        lambda: custody.score_exam_attempt(
                            binding_path, register, ROOT, manifest_path, hidden,
                            [ROOT, workspace], attempt))
+
+
+def test_exam_schema_is_enforced():
+    register = scorer.verify_register(ROOT)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        workspace = tmp / "workspace"
+        workspace.mkdir()
+        manifest_path, hidden, _ = make_synthetic_exam(tmp)
+        wrong_schema_path = tmp / "wrong-schema-manifest.json"
+        wrong_schema = json.loads(manifest_path.read_text())
+        wrong_schema["schema"] = "not-slime-exam"
+        wrong_schema_path.write_text(json.dumps(wrong_schema, indent=2))
+        bad_binding = tmp / "bad-schema-binding.json"
+        require_raises(custody.CustodyError, "INVALID_EXAM_MANIFEST",
+                       lambda: custody.bind_exam(
+                           register, ROOT, wrong_schema_path, hidden,
+                           [ROOT, workspace], custodian="independent-reviewer",
+                           out_binding_path=bad_binding,
+                           frozen_at="2026-12-29T00:00:00Z"))
+        assert not bad_binding.exists(), "wrong-schema exam wrote a binding"
+
+
+def test_exam_missing_and_over_limit_measurements_fail_closed():
+    register = scorer.verify_register(ROOT)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        workspace = tmp / "workspace"
+        workspace.mkdir()
+        manifest_path, hidden, tasks = make_synthetic_exam(tmp)
+        binding_path = tmp / "exam-binding.json"
+        custody.bind_exam(register, ROOT, manifest_path, hidden, [ROOT, workspace],
+                          custodian="independent-reviewer",
+                          out_binding_path=binding_path,
+                          frozen_at="2026-12-29T00:00:00Z")
+        correct_outputs = {task["id"]: f"answer {task['id']}\n" for task in tasks}
+        measurements = valid_measurements(tasks)
+
+        # Missing measurements fail closed; there is no output-only acceptance.
+        no_measurements = {"attempt_id": "attempt-3", "outputs": correct_outputs}
+        result = custody.score_exam_attempt(
+            binding_path, register, ROOT, manifest_path, hidden,
+            [ROOT, workspace], no_measurements)
+        assert result["accepted"] is False, result
+        assert result["score"] == 0, result
+        assert len(result["failed_tasks"]) == 200, result
+        assert {f["reason"] for f in result["failed_tasks"]} == {"missing_measurement"}
+
+        # Every metric above its frozen limit fails closed.
+        over_limit = {
+            task_id: {"time_ms": 999999, "memory_bytes": 999999999, "max_size_bytes": 999999}
+            for task_id in correct_outputs
+        }
+        too_slow = {"attempt_id": "attempt-4", "outputs": correct_outputs,
+                    "measurements": over_limit}
+        result = custody.score_exam_attempt(
+            binding_path, register, ROOT, manifest_path, hidden,
+            [ROOT, workspace], too_slow)
+        assert result["accepted"] is False, result
+        assert result["score"] == 0, result
+        assert {f["reason"] for f in result["failed_tasks"]} == {"limit_exceeded"}
+
+        # One task over one frozen limit fails that task only.
+        one_over = {task_id: dict(metrics) for task_id, metrics in measurements.items()}
+        one_over["task-007"]["time_ms"] = 1001
+        mostly_ok = {"attempt_id": "attempt-5", "outputs": correct_outputs,
+                     "measurements": one_over}
+        result = custody.score_exam_attempt(
+            binding_path, register, ROOT, manifest_path, hidden,
+            [ROOT, workspace], mostly_ok)
+        assert result["accepted"] is False, result
+        assert result["score"] == 199, result
+        assert result["failed_tasks"] == [
+            {"task_id": "task-007", "reason": "limit_exceeded"}
+        ], result
 
 
 def require_raises(error_type, code, fn):

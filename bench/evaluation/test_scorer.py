@@ -266,6 +266,21 @@ def test_mismatched_host_invalidates_claim():
     assert "MISMATCHED_HOST" in errors_codes(result2), result2
 
 
+def test_workload_timeouts_are_frozen():
+    register = scorer.verify_register(ROOT)
+    for workload_id, workload in register["workloads"].items():
+        assert scorer.is_number(workload.get("timeout_ms")) and workload["timeout_ms"] > 0, workload_id
+
+    missing_timeout = deepcopy(register)
+    del missing_timeout["workloads"]["W5_service"]["timeout_ms"]
+    try:
+        scorer.verify_register_data(missing_timeout, ROOT)
+    except scorer.ScorerError as exc:
+        assert exc.code == "MISSING_TIMEOUT", exc
+    else:
+        raise AssertionError("register accepted a workload with no frozen timeout")
+
+
 def test_summary_mismatch_and_self_review_invalidate_claim():
     register = scorer.verify_register(ROOT)
     claim = make_claim(register)
