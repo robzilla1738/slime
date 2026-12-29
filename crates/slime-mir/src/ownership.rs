@@ -309,6 +309,31 @@ impl<'a> FlowState<'a> {
         })
     }
 
+    // Reborrowing a source that is itself a reference, view or borrowed row
+    // inherits every root obligation. The new borrow's own mode decides what
+    // access it grants through those origins.
+    fn inherit_loans(
+        &self,
+        borrower: LocalId,
+        source: &Place,
+        mutable: bool,
+        is_view: bool,
+        out: &mut Vec<ActiveBorrow>,
+    ) {
+        for (loan, _) in self.projected_loans(source) {
+            let mut inherited = ActiveBorrow {
+                borrower,
+                borrower_path: Vec::new(),
+                ..loan.clone()
+            };
+            inherited.mutable = mutable;
+            if loan.is_view && source.projections.len() > loan.borrower_path.len() {
+                inherited.is_view = is_view;
+            }
+            out.push(inherited);
+        }
+    }
+
     fn write_loans(&mut self, local: LocalId, path: &[StaticProj], incoming: Vec<ActiveBorrow>) {
         // An unknown index may leave every old element intact on some path.
         if !path.iter().any(|p| matches!(p, StaticProj::Index(_))) {
@@ -1798,20 +1823,12 @@ fn check_stmt(
                             col_fields: None,
                             span: *span,
                         });
-                        // A nested buffer view, like a reference, can outlive the
-                        // temporary slice or row reference used to reach its owner.
-                        for (loan, _) in state.projected_loans(target) {
-                            let mut inherited = ActiveBorrow {
-                                borrower: place.local,
-                                borrower_path: Vec::new(),
-                                ..loan.clone()
-                            };
-                            if loan.is_view && target.projections.len() > loan.borrower_path.len() {
-                                inherited.mutable = *mutable;
-                                inherited.is_view = is_view;
-                            }
-                            new_borrows.push(inherited);
-                        }
+                        // Follow inherited origins to the root owner. The new
+                        // borrow's own mutability determines what access it grants
+                        // through every inherited origin; an ancestor's exclusive
+                        // permission must not turn sibling shared reborrows into
+                        // overlapping writers.
+                        state.inherit_loans(place.local, target, *mutable, is_view, &mut new_borrows);
                     }
                 }
                 Rvalue::Subslice { place: source, start, end, mutable } => {
@@ -1902,6 +1919,7 @@ fn check_stmt(
                             col_fields: None,
                             span: *span,
                         });
+                        state.inherit_loans(place.local, table, true, false, &mut new_borrows);
                     }
                 }
                 Rvalue::TableInsert { table, value }
@@ -1948,6 +1966,7 @@ fn check_stmt(
                             col_fields: Some(fields.clone()),
                             span: *span,
                         });
+                        state.inherit_loans(place.local, columns, *mutable, true, &mut new_borrows);
                     }
                 }
                 Rvalue::ColumnsViewField { view, field_pos } => {
@@ -2516,21 +2535,24 @@ fn check_terminator(
                     if can_hold_borrow(module, &func.locals[l_idx].ty, &mut BTreeSet::new()) {
                         if let Operand::FuncRef(fid) = callee {
                             if let Some(target) = module.functions.get(fid.index()) {
-                                let loan_mask =
-                                    target.return_loan_shared_mask | target.return_loan_mut_mask;
+                                let shared_mask = target.return_loan_shared_mask;
+                                let mut_mask = target.return_loan_mut_mask;
                                 for (i, arg) in args.iter().enumerate().take(64) {
-                                    if ((loan_mask >> i) & 1) == 0 {
+                                    let shared = ((shared_mask >> i) & 1) != 0;
+                                    let exclusive = ((mut_mask >> i) & 1) != 0;
+                                    if !shared && !exclusive {
                                         continue;
                                     }
                                     let (Operand::Copy(src) | Operand::Move(src)) = arg else {
                                         continue;
                                     };
                                     for (loan, _) in state.projected_loans(src) {
-                                        let next = ActiveBorrow {
+                                        let mut next = ActiveBorrow {
                                             borrower: d.local,
                                             borrower_path: Vec::new(),
                                             ..loan.clone()
                                         };
+                                        next.mutable = exclusive;
                                         if !inherited_borrows.contains(&next) {
                                             inherited_borrows.push(next);
                                         }

@@ -739,6 +739,13 @@ fn check_mut_return_slots(
                 check_mut_return_slots(hir, &arm.body, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
+        (_, HirExprKind::Loop(body)) => {
+            let mut values = Vec::new();
+            for_each_loop_break_value(body, &mut |value| values.push(value));
+            for value in values {
+                check_mut_return_slots(hir, value, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
+            }
+        }
         (Ty::Tuple(ts), HirExprKind::Tuple(es)) => {
             for (t, e) in ts.iter().zip(es.iter()) {
                 check_mut_return_slots(hir, e, t, params, param_index_by_local, local_types, expr_types, diags);
@@ -985,6 +992,16 @@ fn collect_expr_view_origins(
                 }
             }
         }
+        HirExprKind::Loop(body) => {
+            let mut values = Vec::new();
+            for_each_loop_break_value(body, &mut |value| values.push(value));
+            for value in values {
+                collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+            }
+        }
+        HirExprKind::Break(Some(value)) => {
+            collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+        }
         _ => {}
     }
 }
@@ -1094,8 +1111,161 @@ pub(super) fn for_each_view_result(expr: &HirExpr, visit: &mut impl FnMut(&HirEx
                 for_each_view_result(tail, visit);
             }
         }
+        HirExprKind::Loop(body) => {
+            let mut values = Vec::new();
+            for_each_loop_break_value(body, &mut |value| values.push(value));
+            for value in values {
+                for_each_view_result(value, visit);
+            }
+        }
+        HirExprKind::Break(Some(value)) => for_each_view_result(value, visit),
         _ => visit(expr),
     }
+}
+
+/// Visits every `break value` that exits the loop body `body`. Nested loops
+/// and closures have their own break targets and are not entered.
+pub(super) fn for_each_loop_break_value<'a>(
+    body: &'a HirBlock,
+    visit: &mut impl FnMut(&'a HirExpr),
+) {
+    fn walk_expr<'a>(expr: &'a HirExpr, visit: &mut impl FnMut(&'a HirExpr)) {
+        match &expr.kind {
+            HirExprKind::Break(Some(value)) => visit(value),
+            HirExprKind::Loop(_)
+            | HirExprKind::While { .. }
+            | HirExprKind::For { .. }
+            | HirExprKind::ComptimeFor { .. }
+            | HirExprKind::Closure { .. }
+            | HirExprKind::Break(None)
+            | HirExprKind::Continue => {}
+            HirExprKind::Block(block) => walk_block(block, visit),
+            HirExprKind::If { cond, then_branch, else_branch } => {
+                walk_expr(cond, visit);
+                walk_block(then_branch, visit);
+                if let Some(other) = else_branch {
+                    walk_expr(other, visit);
+                }
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                walk_expr(scrutinee, visit);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        walk_expr(guard, visit);
+                    }
+                    walk_expr(&arm.body, visit);
+                }
+            }
+            HirExprKind::Tuple(xs) | HirExprKind::Array(xs) => {
+                for x in xs {
+                    walk_expr(x, visit);
+                }
+            }
+            HirExprKind::ArrayRepeat { value, count, .. } => {
+                walk_expr(value, visit);
+                walk_expr(count, visit);
+            }
+            HirExprKind::MapLit(entries) => {
+                for (key, value) in entries {
+                    walk_expr(key, visit);
+                    walk_expr(value, visit);
+                }
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                for (_, value, _) in fields {
+                    walk_expr(value, visit);
+                }
+                if let Some(rest) = rest {
+                    walk_expr(rest, visit);
+                }
+            }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for arg in args {
+                    walk_expr(&arg.value, visit);
+                }
+            }
+            HirExprKind::Unary { expr: value, .. }
+            | HirExprKind::Field { base: value, .. }
+            | HirExprKind::FieldProject { base: value, .. }
+            | HirExprKind::Try(value)
+            | HirExprKind::TypeApply { expr: value, .. }
+            | HirExprKind::Return(Some(value)) => walk_expr(value, visit),
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, visit);
+                walk_expr(rhs, visit);
+            }
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    walk_expr(start, visit);
+                }
+                if let Some(end) = end {
+                    walk_expr(end, visit);
+                }
+            }
+            HirExprKind::Index { base, index } => {
+                walk_expr(base, visit);
+                walk_expr(index, visit);
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                walk_expr(callee, visit);
+                for arg in args {
+                    walk_expr(&arg.value, visit);
+                }
+            }
+            HirExprKind::MethodCall { base, args, .. } => {
+                walk_expr(base, visit);
+                for arg in args {
+                    walk_expr(&arg.value, visit);
+                }
+            }
+            HirExprKind::Assert { cond, message } => {
+                walk_expr(cond, visit);
+                if let Some(message) = message {
+                    walk_expr(message, visit);
+                }
+            }
+            HirExprKind::Provide { providers, body } => {
+                for provider in providers {
+                    walk_expr(provider, visit);
+                }
+                walk_block(body, visit);
+            }
+            HirExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                        walk_expr(expr, visit);
+                    }
+                }
+            }
+            HirExprKind::Literal(_)
+            | HirExprKind::Path { .. }
+            | HirExprKind::EnumShorthand { args: None, .. }
+            | HirExprKind::Return(None)
+            | HirExprKind::Error => {}
+        }
+    }
+    fn walk_block<'a>(block: &'a HirBlock, visit: &mut impl FnMut(&'a HirExpr)) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                HirStmtKind::Let { init, else_branch, .. } => {
+                    walk_expr(init, visit);
+                    if let Some(other) = else_branch {
+                        walk_block(other, visit);
+                    }
+                }
+                HirStmtKind::Assign { target, value, .. } => {
+                    walk_expr(target, visit);
+                    walk_expr(value, visit);
+                }
+                HirStmtKind::Expr { expr, .. } => walk_expr(expr, visit),
+                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            walk_expr(tail, visit);
+        }
+    }
+    walk_block(body, visit);
 }
 
 fn extract_place_path(expr: &HirExpr) -> Option<(LocalId, Vec<String>)> {
@@ -1522,6 +1692,16 @@ impl<'a> LoanAnalyzer<'a> {
                 for arm in arms {
                     self.collect_expr_loans(&arm.body, out, include_self_view);
                 }
+            }
+            HirExprKind::Loop(body) => {
+                let mut values = Vec::new();
+                for_each_loop_break_value(body, &mut |value| values.push(value));
+                for value in values {
+                    self.collect_expr_loans(value, out, include_self_view);
+                }
+            }
+            HirExprKind::Break(Some(value)) => {
+                self.collect_expr_loans(value, out, include_self_view);
             }
             HirExprKind::Tuple(elems) => {
                 for e in elems {

@@ -8663,6 +8663,12 @@ impl<'a> Checker<'a> {
             HirExprKind::Match { arms, .. } => {
                 !arms.is_empty() && arms.iter().all(|a| self.is_static_view_expr(&a.body))
             }
+            HirExprKind::Loop(body) => {
+                let mut values = Vec::new();
+                views::for_each_loop_break_value(body, &mut |value| values.push(value));
+                !values.is_empty() && values.into_iter().all(|value| self.is_static_view_expr(value))
+            }
+            HirExprKind::Break(Some(value)) => self.is_static_view_expr(value),
             _ => false,
         }
     }
@@ -8822,6 +8828,14 @@ impl<'a> Checker<'a> {
                     self.collect_view_sources(other, sources);
                 }
             }
+            HirExprKind::Loop(body) => {
+                let mut values = Vec::new();
+                views::for_each_loop_break_value(body, &mut |value| values.push(value));
+                for value in values {
+                    self.collect_view_sources(value, sources);
+                }
+            }
+            HirExprKind::Break(Some(value)) => self.collect_view_sources(value, sources),
             _ => {}
         }
     }

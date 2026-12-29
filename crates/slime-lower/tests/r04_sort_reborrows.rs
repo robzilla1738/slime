@@ -117,6 +117,18 @@ pub fn via_iteration() -> i32 {
     encode(rows[1].revisions) * 10000 + encode(rows[0].revisions)
 }
 
+fn sort_at_index(mut rows: Vec<Bucket>, idx: usize) -> i32 {
+    rows[idx].revisions.sort_by(|a, b| a.bytes < b.bytes)
+    encode(rows[idx].revisions)
+}
+
+pub fn direct_dynamic_index() -> i32 {
+    let mut rows: Vec<Bucket> = Vec.new()
+    rows.push(Bucket { revisions: make_revs(30), score: 0 })
+    rows.push(Bucket { revisions: make_revs(15), score: 1 })
+    sort_at_index(mut rows, 1usize)
+}
+
 pub fn via_nested_map() -> i32 {
     let mut docs: Map<String, Doc> = Map.new()
     docs.insert(String.from("spec"), Doc { revisions: make_revs(30), comments: Vec.new() })
@@ -150,11 +162,11 @@ pub fn team_names() -> i32 {
         t.names.sort_by(|a, b| a.len() < b.len())
     }
     let mut code = 0
-    code = code * 10 + if teams[0].names[0] == "bb" { 1 } else { 0 }
-    code = code * 10 + if teams[0].names[1] == "aa" { 1 } else { 0 }
-    code = code * 10 + if teams[0].names[2] == "dd" { 1 } else { 0 }
-    code = code * 10 + if teams[0].names[3] == "e" { 1 } else { 0 }
-    code = code * 10 + if teams[0].names[4] == "ccc" { 1 } else { 0 }
+    if teams[0].names[0] == "e" { code += 10000 }
+    if teams[0].names[1] == "bb" { code += 1000 }
+    if teams[0].names[2] == "aa" { code += 100 }
+    if teams[0].names[3] == "dd" { code += 10 }
+    if teams[0].names[4] == "ccc" { code += 1 }
     code
 }
 
@@ -171,28 +183,44 @@ pub fn disjoint_fields() -> i32 {
     let (x, y) = bump(mut p.a, mut p.b)
     p.a * 1000 + p.b * 100 + x * 10 + y
 }
+
+fn first_borrowed(o: str) -> str {
+    let r = loop { break o }
+    r
+}
+
+fn direct_borrowed(o: str) -> str {
+    loop { break o }
+}
+
+fn choose_borrowed(a: str, b: str, flag: bool) -> str from a, b {
+    let r = loop {
+        if flag {
+            break b
+        }
+        break a
+    }
+    r
+}
+
+pub fn loop_text_lengths() -> i32 {
+    let a = "hello"
+    let b = "world!!"
+    let first = first_borrowed(a)
+    let direct = direct_borrowed(b)
+    let chosen = choose_borrowed(a, b, true)
+    first.len().to_i32() * 100 + direct.len().to_i32() * 10 + chosen.len().to_i32()
+}
 "#;
 
-#[test]
-fn valid_sort_and_disjoint_variants_match_reference_on_all_backends() {
-    let mir = compile(SORT_REBORROWS);
-    let expected = [
-        ("direct_index", 2413),
-        ("via_get_mut", 2413),
-        ("via_first_mut", 2413),
-        ("via_iteration", 24132413),
-        ("via_nested_map", 2431),
-        ("team_names", 11111),
-        ("disjoint_fields", 11321),
-    ];
-
-    let mut vm = Vm::new(&mir);
-    for (name, value) in expected {
+fn assert_backends(mir: &slime_mir::Module, expected: &[(&str, i32)], label: &str) {
+    let mut vm = Vm::new(mir);
+    for &(name, value) in expected {
         assert_eq!(vm.call_by_name(name, vec![]), Ok(Value::I32(value)), "vm {name}");
     }
 
     let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
-    for (name, value) in expected {
+    for &(name, value) in expected {
         assert_eq!(
             jit.call_by_name(name, vec![]).expect(name),
             Value::I32(value),
@@ -218,12 +246,71 @@ fn valid_sort_and_disjoint_variants_match_reference_on_all_backends() {
         opt_level: OptLevel::O3,
         ..Default::default()
     };
-    let ir = emit_module(&mir, &opts).expect("emit native");
-    let path = std::env::temp_dir().join(format!("slime_r04_sort_{}", std::process::id()));
+    let ir = emit_module(mir, &opts).expect("emit native");
+    let path = std::env::temp_dir().join(format!("slime_r04_{label}_{}", std::process::id()));
     let bin = compile_native(&ir.llvm_ir, &path, &opts, Some(&harness)).expect("native");
     let run = Command::new(&bin.path).output().expect("run native");
     let _ = std::fs::remove_file(&bin.path);
-    assert!(run.status.success(), "native failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(), "native {label} failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn valid_sort_and_disjoint_variants_match_reference_on_all_backends() {
+    let mir = compile(SORT_REBORROWS);
+    let expected = [
+        ("direct_index", 2431),
+        ("via_get_mut", 2413),
+        ("via_first_mut", 2413),
+        ("direct_dynamic_index", 2413),
+        ("via_iteration", 24132431),
+        ("via_nested_map", 2431),
+        ("team_names", 11111),
+        ("disjoint_fields", 11413),
+        ("loop_text_lengths", 577),
+    ];
+    assert_backends(&mir, &expected, "variants");
+}
+
+#[test]
+fn stable_sort_contents_match_independent_rust_reference() {
+    let mut seed = 0x1234_5678u32;
+    let mut expected_owned = Vec::new();
+    let mut funcs = String::new();
+    for case in 0..6usize {
+        let len = 3 + case;
+        let mut items = Vec::with_capacity(len);
+        for tag in 1..=len as i32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let bytes = ((seed >> 16) % 5) as i32;
+            items.push((bytes, tag));
+        }
+        let mut reference = items.clone();
+        reference.sort_by_key(|&(bytes, _)| bytes);
+        let code = reference.iter().fold(0i32, |acc, &(_, tag)| acc * 10 + tag);
+        let name = format!("case_{case}");
+        expected_owned.push((name, code));
+        let pushes = items
+            .iter()
+            .map(|(bytes, tag)| {
+                format!(
+                    "v.push(Rev {{ bytes: {bytes}, tag: {tag}, note: String.from(\"n{tag}\") }})"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n    ");
+        funcs.push_str(&format!(
+            "pub fn case_{case}() -> i32 {{\n    let mut v: Vec<Rev> = Vec.new()\n    {pushes}\n    v.sort_by(|a, b| a.bytes < b.bytes)\n    encode(v)\n}}\n\n"
+        ));
+    }
+    let source = format!(
+        "struct Rev {{ bytes: i32, tag: i32, note: String }}\nfn encode(v: view Vec<Rev>) -> i32 {{\n    let mut out = 0\n    let mut i = 0usize\n    let n = v.len()\n    while i < n {{\n        out = out * 10 + v[i].tag\n        i += 1usize\n    }}\n    out\n}}\n\n{funcs}"
+    );
+    let mir = compile(&source);
+    let expected: Vec<(&str, i32)> = expected_owned
+        .iter()
+        .map(|(name, value)| (name.as_str(), *value))
+        .collect();
+    assert_backends(&mir, &expected, "stable_reference");
 }
 
 #[test]
@@ -258,6 +345,34 @@ fn bad() {
     let errors = slime_lower::compile_source(write_through_shared).expect_err("growth under shared view");
     assert!(
         errors.iter().any(|d| d.code.is_some_and(|c| matches!(c.as_str(), "E0404" | "E0409"))),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn borrowed_text_through_loop_break_is_accepted_and_unlisted_sources_rejected() {
+    let first = r#"
+fn first(o: str) -> str {
+    let r = loop { break o }
+    r
+}
+"#;
+    let _ = compile(first);
+
+    let undeclared = r#"
+fn choose(a: str, b: str, flag: bool) -> str from a {
+    let r = loop {
+        if flag {
+            break b
+        }
+        break a
+    }
+    r
+}
+"#;
+    let errors = slime_lower::compile_source(undeclared).expect_err("break source b not declared in from");
+    assert!(
+        errors.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0409")),
         "{errors:#?}"
     );
 }
