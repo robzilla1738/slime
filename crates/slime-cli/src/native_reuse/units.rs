@@ -2,18 +2,19 @@
 //! caching. Falls back to `llvm-split` (if present) or single-unit codegen when
 //! IR contains constructs our partitioner declines (e.g. DWARF debug metadata).
 use super::{BuildRequest, Key, Module, TargetCpu};
+use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression};
 use slime_llvm::{cgu, driver::NativeUnits, CodegenError};
 use std::env;
 use std::fs::{self, File};
 use std::hash::Hash;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct Units {
     requested: Option<usize>,
-    max_auto: usize,
+    parallelism: usize,
     effective: AtomicUsize,
     cache: Option<(PathBuf, Key)>,
     hits: AtomicUsize,
@@ -22,7 +23,7 @@ pub(crate) struct Units {
 
 impl Units {
     pub(crate) fn new(req: &BuildRequest, mir: &Module, is_windows: bool) -> Self {
-        let max_auto = std::thread::available_parallelism()
+        let parallelism = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(16);
         let cache = if !mir.contains_secrets
@@ -36,7 +37,7 @@ impl Units {
         let initial = req.codegen_units.unwrap_or(1);
         Self {
             requested: req.codegen_units,
-            max_auto,
+            parallelism,
             effective: AtomicUsize::new(initial),
             cache,
             hits: AtomicUsize::new(0),
@@ -106,22 +107,28 @@ impl Units {
     fn compile_inputs(&self, inputs: &[PathBuf], clang: &Command, dir: &Path) -> Result<Vec<PathBuf>, CodegenError> {
         self.effective.store(inputs.len(), Ordering::Relaxed);
         std::thread::scope(|scope| {
-            let mut jobs = Vec::with_capacity(inputs.len());
-            for (index, input) in inputs.iter().enumerate() {
+            let workers = self.parallelism.min(inputs.len());
+            let mut jobs = Vec::with_capacity(workers);
+            for worker in 0..workers {
                 jobs.push(
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || self.object(index, input, clang, dir))
+                        .spawn_scoped(scope, move || {
+                            (worker..inputs.len())
+                                .step_by(workers)
+                                .map(|index| (index, self.object(index, &inputs[index], clang, dir)))
+                                .collect::<Vec<_>>()
+                        })
                         .map_err(|e| {
                             CodegenError::new(format!("cannot start codegen worker: {e}"))
                         })?,
                 );
             }
-            jobs.into_iter()
-                .map(|job| {
-                    job.join()
-                        .map_err(|_| CodegenError::new("codegen worker panicked"))?
-                })
-                .collect()
+            let mut outputs = Vec::with_capacity(inputs.len());
+            for job in jobs {
+                outputs.extend(job.join().map_err(|_| CodegenError::new("codegen worker panicked"))?);
+            }
+            outputs.sort_by_key(|(index, _)| *index);
+            outputs.into_iter().map(|(_, result)| result).collect()
         })
     }
 }
@@ -137,7 +144,9 @@ impl NativeUnits for Units {
             .map_err(|e| CodegenError::new(format!("failed to read {}: {e}", ir.display())))?;
         let desired = self
             .requested
-            .unwrap_or_else(|| cgu::auto_codegen_units(&llvm_ir, self.max_auto));
+            // Partitioning must be independent of the build host's CPU count.
+            // Limit concurrent workers separately so small hosts keep bounded load.
+            .unwrap_or_else(|| cgu::auto_codegen_units(&llvm_ir, 8));
         if desired <= 1 {
             self.effective.store(1, Ordering::Relaxed);
             return Ok(Vec::new());
@@ -226,18 +235,27 @@ fn checksum(path: &Path, key: &blake3::Hash) -> io::Result<blake3::Hash> {
     Ok(hash.finalize())
 }
 
+// One stream per unit keeps independent hits and atomic replacement. No raw
+// copy lives beside the encoded bytes. The checksum still covers the object
+// passed to the linker, including the input and compiler identity.
+const FORMAT: &[u8; 4] = b"SLZ1";
 const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 
 fn restore(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     let mut file = File::open(path)?;
-    let mut expected = [0; 32];
-    file.read_exact(&mut expected)?;
-    let len = file.metadata()?.len();
-    if !(33..=MAX_OBJECT + 32).contains(&len) {
+    let mut format = [0; 4];
+    file.read_exact(&mut format)?;
+    if &format != FORMAT {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    io::copy(&mut file.take(MAX_OBJECT + 1), &mut File::create(object)?)?;
-    if checksum(object, key)?.as_bytes() != &expected {
+    let mut expected = [0; 32];
+    file.read_exact(&mut expected)?;
+    let mut decoder = ZlibDecoder::new(BufReader::new(file));
+    let len = io::copy(&mut decoder.by_ref().take(MAX_OBJECT + 1), &mut File::create(object)?)?;
+    if !(1..=MAX_OBJECT).contains(&len)
+        || decoder.total_in() + 36 != decoder.get_ref().get_ref().metadata()?.len()
+        || checksum(object, key)?.as_bytes() != &expected
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
@@ -250,12 +268,42 @@ fn store(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::create_new(&tmp)?;
     let result = (|| {
+        file.write_all(FORMAT)?;
         file.write_all(checksum(object, key)?.as_bytes())?;
-        io::copy(&mut File::open(object)?, &mut file)?;
+        let mut encoder = ZlibEncoder::new(file, Compression::fast());
+        io::copy(&mut File::open(object)?, &mut encoder)?;
+        encoder.finish()?;
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_object_data_is_compact_and_restored_exactly() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("slime-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let source = dir.join("object");
+        let entry = dir.join("unit0");
+        let restored = dir.join("restored");
+        let key = blake3::hash(b"unchanged input");
+        let data = b"repeated object sections and symbol names".repeat(1024);
+        fs::write(&source, &data)?;
+        store(&entry, &key, &source)?;
+        assert!(entry.metadata()?.len() < data.len() as u64 / 2);
+        restore(&entry, &key, &restored)?;
+        assert_eq!(fs::read(&restored)?, data);
+        assert!(restore(&entry, &blake3::hash(b"different input"), &restored).is_err());
+        let mut packed = fs::read(&entry)?;
+        packed.truncate(packed.len() / 2);
+        fs::write(&entry, packed)?;
+        assert!(restore(&entry, &key, &restored).is_err());
+        fs::remove_dir_all(dir)
+    }
 }

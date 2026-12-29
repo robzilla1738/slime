@@ -888,7 +888,9 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
         };
     }
     let source = read_source(file)?;
-    let (diags, _, _) = file_diagnostics(file, &source, Manifest::source_edition(Path::new(file))?);
+    let diags = SlimeDb::check_once(
+        file, &source, TargetKind::Native, Manifest::source_edition(Path::new(file))?,
+    );
     let has_errors = diags
         .iter()
         .any(|d| d.severity == slime_diagnostics::Severity::Error);

@@ -188,25 +188,25 @@ mod tests {
 
     #[test]
     fn parses_valid_layout_and_numeric_specs() {
-        let s = FormatSpec::parse(">8").unwrap();
+        let s = FormatSpec::parse(">8").expect("parse valid format");
         assert_eq!((s.fill, s.align, s.width, s.zero_pad), (' ', Some(FormatAlign::Right), Some(8), false));
 
-        let s = FormatSpec::parse("05").unwrap();
+        let s = FormatSpec::parse("05").expect("parse valid format");
         assert_eq!((s.zero_pad, s.width, s.plus), (true, Some(5), false));
 
-        let s = FormatSpec::parse("+08x").unwrap();
+        let s = FormatSpec::parse("+08x").expect("parse valid format");
         assert_eq!((s.plus, s.zero_pad, s.width, s.radix), (true, true, Some(8), FormatRadix::HexLower));
 
-        let s = FormatSpec::parse("*>8.2").unwrap();
+        let s = FormatSpec::parse("*>8.2").expect("parse valid format");
         assert_eq!((s.fill, s.align, s.width, s.precision), ('*', Some(FormatAlign::Right), Some(8), Some(2)));
 
-        let s = FormatSpec::parse("<12").unwrap();
+        let s = FormatSpec::parse("<12").expect("parse valid format");
         assert_eq!((s.align, s.width), (Some(FormatAlign::Left), Some(12)));
 
-        let s = FormatSpec::parse("^9").unwrap();
+        let s = FormatSpec::parse("^9").expect("parse valid format");
         assert_eq!((s.align, s.width), (Some(FormatAlign::Center), Some(9)));
 
-        let s = FormatSpec::parse("08X").unwrap();
+        let s = FormatSpec::parse("08X").expect("parse valid format");
         assert_eq!((s.zero_pad, s.width, s.radix), (true, Some(8), FormatRadix::HexUpper));
     }
 

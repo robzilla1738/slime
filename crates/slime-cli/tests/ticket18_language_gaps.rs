@@ -10,11 +10,11 @@ fn slime_bin() -> &'static Path {
 fn run_all_backends(name: &str, src: &str, expected_stdout: &str) {
     let dir = std::env::temp_dir().join(format!("slime_t18_{}_{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("create fixture directory");
     let file = dir.join("main.slime");
-    std::fs::write(&file, src).unwrap();
+    std::fs::write(&file, src).expect("write test fixture");
 
-    let chk = Command::new(slime_bin()).args(["check"]).arg(&file).output().unwrap();
+    let chk = Command::new(slime_bin()).args(["check"]).arg(&file).output().expect("run Slime command");
     assert!(
         chk.status.success(),
         "{name}: slime check failed:\n{}",
@@ -27,7 +27,7 @@ fn run_all_backends(name: &str, src: &str, expected_stdout: &str) {
             .arg(&file)
             .args(["--backend", backend])
             .output()
-            .unwrap();
+            .expect("run Slime command");
         assert!(
             out.status.success(),
             "{name} [{backend}] failed (status {:?}):\nstdout: {}\nstderr: {}",
@@ -80,7 +80,7 @@ pub fn main() {
 
     let dir = std::env::temp_dir().join(format!("slime_t18_dup_from_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("create fixture directory");
     let file = dir.join("main.slime");
     std::fs::write(
         &file,
@@ -93,8 +93,8 @@ impl From<ErrA> for HighErr { fn from(take val: ErrA) -> HighErr { HighErr { n: 
 pub fn main() {}
 "#,
     )
-    .unwrap();
-    let chk = Command::new(slime_bin()).args(["check"]).arg(&file).output().unwrap();
+    .expect("write test fixture");
+    let chk = Command::new(slime_bin()).args(["check"]).arg(&file).output().expect("run Slime command");
     let stderr = String::from_utf8_lossy(&chk.stderr);
     assert!(!chk.status.success() && stderr.contains("E0316"), "expected E0316, got:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);

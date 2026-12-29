@@ -372,9 +372,36 @@ impl SlimeDb {
         target: TargetKind,
         edition: Edition,
     ) -> UpdateReport {
+        self.update_file(path.into(), text.into(), target, edition, true)
+    }
+
+    /// Run the same checks as an editor update without retaining edit history.
+    /// Diagnostics still get their full navigation context and suggested fixes.
+    pub fn check_once(
+        path: &str,
+        text: &str,
+        target: TargetKind,
+        edition: Edition,
+    ) -> Vec<Diagnostic> {
+        let mut db = Self::new();
+        let file = db.update_file(path.into(), text.into(), target, edition, false).file;
+        let mut diagnostics = db.diagnostics(file);
+        if let Some(hir) = db.hir(file) {
+            slime_hir::check_unresolved_imports(hir, &mut diagnostics);
+        }
+        diagnostics
+    }
+
+    fn update_file(
+        &mut self,
+        path: String,
+        mut text: String,
+        target: TargetKind,
+        edition: Edition,
+        incremental: bool,
+    ) -> UpdateReport {
         let start = Instant::now();
-        let path = path.into();
-        let mut text = text.into();
+        debug_assert!(incremental || self.files.is_empty());
         self.total_updates += 1;
 
         let existing_id = self.path_to_id.get(&path).copied();
@@ -2006,6 +2033,7 @@ impl SlimeDb {
             None
         };
         let (fingerprints, fp_diff) = match in_place_fp {
+            None if !incremental => (FileFingerprints::empty(), None),
             Some((fp, diff)) => (fp, Some(diff)),
             None => {
                 let reusable = prior.as_ref().map(|old| {
@@ -2479,7 +2507,10 @@ impl SlimeDb {
         };
         let identity_bindings = same_bind && !recovering_from_invalid && reuse.def_remap.is_none();
         let nav_ids = (already_covered && !reuse.ids.is_empty()).then_some(&reuse.ids);
+        let need_index = incremental || !parse_diags.is_empty()
+            || !hir.diagnostics.is_empty() || !check.diagnostics.is_empty();
         let (index, navigation_reused_functions) = match previous_index {
+            None if !need_index => (FileIndex::default(), 0),
             Some((index, _, _)) if index_reused => (index, hir.fns.len()),
             previous => FileIndex::refresh(
                 &hir,
@@ -2567,7 +2598,7 @@ impl SlimeDb {
         } else {
             None
         };
-        let mir_unique_names = slime_lower::has_unique_fn_keys(&hir);
+        let mir_unique_names = incremental && slime_lower::has_unique_fn_keys(&hir);
         let check_cache_pure = parse_diags.is_empty()
             && hir.diagnostics.is_empty()
             && mir_unique_names
@@ -2586,6 +2617,7 @@ impl SlimeDb {
             .map(Box::new);
         let mir_spec_gc = verified
             .as_ref()
+            .filter(|_| incremental)
             .and_then(SpecializationGc::build)
             .map(Box::new);
         let check_sigs = check_cache_pure

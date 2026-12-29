@@ -44,3 +44,7 @@ unwrap_used = "warn"
 # The test planner fingerprints the entire compiler, including debug symbols.
 [profile.dev.package.blake3]
 opt-level = 3
+
+# Give LLVM the whole crate when optimizing the release compiler.
+[profile.release]
+codegen-units = 1

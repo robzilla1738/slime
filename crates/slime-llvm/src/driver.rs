@@ -1,3 +1,5 @@
+mod runtime_objects;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,10 +36,22 @@ pub fn find_openssl_prefix() -> Option<String> {
     None
 }
 
+fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathBuf> {
+    // A compiler built in a temporary worktree can outlive that worktree.
+    // Prefer the checkout that contains the executable before the path baked
+    // into the build, so shared target directories remain usable after a move.
+    exe.ancestors()
+        .map(|ancestor| ancestor.join("crates/slime-net/ffi"))
+        .chain(std::iter::once(build_root.join("../slime-net/ffi")))
+        .find(|root| root.join("Cargo.toml").is_file())
+}
+
 fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
     const LIB: &str = "libslime_net_ffi.a";
-    let data = std::env::current_exe().ok()
-        .and_then(|exe| exe.parent()?.parent().map(|prefix| prefix.join("share/slime")));
+    let exe = std::env::current_exe().map_err(|e| {
+        CodegenError::new(format!("cannot locate the running Slime compiler: {e}"))
+    })?;
+    let data = exe.parent().and_then(Path::parent).map(|prefix| prefix.join("share/slime"));
     if option_env!("SLIME_PACKAGED").is_some() || data.as_ref().is_some_and(|path| path.is_dir()) {
         return data.map(|dir| dir.join("lib").join(LIB)).filter(|path| path.is_file()).ok_or_else(|| {
             CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
@@ -45,7 +59,9 @@ fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
     }
     // Only source builds use Cargo. Let it validate fingerprints instead of
     // accepting any preexisting archive from a previous checkout.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../slime-net/ffi");
+    let root = source_net_ffi_root(&exe, Path::new(env!("CARGO_MANIFEST_DIR"))).ok_or_else(|| {
+        CodegenError::new("Slime HTTP source library is missing from this checkout")
+    })?;
     let target = root.join("target");
     // Cargo may unlink its top-level archive alias even on a warm build.
     // Its own lock ends when Cargo exits, before clang opens that alias.
@@ -615,7 +631,7 @@ pub fn compile_native_with_units(
         }
     }
     if uses_cap_desktop && !is_cross {
-        let pc_args = |pkgs: &[&str]| {
+        let pc_args = |pkgs: &[&str], flag: &str| {
             let mut p = Command::new("pkg-config");
             if std::env::var_os("PKG_CONFIG_PATH").is_none() {
                 let extra = if is_apple {
@@ -637,36 +653,37 @@ pub fn compile_native_with_units(
                     p.env("PKG_CONFIG_PATH", val);
                 }
             }
-            p.args(["--cflags", "--libs"]).args(pkgs).output()
+            p.arg(flag).args(pkgs).output()
         };
-        let (pc_out, has_ttf) = match pc_args(&["sdl3", "sdl3-ttf"]) {
-            Ok(o) if o.status.success() => (Some(o), true),
-            _ => match pc_args(&["sdl3"]) {
-                Ok(o) if o.status.success() => (Some(o), false),
-                _ => (None, false),
-            },
+        let pc_flags = |pkgs: &[&str]| {
+            let cflags = pc_args(pkgs, "--cflags").ok()?;
+            let libs = pc_args(pkgs, "--libs").ok()?;
+            if !cflags.status.success() || !libs.status.success() {
+                return None;
+            }
+            let cflags = shlex::split(&String::from_utf8(cflags.stdout).ok()?)?;
+            let libs = shlex::split(&String::from_utf8(libs.stdout).ok()?)?;
+            Some((cflags, libs))
         };
-        if let Some(o) = pc_out {
+        let (pc_flags, has_ttf) = match pc_flags(&["sdl3", "sdl3-ttf"]) {
+            Some(flags) => (Some(flags), true),
+            None => (pc_flags(&["sdl3"]), false),
+        };
+        if let Some((cflags, libs)) = pc_flags {
             cap_cflags.push("-DSLIME_HAS_SDL3".to_owned());
             if has_ttf {
                 cap_cflags.push("-DSLIME_HAS_SDL3_TTF".to_owned());
             }
-            let pc_stdout = String::from_utf8_lossy(&o.stdout);
-            for tok in pc_stdout.split_whitespace() {
-                if tok.starts_with("-I") || tok.starts_with("-D") {
-                    cap_cflags.push(tok.to_owned());
-                } else {
-                    cap_link_args.push(tok.to_owned());
-                }
-            }
+            cap_cflags.extend(cflags);
+            cap_link_args.extend(libs);
             if is_apple {
                 if Path::new("/opt/homebrew/lib").is_dir()
-                    && !pc_stdout.contains("/opt/homebrew/lib")
+                    && !cap_link_args.iter().any(|arg| arg.contains("/opt/homebrew/lib"))
                 {
                     cap_link_args.push("-Wl,-rpath,/opt/homebrew/lib".to_owned());
                 }
             } else if Path::new("/opt/slime-desktop/prefix/lib").is_dir()
-                && !pc_stdout.contains("/opt/slime-desktop/prefix/lib")
+                && !cap_link_args.iter().any(|arg| arg.contains("/opt/slime-desktop/prefix/lib"))
             {
                 cap_link_args.push("-Wl,-rpath,/opt/slime-desktop/prefix/lib".to_owned());
             }
@@ -810,6 +827,13 @@ pub fn compile_native_with_units(
         clang_cmd.arg(cpu_flag);
     }
     clang_cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
+    let release = options.profile == slime_mir::BuildProfile::Release;
+    let linux = triple.contains("linux") || (triple.is_empty() && cfg!(target_os = "linux"));
+    // --gc-sections can only discard an unused function or constant if it
+    // occupies its own section. Include these flags in each unit's cache key.
+    if release && linux {
+        clang_cmd.args(["-ffunction-sections", "-fdata-sections"]);
+    }
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
@@ -900,8 +924,19 @@ pub fn compile_native_with_units(
         cmd.output()
             .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
     } else {
+        let bridges = if release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
+            Some(runtime_objects::compile(
+                &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, uses_threads, record_enabled,
+            ).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&tmp);
+            })?)
+        } else {
+            None
+        };
         let mut cmd = clang_cmd;
-        if is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }) {
+        if (is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }))
+            || (!is_cross && release && linux && command_exists("ld.lld"))
+        {
             cmd.arg("-fuse-ld=lld");
         }
         if let Some(units) = units {
@@ -940,8 +975,10 @@ pub fn compile_native_with_units(
             if uses_tasks {
                 cmd.arg(&tasks_c_path);
             }
-            for src in &cap_c_srcs {
-                cmd.arg(src);
+            if let Some(objects) = bridges {
+                cmd.args(["-x", "none"]).args(objects).args(["-x", "c"]);
+            } else {
+                cmd.args(&cap_c_srcs);
             }
             if has_shim {
                 cmd.arg(&shim_path);
@@ -1704,6 +1741,35 @@ mod tests {
         assert_eq!(dbg_syms, syms);
         // Truncated section fails explicitly.
         assert!(parse_and_maybe_strip_wasm(&wasm[..wasm.len() - 1], true, Some(&mut Vec::new())).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn http_source_follows_the_running_checkout() {
+        let temp = unique_temp_dir("slime_ffi_source");
+        let old = temp.join("old");
+        let current = temp.join("current");
+        for root in [&old, &current] {
+            let ffi = root.join("crates/slime-net/ffi");
+            fs::create_dir_all(&ffi).expect("create source fixture");
+            fs::create_dir_all(root.join("crates/slime-llvm"))
+                .expect("create compiler fixture");
+            fs::write(ffi.join("Cargo.toml"), "[package]\nname = \"fixture\"\n")
+                .expect("write source fixture");
+        }
+        let exe = current.join("target/release/slime");
+        let build = old.join("crates/slime-llvm");
+        assert_eq!(
+            super::source_net_ffi_root(&exe, &build),
+            Some(current.join("crates/slime-net/ffi"))
+        );
+        fs::remove_file(current.join("crates/slime-net/ffi/Cargo.toml"))
+            .expect("remove current fixture");
+        assert_eq!(
+            super::source_net_ffi_root(&exe, &build),
+            Some(build.join("../slime-net/ffi"))
+        );
+        fs::remove_dir_all(temp).expect("remove source fixtures");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

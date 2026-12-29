@@ -346,6 +346,12 @@ run_lens_gate() {
   tools/build_lens_native.sh --cli-only && tools/test_lens_native.sh
 }
 
+run_everyday_gate() {
+  python3 -B tools/tests/test_r18.py &&
+    cargo build --locked --release -p slime-cli --bin slime &&
+    python3 -B tools/ci_everyday.py --slime "${CARGO_TARGET_DIR:-target}/release/slime"
+}
+
 run_step "toolchain: tools/check_env.sh --verify" ./tools/check_env.sh --verify
 
 if [ "$RUNTIME_ONLY" -eq 0 ]; then
@@ -356,6 +362,7 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
     run_step "editor navigation: 10,000 mixed edits and 100,000 repository edits" \
       env -u R13_ATTACK_FILES -u R13_ATTACK_EDITS -u R13_ATTACK_SEED \
       cargo test --locked --release -p slime-db --test editor_identity --test r13_repo_attack -- --nocapture
+    run_step "everyday: frozen answers and one repair" run_everyday_gate
     run_step "rust workspace: cargo clippy --workspace --all-targets -- -D warnings" \
       cargo clippy --workspace --all-targets -- -D warnings
   fi

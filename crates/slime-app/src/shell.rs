@@ -127,10 +127,36 @@ impl Modifiers {
     pub const META: u8 = 1 << 3;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u16)]
-pub enum KeyCode {
-    Unknown = 0,
+// The serialized code and spelling used by Input must agree.
+macro_rules! key_codes {
+    ($($key:ident = $code:literal,)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u16)]
+        pub enum KeyCode {
+            Unknown = 0,
+            $($key = $code,)+
+        }
+
+        impl KeyCode {
+            fn from_u16(value: u16) -> Self {
+                match value {
+                    $($code => Self::$key,)+
+                    _ => Self::Unknown,
+                }
+            }
+
+            /// Look up an addressable key, excluding the unknown event sentinel.
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($key) => Some(Self::$key),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+key_codes! {
     Escape = 1,
     Enter = 2,
     Tab = 3,
@@ -145,28 +171,6 @@ pub enum KeyCode {
     KeyW = 12,
     KeyD = 13,
     KeyZ = 14,
-}
-
-impl KeyCode {
-    fn from_u16(v: u16) -> Self {
-        match v {
-            1 => Self::Escape,
-            2 => Self::Enter,
-            3 => Self::Tab,
-            4 => Self::Backspace,
-            5 => Self::Space,
-            6 => Self::Left,
-            7 => Self::Right,
-            8 => Self::Up,
-            9 => Self::Down,
-            10 => Self::KeyA,
-            11 => Self::KeyS,
-            12 => Self::KeyW,
-            13 => Self::KeyD,
-            14 => Self::KeyZ,
-            _ => Self::Unknown,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

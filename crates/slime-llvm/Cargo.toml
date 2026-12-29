@@ -8,6 +8,7 @@ description = "Self-contained LLVM 18 IR codegen backend targeting native x86-64
 [dependencies]
 slime-diagnostics = { path = "../slime-diagnostics" }
 slime-mir = { path = "../slime-mir" }
+shlex = "2.0"
 
 [dev-dependencies]
 slime-vm = { path = "../slime-vm" }
