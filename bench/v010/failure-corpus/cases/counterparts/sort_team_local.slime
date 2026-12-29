@@ -1,0 +1,7 @@
+pub fn main() {
+    let mut names: Vec<String> = Vec.new()
+    names.push("bo".to_string())
+    names.push("al".to_string())
+    names.sort_by(|a, b| a.len() < b.len())
+    println(names[0])
+}

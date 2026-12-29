@@ -1,0 +1,159 @@
+{
+  "effective_production_functions": 305,
+  "inline_test_functions": 5,
+  "integration_test_functions": 18,
+  "macro_generated_functions": {
+    "fields_impls": 40,
+    "total": 55,
+    "variants_impls": 15
+  },
+  "macro_templates_excluded": 2,
+  "per_file": {
+    "ast.rs": {
+      "edited_names": [
+        "new",
+        "as_ident"
+      ],
+      "final_edited": 2,
+      "final_identical": 7,
+      "final_present": 9,
+      "mechanical_present": 9,
+      "not_in_final": 0,
+      "production_rust": 9
+    },
+    "fmt_spec.rs": {
+      "edited_names": [
+        "parse"
+      ],
+      "final_edited": 1,
+      "final_identical": 4,
+      "final_present": 5,
+      "mechanical_present": 5,
+      "not_in_final": 0,
+      "production_rust": 5
+    },
+    "format.rs": {
+      "edited_names": [],
+      "final_edited": 0,
+      "final_identical": 0,
+      "final_present": 0,
+      "mechanical_present": 56,
+      "not_in_final": 56,
+      "production_rust": 56
+    },
+    "incremental.rs": {
+      "edited_names": [],
+      "final_edited": 0,
+      "final_identical": 0,
+      "final_present": 0,
+      "mechanical_present": 10,
+      "not_in_final": 10,
+      "production_rust": 10
+    },
+    "incremental/relocate.rs": {
+      "edited_names": [],
+      "final_edited": 0,
+      "final_identical": 0,
+      "final_present": 0,
+      "mechanical_present": 6,
+      "not_in_final": 6,
+      "production_rust": 6
+    },
+    "lexer.rs": {
+      "edited_names": [
+        "new",
+        "rest",
+        "peek",
+        "bump",
+        "eat",
+        "run",
+        "scan_trivia",
+        "scan_token",
+        "scan_ident_or_keyword",
+        "scan_number",
+        "scan_radix_int",
+        "scan_numeric_suffix",
+        "scan_escape",
+        "try_scan_raw_string",
+        "is_ident_start",
+        "is_ident_continue"
+      ],
+      "final_edited": 16,
+      "final_identical": 8,
+      "final_present": 24,
+      "mechanical_present": 24,
+      "not_in_final": 0,
+      "production_rust": 24
+    },
+    "lib.rs": {
+      "edited_names": [],
+      "final_edited": 0,
+      "final_identical": 2,
+      "final_present": 2,
+      "mechanical_present": 4,
+      "not_in_final": 2,
+      "production_rust": 4
+    },
+    "parser.rs": {
+      "edited_names": [],
+      "final_edited": 0,
+      "final_identical": 0,
+      "final_present": 0,
+      "mechanical_present": 129,
+      "not_in_final": 129,
+      "production_rust": 129
+    },
+    "token.rs": {
+      "edited_names": [],
+      "final_edited": 0,
+      "final_identical": 7,
+      "final_present": 7,
+      "mechanical_present": 7,
+      "not_in_final": 0,
+      "production_rust": 7
+    }
+  },
+  "production_final_edited": 19,
+  "production_final_identical": 28,
+  "production_final_present": 47,
+  "production_mechanical_present": 250,
+  "production_not_in_final": 203,
+  "production_source_functions": 250,
+  "source_functions_raw": 258,
+  "test_functions_total": 23,
+  "test_helpers_in_cfg_test": [
+    "kinds"
+  ],
+  "tests": {
+    "matched_by_name": 5,
+    "matched_names": [
+      "lexes_nested_block_and_doc_comments",
+      "lexes_numbers_ranges_and_suffixes_accurately",
+      "lexes_strings_escapes_and_reports_errors_without_panicking",
+      "parses_valid_layout_and_numeric_specs",
+      "rejects_malformed_and_json_specs"
+    ],
+    "rust_total": 23,
+    "translated_names_present": 5,
+    "unmatched_rust_tests": [
+      "checks_all_character_boundaries_around_braces_comments_and_strings",
+      "comments_survive_list_layout_and_parenthesis_changes",
+      "disambiguates_newline_enum_shorthand_from_postfix_chaining",
+      "fuzz_corpus_never_panics_or_loops",
+      "lexical_boundary_damage_falls_back_to_full_diagnostics",
+      "nested_comparisons_are_non_associative",
+      "otherwise_empty_blocks_keep_their_comments",
+      "parses_all_top_level_items_and_attributes",
+      "parses_and_round_trips_all_golden_examples",
+      "parses_and_roundtrips_view_types_and_contextual_from_clauses",
+      "parses_nested_generics_and_fn_type_modes",
+      "preserves_shifted_spans_and_docs_in_real_modules",
+      "recovers_and_reports_multiple_syntax_errors",
+      "reserved_words_are_located_at_the_binding",
+      "respects_spec_operator_precedence_and_newline_rules",
+      "token_soup_fuzz_2500_inputs_terminates_without_panicking",
+      "top_level_recovery_fence_and_incremental_recovering_match_full_parse",
+      "wide_literals_and_imports_break_per_item"
+    ]
+  }
+}

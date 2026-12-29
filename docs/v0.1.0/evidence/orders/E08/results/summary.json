@@ -1,0 +1,888 @@
+{
+  "a11_bursts_primary_holdout": {
+    "rule": {
+      "1": {
+        "cold": {
+          "aggregate_ratio": 0.3796461714136387,
+          "bootstrap_upper_95": 0.7625240672328462,
+          "p95_cell_ratio": 1.5263190793161492,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.8076923076923077,
+          "worst_cell_ratio": 2.6131825934209587
+        },
+        "warm": {
+          "aggregate_ratio": 0.17395105147379714,
+          "bootstrap_upper_95": 0.749255608052986,
+          "p95_cell_ratio": 1.5149442427385893,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.8846153846153846,
+          "worst_cell_ratio": 1.9059509584648222
+        }
+      },
+      "1000": {
+        "cold": {
+          "aggregate_ratio": 1.2779739125992446,
+          "bootstrap_upper_95": 1.4868593903616683,
+          "p95_cell_ratio": 3.0037148350342875,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.6538461538461539,
+          "worst_cell_ratio": 3.5198101468675174
+        },
+        "warm": {
+          "aggregate_ratio": 1.2822217097027842,
+          "bootstrap_upper_95": 1.4909504955975288,
+          "p95_cell_ratio": 3.0035257136770928,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.6538461538461539,
+          "worst_cell_ratio": 3.5185045530815784
+        }
+      },
+      "38": {
+        "cold": {
+          "aggregate_ratio": 0.17936408094589823,
+          "bootstrap_upper_95": 0.7495194078296,
+          "p95_cell_ratio": 1.515416848656912,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.8846153846153846,
+          "worst_cell_ratio": 1.9245623172794575
+        },
+        "warm": {
+          "aggregate_ratio": 0.17395105147379714,
+          "bootstrap_upper_95": 0.749255608052986,
+          "p95_cell_ratio": 1.5149442427385893,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.8846153846153846,
+          "worst_cell_ratio": 1.9059509584648222
+        }
+      },
+      "8": {
+        "cold": {
+          "aggregate_ratio": 0.19966294146627733,
+          "bootstrap_upper_95": 0.750508656991903,
+          "p95_cell_ratio": 1.5171891208506223,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.8461538461538461,
+          "worst_cell_ratio": 1.9943549128343392
+        },
+        "warm": {
+          "aggregate_ratio": 0.17395105147379714,
+          "bootstrap_upper_95": 0.749255608052986,
+          "p95_cell_ratio": 1.5149442427385893,
+          "selected_counts": {
+            "cores": 23,
+            "gpu": 1,
+            "scalar": 0,
+            "simd": 28
+          },
+          "within_1_10_frac": 0.8846153846153846,
+          "worst_cell_ratio": 1.9059509584648222
+        }
+      }
+    },
+    "trial1_median": {
+      "1": {
+        "cold": {
+          "aggregate_ratio": 12.406373919106366,
+          "bootstrap_upper_95": 77.83816554930003,
+          "p95_cell_ratio": 3953229.299457627,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.0,
+          "worst_cell_ratio": 4204674.103567568
+        },
+        "warm": {
+          "aggregate_ratio": 1.7558581413138328,
+          "bootstrap_upper_95": 3.824951493967466,
+          "p95_cell_ratio": 9672.294809057763,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.0,
+          "worst_cell_ratio": 11481.657384142938
+        }
+      },
+      "1000": {
+        "cold": {
+          "aggregate_ratio": 1.0855532752770134,
+          "bootstrap_upper_95": 1.1640982611359685,
+          "p95_cell_ratio": 8410.549238372092,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.23076923076923078,
+          "worst_cell_ratio": 13401.85090828357
+        },
+        "warm": {
+          "aggregate_ratio": 1.0119427181317735,
+          "bootstrap_upper_95": 1.0172657987988498,
+          "p95_cell_ratio": 24.038172497653385,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.6153846153846154,
+          "worst_cell_ratio": 31.868593171030476
+        }
+      },
+      "38": {
+        "cold": {
+          "aggregate_ratio": 0.4585772104370631,
+          "bootstrap_upper_95": 2.553275342391069,
+          "p95_cell_ratio": 104032.86571929824,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.11538461538461539,
+          "worst_cell_ratio": 110649.80534534533
+        },
+        "warm": {
+          "aggregate_ratio": 0.17830047944252275,
+          "bootstrap_upper_95": 0.6231226023357042,
+          "p95_cell_ratio": 254.83915603631996,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.5192307692307693,
+          "worst_cell_ratio": 302.9017033265744
+        }
+      },
+      "8": {
+        "cold": {
+          "aggregate_ratio": 1.669502552531925,
+          "bootstrap_upper_95": 10.156529145290438,
+          "p95_cell_ratio": 494154.1258954802,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.038461538461538464,
+          "worst_cell_ratio": 525584.7004354354
+        },
+        "warm": {
+          "aggregate_ratio": 0.33818808030785824,
+          "bootstrap_upper_95": 0.9480429263786402,
+          "p95_cell_ratio": 1209.3110127614661,
+          "selected_counts": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_1_10_frac": 0.23076923076923078,
+          "worst_cell_ratio": 1435.8836980039086
+        }
+      }
+    },
+    "trial1_sample": {
+      "1": {
+        "cold": {
+          "aggregate_ratio": 12.8697530604458,
+          "bootstrap_upper_95": 81.25893237500344,
+          "p95_cell_ratio": 3977486.000021333,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.0,
+          "worst_cell_ratio": 4215306.58851468
+        },
+        "warm": {
+          "aggregate_ratio": 2.219237282653268,
+          "bootstrap_upper_95": 7.8044344337931415,
+          "p95_cell_ratio": 24826.96140424344,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.019230769230769232,
+          "worst_cell_ratio": 38160.666688
+        }
+      },
+      "1000": {
+        "cold": {
+          "aggregate_ratio": 2.108297402966845,
+          "bootstrap_upper_95": 3.3538567168679263,
+          "p95_cell_ratio": 8425.080992936768,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.07692307692307693,
+          "worst_cell_ratio": 13454.352319706017
+        },
+        "warm": {
+          "aggregate_ratio": 2.039299699695609,
+          "bootstrap_upper_95": 3.2797653156871416,
+          "p95_cell_ratio": 34.95649159484598,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.28846153846153844,
+          "worst_cell_ratio": 100.58133567123288
+        }
+      },
+      "38": {
+        "cold": {
+          "aggregate_ratio": 0.6061629757805476,
+          "bootstrap_upper_95": 2.8375223319107468,
+          "p95_cell_ratio": 104671.65789529824,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.09615384615384616,
+          "worst_cell_ratio": 110929.42583250008
+        },
+        "warm": {
+          "aggregate_ratio": 0.32588624478600714,
+          "bootstrap_upper_95": 0.9170797144503593,
+          "p95_cell_ratio": 654.0939143818508,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.34615384615384615,
+          "worst_cell_ratio": 1005.2017549473684
+        }
+      },
+      "8": {
+        "cold": {
+          "aggregate_ratio": 1.8490944032804042,
+          "bootstrap_upper_95": 10.801357758617836,
+          "p95_cell_ratio": 497186.6250026666,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.038461538461538464,
+          "worst_cell_ratio": 526913.5977259643
+        },
+        "warm": {
+          "aggregate_ratio": 0.5177799310563376,
+          "bootstrap_upper_95": 1.6156717935516658,
+          "p95_cell_ratio": 3104.046700516471,
+          "selected_counts": {
+            "cores": 9,
+            "gpu": 4,
+            "scalar": 8,
+            "simd": 31
+          },
+          "within_1_10_frac": 0.23076923076923078,
+          "worst_cell_ratio": 4770.958336
+        }
+      }
+    }
+  },
+  "build_ids": [
+    "e8ad4a5199444104dbb438b076c63d1f2884a703-178aabaddc22"
+  ],
+  "evaluations": {
+    "all_cells_including_train": {
+      "best_fixed_backend": "simd",
+      "cells": 300,
+      "chosen_counts": {
+        "cores": 104,
+        "gpu": 3,
+        "scalar": 0,
+        "simd": 193
+      },
+      "fixed_choices": {
+        "cores": {
+          "geomean_ns": 168244.48524355583,
+          "total_ns": 391712783.717
+        },
+        "gpu": {
+          "geomean_ns": 621034.3193803532,
+          "total_ns": 695226711.42
+        },
+        "scalar": {
+          "geomean_ns": 13911.673154224842,
+          "total_ns": 2660156223.283
+        },
+        "simd": {
+          "geomean_ns": 7225.979201314766,
+          "total_ns": 873881349.779
+        }
+      },
+      "geomean_ratio_to_cell_oracle": 1.2184003908336478,
+      "max_ratio_to_cell_oracle": 6.946390804597701,
+      "max_ratio_vs_best_fixed": 6.946390804597701,
+      "mean_ratio_to_cell_oracle": 1.348041624243895,
+      "oracle_winner_counts": {
+        "cores": 26,
+        "gpu": 5,
+        "scalar": 49,
+        "simd": 220
+      },
+      "p95_ratio_to_cell_oracle": 2.9599421347365,
+      "rule_geomean_vs_best_fixed_geomean": 1.098344870442001,
+      "rule_total_vs_best_fixed_total": 0.4467585729775943,
+      "total_ratio_to_cell_oracle": 1.2699136607096797,
+      "winner_accuracy": 0.58,
+      "within_10pct_frac": 0.6966666666666667,
+      "within_10pct_vs_best_fixed_frac": 0.7633333333333333,
+      "within_25pct_frac": 0.75
+    },
+    "holdout_kernels_all_sizes": {
+      "best_fixed_backend": "simd",
+      "cells": 130,
+      "chosen_counts": {
+        "cores": 46,
+        "gpu": 1,
+        "scalar": 0,
+        "simd": 83
+      },
+      "fixed_choices": {
+        "cores": {
+          "geomean_ns": 173622.05787719827,
+          "total_ns": 167516217.609
+        },
+        "gpu": {
+          "geomean_ns": 624428.3345987871,
+          "total_ns": 297667316.563
+        },
+        "scalar": {
+          "geomean_ns": 14726.418733660583,
+          "total_ns": 928967019.268
+        },
+        "simd": {
+          "geomean_ns": 7329.779123468448,
+          "total_ns": 282309271.592
+        }
+      },
+      "geomean_ratio_to_cell_oracle": 1.1940600426209185,
+      "max_ratio_to_cell_oracle": 6.740047028298062,
+      "max_ratio_vs_best_fixed": 6.740047028298062,
+      "mean_ratio_to_cell_oracle": 1.2975763669889226,
+      "oracle_winner_counts": {
+        "cores": 12,
+        "gpu": 3,
+        "scalar": 17,
+        "simd": 98
+      },
+      "p95_ratio_to_cell_oracle": 2.890199515432424,
+      "rule_geomean_vs_best_fixed_geomean": 1.0938343959761705,
+      "rule_total_vs_best_fixed_total": 0.5961136084655921,
+      "total_ratio_to_cell_oracle": 1.3134921692240498,
+      "winner_accuracy": 0.6,
+      "within_10pct_frac": 0.7153846153846154,
+      "within_10pct_vs_best_fixed_frac": 0.7692307692307693,
+      "within_25pct_frac": 0.7923076923076923
+    },
+    "holdout_kernels_seen_sizes": {
+      "best_fixed_backend": "simd",
+      "cells": 78,
+      "chosen_counts": {
+        "cores": 23,
+        "gpu": 0,
+        "scalar": 0,
+        "simd": 55
+      },
+      "fixed_choices": {
+        "cores": {
+          "geomean_ns": 111658.12373497657,
+          "total_ns": 22683370.735
+        },
+        "gpu": {
+          "geomean_ns": 441025.94236681267,
+          "total_ns": 62357890.5
+        },
+        "scalar": {
+          "geomean_ns": 7293.181544884953,
+          "total_ns": 72462333.831
+        },
+        "simd": {
+          "geomean_ns": 3532.476772736077,
+          "total_ns": 15055504.968
+        }
+      },
+      "geomean_ratio_to_cell_oracle": 1.1614857154486797,
+      "max_ratio_to_cell_oracle": 6.740047028298062,
+      "max_ratio_vs_best_fixed": 6.740047028298062,
+      "mean_ratio_to_cell_oracle": 1.2607960131220797,
+      "oracle_winner_counts": {
+        "cores": 7,
+        "gpu": 0,
+        "scalar": 13,
+        "simd": 58
+      },
+      "p95_ratio_to_cell_oracle": 2.716173792930244,
+      "rule_geomean_vs_best_fixed_geomean": 1.0807757060415901,
+      "rule_total_vs_best_fixed_total": 1.2818240244361359,
+      "total_ratio_to_cell_oracle": 1.6181591930580466,
+      "winner_accuracy": 0.6282051282051282,
+      "within_10pct_frac": 0.7564102564102564,
+      "within_10pct_vs_best_fixed_frac": 0.8205128205128205,
+      "within_25pct_frac": 0.8205128205128205
+    },
+    "primary_holdout_unseen_kernel_and_size": {
+      "best_fixed_backend": "simd",
+      "cells": 52,
+      "chosen_counts": {
+        "cores": 23,
+        "gpu": 1,
+        "scalar": 0,
+        "simd": 28
+      },
+      "fixed_choices": {
+        "cores": {
+          "geomean_ns": 336648.5590097903,
+          "total_ns": 144832846.874
+        },
+        "gpu": {
+          "geomean_ns": 1051986.8218029311,
+          "total_ns": 235309426.063
+        },
+        "scalar": {
+          "geomean_ns": 42253.951190966574,
+          "total_ns": 856504685.437
+        },
+        "simd": {
+          "geomean_ns": 21908.27819513021,
+          "total_ns": 267253766.624
+        }
+      },
+      "geomean_ratio_to_cell_oracle": 1.2446424369928752,
+      "max_ratio_to_cell_oracle": 3.5185045530815784,
+      "max_ratio_vs_best_fixed": 3.5185045530815784,
+      "mean_ratio_to_cell_oracle": 1.352746897789187,
+      "oracle_winner_counts": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "p95_ratio_to_cell_oracle": 3.0035257136770928,
+      "rule_geomean_vs_best_fixed_geomean": 1.1137188712165509,
+      "rule_total_vs_best_fixed_total": 0.5574847176377284,
+      "total_ratio_to_cell_oracle": 1.2822217097027844,
+      "winner_accuracy": 0.5576923076923077,
+      "within_10pct_frac": 0.6538461538461539,
+      "within_10pct_vs_best_fixed_frac": 0.6923076923076923,
+      "within_25pct_frac": 0.75
+    },
+    "seen_kernels_holdout_sizes": {
+      "best_fixed_backend": "simd",
+      "cells": 68,
+      "chosen_counts": {
+        "cores": 30,
+        "gpu": 1,
+        "scalar": 0,
+        "simd": 37
+      },
+      "fixed_choices": {
+        "cores": {
+          "geomean_ns": 281770.62954314443,
+          "total_ns": 191912934.875
+        },
+        "gpu": {
+          "geomean_ns": 998575.9586897424,
+          "total_ns": 327541292.374
+        },
+        "scalar": {
+          "geomean_ns": 40108.08976180659,
+          "total_ns": 1555196315.687
+        },
+        "simd": {
+          "geomean_ns": 21633.87967467012,
+          "total_ns": 542967224.187
+        }
+      },
+      "geomean_ratio_to_cell_oracle": 1.2485700515290363,
+      "max_ratio_to_cell_oracle": 4.775277527752776,
+      "max_ratio_vs_best_fixed": 3.676367571125562,
+      "mean_ratio_to_cell_oracle": 1.3554925152627941,
+      "oracle_winner_counts": {
+        "cores": 10,
+        "gpu": 1,
+        "scalar": 12,
+        "simd": 45
+      },
+      "p95_ratio_to_cell_oracle": 3.0682877629767673,
+      "rule_geomean_vs_best_fixed_geomean": 1.0465445246393297,
+      "rule_total_vs_best_fixed_total": 0.35984212763404205,
+      "total_ratio_to_cell_oracle": 1.2415712303283164,
+      "winner_accuracy": 0.5147058823529411,
+      "within_10pct_frac": 0.6323529411764706,
+      "within_10pct_vs_best_fixed_frac": 0.7352941176470589,
+      "within_25pct_frac": 0.6617647058823529
+    },
+    "train_in_sample": {
+      "best_fixed_backend": "simd",
+      "cells": 102,
+      "chosen_counts": {
+        "cores": 28,
+        "gpu": 1,
+        "scalar": 0,
+        "simd": 73
+      },
+      "fixed_choices": {
+        "cores": {
+          "geomean_ns": 114610.02327261181,
+          "total_ns": 32283631.233
+        },
+        "gpu": {
+          "geomean_ns": 449353.88177057996,
+          "total_ns": 70018102.483
+        },
+        "scalar": {
+          "geomean_ns": 6387.161610482502,
+          "total_ns": 175992888.328
+        },
+        "simd": {
+          "geomean_ns": 3415.9410046842895,
+          "total_ns": 48604854.0
+        }
+      },
+      "geomean_ratio_to_cell_oracle": 1.2299224748791637,
+      "max_ratio_to_cell_oracle": 6.946390804597701,
+      "max_ratio_vs_best_fixed": 6.946390804597701,
+      "mean_ratio_to_cell_oracle": 1.407392828693516,
+      "oracle_winner_counts": {
+        "cores": 4,
+        "gpu": 1,
+        "scalar": 20,
+        "simd": 77
+      },
+      "p95_ratio_to_cell_oracle": 3.793088150481345,
+      "rule_geomean_vs_best_fixed_geomean": 1.1402597930739526,
+      "rule_total_vs_best_fixed_total": 0.5502146966638353,
+      "total_ratio_to_cell_oracle": 1.2187259361758753,
+      "winner_accuracy": 0.5980392156862745,
+      "within_10pct_frac": 0.7156862745098039,
+      "within_10pct_vs_best_fixed_frac": 0.7745098039215687,
+      "within_25pct_frac": 0.7549019607843137
+    }
+  },
+  "fixed_choice_controls_primary_holdout": {
+    "cores": {
+      "geomean_ns": 336648.5590097903,
+      "total_ns": 144832846.874
+    },
+    "gpu": {
+      "geomean_ns": 1051986.8218029311,
+      "total_ns": 235309426.063
+    },
+    "scalar": {
+      "geomean_ns": 42253.951190966574,
+      "total_ns": 856504685.437
+    },
+    "simd": {
+      "geomean_ns": 21908.27819513021,
+      "total_ns": 267253766.624
+    }
+  },
+  "global_best_fixed_backend": "simd",
+  "global_best_fixed_geomean_ns": {
+    "cores": 336648.5590097903,
+    "gpu": 1051986.8218029311,
+    "scalar": 42253.951190966574,
+    "simd": 21908.27819513021
+  },
+  "hosts": [
+    "darwin-arm64"
+  ],
+  "oracle_control": {
+    "geomean_ratio_to_cell_oracle": 1.0,
+    "max_ratio_to_cell_oracle": 1.0,
+    "winner_accuracy": 1.0,
+    "within_10pct_frac": 1.0
+  },
+  "protocol": {
+    "backends": [
+      "scalar",
+      "simd",
+      "cores",
+      "gpu"
+    ],
+    "bootstrap_resamples": 5000,
+    "bootstrap_seed": 235450375,
+    "fallback": {
+      "ideal_trial1_median": "same but selection and trial cost use per-cell medians (optimistic lower bound)",
+      "name": "short trial run at start",
+      "primary_trial1": "one call per eligible backend; pick fastest sample; winner's trial call is the first delivered call; subsequent calls use the winner; trial cost = sum of the 4 trial-call samples"
+    },
+    "host_class": "Apple Silicon macOS ARM64 with Metal GPU (measured host recorded in machine.txt)",
+    "kernels": {
+      "holdout_ids": [
+        1,
+        4,
+        6,
+        8,
+        10,
+        11,
+        15,
+        17,
+        20,
+        22,
+        24,
+        25,
+        28
+      ],
+      "split_note": "stratified over the six kernel categories; fixed before measurement",
+      "total": 30,
+      "train_ids": [
+        0,
+        2,
+        3,
+        5,
+        7,
+        9,
+        12,
+        13,
+        14,
+        16,
+        18,
+        19,
+        21,
+        23,
+        26,
+        27,
+        29
+      ]
+    },
+    "measurement": {
+      "correctness": "every backend bitwise equal to scalar reference on every 30x10 cell before timing; separate verify pass and independent Python oracle at n=64",
+      "cpu_boundary": "one call into prepared arrays; cores uses persistent 10-thread pool (main + 9 workers) with the SIMD-compiled kernel per chunk",
+      "gpu_boundary": "memcpy host arrays into shared Metal buffers, command buffer encode/commit/wait, memcpy output back",
+      "order": "paired randomized backend order per cell and trial from fixed seed",
+      "replicate_rule": "reps = clamp(1024/n, 1, 64), timing divided by reps; elapsed wall clock CLOCK_MONOTONIC_RAW",
+      "trials": 31,
+      "warmup": 3
+    },
+    "metrics": {
+      "a11_bursts": {
+        "burst_long": 1000,
+        "bursts_short": [
+          1,
+          8,
+          38
+        ],
+        "cold": "auto includes setup once (chosen backend for rule; all eligible backends for trial fallback) and calibration/trial calls",
+        "long_comparator": "best legal fixed backend per cell: cold min_b(setup_b + B*t_b), warm min_b(B*t_b)",
+        "short_comparator": "prepared scalar: B * median_scalar_ns (no setup)",
+        "upper_bound": "bootstrap 95% upper bound of aggregate ratio over holdout cells, 5000 resamples, fixed seed; also report worst cell and p95 cell ratio",
+        "warm": "setup excluded; rule has no calibration; trial fallback keeps trial-call cost"
+      },
+      "acceptance_reference": "G08 raised bar: within 10% of best in 95% of cases and never >1.5x worse",
+      "best_fixed_choice": "single backend with lowest geometric mean median time over the holdout cells; also report fixed total and per-cell ratio",
+      "oracle": "median-fastest backend per cell"
+    },
+    "order": "E08",
+    "preregistered": true,
+    "primary_holdout_cells": "holdout kernels x holdout sizes (13 x 4 = 52 cells)",
+    "question": "Can a simple rule choose between scalar, SIMD, all cores and the GPU?",
+    "rule": {
+      "calibration_calls": 0,
+      "features": [
+        "1",
+        "n/1e6",
+        "n*ops/1e8",
+        "n*loads/1e8",
+        "n*strided/1e8",
+        "n*log2(n)/1e8"
+      ],
+      "fit": "per-backend nonnegative least squares on training cells (train kernels x train sizes = 17 x 6 = 102 cells) using median call time in ns",
+      "name": "nonnegative linear cost model",
+      "select": "argmin predicted ns; tie order scalar, simd, cores, gpu"
+    },
+    "secondary_holdout_cells": [
+      "holdout kernels at train sizes (13 x 6 = 78)",
+      "train kernels at holdout sizes (17 x 4 = 68)",
+      "holdout kernels at all sizes (13 x 10 = 130)"
+    ],
+    "sizes": [
+      16,
+      64,
+      256,
+      1024,
+      4096,
+      16384,
+      65536,
+      262144,
+      1048576,
+      8388608
+    ],
+    "sizes_holdout_indices": [
+      1,
+      4,
+      7,
+      9
+    ],
+    "sizes_train_indices": [
+      0,
+      2,
+      3,
+      5,
+      6,
+      8
+    ]
+  },
+  "raw_rows": 37200,
+  "rule_feature_names": [
+    "1",
+    "n/1e6",
+    "n*ops/1e8",
+    "n*loads/1e8",
+    "n*strided/1e8",
+    "n*log2(n)/1e8"
+  ],
+  "rule_weights": {
+    "cores": [
+      54003.5592680074,
+      0.0,
+      13338519.241376633,
+      2878390.02965369,
+      31138423.810478397,
+      0.0
+    ],
+    "gpu": [
+      326428.26801202656,
+      745559.4873848897,
+      11675453.423738955,
+      0.0,
+      36367489.74748174,
+      0.0
+    ],
+    "scalar": [
+      0.0,
+      0.0,
+      163470154.3899774,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "simd": [
+      0.0,
+      0.0,
+      36870300.75996922,
+      0.0,
+      8608932.522817824,
+      0.0
+    ]
+  },
+  "setup": {
+    "metal_buffer_alloc_by_size_ns": [
+      31500,
+      46750,
+      17917,
+      16875,
+      85166,
+      47042,
+      45084,
+      43750,
+      43375,
+      46500
+    ],
+    "metal_buffers_ns": 168167,
+    "metal_device_ns": 171019333,
+    "metal_library_ns": 891292,
+    "metal_pipelines_ns": [
+      8789292,
+      10069583,
+      185916,
+      73000,
+      87458,
+      73917,
+      68541,
+      61834,
+      64916,
+      66584,
+      69292,
+      55167,
+      53875,
+      53125,
+      63083,
+      54166,
+      59958,
+      58500,
+      58833,
+      53000,
+      64083,
+      59625,
+      59333,
+      53792,
+      53250,
+      52417,
+      61500,
+      65542,
+      61375,
+      135334
+    ],
+    "metal_queue_ns": 2559667,
+    "pool_spawn_ns": 69250,
+    "pool_threads": 10,
+    "sizes": "see kernels.h"
+  },
+  "trials": 31
+}

@@ -17,7 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use slime_check::PointerWidth;
 use slime_cranelift::{JitOptions, LiveSession};
-use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+use slime_diagnostics::SourceMap;
+use slime_llvm::{compile_native, compile_wasm, emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
 use slime_lower::{compile_to_mir_for_target, verify_mir, BuildProfile};
 use slime_vm::Vm;
 
@@ -289,8 +290,24 @@ fn print_is_rejected_in_no_alloc_and_gpu_and_for_structs() {
 
 #[test]
 fn unused_print_emits_zero_helpers_or_imports() {
-    let src = "@export pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
-    let mir = compile_checked(src, PointerWidth::W32);
+    let trap_free = compile_checked("@export pub fn id(a: i32) -> i32 { a }\n", PointerWidth::W32);
+    for target in [Target::Native, Target::Wasm32] {
+        let opts = CodegenOptions {
+            target,
+            opt_level: OptLevel::O3,
+            wasm_exports: vec!["id".to_owned()],
+            ..CodegenOptions::default()
+        };
+        let emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
+        for forbidden in ["__slime_print", ".slime.p.", "@write(", "__slime_trap_report"] {
+            assert!(
+                !emitted.llvm_ir.contains(forbidden),
+                "unexpected `{forbidden}` in trap-free {target:?}"
+            );
+        }
+    }
+
+    let add = compile_checked("@export pub fn add(a: i32, b: i32) -> i32 { a + b }\n", PointerWidth::W32);
     for target in [Target::Native, Target::Wasm32] {
         let opts = CodegenOptions {
             target,
@@ -298,8 +315,115 @@ fn unused_print_emits_zero_helpers_or_imports() {
             wasm_exports: vec!["add".to_owned()],
             ..CodegenOptions::default()
         };
-        let emitted = emit_module(&mir, &opts).expect("emit");
+        let emitted = emit_module(&add, &opts).expect("emit checked add");
         assert!(!emitted.llvm_ir.contains("__slime_print"), "unexpected print helper in {target:?}");
-        assert!(!emitted.llvm_ir.contains("@write("), "unexpected @write decl in {target:?}");
+        assert!(!emitted.llvm_ir.contains(".slime.p."), "unexpected print payload in {target:?}");
+        if target == Target::Native {
+            // Checked overflow is reported by the trap helper writing to stderr, not by print.
+            assert!(emitted.llvm_ir.contains("@__slime_trap_report"));
+            assert!(emitted.llvm_ir.contains("@write("));
+        } else {
+            assert!(!emitted.llvm_ir.contains("@write("));
+        }
     }
+}
+
+#[test]
+fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        ..CodegenOptions::default()
+    };
+    let dir = unique_tmp("trap_reporting");
+
+    let trap_free = compile_checked("@export pub fn id(a: i32) -> i32 { a }\n", PointerWidth::W64);
+    let free_emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
+    for forbidden in ["__slime_print", "@write(", "__slime_trap_report", ".slime.trap.", ".slime.p."] {
+        assert!(
+            !free_emitted.llvm_ir.contains(forbidden),
+            "trap-free IR contains `{forbidden}`"
+        );
+    }
+    let free_bin = dir.join("id_bin");
+    compile_native(
+        &free_emitted.llvm_ir,
+        &free_bin,
+        &opts,
+        Some("extern int id(int a); int main(void) { return id(7) == 7 ? 0 : 1; }"),
+    )
+    .expect("compile trap-free binary");
+    let run = Command::new(&free_bin).output().expect("run trap-free binary");
+    assert!(run.status.success(), "trap-free binary failed: {:?}", run);
+    let nm = Command::new("nm").arg(&free_bin).output().expect("nm trap-free binary");
+    assert!(nm.status.success(), "nm trap-free binary failed");
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    for forbidden in ["__slime_print", "__slime_trap_report", "write"] {
+        assert!(
+            !syms.contains(forbidden),
+            "trap-free binary contains `{forbidden}`:\n{syms}"
+        );
+    }
+
+    let add_src = "@export pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
+    let add = compile_checked(add_src, PointerWidth::W32);
+    let mut sources = SourceMap::new();
+    sources.add_file("print_test", add_src);
+    let emitted = emit_module_with_sources(&add, &opts, Some(&sources)).expect("emit checked add");
+    assert!(!emitted.llvm_ir.contains("__slime_print"), "unexpected print helper");
+    assert!(!emitted.llvm_ir.contains(".slime.p."), "unexpected print payload");
+    assert!(emitted.llvm_ir.contains("define internal void @__slime_trap_report"));
+    assert!(emitted.llvm_ir.contains("call void @__slime_trap_report"));
+    assert!(emitted.llvm_ir.contains("@.slime.trap.0"));
+    assert!(emitted.llvm_ir.contains("declare i64 @write(i32, ptr, i64)"));
+    assert_eq!(
+        emitted.llvm_ir.matches("call i64 @write(").count(),
+        1,
+        "write must be used only by trap reporting"
+    );
+    assert!(!emitted.llvm_ir.contains("@write(i32 1"), "trap report must write to stderr");
+
+    let add_bin = dir.join("add_bin");
+    let harness = r#"
+#include <string.h>
+extern int add(int a, int b);
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "overflow") == 0) {
+        return add(2147483647, 1);
+    }
+    return add(20, 22) == 42 ? 0 : 3;
+}
+"#;
+    compile_native(&emitted.llvm_ir, &add_bin, &opts, Some(harness)).expect("compile checked add");
+    let normal = Command::new(&add_bin).output().expect("run normal add");
+    assert!(normal.status.success(), "normal add failed: {:?}", normal);
+    assert!(normal.stderr.is_empty(), "normal add wrote stderr: {}", String::from_utf8_lossy(&normal.stderr));
+
+    let overflow = Command::new(&add_bin).arg("overflow").output().expect("run overflowing add");
+    assert_eq!(
+        overflow.status.code(),
+        Some(101),
+        "overflow exit status: {:?}",
+        overflow.status
+    );
+    let stderr = String::from_utf8_lossy(&overflow.stderr);
+    assert!(
+        stderr.contains("trap IntegerOverflow (1):") && stderr.contains(":1:"),
+        "missing readable trap location: {stderr}"
+    );
+    assert!(overflow.stdout.is_empty(), "trap wrote stdout: {:?}", overflow.stdout);
+
+    let nm = Command::new("nm").arg(&add_bin).output().expect("nm checked add");
+    assert!(nm.status.success(), "nm checked add failed");
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    assert!(syms.contains("__slime_trap_report"), "missing trap reporter symbol:\n{syms}");
+    assert!(!syms.contains("__slime_print"), "unexpected print helper symbol:\n{syms}");
+
+    let free_size = fs::metadata(&free_bin).expect("stat trap-free binary").len();
+    let add_size = fs::metadata(&add_bin).expect("stat trap add binary").len();
+    assert!(
+        add_size <= free_size + 4096,
+        "trap reporting grew binary from {free_size} to {add_size} bytes"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

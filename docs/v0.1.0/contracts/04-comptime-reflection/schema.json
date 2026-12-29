@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/04-comptime-reflection/schema.json",
+  "title": "slime.reflect v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.reflect"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "field": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "ty", "offset", "visibility"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "ty": {"type": "string", "minLength": 1},
+        "offset": {"type": "integer", "minimum": 0},
+        "visibility": {"enum": ["pub", "private"]}
+      }
+    },
+    "variant": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "tag", "payload"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "tag": {"type": "integer", "minimum": 0},
+        "payload": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "type_desc": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "name", "fields"],
+          "properties": {
+            "kind": {"const": "struct"},
+            "name": {"type": "string", "minLength": 1},
+            "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "name", "variants"],
+          "properties": {
+            "kind": {"const": "enum"},
+            "name": {"type": "string", "minLength": 1},
+            "variants": {"type": "array", "items": {"$ref": "#/$defs/variant"}}
+          }
+        }
+      ]
+    },
+    "request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "query", "fuel_limit"],
+      "properties": {
+        "type": {"type": "string", "minLength": 1},
+        "query": {"enum": ["fields", "variants"]},
+        "fuel_limit": {"type": "integer", "minimum": 0}
+      }
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["package", "types", "request"],
+      "properties": {
+        "package": {"type": "string", "minLength": 1},
+        "types": {"type": "array", "items": {"$ref": "#/$defs/type_desc"}},
+        "request": {"$ref": "#/$defs/request"}
+      }
+    },
+    "result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query",
+            "kind",
+            "count",
+            "fuel_used",
+            "limit",
+            "items"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "query": {
+              "const": "fields"
+            },
+            "kind": {
+              "const": "struct"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fuel_used": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/field"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query",
+            "kind",
+            "count",
+            "fuel_used",
+            "limit",
+            "items"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "query": {
+              "const": "variants"
+            },
+            "kind": {
+              "const": "enum"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fuel_used": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/variant"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

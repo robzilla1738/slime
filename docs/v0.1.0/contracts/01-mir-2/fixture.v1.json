@@ -1,0 +1,1 @@
+{"contract":"slime.mir","encoding":"json","payload":{"functions":[{"blocks":[{"id":0,"return_local":0,"stmts":[{"const":42,"dst":0}]}],"id":0,"locals":[{"id":0,"name":"r","ty":"i32"}],"name":"answer","ret":"i32"}],"module":"demo"},"version":1}

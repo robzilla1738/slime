@@ -1,0 +1,69 @@
+{
+  "commit": null,
+  "files": {
+    "ast.rs": {
+      "bytes": 37439,
+      "lines": 1346,
+      "output": "ast.slime",
+      "unsupported": []
+    },
+    "fmt_spec.rs": {
+      "bytes": 7424,
+      "lines": 223,
+      "output": "fmt_spec.slime",
+      "unsupported": []
+    },
+    "format.rs": {
+      "bytes": 59167,
+      "lines": 1675,
+      "output": "format.slime",
+      "unsupported": [
+        "std::fmt",
+        "write!",
+        "writeln!"
+      ]
+    },
+    "incremental.rs": {
+      "bytes": 12654,
+      "lines": 373,
+      "output": "incremental.slime",
+      "unsupported": []
+    },
+    "incremental/relocate.rs": {
+      "bytes": 8317,
+      "lines": 231,
+      "output": "incremental_relocate.slime",
+      "unsupported": []
+    },
+    "lexer.rs": {
+      "bytes": 28995,
+      "lines": 880,
+      "output": "lexer.slime",
+      "unsupported": [
+        "format!"
+      ]
+    },
+    "lib.rs": {
+      "bytes": 1852,
+      "lines": 69,
+      "output": "lib.slime",
+      "unsupported": [
+        "std::fmt"
+      ]
+    },
+    "parser.rs": {
+      "bytes": 169205,
+      "lines": 4573,
+      "output": "parser.slime",
+      "unsupported": [
+        "format!"
+      ]
+    },
+    "token.rs": {
+      "bytes": 12571,
+      "lines": 480,
+      "output": "token.slime",
+      "unsupported": []
+    }
+  }
+}

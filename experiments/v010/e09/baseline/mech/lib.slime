@@ -1,0 +1,68 @@
+//! Lexical analysis, AST, recursive-descent/Pratt parsing, and canonical formatting for Slime.
+//!
+//! Aligns with `docs/spec/01-grammar-and-types.md` (v0.1). All public entry points are
+//! panic-free on arbitrary or malformed UTF-8 input and emit rich [`slime_diagnostics::Diagnostic`]
+//! records.
+
+
+
+
+pub mod ast
+mod fmt_spec
+mod format
+mod incremental
+mod lexer
+mod parser
+pub mod token
+
+pub use fmt_spec.{FormatAlign, FormatRadix, FormatSpec}
+
+/// Language edition controlling backward-compatible syntax and diagnostic rules.
+@copy @derive(Clone, PartialEq) 
+pub enum Edition {
+    /// Slime 0.4 rules (default for existing manifests without `edition`).
+    
+    V04,
+    /// Slime 0.5 rules (string interpolation enabled; no legacy `W0101` warning).
+    V05,
+}
+
+impl Edition {
+    /// Canonical manifest and CLI spelling (`"0.4"` or `"0.5"`).
+    pub  fn as_str(self) ->  str {
+        match self {
+            Edition.V04 => "0.4",
+            Edition.V05 => "0.5",
+        }
+    }
+
+    /// Parses a canonical edition string (`"0.4"` or `"0.5"`).
+    pub fn parse(raw: str) -> Result<Edition, String> {
+        match raw {
+            "0.4" => Ok(Edition.V04),
+            "0.5" => Ok(Edition.V05),
+            other => Err("unsupported edition `{other}` (expected `0.4` or `0.5`)"),
+        }
+    }
+}
+
+impl fmt.Display for Edition {
+    fn fmt(self, f: mut fmt.Formatter) -> fmt.Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Edition {
+    type Err = String;
+
+    fn from_str(s: str) -> Result<Edition, Edition.Err> {
+        Edition.parse(s)
+    }
+}
+
+pub use format.{format_module, format_source, format_source_with_edition}
+pub use incremental.{
+    reparse_module, reparse_module_range, reparse_module_recovering, ReparseEdit,
+}
+pub use lexer.{lex, LexResult}
+pub use parser.{parse, parse_with_edition, ParseResult}

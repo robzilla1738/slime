@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use slime_syntax::Edition;
+
 /// Architectural layer of a bundled standard library module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StdLayer {
@@ -40,6 +42,9 @@ pub struct StdModule {
     pub path: &'static str,
     /// Architectural layer used to verify dependency isolation.
     pub layer: StdLayer,
+    /// Language edition carried by this module's own source. This is defined by
+    /// the library module, never by an importing package or build option.
+    pub edition: slime_syntax::Edition,
     /// Complete `.slime` source text.
     pub source: &'static str,
 }
@@ -113,186 +118,217 @@ pub const ALL_MODULES: &[StdModule] = &[
         name: "math",
         path: "std/math.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: MATH_SLIME,
     },
     StdModule {
         name: "color",
         path: "std/color.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: COLOR_SLIME,
     },
     StdModule {
         name: "ui",
         path: "std/ui.slime",
         layer: StdLayer::Domain,
+        edition: Edition::V04,
         source: UI_SLIME,
     },
     StdModule {
         name: "audio",
         path: "std/audio.slime",
         layer: StdLayer::Domain,
+        edition: Edition::V04,
         source: AUDIO_SLIME,
     },
     StdModule {
         name: "physics2d",
         path: "std/physics2d.slime",
         layer: StdLayer::Domain,
+        edition: Edition::V04,
         source: PHYSICS2D_SLIME,
     },
     StdModule {
         name: "utf8",
         path: "std/utf8.slime",
         layer: StdLayer::TextData,
+        edition: Edition::V04,
         source: UTF8_SLIME,
     },
     StdModule {
         name: "io",
         path: "std/io.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: IO_SLIME,
     },
     StdModule {
         name: "json",
         path: "std/json.slime",
         layer: StdLayer::TextData,
+        edition: Edition::V04,
         source: JSON_SLIME,
     },
     StdModule {
         name: "csv",
         path: "std/csv.slime",
         layer: StdLayer::TextData,
+        edition: Edition::V04,
         source: CSV_SLIME,
     },
     StdModule {
         name: "collections",
         path: "std/collections.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: COLLECTIONS_SLIME,
     },
     StdModule {
         name: "verify",
         path: "std/verify.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: VERIFY_SLIME,
     },
     StdModule {
         name: "sim",
         path: "std/sim.slime",
         layer: StdLayer::Simulation,
+        edition: Edition::V05,
         source: SIM_SLIME,
     },
     StdModule {
         name: "http",
         path: "std/http.slime",
         layer: StdLayer::Network,
+        edition: Edition::V05,
         source: HTTP_SLIME,
     },
     StdModule {
         name: "ws",
         path: "std/ws.slime",
         layer: StdLayer::Network,
+        edition: Edition::V05,
         source: WS_SLIME,
     },
     StdModule {
         name: "rpc",
         path: "std/rpc.slime",
         layer: StdLayer::Network,
+        edition: Edition::V05,
         source: RPC_SLIME,
     },
     StdModule {
         name: "store",
         path: "std/store.slime",
         layer: StdLayer::Storage,
+        edition: Edition::V05,
         source: STORE_SLIME,
     },
     StdModule {
         name: "sql",
         path: "std/sql.slime",
         layer: StdLayer::Storage,
+        edition: Edition::V05,
         source: SQL_SLIME,
     },
     StdModule {
         name: "render",
         path: "std/render.slime",
         layer: StdLayer::App,
+        edition: Edition::V05,
         source: RENDER_SLIME,
     },
     StdModule {
         name: "assets",
         path: "std/assets.slime",
         layer: StdLayer::App,
+        edition: Edition::V05,
         source: ASSETS_SLIME,
     },
     StdModule {
         name: "wire",
         path: "std/wire.slime",
         layer: StdLayer::TextData,
+        edition: Edition::V04,
         source: WIRE_SLIME,
     },
     StdModule {
         name: "cli",
         path: "std/cli.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: CLI_SLIME,
     },
     StdModule {
         name: "serde",
         path: "std/serde.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: SERDE_SLIME,
     },
     StdModule {
         name: "option",
         path: "std/option.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: OPTION_SLIME,
     },
     StdModule {
         name: "result",
         path: "std/result.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: RESULT_SLIME,
     },
     StdModule {
         name: "vec",
         path: "std/vec.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: VEC_SLIME,
     },
     StdModule {
         name: "str",
         path: "std/str.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: STR_SLIME,
     },
     StdModule {
         name: "iter",
         path: "std/iter.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: ITER_SLIME,
     },
     StdModule {
         name: "map",
         path: "std/map.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: MAP_SLIME,
     },
     StdModule {
         name: "set",
         path: "std/set.slime",
         layer: StdLayer::Collections,
+        edition: Edition::V04,
         source: SET_SLIME,
     },
     StdModule {
         name: "rand",
         path: "std/rand.slime",
         layer: StdLayer::Freestanding,
+        edition: Edition::V04,
         source: RAND_SLIME,
     },
     StdModule {
         name: "a11y",
         path: "std/a11y.slime",
         layer: StdLayer::Domain,
+        edition: Edition::V04,
         source: A11Y_SLIME,
     },
 ];

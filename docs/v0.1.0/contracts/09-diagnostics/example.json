@@ -1,0 +1,75 @@
+{
+  "input": {
+    "files": [
+      {
+        "path": "src/main.slime",
+        "text": "fn main() {\n    let listed = make_list()\n    drop(listed)\n}\n"
+      }
+    ],
+    "findings": [
+      {
+        "code": "E0404",
+        "severity": "error",
+        "message": "cannot move `listed` while borrowed",
+        "file": "src/main.slime",
+        "primary": {"needle": "listed", "label": "move occurs here"},
+        "secondary": [
+          {"needle": "make_list()", "label": "loan created here"}
+        ],
+        "suggestion": {
+          "needle": "listed",
+          "replacement": "copy(listed)",
+          "applicability": "maybe-incorrect",
+          "message": "copy the view before moving"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "valid": true,
+    "count": 1,
+    "codes": ["E0404"],
+    "errors": 1,
+    "warnings": 0,
+    "human": "src/main.slime:2:9: error[E0404]: cannot move `listed` while borrowed\n    let listed = make_list()\n        ^^^^^^ move occurs here\n  src/main.slime:2:18: loan created here\n  help: copy the view before moving (maybe-incorrect): replace \"listed\" with \"copy(listed)\""
+  },
+  "negative_wire": [
+    {
+      "name": "span_out_of_bounds",
+      "patch": [{"path": ["payload", "diagnostics", 0, "labels", 0, "span", "end"], "value": 9999}],
+      "expect_error": "E_DIAG_SPAN"
+    },
+    {
+      "name": "bad_code",
+      "patch": [{"path": ["payload", "diagnostics", 0, "code"], "value": "BAD"}],
+      "expect_error": "E_DIAG_CODE"
+    },
+    {
+      "name": "unknown_file",
+      "patch": [{"path": ["payload", "diagnostics", 0, "file"], "value": "missing.slime"}],
+      "expect_error": "E_DIAG_FILE"
+    },
+    {
+      "name": "primary_label_not_first",
+      "patch": [{"path": ["payload", "diagnostics", 0, "labels", 1, "style"], "value": "primary"}],
+      "expect_error": "E_DIAG_NONCANONICAL"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "missing_needle",
+      "patch": [{"path": ["findings", 0, "primary", "needle"], "value": "missing"}],
+      "expect_error": "E_DIAG_NEEDLE"
+    },
+    {
+      "name": "bad_code",
+      "patch": [{"path": ["findings", 0, "code"], "value": "BAD"}],
+      "expect_error": "E_DIAG_CODE"
+    },
+    {
+      "name": "bad_applicability",
+      "patch": [{"path": ["findings", 0, "suggestion", "applicability"], "value": "always"}],
+      "expect_error": "E_DIAG_APPLICABILITY"
+    }
+  ]
+}

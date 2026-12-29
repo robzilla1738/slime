@@ -1,0 +1,3 @@
+test "failing control" {
+    assert 1i32 == 2i32
+}

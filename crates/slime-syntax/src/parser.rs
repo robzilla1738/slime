@@ -418,10 +418,15 @@ impl<'a> Parser<'a> {
         let bytes = self.source.as_bytes();
         let pos = (offset as usize).min(bytes.len());
         let line_start = bytes[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        bytes[line_start..]
-            .iter()
-            .take_while(|&&b| b == b' ' || b == b'\t')
-            .count()
+        let mut indent = 0usize;
+        for &byte in &bytes[line_start..pos] {
+            match byte {
+                b' ' => indent += 1,
+                b'\t' => indent = (indent / 4 + 1) * 4,
+                _ => break,
+            }
+        }
+        indent
     }
 
     #[inline]
@@ -431,6 +436,35 @@ impl<'a> Parser<'a> {
         }
         matches!(self.cur_kind(), TokenKind::Minus | TokenKind::PipePipe)
             && self.line_indent(self.cur_span().start) > self.line_indent(lhs_start)
+    }
+
+    /// A newline-leading binary operator may continue a value expression, but
+    /// never an expression whose value is control flow (`return`, `break`,
+    /// `continue`, `assert`) or a parser error. Otherwise `return` followed by
+    /// an indented `-x` would silently become `return - x`.
+    fn continues_binary_across_newline(&self, lhs: &Expr) -> bool {
+        if matches!(
+            lhs.kind,
+            ExprKind::Return { .. }
+                | ExprKind::Break { .. }
+                | ExprKind::Continue
+                | ExprKind::Assert { .. }
+                | ExprKind::Error
+        ) {
+            return false;
+        }
+        self.is_leading_binary_continuation(lhs.span.start)
+    }
+
+    fn stmt_diverges(stmt: &Stmt) -> bool {
+        matches!(
+            &stmt.kind,
+            StmtKind::Expr { expr, .. }
+                if matches!(
+                    expr.kind,
+                    ExprKind::Return { .. } | ExprKind::Break { .. } | ExprKind::Continue
+                )
+        )
     }
 
     #[inline]
@@ -2107,6 +2141,9 @@ impl<'a> Parser<'a> {
                     });
                 }
                 _ => {
+                    let line_minus_span = (self.cur_has_newline()
+                        && self.check(&TokenKind::Minus))
+                        .then(|| self.cur_span());
                     let expr = self.parse_expr(true);
                     if let Some(op) = self.eat_assign_op() {
                         let value = self.parse_expr(true);
@@ -2131,8 +2168,57 @@ impl<'a> Parser<'a> {
                             span,
                         });
                     } else if self.check(&TokenKind::RBrace) {
+                        if let Some(span) = line_minus_span {
+                            if let Some(prev) = stmts.last() {
+                                if Self::stmt_diverges(prev) {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "unreachable line-leading `-` expression after `return`, `break`, or `continue`",
+                                        )
+                                        .with_code("E0101")
+                                        .with_primary(span, "this expression can never run")
+                                        .with_help(
+                                            "move `-` to the end of the previous line to continue the earlier expression, or remove the unreachable expression",
+                                        ),
+                                    );
+                                } else if let StmtKind::Expr { expr: previous, has_semi: false } = &prev.kind {
+                                    if !matches!(
+                                        previous.kind,
+                                        ExprKind::If { .. }
+                                            | ExprKind::Match { .. }
+                                            | ExprKind::While { .. }
+                                            | ExprKind::For { .. }
+                                            | ExprKind::Loop { .. }
+                                            | ExprKind::Block(_)
+                                    ) {
+                                        self.diagnostics.push(
+                                            Diagnostic::error(
+                                                "line-leading `-` after an expression statement is ambiguous; the earlier expression's value is discarded",
+                                            )
+                                            .with_code("E0101")
+                                            .with_primary(span, "value is discarded as a separate statement")
+                                            .with_help(
+                                                "move `-` to the end of the previous line to continue a subtraction, or bind the result with `let`",
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         tail = Some(Box::new(expr));
                     } else {
+                        if let Some(span) = line_minus_span {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "line-leading `-` starts a new expression whose value is discarded",
+                                )
+                                .with_code("E0101")
+                                .with_primary(span, "value is discarded as a separate statement")
+                                .with_help(
+                                    "move `-` to the end of the previous line to continue a subtraction, or bind the result with `let`",
+                                ),
+                            );
+                        }
                         if !self.at_stmt_terminator() && self.pos != before {
                             self.error_expected("`;` or newline after statement");
                             self.synchronize_stmt();
@@ -2283,7 +2369,7 @@ impl<'a> Parser<'a> {
                 && self.cur_has_newline()
                 && self.last_ended_stmt
                 && !self.is_dot_continuation()
-                && !self.is_leading_binary_continuation(lhs.span.start)
+                && !self.continues_binary_across_newline(&lhs)
             {
                 break;
             }
@@ -3252,7 +3338,8 @@ impl<'a> Parser<'a> {
                 && self.cur_has_newline()
                 && self.last_ended_stmt
                 && (self.looks_like_match_arm_pattern_on_new_line()
-                    || !self.is_dot_continuation())
+                    || (!self.is_dot_continuation()
+                        && !self.continues_binary_across_newline(&lhs)))
             {
                 break;
             }

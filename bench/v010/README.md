@@ -146,15 +146,78 @@ an established connection stuck waiting for a greeting at five seconds.
 
 A [further alternating run](paired-timeout-macos-arm64.json) after these samples completed four 4,095-reader
 trials. The fourth trial used the 0.0.9 baseline and its post-close
-connection took 4,770 ms. The next trial used 0.0.10 and timed out at
-5,000 ms in the same TCP connect call. That socket was still in SYN_SENT,
-the server process was alive, and the source port had not been reused within
-the run. All 4,095 original readers had received their echoes and EOF before
-the failure. Twelve consecutive Python-only controls at 4,095 readers
-completed without a timeout. This narrows the failure to the post-join
-connection under accumulated load, but does not establish whether the
-remaining cause is in shared Slime network code or the host TCP stack.
-Release qualification must reproduce, explain and close this failure.
+connection took 4,770 ms. The next trial timed out at 5,000 ms in the same
+TCP connect call. The raw trace called it `next_candidate_failure`, but the
+alternating schedule puts the baseline first in pair 3 (trial 5), and its six
+server threads and 70,768 KiB retained RSS match the baseline records (6
+threads, 70,800–70,816 KiB) rather than the candidate records (20 threads,
+6,096–6,128 KiB). The raw trace did not store a binary hash; the correction
+rests on the schedule and worker/memory evidence and keeps the original key
+unchanged. That socket was still in SYN_SENT, the server process was alive,
+and the source port had not been reused within the run. All 4,095 original
+readers had received their echoes and EOF before the failure. Twelve
+consecutive Python-only controls at 4,095 readers completed without a
+timeout. This narrows the failure to the post-join connection under
+accumulated load, but does not establish whether the remaining cause is in
+shared Slime network code or the host TCP stack. Release qualification must
+reproduce, explain and close this failure.
+
+## R16 follow-up on the Mac timeout
+
+The fifth trial in [paired-timeout-macos-arm64.json](paired-timeout-macos-arm64.json)
+was baseline, not candidate: reversing the order after each pair puts baseline
+first in pair 3 (trial 5), and the failure has 6 threads and 70,768 KiB
+retained, matching baseline (6 threads, 70,800–70,816 KiB), not candidate (20
+threads, 6,096–6,128 KiB). The raw key is unchanged and now carries an
+`attribution_correction` block. The earlier candidate fourth-pair failure in
+[macos-arm64.json](macos-arm64.json) is preserved unchanged; its raw record has
+no binary hash, socket state or queue depth.
+
+The driver now records binary SHA-256/bytes, per-probe server listener queue
+depth/incomplete depth/limit from `proc_pidfdinfo` (unprivileged macOS
+`net.inet.tcp.pcblist` returned only the caller's own sockets), server endpoint
+state counts, client `TCP_CONNECTION_INFO`, server threads and RSS, host load
+average, phase and a 0.25 s handshake trace during a slow connect. It also
+counts verified echoes, EOFs, fresh connections, joins and server exit status.
+A failed probe prints one JSON failure line and exits nonzero; the evidence
+proves all required failure fields in
+[docs/v0.1.0/evidence/orders/R16/README.md](../../docs/v0.1.0/evidence/orders/R16/README.md).
+
+On a MacBookPro18,1 (Apple M1 Pro, 10 logical CPUs, macOS 27.3 build 26C60,
+Clang 23.1.8, Rust 1.99.1, Python 3.14.6; host load average 110–145 during the
+runs), the required matrix used baseline `4df2efce` (server SHA-256
+`957f173c61bfe9bfc5475d922baa7af1c2e3ee2a8326514fea01a4ec1e4c1204`,
+6 threads) and candidate `74bc0681` (server SHA-256
+`5285c09d167ca2110900a3135212c91bffcf6020676a2864d601b785b33bd501`,
+12 threads):
+
+- Five baseline-only runs at 4,095 readers and five at 256 readers: all
+  succeeded. At 4,095 every run verified 4,098 echoes, 4,098 EOFs, 4,098 fresh
+  connections, one join and exit 0; median `park_ms` 1,573.734, `drain_ms`
+  367.172 and post-close connect 0.154–6.204 ms (median 0.426).
+- Four-pair alternating comparisons (8 runs each) at 256 and 4,095 readers,
+  back-to-back and spaced 30 s: all 32 runs succeeded with the same complete
+  echo/EOF/connection/join counts. At 4,095 the post-close connect maxima were
+  0.400 ms baseline and 14.142 ms candidate back-to-back, and 0.504 ms baseline
+  and 1.579 ms candidate spaced. Listener queue depth was 0 against a
+  kernel-clamped limit of 128 in every probe. Worker/memory evidence separated
+  the builds in every run: baseline 6 threads / 70,592–70,640 KiB retained,
+  candidate 12 threads / 5,680–5,696 KiB retained.
+- Independent Python-only controls (`loopback_control.py`) at 256 and 4,095
+  readers back-to-back and spaced 30 s (4 runs each): all 4,098 connections
+  and EOFs verified; post-close connect maxima 2.294, 2.553, 2.192 and
+  4.966 ms in the 256 back-to-back, 256 spaced, 4,095 back-to-back and 4,095
+  spaced strata. Neither build nor the control reproduced the 5,000 ms timeout
+  on this host.
+
+A controlled full listen queue reproduces the same `SYN_SENT` connect timeout
+without Slime: macOS clamps `listen(1024)` to a limit of 128
+(`kern.ipc.somaxconn=128`); 128 connects complete and the next stay `SYN_SENT`
+until timeout. In `queue-full-probe-control.py` the byte-identical driver
+records a 5,002 ms connect timeout with `SYN_SENT`, queue depth 128/128, live
+server, binary hash, worker count and 15 handshake-trace samples. The 5,000 ms
+Slime failure remains unreproduced on this Mac model/OS build; the raw traces
+and exact limitations are in the R16 evidence.
 
 ## Four workers on both builds
 

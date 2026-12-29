@@ -3,11 +3,19 @@ name: Linux candidate qualification
 # Keep this slower campaign separate from the PR correctness jobs.
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact commit SHA to qualify (must be the checked-out ref)
+        required: true
+        type: string
   push:
     branches: ['codex/v*', 'release/**']
 
 permissions:
   contents: read
+
+env:
+  TESTED_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate || github.sha }}
 
 jobs:
   qualify:
@@ -29,6 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -40,6 +49,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify the pinned candidate
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Install LLVM 23, GTK3, X11, Xvfb, SQLite, and SPIR-V tools
         run: |
           sudo apt-get update
@@ -65,7 +76,7 @@ jobs:
           python3 -m pip install psutil==7.2.2
           cargo build --release --locked -p slime-cli
           test -z "$(git status --porcelain)"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$TESTED_COMMIT"
           sha256sum target/release/slime | tee target/compiler.sha256
       - name: Measure Dispatch with SQLite included
         run: |
@@ -124,7 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --check target/compiler.sha256
-          bash bench/v008/qualify.sh full
+          node tools/ci_result.mjs run --job qualify --label full-qualification -- bash bench/v008/qualify.sh full
           export SLIME_BIN="$PWD/target/release/slime"
           python3 -B bench/v008/verify/receipt.py verify full "$SLIME_BIN" target/qualification-full.*
       - name: Upload control shard handoff (binaries, pilot delays, CPU identity)
@@ -160,6 +171,19 @@ jobs:
             target/linux-recording/shop-default/main
             target/qualification-full.*/start.json
             target/qualification-full.*/receipt.json
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job qualify --name "Linux candidate qualification" --out target/ci-results/qualify.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-qualify
+          path: target/ci-results/qualify.json
+          if-no-files-found: error
+          retention-days: 14
 
   controls:
     name: Control shard ${{ matrix.shard }}/8
@@ -173,10 +197,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify the pinned candidate
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Install Python benchmark dependencies
         run: python3 -m pip install psutil==7.2.2
       - uses: actions/download-artifact@v4
@@ -187,7 +217,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x target/recording-inputs/w5-default/main target/recording-inputs/shop-default/main
-          python3 -B bench/v008/cases/record_perf_controls.py shard \
+          node tools/ci_result.mjs run --job controls-${{ matrix.shard }} --label controls -- python3 -B bench/v008/cases/record_perf_controls.py shard \
             target/controls-shard-${{ matrix.shard }} \
             --shard "${{ matrix.shard }}" \
             --shards 8 \
@@ -201,30 +231,77 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: target/controls-shard-${{ matrix.shard }}/
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job controls-${{ matrix.shard }} --name "Control shard ${{ matrix.shard }}/8" --out target/ci-results/controls-${{ matrix.shard }}.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-controls-${{ matrix.shard }}
+          path: target/ci-results/controls-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 14
 
   finalize:
     name: Aggregate controls and verify verdicts
     needs: [qualify, controls]
-    if: "!cancelled() && needs.qualify.result == 'success'"
+    if: >-
+      always() && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'qualify-linux: '))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify the pinned candidate
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - uses: actions/download-artifact@v4
+        if: always()
+        continue-on-error: true
         with:
           name: qual-evidence-${{ github.sha }}-${{ github.run_attempt }}
           path: target
       - uses: actions/download-artifact@v4
+        if: always()
+        continue-on-error: true
         with:
           pattern: controls-shard-*-${{ github.sha }}-${{ github.run_attempt }}
           path: target/control-shards
           merge-multiple: false
+      - uses: actions/download-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          pattern: ci-job-*
+          path: target/ci-results/download
+          merge-multiple: true
+      - name: Gate Linux qualification on every exact-commit job result
+        if: always()
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          mkdir -p target/ci-results/download target/ci-result
+          node tools/ci_result.mjs gate \
+            --dir target/ci-results/download \
+            --baseline docs/v0.1.0/baseline.json \
+            --expected-jobs qualify,controls-0,controls-1,controls-2,controls-3,controls-4,controls-5,controls-6,controls-7 \
+            --commit "$TESTED_COMMIT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --out target/ci-result/ci-result.json \
+            --summary "$GITHUB_STEP_SUMMARY"
       - name: Fail if control shards did not all succeed
+        if: "!cancelled() && needs.qualify.result == 'success' && needs.controls.result == 'success'"
         run: |
           if [[ "${{ needs.controls.result }}" != "success" ]]; then
             echo "::error::Control shards failed (${{ needs.controls.result }}); refusing to accept uncalibrated recording matrix." >&2
@@ -232,6 +309,7 @@ jobs:
             exit 1
           fi
       - name: Merge 8 shards with strict CPU match and calibrate matrix
+        if: "!cancelled() && needs.qualify.result == 'success' && needs.controls.result == 'success'"
         run: |
           set -euo pipefail
           chmod +x target/release/slime target/linux-recording/w5-default/main target/linux-recording/shop-default/main
@@ -259,7 +337,7 @@ jobs:
           if [[ "$merge_rc" -ne 0 && "$rc" -eq 0 ]]; then rc="$merge_rc"; fi
           exit "$rc"
       - name: Verify summaries and retain final report (no raw DB or requests)
-        if: "!cancelled()"
+        if: "!cancelled() && needs.qualify.result == 'success'"
         uses: actions/upload-artifact@v4
         with:
           name: linux-candidate-${{ github.sha }}-${{ github.run_attempt }}
@@ -276,3 +354,11 @@ jobs:
             target/linux-growth/report.json
             target/qualification-full.*/start.json
             target/qualification-full.*/receipt.json
+      - name: Upload the one Linux qualification result file
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-qualification-result-${{ env.TESTED_COMMIT }}
+          path: target/ci-result/ci-result.json
+          if-no-files-found: error
+          retention-days: 14

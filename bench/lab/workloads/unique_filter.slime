@@ -1,0 +1,37 @@
+//! Speed-lab collection-growth workload: generate `n` pseudorandom values,
+//! mix each value 400 rounds, keep first occurrences in a Set, and fold the
+//! unique values into a decimal checksum. Baseline complexity is O(n) expected.
+//! `n` is the first CLI argument.
+
+pub fn main() -> i32 uses { Process } {
+    let mut n = 0u32
+    if Process.arg_count() > 1u32 {
+        let b = Process.arg(1u32).as_bytes()
+        let mut k = 0usize
+        while k < b.len() {
+            n = n * 10u32 + (b[k] - 48u8).to_u32()
+            k += 1usize
+        }
+    }
+    let mut seen: Set<u32> = Set.with_capacity(n.to_usize())
+    let mut state = 2463534242u32
+    let mut inserted = 0u32
+    let mut acc = 0u32
+    let mut i = 0u32
+    while i < n {
+        let mut r = 0u32
+        while r < 400u32 {
+            state = state ^ state.wrapping_shl(13u32)
+            state = state ^ state.wrapping_shr(17u32)
+            state = state ^ state.wrapping_shl(5u32)
+            r += 1u32
+        }
+        if seen.insert(state) {
+            inserted = inserted.wrapping_add(1u32)
+            acc = acc.wrapping_mul(31u32).wrapping_add(state)
+        }
+        i = i.wrapping_add(1u32)
+    }
+    let out = (inserted & 0xFFFFu32) ^ ((acc & 0x7FFFu32) << 16u32)
+    out.to_i32()
+}

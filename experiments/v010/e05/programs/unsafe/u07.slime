@@ -1,0 +1,11 @@
+fn put(mut v: Vec<str>, s: str) {
+    v.insert(0usize, s)
+}
+fn main() {
+    let mut s = String.from("alpha beta alpha beta alpha beta")
+    let mut v: Vec<str> = Vec.new()
+    let x = s.as_str()
+    put(mut v, x)
+    s.clear()
+    println(v[0])
+}
