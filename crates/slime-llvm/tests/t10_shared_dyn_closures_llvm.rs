@@ -558,7 +558,12 @@ int main(void) {
         let mut cmd = Command::new("clang");
         cmd.arg(if san { "-O0" } else { "-O3" });
         if san {
-            cmd.args(["-g", "-fsanitize=address,undefined"]);
+            // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan
+            // runtime (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); keep the -O0
+            // parity run uninstrumented on Windows.
+            cmd.args(["-g"]);
+            #[cfg(not(target_os = "windows"))]
+            cmd.args(["-fsanitize=address,undefined"]);
         }
         let rt_c = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-c");
         cmd.arg(&ll).arg(&hc).arg("-I").arg(&rt_c).arg("-o").arg(&bin);
@@ -582,22 +587,22 @@ int main(void) {
     let w_obj = dir.0.join("t10.o");
     let w_wasm = dir.0.join("t10.wasm");
     fs::write(&w_ll, &w_em.llvm_ir).expect("write wasm ll");
-    let llc = Command::new("llc")
-        .args(["-mtriple=wasm32-unknown-unknown", "-filetype=obj", "-O2"])
+    let llc = Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-O2", "-c", "-x", "ir"])
         .arg(&w_ll)
         .arg("-o")
         .arg(&w_obj)
         .output()
-        .expect("llc wasm32");
-    assert!(llc.status.success(), "llc failed:\n{}", String::from_utf8_lossy(&llc.stderr));
-    let lld = Command::new("wasm-ld")
-        .args(["--no-entry", "--export=run_t10", "--strip-all"])
+        .expect("clang wasm32");
+    assert!(llc.status.success(), "clang wasm32 failed:\n{}", String::from_utf8_lossy(&llc.stderr));
+    let lld = Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-nostdlib", "-Wl,--no-entry", "-Wl,--export=run_t10", "-Wl,--strip-all"])
         .arg(&w_obj)
         .arg("-o")
         .arg(&w_wasm)
         .output()
-        .expect("wasm-ld");
-    assert!(lld.status.success(), "wasm-ld failed:\n{}", String::from_utf8_lossy(&lld.stderr));
+        .expect("wasm link");
+    assert!(lld.status.success(), "wasm link failed:\n{}", String::from_utf8_lossy(&lld.stderr));
     let js = format!(
         "const fs=require('fs');const b=fs.readFileSync({});WebAssembly.instantiate(b,{{}}).then(({{instance}})=>{{const r=instance.exports.run_t10();console.log(r.toString());if(r!==2423n)process.exit(1);}});",
         serde_json_quote(&w_wasm.display().to_string())
@@ -616,7 +621,7 @@ int main(void) {
     // 5. packages/order_policy --target web --lib --release remains exactly 734 B raw.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/release/slime"));
+        .unwrap_or_else(|| root.join("target/release").join(format!("slime{}", std::env::consts::EXE_SUFFIX)));
     if slime_bin.exists() {
         let pkg = dir.0.join("order_policy");
         fs::create_dir_all(pkg.join("src")).expect("mkdir pkg");

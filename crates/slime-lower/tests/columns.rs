@@ -464,15 +464,20 @@ pub fn filter(n: u32) -> i32 {
 
     let dir = tmp_dir("opt_vec");
     let ll = dir.join("in.ll");
+    let opt_ll = dir.join("opt.ll");
     fs::write(&ll, ir).expect("write ir");
-    let out = Command::new("opt")
-        .args(["-passes=default<O3>", "-S"])
+    // The Windows LLVM distribution omits `opt.exe`; clang's -O3 pipeline
+    // produces the same optimized IR and is available on every platform.
+    let out = Command::new("clang")
+        .args(["-O3", "-S", "-emit-llvm", "-x", "ir", "-Wno-override-module"])
         .arg(&ll)
+        .arg("-o")
+        .arg(&opt_ll)
         .output()
-        .expect("run opt");
+        .expect("run clang -O3");
+    assert!(out.status.success(), "clang -O3 failed: {}", String::from_utf8_lossy(&out.stderr));
+    let opt_ir = fs::read_to_string(&opt_ll).expect("read optimized ir");
     let _ = fs::remove_dir_all(&dir);
-    assert!(out.status.success(), "opt failed: {}", String::from_utf8_lossy(&out.stderr));
-    let opt_ir = String::from_utf8_lossy(&out.stdout);
     assert!(
         opt_ir.contains("vector.body") || opt_ir.contains("<4 x float>") || opt_ir.contains("<2 x float>"),
         "expected LLVM -O3 to vectorize columns.retain_mut eval loop"
@@ -595,17 +600,23 @@ int main(void) {
 }
 "#;
     fs::write(&shim_path, shim_c).expect("write shim");
-    let build = Command::new("clang")
-        .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+    let mut build = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same allocation-counting
+    // harness uninstrumented on Windows so the non-ASan leak assertions execute.
+    build.args(["-O1", "-g"]);
+    #[cfg(not(target_os = "windows"))]
+    build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    build
         .args(["-x", "ir"])
         .arg(&ll_path)
         .args(["-x", "c"])
         .arg(&shim_path)
         .arg("-o")
-        .arg(&exe)
-        .arg("-lm")
-        .output()
-        .expect("clang asan");
+        .arg(&exe);
+    #[cfg(not(target_os = "windows"))]
+    build.arg("-lm");
+    let build = build.output().expect("clang asan");
     assert!(
         build.status.success(),
         "clang ASan+UBSan build failed:\n{}",
@@ -666,17 +677,18 @@ fn w2_columns_bench_emit_and_run() {
         .expect("invoke rustc");
     assert!(rustc.status.success(), "rustc failed:\n{}", String::from_utf8_lossy(&rustc.stderr));
 
-    let clang = Command::new("clang")
+    let mut clang = Command::new("clang");
+    clang
         .args(["-O3", "-fno-fast-math", "-ffp-contract=off", "-x", "ir"])
         .arg(&ll_path)
         .args(["-x", "c"])
         .arg(&driver_path)
         .args(["-x", "none"])
-        .arg(&rust_lib)
-        .args(["-lm", "-o"])
-        .arg(&exe)
-        .output()
-        .expect("invoke clang");
+        .arg(&rust_lib);
+    if !cfg!(windows) {
+        clang.arg("-lm");
+    }
+    let clang = clang.arg("-o").arg(&exe).output().expect("invoke clang");
     assert!(clang.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&clang.stderr));
 
     let run = Command::new(&exe).args(["50000", "424242", "15"]).output().expect("run bench");

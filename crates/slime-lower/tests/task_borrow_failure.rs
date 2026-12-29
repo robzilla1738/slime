@@ -386,11 +386,17 @@ int main(int argc, char **argv) {
             .replace("@malloc(", "@track_alloc(")
             .replace("@free(", "@track_free(");
         fs::write(&ir, instrumented).expect("write LLVM");
-        let built = Command::new("clang")
-            .args([flag, "-std=c11", "-pthread", "-Wno-override-module"])
+        let mut built = Command::new("clang");
+        built
+            .args([flag, "-std=c11", "-Wno-override-module"])
             .arg(&ir)
             .arg(&main)
-            .arg("../../runtime/slime-rt-tasks/slime_tasks.c")
+            .arg("../../runtime/slime-rt-tasks/slime_tasks.c");
+        #[cfg(not(target_os = "windows"))]
+        built.arg("-pthread");
+        #[cfg(target_os = "windows")]
+        built.arg("-I").arg("../../runtime/win32-compat");
+        let built = built
             .arg("-o")
             .arg(&exe)
             .status()
@@ -480,11 +486,17 @@ int main(int argc, char **argv) {
         };
         let emitted = slime_llvm::emit_module(&module, &opts).expect("emit");
         std::fs::write(&ll, emitted.llvm_ir).expect("write ll");
-        let built = std::process::Command::new("clang")
-            .args([flag, "-std=c11", "-pthread", "-Wno-override-module"])
+        let mut built = std::process::Command::new("clang");
+        built
+            .args([flag, "-std=c11", "-Wno-override-module"])
             .arg(&ll)
             .arg(&main_c)
-            .arg("../../runtime/slime-rt-tasks/slime_tasks.c")
+            .arg("../../runtime/slime-rt-tasks/slime_tasks.c");
+        #[cfg(not(target_os = "windows"))]
+        built.arg("-pthread");
+        #[cfg(target_os = "windows")]
+        built.arg("-I").arg("../../runtime/win32-compat");
+        let built = built
             .arg("-o")
             .arg(&exe)
             .status()

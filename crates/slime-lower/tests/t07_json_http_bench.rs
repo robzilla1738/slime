@@ -686,12 +686,22 @@ fn t07_json_http_four_backend_parity_and_bench() {
         #include <stdint.h>
         #include <stdio.h>
         #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
         extern int32_t check_parity(void);
         extern int32_t bench_parse(int32_t iters);
         static double now_ns(void) {{
+#ifdef _WIN32
+            LARGE_INTEGER freq, counter;
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&counter);
+            return (double)counter.QuadPart * 1e9 / (double)freq.QuadPart;
+#else
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+#endif
         }}
         int main(void) {{
             int32_t p = check_parity();
@@ -719,8 +729,14 @@ fn t07_json_http_four_backend_parity_and_bench() {
         "#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\nvoid __slime_trap(uint32_t c) {{ fprintf(stderr, \"TRAP %u\\n\", c); exit(100+(int)c); }}\nextern int32_t check_parity(void);\nextern int32_t bench_parse(int32_t);\nint main(void) {{ return check_parity() == {expected} && bench_parse(10) == {expected_bench_10} ? 0 : 1; }}"
     );
     std::fs::write(&main_c, san_harness).expect("write main.c");
-    let build = Command::new("clang")
-        .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])
+    let mut build = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+    // uninstrumented on Windows so the non-ASan parity assertions still execute.
+    build.args(["-O1", "-g", "-Wno-override-module"]);
+    #[cfg(not(target_os = "windows"))]
+    build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    let build = build
         .arg(&ll)
         .arg(&main_c)
         .args(["-o"])

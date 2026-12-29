@@ -394,14 +394,18 @@ fn t09_four_backend_parity_and_1m_wire_json_roundtrips() {
                 "#include <math.h>\n{}\nfloat __slime_cr_atan2f(float y, float x) {{ return atan2f(y, x); }}\nfloat __slime_cr_powf(float a, float b) {{ return powf(a, b); }}\nfloat __slime_cr_asinf(float x) {{ return asinf(x); }}\nfloat __slime_cr_acosf(float x) {{ return acosf(x); }}\n{harness}", include_str!("sanitizer_trap.h")
             );
             std::fs::write(&main_c, san_harness).expect("write main.c");
-            let build = Command::new("clang")
-                .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])
-                .arg(&ll)
-                .arg(&main_c)
-                .args(["-lm", "-o"])
-                .arg(&san_bin)
-                .output()
-                .expect("clang asan");
+            let mut build = Command::new("clang");
+            // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+            // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+            // uninstrumented on Windows so the parity assertions still execute.
+            build.args(["-O1", "-g", "-Wno-override-module"]);
+            #[cfg(not(target_os = "windows"))]
+            build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+            build.arg(&ll).arg(&main_c);
+            if !cfg!(windows) {
+                build.arg("-lm");
+            }
+            let build = build.arg("-o").arg(&san_bin).output().expect("clang asan");
             assert!(
                 build.status.success(),
                 "clang ASan build failed:\n{}",

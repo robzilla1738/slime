@@ -252,11 +252,23 @@ fn native_driver(m: &Module, names: &[String]) -> String {
 #include <inttypes.h>
 #include <setjmp.h>
 #include <stdio.h>
+#if defined(_WIN32)
+/* UCRT longjmp unwinds with RtlUnwindEx, which fails with
+   STATUS_BAD_FUNCTION_TABLE (0xC00000FF) across generated frames that have no
+   unwind tables. Clang's builtin setjmp/longjmp restores the saved
+   register/stack context directly without walking frames. */
+static void *boundary[5];
+#define WORD_SETJMP() __builtin_setjmp(boundary)
+#define WORD_LONGJMP() __builtin_longjmp(boundary, 1)
+#else
 static jmp_buf boundary;
+#define WORD_SETJMP() setjmp(boundary)
+#define WORD_LONGJMP() longjmp(boundary, 1)
+#endif
 static int trap;
 _Noreturn void record_word_trap(int32_t code) {
     trap=code;
-    longjmp(boundary,1);
+    WORD_LONGJMP();
 }
 "#,
     );
@@ -286,7 +298,7 @@ _Noreturn void record_word_trap(int32_t code) {
         r#"{declarations}
 static uint64_t call(int slot, uint64_t x, uint64_t y) {{
     trap=0;
-    if (setjmp(boundary)) return 0;
+    if (WORD_SETJMP()) return 0;
     switch(slot) {{
         {cases}
         default: abort();
