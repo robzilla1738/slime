@@ -923,3 +923,21 @@ pub fn exercise() -> bool {
     let mut vm = Vm::new(&mir);
     assert_eq!(vm.call_by_name("exercise", vec![]), Ok(Value::Bool(true)));
 }
+
+#[test]
+fn helper_dependencies_follow_the_contract_and_transitive_calls() {
+    use slime_diagnostics::builtins::{std_helper_modules_for_method, std_modules_for_method};
+    for method in ["remove", "swap_remove"] {
+        assert_eq!(std_helper_modules_for_method(method), &["map"]);
+    }
+    assert_eq!(std_helper_modules_for_method("sort_by"), &["collections"]);
+    assert_eq!(std_modules_for_method("keys"), &["map"]);
+    assert!(std_helper_modules_for_method("keys").is_empty());
+    // The root contains no method calls. The imported UI module removes
+    // entries from its undo stack, so method discovery also runs there.
+    let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), "use std.ui.{Rect}\n");
+    assert!(!parsed.diagnostics.has_errors());
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors());
+    assert!(hir.embedded_fn("map", "erase_index").is_some());
+}
