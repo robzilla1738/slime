@@ -689,7 +689,7 @@ fn removed_geometry_helper_preserves_the_context_of_none() {
         let id = warm.set_file(PATH, text).file;
         let fresh = cold.set_file(PATH, text).file;
         assert_eq!(warm.diagnostics_json(id), cold.diagnostics_json(fresh));
-        let offset = text.rfind("None").unwrap() as u32;
+        let offset = text.rfind("None\n").unwrap() as u32;
         let hover = warm.hover(id, offset).unwrap();
         assert_eq!(hover, cold.hover(fresh, offset).unwrap());
         assert_eq!(hover.type_str, "Option<f32>");
