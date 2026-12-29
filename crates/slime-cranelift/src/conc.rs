@@ -991,10 +991,9 @@ pub(super) extern "C" fn rt_net_wait(
         #[cfg(unix)]
         let plan = if deadline_ns != 0 {
             with_host_mut(ctx, |host| {
-                if host.sync.net_poller().is_none() {
-                    return None;
-                }
-                host.network_wait_plan(listener, &stream_handles)
+                let plan = host.network_wait_plan(listener, &stream_handles)?;
+                host.sync.net_poller()?;
+                Some(plan)
             })
             .flatten()
         } else {
