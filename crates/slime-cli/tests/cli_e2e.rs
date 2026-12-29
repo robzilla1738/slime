@@ -17,6 +17,10 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
+fn executable(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
+}
+
 fn unique_tmp(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -206,7 +210,7 @@ fn cli_build_native_web_bundle_libs_and_size() {
     let bn_s = String::from_utf8_lossy(&bn.stdout);
     assert!(valid_json(&bn_s), "invalid build json: {bn_s}");
     assert!(native_dir.join("main.ll").exists());
-    let bin = native_dir.join("main");
+    let bin = executable(&native_dir, "main");
     let run_bin = Command::new(&bin).output().expect("exec native bin");
     assert!(run_bin.status.success());
     assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "42");
@@ -282,7 +286,7 @@ fn cli_build_native_web_bundle_libs_and_size() {
         "#include \"lib.h\"\n#include <stdio.h>\nint main(void) { printf(\"%d\\n\", slime_energy_x2(3, 4)); return 0; }\n",
     )
     .expect("write c driver");
-    let c_bin = c_lib_dir.join("driver");
+    let c_bin = executable(&c_lib_dir, "driver");
     let cc_out = Command::new("clang")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(&c_lib_dir)
@@ -678,11 +682,13 @@ int main(void) {
     return 0;
 }
 "#).expect("write host");
+    let probe = executable(&tmp, "probe");
     let link = Command::new("clang").current_dir(&tmp)
-        .args(["-std=c11","-Wall","-Werror","host.c","libviews.a","-o","probe"])
+        .args(["-std=c11","-Wall","-Werror","host.c","libviews.a","-o"])
+        .arg(&probe)
         .output().expect("compile C consumer");
     assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
-    assert!(Command::new(tmp.join("probe")).status().expect("run C consumer").success());
+    assert!(Command::new(&probe).status().expect("run C consumer").success());
     fs::remove_dir_all(tmp).expect("cleanup");
 }
 
@@ -834,7 +840,7 @@ fn release_profiles_preserve_entrypoints_and_checks() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let output = Command::new(tmp.join(mode).join("entry")).output().expect("run native entry point");
+        let output = Command::new(executable(&tmp.join(mode), "entry")).output().expect("run native entry point");
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
         let web = run_slime(
@@ -1087,7 +1093,7 @@ test "vec retain_mut reads owned String/Vec/table/columns fields" {
         "native build failed:\n{}",
         String::from_utf8_lossy(&nat_out.stderr),
     );
-    let nat_bin = tmp.join("nat/tree_retain_main");
+    let nat_bin = executable(&tmp.join("nat"), "tree_retain_main");
     let nat_run = Command::new(&nat_bin).output().expect("run native binary");
     assert!(
         nat_run.status.success(),
