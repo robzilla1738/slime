@@ -1,6 +1,6 @@
 # R19 diagnostic handoff
 
-**State on 2026-12-29: open and unqualified.** [Draft PR 48](https://github.com/robzilla1738/slime/pull/48) holds diagnostic head `8ce074e0920282d8a499ca39f74b3053536fbea9`. The author released the ledger claim, leaving R19 as the sole ready order; the [independent review of the previous head](https://github.com/robzilla1738/slime/pull/48#issuecomment-8195817592) returned **keep R19 open**. [R19 evidence](evidence/orders/R19/README.md) maps all 25 distinct historical Mac/Linux failure IDs and defines the same-commit proof. No R19 merge, `swarm.py accept`, product release or tag occurred.
+**State on 2026-12-29: open and unqualified.** [Draft PR 48](https://github.com/robzilla1738/slime/pull/48) holds diagnostic head `8ce074e0920282d8a499ca39f74b3053536fbea9`. The author released the ledger claim, leaving R19 as the sole ready order; the [independent review of the previous head](https://github.com/robzilla1738/slime/pull/48#issuecomment-8195817592) returned **keep R19 open**. [R19 evidence](https://github.com/robzilla1738/slime/blob/8ce074e0920282d8a499ca39f74b3053536fbea9/docs/v0.1.0/evidence/orders/R19/README.md) maps all 25 distinct historical Mac/Linux failure IDs and defines the same-commit proof. No R19 merge, `swarm.py accept`, product release or tag occurred.
 
 ## Diagnostic results
 
