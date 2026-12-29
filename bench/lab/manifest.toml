@@ -64,9 +64,9 @@ memory_scaling_max = 5.0
 [workloads.sort_values]
 slime = "workloads/sort_values.slime"
 rust = "workloads/sort_values.rs"
-runtime_args = "100000"
+runtime_args = "200000"
 runtime_guard = true
-runtime_blocks = 5
+runtime_blocks = 8
 rust_blocks = 2
 cycles_guard = false
 growth_sizes = [25000, 50000, 100000]

@@ -186,7 +186,7 @@ time are preserved there.
   is compared for runtime at the registered size, compile time and binary
   size. Rust growth curves are not measured in every comparison.
 - **A40 1.2× sort target.** The registered default sort runtime size is
-  100,000; the 5,000,000-element acceptance target must be run separately on a
+  200,000; the 5,000,000-element acceptance target must be run separately on a
   quiet host. The scorecard field reports the registered-size ratio only.
 - **A17 editor resident-growth (10,000 edits).** This lab measures compiler
   check memory cap/growth and workload resident growth; the long-lived editor
