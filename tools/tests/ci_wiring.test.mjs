@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const read = (path) => readFileSync(join(root, path), 'utf8');
+const read = (path) => readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
 const matches = (value, pattern, message = '') => assert.ok(pattern.test(value), message || `expected ${pattern}`);
 
 function jobBlock(yaml, key) {

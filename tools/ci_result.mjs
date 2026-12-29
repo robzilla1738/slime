@@ -70,6 +70,11 @@ function sha256File(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
+function sha256TextFile(path) {
+  const text = readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function versionOf(command, args = ['--version']) {
   const proc = spawnSync(command, args, {
     encoding: 'utf8',
@@ -98,7 +103,7 @@ function toolVersions() {
 function dependencyHashes() {
   const hashes = {};
   for (const path of DEPENDENCY_FILES) {
-    if (existsSync(path) && statSync(path).isFile()) hashes[path] = sha256File(path);
+    if (existsSync(path) && statSync(path).isFile()) hashes[path] = sha256TextFile(path);
   }
   return hashes;
 }
@@ -142,7 +147,7 @@ function parseLogs(logDir) {
   const failedGates = [];
   const seenSkips = new Set();
   for (const { label, path } of logFiles(logDir)) {
-    const text = readFileSync(path, 'utf8').replace(/\u001b\[[0-9;]*m/g, '');
+    const text = readFileSync(path, 'utf8').replace(/\r\n/g, '\n').replace(/\u001b\[[0-9;]*m/g, '');
     const summary = /^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;/gm;
     for (const match of text.matchAll(summary)) {
       passed += Number(match[1]);
