@@ -1,0 +1,29 @@
+{
+  "build_commit": "748fe4c90e9c52e0e7c586608e93ca93d0e78b94",
+  "bytes_prototype_ns_per_request": 245.36875,
+  "c_event_ns": 1.2015,
+  "changes_orders": [
+    "T02",
+    "T04",
+    "W01",
+    "W06",
+    "Y05",
+    "V04"
+  ],
+  "compiler_sha256": "89b320acac209d1e9bc65bc45c3030128a7989e5d8ab4fe3d76f6c75c9763345",
+  "decision": "conditional",
+  "default_sha256": "caaa8296c1e11093a64c89aef98c373c528597bc2ee4181e31dbee48c5c87e61",
+  "events_per_request": 19.75,
+  "fallback": "Keep the full recording ready and record a sample of requests for longer if T02 cannot remove the non-buffer store/heap/encoding costs; T02 keeps the 98% target open and must qualify on a quiet host and Linux delta path.",
+  "live_note": "Live alternating runs are recorded raw in runs.json; wall-clock throughput on the shared loaded host cannot resolve sub-microsecond buffer cost and is not used for the 10% model check.",
+  "measured_ns_per_request": 25.34375,
+  "model_ns_per_request": 23.729625,
+  "prototype_sha256": "c0473b7d3b804c9c4234c60a2e1279e87067d633b167333cc2f4799e6c558824",
+  "question": "Can recording keep 98%?",
+  "relative_error": 0.06368927250308266,
+  "retained_throughput": {
+    "1": 0.8670342240141704,
+    "4": 0.7704988219657969
+  },
+  "summary": "Per-core event buffer cost is 25.3 ns/request measured (model 23.7 ns, 6.4% error), and copying all event payload/detail bytes adds 245.4 ns/request; both are far below 2% of an order request. The live prototype in bytes mode did not retain 98% on this Mac (median 0.867 at c=1, 0.770 at c=4) because it links the existing store recording path, which on macOS lacks SQLite preupdate hooks and serializes full table snapshots per transaction, and the shared host was heavily loaded (load average 111-128)."
+}
