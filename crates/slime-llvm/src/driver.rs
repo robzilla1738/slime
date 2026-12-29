@@ -191,17 +191,15 @@ fn command_exists(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|dirs| {
         std::env::split_paths(&dirs).any(|dir| {
             let candidate = dir.join(name);
-            if !candidate.is_file() {
-                return false;
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                candidate.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                candidate.is_file()
+                    && candidate.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
             }
             #[cfg(not(unix))]
             {
-                true
+                candidate.is_file()
             }
         })
     })
