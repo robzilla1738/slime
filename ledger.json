@@ -70,6 +70,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
    "reviewer": "mint"
   },
+  "H04": {
+   "at": "2026-12-29T15:20:26Z",
+   "author": "elmwood",
+   "commit": "43d4f273e0db6b5e456d69188e77f089e72217da",
+   "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
+   "reviewer": "cypress"
+  },
   "H05": {
    "at": "2026-12-29T13:24:10Z",
    "author": "larch",
@@ -299,22 +306,6 @@
   }
  },
  "review": {
-  "H04": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
-   "commit": "82997b3c965d7d5631ba29beafb34fe394f934c5",
-   "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
-   "returned": "Merged next changes refusal_borrow_parent from E0409 to E0404 on vm, jit, native and wasm; e28 full gate reports four mismatches",
-   "since": "2026-12-29T12:39:55Z",
-   "submitted": "2026-12-29T15:08:12Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    "conformance",
-    "crates/slime-check/examples/conformance_receivers.rs",
-    "crates/slime-cli/src/db_rpc.rs",
-    "crates/slime-cli/tests/h04_db_first_use.rs"
-   ]
-  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
