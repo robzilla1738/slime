@@ -377,14 +377,18 @@ fn run_all_4_backends_ed(label: &str, src: &str, ed: slime_syntax::Edition, fns:
             let bin = dir.join("bin");
             fs::write(&ll, &ir.llvm_ir).expect("write ll");
             fs::write(&mc, &san_harness).expect("write c");
-            let b = Command::new("clang")
-                .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])
-                .arg(&ll)
-                .arg(&mc)
-                .args(["-lm", "-o"])
-                .arg(&bin)
-                .output()
-                .expect("clang asan");
+            let mut b = Command::new("clang");
+            // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+            // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+            // uninstrumented on Windows so the parity assertions still execute.
+            b.args(["-O1", "-g", "-Wno-override-module"]);
+            #[cfg(not(target_os = "windows"))]
+            b.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+            b.arg(&ll).arg(&mc);
+            if !cfg!(windows) {
+                b.arg("-lm");
+            }
+            let b = b.arg("-o").arg(&bin).output().expect("clang asan");
             assert!(b.status.success(), "{label} ASan build failed:\n{}", String::from_utf8_lossy(&b.stderr));
             let r = Command::new(&bin)
                 .env("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=0")
@@ -738,7 +742,7 @@ fn t10_negative_diagnostics_and_format_roundtrip() {
     // Verify order_policy.wasm stays 734 B raw if release binary exists.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/release/slime"));
+        .unwrap_or_else(|| root.join("target/release").join(format!("slime{}", std::env::consts::EXE_SUFFIX)));
     if slime_bin.exists() {
         let dir = std::env::temp_dir().join(format!("slime_t10_op_{}", std::process::id()));
         let pkg = dir.join("order_policy");

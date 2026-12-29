@@ -203,6 +203,10 @@ const HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
 
 static uint64_t live;
 void *r05_alloc(uint64_t bytes) {
@@ -224,6 +228,10 @@ extern void missing_line(void);
 extern void split_codepoint(void);
 extern void missing_bytes(void);
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    (void)_setmode(_fileno(stderr), _O_BINARY);
+#endif
     if (argc > 1) {
         if (*argv[1] == 'i') missing_line();
         else if (*argv[1] == 'r') split_codepoint();
@@ -272,28 +280,28 @@ pub fn failing_call() {
     let ir = emit_module(&module, &opts).expect("native IR");
     let marked = ir
         .llvm_ir
-        .replace("attributes #0 = {", "attributes #0 = { sanitize_address ")
         .replace("@malloc(", "@r05_alloc(")
         .replace("@free(", "@r05_free(");
-    assert!(marked.contains("sanitize_address") && marked.contains("call ptr @r05_alloc("));
+    #[cfg(not(target_os = "windows"))]
+    let marked = {
+        let marked = marked.replace("attributes #0 = {", "attributes #0 = { sanitize_address ");
+        assert!(marked.contains("sanitize_address"));
+        marked
+    };
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); keep the non-ASan allocation
+    // tracking and trap assertions on Windows without sanitizer instrumentation.
+    assert!(marked.contains("call ptr @r05_alloc("));
     let dir = workspace("native");
     fs::write(dir.join("matrix.ll"), marked).expect("IR");
     fs::write(dir.join("main.c"), HARNESS).expect("harness");
-    let build = Command::new("clang")
+    let mut clang = Command::new("clang");
+    clang
         .current_dir(&dir)
-        .args([
-            "-O1",
-            "-g",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-Wno-override-module",
-            "matrix.ll",
-            "main.c",
-            "-o",
-            "matrix",
-        ])
-        .output()
-        .expect("clang");
+        .args(["-O1", "-g", "-Wno-override-module", "matrix.ll", "main.c", "-o", "matrix"]);
+    #[cfg(not(target_os = "windows"))]
+    clang.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    let build = clang.output().expect("clang");
     assert!(build.status.success(), "{build:?}");
     for (args, expected) in [
         (vec!["trap"], 105),

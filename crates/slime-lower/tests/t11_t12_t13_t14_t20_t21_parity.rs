@@ -147,12 +147,19 @@ fn run_4_backends_i32_opts(
             fs::write(&ll, &ir.llvm_ir).expect("write ll");
             fs::write(&mc, &san_harness).expect("write c");
             let mut cmd = Command::new("clang");
-            cmd.args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])
+            // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+            // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+            // uninstrumented on Windows so the parity assertions still execute.
+            cmd.args(["-O1", "-g", "-Wno-override-module"])
                 .arg(&ll)
                 .arg(&mc);
+            #[cfg(not(target_os = "windows"))]
+            cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
             if link_rt_c {
                 let rt = rt_tasks_dir();
-                cmd.arg("-std=c11").arg("-I").arg(&rt).arg(rt.join("slime_tasks.c")).arg("-lpthread");
+                cmd.arg("-std=c11").arg("-I").arg(&rt).arg(rt.join("slime_tasks.c"));
+                #[cfg(not(target_os = "windows"))]
+                cmd.arg("-lpthread");
             }
             if ir.llvm_ir.contains("@slime_cap_clock_") {
                 if !link_rt_c {
@@ -160,7 +167,14 @@ fn run_4_backends_i32_opts(
                 }
                 cmd.arg(rt_tasks_dir().join("../slime-rt-io/slime_cap_clock.c"));
             }
-            cmd.args(["-lm", "-o"]).arg(&bin);
+            #[cfg(target_os = "windows")]
+            {
+                // Runtime C sources include slime_win32.h from runtime/win32-compat.
+                cmd.arg("-I").arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/win32-compat"));
+            }
+            #[cfg(not(target_os = "windows"))]
+            cmd.arg("-lm");
+            cmd.args(["-o"]).arg(&bin);
             let b = cmd.output().expect("clang asan");
             assert!(b.status.success(), "{label} ASan build failed:\n{}", String::from_utf8_lossy(&b.stderr));
             let r = Command::new(&bin)

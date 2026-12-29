@@ -362,8 +362,14 @@ fn t08_four_backend_parity_alloc_counts_and_stdout() {
                 "{}\n{harness}", include_str!("sanitizer_trap.h")
             );
             std::fs::write(&main_c, san_harness).expect("write main.c");
-            let build = Command::new("clang")
-                .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])
+            let mut build = Command::new("clang");
+            // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+            // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+            // uninstrumented on Windows so the parity assertions still execute.
+            build.args(["-O1", "-g", "-Wno-override-module"]);
+            #[cfg(not(target_os = "windows"))]
+            build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+            let build = build
                 .arg(&ll)
                 .arg(&main_c)
                 .args(["-o"])

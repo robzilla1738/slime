@@ -4,7 +4,7 @@
 //! subnormals, nonfinite values and signed integer radix width.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +41,28 @@ fn host_mjs_path() -> PathBuf {
         .join("runtime")
         .join("slime-rt-web")
         .join("slime_host.mjs")
+}
+
+fn file_url(path: &Path) -> String {
+    let canonical = path.canonicalize().expect("canonical path");
+    let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
 }
 
 fn run_native_stdout(mir: &slime_mir::Module) -> String {
@@ -80,10 +102,7 @@ fn run_wasm_stdout(mir: &slime_mir::Module) -> String {
     let wasm = dir.join("print.wasm");
     compile_wasm(&emitted.llvm_ir, &wasm, &opts).expect("compile wasm");
     let driver = dir.join("run.mjs");
-    let host_url = format!(
-        "file://{}",
-        host_mjs_path().canonicalize().expect("host path").display()
-    );
+    let host_url = file_url(&host_mjs_path());
     fs::write(
         &driver,
         format!(

@@ -11,7 +11,7 @@
 //! and zero IR/import overhead when `print`/`println` are unused.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +42,53 @@ fn host_mjs_path() -> PathBuf {
         .join("runtime")
         .join("slime-rt-web")
         .join("slime_host.mjs")
+}
+
+fn file_url(path: &Path) -> String {
+    let canonical = path.canonicalize().expect("canonical path");
+    let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
+#[cfg(target_os = "windows")]
+fn object_symbols(ir: &str, dir: &Path, tag: &str) -> String {
+    // Win64 PE images linked by MSVC/lld-link carry no COFF symbol table, so
+    // nm on the executable reports "no symbols". Compile the exact IR to a
+    // COFF object and inspect its symbol table instead.
+    let ll = dir.join(format!("{tag}.ll"));
+    let obj = dir.join(format!("{tag}.obj"));
+    fs::write(&ll, ir).expect("write symbol-check IR");
+    let out = Command::new("clang")
+        .args(["-O3", "-c", "-x", "ir", "-Wno-override-module"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("clang symbol object");
+    assert!(
+        out.status.success(),
+        "clang symbol object failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nm = Command::new("llvm-nm").arg(&obj).output().expect("llvm-nm object");
+    assert!(nm.status.success(), "llvm-nm object failed");
+    String::from_utf8_lossy(&nm.stdout).into_owned()
 }
 
 fn compile_checked(src: &str, width: PointerWidth) -> slime_mir::Module {
@@ -85,7 +132,7 @@ fn run_wasm_stdout(mir: &slime_mir::Module) -> String {
     let wasm = dir.join("print.wasm");
     compile_wasm(&emitted.llvm_ir, &wasm, &opts).expect("compile wasm");
     let driver = dir.join("run.mjs");
-    let host_url = format!("file://{}", host_mjs_path().canonicalize().expect("host path").display());
+    let host_url = file_url(&host_mjs_path());
     fs::write(
         &driver,
         format!(
@@ -355,9 +402,14 @@ fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
     .expect("compile trap-free binary");
     let run = Command::new(&free_bin).output().expect("run trap-free binary");
     assert!(run.status.success(), "trap-free binary failed: {:?}", run);
-    let nm = Command::new("nm").arg(&free_bin).output().expect("nm trap-free binary");
-    assert!(nm.status.success(), "nm trap-free binary failed");
-    let syms = String::from_utf8_lossy(&nm.stdout);
+    #[cfg(not(target_os = "windows"))]
+    let syms = {
+        let nm = Command::new("nm").arg(&free_bin).output().expect("nm trap-free binary");
+        assert!(nm.status.success(), "nm trap-free binary failed");
+        String::from_utf8_lossy(&nm.stdout).into_owned()
+    };
+    #[cfg(target_os = "windows")]
+    let syms = object_symbols(&free_emitted.llvm_ir, &dir, "id_symbols");
     for forbidden in ["__slime_print", "__slime_trap_report", "write"] {
         assert!(
             !syms.contains(forbidden),
@@ -413,9 +465,14 @@ int main(int argc, char **argv) {
     );
     assert!(overflow.stdout.is_empty(), "trap wrote stdout: {:?}", overflow.stdout);
 
-    let nm = Command::new("nm").arg(&add_bin).output().expect("nm checked add");
-    assert!(nm.status.success(), "nm checked add failed");
-    let syms = String::from_utf8_lossy(&nm.stdout);
+    #[cfg(not(target_os = "windows"))]
+    let syms = {
+        let nm = Command::new("nm").arg(&add_bin).output().expect("nm checked add");
+        assert!(nm.status.success(), "nm checked add failed");
+        String::from_utf8_lossy(&nm.stdout).into_owned()
+    };
+    #[cfg(target_os = "windows")]
+    let syms = object_symbols(&emitted.llvm_ir, &dir, "add_symbols");
     assert!(syms.contains("__slime_trap_report"), "missing trap reporter symbol:\n{syms}");
     assert!(!syms.contains("__slime_print"), "unexpected print helper symbol:\n{syms}");
 

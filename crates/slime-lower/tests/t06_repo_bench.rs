@@ -579,12 +579,22 @@ fn t06_repo_400loc_parity_and_native_lookup_benchmark() {
         #include <stdint.h>
         #include <stdio.h>
         #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
         extern int32_t run_repository_workflow(void);
         extern int64_t bench_map_lookup_i32(int32_t entries, int32_t iters);
         static uint64_t now_ns(void) {{
+#ifdef _WIN32
+            LARGE_INTEGER freq, counter;
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&counter);
+            return (uint64_t)((double)counter.QuadPart * 1e9 / (double)freq.QuadPart);
+#else
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
         }}
         int main(void) {{
             int32_t r = run_repository_workflow();

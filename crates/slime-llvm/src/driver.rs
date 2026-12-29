@@ -75,9 +75,28 @@ fn find_lib_recursive(dir: &Path, names: &[&str], depth: usize) -> Option<PathBu
 
 pub fn find_openssl_libs(prefix: &str) -> Option<(PathBuf, PathBuf)> {
     let root = Path::new(prefix);
+    let direct = [
+        root.join("lib/VC/x64/MD"),
+        root.join("lib/VC/x64/MDd"),
+        root.join("lib/VC/x64"),
+        root.join("lib"),
+        root.join("lib64"),
+    ];
+    for dir in &direct {
+        for (ssl_name, crypto_name) in [
+            ("libssl.lib", "libcrypto.lib"),
+            ("ssl.lib", "crypto.lib"),
+        ] {
+            let ssl = dir.join(ssl_name);
+            let crypto = dir.join(crypto_name);
+            if ssl.is_file() && crypto.is_file() {
+                return Some((ssl, crypto));
+            }
+        }
+    }
     for libdir in [root.join("lib"), root.join("lib64")] {
-        if let Some(ssl) = find_lib_recursive(&libdir, &["libssl.lib", "ssl.lib"], 4) {
-            if let Some(crypto) = find_lib_recursive(&libdir, &["libcrypto.lib", "crypto.lib"], 4) {
+        if let Some(ssl) = find_lib_recursive(&libdir, &["libssl.lib"], 4) {
+            if let Some(crypto) = find_lib_recursive(&libdir, &["libcrypto.lib"], 4) {
                 return Some((ssl, crypto));
             }
         }
@@ -878,6 +897,11 @@ pub fn compile_native_with_units(
             cap_link_args.push(format!("-L{}", ak_lib.display()));
             cap_link_args.push("-laccesskit".to_owned());
         }
+    }
+    if is_win && (uses_cap_net || uses_cap_tls || uses_cap_http || uses_cap_ws)
+        && !cap_link_args.iter().any(|arg| arg == "-lws2_32")
+    {
+        cap_link_args.push("-lws2_32".to_owned());
     }
     if uses_http_ffi {
         if is_cross {
