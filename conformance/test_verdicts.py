@@ -10,6 +10,14 @@ import verify
 
 
 class Verdicts(unittest.TestCase):
+    def test_builtin_descriptions_match_the_current_contract(self):
+        builtins = verify._contract_builtins()
+        for row in verify.load_table()["rows"]:
+            key = row.get("contract_key")
+            if key in builtins:
+                with self.subTest(operation=key):
+                    self.assertEqual(row["description"], builtins[key]["doc"])
+
     def test_refusals_require_a_diagnostic(self):
         for status in ("refused:TRAP_TIMEOUT", "refused:TRAP_RUNTIME", "refused:E0000"):
             with self.subTest(status=status):
