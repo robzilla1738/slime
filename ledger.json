@@ -54,6 +54,12 @@
    "since": "2026-12-29T05:14:19Z",
    "until": "2026-12-29T17:14:19Z"
   },
+  "E05": {
+   "agent": "xena",
+   "branch": "v0.1.0/work/E05-can-a-machine-prove-the-ownership-rules",
+   "since": "2026-12-29T05:46:42Z",
+   "until": "2026-12-29T17:46:42Z"
+  },
   "E06": {
    "agent": "juniper",
    "branch": "v0.1.0/work/E06-can-running-code-be-patched-in-place-on",
