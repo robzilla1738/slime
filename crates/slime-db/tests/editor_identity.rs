@@ -549,3 +549,57 @@ fn adjacent_callbacks_keep_their_own_local_bindings_after_swaps() {
         compare_queries(&warm, &clean, id, &text);
     }
 }
+
+#[test]
+fn mixed_imports_survive_prefix_edits_in_both_editions() {
+    use slime_syntax::Edition;
+    let body = "use std.http.{default_client_options}\n\
+        pub fn main() {\n\
+            let _opts = default_client_options()\n\
+            let mut xs: Vec<i32> = Vec.new()\n\
+            xs.reverse()\n\
+        }\n";
+    for edition in [Edition::V04, Edition::V05] {
+        let mut warm = SlimeDb::new();
+        for prefix in ["", "// relocated\n", "// 🍃\n", ""] {
+            let src = format!("{prefix}{body}");
+            let mut clean = SlimeDb::new();
+            let id = warm.set_file_with_edition(PATH, &src, TargetKind::Native, edition).file;
+            let fresh = clean.set_file_with_edition(PATH, &src, TargetKind::Native, edition).file;
+            assert_eq!(warm.diagnostics(id), clean.diagnostics(fresh));
+            compare_index(&warm, &clean, id, &src);
+            compare_queries(&warm, &clean, id, &src);
+        }
+    }
+}
+
+#[test]
+fn removed_field_invalidates_existing_method_and_nested_field_reads() {
+    let original = include_str!("../../../std/utf8.slime");
+    let renamed = original.replacen("has_pending: bool", "has_pen: bool", 1);
+    assert_ne!(renamed, original);
+    let mut warm = SlimeDb::new();
+    for text in [original, &renamed, original] {
+        let mut cold = SlimeDb::new();
+        let id = warm.set_file("std/utf8.slime", text).file;
+        let fresh = cold.set_file("std/utf8.slime", text).file;
+        assert_eq!(cold.diagnostics(fresh).is_empty(), text == original);
+        assert_eq!(warm.diagnostics_json(id), cold.diagnostics_json(fresh));
+        compare_index(&warm, &cold, id, text);
+    }
+}
+
+#[test]
+fn a_removed_string_qualifier_is_not_a_valid_set_key() {
+    let valid = "pub fn main() {\n    let mut seen: Set<String> = Set.new()\n    seen.insert(String.from(\"tag\"))\n}\n";
+    let invalid = valid.replace("String.from", "\n.from");
+    let mut warm = SlimeDb::new();
+    for text in [valid, &invalid, valid] {
+        let mut cold = SlimeDb::new();
+        let id = warm.set_file(PATH, text).file;
+        let fresh = cold.set_file(PATH, text).file;
+        assert_eq!(warm.diagnostics_json(id), cold.diagnostics_json(fresh));
+        assert_eq!(warm.diagnostics(id).is_empty(), text == valid);
+        assert_eq!(warm.verified_mir(id).is_some(), text == valid);
+    }
+}
