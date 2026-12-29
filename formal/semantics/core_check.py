@@ -971,7 +971,12 @@ class Checker:
             walk(f.body, d, c)
             direct[f.name] = d
             calls[f.name] = c
-        inferred = {name: set(direct[name]) for name in funcs}
+        # A declaration is part of the callable interface even when the body
+        # happens to be pure. Its callers still need the named capabilities.
+        inferred = {
+            name: direct[name] | set(func.uses or ())
+            for name, func in funcs.items()
+        }
         changed = True
         while changed:
             changed = False
@@ -995,10 +1000,6 @@ class Checker:
                         )
                     )
                     continue
-            if f.name == "probe":
-                # The probe entry is wrapped in the deterministic Clock
-                # provider.  Calling Clock helpers is therefore allowed.
-                continue
             if f.uses is not None:
                 declared = set(f.uses)
                 missing = fx - declared
@@ -1011,7 +1012,7 @@ class Checker:
                             0,
                         )
                     )
-            elif f.public and fx:
+            elif f.name != "probe" and f.public and fx:
                 self.diags.append(
                     Diag(
                         C_MISSING_EFFECT,

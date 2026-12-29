@@ -357,6 +357,16 @@ theorem wellFormed_no_conflict (ls : List Loan) :
 -- ---------------------------------------------------------------------------
 -- Effect rows
 
+-- Each propagation step includes the declared row even for a pure body.
+-- Lists represent sets here, so repeated entries are immaterial.
+def requiredEffects (direct declared callees : List Effect) : List Effect :=
+  direct ++ declared ++ callees
+
+theorem declared_effect_reaches_callers (direct declared callees : List Effect)
+    (e : Effect) (h : e ∈ declared) :
+    e ∈ requiredEffects direct declared callees := by
+  simp [requiredEffects, h]
+
 def effectIn (e : Effect) (xs : List Effect) : Bool :=
   match xs with
   | [] => false

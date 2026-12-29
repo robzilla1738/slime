@@ -118,8 +118,10 @@ Strings and generic collections are outside Core Slime v1.
   operation or provider exists in Core Slime v1.  The parser recognises the
   name `Fs` only so the checker can report `C0303` for an explicit
   unsupported declaration (never an accepted or executable program).
-- A function's transitive effects are its direct `clock` uses plus the
-  transitive effects of called functions, including calls inside `tasks`.
+- A function's transitive effects include its direct `clock` uses, declared
+  effects and the transitive effects of called functions, including calls
+  inside `tasks`. Callers rely on a declared interface even if the current
+  body happens to return a constant.
 - A private function without `(uses ...)` has its effects inferred (legal in
   Slime and Core Slime).  If a function gives `(uses ...)`—including the
   explicit empty `(uses)`—all transitive effects must be listed (`C0302`).
@@ -132,11 +134,12 @@ Strings and generic collections are outside Core Slime v1.
   inferred.  `probe` receives the deterministic
   `with { Clock.Fixed(0.25f32) } { ... }` wrapper whenever any function uses
   `Clock` literally or declares `(uses Clock)`, so declared-only effects
-  still have a provider.  An unsupported declaration (currently `Fs`) is
-  rejected by Core `C0303`; for rejected-program diagnostics the translator
-  also emits a public helper with `uses { Fs }` called by `probe`, so Slime
-  reports `E0315` even when the declaration was written on `probe` itself
-  (Slime alone accepts a uses declaration on an exported entry).
+  still have a provider. If `probe` explicitly declares its effects, the
+  translator emits its original body and declaration as a separate public
+  function. The exported entry calls it under the provider. This preserves
+  the explicit boundary, including an empty declaration. Core rejects
+  unsupported effects with `C0303`. A call requiring `Fs` produces Slime
+  `E0315` because the exported entry has no such provider.
 
 ### R6 — Checked arithmetic and traps
 

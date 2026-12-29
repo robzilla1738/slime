@@ -8,6 +8,7 @@ by the ordinary Slime CLI in the differential runner.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 
@@ -68,7 +69,6 @@ class Emitter:
         self.call_types = {}
         self.var_types = {}
         self.capture_aliases: list[dict[int, str]] = []
-        self.unsupported_effects: set[str] = set()
 
     def scan(self, program: Program):
         def walk(e):
@@ -115,12 +115,8 @@ class Emitter:
 
         for f in program.funcs:
             walk(f.body)
-            if f.uses is not None:
-                for eff in f.uses:
-                    if eff == "Clock":
-                        self.need_clock = True
-                    else:
-                        self.unsupported_effects.add(eff)
+            if f.uses and "Clock" in f.uses:
+                self.need_clock = True
 
     def indent(self, text: str, spaces: int) -> str:
         pad = " " * spaces
@@ -128,13 +124,6 @@ class Emitter:
 
     def helper_chunks(self) -> list[str]:
         chunks = []
-        if self.unsupported_effects:
-            caps = ", ".join(sorted(self.unsupported_effects))
-            chunks.append(
-                f"pub fn __core_unsupported_effect() -> i32 uses {{ {caps} }} {{\n"
-                "    0i32\n"
-                "}"
-            )
         if self.need_clock:
             chunks.append(
                 "fn __core_clock_tick() -> i32 uses { Clock } {\n"
@@ -204,18 +193,20 @@ class Emitter:
                 else:
                     header += " uses { }"
             attrs = ""
-        body = self.emit_expr(f.body, 4)
+        if f.name == "probe" and f.uses is not None:
+            # Check the real entry body against its explicit declaration
+            # before installing the fixed provider at the export boundary.
+            inner = f"__core_body_{self.probe_name}"
+            while inner in self.sigs:
+                inner += "_"
+            attrs = self.emit_func(replace(f, name=inner)) + "\n\n"
+            body = f"    {inner}()"
+        else:
+            body = self.emit_expr(f.body, 4)
         if f.name == "probe" and self.need_clock and self.wrap_clock:
             body = (
                 "    with { Clock.Fixed(0.25f32) } {\n"
                 + self.indent(body, 4)
-                + "\n    }"
-            )
-        if f.name == "probe" and self.unsupported_effects:
-            body = (
-                "    {\n"
-                "        let _ = __core_unsupported_effect()\n"
-                + self.indent(body, 8)
                 + "\n    }"
             )
         return f"{attrs}{header} {{\n{body}\n}}"
