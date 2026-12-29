@@ -673,11 +673,17 @@
       "ci-self-check-macos-intel",
       "ci-self-check-windows"
     ],
+    "required_steps": {
+      "linux": ["ci-suite"],
+      "macos-arm64": ["workspace-tests", "wasm-tests"],
+      "macos-intel": ["workspace-tests", "wasm-tests"],
+      "windows-msvc": ["workspace-clippy", "workspace-tests", "wasm-tests", "coff-tests"]
+    },
     "minimum_counts": {
       "linux": { "tests_passed": 1420, "gates_passed": 23 },
       "macos-arm64": { "tests_passed": 1367, "steps_passed": 2 },
       "macos-intel": { "tests_passed": 1366, "steps_passed": 2 },
-      "windows-msvc": { "tests_passed": 4 },
+      "windows-msvc": { "tests_passed": 1000 },
       "cross-targets": { "tests_passed": 6 },
       "desktop-package": { "tests_passed": 6 },
       "ci-self-check-linux": { "tests_passed": 24 },

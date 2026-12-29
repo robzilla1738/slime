@@ -252,6 +252,7 @@ test('gate rejects a success job that recorded no steps or all-zero counts', () 
 
 test('a passing command cannot replace the required tests or gates', (t) => {
   const baseline = join(root, 'docs/v0.1.0/baseline.json');
+  const requiredSteps = JSON.parse(readFileSync(baseline, 'utf8')).ci.required_steps;
   const fixture = writeRun();
   t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
   const commands = ['windows-installer-verify', 'wasm-determinism'];
@@ -259,11 +260,8 @@ test('a passing command cannot replace the required tests or gates', (t) => {
   for (const job of jobs) {
     job.counts.tests_passed = commands.includes(job.job_id) ? 0 : 2000;
     job.counts.gates_passed = job.job_id === 'linux' ? 25 : 0;
-    if (job.job_id.startsWith('macos-')) {
-      job.steps.push({ label: 'wasm-tests', exit_code: 0 });
-      job.counts.steps_recorded = job.counts.steps_passed = 2;
-    }
-    job.steps[0].label = job.job_id === 'linux' ? 'ci-suite' : 'suite';
+    job.steps = (requiredSteps[job.job_id] ?? ['suite']).map((label) => ({ label, exit_code: 0 }));
+    job.counts.steps_recorded = job.counts.steps_passed = job.steps.length;
     writeFileSync(join(fixture.results, job.job_id + '.json'), JSON.stringify(job));
   }
   fixture.baseline = baseline;
