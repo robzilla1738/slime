@@ -35,11 +35,14 @@ pattern would therefore need explicit review.
 
 ## macOS ARM64 measurements
 
-Revision `824ed1f5e3ef434dc7bd4e3ed5cf00d29c5b841d` was checked with
-`CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2 bash tools/dist/check-kits.sh`
+Revision `824ed1f5e3ef434dc7bd4e3ed5cf00d29c5b841d` was checked
 in the detached checkout that exposed the missing smoke source. It had a
 clean Git status and retained the previous build cache. The first failed
 run and corrected run have separate logs.
+
+```sh
+CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2 bash tools/dist/check-kits.sh
+```
 
 | Archive | Compressed bytes | SHA-256 |
 | --- | ---: | --- |
@@ -67,8 +70,11 @@ files, passed all four peer controls, built the full example set and
 completed rollback. All three Dispatch proofs in the gate measured
 30 opens for the broken candidate, 32 for the snapshot and 30 for the fix.
 
-Strict Clippy for the CLI binary passed in 22.41 s with
-`CARGO_BUILD_JOBS=1 cargo clippy --offline --locked --no-deps -p slime-cli --bin slime --message-format short -- -D warnings`.
+Strict Clippy for the CLI binary passed in 22.41 s.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo clippy --offline --locked --no-deps -p slime-cli --bin slime --message-format short -- -D warnings
+```
 
 ## Linux x86-64
 
@@ -78,10 +84,33 @@ on `7dbe3830`. Clang failed to open the file under
 `share/slime/runtime/slime-rt-native`. This run failed before the
 development kit and rollback checks.
 
-At submission the [hosted offline check for the corrected revision](https://github.com/robzilla1738/slime/actions/runs/52537000480/job/162544721226)
-was **pending**. It tests the PR merge for head `824ed1f5` in the
-pinned Linux environment with the network disabled after fetching
-locked dependencies. The [earlier complete Linux run](replay.md#linux-x86-64)
-passed on `7ac1f6dd`, before the R06 merge and runtime staging change.
-Fresh Linux sizes, offline builds and rollback remain to be verified on
-the corrected revision. No release or publication occurred.
+The [hosted offline check for the corrected revision](https://github.com/robzilla1738/slime/actions/runs/52537000480/job/162544721226)
+passed in 10 min 9 s. The job tested head `824ed1f5` merged as
+`59e0c00c4c3b93e3db852c5c78b4be006bef7790` in the pinned Ubuntu
+24.04 x86-64 qualification environment. It disabled networking after
+fetching locked dependencies and ran the following command.
+
+```sh
+bash tools/dist/check-kits.sh
+```
+
+All 12 packaging tests passed. Each of three runs checked all 62
+archived packages and specializations. The archive checks took 3.44,
+3.47 and 3.50 s, and specializations took 0.85, 0.99 and 0.93 s.
+The SDK retained 97 notices. Both kits verified 39 shared runtime
+sources, passed all four peer controls, built the offline examples
+and Dispatch, and passed rollback. All three Dispatch proofs recorded
+30, 32 and 30 handle opens.
+
+| Archive | Compressed bytes | SHA-256 |
+| --- | ---: | --- |
+| SDK | 9,869,611 | `ff8a61fe80471a28ee026751bc26f4576c507610c3a3ddbdb71a4d68012c9897` |
+| SDK symbols | 14,800,239 | `554976b238ef12a2665d7a519574c340e7d1cdbd09268d898491b04f87662229` |
+| Development | 14,726,338 | `e13de697c24f749f830a48f398970b20f07c8ff0300df1c3f4f01bb794e45a8e` |
+| Development symbols | 31,827,021 | `1ca65856797cf4d7ccc7ca0ff0fc405f3c221c11f4fe4cd7e9ecbd11e8a3afa1` |
+
+The SDK has 130,389 bytes of headroom under the decimal 10 MB limit.
+The development kit is 1,002,302 bytes below 15 MiB. The hosted log
+SHA-256 was
+`0794c8c12fe200ce01e116143c7874b7735b1f9bd65beb170e53c6b107b9a5e2`.
+No release or publication occurred.

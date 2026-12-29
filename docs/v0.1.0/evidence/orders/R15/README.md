@@ -1,9 +1,45 @@
 # R15 evidence: Restore reproducible kits and locked builds
 
-See [the R06 integration checks](combined.md) for the latest revision,
+See [the full Linux and macOS kit results](combined.md) for the R06 merge,
 [private replay](replay.md) for the original measurement failure and
 [earlier measurements](resume.md) for previous revisions. No release
 or publication occurred.
+
+## Latest integration smoke checks
+
+I fetched and merged integration `1ddd91fb4ebc151a02834556e4befe423dd05ad1`
+into the author branch as `639cbc89d0756c0088f6be1e9fb34fc02024b7bd`.
+This brings in the R09 compiler and runtime changes. The full sizes and
+rollback results linked above refer to the earlier kit revision. On
+macOS 27.3.1 arm64 I checked the merged compiler and runtime as follows.
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
+for run in 1 2 3; do
+  cargo test --offline --locked -p slime-cli --test reproducible_locks --test specializations
+done
+for suite in test_stage_compiler test_pack_archive test_compare_toolchains; do
+  python3 -B tools/dist/"$suite".py
+done
+export CARGO_BUILD_JOBS=1
+stage=$(mktemp -d)
+bash tools/dist/stage-runtime.sh "$stage/share/slime"
+python3 -B tools/dist/test_kit_runtime.py "$stage/share/slime/runtime"
+python3 -B tools/dist/test_replay_peers.py "$PWD/target/debug/slime"
+```
+
+All three checks of the 62 archived projects passed in 6.93, 5.42 and
+5.61 s. Specializations passed in 0.97, 1.23 and 0.99 s. All 12 packaging
+tests passed. The staged runtime matched all 39 required files byte for
+byte and excluded the 24 local test drivers. The ordinary, recorded,
+other-listener and private Dispatch controls passed on the merged build.
+
+| Merged local log | SHA-256 |
+| --- | --- |
+| Lock and specialization run 1 | `dc04b43f4fe7d5d26e9988ce049b1033e83e424959ff22aaccc1bf9f28210f27` |
+| Lock and specialization run 2 | `f93dee4df3a34bbf8f402e8ec8a2bf2a61138a80bb512e49e2e7bf2b64a76f26` |
+| Lock and specialization run 3 | `ba7323edbb83b91f7113ccd56b085fc537d4082e17c3541f9a1e15ca37d88277` |
+| Four peer controls | `09c64a895c2b39c17d21a513757838a285a7a142d6079ac14cf51caade06ae94` |
 
 ## Previous measurements
 
