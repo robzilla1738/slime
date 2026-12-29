@@ -45,19 +45,6 @@
    "since": "2026-12-29T05:24:23Z",
    "until": "2026-12-29T17:24:23Z"
   },
-  "F01": {
-   "agent": "vale",
-   "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
-   "since": "2026-12-29T05:14:08Z",
-   "until": "2026-12-29T17:18:04Z",
-   "writes": [
-    "apps/dispatch/README.md",
-    "apps/dispatch/live",
-    "apps/dispatch/replay",
-    "bench/v008/oracle",
-    "packages/dispatch_score"
-   ]
-  },
   "H01": {
    "agent": "kestrel",
    "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
@@ -237,6 +224,21 @@
  "held": {},
  "provisional": {},
  "review": {
+  "F01": {
+   "agent": "vale",
+   "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
+   "commit": "abbf0869717ee3562e73fa02d4170ad55f81bef3",
+   "evidence": "docs/v0.1.0/evidence/orders/F01/README.md",
+   "since": "2026-12-29T05:14:08Z",
+   "submitted": "2026-12-29T05:29:24Z",
+   "writes": [
+    "apps/dispatch/README.md",
+    "apps/dispatch/live",
+    "apps/dispatch/replay",
+    "bench/v008/oracle",
+    "packages/dispatch_score"
+   ]
+  },
   "Q01": {
    "agent": "sage",
    "branch": "v0.1.0/work/Q01-register-independent-evaluation",
