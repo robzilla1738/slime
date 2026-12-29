@@ -33,6 +33,10 @@ const NET_TLS_RPC_MAIN_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <time.h>
 
 extern uint32_t slime_cap_net_tcp_listen(uint32_t ip_be, uint32_t port, uint64_t *out_h);
@@ -101,6 +105,10 @@ static uint64_t abs_dl(uint64_t rem) {
 }
 
 int main(void) {
+#if defined(_WIN32)
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
     const uint32_t max_frame = 32u * 1024u * 1024u;
     const uint32_t max_read_cap = 1024u * 1024u;
     uint8_t *buf = NULL;

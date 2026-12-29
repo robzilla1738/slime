@@ -18,6 +18,10 @@ const DB_RPC_MAIN_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 extern uint64_t slime_store_v1_monotonic_now_ns(void);
 extern uint32_t slime_cap_db_open(const uint8_t *p, uint64_t l, uint64_t dl, uint64_t *out);
@@ -69,6 +73,10 @@ static uint64_t abs_dl(uint64_t rem) {
 }
 
 int main(void) {
+#if defined(_WIN32)
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
     const uint32_t max_frame = 16u * 1024u * 1024u;
     uint8_t *buf = NULL;
     size_t cap = 0;
