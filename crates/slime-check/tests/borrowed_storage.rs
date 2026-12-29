@@ -1319,8 +1319,8 @@ fn good() {
     let mut v: Vec<str> = Vec.new()
     v.insert(0usize, "static text")
     let x = v[0]
-    v.push("second")
     println(x)
+    v.push("second")
     s.clear()
 }"#,
         ),

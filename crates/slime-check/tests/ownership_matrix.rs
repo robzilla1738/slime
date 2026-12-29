@@ -94,46 +94,49 @@ fn holder_templates(src: &str) -> Vec<(String, String)> {
         ("direct".to_owned(), format!("    let view = {src}\n")),
         (
             "vec_push".to_owned(),
-            format!("    let mut holder: Vec<str> = Vec.new()\n    holder.push({src})\n"),
+            format!(
+                "    let mut holder: Vec<str> = Vec.new()\n    holder.push({src})\n    let view = holder[0usize]\n"
+            ),
         ),
         (
             "vec_insert".to_owned(),
-            format!("    let mut holder: Vec<str> = Vec.new()\n    holder.insert(0usize, {src})\n"),
+            format!(
+                "    let mut holder: Vec<str> = Vec.new()\n    holder.insert(0usize, {src})\n    let view = holder[0usize]\n"
+            ),
         ),
         (
             "map_insert".to_owned(),
-            format!("    let mut holder: Map<i32, str> = Map.new()\n    holder.insert(1, {src})\n"),
+            format!(
+                "    let mut holder: Map<i32, str> = Map.new()\n    holder.insert(1, {src})\n    let view = holder[1]\n"
+            ),
         ),
         (
             "map_entry".to_owned(),
-            format!("    let mut holder: Map<i32, str> = Map.new()\n    holder.entry(1).or_insert({src})\n"),
+            format!(
+                "    let mut holder: Map<i32, str> = Map.new()\n    holder.entry(1).or_insert({src})\n    let view = holder[1]\n"
+            ),
         ),
         (
             "view_struct".to_owned(),
-            format!("    let holder = Holder {{ text: {src} }}\n"),
+            format!("    let holder = Holder {{ text: {src} }}\n    let view = holder.text\n"),
         ),
         (
             "nested_vec".to_owned(),
             format!(
-                "    let mut holder: Vec<Vec<str>> = Vec.new()\n    let inner: Vec<str> = [{src}]\n    holder.push(inner)\n"
+                "    let mut holder: Vec<Vec<str>> = Vec.new()\n    let inner: Vec<str> = [{src}]\n    holder.push(inner)\n    let view = holder[0usize][0usize]\n"
             ),
         ),
         (
             "helper".to_owned(),
-            format!("    let mut holder: Vec<str> = Vec.new()\n    keep(mut holder, {src})\n"),
+            format!(
+                "    let mut holder: Vec<str> = Vec.new()\n    keep(mut holder, {src})\n    let view = holder[0usize]\n"
+            ),
         ),
     ]
 }
 
-fn use_expr(tag: &str) -> &'static str {
-    match tag {
-        "direct" => "view.len()",
-        "vec_push" | "vec_insert" | "helper" => "holder[0usize].len()",
-        "map_insert" | "map_entry" => "holder[1].len()",
-        "view_struct" => "holder.text.len()",
-        "nested_vec" => "holder[0usize][0usize].len()",
-        _ => unreachable!(),
-    }
+fn use_expr(_tag: &str) -> &'static str {
+    "view.len()"
 }
 
 fn function_source(owner: &Owner, setup: &str, name: &str, body: &str) -> String {
