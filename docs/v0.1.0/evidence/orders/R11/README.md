@@ -6,6 +6,11 @@ The initial submission missed an uninitialized buffer in conditional code
 and lacked the complete campaign. The fixes below build on integration
 `93de8585` via `68f7c4d9`. The earlier measurements are preserved separately.
 
+Host for the follow-up was an Apple M5 Max running macOS 27.3.1 arm64,
+Rust and Cargo 1.100.1, Clang/LLVM/LLD 23.1.8, Node 26.15.1 and Python
+3.15.3. These are correctness runs on a shared machine. Wall times include
+contention and do not qualify performance gates.
+
 | Failure reproduced | Repair | Independent check |
 | --- | --- | --- |
 | At `a21f0675`, the first float layout in a function gave `E_USE_UNINIT`. Skipping an early print also broke a later print. The original contract test still passed. | `8bcab1ba` stores one scratch local per function and initializes it in the entry block. | `r11_first_float_in_a_branch` compares finite and NaN layouts, with both outcomes of a conditional first print. |
@@ -17,6 +22,36 @@ The `1e20f64` test was corrected in the initial change. Independently,
 `10^20 = 5^20 × 2^20` and `5^20` needs only 47 bits. The integer is exact
 in binary64. Its fixed-precision output at one decimal place must end in
 `.0` and cannot be infinity.
+
+### Focused verification
+
+The final implementation at `b5e13d06` passed 20/20 checks below.
+`f140709c` adds the evidence and H07 adapter without changing the compiler.
+The release CLI at that revision passed all 71 documentation blocks, the
+original audit program and the user-function name collision check. The
+audit printed four lines in each of the VM, JIT and native runs, exactly
+`0.001`, `1000000000000000000`, `19.995` and `19.995`.
+
+```sh
+cargo test --locked -p slime-lower --test r11_number_display \
+  --test t08_text_fmt_parity --test t10_dyn_closures_shared_parity \
+  --test float_contract --test apex_numeric --test print_parity --no-fail-fast
+cargo build --locked --release -p slime-cli
+SLIME_BIN="$PWD/target/release/slime" bash tools/check_docs_codeblocks.sh
+for engine in vm jit native; do
+    target/release/slime run docs/v0.1.0/evidence/0.0.10/decimal.slime --no-record --backend "$engine"
+done
+```
+
+| Local artifact | SHA-256 |
+| --- | --- |
+| First-layout failure at `a21f0675` | `6b97159b62cf37020065a57a8c1e6ad4d3c0bc4067191b6e58ae6ae83e3e0aff` |
+| Passing contract control at `a21f0675` | `a0d67b1055beb97357bf69802cea147a7d499f528233a3880ebe872e3aa8ef77` |
+| Caller array and nonfinite failures at `2daadc75` | `ae3194347d82fd573715d25db8cda1ccd73357873d50d960d007195f367f4510` |
+| Focused test log | `8445a2398797d5c015ea6211a2aa00fe854e7bb072bfb61b34aed4f9833aee2e` |
+| Documentation log | `3f1163c1d2328f5302c1a138b372120f992411980c77047d9dfd8f3ca1c270e9` |
+| Each engine's audit stdout | `e73d3aa941b1b8fc8a34ccdec6f672e2ad89a62f9eef2a31ea2c94c8f616d93b` |
+| Release CLI at `f140709c` | `1d1fb3a49254c1570dd29d7bcf3cb9caa761a301a5f85adea85c36cb66152512` |
 
 ### Native exhaustive check
 
@@ -33,6 +68,36 @@ binary32 patterns, 15,625,000 SplitMix64 outputs and 256 binary64 edge
 patterns. The edge set tests both signs of every encoded exponent with
 fraction 0, 1, the high bit and all ones.
 
+All 64 shards passed. Totals were **4,294,967,296 binary32 patterns,
+1,000,000,000 random binary64 patterns and 16,384 binary64 edges**.
+There were zero spelling differences and zero round-trip failures under
+the NaN policy above. The campaign took 22m11.90s wall, 5,622.86s user and
+19.89s system. It started with eight workers and ran mainly with four to
+share the host. The reproduction command uses four throughout.
+
+| Local artifact | SHA-256 |
+| --- | --- |
+| Native checker executable | `33d047f30ca48ef0d0042d198448525d3b53e935ecd34ea324b73ffc2b05c9ea` |
+| 64 PASS lines in shard order | `f827e216e4e2827065dfc0fc08f37f083f57364558eb16cee74bac3b1ecd725b` |
+| Sorted manifest of complete shard log hashes | `0e1ae57b76397ebb4c616292258ce95033242df13acb0df61ebb71de8d0c7dd0` |
+
+The long campaign started on `bc5f7d41` with object SHA-256
+`d5e91e4e5662aab8c070f6d8e7d3d2ce5f6d30aa188b4e2b733f8caaa54a3bb4`.
+The final `f140709c` object has SHA-256
+`c4699941a3e5ce791df5f6d7a058a798633d0bee38b0c4f9b8d71dda6c895992`.
+The formatter source is unchanged. After normalizing the compiler-only
+names and linkage, `llvm-diff` reported no differences across the 28 LLVM
+function definitions. This comparison checks the generated IR. The native
+objects are distinct. The final object also passed shard 0 of 4,096
+(1,048,576 binary32, 244,141 random binary64 and 8 binary64 edges).
+
+```sh
+# With the earlier and final IR preserved in these two output directories
+sed -E 's/__slime_float_fmt_/__slime.float_fmt./g;s/^define i32 @__slime\.float_fmt\./define internal i32 @__slime.float_fmt./' \
+  target/r11-fixed-native/campaign.ll >target/r11-normalized.ll
+llvm-diff target/r11-normalized.ll target/r11-final-native/campaign.ll
+```
+
 ```sh
 set -eu
 d=docs/v0.1.0/evidence/orders/R11
@@ -43,7 +108,8 @@ mkdir -p target/r11-shards
 seq 0 63 | xargs -P 4 -n 1 sh -c 'nice -n 12 target/r11-fixed-native/campaign "$1" 64 > "target/r11-shards/$1.log" 2>&1 || exit 255' run
 for i in $(seq 0 63); do
     grep -Fx "PASS shard=$i/64 f32=67108864 f64=15625000 edges=256" "target/r11-shards/$i.log"
-done
+done >target/r11-native-summary.log
+shasum -a 256 target/r11-native-summary.log
 LC_ALL=C shasum -a 256 target/r11-shards/*.log | LC_ALL=C sort | shasum -a 256
 ```
 
@@ -54,6 +120,18 @@ interpreter step budget. Multiplying the starting index by the SplitMix
 increment selects the same contiguous stream as the compiled engines.
 The expected hashes come from independently formatted and parsed Rust
 results. Only the native campaign above checks all printed bytes directly.
+
+At `a0e9d913`, VM, JIT, native and Wasm all matched the expected hashes for
+1,000,000 patterns of each width. The test took 1,745.06s. The VM log had
+exactly 245 disjoint chunks covering indices 0 through 999,999. The last
+chunk contained 576 patterns per width. The later private name change and
+example corrections did not change the Slime arithmetic. The full campaign
+was run on this revision and the default suite was rerun on `eb5512de`.
+
+| Local artifact | SHA-256 |
+| --- | --- |
+| Release test executable | `9716561b0c43d8e309646990ccddc3850bed5d8b18a787ca7901fe51a4eda30b` |
+| Million-pattern log | `8e367235bb94e7aca005f8d91d6029099f2e02914a71815232266412a5bfa2c7` |
 
 ```sh
 SLIME_R11_PATTERNS=1000000 SLIME_R11_VM_PATTERNS=1000000 SLIME_R11_VM_WORKERS=4 \
@@ -69,12 +147,99 @@ and shortest notation. The section affects stdout, the exported Wasm probe
 and the generated test suite. The GPU oracle checks shader behavior and the
 host runs the formatter. The GPU itself has no printing backend.
 
+At `f140709c`, all 16 seeds (20261229 through 20261244) passed each of
+VM, JIT, native, Wasm and GPU oracle. The summary's SHA-256 was
+`21d511425d4572e0a65ab2899c937c1b4988b6bbf7122fcf72f3ff86f57a21d8`.
+
 ```sh
 mkdir -p target/r11-h07
 git archive 2a5c3263626687d55c5f23a222feb89e85eb6475 crates/slime-fuzz | tar -x -C target/r11-h07
 rustc -O --edition=2021 --crate-name slime_fuzz --crate-type lib target/r11-h07/crates/slime-fuzz/src/lib.rs -o target/r11-h07/libslime_fuzz.rlib
 rustc -O --edition=2021 --extern slime_fuzz=target/r11-h07/libslime_fuzz.rlib docs/v0.1.0/evidence/orders/R11/h07.rs -o target/r11-h07/display
 target/r11-h07/display
+```
+
+### Owned strings
+
+The full gate at `f140709c` caught two built-in examples that still required
+two decimals for `to_string()`. The test embedded in `std/str.slime` failed
+the same way. Both 3/2 and 5/2 are exact in binary and need one fractional
+decimal digit. The independent check in `6b98080c` requires that shortest
+spelling for owned strings and keeps both two-place strings for explicit
+`:.2`. The VM, JIT and native CLIs printed `1.50`, `2.50`, `1.50`, `2.50`
+on `93de8585`, then `1.5`, `2.5`, `1.50`, `2.50` on `f140709c`.
+
+`eb5512de` updates those examples, the generated API reference and the
+standard library assertions. The CLI rejects a standalone invocation on
+`std/str.slime` with E0316 because the file implements built-in methods.
+Running its test block unmodified as a client reproduced the assertion
+failure at line 38 before the correction and passed afterward.
+The regenerated API check passed. The complete built-in table test passed
+in 227.93s and all seven R11 tests passed in 18.63s, including the owned
+string check on Wasm. The combined test log had SHA-256
+`cafe621fc7a253439a8ee6cdbd7fe973d688581d84e0fe027b3f05b32b05c905`.
+
+The embedded standard library uses the edition 0.4 parser, which treats
+braces literally. Its independent `execute_all_bundled_tests` caught that
+the two new interpolation controls at `eb5512de` required edition 0.5. They
+remain in the edition 0.5 cross-engine test. At `4520bb40`, the bundled
+test instead checks two additional exact fractions, 5/4 and 11/4, which
+require two decimal places without interpolation. All 4 standard library
+checks passed in 0.80s. The passing log's SHA-256 was
+`2194f90a6dcb653259a4e58cfaa304b4dcfbdbac4735f87fb8f3bbf2ca556316`.
+
+```sh
+python3 -B tools/gen_v007_api_docs.py --check
+mkdir -p target/r11-checks
+sed -n '/^test "str and String std methods"/,$p' std/str.slime >target/r11-checks/owned_str.slime
+target/release/slime test target/r11-checks/owned_str.slime
+cargo test --locked -p slime-cli -p slime-lower --test builtins_table_verify --test r11_number_display --no-fail-fast
+cargo test --locked -p slime-stdlib --test stdlib_check
+```
+
+### Size comparison
+
+The locked release CLI grew from 33,064,528 bytes at `93de8585` (SHA-256
+`116df656cfdbcad74954de7261faeb34d95476cbf977e0fbe1e5b4144d43b184`)
+to 33,086,768 at `f140709c` (+22,240 bytes, 0.0673%). With fresh caches
+for each program and build, all seven native programs had unchanged sizes.
+The service binaries had different contents. The other four were identical
+by `cmp`. This compares the change to its integration base. Comparison with
+the last qualified release and quiet timings belong to the release gate.
+
+Each function that formats a float reserves one `[u32; 336]` scratch array
+in MIR, or 1,344 bytes before optimization. It holds up to 336 ASCII
+characters. Each `[u32; 48]` integer array uses another 192 bytes. These
+capacities describe the data structures, not the total native stack frame.
+
+| Program | Bytes at both revisions | Byte-identical |
+| --- | ---: | --- |
+| Hello, size optimized | 33,528 | yes |
+| Dispatch | 356,616 | no |
+| Slime Shop | 390,200 | no |
+| Order service | 507,096 | no |
+| H06 checksum loop | 33,808 | yes |
+| H06 unique filter | 33,808 | yes |
+| H06 sort values | 33,800 | yes |
+
+```sh
+# Set SLIME to each release CLI in turn, and LABEL to base or candidate.
+mkdir -p target/r11-checks
+printf 'pub fn main() -> i32 { 0 }\n' >target/r11-checks/hello.slime
+for name in checksum_loop unique_filter sort_values; do
+    git show "f577617a:bench/lab/workloads/$name.slime" >"target/r11-checks/$name.slime"
+done
+dest="target/r11-guard-$LABEL"
+for name in hello dispatch shop order_service checksum_loop unique_filter sort_values; do
+    case "$name" in
+        hello) set -- target/r11-checks/hello.slime --opt size ;;
+        dispatch) set -- apps/dispatch/server/dispatch.slime ;;
+        shop) set -- apps/slime_shop/server/main.slime ;;
+        order_service) set -- apps/order_service/slime_native/src/main.slime ;;
+        *) set -- "target/r11-checks/$name.slime" ;;
+    esac
+    SLIME_CACHE_DIR="$PWD/$dest/cache-$name" "$SLIME" build "$@" --target native --release --out "$dest/$name"
+done
 ```
 
 ## Original submission at `d356fea0`
@@ -194,7 +359,7 @@ through the Rust parser:
   programs emit no formatter functions; the existing unused-print test still
   behaves as on base (except for the pre-existing R14 failure).
 - Formatter functions use fixed stack arrays (`[u32;48]` big integers and a
-  336-byte output buffer per function); no heap allocation, verified under
+  336-character output buffer per function). No heap allocation, verified under
   `@no_alloc fmt_into` and the T08 allocation-count test.
 - Test cost on this host (debug builds, shared machine load varies): the full
   `r11_number_display` default test 21-70 s; the 1M-pattern campaign above 4:36
