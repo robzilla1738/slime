@@ -1,0 +1,283 @@
+{
+  "kind": "trace",
+  "name": "h06_receipt_stale",
+  "reject": [
+    {
+      "code": "STALE_GENERATION_ACCEPTED",
+      "trace": {
+        "contract": "dispatch-live-receipt-trace/1",
+        "final": {
+          "generation": 6,
+          "ledger": [
+            {
+              "generation": 6,
+              "kind": "reserved",
+              "point": 7,
+              "request_id": 1,
+              "seq": 1,
+              "tick_seq": null
+            }
+          ],
+          "locations": [
+            {
+              "capacity": 0,
+              "closed": 0,
+              "id": 7,
+              "version": 1,
+              "x": 9,
+              "y": 10
+            }
+          ],
+          "reservations": [
+            {
+              "cancel_receipt": null,
+              "cancelled": 0,
+              "id": 1,
+              "point": 7,
+              "receipt": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+              "request": "{\"generation\":5,\"id\":1,\"point\":7,\"radius\":1,\"version\":0,\"x\":10,\"y\":10}",
+              "status": 201
+            }
+          ],
+          "tick_seq": 0
+        },
+        "initial": {
+          "generation": 5,
+          "locations": [
+            {
+              "capacity": 1,
+              "closed": 0,
+              "id": 7,
+              "version": 0,
+              "x": 9,
+              "y": 10
+            }
+          ],
+          "tick_seq": 0
+        },
+        "steps": [
+          {
+            "observation": {
+              "generation": 5,
+              "ledger": [],
+              "locations": [
+                {
+                  "capacity": 1,
+                  "closed": 0,
+                  "id": 7,
+                  "version": 0,
+                  "x": 9,
+                  "y": 10
+                }
+              ],
+              "reservations": [],
+              "tick_seq": 0
+            },
+            "op": "reserve",
+            "request": {
+              "generation": 4,
+              "id": 1,
+              "point": 7,
+              "radius": 1,
+              "version": 0,
+              "x": 10,
+              "y": 10
+            },
+            "response": {
+              "body": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+              "status": 201
+            }
+          },
+          {
+            "observation": {
+              "generation": 6,
+              "ledger": [
+                {
+                  "generation": 6,
+                  "kind": "reserved",
+                  "point": 7,
+                  "request_id": 1,
+                  "seq": 1,
+                  "tick_seq": null
+                }
+              ],
+              "locations": [
+                {
+                  "capacity": 0,
+                  "closed": 0,
+                  "id": 7,
+                  "version": 1,
+                  "x": 9,
+                  "y": 10
+                }
+              ],
+              "reservations": [
+                {
+                  "cancel_receipt": null,
+                  "cancelled": 0,
+                  "id": 1,
+                  "point": 7,
+                  "receipt": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+                  "request": "{\"generation\":5,\"id\":1,\"point\":7,\"radius\":1,\"version\":0,\"x\":10,\"y\":10}",
+                  "status": 201
+                }
+              ],
+              "tick_seq": 0
+            },
+            "op": "reserve",
+            "request": {
+              "generation": 5,
+              "id": 1,
+              "point": 7,
+              "radius": 1,
+              "version": 0,
+              "x": 10,
+              "y": 10
+            },
+            "response": {
+              "body": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+              "status": 201
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "trace": {
+    "contract": "dispatch-live-receipt-trace/1",
+    "final": {
+      "generation": 6,
+      "ledger": [
+        {
+          "generation": 6,
+          "kind": "reserved",
+          "point": 7,
+          "request_id": 1,
+          "seq": 1,
+          "tick_seq": null
+        }
+      ],
+      "locations": [
+        {
+          "capacity": 0,
+          "closed": 0,
+          "id": 7,
+          "version": 1,
+          "x": 9,
+          "y": 10
+        }
+      ],
+      "reservations": [
+        {
+          "cancel_receipt": null,
+          "cancelled": 0,
+          "id": 1,
+          "point": 7,
+          "receipt": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+          "request": "{\"generation\":5,\"id\":1,\"point\":7,\"radius\":1,\"version\":0,\"x\":10,\"y\":10}",
+          "status": 201
+        }
+      ],
+      "tick_seq": 0
+    },
+    "initial": {
+      "generation": 5,
+      "locations": [
+        {
+          "capacity": 1,
+          "closed": 0,
+          "id": 7,
+          "version": 0,
+          "x": 9,
+          "y": 10
+        }
+      ],
+      "tick_seq": 0
+    },
+    "steps": [
+      {
+        "observation": {
+          "generation": 5,
+          "ledger": [],
+          "locations": [
+            {
+              "capacity": 1,
+              "closed": 0,
+              "id": 7,
+              "version": 0,
+              "x": 9,
+              "y": 10
+            }
+          ],
+          "reservations": [],
+          "tick_seq": 0
+        },
+        "op": "reserve",
+        "request": {
+          "generation": 4,
+          "id": 1,
+          "point": 7,
+          "radius": 1,
+          "version": 0,
+          "x": 10,
+          "y": 10
+        },
+        "response": {
+          "body": "{\"error\":\"stale_generation\",\"status\":409}",
+          "status": 409
+        }
+      },
+      {
+        "observation": {
+          "generation": 6,
+          "ledger": [
+            {
+              "generation": 6,
+              "kind": "reserved",
+              "point": 7,
+              "request_id": 1,
+              "seq": 1,
+              "tick_seq": null
+            }
+          ],
+          "locations": [
+            {
+              "capacity": 0,
+              "closed": 0,
+              "id": 7,
+              "version": 1,
+              "x": 9,
+              "y": 10
+            }
+          ],
+          "reservations": [
+            {
+              "cancel_receipt": null,
+              "cancelled": 0,
+              "id": 1,
+              "point": 7,
+              "receipt": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+              "request": "{\"generation\":5,\"id\":1,\"point\":7,\"radius\":1,\"version\":0,\"x\":10,\"y\":10}",
+              "status": 201
+            }
+          ],
+          "tick_seq": 0
+        },
+        "op": "reserve",
+        "request": {
+          "generation": 5,
+          "id": 1,
+          "point": 7,
+          "radius": 1,
+          "version": 0,
+          "x": 10,
+          "y": 10
+        },
+        "response": {
+          "body": "{\"generation\":6,\"id\":1,\"point\":7,\"version\":1}",
+          "status": 201
+        }
+      }
+    ]
+  }
+}

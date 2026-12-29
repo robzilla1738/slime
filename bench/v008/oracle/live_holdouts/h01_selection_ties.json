@@ -1,0 +1,110 @@
+{
+  "expected": {
+    "generation": 12,
+    "query": {
+      "radius": 1,
+      "x": 10,
+      "y": 10
+    },
+    "results": [
+      {
+        "distance_squared": 0,
+        "id": 0
+      },
+      {
+        "distance_squared": 0,
+        "id": 9
+      },
+      {
+        "distance_squared": 1,
+        "id": 7
+      },
+      {
+        "distance_squared": 1,
+        "id": 11
+      },
+      {
+        "distance_squared": 1,
+        "id": 4294967295
+      }
+    ],
+    "tick_seq": 4
+  },
+  "kind": "selection",
+  "name": "h01_selection_ties",
+  "query": {
+    "radius": 1,
+    "x": 10,
+    "y": 10
+  },
+  "snapshot": {
+    "generation": 12,
+    "locations": [
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 4294967295,
+        "version": 1,
+        "x": 10,
+        "y": 11
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 11,
+        "version": 0,
+        "x": 11,
+        "y": 10
+      },
+      {
+        "capacity": 0,
+        "closed": 0,
+        "id": 3,
+        "version": 0,
+        "x": 10,
+        "y": 10
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 7,
+        "version": 0,
+        "x": 9,
+        "y": 10
+      },
+      {
+        "capacity": 2,
+        "closed": 1,
+        "id": 5,
+        "version": 8,
+        "x": 10,
+        "y": 10
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 9,
+        "version": 2,
+        "x": 10,
+        "y": 10
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 0,
+        "version": 0,
+        "x": 10,
+        "y": 10
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 2,
+        "version": 0,
+        "x": 12,
+        "y": 10
+      }
+    ],
+    "tick_seq": 4
+  }
+}

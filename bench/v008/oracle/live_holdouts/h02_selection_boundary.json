@@ -1,0 +1,74 @@
+{
+  "expected": {
+    "generation": 0,
+    "query": {
+      "radius": 46340,
+      "x": 0,
+      "y": 0
+    },
+    "results": [
+      {
+        "distance_squared": 0,
+        "id": 1
+      },
+      {
+        "distance_squared": 1073676289,
+        "id": 3
+      },
+      {
+        "distance_squared": 1073676289,
+        "id": 4
+      },
+      {
+        "distance_squared": 2147352578,
+        "id": 2
+      }
+    ],
+    "tick_seq": 0
+  },
+  "kind": "selection",
+  "name": "h02_selection_boundary",
+  "query": {
+    "radius": 46340,
+    "x": 0,
+    "y": 0
+  },
+  "snapshot": {
+    "generation": 0,
+    "locations": [
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 2,
+        "version": 0,
+        "x": 32767,
+        "y": 32767
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 1,
+        "version": 0,
+        "x": 0,
+        "y": 0
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 4,
+        "version": 0,
+        "x": 0,
+        "y": 32767
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 3,
+        "version": 0,
+        "x": 32767,
+        "y": 0
+      }
+    ],
+    "tick_seq": 0
+  }
+}

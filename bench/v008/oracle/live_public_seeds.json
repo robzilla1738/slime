@@ -1,0 +1,85 @@
+{
+  "frozen": true,
+  "generator": "dispatch-live-fixture/1",
+  "prng": "splitmix64",
+  "schema": "slime-dispatch-live-public-seeds/1",
+  "seeds": [
+    {
+      "count": 0,
+      "digest": "001fed244d7248590dbafbd7b7b612e446042c41616eefaff6598b0f2be6bd1f",
+      "name": "zero",
+      "queries": 4,
+      "seed": 1000
+    },
+    {
+      "count": 1,
+      "digest": "6083f30fcccd31b8722c4c26a8bd42b7972e7b19321ded85942325c490e8fd6e",
+      "name": "one",
+      "queries": 4,
+      "seed": 1001
+    },
+    {
+      "count": 2,
+      "digest": "537918e032ae3b4a9e8092b4bac98c0029f5ed2e681f7034dc2c748299f6ce86",
+      "name": "two",
+      "queries": 4,
+      "seed": 1002
+    },
+    {
+      "count": 3,
+      "digest": "4b2ab82934bc4cd78abd285f2973ddaf7c35b5b8a700d0e3ea3c7314b6b5fd03",
+      "name": "three",
+      "queries": 4,
+      "seed": 1003
+    },
+    {
+      "count": 4,
+      "digest": "704a4e0fe2b9b85afaff2381aff1bdeeecaee52524266a1e8aabc654ffd1ac59",
+      "name": "four",
+      "queries": 4,
+      "seed": 1004
+    },
+    {
+      "count": 5,
+      "digest": "a1498fb9cc00d04acc4d3b0283d2e08b1124fd3f8d1216300453400509026169",
+      "name": "five",
+      "queries": 4,
+      "seed": 1005
+    },
+    {
+      "count": 6,
+      "digest": "33cfbf9df2810d76d710e7c3b63195cd3ae4e94d30e09651f8b24121c3c30d9e",
+      "name": "six",
+      "queries": 4,
+      "seed": 1006
+    },
+    {
+      "count": 7,
+      "digest": "4f0152fbd9b7e0832b916a687fe2cf4e036c4ab2a2d3ba198f4491a50bca2780",
+      "name": "seven",
+      "queries": 4,
+      "seed": 1007
+    },
+    {
+      "count": 17,
+      "digest": "2dcaaf42a1616f63a3c10f23525f8dcb770859ffcd86193d4d7aca0a9e3b369e",
+      "name": "odd-17",
+      "queries": 4,
+      "seed": 1017
+    },
+    {
+      "count": 100003,
+      "digest": "e44087dea1eb8f7039039588a928071865ac70776acfee424b03963966e76bdb",
+      "name": "old-dispatch-100003",
+      "queries": 4,
+      "seed": 100003
+    },
+    {
+      "count": 1048579,
+      "digest": "6d2c49763f1d3c2f9ab97d81fb5f4ad918a07524c05c215e2032cd886765a8fc",
+      "name": "flagship-1048579",
+      "queries": 4,
+      "seed": 1048579
+    }
+  ]
+}
