@@ -324,6 +324,10 @@ test "read a buffer before the parent reuses it" {
 }
 ```
 
+`tasks(max: n)` bounds the number of unfinished direct children in that scope. A child waiting for a channel, lock, socket or its own children still occupies a slot. Each nested scope has its own bound. The runtime chooses the worker count separately. Keep the work needed to release a slot within reach of the admitted children. A receiver can wait forever if the only sender needs a slot in the same full scope.
+
+See [nested scopes and network waits](../v0.0.10-runtime.md) for an example and backend details.
+
 Replacing or mutating a possible owner during the borrow conflicts with the task. Finish the write before taking the view, or wait until the join.
 
 ```slime,compile_fail(E0421)

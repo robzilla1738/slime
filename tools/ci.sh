@@ -75,6 +75,17 @@ run_c_suite() {
     clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
       runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/test_slime_tasks_v007.c -lm \
       -o "$tmp/t_channels" && "$tmp/t_channels" || exit 1
+    for suite in io nested; do
+      clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
+        runtime/slime-rt-tasks/slime_tasks.c "runtime/slime-rt-tasks/test_slime_tasks_${suite}.c" -lm \
+        -o "$tmp/t_$suite" && "$tmp/t_$suite" || exit 1
+    done
+    # These tests instrument stack reservations and task lifetimes directly.
+    for suite in fiber_cache lifetime; do
+      clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
+        "runtime/slime-rt-tasks/test_slime_tasks_${suite}.c" -lm \
+        -o "$tmp/t_$suite" && "$tmp/t_$suite" || exit 1
+    done
     # This test includes the implementation to deny allocations after task admission.
     clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread \
       -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \

@@ -253,3 +253,84 @@ pub fn main() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn accept_and_read_progress_beyond_the_worker_count() {
+    let dir = temp_dir("many-listeners");
+    let src = r#"
+fn listen(ports: Chan<u32>, deadline: u64) -> bool uses { Net } {
+    let Ok(listener) = Net.tcp_listen(SockAddr.loopback(0u32)) else { return false }
+    let mut ok = false
+    if let Ok(addr) = listener.local_addr() {
+        let _ = ports.send_wait(addr.port().to_u32(), deadline)
+        match listener.accept(deadline) {
+            Ok((server, _peer)) => {
+                let mut bytes = [0u8; 1]
+                if let Ok(1usize) = server.read(mut bytes.as_mut_slice(), deadline) {
+                    ok = bytes[0] == 42u8
+                }
+                let _ = server.close()
+            },
+            Err(_) => {},
+        }
+    }
+    let _ = listener.close()
+    ok
+}
+
+pub fn main() -> i32 uses { Net, Clock } {
+    let deadline = Clock.deadline_after_ns(10000000000u64)
+    let ports: Chan<u32> = Chan.bounded(64usize)
+    let completed = AtomicU64.new(0u64)
+    tasks(max: 65u32) {
+        for i in 0u32..65u32 {
+            spawn {
+                if i < 64u32 {
+                    if listen(ports, deadline) {
+                        let _ = completed.fetch_add(1u64)
+                    }
+                } else {
+                    // No listener can finish before every sibling starts.
+                    let mut addresses = [0u32; 64]
+                    for j in 0usize..64usize {
+                        if let RecvWaitResult.Item(port) = ports.recv_wait(deadline) {
+                            addresses[j] = port
+                        }
+                    }
+                    for port in addresses {
+                        match Net.tcp_connect(SockAddr.loopback(port), deadline) {
+                            Ok(client) => {
+                                let _ = client.write("*".as_bytes(), deadline)
+                                let _ = client.close()
+                            },
+                            Err(_) => {},
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println(completed.load())
+    if completed.load() == 64u64 { 0 } else { 1 }
+}
+"#;
+    let file = dir.join("main.slime");
+    fs::write(&file, src).expect("write source");
+    for backend in ["jit", "native"] {
+        let out = Command::new(slime_bin())
+            .arg("run")
+            .arg(&file)
+            .args(["--no-record", "--grant-net", "loopback", "--backend", backend])
+            .output()
+            .expect("run slime");
+        assert!(
+            out.status.success(),
+            "backend={backend} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().next(), Some("64"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

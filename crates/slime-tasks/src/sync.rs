@@ -1360,6 +1360,11 @@ impl<T: Send + 'static> Lock<T> {
         self.id
     }
 
+    /// Check for recursive acquisition before joining the ticket queue.
+    pub fn is_owned_by(&self, task_id: TaskId) -> bool {
+        self.lock_state().owner.is_some_and(|(owner, _)| owner == task_id)
+    }
+
     pub fn poll_acquire(self: &Arc<Self>, task_id: TaskId) -> bool {
         let ticket;
         {

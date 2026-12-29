@@ -86,7 +86,11 @@ impl Workers {
                         visit(Node::Function(map_leaf));
                         visit(Node::Function(merge));
                     }
-                    let mut func_may_trap = false;
+                    // A waiting worker can be cancelled before it owns the lock.
+                    let mut func_may_trap = matches!(
+                        f.intrinsic,
+                        Some(MirIntrinsic::LockAcquire | MirIntrinsic::LockWith { .. })
+                    );
                     for block in &f.blocks {
                         if let Some(child) = callee(module, f, &block.terminator) {
                             visit(child);

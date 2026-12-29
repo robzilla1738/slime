@@ -91,6 +91,8 @@ pub struct JitHostState {
     pub(crate) sync: Arc<JitSyncState>,
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
+    /// Synchronous callbacks need identities distinct from sibling fibers.
+    callback_task_id: std::sync::OnceLock<slime_tasks::TaskId>,
     /// Explicit fiber handle for this task (avoids TLS reads across migrating fibers).
     pub(crate) fiber: Option<crate::trampoline::fiber::FiberHandle>,
     /// Scoped active capability provider installed during host calls.
@@ -151,6 +153,7 @@ impl JitHostState {
             boundary_tainted: false,
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
+            callback_task_id: std::sync::OnceLock::new(),
             fiber: None,
             caps_slot: ScopedCapsSlot::default(),
             shadow: ShadowVerifier::new(verify_memory),
@@ -2654,73 +2657,7 @@ extern "C" fn rt_capability_call(
             (method.as_str(), vals)
         };
 
-        let net_dl_idx = if host.fiber.is_some() && cap == "Net" {
-            match call_method {
-                "tcplistener_accept" | "tcp_connect" => Some(1),
-                "tcpstream_read_into" | "tcpstream_write" => Some(2),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let call_res = if let Some(dl_idx) = net_dl_idx {
-            let orig_dl = match call_vals.get(dl_idx) {
-                Some(Value::U64(dl)) => *dl,
-                _ => 0,
-            };
-            if orig_dl == 0 {
-                host.caps_slot
-                    .call_provider(|caps| caps.call(&cap, call_method, &call_vals))
-            } else {
-                // Poll with deadline 0 so worker threads never hold `caps_slot`'s mutex
-                // across blocking `accept`/`connect`/`read`/`write` waits (prevents deadlock).
-                let mut poll_vals = call_vals;
-                poll_vals[dl_idx] = Value::U64(0);
-                loop {
-                    let res = host
-                        .caps_slot
-                        .call_provider(|caps| caps.call(&cap, call_method, &poll_vals));
-                    let is_would_block = matches!(
-                        res,
-                        Some(Ok(Value::Enum { variant: 1, ref payload, .. }))
-                            if payload.first() == Some(&Value::U32(4))
-                    );
-                    if !is_would_block {
-                        break res;
-                    }
-                    if host.task_cancelled() {
-                        break Some(Ok(Value::Enum {
-                            id: slime_mir::EnumId(0),
-                            variant: 1,
-                            payload: vec![Value::U32(11)],
-                        }));
-                    }
-                    if orig_dl != u64::MAX {
-                        let now = match host
-                            .caps_slot
-                            .call_provider(|caps| caps.call("Clock", "now_ns", &[]))
-                        {
-                            Some(Ok(Value::U64(t))) => t,
-                            _ => break res,
-                        };
-                        if now >= orig_dl {
-                            break Some(Ok(Value::Enum {
-                                id: slime_mir::EnumId(0),
-                                variant: 1,
-                                payload: vec![Value::U32(11)],
-                            }));
-                        }
-                        let rem = orig_dl - now;
-                        std::thread::sleep(std::time::Duration::from_nanos(rem.min(1_000_000)));
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-            }
-        } else {
-            host.caps_slot
-                .call_provider(|caps| caps.call(&cap, call_method, &call_vals))
-        };
+        let call_res = host.call_capability(&cap, call_method, call_vals);
         let mut val = match call_res {
             Some(Ok(v)) => v,
             Some(Err(code)) => {
@@ -3315,8 +3252,8 @@ extern "C" fn rt_extern_pack_slice(
             };
             let ok = with_bytes(base_addr as *const u8, wide_len, |raw| {
                 let dst = buf.as_bytes_mut();
-                for (i, chunk) in raw.chunks_exact(4).enumerate() {
-                    let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for (i, &chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+                    let word = u32::from_ne_bytes(chunk);
                     if narrow_bits == 8 {
                         dst[i] = word as u8;
                     } else {
@@ -3379,7 +3316,7 @@ extern "C" fn rt_extern_unpack_slice(
                 return TrapCode::OutOfBounds as u32;
             }
             let ok = with_bytes_mut(base_addr as *mut u8, wide_len, |dst| {
-                for (i, chunk) in dst.chunks_exact_mut(4).enumerate() {
+                for (i, chunk) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let word = match (narrow_bits, signed != 0) {
                         (8, false) => u32::from(src[i]),
                         (8, true) => src[i] as i8 as i32 as u32,
@@ -3387,7 +3324,7 @@ extern "C" fn rt_extern_unpack_slice(
                         (16, true) => i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) as i32 as u32,
                         _ => unreachable!("narrow_bits validated as 8 or 16"),
                     };
-                    chunk.copy_from_slice(&word.to_ne_bytes());
+                    *chunk = word.to_ne_bytes();
                 }
             });
             if ok.is_none() {

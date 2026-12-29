@@ -80,7 +80,7 @@ declare i32 @slime_cap_net_wait(i64, ptr, i64, ptr, ptr, ptr, ptr, ptr, i64, ptr
     }
     out.push_str(
         r#"
-declare ptr @slime_task_pool_create(i64, ptr, ptr)
+declare ptr @slime_task_pool_create_default()
 declare void @slime_task_pool_destroy(ptr)
 declare ptr @slime_task_scope_create(ptr)
 declare void @slime_task_scope_set_limit(ptr, i64)
@@ -102,13 +102,11 @@ declare i32 @slime_chan_send_wait_blocking(ptr, ptr, i64, ptr)
 declare void @slime_chan_close(ptr, i64)
 declare ptr @slime_lock_create(ptr, ptr)
 declare void @slime_lock_destroy(ptr)
-declare i1 @slime_lock_poll_acquire(ptr, i64)
+declare i64 @slime_lock_acquire_blocking(ptr)
 declare i1 @slime_lock_release(ptr, i64)
 declare i1 @slime_par_for_reduce(i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)
-declare i32 @sched_yield()
 
 @__slime_tpool = internal global ptr null, align 8
-@__slime_tid_seq = internal global i64 1, align 8
 @__slime_tlabel = private unnamed_addr constant [5 x i8] c"slm\00\00", align 1
 
 define internal ptr @__slime_default_pool() nounwind #0 {
@@ -117,7 +115,7 @@ entry:
   %ok = icmp ne ptr %p, null
   br i1 %ok, label %done, label %init
 init:
-  %np = call ptr @slime_task_pool_create(i64 4, ptr null, ptr null)
+  %np = call ptr @slime_task_pool_create_default()
   %res = cmpxchg ptr @__slime_tpool, ptr null, ptr %np acq_rel acquire, align 8
   %won = extractvalue { ptr, i1 } %res, 1
   br i1 %won, label %won_blk, label %lost_blk
@@ -129,11 +127,6 @@ lost_blk:
   ret ptr %old
 done:
   ret ptr %p
-}
-
-define internal i64 @__slime_next_tid() nounwind #0 {
-  %t = atomicrmw add ptr @__slime_tid_seq, i64 1 monotonic, align 8
-  ret i64 %t
 }
 "#,
     );
@@ -324,6 +317,46 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
             _ => {}
         }
     }
+}
+
+// Wasm executes tasks inline. An occupied lock here means the current
+// callback would borrow its own payload mutably for a second time.
+fn emit_wasm_lock_acquire(out: &mut String) {
+    out.push_str(
+        "  %tp = getelementptr i8, ptr %blk, i64 8
+  %owner = load i64, ptr %tp, align 8
+  %busy = icmp ne i64 %owner, 0
+  br i1 %busy, label %fail, label %held
+fail:
+  call void @__slime_trap(i32 5)
+  unreachable
+held:
+  store i64 1, ptr %tp, align 8
+",
+    );
+}
+
+fn emit_lock_acquire(out: &mut String, ret_hdr: &str, workers: &super::IntrinsicWorkers<'_>) {
+    out.push_str(
+        "  %lk = load ptr, ptr %blk, align 8
+  %tid = call i64 @slime_lock_acquire_blocking(ptr %lk)
+  %failed = icmp eq i64 %tid, 0
+  br i1 %failed, label %fail, label %held
+fail:
+",
+    );
+    if workers.current.is_some() {
+        let _ = writeln!(out, "  store i32 {}, ptr %worker_failed", slime_mir::TrapCode::Panic as u32);
+        if ret_hdr == "void" {
+            let _ = writeln!(out, "  ret void");
+        } else {
+            let _ = writeln!(out, "  ret {ret_hdr} zeroinitializer");
+        }
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+        let _ = writeln!(out, "  unreachable");
+    }
+    let _ = writeln!(out, "held:");
 }
 
 pub(super) fn emit_conc_intrinsic(
@@ -751,19 +784,9 @@ pub(super) fn emit_conc_intrinsic(
         MirIntrinsic::LockAcquire => {
             let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
             if is_wasm {
-                let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
-                let _ = writeln!(out, "  store i64 1, ptr %tp, align 8");
+                emit_wasm_lock_acquire(out);
             } else {
-                let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
-                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
-                let _ = writeln!(out, "  br label %spin");
-                let _ = writeln!(out, "spin:");
-                let _ = writeln!(out, "  %got = call i1 @slime_lock_poll_acquire(ptr %lk, i64 %tid)");
-                let _ = writeln!(out, "  br i1 %got, label %held, label %wait");
-                let _ = writeln!(out, "wait:");
-                let _ = writeln!(out, "  call i32 @sched_yield()");
-                let _ = writeln!(out, "  br label %spin");
-                let _ = writeln!(out, "held:");
+                emit_lock_acquire(out, ret_hdr, &workers);
                 let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
                 let _ = writeln!(out, "  store i64 %tid, ptr %tp, align 8");
             }
@@ -786,40 +809,27 @@ pub(super) fn emit_conc_intrinsic(
             let pay_off = slime_mir::align_up(16, al.max(1));
             let cb_name = &m.functions[callback.index()].name;
             let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
-            if !is_wasm {
-                let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
-                let _ = writeln!(out, "  %tid = call i64 @__slime_next_tid()");
-                let _ = writeln!(out, "  br label %spin");
-                let _ = writeln!(out, "spin:");
-                let _ = writeln!(out, "  %got = call i1 @slime_lock_poll_acquire(ptr %lk, i64 %tid)");
-                let _ = writeln!(out, "  br i1 %got, label %held, label %wait");
-                let _ = writeln!(out, "wait:");
-                let _ = writeln!(out, "  call i32 @sched_yield()");
-                let _ = writeln!(out, "  br label %spin");
-                let _ = writeln!(out, "held:");
+            if is_wasm {
+                emit_wasm_lock_acquire(out);
+            } else {
+                emit_lock_acquire(out, ret_hdr, &workers);
             }
             let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
             let use_worker_cb = !is_wasm && workers.current.is_some() && workers.all.contains(*callback);
+            let dst = if ret_hdr == "void" { "" } else { "%rv = " };
+            if use_worker_cb {
+                let _ = writeln!(out, "  {dst}call {ret_hdr} @__slime.worker.{}(ptr %pay, i64 %p1, ptr %worker_failed)", callback.0);
+            } else {
+                let _ = writeln!(out, "  {dst}call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
+            }
+            if is_wasm {
+                let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");
+            } else {
+                let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+            }
             if ret_hdr == "void" {
-                if use_worker_cb {
-                    let _ = writeln!(out, "  call void @__slime.worker.{}(ptr %pay, i64 %p1, ptr %worker_failed)", callback.0);
-                } else {
-                    let _ = writeln!(out, "  call void @{cb_name}(ptr %pay, i64 %p1)");
-                }
-                if !is_wasm {
-                    let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
-                }
                 let _ = writeln!(out, "  ret void");
             } else {
-                let rv = if use_worker_cb {
-                    format!("  %rv = call {ret_hdr} @__slime.worker.{}(ptr %pay, i64 %p1, ptr %worker_failed)", callback.0)
-                } else {
-                    format!("  %rv = call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)")
-                };
-                let _ = writeln!(out, "{rv}");
-                if !is_wasm {
-                    let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
-                }
                 let _ = writeln!(out, "  ret {ret_hdr} %rv");
             }
         }

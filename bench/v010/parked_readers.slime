@@ -1,0 +1,98 @@
+// A greeting proves the task has started before the client withholds its token.
+fn echo(stream: TcpStream, deadline: u64) -> bool uses { Net } {
+    let Ok(1usize) = stream.write("!".as_bytes(), deadline) else {
+        return false
+    }
+    let mut byte = [0u8; 1]
+    for _ in 0u32..2u32 {
+        let Ok(1usize) = stream.read(mut byte.as_mut_slice(), deadline) else {
+            return false
+        }
+        let Ok(1usize) = stream.write(byte.as_slice(), deadline) else {
+            return false
+        }
+    }
+    true
+}
+
+// Only clients that send the benchmark preface occupy a reader slot.
+fn accept_reader(listener: TcpListener, deadline: u64) -> Result<TcpStream, IoError> uses { Net, Clock } {
+    while !Clock.is_expired(deadline) {
+        let (stream, _peer) = listener.accept(deadline)?
+        let mut preface = [0u8; 1]
+        let until = min(deadline, Clock.deadline_after_ns(250000000u64))
+        let valid = match stream.read(mut preface.as_mut_slice(), until) {
+            Ok(1usize) => preface[0] == 165u8,
+            _ => false,
+        }
+        if valid {
+            return Ok(stream)
+        } else {
+            let _ = stream.close()
+        }
+    }
+    Err(IoError.TimedOut)
+}
+
+@on_cancel
+fn serve(listener: TcpListener, count: u32) -> bool uses { Net, Clock, Console } {
+    let deadline = Clock.deadline_after_ns(30000000000u64)
+    let completed = AtomicU64.new(0u64)
+    tasks(max: count) {
+        for _ in 0u32..count {
+            let stream = match accept_reader(listener, deadline) {
+                Ok(s) => s,
+                Err(e) => {
+                    Console.eprintln("accept failed {e}")
+                    break
+                },
+            }
+            spawn {
+                let ok = echo(stream, deadline)
+                if let Ok(_) = stream.close() {
+                    if ok {
+                        let _ = completed.fetch_add(1u64)
+                    }
+                }
+            }
+        }
+    }
+    completed.load() == count.to_u64()
+}
+
+pub fn main() -> Result<(), str> uses { Net, Clock, Process, Console } {
+    if Process.arg_count() != 2u32 {
+        return Err("expected a reader count")
+    }
+    let arg = Process.arg(1u32)
+    let readers = match arg.as_str().parse.<u32>() {
+        Ok(n) if n > 0u32 && n < 4096u32 => n,
+        _ => {
+            return Err("reader count must be 1 through 4095")
+        },
+    }
+    let Ok(listener) = Net.tcp_listen(SockAddr.loopback(0u32)) else {
+        return Err("cannot listen on loopback")
+    }
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = listener.close()
+            return Err("failed to get listener address")
+        },
+    }
+    println(addr.port())
+    let mut ok = serve(listener, readers + 1u32)
+    if ok {
+        println("drained")
+        ok = serve(listener, 1u32)
+    }
+    let Ok(_) = listener.close() else {
+        return Err("failed to close listener")
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("incomplete echo batch")
+    }
+}

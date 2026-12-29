@@ -1,0 +1,14 @@
+pub fn sequential() -> i64 {
+    let counter = Lock.new(40i64)
+    let _ = counter.with(|mut n| { n = n + 1i64 })
+    counter.with(|mut n| { n + 1i64 })
+}
+
+pub fn main() -> i32 {
+    let counter = Lock.new(0i64)
+    let _ = counter.with(|mut n| {
+        let _ = counter.with(|mut inner| { inner })
+        n
+    })
+    0
+}

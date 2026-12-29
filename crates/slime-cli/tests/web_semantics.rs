@@ -315,3 +315,20 @@ fn web_strings_preserve_utf8_bytes_and_empty_results() {
     "#,
     );
 }
+
+#[test]
+fn lock_with_releases_between_calls_and_rejects_reentry() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/lock_reentry.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        const {instance} = await WebAssembly.instantiate(fs.readFileSync('lock_reentry.wasm'));
+        const api = instance.exports;
+        assert.equal(api.sequential(), 42n);
+        assert.throws(() => api.main(), WebAssembly.RuntimeError);
+        assert.equal(new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value, true), 5);
+    "#,
+    );
+}

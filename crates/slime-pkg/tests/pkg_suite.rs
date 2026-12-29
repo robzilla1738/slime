@@ -834,7 +834,7 @@ fn manifest_validates_min_compiler_version_and_reports_unknown_keys() {
     assert!(ok_req.is_ok(), "{ok_req:?}");
     let too_new = Manifest::parse("[package]\nname = \"demo\"\nslime = \"9.9.9\"\n")
         .expect_err("reject newer required compiler");
-    assert!(too_new.contains("9.9.9") && too_new.contains("0.0.8"), "got {too_new}");
+    assert!(too_new.contains("9.9.9") && too_new.contains(env!("CARGO_PKG_VERSION")), "got {too_new}");
     let bad_req = Manifest::parse("[package]\nname = \"demo\"\nslime = \"nope\"\n")
         .expect_err("reject invalid compiler version");
     assert!(bad_req.contains("invalid `slime`"), "got {bad_req}");

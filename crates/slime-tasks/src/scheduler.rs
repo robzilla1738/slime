@@ -58,7 +58,10 @@ struct ScopeState {
     tasks: Vec<TaskId>,
 }
 
-type TimerCallback = Arc<dyn Fn(u64) + Send + Sync>;
+enum Timer {
+    Callback(Arc<dyn Fn(u64) + Send + Sync>),
+    Wake(TaskId),
+}
 
 struct PoolShared {
     next_task_id: AtomicU64,
@@ -71,7 +74,7 @@ struct PoolShared {
     next_worker: AtomicU64,
     tasks: Vec<Mutex<BTreeMap<u64, TaskEntry>>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
-    timers: Mutex<BTreeMap<(u64, u64), TimerCallback>>,
+    timers: Mutex<BTreeMap<(u64, u64), Timer>>,
     timer_index: Mutex<std::collections::HashMap<u64, u64>>,
     notify_gen: AtomicU64,
     waiters: AtomicUsize,
@@ -123,15 +126,19 @@ impl PoolShared {
         }
     }
 
-    fn register_timer(&self, deadline_ns: u64, cb: TimerCallback) -> u64 {
+    fn register_timer(&self, deadline_ns: u64, timer: Timer) -> u64 {
         let id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
-        {
+        let earlier = {
             let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
             let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-            timers.insert((deadline_ns, id), cb);
+            let earlier = timers.first_key_value().map_or(true, |(&(dl, _), _)| deadline_ns < dl);
+            timers.insert((deadline_ns, id), timer);
             idx.insert(id, deadline_ns);
+            earlier
+        };
+        if earlier {
+            self.wake_all();
         }
-        self.wake_all();
         id
     }
 
@@ -144,7 +151,7 @@ impl PoolShared {
     }
 
     fn fire_expired_timers(&self, now_ns: u64) -> usize {
-        let due: Vec<(u64, TimerCallback)> = {
+        let due = {
             let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
             let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
             let mut due = Vec::new();
@@ -152,16 +159,19 @@ impl PoolShared {
                 if dl > now_ns {
                     break;
                 }
-                if let Some(cb) = timers.remove(&(dl, id)) {
+                if let Some(timer) = timers.remove(&(dl, id)) {
                     idx.remove(&id);
-                    due.push((id, cb));
+                    due.push(timer);
                 }
             }
             due
         };
         let count = due.len();
-        for (_, cb) in due {
-            cb(now_ns);
+        for timer in due {
+            match timer {
+                Timer::Callback(cb) => cb(now_ns),
+                Timer::Wake(task) => self.enqueue_wake(task),
+            }
         }
         count
     }
@@ -473,7 +483,7 @@ impl TaskCtx {
         let reg_shared = Arc::clone(&self.shared);
         let can_shared = Arc::clone(&self.shared);
         TimerHooks {
-            register: Arc::new(move |dl, cb| reg_shared.register_timer(dl, cb)),
+            register: Arc::new(move |dl, cb| reg_shared.register_timer(dl, Timer::Callback(cb))),
             cancel: Arc::new(move |id| can_shared.cancel_timer(id)),
         }
     }
@@ -582,10 +592,32 @@ impl TaskPool {
         }
     }
 
+    /// Reserve a distinct identity for a synchronous caller sharing the
+    /// pool's locks and channels. Its wake callback does not enqueue a task.
+    pub fn reserve_task_id(&self) -> TaskId {
+        TaskId(self.shared.next_task_id.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// Return a waker callback that re-enqueues parked tasks on this pool.
     pub fn wake_callback(&self) -> WakeFn {
         let shared = Arc::clone(&self.shared);
         Arc::new(move |id| shared.enqueue_wake(id))
+    }
+
+    /// Schedule a task wake at an absolute monotonic deadline. Keep the guard
+    /// across suspension. Dropping it after an early wake cancels the timer.
+    #[must_use = "keep the guard until the task resumes"]
+    pub fn wake_at(&self, task: TaskId, deadline_ns: u64) -> impl Drop + '_ {
+        struct Alarm<'a>(&'a PoolShared, u64);
+
+        impl Drop for Alarm<'_> {
+            fn drop(&mut self) {
+                self.0.cancel_timer(self.1);
+            }
+        }
+
+        let id = self.shared.register_timer(deadline_ns, Timer::Wake(task));
+        Alarm(&self.shared, id)
     }
 
     /// Return timer hooks backed by this pool's deadline wheel.
@@ -593,7 +625,7 @@ impl TaskPool {
         let reg = Arc::clone(&self.shared);
         let can = Arc::clone(&self.shared);
         TimerHooks {
-            register: Arc::new(move |dl, cb| reg.register_timer(dl, cb)),
+            register: Arc::new(move |dl, cb| reg.register_timer(dl, Timer::Callback(cb))),
             cancel: Arc::new(move |id| can.cancel_timer(id)),
         }
     }
@@ -800,6 +832,8 @@ impl TaskScope {
             let mut last = remaining();
             let mut since = std::time::Instant::now();
             while last != 0 {
+                // Workers can be busy with a steady stream of runnable siblings.
+                shared.fire_expired_timers(monotonic_now_ns());
                 let seen = shared.notify_gen.load(Ordering::SeqCst);
                 if remaining() == last {
                     shared.wait_for_wake(seen, false);

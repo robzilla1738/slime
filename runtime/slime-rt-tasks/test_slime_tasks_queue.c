@@ -4,8 +4,8 @@
 #ifndef _WIN32
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
-#elif defined(__linux__) && !defined(_DEFAULT_SOURCE)
-#define _DEFAULT_SOURCE
+#elif defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
 #endif
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -333,7 +333,24 @@ static void test_timer_batches(void) {
     slime_task_pool_destroy(pool);
 }
 
+static void test_lock_admission_failure(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_lock_t *lock = slime_lock_create(pool, "full");
+    /* A distinct logical owner forces waiter allocation, not re-entry. */
+    const slime_task_id_t owner = 77;
+    assert(slime_lock_poll_acquire(lock, owner));
+    deny = true;
+    assert(!slime_lock_acquire_blocking(lock));
+    assert(!lock->wlen && denied == 1);
+    deny = false;
+    denied = 0;
+    assert(slime_lock_release(lock, owner));
+    slime_lock_destroy(lock);
+    slime_task_pool_destroy(pool);
+}
+
 int main(void) {
+    test_lock_admission_failure();
     test_ready_queue();
     test_expiry_precedence();
     test_admission();

@@ -113,6 +113,8 @@ bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, vo
 
 /* Pool & structured scope (`threads == 0` selects deterministic single-thread mode). */
 slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx);
+/* Size the native spawn pool using the same available CPUs as par for. */
+slime_task_pool_t *slime_task_pool_create_default(void);
 /* Only the owner may destroy the pool after joining its scopes.
  * Calls from a worker in this pool are ignored. */
 void slime_task_pool_destroy(slime_task_pool_t *pool);
@@ -123,10 +125,11 @@ bool slime_task_pool_detect_deadlock(slime_task_pool_t *pool, slime_deadlock_rep
 void slime_deadlock_report_free(slime_deadlock_report_t *report);
 
 slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool);
+/* A full deterministic scope rejects admission if no runnable task can free a slot. */
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight);
 void slime_task_scope_destroy(slime_task_scope_t *scope);
 /* Yield the active cooperative fiber until `fd` matches `events` (POLLIN/POLLOUT),
- * deadline_ns expires, or task is cancelled.
+ * deadline_ns expires, or task is cancelled. Keep fd open until all waits return.
  * Returns: 0 ready, -2 timed out/cancelled, -1 error, 1 caller is not on a fiber. */
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
 slime_task_id_t slime_task_scope_spawn(
@@ -143,6 +146,8 @@ slime_task_id_t slime_task_scope_spawn_fiber(
     slime_task_step_fn step,
     void *task_ctx);
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
+/* In deterministic mode SLIME_SCOPE_ERR can mean pending external input.
+ * Resume or cancel those tasks and join again before destroying their scope. */
 slime_scope_status_t slime_task_scope_join_all(
     slime_task_scope_t *scope,
     slime_task_id_t *out_trap_task,
@@ -255,6 +260,9 @@ void slime_chan_wake_disarm(slime_chan_t *chan);
 slime_lock_t *slime_lock_create(slime_task_pool_t *pool, const char *label);
 void slime_lock_destroy(slime_lock_t *lock);
 bool slime_lock_poll_acquire(slime_lock_t *lock, slime_task_id_t task_id);
+/* Return the owner ID for release, or zero on cancellation, re-entry or failure.
+ * Fibers park on contention. A cancelled caller must unwind its task. */
+slime_task_id_t slime_lock_acquire_blocking(slime_lock_t *lock);
 bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id);
 
 /* Deterministic fixed-arity binary chunk-tree parallel reduction.

@@ -1,0 +1,65 @@
+{
+  "date": "2026-12-28",
+  "host": {
+    "os": "macOS 27.3.1 arm64",
+    "cpu": "Apple M5 Max",
+    "logical_cpus": 18
+  },
+  "toolchain": {
+    "rustc": "1.100.1",
+    "clang": "23.1.8",
+    "python": "3.15.3",
+    "slime_build_flags": [
+      "--target",
+      "native",
+      "--release"
+    ]
+  },
+  "baseline": {
+    "source": "v0.0.9/integration",
+    "commit": "2b3e40cd49043008b37bfe6622b5cb1e72adb283",
+    "cli_version": "0.0.8",
+    "cli_profile": "debug",
+    "server_sha256": "3380ec8de4ddcc6eb0f97701459ac52d1c895bb722fee59dffac46d6f17dd516"
+  },
+  "candidate": {
+    "source": "v0.0.10/integration",
+    "cli_version": "0.0.10",
+    "cli_profile": "release",
+    "server_sha256": "e4ee2275bdfa9e2787cc35e8650213c9dc7c67b1044d1d06da74265e13588c96"
+  },
+  "source_sha256": "dfda6c379c16576ab3599f11e954fc93044d6992422b2374ea4cb4c0cf8d6aec",
+  "primary_driver_sha256": "f6d1333bc02f37255e88f0c55fe30d2d13171ddf6c3db42974a24bb6bdf94fe6",
+  "followup_driver_sha256": "ce4f839a10ad211b117be5946d26144e1c738271ebfdf7aef40f4769bea11dbe",
+  "primary": [
+    {"pair": 1, "build": "baseline", "readers": 256, "verified_echoes": 258, "parked_threads": 6, "parked_rss_kib": 6848, "drained_rss_kib": 6864, "park_ms": 56.352, "probe_ms": 0.708, "drain_ms": 4.54},
+    {"pair": 1, "build": "candidate", "readers": 256, "verified_echoes": 258, "parked_threads": 20, "parked_rss_kib": 7104, "drained_rss_kib": 3312, "park_ms": 54.926, "probe_ms": 0.687, "drain_ms": 4.558},
+    {"pair": 2, "build": "candidate", "readers": 256, "verified_echoes": 258, "parked_threads": 20, "parked_rss_kib": 7120, "drained_rss_kib": 3328, "park_ms": 56.706, "probe_ms": 0.685, "drain_ms": 4.624},
+    {"pair": 2, "build": "baseline", "readers": 256, "verified_echoes": 258, "parked_threads": 6, "parked_rss_kib": 6848, "drained_rss_kib": 6864, "park_ms": 55.715, "probe_ms": 0.622, "drain_ms": 4.667},
+    {"pair": 3, "build": "baseline", "readers": 256, "verified_echoes": 258, "parked_threads": 6, "parked_rss_kib": 6864, "drained_rss_kib": 6880, "park_ms": 1432.568, "probe_ms": 24.241, "drain_ms": 12.987},
+    {"pair": 3, "build": "candidate", "readers": 256, "verified_echoes": 258, "parked_threads": 20, "parked_rss_kib": 7104, "drained_rss_kib": 3312, "park_ms": 56.971, "probe_ms": 0.692, "drain_ms": 4.884},
+    {"pair": 4, "build": "candidate", "readers": 256, "verified_echoes": 258, "parked_threads": 20, "parked_rss_kib": 7120, "drained_rss_kib": 3312, "park_ms": 67.481, "probe_ms": 0.714, "drain_ms": 5.399},
+    {"pair": 4, "build": "baseline", "readers": 256, "verified_echoes": 258, "parked_threads": 6, "parked_rss_kib": 6832, "drained_rss_kib": 6864, "park_ms": 56.555, "probe_ms": 0.668, "drain_ms": 5.392},
+    {"pair": 1, "build": "baseline", "readers": 4095, "verified_echoes": 4097, "parked_threads": 6, "parked_rss_kib": 70736, "drained_rss_kib": 70752, "park_ms": 4053.729, "probe_ms": 1.663, "drain_ms": 295.643},
+    {"pair": 1, "build": "candidate", "readers": 4095, "verified_echoes": 4097, "parked_threads": 20, "parked_rss_kib": 71392, "drained_rss_kib": 6160, "park_ms": 3263.678, "probe_ms": 0.733, "drain_ms": 94.194},
+    {"pair": 2, "build": "candidate", "readers": 4095, "verified_echoes": 4097, "parked_threads": 20, "parked_rss_kib": 71408, "drained_rss_kib": 6176, "park_ms": 3661.634, "probe_ms": 0.614, "drain_ms": 100.751},
+    {"pair": 2, "build": "baseline", "readers": 4095, "verified_echoes": 4097, "parked_threads": 6, "parked_rss_kib": 70720, "drained_rss_kib": 70736, "park_ms": 7376.006, "probe_ms": 2.953, "drain_ms": 318.515},
+    {"pair": 3, "build": "baseline", "readers": 4095, "verified_echoes": 4097, "parked_threads": 6, "parked_rss_kib": 70736, "drained_rss_kib": 70752, "park_ms": 7180.567, "probe_ms": 2.48, "drain_ms": 289.648},
+    {"pair": 3, "build": "candidate", "readers": 4095, "verified_echoes": 4097, "parked_threads": 20, "parked_rss_kib": 71408, "drained_rss_kib": 6176, "park_ms": 6243.103, "probe_ms": 0.741, "drain_ms": 93.232}
+  ],
+  "incomplete": [
+    {"pair": 4, "build": "candidate", "readers": 4095, "phase": "second probe after join", "error": "TCP connect timed out after 5 seconds", "baseline_attempted": false}
+  ],
+  "followup": [
+    {"pair": 1, "build": "baseline", "readers": 4095, "verified_echoes": 4097, "parked_threads": 6, "parked_rss_kib": 70736, "drained_rss_kib": 70752, "park_ms": 3084.697, "probe_ms": 1.529, "drain_ms": 307.546},
+    {"pair": 1, "build": "candidate", "readers": 4095, "verified_echoes": 4097, "parked_threads": 20, "parked_rss_kib": 71408, "drained_rss_kib": 6176, "park_ms": 5364.3, "probe_ms": 0.924, "drain_ms": 107.526}
+  ],
+  "after_lock_cancellation": {
+    "server_sha256": "98ea1cb8f1af3d0ee70fede4e796760e5d833f353343b71a15050e3827ee7a07",
+    "result": {"readers": 4095, "verified_echoes": 4097, "parked_threads": 20, "parked_rss_kib": 71424, "drained_rss_kib": 6192, "park_ms": 1269.055, "probe_ms": 0.655, "drain_ms": 111.558}
+  },
+  "final_smoke": {
+    "server_sha256": "4fee60936446491eb158876041055cff98d8748c5ff50600e3895b083bfdbf8f",
+    "result": {"readers": 4095, "verified_echoes": 4097, "parked_threads": 20, "parked_rss_kib": 71408, "drained_rss_kib": 6176, "park_ms": 1255.43, "probe_ms": 1.758, "drain_ms": 108.726}
+  }
+}

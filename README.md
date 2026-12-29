@@ -1,7 +1,7 @@
 # Slime
 
 > [!WARNING]
-> **Very early preview · 0.0.9**
+> **Development preview · 0.0.10**
 >
 > Slime can generate incorrect code. Expect breaking changes to syntax, libraries, packages and the native ABI. Use trusted code and keep production workloads and important data on established tools.
 
@@ -9,9 +9,11 @@ Slime is a systems programming language for small native and WebAssembly program
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · [Install a release kit](#install) · [Build from source](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
 
+**New in 0.0.10** · A native task waiting for a TCP read can give its worker to another client. Keep writing ordinary functions with `tasks` and `spawn`. [Try nested tasks](docs/v0.0.10-runtime.md) or [run the TCP server with 4,095 waiting readers](bench/v010/README.md).
+
 **Run Dispatch** ([`apps/dispatch/`](apps/dispatch/)) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value.
 
-With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
+With the locally built CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
 
 ```sh
 slime new routing --template dispatch
@@ -104,7 +106,7 @@ The build puts a Wasm module and separate [shader and JavaScript bindings](docs/
 
 ## File, TCP and database access
 
-Slime 0.0.8 includes built-in file, loopback TCP, SQLite and process operations (including `Process.current_dir()`). Declare effects in your code with `uses { Fs }`, `uses { Net }`, `uses { Db }` or `uses { Process }`. Choose the resources each program can access at launch. For example, `slime run read.slime --grant-fs ./data --grant-fs-ro` gives a reader access to one directory (subsequent `--grant-fs` flags reset read-only mode, and unrecognized non-zero `SLIME_GRANT_FS_RO` values fail closed to read-only). Without a grant, OS access to these resources is denied.
+Slime includes built-in file, loopback TCP, SQLite and process operations (including `Process.current_dir()`). Declare effects in your code with `uses { Fs }`, `uses { Net }`, `uses { Db }` or `uses { Process }`. Choose the resources each program can access at launch. For example, `slime run read.slime --grant-fs ./data --grant-fs-ro` gives a reader access to one directory (subsequent `--grant-fs` flags reset read-only mode, and unrecognized non-zero `SLIME_GRANT_FS_RO` values fail closed to read-only). Without a grant, OS access to these resources is denied.
 
 Native `--release` executables are stripped by default (pass `--no-strip` to retain symbols). Packages may declare `[package] slime = ">=0.0.8"` for minimum compiler version checks, and `slime check` warns on unknown `slime.toml` keys and stale `slime.lock` files. See the [large-project guide](docs/v0.0.8-slime3d.md) for `--codegen-units auto` fallback when `llvm-split` is absent and `--jit-verify` phase timing.
 

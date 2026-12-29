@@ -7,20 +7,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use slime_io::IoErrorKind;
 use slime_mir::{FuncId, Module, TrapCode};
 use slime_tasks::{
     monotonic_now_ns, par_for_reduce, Chan, Lock, RecvState, RecvWaitState, ScheduleMode,
     SendOwnedResult, SendWaitOutcome, SendWaitState, TaskId, TaskPool, TaskPoll,
 };
+use slime_vm::Value;
 
-struct ChanWaitNotify {
+struct WaitNotify {
     mu: Mutex<u64>,
     cv: Condvar,
 }
 
-impl ChanWaitNotify {
-    fn new() -> Self {
-        Self { mu: Mutex::new(0), cv: Condvar::new() }
+impl WaitNotify {
+    fn for_pool(pool: &TaskPool) -> (Arc<Self>, slime_tasks::sync::WakeFn) {
+        let notify = Arc::new(Self { mu: Mutex::new(0), cv: Condvar::new() });
+        let waiter = Arc::clone(&notify);
+        let wake = pool.wake_callback();
+        (notify, Arc::new(move |task| {
+            wake(task);
+            waiter.notify();
+        }))
     }
 
     fn gen(&self) -> u64 {
@@ -41,10 +49,12 @@ impl ChanWaitNotify {
     }
 }
 
-type ChanEntry = (Arc<Chan<Vec<u8>>>, Arc<ChanWaitNotify>);
+type ChanEntry = (Arc<Chan<Vec<u8>>>, Arc<WaitNotify>);
+type SharedLock = Arc<Lock<Vec<u8>>>;
+type LockEntry = (SharedLock, Arc<WaitNotify>);
 
 use crate::trampoline::{
-    call_dispatch_with_child, snapshot_dispatch_header, with_bytes, with_bytes_mut, with_host_mut,
+    call_dispatch, call_dispatch_with_child, snapshot_dispatch_header, with_bytes, with_bytes_mut, with_host_mut,
     write_raw_u32, write_raw_u64, write_raw_u8, AlignedBuf, JitContext,
 };
 
@@ -110,14 +120,12 @@ struct ScopeState {
 
 pub(crate) struct JitSyncState {
     next_id: AtomicU64,
-    next_tid: AtomicU64,
     pub(super) release_log: OnceLock<Arc<Mutex<super::collection_trace::ReleaseLog>>>,
-    pool: Mutex<Option<Arc<TaskPool>>>,
+    pool: OnceLock<TaskPool>,
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     chans: Mutex<HashMap<u64, ChanEntry>>,
-    locks: Mutex<HashMap<u64, Arc<Lock<Vec<u8>>>>>,
-    lock_holders: Mutex<HashMap<u64, (TaskId, std::thread::ThreadId)>>,
+    locks: Mutex<HashMap<u64, LockEntry>>,
     scopes: Mutex<HashMap<u64, ScopeState>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
@@ -127,14 +135,12 @@ impl JitSyncState {
     pub(crate) fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            next_tid: AtomicU64::new(100),
             release_log: OnceLock::new(),
-            pool: Mutex::new(None),
+            pool: OnceLock::new(),
             atomic_u64s: Mutex::new(HashMap::new()),
             atomic_bools: Mutex::new(HashMap::new()),
             chans: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
-            lock_holders: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
@@ -145,72 +151,139 @@ impl JitSyncState {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn next_task_id(&self) -> TaskId {
-        TaskId(self.next_tid.fetch_add(1, Ordering::Relaxed))
+    fn pool(&self) -> &TaskPool {
+        self.pool
+            .get_or_init(|| TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None))
     }
 
-    fn pool(&self) -> Arc<TaskPool> {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = guard.as_ref() {
-            return Arc::clone(p);
-        }
-        let p = Arc::new(TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None));
-        *guard = Some(Arc::clone(&p));
-        p
-    }
-    fn lock_acquire(&self, handle: u64) -> u32 {
-        let lk = self.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
-        let me = std::thread::current().id();
-        if self
-            .lock_holders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&handle)
-            .is_some_and(|(_, owner)| *owner == me)
-        {
-            return TrapCode::Panic as u32;
-        }
-        let tid = self.next_task_id();
-        while !lk.poll_acquire(tid) {
-            std::thread::yield_now();
-        }
-        self.lock_holders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(handle, (tid, me));
-        0
-    }
-
-    fn lock_release(&self, handle: u64) -> u32 {
-        let lk = self.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let Some(lk) = lk else { return TrapCode::StaleHandle as u32 };
-        let me = std::thread::current().id();
-        let tid = {
-            let mut holders = self.lock_holders.lock().unwrap_or_else(|e| e.into_inner());
-            match holders.get(&handle).copied() {
-                Some((tid, owner)) if owner == me => {
-                    holders.remove(&handle);
-                    tid
-                }
-                _ => return TrapCode::Panic as u32,
-            }
-        };
-        if lk.release(tid).is_ok() { 0 } else { TrapCode::Panic as u32 }
+    fn lock_entry(&self, handle: u64) -> Result<LockEntry, TrapCode> {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&handle).cloned().ok_or(TrapCode::StaleHandle)
     }
 
     fn lock_drop(&self, handle: u64) -> bool {
-        let removed = self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some();
-        if removed {
-            self.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-        }
-        removed
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some()
     }
 }
 
 impl JitHostState {
+    fn task_id(&self) -> TaskId {
+        match &self.fiber {
+            Some(fiber) => fiber.task_id(),
+            None => *self.callback_task_id.get_or_init(|| self.sync.pool().reserve_task_id()),
+        }
+    }
+
+    fn parking_fiber(&self) -> Option<&crate::trampoline::fiber::FiberHandle> {
+        if cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))) {
+            self.fiber.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn lock_acquire(&self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
+        let (lock, notify) = self.sync.lock_entry(handle)?;
+        let task = self.task_id();
+        if lock.is_owned_by(task) {
+            return Err(TrapCode::Panic);
+        }
+        let fiber = self.parking_fiber();
+        loop {
+            if self.task_cancelled() || fiber.is_some_and(|f| f.is_cancelled()) {
+                return Err(TrapCode::Panic);
+            }
+            let seen = if fiber.is_some() { 0 } else { notify.gen() };
+            if lock.poll_acquire(task) {
+                return Ok((lock, task));
+            }
+            if let Some(fiber) = fiber {
+                fiber.yield_pending();
+            } else {
+                notify.wait_since(seen, Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn lock_release(&self, handle: u64) -> Result<(), TrapCode> {
+        let (lock, _) = self.sync.lock_entry(handle)?;
+        lock.release(self.task_id()).map_err(|_| TrapCode::Panic)
+    }
+
     pub(super) fn task_cancelled(&self) -> bool {
         self.scope_failure.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
+    }
+
+    // Net providers own the sockets (possibly in another process). Probe them
+    // without blocking, and release the capability mutex before parking.
+    pub(super) fn call_capability(
+        &mut self,
+        cap: &str,
+        method: &str,
+        mut args: Vec<Value>,
+    ) -> Option<Result<Value, TrapCode>> {
+        let deadline_slot = match (self.fiber.as_ref(), cap, method) {
+            (Some(_), "Net", "tcplistener_accept" | "tcp_connect") => args.get_mut(1),
+            (Some(_), "Net", "tcpstream_read_into" | "tcpstream_write" | "tcpstream_poll_ready") => {
+                args.get_mut(2)
+            }
+            _ => None,
+        };
+        let Some(Value::U64(slot)) = deadline_slot else {
+            return self.caps_slot.call_provider(|caps| caps.call(cap, method, &args));
+        };
+        let deadline = std::mem::take(slot);
+        loop {
+            let result = self.caps_slot.call_provider(|caps| caps.call(cap, method, &args));
+            let Some(Ok(Value::Enum { variant: 1, ref payload, .. })) = result else {
+                return result;
+            };
+            let retry = payload.first() == Some(&Value::U32(IoErrorKind::WouldBlock as u32))
+                || (method == "tcpstream_poll_ready"
+                    && payload.first() == Some(&Value::U32(IoErrorKind::TimedOut as u32)));
+            if deadline == 0 || !retry {
+                return result;
+            }
+
+            // Provider clocks can have a different epoch from the worker pool.
+            let remaining = if deadline == u64::MAX {
+                u64::MAX
+            } else {
+                let clock = self.caps_slot.call_provider(|caps| caps.call("Clock", "now_ns", &[]));
+                let Some(Ok(Value::U64(now))) = clock else {
+                    return result;
+                };
+                if now >= deadline {
+                    return Some(Ok(net_error(IoErrorKind::TimedOut)));
+                }
+                deadline - now
+            };
+            let retry_at = monotonic_now_ns().saturating_add(remaining.min(1_000_000));
+            if !self.wait_for_net(retry_at) {
+                return Some(Ok(net_error(IoErrorKind::Cancelled)));
+            }
+        }
+    }
+
+    fn wait_for_net(&self, retry_at: u64) -> bool {
+        if self.task_cancelled() {
+            return false;
+        }
+        if let Some(fiber) = self.parking_fiber() {
+            let _alarm = self.sync.pool().wake_at(fiber.task_id(), retry_at);
+            fiber.yield_pending();
+            return !self.task_cancelled() && !fiber.is_cancelled();
+        }
+        std::thread::sleep(Duration::from_nanos(retry_at.saturating_sub(monotonic_now_ns())));
+        !self.task_cancelled()
+    }
+}
+
+fn net_error(kind: IoErrorKind) -> Value {
+    Value::Enum {
+        id: slime_mir::EnumId(0),
+        variant: 1,
+        payload: vec![Value::U32(kind as u32)],
     }
 }
 
@@ -428,13 +501,7 @@ pub(super) extern "C" fn rt_atomic_bool_drop(ctx: *mut JitContext, handle: u64) 
 pub(super) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let pool = host.sync.pool();
-        let notify = Arc::new(ChanWaitNotify::new());
-        let wake_n = Arc::clone(&notify);
-        let pool_w = pool.wake_callback();
-        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |tid| {
-            pool_w(tid);
-            wake_n.notify();
-        });
+        let (notify, wake) = WaitNotify::for_pool(pool);
         let timers = pool.timer_hooks();
         let ch = Chan::with_runtime_and_timers(
             cap.max(1) as usize,
@@ -455,13 +522,7 @@ pub(super) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u
 pub(super) extern "C" fn rt_chan_new_rendezvous(ctx: *mut JitContext, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let pool = host.sync.pool();
-        let notify = Arc::new(ChanWaitNotify::new());
-        let wake_n = Arc::clone(&notify);
-        let pool_w = pool.wake_callback();
-        let wake: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |tid| {
-            pool_w(tid);
-            wake_n.notify();
-        });
+        let (notify, wake) = WaitNotify::for_pool(pool);
         let timers = pool.timer_hooks();
         let ch = Chan::rendezvous_with_runtime("mir_chan_rdv", wake, None, None, Some(timers));
         let id = host.sync.alloc_id();
@@ -761,12 +822,10 @@ pub(super) extern "C" fn rt_net_wait(
         if deadline_ns != u64::MAX && now >= deadline_ns {
             return if write_raw_u32(out_kind, 3) { 0 } else { TrapCode::Panic as u32 };
         }
-        let sleep_dur = if deadline_ns == u64::MAX {
-            std::time::Duration::from_micros(500)
-        } else {
-            std::time::Duration::from_nanos((deadline_ns - now).min(500_000))
-        };
-        std::thread::sleep(sleep_dur);
+        let retry_at = deadline_ns.min(now.saturating_add(500_000));
+        if with_host_mut(ctx, |host| host.wait_for_net(retry_at)) != Some(true) {
+            return TrapCode::Panic as u32;
+        }
     }
 }
 
@@ -810,8 +869,8 @@ pub(super) extern "C" fn rt_chan_recv_wait(
 ) -> u32 {
     let Some((entry, fiber, tid, scope_failure)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let fiber = host.fiber.clone();
-        let tid = fiber.as_ref().map_or_else(|| host.sync.next_task_id(), |f| f.task_id());
+        let fiber = host.parking_fiber().cloned();
+        let tid = host.task_id();
         (entry, fiber, tid, host.scope_failure.clone())
     }) else {
         return TrapCode::Panic as u32;
@@ -864,8 +923,8 @@ pub(super) extern "C" fn rt_chan_send_wait(
     let Some((entry, fiber, tid, scope_failure, item)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec());
-        let fiber = host.fiber.clone();
-        let tid = fiber.as_ref().map_or_else(|| host.sync.next_task_id(), |f| f.task_id());
+        let fiber = host.parking_fiber().cloned();
+        let tid = host.task_id();
         (entry, fiber, tid, host.scope_failure.clone(), item)
     }) else {
         return TrapCode::Panic as u32;
@@ -977,9 +1036,11 @@ pub(super) extern "C" fn rt_lock_new(
         let Some(data) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
             return TrapCode::Panic as u32;
         };
-        let lk = Lock::new(data, "mir_lock", None, None, None);
+        let pool = host.sync.pool();
+        let (notify, wake) = WaitNotify::for_pool(pool);
+        let lock = Lock::new(data, "mir_lock", Some(wake), Some(pool.ctx().wait_graph()), None);
         let id = host.sync.alloc_id();
-        host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).insert(id, lk);
+        host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (lock, notify));
         host.alloc_count += 1;
         if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
     })
@@ -987,11 +1048,19 @@ pub(super) extern "C" fn rt_lock_new(
 }
 
 pub(super) extern "C" fn rt_lock_acquire(ctx: *mut JitContext, handle: u64) -> u32 {
-    with_host_mut(ctx, |host| host.sync.lock_acquire(handle)).unwrap_or(TrapCode::Panic as u32)
+    match with_host_mut(ctx, |host| host.lock_acquire(handle)) {
+        Some(Ok(_)) => 0,
+        Some(Err(code)) => code as u32,
+        None => TrapCode::Panic as u32,
+    }
 }
 
 pub(super) extern "C" fn rt_lock_release(ctx: *mut JitContext, handle: u64) -> u32 {
-    with_host_mut(ctx, |host| host.sync.lock_release(handle)).unwrap_or(TrapCode::Panic as u32)
+    match with_host_mut(ctx, |host| host.lock_release(handle)) {
+        Some(Ok(_)) => 0,
+        Some(Err(code)) => code as u32,
+        None => TrapCode::Panic as u32,
+    }
 }
 
 pub(super) extern "C" fn rt_lock_with(
@@ -1002,46 +1071,36 @@ pub(super) extern "C" fn rt_lock_with(
     ret_sz: u32,
     out: *mut u8,
 ) -> u32 {
-    let Some(hdr) = snapshot_dispatch_header(ctx) else {
-        return TrapCode::Panic as u32;
-    };
-    let (lk, module, sync, parent_caps) = match with_host_mut(ctx, |host| {
-        let lk = host.sync.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        (lk, Arc::clone(&host.module), Arc::clone(&host.sync), host.caps_slot.share())
-    }) {
-        Some((Some(lk), m, s, c)) => (lk, m, s, c),
-        Some((None, _, _, _)) => return TrapCode::StaleHandle as u32,
+    let (lock, task) = match with_host_mut(ctx, |host| host.lock_acquire(handle)) {
+        Some(Ok(held)) => held,
+        Some(Err(code)) => return code as u32,
         None => return TrapCode::Panic as u32,
     };
-    let tid = sync.next_task_id();
-    while !lk.poll_acquire(tid) {
-        std::thread::yield_now();
-    }
-    let n = ret_sz as usize;
-    let mut ret_bytes = vec![0u8; n];
-    let mut child_out = String::new();
-    let st = lk.with_owner(tid, |data| {
-        let data_ptr = data.as_mut_ptr() as usize as u64;
-        let mut child = spawn_child_host(module, sync, parent_caps);
-        let rc = call_dispatch_with_child(hdr, &mut child, callback_fid, &[data_ptr, extra], &mut ret_bytes);
-        child_out = child.stdout;
-        rc
+
+    // Keep the ticket across suspension, never the Rust mutex protecting
+    // the waiter queue. The callback runs in the caller's fiber and host.
+    let Ok(mut data) = lock.with_owner(task, std::mem::take) else {
+        return TrapCode::Panic as u32;
+    };
+    let ptr = data.as_mut_ptr() as usize;
+    let region = with_host_mut(ctx, |host| {
+        host.shadow.register_heap(None, ptr, data.len(), super::RegionKind::HostBuffer, true, true).0
     });
-    let _ = lk.release(tid);
-    if !child_out.is_empty() {
-        let _ = with_host_mut(ctx, |host| host.stdout.push_str(&child_out));
+    let mut result = vec![0u8; ret_sz as usize];
+    let status = call_dispatch(ctx, callback_fid, &[ptr as u64, extra], &mut result);
+    if let Some(id) = region {
+        with_host_mut(ctx, |host| host.shadow.retire_heap(id, super::RetireReason::ScopeExit));
     }
-    match st {
-        Ok(0) => {
-            if n > 0 && with_bytes_mut(out, n, |dst| dst.copy_from_slice(&ret_bytes)).is_none() {
-                TrapCode::Panic as u32
-            } else {
-                0
-            }
-        }
-        Ok(code) => code,
-        Err(_) => TrapCode::Panic as u32,
+    if lock.with_owner(task, |slot| *slot = data).is_err() || lock.release(task).is_err() {
+        return TrapCode::Panic as u32;
     }
+    if status != 0 {
+        return status;
+    }
+    if !result.is_empty() && with_bytes_mut(out, result.len(), |dst| dst.copy_from_slice(&result)).is_none() {
+        return TrapCode::Panic as u32;
+    }
+    0
 }
 
 pub(super) extern "C" fn rt_lock_drop(ctx: *mut JitContext, handle: u64) -> u32 {
@@ -1421,34 +1480,37 @@ mod tests {
     }
 
     #[test]
-    fn lock_holders_enforces_owner_and_clears_on_drop() {
-        let sync = Arc::new(JitSyncState::new());
-        let id = sync.alloc_id();
-        sync.locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Lock::new(vec![1u8; 8], "test_lock", None, None, None));
+    fn lock_enforces_owner_and_clears_on_drop() {
+        let module = Arc::new(Module::new("owners"));
+        let mut host = JitHostState::new(module.clone()).expect("host");
+        let mut bytes = [0u8; 8];
+        let status = crate::trampoline::with_scoped_host(
+            &crate::trampoline::DispatchTable::new(0), &mut host, 1,
+            |ctx| rt_lock_new(ctx, [1u8; 8].as_ptr(), 8, bytes.as_mut_ptr()),
+        );
+        assert_eq!(status, 0);
+        let id = u64::from_ne_bytes(bytes);
 
-        assert_eq!(sync.lock_acquire(id), 0);
-        // Same-thread reentry fails fast instead of spinning forever.
-        assert_eq!(sync.lock_acquire(id), TrapCode::Panic as u32);
+        assert!(host.lock_acquire(id).is_ok());
+        assert!(matches!(host.lock_acquire(id), Err(TrapCode::Panic)));
 
-        // A different thread must not be allowed to release another thread's lock.
-        let other = Arc::clone(&sync);
-        let wrong_rc = std::thread::spawn(move || other.lock_release(id))
-            .join()
-            .expect("thread join");
-        assert_eq!(wrong_rc, TrapCode::Panic as u32);
+        let sync = Arc::clone(&host.sync);
+        let wrong_owner = std::thread::spawn(move || {
+            let other = spawn_child_host(module, sync, Default::default());
+            other.lock_release(id)
+        }).join().expect("thread join");
+        assert_eq!(wrong_owner, Err(TrapCode::Panic));
+        assert_eq!(host.lock_release(id), Ok(()));
+        assert_eq!(host.lock_release(id), Err(TrapCode::Panic));
 
-        assert_eq!(sync.lock_release(id), 0);
-        assert_eq!(sync.lock_release(id), TrapCode::Panic as u32);
-
-        // Dropping while held clears lock_holders immediately and invalidates subsequent ops.
-        assert_eq!(sync.lock_acquire(id), 0);
-        assert!(sync.lock_drop(id));
-        assert!(sync.lock_holders.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        assert_eq!(sync.lock_acquire(id), TrapCode::StaleHandle as u32);
-        assert_eq!(sync.lock_release(id), TrapCode::StaleHandle as u32);
-        assert!(!sync.lock_drop(id));
+        assert!(host.lock_acquire(id).is_ok());
+        assert!(host.sync.lock_drop(id));
+        assert!(matches!(host.lock_acquire(id), Err(TrapCode::StaleHandle)));
+        assert_eq!(host.lock_release(id), Err(TrapCode::StaleHandle));
+        assert!(!host.sync.lock_drop(id));
     }
 }
+
+#[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[path = "net_park_tests.rs"]
+mod net_park_tests;

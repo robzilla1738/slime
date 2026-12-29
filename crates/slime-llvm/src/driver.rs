@@ -1760,32 +1760,32 @@ mod tests {
     }
 
     #[test]
-    fn find_windows_accesskit_prefers_flat_prefix_and_handles_release_layout() {
+    fn find_windows_accesskit_prefers_flat_prefix_and_handles_release_layout() -> std::io::Result<()> {
         let base = unique_temp_dir("slime_ak_win_test");
         let flat = base.join("flat");
-        fs::create_dir_all(flat.join("include")).unwrap();
-        fs::create_dir_all(flat.join("lib")).unwrap();
-        fs::write(flat.join("include/accesskit.h"), "").unwrap();
-        fs::write(flat.join("lib/libaccesskit.a"), "").unwrap();
+        fs::create_dir_all(flat.join("include"))?;
+        fs::create_dir_all(flat.join("lib"))?;
+        fs::write(flat.join("include/accesskit.h"), "")?;
+        fs::write(flat.join("lib/libaccesskit.a"), "")?;
 
         let rel = base.join("release");
-        fs::create_dir_all(rel.join("include")).unwrap();
-        fs::create_dir_all(rel.join("lib/windows/x86_64/mingw/shared")).unwrap();
-        fs::write(rel.join("include/accesskit.h"), "").unwrap();
-        fs::write(rel.join("lib/windows/x86_64/mingw/shared/libaccesskit.a"), "").unwrap();
+        fs::create_dir_all(rel.join("include"))?;
+        fs::create_dir_all(rel.join("lib/windows/x86_64/mingw/shared"))?;
+        fs::write(rel.join("include/accesskit.h"), "")?;
+        fs::write(rel.join("lib/windows/x86_64/mingw/shared/libaccesskit.a"), "")?;
 
         assert_eq!(
             super::find_windows_accesskit("x86_64-pc-windows-gnu", &[flat.clone(), rel.clone()]),
             Some((flat.join("include"), flat.join("lib")))
         );
         assert_eq!(
-            super::find_windows_accesskit("x86_64-pc-windows-gnu", &[rel.clone()]),
+            super::find_windows_accesskit("x86_64-pc-windows-gnu", std::slice::from_ref(&rel)),
             Some((rel.join("include"), rel.join("lib/windows/x86_64/mingw/shared")))
         );
         assert_eq!(
             super::find_windows_accesskit("aarch64-pc-windows-gnu", &[rel]),
             None
         );
-        let _ = fs::remove_dir_all(&base);
+        fs::remove_dir_all(&base)
     }
 }
