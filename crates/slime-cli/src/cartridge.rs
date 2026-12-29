@@ -14,11 +14,11 @@ use slime_interop::swift_emit::{
     SwiftShaderInfo, SwiftVertexColumn,
 };
 use slime_interop::{
-    build_size_why_report, emit_audio_manifest_json, emit_clap_descriptor_header,
+    emit_audio_manifest_json, emit_clap_descriptor_header,
     emit_rust_cartridge, emit_slime_c_header, emit_worklet_cartridge,
-    format_size_why_human, format_size_why_json, is_coff_archive, is_coff_object, is_pe_executable,
+    is_coff_archive, is_coff_object, is_pe_executable,
     parse_coff_archive_size, parse_coff_size, parse_pe_size, AudioContract, CEmitOptions, ClapEmitOptions,
-    ExportModule, InspectTarget, Passing, RustEmitOptions, SizeReport, TargetAbi,
+    ExportModule, Passing, RustEmitOptions, SizeReport, TargetAbi,
 };
 use slime_llvm::{CodegenOptions, OptLevel, Target};
 use slime_mir::{Module as MirModule, Type as MirType};
@@ -59,39 +59,6 @@ pub(crate) fn cmd_why(
     target: Option<&str>,
     json: bool,
 ) -> Result<i32, String> {
-    let path = Path::new(binary);
-    let bytes = fs::read(path).map_err(|e| format!("failed to read `{binary}`: {e}"))?;
-    if is_coff_archive(&bytes) || is_coff_object(&bytes) {
-        if let Some(t) = target {
-            if InspectTarget::parse(t) != Some(InspectTarget::Native) {
-                return Err("target does not match artifact format".into());
-            }
-        }
-        let report = load_size_report_any(path)?;
-        let profile = if report.sections.iter().any(|s| s.name.starts_with(".debug")) {
-            "debug"
-        } else {
-            "unknown"
-        };
-        let r = build_size_why_report(
-            &report,
-            profile,
-            None,
-            Vec::new(),
-            Vec::new(),
-            &Default::default(),
-        );
-        r.verify_invariants()?;
-        println!(
-            "{}",
-            if json {
-                format_size_why_json(&r)
-            } else {
-                format_size_why_human(&r)
-            }
-        );
-        return Ok(0);
-    }
     let out = slime_db::costs::explain_size(binary, source.map(|s| (s, None)), target, json)?;
     println!("{out}");
     Ok(0)

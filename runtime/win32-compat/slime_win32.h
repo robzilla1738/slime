@@ -45,6 +45,11 @@ typedef intptr_t ssize_t;
 #define _PID_T_DEFINED
 typedef int pid_t;
 #endif
+#ifndef STDIN_FILENO
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#endif
 #ifndef _MODE_T_DEFINED
 #define _MODE_T_DEFINED
 typedef int mode_t;
@@ -859,10 +864,10 @@ static inline int slime_link(const char *oldpath, const char *newpath) {
     }
     return 0;
 }
-static inline char *slime_mkstemp(char *tmpl) {
-    if (!tmpl) { errno = EINVAL; return NULL; }
+static inline int slime_mkstemp(char *tmpl) {
+    if (!tmpl) { errno = EINVAL; return -1; }
     size_t n = strlen(tmpl);
-    if (n < 6 || strcmp(tmpl + n - 6, "XXXXXX") != 0) { errno = EINVAL; return NULL; }
+    if (n < 6 || strcmp(tmpl + n - 6, "XXXXXX") != 0) { errno = EINVAL; return -1; }
     static volatile LONG counter = 0;
     for (int attempt = 0; attempt < 128; attempt++) {
         LONG k = InterlockedIncrement(&counter);
@@ -873,11 +878,11 @@ static inline char *slime_mkstemp(char *tmpl) {
             tmpl[n - 6 + (size_t)i] = alphabet[(mix >> (i * 5)) % 36u];
         }
         int fd = _open(tmpl, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
-        if (fd >= 0) return tmpl;
-        if (errno != EEXIST) return NULL;
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
     }
     errno = EEXIST;
-    return NULL;
+    return -1;
 }
 static inline
 int slime_dirfd_path(int fd, char *path, size_t cap) {
@@ -1002,6 +1007,11 @@ static inline int slime_inet_pton(int af, const char *src, void *dst) {
     if (rc == 0) errno = EINVAL;
     return rc;
 }
+static inline int slime_getaddrinfo(const char *node, const char *service,
+    const struct addrinfo *hints, struct addrinfo **res) {
+    slime_wsa_ensure();
+    return getaddrinfo(node, service, hints, res);
+}
 
 /* winsock's in_addr field aliases collide with ordinary C identifiers. */
 #ifdef s_net
@@ -1067,6 +1077,7 @@ static inline int slime_inet_pton(int af, const char *src, void *dst) {
 #define shutdown slime_shutdown
 #define poll slime_poll
 #define inet_pton slime_inet_pton
+#define getaddrinfo slime_getaddrinfo
 #define strdup _strdup
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp

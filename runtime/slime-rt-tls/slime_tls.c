@@ -275,6 +275,9 @@ static const char SLIME_HEALTH_RESP[] =
 static pthread_once_t g_slime_tls_sigpipe_once = PTHREAD_ONCE_INIT;
 
 static void slime_tls_ignore_sigpipe_once(void) {
+#if defined(_WIN32)
+    /* Windows Winsock reports broken pipes through send/recv errors, not signals. */
+#else
     struct sigaction old;
     if (sigaction(SIGPIPE, NULL, &old) == 0 && old.sa_handler == SIG_DFL) {
         struct sigaction sa;
@@ -283,6 +286,7 @@ static void slime_tls_ignore_sigpipe_once(void) {
         (void)sigemptyset(&sa.sa_mask);
         (void)sigaction(SIGPIPE, &sa, NULL);
     }
+#endif
 }
 
 static void disable_sigpipe(int fd) {
