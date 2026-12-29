@@ -75,3 +75,35 @@ for name, raw in found:
         sys.exit(f"error: theorem {name} depends on disallowed axioms: {sorted(bad)}")
 print(f"PASS: axiom audit verified {total}/8 theorems (only standard Lean axioms).")
 PY
+
+# Regression check: a move must be blocked while a view of the moved owner is
+# live, and the view must not be readable.  This exact program must be rejected
+# by the machine-checked checker (checkProgram returns none).
+EVAL_LOG="$(mktemp "${TMPDIR:-/tmp}/slime-e05-eval.XXXXXX")"
+trap 'rm -f "$AXIOM_LOG" "$EVAL_LOG"' EXIT
+if ! LEAN_PATH="$DIR/.lake/build/lib/lean" lean --stdin >"$EVAL_LOG" 2>&1 <<'LEAN'
+import OwnershipCore
+open Slime.E05
+#eval
+  let init : State := {
+    env := fun _ => Binding.unbound
+    mem := { live := fun _ => false, gen := fun _ => 0 }
+    stored := fun _ => []
+    loans := []
+  }
+  match checkProgram init [.alloc 1 1, .borrow 2 1, .move 1 3, .readVar 2] with
+  | none => "REJECTED"
+  | some _ => "ACCEPTED"
+LEAN
+then
+  echo "ERROR: Lean evaluation of the move+view regression failed to compile:" >&2
+  cat "$EVAL_LOG" >&2
+  exit 1
+fi
+EVAL_RESULT="$(tr -d '\r\n"' < "$EVAL_LOG" | sed 's/[[:space:]]*$//')"
+if [ "$EVAL_RESULT" != "REJECTED" ]; then
+  echo "ERROR: move with a live view must be rejected; Lean evaluated to: $EVAL_RESULT" >&2
+  cat "$EVAL_LOG" >&2
+  exit 1
+fi
+echo "PASS: Lean rejects move with live view and stale view read (REJECTED)."
