@@ -402,3 +402,31 @@ Observed: `R13_ATTACK_OK files=930 edits=100000 seed=0x123456789abcdef0`, follow
   `slime-hir/src/lower.rs`, held by another active order.
 - No external/Linux/hardware checks are needed for this editor-index repair; no publication or
   release action was taken.
+
+## Independent review by cypress, second return and follow-up
+
+I did not author the implementation. I ran 86fea2be in a detached worktree.
+The earlier callback swap and my new valid-invalid-generation check passed,
+but seed 4815162342 lost 18 E0221 diagnostics on the third edit to
+`apps/slimegrep/native.slime`. I returned that revision. The fix at
+4a65652b9ba8574d0af5718cff529083c93f4322 checks validated module metadata
+and includes changed attributes in the cache key. I also reviewed declaration
+anchors, checked byte offsets and local ordinals, and the fresh-index path
+for untranslatable edits.
+
+My additional equal-length header regression toggles the trusted attribute
+four times without changing any declaration bytes. Both editor generations
+must agree on the entire index and E0221 must appear only without the
+attribute. The following passed on the submitted code plus that test.
+This was an ARM64 macOS host with Rust 1.100.1, LLVM 23.1.8 and two Cargo jobs.
+
+- `cargo test --release --locked -p slime-db --test editor_identity -- --test-threads=2` passed 18 tests including 10,000 mixed edits in 12.83 s.
+- `R13_ATTACK_EDITS=100000 R13_ATTACK_SEED=4815162342 cargo test --release --locked -p slime-db --test r13_repo_attack -- --nocapture` passed in 67.33 s. A second independent seed, `87345390873`, passed in 62.44 s. Each covered all 959 files with zero observed differences.
+- `cargo test --release --locked -p slime-lsp -p slime-db --lib --test db_suite --test lsp_e2e -- --test-threads=2` passed 49 database and six end-to-end LSP cases.
+
+| Run | Log SHA-256 |
+|---|---|
+| Editor | 0e2a0e983d4a771f62c4979907e38535a677033330b85bf574311cfa4cdcd018 |
+| Previous failure | 3f40a39d1f3c00e0c4705852946d7f4b6b133f8c1638c63a55324783c92cbe8b |
+| New seed | 712130e9365999d548264cc4ec6416a3a8e397244020d9c43b49bafb1400cee8 |
+| Database and LSP | a986ca27470f3cf05ec72d39dd0056fc1c7a6c34be278c9b0022a5c11375d7dc |
