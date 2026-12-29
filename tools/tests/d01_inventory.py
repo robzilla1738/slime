@@ -110,8 +110,10 @@ def sequence(owner, setup):
         yield case("fill", "v.fill(37u32)", "assert v[n - 1usize] == 37u32", repeats=512)
         yield Case(f"{owner}.copy_from", setup + '''
             let mut other: Vec<u32> = Vec.with_capacity(n)
-            for i in 0usize..n { other.push(42u32) }
-        ''', "v.copy_from(other.as_slice())", "assert v[0usize] == 42u32")
+            for i in 0usize..n { other.push(i.to_u32() + round.to_u32() + 42u32) }
+        ''', "v.copy_from(other.as_slice())",
+                   "for i in 0usize..n { assert v[i] == i.to_u32() + round.to_u32() + 42u32 }",
+                   repeats=512)
 
 
 def vectors():
@@ -257,10 +259,10 @@ def stores():
         yield read(owner + ".get", setup, f"v.get({key}).unwrap().x")
         verify = "assert v.len() == n"
         if not is_table:
-            verify += "\nassert v.get(n-1usize).unwrap().x == n.to_u32()-1u32"
+            verify += "\nfor i in 0usize..n { let r = v.get(i).unwrap(); assert r.x == i.to_u32() && r.y == 1u32 }"
         yield Case(owner + "." + method, create, "for i in 0usize..n { " + put + " }", verify, repeats=128)
         yield Case(owner + ".try_" + method, create, "for i in 0usize..n { assert v.try_" + method +
-                   "(" + row + ").is_ok() }", verify, repeats=128)
+                   "(" + row + ").is_ok() }", verify, repeats=512)
         yield Case(owner + ".remove", setup, f"let _ = v.remove({key})",
                    "assert v.len() == n-1usize", repeats=512)
         if is_table:
@@ -274,7 +276,11 @@ def stores():
         yield Case(owner + ".retain_mut", setup, "v.retain_mut(|mut r| r.x % 2u32 == 1u32)",
                    "assert v.len() == n / 2usize", repeats=128)
         convert = "into_columns" if is_table else "into_table"
-        yield Case(owner + "." + convert, setup, f"let out = v.{convert}()", "assert out.len() == n", repeats=64)
+        # Reading every converted row keeps conversion work observable after the timer.
+        contents = ("for i in 0usize..n { assert out.get(i).unwrap().x == i.to_u32() }" if is_table else
+                    "let mut i = 0u32\nfor id,r in out { assert r.x == i; i += 1u32 }\nassert i == n.to_u32()")
+        yield Case(owner + "." + convert, setup, f"let out = v.{convert}()",
+                   "assert out.len() == n\n" + contents, repeats=512)
         if is_table:
             yield Case("table.for_each_pair_mut", setup,
                        "v.for_each_pair_mut(|mut a,mut b| { a.x += b.y })",
@@ -285,7 +291,7 @@ def stores():
             yield Case("columns.reserve", setup, "v.reserve(n)", "assert v.capacity() >= n+n", repeats=64)
             yield Case("columns.clear", setup, "v.clear()", "assert v.is_empty()", repeats=512)
             yield Case("columns.set", setup, "for i in 0usize..n { v.set(i," + first + ") }",
-                       "assert v.get(n - 1usize).unwrap().x == 0u32")
+                       "for i in 0usize..n { assert v.get(i).unwrap().x == 0u32 }", repeats=512)
             yield Case("columns.pop", setup, "for i in 0usize..n { sink += v.pop().unwrap().x.to_u64() }",
                        "assert v.is_empty()")
 
