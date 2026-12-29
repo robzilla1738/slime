@@ -51,12 +51,6 @@
   }
  },
  "active": {
-  "E01": {
-   "agent": "willow",
-   "branch": "v0.1.0/work/E01-can-a-gpu-match-the-cpu-bit-for-bit-at-a",
-   "since": "2026-12-29T05:46:30Z",
-   "until": "2026-12-29T17:46:30Z"
-  },
   "E04": {
    "agent": "thistle",
    "branch": "v0.1.0/work/E04-can-every-edit-be-answered-in-ten-millis",
@@ -283,6 +277,14 @@
   }
  },
  "review": {
+  "E01": {
+   "agent": "willow",
+   "branch": "v0.1.0/work/E01-can-a-gpu-match-the-cpu-bit-for-bit-at-a",
+   "commit": "2bc420035017a901592b71d0e5e38504b951f68a",
+   "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
+   "since": "2026-12-29T05:46:30Z",
+   "submitted": "2026-12-29T06:16:22Z"
+  },
   "E02": {
    "agent": "basil",
    "branch": "v0.1.0/work/E02-can-multicore-runs-replay-from-lock-orde",
