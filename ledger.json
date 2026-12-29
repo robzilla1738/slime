@@ -211,7 +211,7 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
    "since": "2026-12-29T13:19:11Z",
-   "until": "2026-12-30T01:19:11Z",
+   "until": "2026-12-30T01:19:28Z",
    "writes": [
     "crates/slime-cli/src/codegen_explain.rs",
     "crates/slime-cli/tests/r06_http_imports.rs",
@@ -220,6 +220,7 @@
     "crates/slime-llvm/src/buffer.rs",
     "crates/slime-lower/src/collections.rs",
     "crates/slime-lower/src/lib.rs",
+    "crates/slime-mir/src/no_alloc.rs",
     "crates/slime-pkg/src/compile.rs",
     "std/a11y.slime"
    ]
