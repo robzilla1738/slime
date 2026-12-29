@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
-const windows = workflow.split('\n  windows-msvc:\n')[1]?.split('\n  cross-targets:\n')[0];
+const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url)), 'utf8');
+const windowsJob = (text) => text.replace(/\r\n/g, '\n').split('\n  windows-msvc:\n')[1]?.split('\n  cross-targets:\n')[0];
+const windows = windowsJob(workflow);
 const baseline = JSON.parse(readFileSync(fileURLToPath(new URL('../../docs/v0.1.0/baseline.json', import.meta.url)), 'utf8'));
 
 test('Windows qualifies the full Rust workspace and Wasm crate on the tested commit', () => {
@@ -18,6 +19,10 @@ test('Windows qualifies the full Rust workspace and Wasm crate on the tested com
   assert.match(windows, /ci_result\.mjs record --job windows-msvc/);
 });
 
+test('the Windows workflow check accepts CRLF checkouts', () => {
+  assert.equal(windowsJob(workflow.replace(/\r?\n/g, '\r\n')), windows);
+});
+
 test('the promotion gate requires every platform full-suite receipt', () => {
   assert.deepEqual(baseline.ci.required_steps, {
     linux: ['ci-suite'],
@@ -26,4 +31,10 @@ test('the promotion gate requires every platform full-suite receipt', () => {
     'windows-msvc': ['workspace-clippy', 'workspace-tests', 'wasm-tests', 'coff-tests'],
   });
   assert.ok(baseline.ci.minimum_counts['windows-msvc'].tests_passed >= 1000);
+});
+
+test('Slime sources and the standard package keep LF bytes on Windows', () => {
+  const attributes = readFileSync(fileURLToPath(new URL('../../.gitattributes', import.meta.url)), 'utf8');
+  assert.match(attributes, /^\*\.slime text eol=lf$/m);
+  assert.match(attributes, /^std\/\*\* text eol=lf$/m);
 });
