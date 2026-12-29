@@ -196,28 +196,6 @@
     "docs/spec/01-grammar-and-types.md"
    ]
   },
-  "R13": {
-   "agent": "flint",
-   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
-   "commit": "59bfab3d4a03359b9b46e5a3827b6a3012b98b94",
-   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
-   "returned": "59bfab3d passed independent callback swaps across multibyte comments, the 10k mixed trial and the 100k trial on 930 files. The raised storage requirement is incomplete. Shift::relocate derives relative positions transiently, then apply_shifts and restore_same_bindings rewrite every absolute span and target in the moved declarations. A move must update the declaration base once with persistent relative entries. Prove unchanged per-declaration storage on a move. Both new large tests also report unexpected skips to R01. Run them as real release gates without weakening the skip policy.",
-   "since": "2026-12-29T04:41:56Z",
-   "submitted": "2026-12-29T07:26:18Z",
-   "until": "2026-12-30T00:06:16Z",
-   "writes": [
-    "crates/slime-db/src/codelens.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/fix_ctx.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/index/relocate.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-db/tests/db_suite.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-lsp/tests/lsp_e2e.rs"
-   ]
-  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
