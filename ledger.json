@@ -184,11 +184,13 @@
    "returned": "String.len currently tests str.len, Slice.len uses a fixed array, and the verifier accepts a string literal as proof of Vec, Map, Slice or vec2 length. Bind receiver-specific rows to real examples and check the cross-type substitutions.",
    "since": "2026-12-29T12:39:55Z",
    "submitted": "2026-12-29T13:15:13Z",
-   "until": "2026-12-30T01:22:57Z",
+   "until": "2026-12-30T01:29:11Z",
    "writes": [
     ".github/workflows/ci.yml",
     "conformance",
-    "crates/slime-check/examples/conformance_receivers.rs"
+    "crates/slime-check/examples/conformance_receivers.rs",
+    "crates/slime-cli/src/db_rpc.rs",
+    "crates/slime-cli/tests/h04_db_first_use.rs"
    ]
   },
   "R06": {
