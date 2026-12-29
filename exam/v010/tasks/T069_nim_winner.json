@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T069",
+  "slug": "nim_winner",
+  "title": "Nim position winner",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line of space-separated non-negative heap sizes from standard input. Under normal-play Nim where a player removes any positive number from one heap and the player with no move loses, print `first` if the starting player has a winning strategy, otherwise `second`. Print `ERR` for empty or invalid input. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 2 3\n",
+      "expected_stdout": "second\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 1\n",
+      "expected_stdout": "second\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T069.json"
+}

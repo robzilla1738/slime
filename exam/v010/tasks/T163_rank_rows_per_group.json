@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T163",
+  "slug": "rank_rows_per_group",
+  "title": "Dense rank rows within groups",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read `<group> <score>` lines from standard input with integer score (ignore malformed lines). For each group sorted by name, sort its rows by score descending (ties share the same rank, where rank is the 1-based position of the first occurrence in descending order), and print `<group> rank=<r> score=<v>` for each row in that descending score order.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a 10\na 20\nb 5\n",
+      "expected_stdout": "a rank=1 score=20\na rank=2 score=10\nb rank=1 score=5\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a 7\na 7\na 3\n",
+      "expected_stdout": "a rank=1 score=7\na rank=1 score=7\na rank=3 score=3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T163.json"
+}

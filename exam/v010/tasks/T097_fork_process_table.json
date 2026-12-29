@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T097",
+  "slug": "fork_process_table",
+  "title": "Fork process table",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate a process table from standard input commands: `FORK <ppid>` creates the next PID starting at 1 (ppid 0 means init; otherwise ppid must be a live PID), records it and prints `pid=<new> ppid=<ppid>`, else `err`; `EXIT <pid>` removes a live PID printing `ok`, else `err`; `PS` prints `ps=` followed by live PIDs ascending, comma-separated; unknown commands print `err`. Finally print `live=<count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "FORK 0\nFORK 1\nPS\nEXIT 2\nPS\n",
+      "expected_stdout": "pid=1 ppid=0\npid=2 ppid=1\nps=1,2\nok\nps=1\nlive=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "FORK 9\nEXIT 1\n",
+      "expected_stdout": "err\nerr\nlive=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T097.json"
+}

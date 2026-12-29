@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T046",
+  "slug": "connection_pool_tracker",
+  "title": "Connection pool state tracker",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input, one per line: `OPEN id`, `ACQUIRE id`, `RELEASE id`, `CLOSE id`. Rules: OPEN succeeds only for an id not currently open; ACQUIRE succeeds only for an open, idle id; RELEASE succeeds only for an open, busy id; CLOSE succeeds only for an open, idle id. For each recognized command print `ok` on success or `err` on invalid state transition. Ignore other lines. Finally print `open=<open count> busy=<busy count>` on its own line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "OPEN a\nACQUIRE a\nRELEASE a\nCLOSE a\n",
+      "expected_stdout": "ok\nok\nok\nok\nopen=0 busy=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "OPEN a\nACQUIRE a\nCLOSE a\nOPEN a\n",
+      "expected_stdout": "ok\nok\nerr\nerr\nopen=1 busy=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T046.json"
+}

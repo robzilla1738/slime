@@ -1,0 +1,39 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T127",
+  "slug": "notes_app_fs",
+  "title": "File-backed notes app",
+  "category": "apps",
+  "rust_shape": true,
+  "rust_shape_note": "clap/fs-backed notes CLI using capability-granted files",
+  "prompt": "You have a capability-granted current directory. Read command lines from standard input: `NEW <name>` creates an empty note if the name is valid ([A-Za-z0-9._-]+, no slash) and absent, printing `ok`, else `err`; `APPEND <name> <text>` appends `<text>` followed by a newline to the note (creating it if absent) and prints `ok` if valid, else `err`; `READ <name>` prints `content:` then each line of the note on its own line, or `missing` if absent/invalid; `LIST` prints `files=` followed by all directory entries sorted and comma-separated; `DELETE <name>` removes the file and prints `deleted`, or `missing` if absent; other lines print `err`. Files persist in the granted directory.",
+  "capabilities": [
+    "Stdio",
+    "Fs"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "NEW a.txt\nAPPEND a.txt hello\nREAD a.txt\nLIST\n",
+      "expected_stdout": "ok\nok\ncontent:\nhello\nfiles=a.txt\n",
+      "expected_files": {
+        "a.txt": "hello\n"
+      }
+    },
+    {
+      "name": "public-2",
+      "stdin": "BAD\nDELETE x\n",
+      "expected_stdout": "err\nmissing\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T127.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T159",
+  "slug": "dedupe_id_keep_last",
+  "title": "Deduplicate records by id keeping last",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read comma-separated records from standard input (ignore blank lines and lines whose first field is empty after trimming). For each distinct first-field id keep only the last record verbatim (trimmed). Print the retained records sorted by id, then `rows=<distinct id count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1,a\n2,b\n1,c\n",
+      "expected_stdout": "1,c\n2,b\nrows=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x,1\nx,2\n",
+      "expected_stdout": "x,2\nrows=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T159.json"
+}

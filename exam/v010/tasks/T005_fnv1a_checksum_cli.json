@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T005",
+  "slug": "fnv1a_checksum_cli",
+  "title": "FNV-1a 64 checksum tool",
+  "category": "tools",
+  "rust_shape": true,
+  "rust_shape_note": "std::hash / checksum file utility with hex digest output",
+  "prompt": "Read all bytes from standard input. Compute the 64-bit FNV-1a hash of those exact bytes (offset basis 14695981039346656037, prime 1099511628211, wrapping 64-bit arithmetic). Print `<16 lowercase hex digits> <input byte count>` followed by a newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "abc\n",
+      "expected_stdout": "fc17b183ee074373 4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "hello world\n",
+      "expected_stdout": "782e1488cd5a68b7 12\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T005.json"
+}

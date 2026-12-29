@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T153",
+  "slug": "log_percentile_job",
+  "title": "Latency log percentile report",
+  "category": "data_jobs",
+  "rust_shape": true,
+  "rust_shape_note": "Rust tracing/metrics log aggregation with nearest-rank percentiles",
+  "prompt": "Read log lines from standard input; each non-empty line's last whitespace-separated token is an integer latency (ignore lines whose last token is not an integer). Sort the collected values ascending. Using nearest-rank percentile with 1-based rank `ceil(p*n/100)` (index `(p*n+99)/100 - 1`, clamped), print `count=<n> p50=<value> p90=<value> p99=<value>`, or `count=0` when no values exist.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "GET / 12\nPOST /x 40\nGET /y 20\n",
+      "expected_stdout": "count=3 p50=20 p90=40 p99=40\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a 5\nb 1\n",
+      "expected_stdout": "count=2 p50=1 p90=5 p99=5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T153.json"
+}

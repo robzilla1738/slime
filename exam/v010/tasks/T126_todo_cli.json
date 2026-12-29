@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T126",
+  "slug": "todo_cli",
+  "title": "TODO list command-line app",
+  "category": "apps",
+  "rust_shape": true,
+  "rust_shape_note": "clap-style TODO command-line application with state",
+  "prompt": "Read command lines from standard input: `ADD <text>` appends a not-done item using the remainder of the line after `ADD ` and prints `ok`; `DONE <n>` marks 1-based item n done printing `ok` or `err`; `REMOVE <n>` removes 1-based item n printing `ok` or `err`; `LIST` prints one line `<n> <x|_> <text>` per item in order (`x` if done else `_`), then `total=<n> done=<done count>`; anything else prints `err`. Ignore empty lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ADD buy milk\nADD write exam\nDONE 1\nLIST\n",
+      "expected_stdout": "ok\nok\nok\n1 x buy milk\n2 _ write exam\ntotal=2 done=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "ADD one\nREMOVE 2\nLIST\n",
+      "expected_stdout": "ok\nerr\n1 _ one\ntotal=1 done=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T126.json"
+}

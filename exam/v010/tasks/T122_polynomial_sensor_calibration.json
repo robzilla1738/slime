@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T122",
+  "slug": "polynomial_sensor_calibration",
+  "title": "Quadratic sensor calibration",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 has three integers `a b c` defining calibration polynomial `a*x^2 + b*x + c`; each later non-empty line is an integer raw value x (ignore non-integer lines). For each valid x print the integer polynomial value on its own line. Print `ERR` if the coefficient line is missing/malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 2 3\n0\n2\n",
+      "expected_stdout": "3\n11\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0 1 0\n-4\n5\n",
+      "expected_stdout": "-4\n5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T122.json"
+}

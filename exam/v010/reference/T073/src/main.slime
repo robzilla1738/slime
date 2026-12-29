@@ -1,0 +1,49 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() != 5usize { println("ERR"); return }
+    let mut g: Vec<u8> = Vec.new()
+    let mut i = 0usize
+    while i < 5usize {
+        let b = lines[i].as_bytes()
+        if b.len() != 5usize { println("ERR"); return }
+        let mut j = 0usize
+        while j < 5usize { g.push(b[j]); j += 1usize }
+        i += 1usize
+    }
+    let mut cap = 0i64
+    i = 0usize
+    while i < 5usize {
+        let mut j = 0usize
+        while j < 5usize {
+            if g[i * 5usize + j] == 87u8 {
+                let mut lib = false
+                let mut d = 0usize
+                while d < 4usize {
+                    let di: [i64; 4] = [1i64, -1i64, 0i64, 0i64]
+                    let dj: [i64; 4] = [0i64, 0i64, 1i64, -1i64]
+                    let ni = i.to_i64() + di[d]; let nj = j.to_i64() + dj[d]
+                    if ni >= 0i64 && ni < 5i64 && nj >= 0i64 && nj < 5i64 {
+                        if g[ni.to_usize() * 5usize + nj.to_usize()] == 46u8 { lib = true }
+                    }
+                    d += 1usize
+                }
+                if !lib { cap += 1i64 }
+            }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    println("captured={cap}")
+}

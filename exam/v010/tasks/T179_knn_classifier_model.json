@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T179",
+  "slug": "knn_classifier_model",
+  "title": "k-nearest-neighbour classifier",
+  "category": "models",
+  "rust_shape": true,
+  "rust_shape_note": "Rust ML classifier over feature vectors and labels",
+  "prompt": "Read from standard input: line 1 is positive integer k; zero or more lines `<x> <y> <label>` with integer coordinates and single-word label; the last line is query `<qx> <qy>`. Compute squared Euclidean distance from query to each point; choose the k nearest (or all if fewer), breaking equal-distance ties by ascending label bytes. Predict the majority label among the chosen points, breaking count ties by lexicographically smallest label. Print `predicted=<label>`. Print `ERR` if malformed, k<=0, or no points.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3\n0 0 A\n2 2 B\n1 1 A\n0 0\n",
+      "expected_stdout": "predicted=A\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1\n0 0 A\n1 1 B\n1 0\n",
+      "expected_stdout": "predicted=A\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T179.json"
+}

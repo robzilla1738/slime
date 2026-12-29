@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T170",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "a,b\n,\n",
+      "expected_stdout": "columns=2 rows=1 malformed=0\ncol 0 a\ncol 1 b\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "h\n",
+      "expected_stdout": "columns=1 rows=0 malformed=0\ncol 0 h\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "",
+      "expected_stdout": "ERR\n"
+    }
+  ]
+}

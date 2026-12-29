@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T141",
+  "slug": "ticket_booking_app",
+  "title": "Seat booking system",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is positive integer venue capacity (number of seats); each later line is `BOOK <seat>`, `CANCEL <seat>`, or `STATUS`. BOOK reserves a free seat printing `ok`, or `err` if already booked; CANCEL frees a booked seat printing `ok`, or `err` if not booked; STATUS prints `booked=<count>`. Other lines print `err`. Finally print `booked=<final count>`. Print `ERR` for missing/non-positive capacity.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10\nBOOK a1\nBOOK a1\nCANCEL a1\nSTATUS\n",
+      "expected_stdout": "ok\nerr\nok\nbooked=0\nbooked=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1\nCANCEL x\n",
+      "expected_stdout": "err\nbooked=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T141.json"
+}

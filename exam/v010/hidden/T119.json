@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T119",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "STEP 1\nSTEP 1\nSTEP 1\nSTEP 1\n",
+      "expected_stdout": "phase=1\nphase=2\nphase=3\nphase=0\nphase=0 steps=4\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "STEP -1\n",
+      "expected_stdout": "phase=3\nphase=3 steps=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "RESET\n",
+      "expected_stdout": "ok\nphase=0 steps=0\n"
+    }
+  ]
+}

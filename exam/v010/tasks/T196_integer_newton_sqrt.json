@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T196",
+  "slug": "integer_newton_sqrt",
+  "title": "Integer square root by Newton iteration",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line containing a non-negative integer N from standard input. Compute floor(sqrt(N)) using integer Newton iteration (`x=N; y=(x+N/x)/2` until `y >= x`, starting with special case N=0). Print the result on one line. Print `ERR` for malformed or negative input.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "16\n",
+      "expected_stdout": "4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "10\n",
+      "expected_stdout": "3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T196.json"
+}

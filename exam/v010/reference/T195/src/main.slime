@@ -1,0 +1,39 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn fx(x: i64) -> i64 { x * x }
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let p = input.split_whitespace()
+    if p.len() != 3usize { println("ERR"); return }
+    let a = match p[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let b = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let n = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if n <= 0i64 { println("ERR"); return }
+    let mut num = fx(a) + fx(b)
+    let mut i = 1i64
+    while i < n {
+        let x = a + (b - a) * i / n
+        num += 2i64 * fx(x)
+        i += 1i64
+    }
+    let top = num * (b - a) * 1000i64
+    let den = 2i64 * n
+    let scaled = if top >= 0i64 { (top + den / 2i64) / den } else { -(((-top) + den / 2i64) / den) }
+    let neg = scaled < 0i64
+    let aa = if neg { -scaled } else { scaled }
+    let whole = aa / 1000i64
+    let frac = aa % 1000i64
+    let sign = if neg { "-" } else { "" }
+    if frac < 10i64 { println("integral={sign}{whole}.00{frac}") }
+    else if frac < 100i64 { println("integral={sign}{whole}.0{frac}") }
+    else { println("integral={sign}{whole}.{frac}") }
+}

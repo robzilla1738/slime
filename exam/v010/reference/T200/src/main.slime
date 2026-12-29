@@ -1,0 +1,31 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut tp = 0i64; let mut tn = 0i64; let mut fp = 0i64; let mut fneg = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() != 2usize { continue }
+        let pred = match p[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        let lab = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        if (pred != 0i64 && pred != 1i64) || (lab != 0i64 && lab != 1i64) { continue }
+        if pred == 1i64 && lab == 1i64 { tp += 1i64 }
+        else if pred == 0i64 && lab == 0i64 { tn += 1i64 }
+        else if pred == 1i64 && lab == 0i64 { fp += 1i64 }
+        else { fneg += 1i64 }
+    }
+    let total = tp + tn + fp + fneg
+    let acc = if total > 0i64 { (tp + tn) * 1000000i64 / total } else { 0i64 }
+    let prec = if tp + fp > 0i64 { tp * 1000000i64 / (tp + fp) } else { 0i64 }
+    let rec = if tp + fneg > 0i64 { tp * 1000000i64 / (tp + fneg) } else { 0i64 }
+    println("tp={tp} tn={tn} fp={fp} fn={fneg} accuracy_ppm={acc} precision_ppm={prec} recall_ppm={rec}")
+}

@@ -1,0 +1,44 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    let pat = if lines.len() > 0usize { lines[0usize].as_bytes() } else { "".as_bytes() }
+    let text = if lines.len() > 1usize { lines[1usize].as_bytes() } else { "".as_bytes() }
+    let mut i = 0usize
+    let mut j = 0usize
+    let mut star = -1i64
+    let mut mark = 0usize
+    let mut ok = true
+    while j < text.len() {
+        if i < pat.len() && (pat[i] == 63u8 || pat[i] == text[j]) {
+            i += 1usize
+            j += 1usize
+        } else if i < pat.len() && pat[i] == 42u8 {
+            star = i.to_i64()
+            mark = j
+            i += 1usize
+        } else if star >= 0i64 {
+            i = (star + 1i64).to_usize()
+            mark += 1usize
+            j = mark
+        } else {
+            ok = false
+            break
+        }
+    }
+    if ok {
+        while i < pat.len() && pat[i] == 42u8 { i += 1usize }
+        ok = i == pat.len()
+    }
+    if ok { println("match") } else { println("no") }
+}

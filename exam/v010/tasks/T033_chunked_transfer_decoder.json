@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T033",
+  "slug": "chunked_transfer_decoder",
+  "title": "HTTP chunked transfer decoder",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read chunked HTTP body framing from standard input, one chunk size line (hexadecimal, optional `;ext` suffix ignored) followed by one data line containing exactly that many ASCII characters. A zero-size chunk ends the body; remaining lines are ignored. If a size is invalid or a data line length does not equal its chunk size, print `ERR`. Otherwise print the concatenated body on its own line, then `bytes=<decoded byte count>` on the next line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "5\nhello\n6\n world\n0\n",
+      "expected_stdout": "hello world\nbytes=11\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\nabc\n0\n",
+      "expected_stdout": "abc\nbytes=3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T033.json"
+}

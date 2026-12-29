@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T175",
+  "slug": "csv_data_quality_report",
+  "title": "CSV data quality report",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read CSV from standard input: first non-empty line is the header; later non-empty lines with the same column count are data rows (skip mismatched rows). For each column in header order count data rows, empty/whitespace-only cells, and min/max among integer cells (min and max print 0 when there are no integer cells). Print `<trimmed column> count=<n> empty=<n> min=<min> max=<max>` per column. Print `ERR` if fewer than two non-empty lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a,b\n1,\n5,x\n",
+      "expected_stdout": "a count=2 empty=0 min=1 max=5\nb count=2 empty=1 min=0 max=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a\n3\n",
+      "expected_stdout": "a count=1 empty=0 min=3 max=3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T175.json"
+}

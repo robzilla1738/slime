@@ -1,0 +1,27 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() != 3usize { continue }
+        let v = match p[0usize].as_str().parse.<i64>() { Ok(x) => x, Err(_) => { println("err"); continue } }
+        let a = p[1usize].as_str(); let b = p[2usize].as_str()
+        if a == "km" && b == "mi" { println(v * 621i64 / 1000i64) }
+        else if a == "mi" && b == "km" { println(v * 1609i64 / 1000i64) }
+        else if a == "c" && b == "f" { println(v * 9i64 / 5i64 + 32i64) }
+        else if a == "f" && b == "c" { println((v - 32i64) * 5i64 / 9i64) }
+        else if a == "kg" && b == "lb" { println(v * 2205i64 / 1000i64) }
+        else if a == "lb" && b == "kg" { println(v * 4536i64 / 10000i64) }
+        else { println("err") }
+    }
+}

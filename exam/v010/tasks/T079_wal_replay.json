@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T079",
+  "slug": "wal_replay",
+  "title": "Write-ahead log replayer",
+  "category": "kernels",
+  "rust_shape": true,
+  "rust_shape_note": "storage/kernel WAL replay over SET/DEL/checkpoint records",
+  "prompt": "Replay a simple write-ahead log from standard input. Commands, one per line: `SET key value...` (key is the next whitespace-delimited token, value is the remainder of the line after the single space following key, preserved verbatim), `DEL key`, and `CHK` (checkpoint). On `CHK` print `chk=` followed by comma-separated `key:value` pairs for currently live keys sorted by key, or `chk=` if empty. Ignore blank lines and unknown commands. After replay, print each live key sorted as `key=value`, then `count=<number of live keys>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "SET a 1\nSET b hello world\nDEL a\n",
+      "expected_stdout": "b=hello world\ncount=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "SET x 1\nCHK\nSET x 2\n",
+      "expected_stdout": "chk=x:1\nx=2\ncount=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T079.json"
+}

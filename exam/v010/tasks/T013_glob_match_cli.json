@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T013",
+  "slug": "glob_match_cli",
+  "title": "Glob pattern matcher",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: a pattern and a subject string. `*` matches any sequence of zero or more bytes; `?` matches exactly one byte; every other byte matches itself; the whole subject must match. ASCII only. Print `match` if the subject matches the pattern, otherwise `no`, followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "*.slime\nmain.slime\n",
+      "expected_stdout": "match\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a?c\nac\n",
+      "expected_stdout": "no\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T013.json"
+}

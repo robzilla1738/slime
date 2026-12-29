@@ -1,0 +1,46 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn parse_ver(v: str, mut out: Vec<i64>) -> bool {
+    let parts = v.split(".")
+    if parts.len() != 3usize { return false }
+    let mut i = 0usize
+    while i < 3usize {
+        let p = parts[i].trim()
+        if p.len() == 0usize { return false }
+        match p.parse.<i64>() {
+            Ok(n) => { if n < 0i64 { return false }; out.push(n) },
+            Err(_) => { return false },
+        }
+        i += 1usize
+    }
+    true
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let parts = input.trim().split_whitespace()
+    if parts.len() != 2usize { println("ERR"); return }
+    let mut a: Vec<i64> = Vec.new()
+    let mut b: Vec<i64> = Vec.new()
+    if !parse_ver(parts[0usize].as_str(), mut a) || !parse_ver(parts[1usize].as_str(), mut b) {
+        println("ERR")
+        return
+    }
+    let mut cmp = 0i32
+    let mut i = 0usize
+    while i < 3usize {
+        if a[i] < b[i] { cmp = -1; break }
+        if a[i] > b[i] { cmp = 1; break }
+        i += 1usize
+    }
+    println(cmp)
+}

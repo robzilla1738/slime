@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T150",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "A -1 2\nA -2 3\n",
+      "expected_stdout": "A temp=-1 humidity=2\ncities=1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "X 10 20\n",
+      "expected_stdout": "X temp=10 humidity=20\ncities=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "",
+      "expected_stdout": "cities=0\n"
+    }
+  ]
+}

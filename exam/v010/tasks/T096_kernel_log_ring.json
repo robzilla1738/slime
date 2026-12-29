@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T096",
+  "slug": "kernel_log_ring",
+  "title": "Bounded kernel log ring",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is non-negative integer capacity C; each later line is one log message (including empty lines). Keep only the most recent C messages in arrival order; every message dropped because the buffer was full (or because C is zero) increments the dropped counter. Print the surviving messages in arrival order, one per line, then print `dropped=<count> lines=<surviving count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\nfirst\nsecond\nthird\n",
+      "expected_stdout": "second\nthird\ndropped=1 lines=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0\na\nb\n",
+      "expected_stdout": "dropped=2 lines=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T096.json"
+}

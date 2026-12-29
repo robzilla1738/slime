@@ -1,0 +1,69 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut pids: Vec<i64> = Vec.new()
+    let mut ppids: Vec<i64> = Vec.new()
+    let mut nextpid = 1i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        let op = p[0usize].as_str()
+        if op == "FORK" && p.len() == 2usize {
+            let pp = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("err"); continue } }
+            let mut ok = pp == 0i64
+            if pp != 0i64 {
+                let mut i = 0usize
+                while i < pids.len() { if pids[i] == pp { ok = true }; i += 1usize }
+            }
+            if !ok { println("err"); continue }
+            let pid = nextpid; nextpid += 1i64
+            pids.push(pid); ppids.push(pp)
+            println("pid={pid} ppid={pp}")
+        } else if op == "EXIT" && p.len() == 2usize {
+            let pid = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
+            let mut idx = -1i64
+            let mut i = 0usize
+            while i < pids.len() { if pids[i] == pid { idx = i.to_i64(); break }; i += 1usize }
+            if idx < 0i64 { println("err") }
+            else {
+                let fi = idx.to_usize()
+                let _ = pids.remove(fi); let _ = ppids.remove(fi)
+                println("ok")
+            }
+        } else if op == "PS" {
+            let mut sorted: Vec<i64> = Vec.new()
+            let mut i = 0usize
+            while i < pids.len() { sorted.push(pids[i]); i += 1usize }
+            let mut a = 1usize
+            while a < sorted.len() {
+                let key = sorted[a]
+                let mut b = a
+                while b > 0usize && sorted[b - 1usize] > key { sorted[b] = sorted[b - 1usize]; b -= 1usize }
+                sorted[b] = key
+                a += 1usize
+            }
+            let mut s = String.new()
+            s.push_str("ps=")
+            i = 0usize
+            while i < sorted.len() {
+                if i > 0usize { s.push_str(",") }
+                let v = sorted[i]
+                s.push_str(v.to_string().as_str())
+                i += 1usize
+            }
+            println(s)
+        } else { println("err") }
+    }
+    let live = pids.len()
+    println("live={live}")
+}

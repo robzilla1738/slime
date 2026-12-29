@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T174",
+  "slug": "email_domain_counts",
+  "title": "Email domain counter",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines from standard input, each possibly an email address (trim whitespace). Use the substring after the last `@` lowercased as the domain; ignore lines without `@` or with an empty domain. Count addresses per domain and print `<domain> <count>` for each domain sorted by name.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a@Example.com\nb@example.com\nc@other.org\n",
+      "expected_stdout": "example.com 2\nother.org 1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "not-an-email\n",
+      "expected_stdout": ""
+    }
+  ],
+  "hidden_test_file": "hidden/T174.json"
+}

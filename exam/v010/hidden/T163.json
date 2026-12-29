@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T163",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "z 1\nz 1\nz 1\n",
+      "expected_stdout": "z rank=1 score=1\nz rank=1 score=1\nz rank=1 score=1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "bad\n",
+      "expected_stdout": ""
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "b -1\na 2\n",
+      "expected_stdout": "a rank=1 score=2\nb rank=1 score=-1\n"
+    }
+  ]
+}

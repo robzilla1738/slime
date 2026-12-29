@@ -1,0 +1,48 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn b64_val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { (b - 65u8).to_i32() }
+    else if b >= 97u8 && b <= 122u8 { (b - 71u8).to_i32() }
+    else if b >= 48u8 && b <= 57u8 { (b + 4u8).to_i32() }
+    else if b == 43u8 { 62 }
+    else if b == 47u8 { 63 }
+    else { -1 }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let s = input.trim()
+    let bytes = s.as_bytes()
+    if bytes.len() % 4usize != 0usize { println("ERR"); return }
+    let mut out: Vec<u8> = Vec.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let c0 = b64_val(bytes[i])
+        let c1 = if i + 1usize < bytes.len() { b64_val(bytes[i + 1usize]) } else { -1 }
+        let p2 = bytes[i + 2usize] == 61u8
+        let p3 = bytes[i + 3usize] == 61u8
+        if c0 < 0 || c1 < 0 { println("ERR"); return }
+        let c2 = if p2 { 0 } else { b64_val(bytes[i + 2usize]) }
+        let c3 = if p3 { 0 } else { b64_val(bytes[i + 3usize]) }
+        if c2 < 0 || c3 < 0 { println("ERR"); return }
+        if (p2 || p3) && i + 4usize != bytes.len() { println("ERR"); return }
+        if p2 && !p3 { println("ERR"); return }
+        out.push((((c0 << 2) | (c1 >> 4)) & 255).to_u8())
+        if !p2 { out.push((((c1 & 15) << 4) | (c2 >> 2)).to_u8()) }
+        if !p3 { out.push((((c2 & 3) << 6) | c3).to_u8()) }
+        i += 4usize
+    }
+    match String.from_utf8(out.as_slice()) {
+        Ok(text) => println(text),
+        Err(_) => println("ERR"),
+    }
+}

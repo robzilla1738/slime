@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T099",
+  "slug": "boot_dependency_order",
+  "title": "Boot service dependency order",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read dependency pairs from standard input, one per non-empty line: `<before> <after>` meaning the first service must start before the second. Compute a topological order choosing the lexicographically smallest currently available service (indegree zero) at each step. If all nodes can be ordered print `order=<comma-separated names>`; if there is a cycle print `cycle`. If no pairs exist print `order=`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a b\nb c\n",
+      "expected_stdout": "order=a,b,c\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "b c\na b\n",
+      "expected_stdout": "order=a,b,c\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T099.json"
+}

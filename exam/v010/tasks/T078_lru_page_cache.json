@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T078",
+  "slug": "lru_page_cache",
+  "title": "LRU page cache",
+  "category": "kernels",
+  "rust_shape": true,
+  "rust_shape_note": "operating-system page cache eviction policy",
+  "prompt": "Read from standard input: line 1 is a positive cache capacity integer K; each later non-empty line is a page key (any non-empty text without surrounding whitespace). For each access: if present print `hit` and mark most-recently-used; if absent print `miss evict=<evicted-key>` when the cache was full and evicted the least-recently-used key, else `miss evict=-`. Finally print `cache=<keys from most-recent to least-recent, comma-separated>`. Print `ERR` for missing/non-positive capacity.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\na\nb\na\nc\n",
+      "expected_stdout": "miss evict=-\nmiss evict=-\nhit\nmiss evict=b\ncache=c,a\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1\nx\ny\n",
+      "expected_stdout": "miss evict=-\nmiss evict=x\ncache=y\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T078.json"
+}

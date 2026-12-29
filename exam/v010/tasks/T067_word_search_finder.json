@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T067",
+  "slug": "word_search_finder",
+  "title": "Word search grid finder",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `R C`; next R lines are a grid of lowercase ASCII letters and `S`/`E` markers (any non-letter treated as a cell that cannot match a letter); the last line is a lowercase word. Search start cells in row-major order (row 0 first, then column 0..), and for each start test directions in this exact order: `E`, `SE`, `S`, `SW`, `W`, `NW`, `N`, `NE`. Print `found <row> <col> <direction>` for the first complete match (0-based coordinates), or `missing`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3 3\ncat\nxxx\nxxx\ncat\n",
+      "expected_stdout": "found 0 0 E\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3 3\nabc\ndef\nghi\nhe\n",
+      "expected_stdout": "found 2 1 N\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T067.json"
+}

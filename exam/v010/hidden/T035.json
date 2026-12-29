@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T035",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "Basic dXNlcg==\n",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "Bearer abc\n",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "Basic !!!\n",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "Authorization: Basic YTpiOmM=\n",
+      "expected_stdout": "user=a pass=b:c\n"
+    }
+  ]
+}

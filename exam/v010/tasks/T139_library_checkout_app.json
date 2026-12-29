@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T139",
+  "slug": "library_checkout_app",
+  "title": "Library checkout ledger",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read circulation commands from standard input: `ADD <book> <copies>` registers/replaces a title with non-negative integer copies available and prints `ok`, or `err`; `BORROW <book>` decrements available copies printing `ok`, or `err` if unavailable/unknown; `RETURN <book>` increments available copies up to the registered total printing `ok`, or `err`; `REPORT` prints `stock=` followed by `book:available` pairs sorted by book name and comma-separated; other lines print `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ADD dune 2\nBORROW dune\nBORROW dune\nBORROW dune\nRETURN dune\nREPORT\n",
+      "expected_stdout": "ok\nok\nok\nerr\nok\nstock=dune:1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "BORROW x\n",
+      "expected_stdout": "err\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T139.json"
+}

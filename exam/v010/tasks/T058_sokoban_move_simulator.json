@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T058",
+  "slug": "sokoban_move_simulator",
+  "title": "Sokoban push-block simulator",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `R C`; next R lines are the map using `#` wall, `.` floor, `$` box, `*` box on goal, `@` player, `+` player on goal, `o` unused; and the last line is a command string of `U`/`D`/`L`/`R`. A move into a wall or off-grid does nothing. Moving into a box pushes it one more cell in the same direction if that cell is in-grid, not a wall, and not another box; otherwise the move does nothing. After all moves, count boxes currently on goal cells. Print `win moves=<commands applied> boxes=<on>/<total boxes>` if there is at least one box and all are on goals, otherwise `stuck moves=<commands applied> boxes=<on>/<total boxes>`. Print `ERR` for malformed input or an unknown command.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "5 6\n######\n#@$..#\n#....#\n#....#\n######\nR\n",
+      "expected_stdout": "win moves=1 boxes=1/1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "4 5\n#####\n#@$.#\n#...#\n#####\nR\n",
+      "expected_stdout": "win moves=1 boxes=1/1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T058.json"
+}

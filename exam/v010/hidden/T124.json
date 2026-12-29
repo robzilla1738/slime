@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T124",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "SET 3 1\nSHIFT LEFT\n",
+      "expected_stdout": "ok\nreg=16\nreg=16\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "READ\n",
+      "expected_stdout": "reg=0\nreg=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "SET 0 2\n",
+      "expected_stdout": "err\nreg=0\n"
+    }
+  ]
+}

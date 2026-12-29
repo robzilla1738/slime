@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T043",
+  "slug": "redirect_chain_resolver",
+  "title": "HTTP redirect chain resolver",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: the first non-empty line is the starting path; each later non-empty line has an edge `from -> to` (split on the first `->`, trimming both sides). Follow edges from the start until no outgoing edge exists. Count each followed edge as one hop. If the chain revisits a node before leaving (a cycle), print `loop hops=<hops-so-far>`. Otherwise print `<final-path> hops=<hop-count>`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "/a\n/a -> /b\n/b -> /c\n",
+      "expected_stdout": "/c hops=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "/a\n/a -> /b\n/b -> /a\n",
+      "expected_stdout": "loop hops=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T043.json"
+}

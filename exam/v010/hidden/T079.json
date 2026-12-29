@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T079",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "DEL nope\nCHK\n",
+      "expected_stdout": "chk=\ncount=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "SET k a b c\nSET k d\n",
+      "expected_stdout": "k=d\ncount=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "CHK\n",
+      "expected_stdout": "chk=\ncount=0\n"
+    }
+  ]
+}

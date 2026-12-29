@@ -1,0 +1,63 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { return }
+    let dims = lines[0usize].trim().split_whitespace()
+    if dims.len() < 2usize { return }
+    let r = match dims[0usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    let c = match dims[1usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    let mut cells: Vec<u8> = Vec.new()
+    let mut i = 0usize
+    while i < r {
+        let row = if i + 1usize < lines.len() { lines[i + 1usize].as_bytes() } else { "".as_bytes() }
+        let mut j = 0usize
+        while j < c {
+            cells.push(if j < row.len() && row[j] == 35u8 { 1u8 } else { 0u8 })
+            j += 1usize
+        }
+        i += 1usize
+    }
+    let mut out = String.new()
+    i = 0usize
+    while i < r {
+        let mut row = String.new()
+        let mut j = 0usize
+        while j < c {
+            let mut n = 0i64
+            let mut di = -1i64
+            while di <= 1i64 {
+                let mut dj = -1i64
+                while dj <= 1i64 {
+                    if !(di == 0i64 && dj == 0i64) {
+                        let ni = i.to_i64() + di
+                        let nj = j.to_i64() + dj
+                        if ni >= 0i64 && ni < r.to_i64() && nj >= 0i64 && nj < c.to_i64() {
+                            if cells[ni.to_usize() * c + nj.to_usize()] == 1u8 { n += 1i64 }
+                        }
+                    }
+                    dj += 1i64
+                }
+                di += 1i64
+            }
+            let alive = cells[i * c + j] == 1u8
+            let next = if (alive && (n == 2i64 || n == 3i64)) || (!alive && n == 3i64) { "#" } else { "." }
+            row.push_str(next)
+            j += 1usize
+        }
+        out.push_str(row.as_str())
+        if i + 1usize < r { out.push_str("\n") }
+        i += 1usize
+    }
+    println(out)
+}

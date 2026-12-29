@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T118",
+  "slug": "nec_ir_decoder",
+  "title": "NEC infrared frame decoder",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one hexadecimal byte string (spaces ignored) representing at least 4 bytes of an NEC infrared command frame. Print `ERR` if not valid hex or fewer than 4 bytes. Bytes 1 and 3 are bitwise complements of bytes 0 and 2 respectively; if either check fails print `invalid`. Otherwise print `addr=<byte0 decimal> cmd=<byte2 decimal>` followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "04fb00ff0102",
+      "expected_stdout": "addr=4 cmd=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "00ff04fb",
+      "expected_stdout": "addr=0 cmd=4\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T118.json"
+}

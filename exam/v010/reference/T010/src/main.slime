@@ -1,0 +1,36 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println(""); return }
+    let shift0 = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+    let mut shift = shift0 % 26i64
+    if shift < 0i64 { shift += 26i64 }
+    let bytes = lines[1usize].as_bytes()
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 {
+            let v = ((b - 97u8).to_i64() + shift) % 26i64
+            let _ = out.push_scalar((v.to_u32() + 97u32))
+        } else if b >= 65u8 && b <= 90u8 {
+            let v = ((b - 65u8).to_i64() + shift) % 26i64
+            let _ = out.push_scalar((v.to_u32() + 65u32))
+        } else {
+            let _ = out.push_scalar(b.to_u32())
+        }
+        i += 1usize
+    }
+    println(out)
+}

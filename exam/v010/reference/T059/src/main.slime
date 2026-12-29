@@ -1,0 +1,72 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn valid_unit(vals: [u8]) -> bool {
+    if vals.len() != 9usize { return false }
+    let mut seen: [bool; 9] = [false; 9]
+    let mut i = 0usize
+    while i < 9usize {
+        let b = vals[i]
+        if b < 49u8 || b > 57u8 { return false }
+        let d = (b - 49u8).to_usize()
+        if seen[d] { return false }
+        seen[d] = true
+        i += 1usize
+    }
+    true
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let rows = input.lines()
+    if rows.len() != 9usize { println("invalid"); return }
+    let mut g: [u8; 81] = [0u8; 81]
+    let mut r = 0usize
+    while r < 9usize {
+        let b = rows[r].as_bytes()
+        if b.len() != 9usize { println("invalid"); return }
+        let mut c = 0usize
+        while c < 9usize { g[r * 9usize + c] = b[c]; c += 1usize }
+        r += 1usize
+    }
+    r = 0usize
+    while r < 9usize {
+        let mut vals: [u8; 9] = [0u8; 9]
+        let mut c = 0usize
+        while c < 9usize { vals[c] = g[r * 9usize + c]; c += 1usize }
+        if !valid_unit(vals) { println("row={r}"); return }
+        r += 1usize
+    }
+    let mut c = 0usize
+    while c < 9usize {
+        let mut vals: [u8; 9] = [0u8; 9]
+        r = 0usize
+        while r < 9usize { vals[r] = g[r * 9usize + c]; r += 1usize }
+        if !valid_unit(vals) { println("col={c}"); return }
+        c += 1usize
+    }
+    let mut br = 0usize
+    while br < 3usize {
+        let mut bc = 0usize
+        while bc < 3usize {
+            let mut vals: [u8; 9] = [0u8; 9]
+            let mut k = 0usize
+            while k < 3usize {
+                let mut l = 0usize
+                while l < 3usize { vals[k * 3usize + l] = g[(br * 3usize + k) * 9usize + bc * 3usize + l]; l += 1usize }
+                k += 1usize
+            }
+            if !valid_unit(vals) { println("box={br},{bc}"); return }
+            bc += 1usize
+        }
+        br += 1usize
+    }
+    println("valid")
+}

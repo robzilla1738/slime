@@ -1,0 +1,59 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let head = lines[0usize].split(",")
+    let cmd = lines[1usize].trim().split_whitespace()
+    if cmd.len() != 2usize { println("ERR"); return }
+    let mut col = -1i64
+    let mut i = 0usize
+    while i < head.len() { if head[i].trim() == cmd[0usize].as_str() { col = i.to_i64(); break }; i += 1usize }
+    if col < 0i64 { println("ERR"); return }
+    let k = match cmd[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let mut scores: Vec<i64> = Vec.new(); let mut ids: Vec<String> = Vec.new(); let mut raws: Vec<String> = Vec.new()
+    i = 2usize
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1usize
+        let p = line.split(",")
+        if p.len() != head.len() { continue }
+        let sc = match p[col.to_usize()].trim().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        scores.push(sc); ids.push(String.from(p[0usize])); raws.push(String.from(line))
+    }
+    let n = scores.len()
+    let mut order: Vec<usize> = Vec.new(); i = 0usize
+    while i < n { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < n {
+        let mut best = a; let mut b = a + 1usize
+        while b < n {
+            let ii = order[b]; let jj = order[best]
+            if scores[ii] > scores[jj] || (scores[ii] == scores[jj] && ids[ii].cmp(ids[jj].as_str()) < 0) { best = b }
+            b += 1usize
+        }
+        if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }
+        a += 1usize
+    }
+    let mut h = String.new()
+    i = 0usize
+    while i < head.len() {
+        if i > 0usize { h.push_str(",") }
+        h.push_str(head[i].trim())
+        i += 1usize
+    }
+    println(h)
+    let take = if k < 0i64 { 0i64 } else if k > n.to_i64() { n.to_i64() } else { k }
+    i = 0usize
+    while i < take.to_usize() { println(raws[order[i]].as_str()); i += 1usize }
+}

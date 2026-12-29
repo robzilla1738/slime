@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T083",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "FREE 9\n",
+      "expected_stdout": "err\nslabs=0 used=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "ALLOC\nFREE 1\nFREE 1\n",
+      "expected_stdout": "ok id=1 slab=0 slot=0\nfreed\nerr\nslabs=1 used=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "ALLOC\nALLOC\nALLOC\nALLOC\nFREE 2\nALLOC\n",
+      "expected_stdout": "ok id=1 slab=0 slot=0\nok id=2 slab=0 slot=1\nok id=3 slab=0 slot=2\nok id=4 slab=0 slot=3\nfreed\nok id=5 slab=0 slot=1\nslabs=1 used=4\n"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let secret_s = lines[0usize].trim().to_lowercase()
+    let guess_s = lines[1usize].trim().to_lowercase()
+    let s = secret_s.as_bytes()
+    let g = guess_s.as_bytes()
+    if s.len() != 5usize || g.len() != 5usize { println("ERR"); return }
+    let mut i = 0usize
+    while i < 5usize {
+        if s[i] < 97u8 || s[i] > 122u8 || g[i] < 97u8 || g[i] > 122u8 { println("ERR"); return }
+        i += 1usize
+    }
+    let mut res: [u8; 5] = [46u8; 5]
+    let mut used: [bool; 5] = [false; 5]
+    i = 0usize
+    while i < 5usize {
+        if g[i] == s[i] { res[i] = 71u8; used[i] = true }
+        i += 1usize
+    }
+    i = 0usize
+    while i < 5usize {
+        if res[i] != 71u8 {
+            let mut k = 0usize
+            while k < 5usize {
+                if !used[k] && s[k] == g[i] { res[i] = 89u8; used[k] = true; break }
+                k += 1usize
+            }
+            if res[i] != 89u8 { res[i] = 46u8 }
+        }
+        i += 1usize
+    }
+    let mut out = String.new()
+    i = 0usize
+    while i < 5usize { let _ = out.push_scalar(res[i].to_u32()); i += 1usize }
+    println(out)
+}

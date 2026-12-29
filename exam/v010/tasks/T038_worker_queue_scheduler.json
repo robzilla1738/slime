@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T038",
+  "slug": "worker_queue_scheduler",
+  "title": "Worker queue greedy scheduler",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read a worker pool simulation from standard input. The first line is the number of workers W (positive integer). Each later non-empty line is `job_id duration` with non-negative integer duration. Assign each job in input order to the worker with the smallest current load, breaking ties by lowest worker index. Print `job <id> worker=<index> start=<load> end=<load+duration>` for each job, then `makespan=<maximum worker load>` (0 if W is 0 or there are no jobs).",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\na 5\nb 3\nc 2\n",
+      "expected_stdout": "job a worker=0 start=0 end=5\njob b worker=1 start=0 end=3\njob c worker=1 start=3 end=5\nmakespan=5\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1\nx 7\ny 1\n",
+      "expected_stdout": "job x worker=0 start=0 end=7\njob y worker=0 start=7 end=8\nmakespan=8\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T038.json"
+}
