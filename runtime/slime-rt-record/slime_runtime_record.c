@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/file.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -3113,6 +3114,25 @@ static void enc_net_accept(uint64_t handle, uint64_t ns) {
     begin_event(&frame, SLIME_EV_HANDLE_OPEN, "HandleOpen", handle, 1, ns);
     json_text(&frame, "{\"handle_kind\":\"NetConn\"}");
     finish_handle_event_locked(&frame, SLIME_EV_HANDLE_OPEN, "");
+}
+
+/* The proof driver binds its client before connect and publishes that port
+ * in network byte order next to its private recording. Keep this control
+ * channel out of both application HTTP bytes and the public Net ABI. */
+int slime_runtime_record_replay_peer(uint16_t port) {
+    const char *recording = getenv("SLIME_RECORD_OUT");
+    if (!recording || strlen(recording) >= sizeof(s_out_path)) return -1;
+    char path[sizeof(s_out_path) + sizeof(".peer")];
+    snprintf(path, sizeof(path), "%s.peer", recording);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint8_t bytes[2];
+    struct stat st;
+    int valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+        && read(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes);
+    close(fd);
+    if (!valid) return -1;
+    return port == ((uint16_t)bytes[0] << 8 | bytes[1]);
 }
 
 void slime_runtime_record_net_accept(uint64_t handle) {

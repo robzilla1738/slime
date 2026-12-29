@@ -3,6 +3,24 @@
 set -euo pipefail
 profile=${1:?expected compiler profile}
 platform=${2:?expected host platform}
+# Keep local checkout and registry paths out of compiler line tables.
+if [[ -z ${CARGO_ENCODED_RUSTFLAGS+x} && -n ${RUSTFLAGS:-} ]]; then
+  read -r -a flags <<< "${RUSTFLAGS:-}"
+  CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${flags[*]}")
+fi
+for mapping in "$HOME=/home/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$(pwd -P)=/src/slime"; do
+  CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}--remap-path-prefix=$mapping"
+done
+export CARGO_ENCODED_RUSTFLAGS
+# The compiler also links native sources from the Cargo registry.
+export CFLAGS="${CFLAGS:-} -fdebug-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+# Cargo tracks option_env! in both the CLI and LLVM driver. A missing
+# resource must never make a distributed binary consult this checkout.
+export SLIME_PACKAGED=1
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+if [[ "$platform" == macos-* ]]; then
+  export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
+fi
 build=(cargo build --locked --release -p slime-cli --bin slime)
 case "$profile" in
   standard) ;;
@@ -10,7 +28,7 @@ case "$profile" in
     export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
     build+=(--offline --config tools/dist/linux-kit.toml)
     case "$platform" in
-      macos-arm64) ;;
+      macos-arm64) build+=(--config tools/dist/macos-kit.toml) ;;
       linux-x86_64) build+=(--config tools/dist/linux-x86-kit.toml) ;;
       *) echo "No compact compiler profile for $platform" >&2; exit 2 ;;
     esac
