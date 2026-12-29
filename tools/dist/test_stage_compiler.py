@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -12,6 +13,25 @@ def lines(path):
 
 
 class CompilerSymbols(unittest.TestCase):
+    def test_cargo_symbol_link(self):
+        if sys.platform != "darwin":
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            build = work / "build"
+            build.mkdir()
+            source = build / "fixture.rs"
+            source.write_text("fn main() {}\n")
+            subprocess.run(["rustc", "-Cdebuginfo=line-tables-only", "-Csplit-debuginfo=packed",
+                            source, "-o", build / "slime"], check=True)
+            shutil.copy(build / "slime", work / "slime")
+            (work / "slime.dSYM").symlink_to("build/slime.dSYM")
+            (work / "kit/bin").mkdir(parents=True)
+            stage = Path(__file__).with_name("stage-compiler.sh")
+            subprocess.run(["bash", stage, work / "slime", work / "kit", work / "out", "0"], check=True)
+            with tarfile.open(work / "out/symbols/kit.tar.gz") as tar:
+                self.assertTrue(tar.getmember("kit/bin/slime.dSYM/Contents/Resources/DWARF/slime").isfile())
+
     def test_separate_symbols(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
