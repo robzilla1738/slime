@@ -1929,6 +1929,21 @@ fn good() -> Option<i32> {
     Some(0)
 }"#,
         ),
+        (
+            "helper_loop_base_field_last_use",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    loop { break borrow_holder(mut outer) }.text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
     ];
     for (label, body) in cases {
         let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
@@ -2469,6 +2484,21 @@ fn bad() -> Option<i32> {
     s.clear()
     println(outer[0].text)
     Some(0)
+}"#,
+        ),
+        (
+            "helper_returned_view_through_loop",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    loop { break borrow_holder(mut outer) }.text = s.as_str()
+    s.clear()
+    println(outer[0].text)
 }"#,
         ),
     ];
