@@ -243,45 +243,45 @@ int main() {
 "#;
     fs::write(c_dir.join("client.c"), c_client).expect("write client.c");
     fs::write(c_dir.join("client.cpp"), cpp_client).expect("write client.cpp");
-    run_ok(
-        Command::new("clang")
-            .current_dir(&c_dir)
-            .args([
-                "-std=c11",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-pedantic-errors",
-                "-I.",
-                "client.c",
-                "libcartridge_demo.a",
-                "-lm",
-                "-o",
-                "client_c",
-            ]),
-        "compile C11 consumer",
-    );
+    let mut c_build = Command::new("clang");
+    c_build
+        .current_dir(&c_dir)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic-errors",
+            "-I.",
+            "client.c",
+            "libcartridge_demo.a",
+        ]);
+    if !cfg!(windows) {
+        c_build.arg("-lm");
+    }
+    c_build.args(["-o", "client_c"]);
+    run_ok(&mut c_build, "compile C11 consumer");
     run_ok(&mut Command::new(c_dir.join("client_c")), "run C11 consumer");
-    run_ok(
-        Command::new("clang++")
-            .current_dir(&c_dir)
-            .args([
-                "-std=c++17",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-pedantic-errors",
-                "-I.",
-                "client.cpp",
-                "libcartridge_demo.a",
-                "-lm",
-                "-o",
-                "client_cpp",
-            ]),
-        "compile C++17 consumer",
-    );
+    let mut cpp_build = Command::new("clang++");
+    cpp_build
+        .current_dir(&c_dir)
+        .args([
+            "-std=c++17",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic-errors",
+            "-I.",
+            "client.cpp",
+            "libcartridge_demo.a",
+        ]);
+    if !cfg!(windows) {
+        cpp_build.arg("-lm");
+    }
+    cpp_build.args(["-o", "client_cpp"]);
+    run_ok(&mut cpp_build, "compile C++17 consumer");
     run_ok(&mut Command::new(c_dir.join("client_cpp")), "run C++17 consumer");
 
     // 3. Windows x86-64 MSVC COFF cartridge (.obj + .lib + .h + .hlsl + ABI check + 0 B ledger).
@@ -403,7 +403,7 @@ SlimeResult_Body2D_CartridgeError probe_val(SlimeVec2 a, SlimeVec2 b, float m, f
         rs_app.join("Cargo.toml"),
         format!(
             "[package]\nname = \"rs_consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\ncartridge_demo = {{ path = \"{}\" }}\n",
-            rs_dir.display()
+            rs_dir.display().to_string().replace('\\', "/")
         ),
     )
     .expect("write consumer Cargo.toml");
@@ -604,7 +604,7 @@ pub fn str_len_check(s: str) -> usize { s.len() }
         rs_app.join("Cargo.toml"),
         format!(
             "[package]\nname = \"complex_consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\ncomplex = {{ path = \"{}\" }}\n",
-            rs_dir.display()
+            rs_dir.display().to_string().replace('\\', "/")
         ),
     )
     .expect("write Cargo.toml");
