@@ -2,22 +2,31 @@ name: CI
 
 on:
   push:
-    branches: [main, 'v0.1.0/integration', 'v0.1.0/next', 'claude/project-thread-e4uoym']
+    branches:
+      - main
+      - 'v*/integration'
+      - 'v0.1.0/integration'
+      - 'release/**'
+      - 'v0.1.0/next'
+      - 'claude/project-thread-e4uoym'
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A release push and a manual run exercise the same full qualification gates.
+# A manual run, a push to an integration/release line, or a release: commit
+# exercises the same full qualification gates. PRs use the shorter smoke set.
 env:
+  TESTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
   SLIME_SOURCE_CAMPAIGN: >-
-    ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release: '))) && 'full' || 'smoke' }}
+    ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) || startsWith(github.event.head_commit.message, 'release: ')))) && 'full' || 'smoke' }}
 
 concurrency:
-  # Every merge into the shared v0.1.0 line keeps its own complete result.
-  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/v0.1.0/integration' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/v0.1.0/integration' }}
+  # Every commit keeps its own complete result; never cancel a run mid-flight.
+  group: ci-${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   linux:
@@ -25,6 +34,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -35,6 +47,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Verify the packaged compute runtime against its source
         working-directory: tools/compute-runtime
         run: |
@@ -77,7 +91,7 @@ jobs:
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Run full CI suite
         if: ${{ !cancelled() }}
-        run: bash tools/ci.sh
+        run: node tools/ci_result.mjs run --job linux --label ci-suite -- bash tools/ci.sh
       - name: Run Dispatch online and from a local file in sandboxed Chrome
         if: ${{ !cancelled() }}
         run: |
@@ -249,12 +263,44 @@ jobs:
             dist/slime-*.tar.gz*
             dist/toolchain/slime-*.tar.gz*
           if-no-files-found: error
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job linux --name "Linux x86-64 (22-gate CI + clippy + wasm32)" --out target/ci-results/linux.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-linux
+          path: target/ci-results/linux.json
+          if-no-files-found: error
+          retention-days: 14
 
   macos:
-    name: macOS ARM64 (tests + wasm + docs + perf gate)
-    runs-on: macos-latest
+    name: macOS ${{ matrix.arch }} (tests + wasm + docs + perf gate)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: macos-arm64
+            os: macos-latest
+            arch: ARM64
+            cpu: apple-m1
+            wasm_artifact: macos
+            dist_artifact: macos-arm64
+          - id: macos-intel
+            os: macos-15-intel
+            arch: Intel
+            cpu: x86-64-v3
+            wasm_artifact: macos-intel
+            dist_artifact: macos-x86-64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -265,18 +311,44 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Install LLVM 23, LLD and OpenSSL 3
         run: |
-          brew install llvm@23 lld openssl@3 pkgconf
-          openssl_bin="$(brew --prefix openssl@3)/bin"
-          "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
-          printf '%s\n' "$openssl_bin" /opt/homebrew/opt/llvm@23/bin /opt/homebrew/opt/lld/bin >> "$GITHUB_PATH"
-          llvm_version="$(/opt/homebrew/opt/llvm@23/bin/llc --version)"
-          lld_version="$(/opt/homebrew/opt/lld/bin/wasm-ld --version)"
+          set -euo pipefail
+          if [ "${{ matrix.arch }}" = "ARM64" ]; then
+            brew install llvm@23 lld openssl@3 pkgconf
+            openssl_bin="$(brew --prefix openssl@3)/bin"
+            llvm_bin="$(brew --prefix llvm@23)/bin"
+            lld_bin="$(brew --prefix lld)/bin"
+            "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
+          else
+            # Homebrew no longer ships x86_64 macOS bottles for LLVM 23.
+            tool_root="$RUNNER_TEMP/slime-tools"
+            mkdir -p "$tool_root"
+            curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C "$tool_root" bin/micromamba
+            MAMBA_ROOT_PREFIX="$tool_root/root" "$tool_root/bin/micromamba" create -y -q \
+              -p "$tool_root/env" -c conda-forge \
+              llvmdev=23.1.7 clangxx=23.1.7 lld=23.1.7 openssl pkg-config
+            lenv="$tool_root/env"
+            openssl_bin="$lenv/bin"
+            llvm_bin="$lenv/bin"
+            lld_bin="$lenv/bin"
+            "$openssl_bin/openssl" version
+            echo "PKG_CONFIG_PATH=$lenv/lib/pkgconfig" >> "$GITHUB_ENV"
+            if [ ! -f /usr/local/opt/openssl@3/include/openssl/ssl.h ]; then
+              sudo mkdir -p /usr/local/opt
+              sudo ln -sfn "$lenv" /usr/local/opt/openssl@3
+            fi
+          fi
+          printf '%s\n' "$openssl_bin" "$llvm_bin" "$lld_bin" >> "$GITHUB_PATH"
+          llvm_version="$("$llvm_bin/llc" --version)"
+          lld_version="$("$lld_bin/wasm-ld" --version)"
           head -n 2 <<< "$llvm_version"
           echo "$lld_version"
           grep -q 'LLVM version 23\.' <<< "$llvm_version"
           grep -q 'LLD 23\.' <<< "$lld_version"
+          "$llvm_bin/clang" --version | head -n 1
       - name: Qualify the complete offline development kit
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
         run: |
@@ -303,16 +375,22 @@ jobs:
           target/release/slime build bench/v06/retire/inventory.slime --lib --release --target c --out target/retire
           cc -std=c11 -Wall -Werror -Itarget/retire bench/v06/retire/check.c target/retire/libinventory.a -o target/retire/check
           target/retire/check
-          target/release/slime build bench/v03/slime/w2_stable_filter.slime --lib --release --target c --target-cpu apple-m1 --out target/retire/w2
-          cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -Itarget/retire/w2 bench/v06/retire/prefix.c target/retire/w2/libw2_stable_filter.o -o target/retire/w2/check
+          cpu="${{ matrix.cpu }}"
+          if [ "$cpu" = "apple-m1" ]; then cc_cpu="-mcpu=apple-m1"; else cc_cpu="-march=x86-64-v3"; fi
+          target/release/slime build bench/v03/slime/w2_stable_filter.slime --lib --release --target c --target-cpu "$cpu" --out target/retire/w2
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off $cc_cpu -Itarget/retire/w2 bench/v06/retire/prefix.c target/retire/w2/libw2_stable_filter.o -o target/retire/w2/check
           target/retire/w2/check
-          target/release/slime build bench/v03/slime/w2_columns_filter.slime --lib --release --target c --target-cpu apple-m1 --out target/retire/columns
-          cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -Itarget/retire/columns bench/v06/retire/column-masks.c target/retire/columns/libw2_columns_filter.o -o target/retire/columns/check
+          target/release/slime build bench/v03/slime/w2_columns_filter.slime --lib --release --target c --target-cpu "$cpu" --out target/retire/columns
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off $cc_cpu -Itarget/retire/columns bench/v06/retire/column-masks.c target/retire/columns/libw2_columns_filter.o -o target/retire/columns/check
           target/retire/columns/check
-          node bench/v06/retire/mixed-retain.mjs target/release/slime
-          node bench/v06/retire/irregular-retain.mjs target/release/slime
-          node bench/v06/retire/projected-retain.mjs target/release/slime
-          node bench/v06/layout/run.mjs target/release/slime apple-m1
+          if [ "${{ matrix.arch }}" = "ARM64" ]; then
+            node bench/v06/retire/mixed-retain.mjs target/release/slime
+            node bench/v06/retire/irregular-retain.mjs target/release/slime
+            node bench/v06/retire/projected-retain.mjs target/release/slime
+          else
+            echo "ARM64-only retire microbench checks are not applicable on ${{ matrix.arch }}"
+          fi
+          node bench/v06/layout/run.mjs target/release/slime "$cpu"
           SLIME_BIN="$PWD/target/release/slime" node apps/fluid/build.mjs
           SLIME_BIN="$PWD/target/release/slime" node apps/orbit/build.mjs
       - name: Compare wrapping arithmetic against Python integers
@@ -394,14 +472,16 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: cargo test --workspace --no-fail-fast
-      - name: Check and test slime-wasm and wasm32 lowering
+        run: node tools/ci_result.mjs run --job ${{ matrix.id }} --label workspace-tests -- cargo test --workspace --no-fail-fast
+      - name: Check slime-wasm and wasm32 lowering
         if: ${{ !cancelled() }}
         run: |
           cargo check -p slime-lower --target wasm32-unknown-unknown
           cargo clippy --manifest-path crates/slime-wasm/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path crates/slime-wasm/Cargo.toml
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Test slime-wasm
+        if: ${{ !cancelled() }}
+        run: node tools/ci_result.mjs run --job ${{ matrix.id }} --label wasm-tests -- cargo test --manifest-path crates/slime-wasm/Cargo.toml
       - name: Verify docs code blocks
         if: ${{ !cancelled() }}
         run: bash tools/check_docs_codeblocks.sh
@@ -476,7 +556,7 @@ jobs:
         if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
         uses: actions/upload-artifact@v4
         with:
-          name: w5-short-macos
+          name: w5-short-${{ matrix.wasm_artifact }}
           path: |
             target/qualification-full.*/order/load.*
             target/qualification-full.*/order/load.json.imports/*
@@ -489,37 +569,58 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: wasm-macos
+          name: wasm-${{ matrix.wasm_artifact }}
           path: target/wasm-determinism/
       - uses: actions/upload-artifact@v4
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
         with:
-          name: distributions-macos-arm64
+          name: distributions-${{ matrix.dist_artifact }}
           path: |
             dist/Slime-offline-demos.zip
             dist/slime-*.tar.gz*
             dist/toolchain/slime-*.tar.gz*
           if-no-files-found: error
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job ${{ matrix.id }} --name "macOS ${{ matrix.arch }} (tests + wasm + docs + perf gate)" --out target/ci-results/${{ matrix.id }}.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-${{ matrix.id }}
+          path: target/ci-results/${{ matrix.id }}.json
+          if-no-files-found: error
+          retention-days: 14
 
   wasm-determinism:
     name: Cross-OS deterministic .wasm SHA-256 check
     runs-on: ubuntu-latest
     needs: [linux, macos]
+    if: always()
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: wasm-linux
           path: wasm-linux
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: wasm-macos
           path: wasm-macos
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - name: Compare installed preview outcomes across hosts
-        run: node bench/v06/conformance/verify-preview.mjs wasm-linux/preview.log wasm-macos/preview.log
+        run: node tools/ci_result.mjs run --job wasm-determinism --label preview-compare -- node bench/v06/conformance/verify-preview.mjs wasm-linux/preview.log wasm-macos/preview.log
       - name: Verify interrupted native builds and compare target switches
         run: |
           python3 - <<'PY'
@@ -646,18 +747,37 @@ jobs:
         run: |
           python3 -B bench/v06/showcase/test_compare.py
           python3 -B bench/v06/showcase/compare.py wasm-linux/sizes.json wasm-macos/sizes.json
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job wasm-determinism --name "Cross-OS deterministic .wasm SHA-256 check" --out target/ci-results/wasm-determinism.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-wasm-determinism
+          path: target/ci-results/wasm-determinism.json
+          if-no-files-found: error
+          retention-days: 14
 
   windows-msvc:
     name: Windows x86-64 MSVC (COFF cartridge check)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify checked-out commit
+        shell: pwsh
+        run: node tools/ci_result.mjs check-commit --expected "$env:TESTED_COMMIT"
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Verify Windows installer with an offline ZIP
         shell: pwsh
@@ -697,7 +817,7 @@ jobs:
           choco install -y llvm
           Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
       - name: Verify COFF ledger and emitter tests
-        run: cargo test -p slime-interop --test coff_and_macho_ledger
+        run: node tools/ci_result.mjs run --job windows-msvc --label coff-tests -- cargo test -p slime-interop --test coff_and_macho_ledger
       - name: Build slime-cli
         run: cargo build -p slime-cli --bin slime
       - name: Build and verify windows-x86_64-msvc cartridge
@@ -742,13 +862,34 @@ jobs:
           cl.exe /nologo /std:c11 /W4 /WX /Itarget/msvc-cartridge /c `
             target/msvc-cartridge/abi_probe.c /Fotarget/msvc-cartridge/probe_msvc.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job windows-msvc --name "Windows x86-64 MSVC (COFF cartridge check)" --out target/ci-results/windows-msvc.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-windows-msvc
+          path: target/ci-results/windows-msvc.json
+          if-no-files-found: error
+          retention-days: 14
 
   cross-targets:
     name: Cross-compile (Linux x86-64, Linux arm64, Windows x86-64)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Install LLVM 23 and cross toolchains
         run: |
           sudo apt-get update
@@ -762,10 +903,11 @@ jobs:
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
       - name: Build slime-cli
         run: cargo build --release --locked -p slime-cli
-      - name: Verify cross-compile test and all 3 targets
+      - name: Verify cross-compile test
+        run: node tools/ci_result.mjs run --job cross-targets --label cross-compile-tests -- cargo test --release --locked -p slime-cli --test ticket24_cross_compile
+      - name: Verify all 3 cross-compiled targets
         run: |
           set -euo pipefail
-          cargo test --release --locked -p slime-cli --test ticket24_cross_compile
           work="$(mktemp -d "$RUNNER_TEMP/slime-cross.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
           cat > "$work/app.slime" <<'EOF'
@@ -785,18 +927,39 @@ jobs:
           grep -q "llvm\.fptosi\.sat\." "$work/arm64/app.ll"
           target/release/slime build "$work/app.slime" --target native --target-triple x86_64-pc-windows-gnu --release --out "$work/win"
           file "$work/win/app.exe" | grep -q "PE32+"
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job cross-targets --name "Cross-compile (Linux x86-64, Linux arm64, Windows x86-64)" --out target/ci-results/cross-targets.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-cross-targets
+          path: target/ci-results/cross-targets.json
+          if-no-files-found: error
+          retention-days: 14
 
   desktop-package:
     name: Desktop packaging (.deb, AppImage, NSIS installer)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Install packaging and cross tools
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
-            gcc-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
@@ -869,8 +1032,7 @@ jobs:
           clang -std=c11 -DSLIME_HAS_SDL3 -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
             runtime/slime-rt-desktop/test_desktop_prompt.c -I/opt/slime-desktop/prefix/include -o "$RUNNER_TEMP/check-desktop-prompt"
           "$RUNNER_TEMP/check-desktop-prompt"
-          cargo test --release --locked -p slime-cli --bin slime package::tests
-          cargo test --release --locked -p slime-cli --test ticket28_package
+          node tools/ci_result.mjs run --job desktop-package --label package-tests -- bash -c 'cargo test --release --locked -p slime-cli --bin slime package::tests && cargo test --release --locked -p slime-cli --test ticket28_package'
           work="$RUNNER_TEMP/slime-pkg-artifacts"
           rm -rf "$work" && mkdir -p "$work/win-installers"
           # Notes: Linux .deb + AppImage
@@ -934,17 +1096,45 @@ jobs:
         with:
           name: windows-desktop-installers
           path: ${{ runner.temp }}/slime-pkg-artifacts/win-installers/*-setup.exe
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job desktop-package --name "Desktop packaging (.deb, AppImage, NSIS installer)" --out target/ci-results/desktop-package.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-desktop-package
+          path: target/ci-results/desktop-package.json
+          if-no-files-found: error
+          retention-days: 14
 
   windows-installer-verify:
     name: Windows clean-machine install, launch, and uninstall
     needs: desktop-package
+    if: always()
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        shell: pwsh
+        run: node tools/ci_result.mjs check-commit --expected "$env:TESTED_COMMIT"
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: windows-desktop-installers
           path: ${{ runner.temp }}/win-installers
+      - name: Verify installer artifacts are present
+        shell: bash
+        run: |
+          node tools/ci_result.mjs run --job windows-installer-verify --label installer-artifacts -- node -e "const fs=require('fs'), path=require('path'); for (const name of ['notes-0.1.0-amd64-setup.exe','dispatch-0.1.0-amd64-setup.exe']) { const file=path.join(process.env.RUNNER_TEMP,'win-installers',name); if (!fs.existsSync(file)) { console.error('missing '+file); process.exit(1); } }"
       - name: Verify silent NSIS install, launch, and uninstall (Notes + Dispatch)
         shell: pwsh
         run: |
@@ -977,3 +1167,100 @@ jobs:
             Start-Sleep -Seconds 2
             if (Test-Path $exePath) { throw "Uninstall left exe behind: $exePath" }
           }
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job windows-installer-verify --name "Windows clean-machine install, launch, and uninstall" --out target/ci-results/windows-installer-verify.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-windows-installer-verify
+          path: target/ci-results/windows-installer-verify.json
+          if-no-files-found: error
+          retention-days: 14
+
+  ci-self-check:
+    name: CI self-check (${{ matrix.id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux
+            os: ubuntu-24.04
+          - id: macos-arm64
+            os: macos-latest
+          - id: macos-intel
+            os: macos-15-intel
+          - id: windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        shell: bash
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Run the CI result and wiring tests on this system
+        shell: bash
+        run: node tools/ci_result.mjs run --job ci-self-check-${{ matrix.id }} --label ci-tests -- node --test --test-reporter=tap tools/tests/*.test.mjs
+      - name: Record job result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        shell: bash
+        run: node tools/ci_result.mjs record --job ci-self-check-${{ matrix.id }} --name "CI self-check (${{ matrix.id }})" --out target/ci-results/ci-self-check-${{ matrix.id }}.json
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-ci-self-check-${{ matrix.id }}
+          path: target/ci-results/ci-self-check-${{ matrix.id }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  promotion:
+    name: CI result (promotion gate)
+    if: always()
+    needs: [linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - name: Download all job results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-job-*
+          path: target/ci-results/download
+          merge-multiple: true
+      - name: Gate promotion on every exact-commit job result
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          mkdir -p target/ci-results/download target/ci-result
+          node tools/ci_result.mjs gate \
+            --dir target/ci-results/download \
+            --baseline docs/v0.1.0/baseline.json \
+            --expected-jobs linux,macos-arm64,macos-intel,wasm-determinism,windows-msvc,cross-targets,desktop-package,windows-installer-verify,ci-self-check-linux,ci-self-check-macos-arm64,ci-self-check-macos-intel,ci-self-check-windows \
+            --commit "$TESTED_COMMIT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --out target/ci-result/ci-result.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the one result file for this commit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-result-${{ env.TESTED_COMMIT }}
+          path: target/ci-result/ci-result.json
+          if-no-files-found: error
+          retention-days: 14
