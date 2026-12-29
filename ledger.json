@@ -94,19 +94,6 @@
    "since": "2026-12-29T05:22:13Z",
    "until": "2026-12-29T17:22:13Z"
   },
-  "Q01": {
-   "agent": "sage",
-   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
-   "since": "2026-12-29T05:14:04Z",
-   "until": "2026-12-29T17:16:07Z",
-   "writes": [
-    "bench/evaluation",
-    "bench/v008/agents",
-    "bench/v008/manifest.toml",
-    "bench/v008/peers",
-    "docs/v0.0.8-roadmap.md"
-   ]
-  },
   "R01": {
    "agent": "hale",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
@@ -250,6 +237,21 @@
  "held": {},
  "provisional": {},
  "review": {
+  "Q01": {
+   "agent": "sage",
+   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
+   "commit": "a2f0bd151eebbdee427538df6a33b05c18a17678",
+   "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
+   "since": "2026-12-29T05:14:04Z",
+   "submitted": "2026-12-29T05:24:42Z",
+   "writes": [
+    "bench/evaluation",
+    "bench/v008/agents",
+    "bench/v008/manifest.toml",
+    "bench/v008/peers",
+    "docs/v0.0.8-roadmap.md"
+   ]
+  },
   "R02": {
    "agent": "onyx",
    "branch": "v0.1.0/work/R02-capture-the-failure-corpus",
