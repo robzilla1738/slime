@@ -401,9 +401,7 @@ class Emitter:
         if isinstance(e, Set):
             return self.emit_action_block(self.emit_set_line(e, 0).strip(), indent)
         if isinstance(e, Push):
-            target = self.emit_expr(e.target, 0)
-            value = self.emit_expr(e.value, 0)
-            return self.emit_action_block(f"{target}.push({value})", indent)
+            return self.emit_action_block(self.emit_push(e), indent)
         if isinstance(e, Clear):
             target = self.emit_expr(e.target, 0)
             return self.emit_action_block(f"{target}.clear()", indent)
@@ -432,6 +430,16 @@ class Emitter:
     def emit_action_stmt(self, action: str, indent: int) -> str:
         return self.indent(action, indent)
 
+    def emit_push(self, e: Push) -> str:
+        target = self.emit_expr(e.target, 0)
+        value = self.emit_expr(e.value, 0)
+        if isinstance(e.value, IntLit):
+            return f"{target}.push({value})"
+        # Core finishes reading the argument before mutating the owner.
+        # The receiver's exclusive loan in Slime starts at the call site.
+        tmp = "__core_push_arg" if target != "__core_push_arg" else "__core_push_arg2"
+        return f"{{\n    let {tmp} = {value}\n    {target}.push({tmp})\n}}"
+
     def emit_set_line(self, e: Set, indent: int) -> str:
         if not isinstance(e.target, Var):
             raise ValueError("Set target must be a variable")
@@ -450,9 +458,7 @@ class Emitter:
             if last:
                 lines.append(self.emit_expr(x, indent + 4))
             elif isinstance(x, Push):
-                target = self.emit_expr(x.target, 0)
-                val = self.emit_expr(x.value, 0)
-                lines.append(f"{' ' * (indent + 4)}{target}.push({val})")
+                lines.append(self.emit_action_stmt(self.emit_push(x), indent + 4))
             elif isinstance(x, Set):
                 lines.append(self.emit_set_line(x, indent + 4))
             elif isinstance(x, Clear):
