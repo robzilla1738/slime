@@ -94,9 +94,9 @@ def main() -> None:
             for name in guard.TARGETS
         },
     }
-    # Binary and cache bytes still use the frozen reference. Wall time cannot
-    # use a measurement from a different host or toolchain, so anchor the same
-    # 2% timing limit to the audited compiler's ten trials on this runner.
+    # Keep the frozen verdict for every metric. The same-host audited compiler
+    # supplies a second timing reference so host and toolchain effects remain
+    # visible without excusing a miss against the frozen result.
     host_baseline = paired_reference(baseline, rows["audit"])
     frozen_errors = guard.compare_release(summary, baseline)
     paired_errors = guard.compare_release(summary, host_baseline)
