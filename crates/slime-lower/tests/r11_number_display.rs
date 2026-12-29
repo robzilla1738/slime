@@ -304,6 +304,7 @@ fn fixed_ref_f32(x: f32, prec: u32) -> String {
 
 const HASH_INIT: u64 = 14695981039346656037;
 const HASH_PRIME: u64 = 1099511628211;
+const SPLITMIX_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
 
 fn mix_hash(h: &mut u64, bytes: &[u8]) {
     for b in bytes {
@@ -313,7 +314,7 @@ fn mix_hash(h: &mut u64, bytes: &[u8]) {
 }
 
 fn next_state(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    *state = state.wrapping_add(SPLITMIX_STEP);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -689,9 +690,10 @@ fn r11_contract_output_matches_on_all_printing_backends() {
     assert_eq!(wasm, expected, "wasm32 output mismatch");
 }
 
-fn hash_program(short_count: u64) -> String {
-    let f64_seed = 0x0123_4567_89ab_cdefu64;
-    let f32_seed = 0xdead_beef_cafe_1234u64;
+fn hash_program(start: u64, short_count: u64) -> String {
+    let offset = start.wrapping_mul(SPLITMIX_STEP);
+    let f64_seed = 0x0123_4567_89ab_cdefu64.wrapping_add(offset);
+    let f32_seed = 0xdead_beef_cafe_1234u64.wrapping_add(offset);
     let expected_short64 = ref_hash_short_f64(f64_seed, short_count);
     let expected_short32 = ref_hash_short_f32(f32_seed, short_count);
     let splitmix = "        state = state.wrapping_add(0x9e3779b97f4a7c15u64)\n        let mut z = state\n        z = (z ^ (z >> 30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64)\n        z = (z ^ (z >> 27u32)).wrapping_mul(0x94d049bb133111ebu64)\n        z = z ^ (z >> 31u32)\n";
@@ -854,12 +856,32 @@ fn r11_seeded_patterns_match_independent_formatter_on_every_backend() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
-    let vm_src = hash_program(vm_count);
-    if let Err(e) = run_hash_vm(&vm_src) {
-        panic!("vm seeded patterns: {e}");
-    }
-    let fast_src = hash_program(fast_count);
+    assert!(fast_count > 0 && vm_count > 0);
+    // A fresh VM per chunk keeps the campaign within the VM step budget.
+    // Jump directly to each chunk's SplitMix state to cover one contiguous stream.
+    const CHUNK: u64 = 4096;
+    let workers = std::env::var("SLIME_R11_VM_WORKERS")
+        .map_or(1, |s| s.parse::<u64>().expect("VM worker count"))
+        .min(vm_count.div_ceil(CHUNK));
+    assert!(workers > 0);
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            scope.spawn(move || {
+                let stride = usize::try_from(workers * CHUNK).expect("VM chunk stride");
+                for start in (worker * CHUNK..vm_count).step_by(stride) {
+                    let count = (vm_count - start).min(CHUNK);
+                    let vm_src = hash_program(start, count);
+                    if let Err(e) = run_hash_vm(&vm_src) {
+                        panic!("vm seeded patterns start={start} count={count}: {e}");
+                    }
+                    eprintln!("vm passed both widths start={start} count={count}");
+                }
+            });
+        }
+    });
+    let fast_src = hash_program(0, fast_count);
     if let Err(e) = run_hash_other_backends(&fast_src) {
         panic!("jit/native/wasm seeded patterns: {e}");
     }
+    eprintln!("jit/native/wasm passed both widths count={fast_count}");
 }
