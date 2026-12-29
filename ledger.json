@@ -225,7 +225,23 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "R19": {
+   "agent": "r19_prep",
+   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
+   "since": "2026-12-29T17:34:24Z",
+   "until": "2026-12-30T17:34:24Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    "HANDOFF.md",
+    "docs/v0.1.0/CURRENT-STATE.md",
+    "docs/v0.1.0/START-HERE.md",
+    "docs/v0.1.0/evidence/orders/R19",
+    "tools/ci.sh",
+    "tools/tests"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
