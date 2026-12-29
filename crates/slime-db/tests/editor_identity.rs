@@ -320,6 +320,55 @@ fn std_source_file_indexes_as_user_code_when_edited() {
 }
 
 #[test]
+fn same_length_comment_edits_with_existing_diagnostics_match_clean_build() {
+    let duplicate = "// one\nfn a(x: u8) -> u8 { x }\n// expect 2\nfn a(x: u8) -> u8 { x }\nfn b() -> u8 { a(1u8) }\n";
+    let merged = duplicate.replace("2\nfn a", "/*fn a");
+    let mut db = SlimeDb::new();
+    let id = db.set_file("diag_move.slime", duplicate).file;
+    let report = db.set_file("diag_move.slime", &merged);
+    let mut clean = SlimeDb::new();
+    let cold = clean.set_file("diag_move.slime", &merged);
+    assert_eq!(db.diagnostics_json(id), clean.diagnostics_json(cold.file));
+    assert_eq!(db.diagnostics(id), clean.diagnostics(cold.file));
+    compare_index(&db, &clean, id, &merged);
+    assert_eq!(
+        db.verified_mir(id).map(|m| &m.functions),
+        clean.verified_mir(cold.file).map(|m| &m.functions)
+    );
+
+    let invalid = "fn f() -> f32 { let a = 1.0\n a.tru1u32i32() }\n";
+    let moved = format!("// 🍃 step\n{invalid}");
+    let mut err_db = SlimeDb::new();
+    let eid = err_db.set_file("diag_error.slime", invalid).file;
+    let er = err_db.set_file("diag_error.slime", &moved);
+    let mut err_clean = SlimeDb::new();
+    let ecold = err_clean.set_file("diag_error.slime", &moved);
+    assert_eq!(err_db.diagnostics_json(eid), err_clean.diagnostics_json(ecold.file));
+    assert!(err_db.diagnostics_json(eid).contains("E0310"));
+    assert!(!err_db.diagnostics_json(eid).contains("E0323"));
+    let _ = (report, er);
+}
+
+#[test]
+fn added_block_function_matches_fresh_hir_and_navigation() {
+    let before = "fn f(i: u32) -> u32 { let mut v = i\n v }\n";
+    let after = "fn f(i: u32) -> u32 { let mut v = i\n fn probe_a(x: u32) -> u32 { x + 1u32 }\n v }\n";
+    let mut warm = SlimeDb::new();
+    let id = warm.set_file("block_item.slime", before).file;
+    let report = warm.set_file("block_item.slime", after);
+    let mut clean = SlimeDb::new();
+    let cold = clean.set_file("block_item.slime", after);
+    assert_eq!(warm.diagnostics_json(id), clean.diagnostics_json(cold.file));
+    compare_index(&warm, &clean, id, after);
+    assert_eq!(
+        warm.verified_mir(id).map(|m| &m.functions),
+        clean.verified_mir(cold.file).map(|m| &m.functions)
+    );
+    assert!(warm.document_symbols(id).iter().any(|s| s.name == "__slime_local_1_probe_a"));
+    let _ = report;
+}
+
+#[test]
 fn moved_generated_callback_queries_match_fresh_and_keep_table_completion() {
     let prefix = "@copy pub struct Row { pub n: u32 }\n";
     let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\n\

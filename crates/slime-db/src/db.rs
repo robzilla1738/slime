@@ -434,6 +434,14 @@ impl SlimeDb {
         let mut recovered_parse: Option<(ast::Module, Vec<Diagnostic>)> = None;
         let mut reparsed = prior.as_mut().and_then(|old| {
             let mut module = old.syntax.take()?;
+            // Diagnostics may reflect duplicate or partially recovered declarations;
+            // incremental syntax splicing is not proven on that item layout.
+            if !old.parse_diags.is_empty()
+                || !old.hir.diagnostics.is_empty()
+                || !old.check.diagnostics.is_empty()
+            {
+                return None;
+            }
             match reparse_module_recovering(&mut module, &old.text, &text) {
                 Some((edit, diags)) if diags.is_empty() => Some((module, edit)),
                 Some((_edit, diags)) => {
@@ -1095,9 +1103,19 @@ impl SlimeDb {
             let old_check = old.check;
             let old_index = old.index;
             let old_hir = old.hir;
+            let old_has_block_items = old_hir
+                .defs
+                .iter()
+                .any(|d| d.name.starts_with("__slime_local_"));
 
             match relower_module(old_hir, &module, edit, target.pointer_width()) {
-                Ok((hir, summary)) if summary.same_bindings => {
+                Ok((hir, summary))
+                    if summary.same_bindings
+                        && !old_has_block_items
+                        && !hir
+                            .defs
+                            .iter()
+                            .any(|d| d.name.starts_with("__slime_local_")) => {
                     let fp_diff = update_def_fingerprints_for_changed(
                         &mut old_fp,
                         &hir,
@@ -1176,34 +1194,25 @@ impl SlimeDb {
                                 ids.sort_unstable();
                                 ids
                             };
-                            let old_rechecked_ranges: Vec<(u32, u32)> = if summary.hir_delta == 0
-                                && rechecked_ids.len() == summary.replaced_ranges.len()
-                                && summary
-                                    .replaced_ranges
-                                    .iter()
-                                    .all(|(_, old_r, new_r)| old_r == new_r)
-                            {
-                                summary
-                                    .replaced_ranges
-                                    .iter()
-                                    .map(|(_, old_r, _)| (old_r.start, old_r.end))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let direct_count: u32 = old_rechecked_ranges
-                                .iter()
-                                .map(|&(s, e)| e.saturating_sub(s))
-                                .sum();
-                            if old_has_diags
-                                && (!signatures.is_empty()
-                                    || summary.hir_delta != 0
-                                    || old_rechecked_ranges.is_empty()
-                                    || direct_count > 512)
-                            {
+                            if old_has_diags {
                                 old_check_sigs = None;
                                 OwnedCheckOutcome::Fallback(old_check)
                             } else {
+                                let old_rechecked_ranges: Vec<(u32, u32)> = if summary.hir_delta == 0
+                                    && rechecked_ids.len() == summary.replaced_ranges.len()
+                                    && summary
+                                        .replaced_ranges
+                                        .iter()
+                                        .all(|(_, old_r, new_r)| old_r == new_r)
+                                {
+                                    summary
+                                        .replaced_ranges
+                                        .iter()
+                                        .map(|(_, old_r, _)| (old_r.start, old_r.end))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
                                 mir_changed_ids = Some(rechecked_ids.clone());
                                 match slime_check::check_module_same_bindings_owned(
                                     &hir,
@@ -1216,36 +1225,14 @@ impl SlimeDb {
                                     &old_rechecked_ranges,
                                     summary.hir_delta,
                                 ) {
-                                    OwnedCheckOutcome::Clean(mut res) if old_has_diags => {
-                                        if summary.byte_delta != 0 {
-                                            for d in res.diagnostics.as_mut_slice() {
-                                                shift_diagnostic_in_place(
-                                                    d,
-                                                    edit_old_range.end,
-                                                    summary.byte_delta,
-                                                );
-                                            }
-                                        }
-                                        OwnedCheckOutcome::Clean(res)
-                                    }
-                                    OwnedCheckOutcome::WithErrors { previous, .. }
-                                        if old_has_diags =>
-                                    {
-                                        old_check_sigs = None;
-                                        OwnedCheckOutcome::Fallback(*previous)
-                                    }
                                     OwnedCheckOutcome::Fallback(previous) => {
                                         old_check_sigs = None;
-                                        if old_has_diags {
-                                            OwnedCheckOutcome::Fallback(previous)
-                                        } else {
-                                            try_check_module_incremental_owned(
-                                                &hir,
-                                                previous,
-                                                &reuse.ranges,
-                                                None,
-                                            )
-                                        }
+                                        try_check_module_incremental_owned(
+                                            &hir,
+                                            previous,
+                                            &reuse.ranges,
+                                            None,
+                                        )
                                     }
                                     other => other,
                                 }
