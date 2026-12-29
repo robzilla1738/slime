@@ -41,6 +41,32 @@ The eight existing C suites and the live/running control with address and undefi
 | Nested cancellation before fix | d1bf3a6cc54412cfafcd3482c25dfe252d6463c61b529ce812c171da563e6d27 |
 | Limit versus child trap before fix | a1a32f1c0c6436eee38d2507efd6f76514b00b79e934a3dc2ac60bf710ffb1af |
 
+## Integration checks
+
+After merging R13, 7c77adec validates every limit in source order, using the argument label in E0424. All 20 CLI tests passed with one worker, including the two- and three-slot 42 cases with and without deadlines. All 47 lowering tests passed, including the four-engine probe, lifetime counters, failure cleanup and ordering cases.
+
+The full JIT suite caught an additional scheduling race at 7c77adec. The static scope cancellation test returned 4231 instead of 4521. Child 2 had been admitted but had not started when its sibling failed. Static hooks refer to an existing shared context, so bb135d84 registers the same hook on both mutually exclusive paths. The dynamic path retains separate discard code. The original three tests passed once at the default worker count, then 30 consecutive times alternating two, four and one worker. The 104 syntax, task and JIT tests passed.
+
+```sh
+SLIME_TASK_WORKERS=1 cargo test --locked -p slime-cli --test r09_task_admission --test r09_task_graphs --test task_trap_replay --test fix_spawn_jit_chan -- --test-threads=1
+cargo test --locked -p slime-lower --test r09_capture_lifetime --test task_orders --test task_borrow_failure --test t11_t12_t13_t14_t20_t21_parity
+cargo test --locked -p slime-cranelift --test t12b_concurrency_jit
+for n in {1..30}; do
+  SLIME_TASK_WORKERS=$((1 << (n % 3))) cargo test --locked -p slime-cranelift --test t12b_concurrency_jit || exit 1
+done
+cargo test --locked -p slime-tasks -p slime-cranelift -p slime-syntax
+```
+
+The local repetitions invoked Cargo's built test executable directly.
+
+| Local log | SHA-256 |
+| --- | --- |
+| CLI, single worker | f2ffedbd0c155a2c7a26f4b67f7f4394fdc0034f01f2be80db46e068d8202a07 |
+| Lowering | 12c56831d595969ba5cba5a9bcd103601b3c04e2ff1a7397fe23ae711a973ec8 |
+| Static cancellation failure | 20882fafd30a9d49c27970bba5ae93074acc5a35aafcfda2763855308815cc5b |
+| Repeated static cancellation | 13447262a17fa641bd95d1b57c5761eebc0e91d344be6d7c0d470a0f2582104a |
+| Syntax, tasks and JIT | 4d4e5d8999963b64b4c33c688a78c52e9744c8655b2c783795bdce9bfbd602a4 |
+
 ## Original handoff
 
 
