@@ -213,25 +213,6 @@
     "crates/slime-lower/tests/print_parity.rs"
    ]
   },
-  "R15": {
-   "agent": "pine",
-   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
-   "since": "2026-12-29T05:03:48Z",
-   "until": "2026-12-29T17:13:17Z",
-   "writes": [
-    "apps/life_of_jesus",
-    "crates/slime-llvm/src/driver.rs",
-    "packages/stream_parser/slime.lock",
-    "tools/dist/README.md",
-    "tools/dist/build-compiler.sh",
-    "tools/dist/linux-kit.toml",
-    "tools/dist/macos-kit.toml",
-    "tools/dist/pack_archive.py",
-    "tools/dist/package-kit.sh",
-    "tools/dist/package_toolchain.sh",
-    "tools/dist/stage-runtime.sh"
-   ]
-  },
   "R16": {
    "agent": "fern",
    "branch": "v0.1.0/work/R16-explain-the-mac-connection-timeout",
@@ -354,6 +335,27 @@
     "apps/notes/src",
     "runtime/slime-rt-desktop",
     "std/ui.slime"
+   ]
+  },
+  "R15": {
+   "agent": "pine",
+   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
+   "commit": "1722cc65e26850338ea0ce978aa11355805229e3",
+   "evidence": "docs/v0.1.0/evidence/orders/R15/README.md",
+   "since": "2026-12-29T05:03:48Z",
+   "submitted": "2026-12-29T06:16:26Z",
+   "writes": [
+    "apps/life_of_jesus",
+    "crates/slime-llvm/src/driver.rs",
+    "packages/stream_parser/slime.lock",
+    "tools/dist/README.md",
+    "tools/dist/build-compiler.sh",
+    "tools/dist/linux-kit.toml",
+    "tools/dist/macos-kit.toml",
+    "tools/dist/pack_archive.py",
+    "tools/dist/package-kit.sh",
+    "tools/dist/package_toolchain.sh",
+    "tools/dist/stage-runtime.sh"
    ]
   }
  }
