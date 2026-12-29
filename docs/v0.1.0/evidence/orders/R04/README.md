@@ -275,3 +275,50 @@ For the supplied fixtures, copy `docs/v0.1.0/evidence/0.0.10/sort.slime`,
 `slime check` on each: `sort.slime` and `sort-team.slime` exit 0;
 `move.slime` exits 1 with `E0404` at `:6:17`. Running `sort-team.slime` on
 `--backend vm`, `jit` and `native --no-record` prints `bo` on each backend.
+
+## Disjoint collections after review
+
+Reviewer alder added `2a2c7880a399ec1a884ab0b023c29973bab2080d` after
+reproducing two E0404 false rejections on the submitted revision. The
+independent test changes only the selected field in each pair. The
+`first_mut` sibling sort and `get_mut` sibling clear failed. The break
+pair passed. At `1f66d2b6bccf9324b922a5d1679f3fa27fbeca4a`, alias loans
+retain field prefixes up to collection storage. Overlapping writes,
+including operations able to move the borrowed element, remain errors.
+All three valid programs pass and all three overlapping twins fail.
+
+The unchanged 400 to 1,600 block ownership test failed at 5.04x during
+concurrent builds. Two of five isolated invocations also missed the 5x
+limit at 5.03x and 5.20x. Even functions with no owned values scanned
+changed move-state words at each outgoing edge. At
+`e7350769ad542c5f52441958efa0f4a8243344bd` the verifier checks for types
+requiring destruction once per function and for raw allocations at each
+edge source. Either kind still gets the full drop calculation. No
+additional per-block storage is retained. The five subsequent isolated
+invocations passed, as did the full checker and MIR suite. Shared Apple
+silicon host, Rust 1.100.1. R18 retains the controlled timing requirement.
+
+```sh
+export CARGO_BUILD_JOBS=2 SLIME_ENFORCE_TIMING=0
+cargo test --locked -p slime-mir --test passes ownership_check_scales_near_linearly -- --test-threads=1
+cargo test --locked -p slime-mir -p slime-check --no-fail-fast -- --test-threads=1
+cargo test --locked -p slime-lower --test r04_disjoint_collections --test r04_sort_reborrows --test r04_generated --test t06_repo_bench --test lists_maps_closures --test t06_collections_parity --no-fail-fast
+cargo test --locked -p slime-cli --test owner_moves --test ticket16_loop_any_list --test borrowed_storage --no-fail-fast
+cargo clippy --locked -p slime-mir --all-targets --no-deps -- -D warnings
+```
+
+| Suite | Result | Log SHA-256 |
+| --- | --- | --- |
+| Isolated ownership | 5/5 | 6b813a8772a9db418b1355204a5a83985e348c7cdb4179b640c2eecc0b1f95ec |
+| MIR and checker including R03 | 176/176 | 8b2a9a714e454e4bd8d0c6e87ab4f7b661512ff1deded24a038832f3cdb9fd74 |
+| Lowering, unchanged repository benchmark in 10.36 s | 16/16 | 94d5b560cbf73032fb23229567d493b44e68317566f912431fb245a0f61a62e4 |
+| CLI | 9/9 | d9fa8b528bd1d719ab6036a7c8fd3aa97ee8d1f4eeb76e91024f01781e3fab80 |
+| MIR strict Clippy | clean | d52090161c115ca8299b9e20a7b84511e1c764ea1398b08dc2cf5b081dc639c3 |
+
+The earlier full local `bash tools/ci.sh` at `f6772790` reported 18
+green and 4 red gates. The workspace failed on the R06 executable
+fixture, stale package hash, context timing under load, database and
+LSP cases. Strict lint flagged an unwrap in syntax. The streaming WebAssembly
+build failed its lock check and the native X11 ladder failed. These remain
+visible outside the 201 focused checks. This work changes compiler analysis
+only. No final release size or timing qualification is claimed.
