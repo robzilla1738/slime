@@ -187,7 +187,7 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R09-admit-the-next-jit-child-immediately",
    "since": "2026-12-29T12:31:28Z",
-   "until": "2026-12-30T00:58:00Z",
+   "until": "2026-12-30T00:58:39Z",
    "writes": [
     "crates/slime-check/src/t12.rs",
     "crates/slime-cli/tests/r09_task_admission.rs",
@@ -196,6 +196,7 @@
     "crates/slime-cranelift/src/conc.rs",
     "crates/slime-cranelift/src/imports.rs",
     "crates/slime-cranelift/src/lower.rs",
+    "crates/slime-cranelift/src/session.rs",
     "crates/slime-cranelift/src/trampoline.rs",
     "crates/slime-llvm/src/conc.rs",
     "crates/slime-lower/examples/r09_graphs.rs",
