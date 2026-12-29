@@ -262,12 +262,14 @@
    "returned": "Required entry-contract gaps remain. (1) No empty successful binary is still violated by package: for a package with only src/main.slime `pub fn helper() -> i32 { 42 }`, `slime check .` exits 1 E0201, but `slime package . --format app --out out` exits 0 and packages out/nom.app whose out/.build/nom/nom exits 0; entry_contract::precheck only intercepts Command::Build, not Command::Package/build_for_package, and build still synthesizes `int main(void){return 0;}`. (2) Checker/build alignment is broken: `printf check\\n | slime check . --watch --stdin --json` reports ok:true diagnostics:[] for the same missing-main package while one-shot check rejects it (check/test watch paths bypass precheck). (3) Precheck falsely rejects valid packages: app-adapter exports `@export(\"slime_app_init\")`/`@export(\"slime_app_step\")` inside an inline mod build successfully with `slime build . --target native --window --release`, but `slime check .` fails E0201 missing main because scan_module only scans top-level items; test-only src/main.slime with tests inside an inline mod is likewise rejected by check/test though the same tests pass in a [[test]] target. Also src/cli_main.c is exempt in build_precheck but not check_precheck. Validate entry contracts in shared build/compile/watch paths from the lowered graph, not only a one-shot top-level CLI precheck.",
    "since": "2026-12-29T04:44:49Z",
    "submitted": "2026-12-29T05:20:57Z",
-   "until": "2026-12-29T17:40:58Z",
+   "until": "2026-12-29T17:54:36Z",
    "writes": [
     "crates/slime-cli/src/entry_contract.rs",
     "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/package.rs",
     "crates/slime-cli/tests/ticket03_no_silent_programs.rs",
     "crates/slime-hir/src/lower.rs",
+    "crates/slime-pkg/src/compile.rs",
     "crates/slime-pkg/src/manifest.rs",
     "crates/slime-syntax/src"
    ]
