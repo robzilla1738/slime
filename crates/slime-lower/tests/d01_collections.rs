@@ -412,7 +412,8 @@ pub fn run() -> u32 {
     assert s.swap_remove("a")
     assert m.swap_remove("猫") == Some(5u32)
     assert s.swap_remove("猫")
-    let _ = m.entry("č").or_insert(2u32)
+    let entry = m.entry("č")
+    let _ = entry.or_insert(2u32)
     assert s.insert(String.from("č"))
     assert !s.insert(String.from("δ"))
     let order = [19u32,1u32,3u32,4u32,17u32,6u32,7u32,8u32,9u32,10u32,
@@ -496,7 +497,14 @@ pub fn run() -> u64 {
         let op = seed >> 29u32
         if op < 4u32 {
             let existed = m.contains_key(key)
-            m.insert(key,key)
+            if op == 0u32 {
+                let entry = m.entry(key)
+                let _ = entry.or_insert(key)
+            } else if op == 1u32 {
+                let _ = m.entry(key).or_insert_with(|| key)
+            } else {
+                m.insert(key,key)
+            }
             assert s.insert(key) != existed
         } else if op < 6u32 {
             let old = m.remove(key)
