@@ -1831,9 +1831,7 @@ struct slime_chan_t {
     uint32_t os_waiters;
     uint64_t earliest_deadline_ns;
 #ifndef _WIN32
-    st_mutex_t wake_mu;
-    _Atomic uint8_t wake_ready;
-    _Atomic uint8_t wake_armed;
+    size_t wake_waiters;
     int wake_read_fd;
     int wake_write_fd;
     bool wake_signaled;
@@ -1886,22 +1884,15 @@ static void chan_notify_locked(slime_chan_t *c) {
 
 static void chan_signal_wake_locked(slime_chan_t *c) {
 #ifndef _WIN32
-    if (!atomic_load_explicit(&c->wake_ready, memory_order_acquire)
-        || !atomic_load_explicit(&c->wake_armed, memory_order_acquire)) {
-        return;
-    }
-    st_mutex_lock(&c->wake_mu);
-    if (atomic_load_explicit(&c->wake_armed, memory_order_relaxed) && !c->wake_signaled) {
-        c->wake_signaled = true;
+    if (c->wake_waiters && !c->wake_signaled) {
         uint64_t one = 1;
         size_t nbytes = (c->wake_write_fd == c->wake_read_fd) ? sizeof(one) : 1u;
         ssize_t wr;
         do {
             wr = write(c->wake_write_fd, &one, nbytes);
         } while (wr < 0 && errno == EINTR);
-        (void)wr;
+        c->wake_signaled = wr > 0 || errno == EAGAIN;
     }
-    st_mutex_unlock(&c->wake_mu);
 #else
     (void)c;
 #endif
@@ -2062,9 +2053,6 @@ static slime_chan_t *chan_create_internal(
     st_cond_init(&c->wait_cv);
     c->earliest_deadline_ns = UINT64_MAX;
 #ifndef _WIN32
-    st_mutex_init(&c->wake_mu);
-    atomic_init(&c->wake_ready, 0);
-    atomic_init(&c->wake_armed, 0);
     c->wake_read_fd = -1;
     c->wake_write_fd = -1;
 #endif
@@ -2140,7 +2128,6 @@ void slime_chan_destroy(slime_chan_t *chan) {
     if (chan->wake_write_fd >= 0 && chan->wake_write_fd != chan->wake_read_fd) {
         close(chan->wake_write_fd);
     }
-    st_mutex_destroy(&chan->wake_mu);
 #endif
     st_cond_destroy(&chan->wait_cv);
     st_mutex_destroy(&chan->mu);
@@ -3684,14 +3671,13 @@ int slime_chan_wake_fd(slime_chan_t *chan) {
     return -1;
 #else
     if (!chan) return -1;
-    st_mutex_lock(&chan->wake_mu);
+    st_mutex_lock(&chan->mu);
     if (chan->wake_read_fd < 0) {
 #if defined(__linux__)
         int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (efd >= 0) {
             chan->wake_read_fd = efd;
             chan->wake_write_fd = efd;
-            atomic_store_explicit(&chan->wake_ready, 1, memory_order_release);
         }
 #else
         int fds[2] = { -1, -1 };
@@ -3708,7 +3694,6 @@ int slime_chan_wake_fd(slime_chan_t *chan) {
             if (ok) {
                 chan->wake_read_fd = fds[0];
                 chan->wake_write_fd = fds[1];
-                atomic_store_explicit(&chan->wake_ready, 1, memory_order_release);
             } else {
                 close(fds[0]);
                 close(fds[1]);
@@ -3717,7 +3702,7 @@ int slime_chan_wake_fd(slime_chan_t *chan) {
 #endif
     }
     int rfd = chan->wake_read_fd;
-    st_mutex_unlock(&chan->wake_mu);
+    st_mutex_unlock(&chan->mu);
     return rfd;
 #endif
 }
@@ -3726,18 +3711,20 @@ void slime_chan_wake_arm(slime_chan_t *chan) {
 #ifdef _WIN32
     (void)chan;
 #else
-    if (!chan || !atomic_load_explicit(&chan->wake_ready, memory_order_acquire)) {
-        return;
-    }
-    st_mutex_lock(&chan->wake_mu);
+    if (!chan) return;
+    st_mutex_lock(&chan->mu);
     if (chan->wake_read_fd >= 0) {
-        if (chan->wake_signaled) {
+        /* A new observer must not drain a notification still owed to a
+         * parked peer. Holding mu makes this check atomic with send/close. */
+        bool pending = chan->len || chan->closed ||
+                       (!chan->cap && (chan->blk_send_head || chan->sw_len));
+        if (chan->wake_signaled && (!chan->wake_waiters || !pending)) {
             wake_drain_fd(chan->wake_read_fd, chan->wake_read_fd == chan->wake_write_fd);
             chan->wake_signaled = false;
         }
-        atomic_store_explicit(&chan->wake_armed, 1, memory_order_release);
+        chan->wake_waiters++;
     }
-    st_mutex_unlock(&chan->wake_mu);
+    st_mutex_unlock(&chan->mu);
 #endif
 }
 
@@ -3745,12 +3732,10 @@ void slime_chan_wake_disarm(slime_chan_t *chan) {
 #ifdef _WIN32
     (void)chan;
 #else
-    if (!chan || !atomic_load_explicit(&chan->wake_ready, memory_order_acquire)) {
-        return;
-    }
-    st_mutex_lock(&chan->wake_mu);
-    atomic_store_explicit(&chan->wake_armed, 0, memory_order_release);
-    st_mutex_unlock(&chan->wake_mu);
+    if (!chan) return;
+    st_mutex_lock(&chan->mu);
+    if (chan->wake_waiters) chan->wake_waiters--;
+    st_mutex_unlock(&chan->mu);
 #endif
 }
 
@@ -4344,7 +4329,8 @@ typedef struct st_io_wait_t {
     size_t timer; /* SIZE_MAX while not in the deadline heap */
     slime_task_id_t tid;
     int result;
-    short revents; /* first matching readiness for single-fd waits */
+    short revents;
+    struct st_io_wait_t *ready_next;
 } st_io_wait_t;
 
 typedef struct st_io_slot_t {
@@ -4446,9 +4432,6 @@ static int io_update(slime_task_pool_t *pool, int fd, short before, short after)
     return rc;
 }
 
-/* Caller holds io_mu and has already added the arm's interest count. Links
- * deliberately survive removal so a readiness walk holding `next` stays valid
- * while one owner's other arms are unlinked. */
 static void io_arm_attach_locked(slime_task_pool_t *pool, st_io_arm_t *arm) {
     st_io_slot_t *s = &pool->io_slots[arm->fd];
     if (arm->events & POLLIN) s->readers++;
@@ -4494,20 +4477,21 @@ static void io_finish_locked(slime_task_pool_t *pool, st_wakes_t *wakes,
     }
 }
 
-static void io_ready_locked(slime_task_pool_t *pool, st_wakes_t *wakes, uint64_t key, short ready) {
+/* Collect the entire event batch before unlinking any wait. A descriptor
+ * may appear at several positions, or match both read and write filters. */
+static void io_ready_locked(slime_task_pool_t *pool, st_io_wait_t **completed, uint64_t key, short ready) {
     st_io_slot_t *s = &pool->io_slots[(uint32_t)key];
     if (s->generation != key >> 32) return;
-    for (st_io_arm_t *arm = s->head; arm;) {
-        st_io_arm_t *next = arm->next;
+    for (st_io_arm_t *arm = s->head; arm; arm = arm->next) {
+        short matched = ready & (arm->events | POLLERR | POLLHUP);
+        if (!matched) continue;
         st_io_wait_t *owner = arm->owner;
-        if (owner && owner->result == 1) {
-            short matched = ready & (arm->events | POLLERR | POLLHUP);
-            if (matched) {
-                arm->revents |= matched;
-                io_finish_locked(pool, wakes, owner, 0, matched);
-            }
+        if (!owner->revents) {
+            owner->ready_next = *completed;
+            *completed = owner;
         }
-        arm = next;
+        arm->revents |= matched;
+        owner->revents |= matched;
     }
 }
 
@@ -4542,6 +4526,7 @@ static st_thread_ret_t ST_THREAD_CALL io_poller_main(void *arg) {
 #endif
         if (nf <= 0) continue;
         st_wakes_t ready = {0};
+        st_io_wait_t *completed = NULL;
         st_mutex_lock(&pool->io_mu);
         for (int i = 0; i < nf; i++) {
             short rev = 0;
@@ -4559,11 +4544,16 @@ static st_thread_ret_t ST_THREAD_CALL io_poller_main(void *arg) {
             if (evs[i].events & EPOLLERR) rev |= POLLERR;
 #endif
             if (key) {
-                io_ready_locked(pool, &ready, key, rev);
+                io_ready_locked(pool, &completed, key, rev);
             } else {
                 uint8_t buf[128];
                 while (read(pool->io_wake_rd, buf, sizeof(buf)) > 0) {}
             }
+        }
+        while (completed) {
+            st_io_wait_t *wait = completed;
+            completed = wait->ready_next;
+            io_finish_locked(pool, &ready, wait, 0, wait->revents);
         }
         st_mutex_unlock(&pool->io_mu);
         publish_wakes(&ready, pool);

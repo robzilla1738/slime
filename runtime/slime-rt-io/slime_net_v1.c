@@ -684,10 +684,8 @@ static int ensure_reactor_locked(slime_net_v1_t *n) {
 #endif
 }
 
-/* Arm the wake fd before draining the channel. wake_arm clears stale bytes
- * while staying armed, so a sender either precedes the drain (we see the item)
- * or sees armed=1 and writes the wake fd. Close the register-versus-notify
- * race without losing a message between drain and park. */
+/* Register before checking the queue: an earlier send is in the queue,
+ * a later send signals the descriptor. Balance every prior registration. */
 static int chan_recheck(const slime_wait_chan_t *chan, int *chan_active, void *out_msg) {
     if (!*chan_active || !chan) return 0;
     chan->wake_arm(chan->chan);
@@ -1721,6 +1719,7 @@ slime_io_err_t slime_net_v1_wait(
                     reactor_disable_chan(net);
                 } else {
                     /* Stale wake or another consumer won: re-arm before retrying. */
+                    chan->wake_disarm(chan->chan);
                     crc = chan_recheck(chan, &chan_active, out_msg);
                     if (crc == 1) {
                         *out_kind = SLIME_WAIT_MESSAGE;
@@ -1856,6 +1855,7 @@ slime_io_err_t slime_net_v1_wait(
                     chan->wake_disarm(chan->chan);
                     chan_active = 0;
                 } else {
+                    chan->wake_disarm(chan->chan);
                     crc = chan_recheck(chan, &chan_active, out_msg);
                     if (crc == 1) { *out_kind = SLIME_WAIT_MESSAGE; decided = 1; break; }
                 }

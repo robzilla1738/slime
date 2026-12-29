@@ -259,8 +259,9 @@ void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task);
 
 /* Lazily creates and returns a non-blocking readiness fd for Net.wait
  * (eventfd on Linux, pipe read end on macOS/BSD; -1 on unsupported/error).
- * Call wake_arm before draining with slime_chan_recv_state, and wake_disarm
- * after the reactor poll returns. Sends coalesce to at most one write per arm. */
+ * Each waiter pairs one wake_arm before checking slime_chan_recv_state
+ * with one wake_disarm on exit or before rearming. Sends coalesce while
+ * the descriptor is readable. */
 int slime_chan_wake_fd(slime_chan_t *chan);
 void slime_chan_wake_arm(slime_chan_t *chan);
 void slime_chan_wake_disarm(slime_chan_t *chan);
