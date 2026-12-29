@@ -5789,18 +5789,6 @@ impl<'a> FnEmitter<'a> {
                         };
                         let _ = writeln!(self.out, "  call void @__slime_print_u64(i64 {wide}, i1 {nl})");
                     }
-                    slime_mir::PrintFormat::F32 => {
-                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print f32 operand"))?;
-                        let (val, _) = self.eval_operand(op)?;
-                        let wide = self.next_tmp();
-                        let _ = writeln!(self.out, "  {wide} = fpext float {val} to double");
-                        let _ = writeln!(self.out, "  call void @__slime_print_f64(double {wide}, i1 {nl}, i1 true)");
-                    }
-                    slime_mir::PrintFormat::F64 => {
-                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print f64 operand"))?;
-                        let (val, _) = self.eval_operand(op)?;
-                        let _ = writeln!(self.out, "  call void @__slime_print_f64(double {val}, i1 {nl}, i1 false)");
-                    }
                 }
             }
             Statement::Drop { place, .. } => {
@@ -9160,6 +9148,9 @@ fn emit_function(
     };
     let inline_attr = if force_inline {
         " alwaysinline"
+    } else if f.name.starts_with("__slime.float_fmt.") {
+        // One shared formatter body; keep it out of caller loops and call sites.
+        " noinline"
     } else if !is_exported
         && debug.is_none()
         && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
