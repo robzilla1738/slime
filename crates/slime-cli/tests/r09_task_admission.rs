@@ -386,3 +386,17 @@ fn jit_preserves_spawn_output_order() {
     assert_eq!(result.code, Some(0), "{:?}", result.stderr);
     assert_eq!(result.stdout, "first\nsecond\nthird\n");
 }
+
+#[test]
+fn one_running_permit_is_released_by_parked_children() {
+    for limits in ["running: 1u32", "max: 3u32, running: 1u32"] {
+        let text = refill_source(3, None).replace("max: 3u32", limits);
+        let path = temp_case("running", &text);
+        for backend in ["jit", "native"] {
+            let result = run_case(&path, backend, Duration::from_secs(6));
+            assert!(!result.timed_out, "{limits} {backend}");
+            assert_eq!(result.code, Some(0), "{limits} {backend}: {}", result.stderr);
+            assert_eq!(result.stdout.trim(), "42");
+        }
+    }
+}
