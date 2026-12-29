@@ -709,6 +709,19 @@ static void reactor_disable_chan(slime_net_v1_t *net) {
     }
     pthread_mutex_unlock(&net->reactor_mu);
 }
+
+/* Idle streams stay registered between waits. Drop a removed stream on its
+ * first stale event so level-triggered EOF cannot keep the reactor awake. */
+static void reactor_drop_stream(slime_net_v1_t *net, size_t idx) {
+    pthread_mutex_lock(&net->mu);
+    net_slot_t *s = &net->streams[idx];
+    pthread_mutex_lock(&net->reactor_mu);
+    reactor_detach_fd_locked(net, s->watched_fd, s->watched_events);
+    pthread_mutex_unlock(&net->reactor_mu);
+    s->watched_fd = -1;
+    s->watched_events = 0;
+    pthread_mutex_unlock(&net->mu);
+}
 #endif
 
 static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
@@ -1431,17 +1444,13 @@ slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listene
         return SLIME_IO_ERR_STALE_HANDLE;
     }
     int fd = l->fd;
-    if (l->watched_events != 0 && l->watched_fd == fd) {
-        pthread_mutex_lock(&net->reactor_mu);
-        reactor_detach_fd_locked(net, fd, l->watched_events);
-        if (net->reactor_listener_handle == listener) {
-            net->reactor_listener_handle = 0;
-            net->reactor_listener_fd = -1;
-        }
-        pthread_mutex_unlock(&net->reactor_mu);
+    pthread_mutex_lock(&net->reactor_mu);
+    if (net->reactor_listener_handle == listener) {
+        reactor_detach_fd_locked(net, fd, SLIME_EV_READ);
+        net->reactor_listener_handle = 0;
+        net->reactor_listener_fd = -1;
     }
-    l->watched_events = 0;
-    l->watched_fd = -1;
+    pthread_mutex_unlock(&net->reactor_mu);
     l->fd = -1;
     l->used = 0;
     if (l->gen == UINT32_MAX) l->exhausted = 1;
@@ -1506,9 +1515,11 @@ slime_io_err_t slime_net_v1_wait(
      * waiters fall through to the stateless poll(2) path below without touching
      * shared reactor_*, slot_*, cur_*, wait_prio, or s/l->watched_* fields. */
     if (atomic_exchange_explicit(&net->reactor_busy, 1u, memory_order_acq_rel) == 0u) {
+    pthread_mutex_lock(&net->mu);
     pthread_mutex_lock(&net->reactor_mu);
     if (ensure_reactor_locked(net) != 0) {
         pthread_mutex_unlock(&net->reactor_mu);
+        pthread_mutex_unlock(&net->mu);
         if (chan_active) chan->wake_disarm(chan->chan);
         atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
         return SLIME_IO_ERR_IO;
@@ -1528,28 +1539,19 @@ slime_io_err_t slime_net_v1_wait(
         net->reactor_chan_ptr = want_chan_ptr;
     }
 
-    if (lslot && (net->reactor_listener_handle != listener || net->reactor_listener_fd != lfd)) {
+    if (lslot && (!lslot->used || lslot->exhausted || lslot->gen != slime_handle_gen(listener))) {
         pthread_mutex_unlock(&net->reactor_mu);
-        pthread_mutex_lock(&lslot->mu);
-        pthread_mutex_lock(&net->reactor_mu);
-        if (lslot->used && !lslot->exhausted && lslot->gen == slime_handle_gen(listener)) {
-            if (net->reactor_listener_handle != listener || net->reactor_listener_fd != lslot->fd) {
-                if (net->reactor_listener_fd >= 0) {
-                    reactor_detach_fd_locked(net, net->reactor_listener_fd, SLIME_EV_READ);
-                }
-                net->reactor_listener_handle = listener;
-                net->reactor_listener_fd = lslot->fd;
-            }
-            if (lslot->watched_fd != lslot->fd || lslot->watched_events != SLIME_EV_READ) {
-                uint8_t prev = (lslot->watched_fd == lslot->fd) ? lslot->watched_events : 0;
-                reactor_watch_fd_locked(net, lslot->fd, prev, SLIME_EV_READ, SLIME_NET_TAG_LISTENER);
-                lslot->watched_fd = lslot->fd;
-                lslot->watched_events = SLIME_EV_READ;
-            }
-        }
-        pthread_mutex_unlock(&net->reactor_mu);
-        pthread_mutex_unlock(&lslot->mu);
-        pthread_mutex_lock(&net->reactor_mu);
+        pthread_mutex_unlock(&net->mu);
+        if (chan_active) chan->wake_disarm(chan->chan);
+        atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
+    uint64_t want_listener = lslot ? listener : 0;
+    if (net->reactor_listener_handle != want_listener) {
+        reactor_detach_fd_locked(net, net->reactor_listener_fd, SLIME_EV_READ);
+        if (lslot) reactor_watch_fd_locked(net, lfd, 0, SLIME_EV_READ, SLIME_NET_TAG_LISTENER);
+        net->reactor_listener_handle = want_listener;
+        net->reactor_listener_fd = lfd;
     }
 
     uint64_t wait_gen = ++net->cur_wait_gen;
@@ -1562,7 +1564,6 @@ slime_io_err_t slime_net_v1_wait(
     /* A stream slot's lifetime (used/fd/gen/watched) is stable while net->mu
      * is held; close/accept/connect all serialize on it. Stable idle streams
      * take only this one lock, no allocation, and no per-stream mutex. */
-    pthread_mutex_lock(&net->mu);
     for (size_t i = 0; i < conn_count; i++) {
         uint64_t h = conns[i];
         if (!slime_handle_valid(h)) continue;
@@ -1657,9 +1658,10 @@ slime_io_err_t slime_net_v1_wait(
                 listen_fired = 1;
             } else if (tag >= SLIME_NET_TAG_STREAM_BASE) {
                 uint64_t idx = tag - SLIME_NET_TAG_STREAM_BASE;
-                if (idx < net->max_conns
-                    && net->slot_wait_gen[idx] == wait_gen
-                    && net->slot_seen_gen[idx] != seen_gen) {
+                if (idx >= net->max_conns) continue;
+                if (net->slot_wait_gen[idx] != wait_gen) {
+                    reactor_drop_stream(net, idx);
+                } else if (net->slot_seen_gen[idx] != seen_gen) {
                     net->slot_seen_gen[idx] = seen_gen;
                     if (out_ready_indices && ready_n < ready_cap) {
                         out_ready_indices[ready_n++] = (uint64_t)net->slot_to_vec[idx];
@@ -1684,9 +1686,10 @@ slime_io_err_t slime_net_v1_wait(
                 listen_fired = 1;
             } else if (tag >= SLIME_NET_TAG_STREAM_BASE) {
                 uint64_t idx = tag - SLIME_NET_TAG_STREAM_BASE;
-                if (idx < net->max_conns
-                    && net->slot_wait_gen[idx] == wait_gen
-                    && net->slot_seen_gen[idx] != seen_gen) {
+                if (idx >= net->max_conns) continue;
+                if (net->slot_wait_gen[idx] != wait_gen) {
+                    reactor_drop_stream(net, idx);
+                } else if (net->slot_seen_gen[idx] != seen_gen) {
                     net->slot_seen_gen[idx] = seen_gen;
                     if (out_ready_indices && ready_n < ready_cap) {
                         out_ready_indices[ready_n++] = (uint64_t)net->slot_to_vec[idx];
