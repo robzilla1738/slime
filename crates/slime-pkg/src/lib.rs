@@ -30,7 +30,7 @@ pub use vendor::vendor_package;
 
 pub use compile::linked::{check_linked_entry, LinkedEntry};
 pub use compile::buffer::{check_buffer, BufferSession, BufferReport, BufferOutline};
-pub use compile::{compile_package_tracking_calls, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, AbiExports, CompilePkgOptions, CompiledPackage};
+pub use compile::{compile_package_tracking_calls, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, AbiExports, CompiledPackage, CompilePkgOptions, EntryContract, EntryFacts};
 pub use graph::{
     find_shortest_cycle, parse_use_lines, resolve_package_graph, scan_top_level_visibility,
     ImportDecl, PackageGraph, ResolvedPackage,

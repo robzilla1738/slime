@@ -25,7 +25,7 @@ use slime_mir::Module as MirModule;
 use crate::graph::{resolve_with_replacement, PackageGraph};
 use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile_for_target, Lockfile};
-use crate::manifest::{Manifest, TargetKind};
+use crate::manifest::{EntryKind, Manifest, TargetKind};
 use crate::trust::verify_package_permissions;
 
 /// Controls which root functions must satisfy foreign C/WASM ABI rules (`E0611`).
@@ -53,6 +53,132 @@ pub struct CompilePkgOptions {
     pub abi_exports: AbiExports,
 }
 
+/// Entry contract enforced for a compiled package root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntryContract {
+    /// No entry contract is enforced.
+    #[default]
+    Unchecked,
+    /// `check`/test contract: executable entries need `main`, an app adapter,
+    /// or a `src/cli_main.c` host; libraries/tests and implicit test-only
+    /// entries are valid.
+    CheckOrTest,
+    /// Default `run`: a package needs a top-level `main`.
+    Run,
+    /// Native executable build: needs `main` or a `src/cli_main.c` host.
+    Executable,
+    /// Native window/package entry: also accepts an app adapter export pair.
+    ExecutableOrApp,
+}
+
+/// Entry facts read from a lowered package graph (or a parsed entry file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryFacts {
+    /// Manifest entry kind.
+    pub kind: EntryKind,
+    /// True when `[[bin]]` explicitly declared an executable target.
+    pub explicit_bin: bool,
+    /// Top-level `main` function exists.
+    pub has_main: bool,
+    /// At least one test exists in the linked root package (including modules).
+    pub has_tests: bool,
+    /// Both `slime_app_init` and `slime_app_step` are exported.
+    pub has_app_exports: bool,
+    /// At least one explicit non-app-adapter `@export` symbol exists (a native
+    /// ABI-bearing artifact such as `apps/slime_importer`).
+    pub has_native_exports: bool,
+    /// `src/cli_main.c` exists in the package root.
+    pub has_cli_main: bool,
+}
+
+impl EntryFacts {
+    /// Whether this entry satisfies `contract`.
+    pub fn satisfies(&self, contract: EntryContract) -> bool {
+        match contract {
+            EntryContract::Unchecked => true,
+            EntryContract::CheckOrTest => {
+                self.kind != EntryKind::Executable
+                    || self.has_main
+                    || self.has_app_exports
+                    || self.has_native_exports
+                    || self.has_cli_main
+                    || (!self.explicit_bin && self.has_tests)
+            }
+            EntryContract::Run => self.has_main,
+            EntryContract::Executable => {
+                self.has_main
+                    || self.has_cli_main
+                    || (self.explicit_bin && self.has_native_exports)
+            }
+            EntryContract::ExecutableOrApp => {
+                self.has_main
+                    || self.has_app_exports
+                    || self.has_cli_main
+                    || (self.explicit_bin && self.has_native_exports)
+            }
+        }
+    }
+
+    fn missing_detail(&self, pkg_name: Option<&str>, label: &str) -> String {
+        match pkg_name {
+            Some(name) => format!(
+                "missing `main` in executable entry `{label}` for package `{name}`"
+            ),
+            None => format!("missing `main` in executable `{label}`"),
+        }
+    }
+
+    /// Human-readable missing-entry message for command errors.
+    pub fn missing_message(
+        &self,
+        pkg_name: Option<&str>,
+        label: &str,
+        contract: EntryContract,
+    ) -> String {
+        let detail = self.missing_detail(pkg_name, label);
+        match contract {
+            EntryContract::Run => {
+                if self.kind == EntryKind::Executable {
+                    format!("{detail}; pass `--fn <name>` to run a specific function")
+                } else {
+                    format!(
+                        "package `{}` is a library/test target with no `main`; pass `--fn <name>` to run a function",
+                        pkg_name.unwrap_or(label)
+                    )
+                }
+            }
+            EntryContract::Executable => format!(
+                "{detail}; add `fn main() -> i32 {{ 0 }}`, build a library with `--lib`, or link a native window app with `--window`"
+            ),
+            EntryContract::ExecutableOrApp => format!(
+                "{detail}; add `fn main() -> i32 {{ 0 }}`, export an app, build a library with `--lib`, or provide `src/cli_main.c`"
+            ),
+            EntryContract::CheckOrTest => {
+                format!("{detail}; add `fn main() -> i32` or declare a library/test target")
+            }
+            EntryContract::Unchecked => detail,
+        }
+    }
+
+    /// Missing-entry diagnostic with actionable help.
+    pub fn diagnostic(
+        &self,
+        pkg_name: Option<&str>,
+        label: &str,
+        contract: EntryContract,
+    ) -> Diagnostic {
+        let help = match contract {
+            EntryContract::Run => {
+                "pass `--fn <name>` to run a function, or add `fn main() -> i32 { 0 }`"
+            }
+            _ => "add `fn main() -> i32 { 0 }`, export an app with `@export(\"slime_app_init\")` and `@export(\"slime_app_step\")`, declare a library with `--lib`, or provide `src/cli_main.c`",
+        };
+        Diagnostic::error(self.missing_detail(pkg_name, label))
+            .with_code("E0201")
+            .with_help(help)
+    }
+}
+
 /// Complete output of compiling a local multi-package Slime graph.
 #[derive(Clone, Debug)]
 pub struct CompiledPackage {
@@ -76,6 +202,81 @@ pub struct CompiledPackage {
     pub interop: ExportModule,
     /// Machine-readable interfaces and §8 type projections keyed by package name.
     pub interfaces: BTreeMap<String, PackageInterface>,
+}
+
+impl CompiledPackage {
+    /// Read entry facts from the lowered root package graph.
+    pub fn entry_facts(&self) -> EntryFacts {
+        let Some(root) = self.graph.packages.get(&self.graph.root_name) else {
+            return EntryFacts {
+                kind: EntryKind::Executable,
+                explicit_bin: false,
+                has_main: false,
+                has_tests: false,
+                has_app_exports: false,
+                has_native_exports: false,
+                has_cli_main: false,
+            };
+        };
+        let has_main = self
+            .hir
+            .symbols
+            .get("main")
+            .and_then(|id| self.hir.fns.get(id))
+            .is_some_and(|f| f.owner.is_none() && f.trait_id.is_none() && !f.from_std)
+            || self.mir.func_by_name("main").is_some();
+        let has_export =
+            |sym: &str| self.interop.functions.iter().any(|f| f.export_symbol == sym);
+        EntryFacts {
+            kind: root.manifest.entry_kind(&root.entry_file),
+            explicit_bin: !root.manifest.bins.is_empty(),
+            has_main,
+            has_tests: !self.hir.tests.is_empty(),
+            has_app_exports: has_export("slime_app_init") && has_export("slime_app_step"),
+            has_native_exports: self
+                .interop
+                .functions
+                .iter()
+                .any(|f| !f.export_symbol.starts_with("slime_app_")),
+            has_cli_main: root.root.join("src/cli_main.c").is_file(),
+        }
+    }
+
+    /// Root entry path relative to the package root.
+    pub fn root_entry_label(&self) -> String {
+        self.graph
+            .packages
+            .get(&self.graph.root_name)
+            .map(|root| {
+                root.entry_file
+                    .strip_prefix(&root.root)
+                    .unwrap_or(&root.entry_file)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .unwrap_or_else(|| "<entry>".to_owned())
+    }
+
+    /// Root package display name.
+    pub fn root_package_name(&self) -> String {
+        self.graph
+            .packages
+            .get(&self.graph.root_name)
+            .and_then(|root| root.manifest.package.as_ref().map(|pkg| pkg.name.clone()))
+            .unwrap_or_else(|| self.graph.root_name.clone())
+    }
+
+    /// Validate this package against `contract`.
+    pub fn validate_entry(&self, contract: EntryContract) -> Result<(), Vec<Diagnostic>> {
+        let facts = self.entry_facts();
+        if facts.satisfies(contract) {
+            Ok(())
+        } else {
+            let label = self.root_entry_label();
+            let name = self.root_package_name();
+            Err(vec![facts.diagnostic(Some(&name), &label, contract)])
+        }
+    }
 }
 
 /// Compiles a single package (and all transitive local dependencies) at `pkg_dir`.
@@ -104,7 +305,9 @@ pub fn compile_package_tracking_calls(
     calls: &mut slime_check::DirectCalls,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let (graph, linked) = resolve_with_replacement(pkg_dir, options.target, None, sources)?;
-    compile_graph_inner(graph, linked, options, sources, Some(calls))
+    let pkg = compile_graph_inner(graph, linked, options, sources, Some(calls))?;
+    pkg.validate_entry(EntryContract::CheckOrTest)?;
+    Ok(pkg)
 }
 
 impl PackageGraph {
@@ -237,7 +440,7 @@ fn compile_graph_inner(
     }
     .map_err(present)?;
 
-    Ok(CompiledPackage {
+    let pkg = CompiledPackage {
         graph,
         linked_source: text,
         sources: sources.clone(),
@@ -248,7 +451,17 @@ fn compile_graph_inner(
         gpu,
         interop,
         interfaces,
-    })
+    };
+    // Shared dev/check/test compile path: unless the caller is building a
+    // library/web artifact (PublicFallback ABI), enforce the entry contract
+    // from the lowered graph. Release builds also run this through their CLI
+    // entry checks; library and web builds stay unchecked here.
+    if matches!(options.profile, BuildProfile::Dev)
+        && options.abi_exports == AbiExports::ExplicitOnly
+    {
+        pkg.validate_entry(EntryContract::CheckOrTest)?;
+    }
+    Ok(pkg)
 }
 
 /// Compiles every member declared in a `[workspace]` `slime.toml` at `workspace_dir`.

@@ -1,54 +1,68 @@
-//! Entry-contract checks shared by `check`, `run`, `test`, and `build`.
+//! Entry-contract checks for commands that need a stricter contract than the
+//! shared compile check (`run` requires `main`; native `build` rejects an
+//! implicit test-only entry) and for `slime package` before it stages an
+//! output directory.
 //!
-//! Executables need a valid entry (`main` or an app adapter export), while
-//! libraries and tests do not require `main`. The checks parse the entry module
-//! before the command runs so a missing executable entry never falls through to
-//! a synthesized empty native binary.
+//! One-shot and watch `check`/`test` compile paths enforce the shared
+//! `EntryContract::CheckOrTest` contract directly from the lowered package
+//! graph inside `slime-pkg::compile_package_with_sources` and
+//! `compile_package_tracking_calls`. This module reuses the same lowered
+//! `EntryFacts` so all commands agree on `main`, app-adapter exports,
+//! inline/file-module tests, and `src/cli_main.c` entries.
 
 use std::fs;
 use std::path::PathBuf;
 
-use slime_diagnostics::{Diagnostic, FileId, SourceMap};
-use slime_pkg::{EntryKind, Manifest};
+use slime_lower::BuildProfile;
+use slime_pkg::{CompilePkgOptions, EntryContract, EntryFacts, EntryKind, Manifest, TargetKind};
 use slime_syntax::ast::{ExprKind, Item, ItemKind, Literal};
 use slime_syntax::{parse_with_edition, Edition};
+use slime_diagnostics::{FileId, SourceMap};
 
 use crate::args::{BuildTarget, Command};
 
-struct EntryInfo {
+#[derive(Clone, Debug)]
+struct Info {
     display: String,
-    pkg_dir: Option<PathBuf>,
     pkg_name: Option<String>,
-    kind: EntryKind,
-    explicit_bin: bool,
-    source: String,
+    pkg_dir: Option<PathBuf>,
     parse_errors: bool,
-    has_main: bool,
-    has_tests: bool,
-    has_app_exports: bool,
+    facts: EntryFacts,
 }
 
-fn scan_module(module: &slime_syntax::ast::Module) -> (bool, bool, bool) {
-    let mut has_main = false;
-    let mut has_tests = false;
-    let mut init = false;
-    let mut step = false;
-    for item in &module.items {
+fn scan_items(
+    items: &[Item],
+    top_level: bool,
+    facts: &mut EntryFacts,
+    app_init: &mut bool,
+    app_step: &mut bool,
+) {
+    for item in items {
         match &item.kind {
             ItemKind::Fn(f) => {
-                if f.name.name == "main" {
-                    has_main = true;
+                if top_level && f.name.name == "main" {
+                    facts.has_main = true;
                 }
-                check_app_exports(item, f, &mut init, &mut step);
+                check_app_exports(item, f, facts, app_init, app_step);
             }
-            ItemKind::Test(_) => has_tests = true,
+            ItemKind::Test(_) => facts.has_tests = true,
+            ItemKind::Mod(module) => {
+                if let Some(body) = &module.body {
+                    scan_items(body, false, facts, app_init, app_step);
+                }
+            }
             _ => {}
         }
     }
-    (has_main, has_tests, init && step)
 }
 
-fn check_app_exports(item: &Item, f: &slime_syntax::ast::FnItem, init: &mut bool, step: &mut bool) {
+fn check_app_exports(
+    item: &Item,
+    f: &slime_syntax::ast::FnItem,
+    facts: &mut EntryFacts,
+    app_init: &mut bool,
+    app_step: &mut bool,
+) {
     for attr in &item.attrs {
         if attr.name.name != "export" {
             continue;
@@ -60,14 +74,17 @@ fn check_app_exports(item: &Item, f: &slime_syntax::ast::FnItem, init: &mut bool
         });
         let symbol = explicit.unwrap_or(f.name.name.as_str());
         if symbol == "slime_app_init" {
-            *init = true;
+            *app_init = true;
         } else if symbol == "slime_app_step" {
-            *step = true;
+            *app_step = true;
+        }
+        if !symbol.starts_with("slime_app_") {
+            facts.has_native_exports = true;
         }
     }
 }
 
-fn resolve_entry(file: &str) -> Option<EntryInfo> {
+fn resolve_entry(file: &str) -> Option<Info> {
     if let Some(pkg_dir) = crate::commands::resolve_package_dir(file) {
         let manifest = Manifest::load(&pkg_dir.join("slime.toml")).ok()?;
         let path = manifest.primary_entry(&pkg_dir)?;
@@ -75,90 +92,117 @@ fn resolve_entry(file: &str) -> Option<EntryInfo> {
         let source = fs::read_to_string(&path).ok()?;
         let edition = Manifest::source_edition(&path).ok()?;
         let parsed = parse_with_edition(FileId(0), &source, edition);
-        let (has_main, has_tests, has_app_exports) = scan_module(&parsed.module);
-        let display = path
-            .strip_prefix(&pkg_dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        return Some(EntryInfo {
-            display,
-            pkg_dir: Some(pkg_dir),
-            pkg_name: manifest.package.as_ref().map(|pkg| pkg.name.clone()),
+        let mut facts = EntryFacts {
             kind,
             explicit_bin: !manifest.bins.is_empty(),
-            source,
+            has_main: false,
+            has_tests: false,
+            has_app_exports: false,
+            has_native_exports: false,
+            has_cli_main: pkg_dir.join("src/cli_main.c").is_file(),
+        };
+        let (mut app_init, mut app_step) = (false, false);
+        scan_items(
+            &parsed.module.items,
+            true,
+            &mut facts,
+            &mut app_init,
+            &mut app_step,
+        );
+        facts.has_app_exports = app_init && app_step;
+        return Some(Info {
+            display: path
+                .strip_prefix(&pkg_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            pkg_name: manifest.package.as_ref().map(|pkg| pkg.name.clone()),
+            pkg_dir: Some(pkg_dir),
             parse_errors: parsed.diagnostics.has_errors(),
-            has_main,
-            has_tests,
-            has_app_exports,
+            facts,
         });
     }
     let path = PathBuf::from(file);
     let source = fs::read_to_string(&path).ok()?;
     let edition = Manifest::source_edition(&path).unwrap_or(Edition::V05);
     let parsed = parse_with_edition(FileId(0), &source, edition);
-    let (has_main, has_tests, has_app_exports) = scan_module(&parsed.module);
-    Some(EntryInfo {
-        display: file.to_owned(),
-        pkg_dir: None,
-        pkg_name: None,
+    let mut facts = EntryFacts {
         kind: EntryKind::Executable,
         explicit_bin: true,
-        source,
+        has_main: false,
+        has_tests: false,
+        has_app_exports: false,
+        has_native_exports: false,
+        has_cli_main: false,
+    };
+    let (mut app_init, mut app_step) = (false, false);
+    scan_items(
+        &parsed.module.items,
+        true,
+        &mut facts,
+        &mut app_init,
+        &mut app_step,
+    );
+    facts.has_app_exports = app_init && app_step;
+    Some(Info {
+        display: file.to_owned(),
+        pkg_name: None,
+        pkg_dir: None,
         parse_errors: parsed.diagnostics.has_errors(),
-        has_main,
-        has_tests,
-        has_app_exports,
+        facts,
     })
 }
 
-fn missing_main_detail(info: &EntryInfo) -> String {
-    match &info.pkg_name {
-        Some(name) => format!(
-            "missing `main` in executable entry `{}` for package `{name}`",
-            info.display
-        ),
-        None => format!("missing `main` in executable `{}`", info.display),
-    }
-}
-
-fn missing_main_help() -> &'static str {
-    "add `fn main() -> i32 { 0 }`, export an app with `@export(\"slime_app_init\")` and `@export(\"slime_app_step\")`, or declare a library and build with `--lib`"
-}
-
-fn emit_check_error(info: &EntryInfo, detail: String, help: &str, json: bool) -> Result<i32, String> {
+fn lowered_info(info: &Info, locked: bool, offline: bool) -> Option<Info> {
+    let pkg_dir = info.pkg_dir.as_ref()?;
     let mut sources = SourceMap::new();
-    sources.add_file(info.display.clone(), info.source.clone());
-    let diag = Diagnostic::error(detail)
-        .with_code("E0201")
-        .with_help(help.to_owned());
-    let report = crate::commands::render_mapped_diags(&sources, &[diag], json);
-    if json {
-        println!("{report}");
-    } else {
-        eprint!("{report}");
-    }
-    Ok(1)
+    // Release compilation does not enforce the dev check contract inside
+    // compile_package_with_sources, so this inspects the lowered graph
+    // without changing the command's own diagnostics.
+    let opts = CompilePkgOptions {
+        target: TargetKind::Native,
+        profile: BuildProfile::Release,
+        locked,
+        offline,
+        ..Default::default()
+    };
+    let pkg = slime_pkg::compile_package_with_sources(pkg_dir, &opts, &mut sources).ok()?;
+    let root_dir = pkg
+        .graph
+        .packages
+        .get(&pkg.graph.root_name)
+        .map(|root| root.root.clone());
+    Some(Info {
+        display: pkg.root_entry_label(),
+        pkg_name: Some(pkg.root_package_name()),
+        pkg_dir: root_dir,
+        parse_errors: false,
+        facts: pkg.entry_facts(),
+    })
 }
 
-fn check_precheck(file: &str, json: bool) -> Option<Result<i32, String>> {
-    let info = resolve_entry(file)?;
-    if info.pkg_dir.is_none() || info.parse_errors || info.kind != EntryKind::Executable {
+fn invalid_facts(
+    info: Info,
+    contract: EntryContract,
+    locked: bool,
+    offline: bool,
+) -> Option<Info> {
+    if info.parse_errors || info.facts.satisfies(contract) {
         return None;
     }
-    if info.has_main || info.has_app_exports {
-        return None;
+    if info.pkg_dir.is_some() {
+        let lowered = lowered_info(&info, locked, offline)?;
+        if lowered.facts.satisfies(contract) {
+            return None;
+        }
+        return Some(lowered);
     }
-    if !info.explicit_bin && info.has_tests {
-        return None;
-    }
-    Some(emit_check_error(
-        &info,
-        missing_main_detail(&info),
-        missing_main_help(),
-        json,
-    ))
+    Some(info)
+}
+
+fn missing_message(info: &Info, contract: EntryContract) -> String {
+    info.facts
+        .missing_message(info.pkg_name.as_deref(), &info.display, contract)
 }
 
 fn run_precheck(file: &str, func: Option<&str>) -> Option<Result<i32, String>> {
@@ -166,94 +210,65 @@ fn run_precheck(file: &str, func: Option<&str>) -> Option<Result<i32, String>> {
         return None;
     }
     let info = resolve_entry(file)?;
-    if info.pkg_dir.is_none() || info.parse_errors || info.has_main {
+    info.pkg_dir.as_ref()?;
+    let facts = invalid_facts(info, EntryContract::Run, false, false)?;
+    Some(Err(missing_message(&facts, EntryContract::Run)))
+}
+
+fn build_precheck(
+    file: &str,
+    target: BuildTarget,
+    lib: bool,
+    window: bool,
+    locked: bool,
+    offline: bool,
+) -> Option<Result<i32, String>> {
+    if !matches!(target, BuildTarget::Native | BuildTarget::WindowsX86_64Msvc) || lib {
         return None;
     }
-    let detail = if info.kind == EntryKind::Executable {
-        format!("{}; pass `--fn <name>` to run a specific function", missing_main_detail(&info))
+    let contract = if window {
+        EntryContract::ExecutableOrApp
     } else {
-        format!(
-            "package `{}` is a library/test target with no `main`; pass `--fn <name>` to run a function",
-            info.pkg_name.as_deref().unwrap_or(&info.display)
-        )
+        EntryContract::Executable
     };
-    Some(Err(detail))
+    let info = resolve_entry(file)?;
+    let facts = invalid_facts(info, contract, locked, offline)?;
+    Some(Err(missing_message(&facts, contract)))
 }
 
-fn test_precheck(file: &str) -> Option<Result<i32, String>> {
-    let info = resolve_entry(file)?;
-    if info.pkg_dir.is_none() || info.parse_errors || info.kind != EntryKind::Executable {
-        return None;
+/// Validate `slime package` before it creates an output directory or builds a binary.
+pub(crate) fn validate_package_args(args: &crate::package::PackageArgs) -> Result<(), String> {
+    if args.binary.is_some() {
+        return Ok(());
     }
-    if info.has_main || info.has_app_exports {
-        return None;
-    }
-    if !info.explicit_bin && info.has_tests {
-        return None;
-    }
-    Some(Err(format!(
-        "{}; add `fn main() -> i32` or declare the tests under `[lib]` or `[[test]]`",
-        missing_main_detail(&info)
-    )))
-}
-
-fn build_precheck(file: &str, target: BuildTarget, lib: bool, window: bool) -> Option<Result<i32, String>> {
-    let native_executable =
-        matches!(target, BuildTarget::Native | BuildTarget::WindowsX86_64Msvc) && !lib && !window;
-    if !native_executable {
-        return None;
-    }
-    let info = resolve_entry(file)?;
-    if info.parse_errors || info.has_main {
-        return None;
-    }
-    if info
-        .pkg_dir
-        .as_ref()
-        .is_some_and(|dir| dir.join("src/cli_main.c").is_file())
-    {
-        return None;
-    }
-    let message = match info.kind {
-        EntryKind::Library => format!(
-            "{}; package `{}` is a library target, build it with `--lib`",
-            missing_main_detail(&info),
-            info.pkg_name.as_deref().unwrap_or(&info.display)
-        ),
-        EntryKind::Test => format!(
-            "{}; package `{}` is a test target, run `slime test` or add `fn main() -> i32`",
-            missing_main_detail(&info),
-            info.pkg_name.as_deref().unwrap_or(&info.display)
-        ),
-        EntryKind::Executable => format!(
-            "{}; add `fn main() -> i32 {{ 0 }}`, build a library with `--lib`, or link a native window app with `--window`",
-            missing_main_detail(&info)
-        ),
+    let contract = if args.no_window {
+        EntryContract::Executable
+    } else {
+        EntryContract::ExecutableOrApp
     };
-    Some(Err(message))
+    let Some(info) = resolve_entry(&args.target) else {
+        return Ok(());
+    };
+    let Some(facts) = invalid_facts(info, contract, false, false) else {
+        return Ok(());
+    };
+    Err(missing_message(&facts, contract))
 }
 
 /// Return an early outcome when an entry contract is violated; `None` lets the
 /// command run normally.
 pub(crate) fn precheck(cmd: &Command) -> Option<Result<i32, String>> {
     match cmd {
-        Command::Check {
-            watch: false,
-            file,
-            json,
-            ..
-        } => check_precheck(file, *json),
         Command::Run { file, func, .. } => run_precheck(file, func.as_deref()),
-        Command::Test {
-            file, watch: false, ..
-        } => test_precheck(file),
         Command::Build {
             file,
             target,
             lib,
             window,
+            locked,
+            offline,
             ..
-        } => build_precheck(file, *target, *lib, *window),
+        } => build_precheck(file, *target, *lib, *window, *locked, *offline),
         _ => None,
     }
 }

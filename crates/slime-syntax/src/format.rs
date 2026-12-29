@@ -91,7 +91,33 @@ fn restore_comments(source: &str, tokens: &[Token], formatted: &str) -> Option<S
             && formatted
                 .get(..from)
                 .is_some_and(|prefix| prefix.ends_with('{'));
-        for comment in token.leading_trivia.iter().filter(|t| ordinary_comment(t)) {
+        let comments: Vec<&Trivia> = token
+            .leading_trivia
+            .iter()
+            .filter(|t| ordinary_comment(t))
+            .collect();
+        if same_printed_line && !at_open_brace {
+            // Hoist all line comments before any inline block comments from the
+            // same token. Otherwise a preceding block comment advances the
+            // cursor past the printed line start and aborts restoration.
+            for comment in &comments {
+                if comment.kind != TriviaKind::LineComment {
+                    continue;
+                }
+                if printed_line_start < cursor {
+                    return None;
+                }
+                result.push_str(formatted.get(cursor..printed_line_start)?);
+                result.push_str(printed_indent);
+                result.push_str(&comment.text);
+                result.push('\n');
+                cursor = printed_line_start;
+            }
+        }
+        for comment in comments {
+            if comment.kind == TriviaKind::LineComment && same_printed_line && !at_open_brace {
+                continue;
+            }
             let indent = formatted[..to]
                 .rsplit('\n')
                 .next()?
@@ -104,21 +130,6 @@ fn restore_comments(source: &str, tokens: &[Token], formatted: &str) -> Option<S
             let inline = block
                 && !source[comment.span.end as usize..token.span.start as usize].contains('\n');
 
-            if !block && same_printed_line && !at_open_brace {
-                // The formatter joined the source lines. A line comment placed
-                // between tokens of one printed line would terminate the line
-                // and split the expression. Put it above the statement instead.
-                if printed_line_start < cursor {
-                    return None;
-                }
-                result.push_str(formatted.get(cursor..printed_line_start)?);
-                result.push_str(printed_indent);
-                result.push_str(&comment.text);
-                result.push('\n');
-                cursor = printed_line_start;
-                last_end = comment.span.end as usize;
-                continue;
-            }
             if block && same_printed_line {
                 if trailing {
                     // Keep a trailing block comment inline without introducing

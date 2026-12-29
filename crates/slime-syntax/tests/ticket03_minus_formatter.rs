@@ -154,3 +154,39 @@ fn discarded_line_leading_minus_is_an_actionable_error() {
     let rendered = format!("{:?}", parsed.diagnostics.as_slice());
     assert!(rendered.contains("previous line"), "diagnostic must suggest moving the operator:\n{rendered}");
 }
+
+#[test]
+fn format_rewrites_block_then_line_comment_layout() {
+    for (label, src) in [
+        (
+            "block then line",
+            "fn main() -> i32 {\n    let x = 10\n        /* block */ // line\n        - 3\n    x\n}\n",
+        ),
+        (
+            "line then block",
+            "fn main() -> i32 {\n    let x = 10\n        // line\n        /* block */\n        - 3\n    x\n}\n",
+        ),
+    ] {
+        let original = parse_v05(src);
+        let canonical = format_module(&original);
+        let once = format_source_with_edition(src, Edition::V05)
+            .unwrap_or_else(|d| panic!("{label}: format failed: {d:?}"));
+        assert_ne!(once, src, "{label}: noncanonical layout must be rewritten");
+        assert_eq!(once.matches("/* block */").count(), 1, "{label}:\n{once}");
+        assert_eq!(once.matches("// line").count(), 1, "{label}:\n{once}");
+        let twice = format_source_with_edition(&once, Edition::V05)
+            .unwrap_or_else(|d| panic!("{label}: second format failed: {d:?}"));
+        assert_eq!(once, twice, "{label}: formatter must be idempotent:\n{once}\n---\n{twice}");
+        let reparsed = parse_with_edition(FileId(0), &once, Edition::V05);
+        assert!(
+            !reparsed.diagnostics.has_errors(),
+            "{label}: formatted source does not parse:\n{once}\n{:?}",
+            reparsed.diagnostics
+        );
+        assert_eq!(
+            format_module(&reparsed.module),
+            canonical,
+            "{label}: formatting changed the AST:\n{once}"
+        );
+    }
+}

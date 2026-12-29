@@ -1,6 +1,6 @@
 //! Programs with invalid `main`, unknown capitalized match names, or runtime traps
 //! must fail loudly with clear messages and source locations across all backends.
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, io::Write, path::PathBuf, process::{Command, Stdio}};
 
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
@@ -310,15 +310,24 @@ fn nested() -> i32 {
         0
     }
 }
+fn block_then_line() -> i32 {
+    let x = 10
+        /* block */ // line
+        - 3
+    x
+}
 fn main() -> i32 {
     let a = labeled()
     let b = trailing()
     let c = nested()
-    println("{a},{b},{c}")
-    if a == 7 && b == 7 && c == 7 { 0 } else { 1 }
+    let d = block_then_line()
+    println("{a},{b},{c},{d}")
+    if a == 7 && b == 7 && c == 7 && d == 7 { 0 } else { 1 }
 }
 "#;
     let dir = pkg("minus_fmt", src);
+    let source_path = dir.join("src/main.slime");
+    let before = fs::read_to_string(&source_path).expect("read source");
     let original = Command::new(slime_bin())
         .current_dir(&dir)
         .args(["run", ".", "--backend", "vm", "--no-record"])
@@ -330,7 +339,18 @@ fn main() -> i32 {
         String::from_utf8_lossy(&original.stderr)
     );
     let expected = String::from_utf8_lossy(&original.stdout).into_owned();
-    assert_eq!(expected.trim(), "7,7,7\n0");
+    assert_eq!(expected.trim(), "7,7,7,7\n0");
+    let check_before = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["fmt", "src/main.slime", "--check"])
+        .output()
+        .expect("slime fmt --check before");
+    assert!(
+        !check_before.status.success(),
+        "noncanonical comment/minus layout reported formatted:\n{}{}",
+        String::from_utf8_lossy(&check_before.stdout),
+        String::from_utf8_lossy(&check_before.stderr)
+    );
 
     let fmt = Command::new(slime_bin())
         .current_dir(&dir)
@@ -354,6 +374,10 @@ fn main() -> i32 {
         String::from_utf8_lossy(&check.stdout),
         String::from_utf8_lossy(&check.stderr)
     );
+    let after = fs::read_to_string(&source_path).expect("read formatted source");
+    assert_ne!(after, before, "slime fmt left noncanonical source unchanged");
+    assert_eq!(after.matches("/* block */").count(), 1, "{after}");
+    assert_eq!(after.matches("// line").count(), 1, "{after}");
     let formatted = Command::new(slime_bin())
         .current_dir(&dir)
         .args(["run", ".", "--backend", "vm", "--no-record"])
@@ -687,4 +711,327 @@ pub fn main() -> i32 {
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "0", "{backend}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn package_command_rejects_missing_main_and_never_packages_empty_binary() {
+    let dir = pkg_files(
+        "package_missing_main",
+        "[package]\nname = \"t03pkg\"\nedition = \"0.5\"\n",
+        &[("src/main.slime", "pub fn helper() -> i32 { 42 }\n")],
+    );
+    let out = dir.join("pkout");
+    let format = if cfg!(target_os = "macos") { "app" } else { "deb" };
+    let pkg = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["package", ".", "--format", format, "--out"])
+        .arg(&out)
+        .output()
+        .expect("slime package");
+    let stderr = String::from_utf8_lossy(&pkg.stderr);
+    let stdout = String::from_utf8_lossy(&pkg.stdout);
+    assert!(
+        !pkg.status.success(),
+        "slime package accepted missing main:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains("main") && stderr.contains("executable"),
+        "package diagnostic must name missing executable entry:\n{stderr}"
+    );
+    assert!(
+        !out.join(".build/t03pkg/t03pkg").exists(),
+        "package command wrote an empty binary"
+    );
+    assert!(
+        !out.join("t03pkg.app").exists() && !out.join("t03pkg_0.1.0_arm64.deb").exists(),
+        "package command produced an artifact for a missing executable entry"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watch_check_rejects_missing_main_like_one_shot() {
+    let dir = pkg_files(
+        "watch_missing_main",
+        "[package]\nname = \"t03watch\"\nedition = \"0.5\"\n",
+        &[("src/main.slime", "pub fn helper() -> i32 { 42 }\n")],
+    );
+    let mut child = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["check", ".", "--watch", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn watch check");
+    child
+        .stdin
+        .take()
+        .expect("watch stdin")
+        .write_all(b"check\n")
+        .expect("send check request");
+    let out = child.wait_with_output().expect("watch check output");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("\"ok\":true"),
+        "watch check reported ok for missing main:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("\"event\":\"error\"")
+            && stdout.contains("missing `main`")
+            && stdout.contains("E0201"),
+        "watch check must report the same missing-main error as one-shot check:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("\"event\":\"error\"")
+            && stdout.contains("\"diagnostics\":["),
+        "watch JSON error must include diagnostics:\n{stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watch_test_rejects_missing_main_like_one_shot() {
+    let dir = pkg_files(
+        "watch_test_missing_main",
+        "[package]\nname = \"t03watchtest\"\nedition = \"0.5\"\n",
+        &[("src/main.slime", "pub fn helper() -> i32 { 42 }\n")],
+    );
+    let mut child = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["test", ".", "--watch", "--json", "--no-record"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn watch test");
+    let stdout = child.stdout.take().expect("watch test stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(line) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            line
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("watch test did not report the missing executable entry");
+        }
+    };
+    assert!(
+        line.contains("\"event\":\"error\"")
+            && line.contains("missing `main`")
+            && line.contains("E0201"),
+        "watch test must reject missing main instead of running tests:\n{line}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_mod_app_adapter_checks_and_builds_window() {
+    let src = r#"mod app {
+    @copy
+    pub struct GameWorld { pub ticks: i32 }
+
+    @export("slime_app_init")
+    pub fn app_init(seed: u32) -> GameWorld {
+        GameWorld { ticks: seed.to_i32() }
+    }
+
+    @export("slime_app_step")
+    pub fn app_step(mut world: GameWorld, input: u32, dt: f32) {
+        let _ = input
+        let _ = dt
+        world.ticks += 1
+    }
+}
+"#;
+    let dir = pkg_files(
+        "inline_mod_app",
+        "[package]\nname = \"t03modapp\"\nedition = \"0.5\"\n",
+        &[("src/main.slime", src)],
+    );
+    let check = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    assert!(
+        check.status.success(),
+        "inline-mod app adapter package rejected by check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let build = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["build", ".", "--target", "native", "--window", "--release", "--out", "out"])
+        .output()
+        .expect("slime build window");
+    assert!(
+        build.status.success(),
+        "inline-mod app adapter window build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(dir.join("out/t03modapp").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_mod_test_only_entry_checks_and_runs_tests() {
+    let src = r#"mod suite {
+    test "inline module test" {
+        assert 1 + 1 == 2
+    }
+}
+"#;
+    let dir = pkg_files(
+        "inline_mod_tests",
+        "[package]\nname = \"t03modtests\"\nedition = \"0.5\"\n",
+        &[("src/main.slime", src)],
+    );
+    let check = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    assert!(
+        check.status.success(),
+        "inline-mod test-only entry rejected by check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["test", ".", "--no-record"])
+        .output()
+        .expect("slime test");
+    let stdout = String::from_utf8_lossy(&test.stdout);
+    let stderr = String::from_utf8_lossy(&test.stderr);
+    assert!(
+        test.status.success(),
+        "inline-mod test-only entry rejected by test:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("inline module test"), "{stdout}");
+    let build = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["build", ".", "--target", "native", "--release", "--out", "out"])
+        .output()
+        .expect("slime build");
+    assert!(!build.status.success(), "test-only entry built as empty executable");
+    assert!(!dir.join("out/t03modtests").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_main_host_exempts_executable_entry_check() {
+    let dir = pkg_files(
+        "cli_main_host",
+        "[package]\nname = \"t03clihost\"\nedition = \"0.5\"\n",
+        &[
+            ("src/main.slime", "pub fn value() -> i32 { 7 }\n"),
+            ("src/cli_main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let check = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    assert!(
+        check.status.success(),
+        "cli_main.c host package rejected by check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = Command::new(slime_bin())
+        .current_dir(&dir)
+        .args(["test", ".", "--no-record"])
+        .output()
+        .expect("slime test");
+    assert!(
+        test.status.success(),
+        "cli_main.c host package rejected by test:\n{}",
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lowered_graph_covers_file_module_exports_and_tests() {
+    let app_dir = pkg_files(
+        "file_mod_app",
+        "[package]\nname = \"t03fileapp\"\nedition = \"0.5\"\n",
+        &[
+            ("src/main.slime", "mod app\n"),
+            (
+                "src/app.slime",
+                r#"@copy
+pub struct GameWorld { pub ticks: i32 }
+
+@export("slime_app_init")
+pub fn app_init(seed: u32) -> GameWorld {
+    GameWorld { ticks: seed.to_i32() }
+}
+
+@export("slime_app_step")
+pub fn app_step(mut world: GameWorld, input: u32, dt: f32) {
+    let _ = input
+    let _ = dt
+    world.ticks += 1
+}
+"#,
+            ),
+        ],
+    );
+    let check = Command::new(slime_bin())
+        .current_dir(&app_dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    assert!(
+        check.status.success(),
+        "file-module app adapter rejected by check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let _ = fs::remove_dir_all(&app_dir);
+
+    let test_dir = pkg_files(
+        "file_mod_test",
+        "[package]\nname = \"t03filetest\"\nedition = \"0.5\"\n",
+        &[
+            ("src/main.slime", "mod suite\n"),
+            (
+                "src/suite.slime",
+                "test \"file module test\" {\n    assert 2 + 2 == 4\n}\n",
+            ),
+        ],
+    );
+    let check = Command::new(slime_bin())
+        .current_dir(&test_dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    assert!(
+        check.status.success(),
+        "file-module test-only entry rejected by check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = Command::new(slime_bin())
+        .current_dir(&test_dir)
+        .args(["test", ".", "--no-record"])
+        .output()
+        .expect("slime test");
+    let stdout = String::from_utf8_lossy(&test.stdout);
+    let stderr = String::from_utf8_lossy(&test.stderr);
+    assert!(
+        test.status.success(),
+        "file-module test-only entry rejected by test:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("file module test"), "{stdout}");
+    let _ = fs::remove_dir_all(&test_dir);
 }
