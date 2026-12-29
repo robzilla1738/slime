@@ -10,6 +10,8 @@ use crate::verify::place_type;
 
 #[path = "control_flow.rs"]
 mod control_flow;
+#[path = "temporary.rs"]
+mod temporary;
 #[path = "move_states.rs"]
 mod move_states;
 use move_states::{MoveStateView, MoveStates};
@@ -1004,6 +1006,7 @@ struct Liveness {
     single_def: Vec<bool>,
     live_in: Vec<LivePlaces>,
     loan_ends: Vec<Vec<LoanEnd>>,
+    extended: BTreeSet<(usize, usize)>,
 }
 
 fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Liveness {
@@ -1062,7 +1065,9 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
     indices[..func.param_count].fill(IndexFact::Dynamic);
     def_counts[..func.param_count].fill(1);
     let mut loan_ends = Vec::with_capacity(n);
-    for block in &func.blocks {
+    let mut dependents = None;
+    let mut extended = BTreeSet::new();
+    for (b, block) in func.blocks.iter().enumerate() {
         cur.clear();
         for_each_successor(&block.terminator, |succ| {
             cur.merge(&live_in[succ.index()]);
@@ -1081,6 +1086,15 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
         let stmts = &block.stmts;
         let mut ends = Vec::with_capacity(stmts.len());
         for i in (0..stmts.len()).rev() {
+            if let Statement::StorageDead { local, .. } = stmts[i] {
+                if func.locals[local.index()].is_temporary
+                    && dependents.get_or_insert_with(|| temporary::Dependents::build(func))
+                        .still_needed(local, &cur)
+                {
+                    extended.insert((b, i));
+                    continue;
+                }
+            }
             if let Some(d) = cur.before_stmt(&stmts[i], &mut reads, Some((i, &mut ends))) {
                 def_counts[d.index()] += 1;
                 indices[d.index()].define(&stmts[i]);
@@ -1162,6 +1176,7 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
         single_def,
         live_in,
         loan_ends,
+        extended,
     }
 }
 
@@ -1478,6 +1493,9 @@ fn transfer_block(
     let block = &func.blocks[b];
     let mut ends = liveness.loan_ends[b].iter().peekable();
     for (si, stmt) in block.stmts.iter().enumerate() {
+        if matches!(stmt, Statement::StorageDead { .. }) && liveness.extended.contains(&(b, si)) {
+            continue;
+        }
         check_stmt(
             module,
             func,
@@ -2930,6 +2948,15 @@ fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipRe
             func.blocks[b].stmts.insert(si, Statement::Drop { place, span });
         }
         report.drops_inserted += 1;
+    }
+
+    // The plan now contains exactly the drops of initialized temporaries.
+    // A backend must not drop moved or extended temporaries at the marker.
+    if func.locals.iter().any(|local| local.is_temporary) {
+        for block in &mut func.blocks {
+            block.stmts.retain(|stmt| !matches!(stmt, Statement::StorageDead { local, .. }
+                if func.locals[local.index()].is_temporary));
+        }
     }
 
     // A return projection has to be evaluated before destroying its owner.
