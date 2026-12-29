@@ -762,7 +762,7 @@ jobs:
           retention-days: 14
 
   windows-msvc:
-    name: Windows x86-64 MSVC (COFF cartridge check)
+    name: Windows x86-64 MSVC (workspace + wasm + COFF)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -772,6 +772,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -816,8 +820,28 @@ jobs:
         run: |
           choco install -y llvm
           Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+      - name: Strict workspace clippy
+        if: ${{ !cancelled() }}
+        run: node tools/ci_result.mjs run --job windows-msvc --label workspace-clippy -- cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        if: ${{ !cancelled() }}
+        env:
+          SLIME_ENFORCE_TIMING: "0"
+        run: node tools/ci_result.mjs run --job windows-msvc --label workspace-tests -- cargo test --locked --workspace --no-fail-fast
+      - name: Check slime-wasm and wasm32 lowering
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p slime-lower --target wasm32-unknown-unknown
+          cargo clippy --locked --manifest-path crates/slime-wasm/Cargo.toml --all-targets -- -D warnings
+          cargo check --locked --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Test slime-wasm
+        if: ${{ !cancelled() }}
+        run: node tools/ci_result.mjs run --job windows-msvc --label wasm-tests -- cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml
       - name: Verify COFF ledger and emitter tests
-        run: node tools/ci_result.mjs run --job windows-msvc --label coff-tests -- cargo test -p slime-interop --test coff_and_macho_ledger
+        if: ${{ !cancelled() }}
+        run: node tools/ci_result.mjs run --job windows-msvc --label coff-tests -- cargo test --locked -p slime-interop --test coff_and_macho_ledger
       - name: Build slime-cli
         run: cargo build -p slime-cli --bin slime
       - name: Build and verify windows-x86_64-msvc cartridge
@@ -866,7 +890,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-        run: node tools/ci_result.mjs record --job windows-msvc --name "Windows x86-64 MSVC (COFF cartridge check)" --out target/ci-results/windows-msvc.json
+        run: node tools/ci_result.mjs record --job windows-msvc --name "Windows x86-64 MSVC (workspace + wasm + COFF)" --out target/ci-results/windows-msvc.json
       - name: Upload job result
         if: always()
         uses: actions/upload-artifact@v4
