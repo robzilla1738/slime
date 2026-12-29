@@ -1,6 +1,6 @@
 {
   "schema": "core-slime-h04-map-v1",
-  "note": "Explicit mapping from H04 conformance/table.toml row ids to Core Slime feature rows. Rows absent here are reported as unmapped; this map is intentionally incomplete while H04 is in rework. Filling it is required before the H03/H04 finished-when check can pass.",
+  "note": "Cross-references to the initial Core rule index for metadata-only table checks. A strict audit uses the full source inventories and executable reductions in h04_features.py and h04_library.py.",
   "mappings": {
     "feature.ownership_move_copy": ["core.move.assign"],
     "feature.ownership_parameter_modes": ["core.move.take_param", "core.reject.not_mutable"],

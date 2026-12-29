@@ -182,8 +182,8 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict], source_root=No
     checked_features = []
     checked_library = []
     if source_root is not None:
-        from h04_features import check_row
-        from h04_library import check_library
+        from h04_features import check_row, sources as feature_sources
+        from h04_library import check_library, sources as library_sources
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             continue
@@ -214,7 +214,11 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict], source_root=No
                 unmapped_feature.append(rid)
             else:
                 unmapped_library.append(rid)
-    stale_map_keys = [key for key in mapping if key not in seen_ids]
+    reviewed = set(mapping)
+    if source_root is not None:
+        reviewed.update(feature_sources())
+        reviewed.update(library_sources())
+    stale_map_keys = sorted(reviewed - seen_ids)
     total = info["rows"]
     unmapped = len(unmapped_feature) + len(unmapped_library)
     malformed = len(info.get("malformed_rows", []))
@@ -266,6 +270,8 @@ def main(argv=None):
     root = args.root
     if root is None and Path(args.table).resolve() == Path(ROOT, "conformance", "table.toml"):
         root = Path(ROOT)
+    if args.strict and root is None:
+        parser.error("--strict needs --root with a separate H04 table")
     h04 = h04_mapping(h04_rows, h04_info, args.map, rows, root)
     fixture_ok = not errors
     table_valid = (not h04["present"]) or (
@@ -289,7 +295,7 @@ def main(argv=None):
     if h04.get("map_errors"):
         blocking.append("H04 mapping or source validation errors")
     if h04.get("stale_map_keys"):
-        blocking.append(f"{len(h04['stale_map_keys'])} stale h04_map.json keys absent from H04 table")
+        blocking.append(f"{len(h04['stale_map_keys'])} reviewed keys absent from H04 table")
     report = {
         "schema": "core-slime-h04-bridge-v2",
         "core_rows": len(rows),
