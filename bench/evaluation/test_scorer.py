@@ -20,7 +20,17 @@ def approx(actual, expected, tolerance=0.0015):
     assert abs(actual - expected) <= tolerance, (actual, expected, tolerance)
 
 
+_CLAIM_CACHE = {}
+
+
 def make_claim(register):
+    key = scorer.canonical_sha256(register)
+    if key not in _CLAIM_CACHE:
+        _CLAIM_CACHE[key] = _build_claim(register)
+    return deepcopy(_CLAIM_CACHE[key])
+
+
+def _build_claim(register):
     host_id = "macos-arm64-primary"
     host = register["hosts"][host_id]
     build_sha = "ab" * 32
