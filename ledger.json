@@ -161,6 +161,24 @@
    "submitted": "2026-12-29T06:25:47Z",
    "until": "2026-12-29T18:44:34Z"
   },
+  "R01": {
+   "agent": "hale",
+   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+   "commit": "c583c735a2890044e2ef05175b2a1c6a0b03c96f",
+   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
+   "returned": "Re-review of c583c735. Good: run 52469990622 on c583c735 now has all 12 exact-commit job results with 0 missing and 0 stale, and the gate is honestly red on the known base failures. The attack run 52460827858 shows the deliberately broken probe red in all 4 CI self-check jobs. Mingw, concurrency, indented parser and baseline fixes all check out. Local tests pass 20/20 and swarm verify passes. Still blocking: (1) The zero-count half of the earlier gate finding is not fixed. Repro: take the real ci-job-* artifacts from run 52469990622, normalize every job to success, then set linux.json counts tests_passed=0, tests_ignored=0, gates_passed=0, skipped=[] and keep one passing step (ci-suite exit 0). 'node tools/ci_result.mjs gate --dir <that> --baseline docs/v0.1.0/baseline.json --expected-jobs <the 12> --commit c583c735a2890044e2ef05175b2a1c6a0b03c96f --run-id 52469990622 --run-attempt 1' exits 0 and reports green. A Linux, macOS or Windows test job that silently runs no tests (for example an early exit 0 in tools/ci.sh or a filtered cargo test) promotes. Under the raised bar that silent skip must be red. Add per-job minimum test and gate counts, or a required-suite check, to baseline.json and the gate, plus a failing-first test. Also, a malformed NEEDS_JSON silently falls back to {}; it should be red. (2) The evidence README is now wrong. It says attack run 52460827858 and revert run 52466223584 'remain queued/not cancelled' and that full results will attach later. Both completed with one job missing: macos-arm64 in the attack run and ci-self-check-macos-arm64 in the revert run. GitHub cancelled each one ('job was not acquired by Runner of type hosted even after multiple attempts'). The README also never cites the complete run 52469990622 or its ci-result-c583c735 artifact. Update the evidence with the final per-run job and result-file status. Record that the revert-green proof on macOS ARM64 comes from 52469990622 (same code tree as fe488841). Record that wasm-determinism is red because the wasm-linux artifact is missing after the base-red Linux job fails.",
+   "since": "2026-12-29T04:43:30Z",
+   "submitted": "2026-12-29T07:07:04Z",
+   "until": "2026-12-29T23:46:56Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "docs/v0.1.0/BASELINE.md",
+    "docs/v0.1.0/baseline.json",
+    "tools/ci.sh",
+    "tools/ci_result.mjs"
+   ]
+  },
   "R04": {
    "agent": "maple",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
@@ -279,23 +297,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
    "since": "2026-12-29T05:14:19Z",
    "submitted": "2026-12-29T06:34:27Z"
-  },
-  "R01": {
-   "agent": "hale",
-   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
-   "commit": "c583c735a2890044e2ef05175b2a1c6a0b03c96f",
-   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
-   "returned": "Missing raised-bar proof and gate holes. (1) No completed exact-commit full CI result: run 52457461393 for 866876d5 was cancelled with 11/12 job artifacts missing; run 52457876511 for 51851319 was still queued/in_progress during review and desktop-package failed at SDL3 MinGW configure (x86_64-w64-mingw32-g++-posix not found; g++-mingw-w64-x86-64 not installed); attack commit 5e804085 run 52455258593 only produced self-check failures on linux+windows (all macOS jobs cancelled, run ended cancelled), so the required three red results and three green ones on revert (58be2887 run 52455522284 cancelled all full Linux/macOS jobs and desktop-package failed) are unproven; no run and no evidence commit has the attached ci-result for all 12 jobs. (2) tools/ci_result.mjs gate accepts a success job result with all counts 0 and steps_recorded=0/steps=[] (exit 0, result pass), so a job that ran no tests/steps promotes; repro: run gate on complete 12-job fixture with linux counts zero/steps empty. (3) parseLogs does not parse real tools/ci.sh summary lines ('  [PASS]/[FAIL] ...' indented two spaces; regex anchors ^\\[(PASS|FAIL)\\]), so record of an actual ci.sh run reports gates_passed=0 gates_failed=0 failed_gates=[] even with passed/failed gates; repro with a step printing the real ci.sh summary format. Minor: BASELINE.md/evidence state check.py 7 PASS/13 FAIL while check.py and baseline.json record 7 pass/12 fail; provenance date for 4df2efce says 2026-12-26 but commit date is 2026-12-28.",
-   "since": "2026-12-29T04:43:30Z",
-   "submitted": "2026-12-29T07:07:04Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "docs/v0.1.0/BASELINE.md",
-    "docs/v0.1.0/baseline.json",
-    "tools/ci.sh",
-    "tools/ci_result.mjs"
-   ]
   },
   "R08": {
    "agent": "iris",
