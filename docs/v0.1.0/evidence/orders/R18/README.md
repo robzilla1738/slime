@@ -17,7 +17,12 @@ python3 -B tools/ci_everyday.py --slime target/release/slime
 python3 -B tools/ci_everyday.py --slime target/release/slime --skip-fix
 ```
 
-The Linux comparison uses the pinned qualification container and ten alternating pairs against 8a355dd6. The strict workspace lint, measured comparisons and full CI are still pending. No qualification claim yet.
+The Linux comparison uses the pinned qualification container and ten alternating pairs against 8a355dd6. Strict workspace Clippy passed including all targets with R06 and R09 on
+the repaired driver at 5f85132c. The [release comparison](release.md)
+records the stricter limits, repeated scaling checks and isolated Linux
+size trials. The [X11 control](ladder.md) exercises the original live
+window benchmark. Qualification still requires the combined measurements
+and full gate.
 
 ## Cold builds and the first ten alternating Linux pairs
 
