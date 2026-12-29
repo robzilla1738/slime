@@ -1,5 +1,152 @@
 # R13 · Repair editor identity after a move
 
+## Review return after integration
+
+Elmwood resumed the previous submission `59bfab3d` and included cypress's
+independent callback-swap regression `7ec1d27a`. The current base is
+`7c1b20dbc344bcf83938d05952d3c832dd69fb87`, merged at `0ba43837`.
+The following measurements use
+`8016f14fb5f5697ec4ee779457a8a88a1746ad29` on Apple M5 Max, macOS 27.3.1
+ARM64, Rust and Cargo 1.100.1, Clang/LLVM/LLD 23.1.8, Python 3.15.3
+and Node 26.15.1. One local Cargo build job.
+
+### What changed
+
+| Problem | Cause | Fix | Regression |
+| --- | --- | --- | --- |
+| A move rewrote absolute positions | The first solution only computed relative offsets transiently | `c79236ab` | `1b2467bc` requires the same allocation for the moved declaration and tests relative rows against the new absolute answers |
+| An inserted comment still replaced unchanged rows | The parser edit included the neighboring declaration | `c79236ab` | The same storage test failed at revision three before the neighbor correction |
+| Both large trials were ignored | Neither was a required release check | `7191dac7` | Both run as normal tests and in a release gate in `tools/ci.sh`, with developer subset options cleared in the gate |
+| Removing `String` from `seen.insert(String.from("tag"))` caused an unreachable-buffer panic | The type checker approved a leading-dot constructor for a non-enum | `8016f14f` | `2d9527f5` verifies rejection, recovery, valid input and cold/warm agreement |
+| Renaming `Utf8Decoder.has_pending` left five missing diagnostics | Updating hashes retained the obsolete field key, masking its removal | `8016f14f` | `2d9527f5` renames the field in `std/utf8.slime`, checks every diagnostic and navigation row and restores the field |
+
+`FileIndex` stores navigation under the declaration that produced it. The
+immutable rows hold byte offsets relative to that declaration, local
+ordinals and target slots. Relocating a declaration changes its base,
+with local and definition mappings updated for the new HIR generation.
+The compiler checks offsets and bounds before reuse. A missing mapping
+drops the affected declaration from reuse. The same-bindings path rebuilds
+the index if an inconsistent range prevents a safe update. Synthetic
+ranges outside an owner keep their original coordinates for this generation
+and are ineligible for relocation.
+
+An individual hover or definition lookup projects the containing
+declarations. A reader requesting all rows materializes the sorted file view
+on demand. This preserves reads of `index.hovers`, `index.occurrences` and
+`index.scopes` through `Deref`. These views are read-only, and bulk readers
+pay the additional cost of a projected copy. The storage test retains
+an `Arc` before moving a function and checks pointer identity after a
+swap, a multibyte prefix edit and a move back. The initial test could
+not compile against the old absolute-only index (E0609), while the
+independent callback-swap control already passed.
+
+The first expanded repository trial (`7191dac7`, 958 files) stopped after
+31.91 s on `bench/v009/everyday/orig/20_unique_tags/main.slime`. The next
+trial (`0ba43837`, 959 files) exposed the field error in 45.74 s.
+Changing the corpus changes the seeded sequence. The minimized tests
+keep both discoveries independent of file ordering. Before the fixes
+the first test panicked at `collections.rs:765` and the second reported
+two diagnostics instead of seven. A cross-order mixed HTTP and vector
+import case passed on both editions before and after the changes.
+The repository trial invokes editor queries only. It never executes any
+program from the scanned corpus.
+
+### Reproduction
+
+```sh
+export CARGO_BUILD_JOBS=1
+cargo test --locked --offline --release -p slime-db --lib \
+    --test db_suite --test apps_check --test pkg_incremental \
+    --test embedded_inputs --test shader_fingerprint --test t09_comptime_db_bench --no-fail-fast
+cargo test --locked --offline --release -p slime-db \
+    --test editor_identity --test r13_repo_attack -- --nocapture
+cargo test --locked --offline --release -p slime-lsp --no-fail-fast
+cargo clippy --release --locked --offline -p slime-db -p slime-lsp -p slime-check \
+    --no-deps --all-targets -- -D warnings
+```
+
+The editor suite passed 15/15 in 12.98 s, including 10,000 mixed edits
+with diagnostics, semantic queries, full index, MIR and VM result
+comparisons. The repository trial reported
+`R13_ATTACK_OK files=959 edits=100000 seed=0x123456789abcdef0`
+in 56.17 s, with zero differences and zero crashes. Neither release
+test binary had a filtered or ignored case. The database library,
+application, core query, embedded input, package, shader and compile-time
+tests passed 10, 1, 39, 2, 7, 1 and 1 respectively. That includes the
+existing warm-edit guard. Additional editor checks accepted typed
+`.Some(17)`, `.None`, `.Ok(17)`, `.Err(false)` and `String.from("hello")`,
+rejected mismatched payloads, an unknown variant and the non-enum
+`.from("hello")`, and produced verified MIR for the order service.
+
+The complete LSP suite passed 14 tests, including the full stdio
+session on the golden examples. Using the same release libraries with
+the original 958-file archive, all 100,000 edits passed in 55.19 s.
+To reproduce that extra run on the same Cargo layout, use Bash after
+the main release build.
+
+```sh
+mkdir -p target/elmwood/first/crates/slime-db
+git archive 7191dac7 -- '*.slime' | tar xf - -C target/elmwood/first
+deps=()
+for root in target/release/build/*/*/out; do
+    deps+=(-L "dependency=$root")
+done
+db=(target/release/build/slime-db/*/out/libslime_db-*.rlib)
+diag=(target/release/build/slime-diagnostics/*/out/libslime_diagnostics-*.rlib)
+CARGO_MANIFEST_DIR="$PWD/target/elmwood/first/crates/slime-db" rustc \
+    --edition=2021 --test -O "${deps[@]}" --extern slime_db="${db[0]}" \
+    --extern slime_diagnostics="${diag[0]}" crates/slime-db/tests/r13_repo_attack.rs \
+    -o target/elmwood/first-attack
+target/elmwood/first-attack --nocapture
+```
+
+### Final single-offset check
+
+Clippy flagged an unnecessary borrow in the new unit test. The final
+revision `47778badbaf365115e80b233f8f9a012388061e6` fixes that and makes
+the one-number update explicit. File and width are invariant while an
+item moves. The update changes only the byte base, after checked
+addition proves the destination end is valid. The intermediate
+`f3852406` attempted to store a `usize` width and failed with E0308.
+`47778bad` uses checked subtraction on the original `u32` coordinates.
+Strict Clippy passed for all targets of the three affected crates listed
+above. The test now also asserts the exact base after every move.
+
+The final revision passed 10 library and 39 database tests, 15 editor
+tests (12.35 s) and the full LSP suite (14 tests). All 100,000 edits
+across 959 files again passed (50.35 s, same seed). Zero failures,
+ignores or filters in those suites. These measurements cover the
+editor order. Full workspace and cross-order release results are separate.
+
+### Local run fingerprints
+
+Run logs remain in the build output. The following SHA-256 digests
+identify the local runs, including negative controls. Build paths,
+toolchain output and elapsed times vary across machines.
+
+```
+4d0d2f69e92836453dd589fc5d2d88a3e36bede5fda032c9268b9e299248d395  before.log
+94c4fcc0cea1ff4a724511c922fe6901322d5fedbd1ae449e27a275cc0693366  control.log
+9917bdd303e29be4645a336cfa93948ed6f9ed1044d9e9d7eb6a218ccba4f053  after2.log
+6dcaf84a2b0e08cd69c1a61452eb77c0eeb4d672ec0459a1317c2eb4aefc91b7  after3.log
+ce02c6dcdc6d85bc8de90f77f6a3421b1f5a908f9a83bf33b0976b9fbc54934b  edits1.log
+627b044b638e5f1a83c1f619ddaa6d7d209d0fd1b8328669a314d7bbe4d0f852  first-diagnostic.log
+08401d898fe7c4448cc2b6c8c41fb98acb9d7a726005c16eb6d4b63b4148dbde  repro.log
+037951496c4e2310a7947814b0b0e505ca6fe832f9be62e290350a429f00ff4e  cases-before.log
+03b4a0d9e75fe462688a946f5544d72e50de19aa9a166678a232c26f67f71d84  edits2.log
+329536ab5b7cbdfbed4cbda447ce3a2033e8d9b8e7f5fffa99b7b40f5ff5c969  builtin.log
+6b986d8f019c1e4c7660546341e80ff87dece308734295da7c87e6a7e7df5a14  db.log
+6b2d77fff002441e0e143e59c64f2d199858f379db79a10c16a68ce9824f158b  lsp.log
+d15d15244fb1e0b7fef01912ccc492f5d8069cbe1a237f5a769974ff0af66944  archived.log
+d4a7cee0e1938ec9e8d0027b052a53b58d4b6bf0ab5c0bd9d4c4147ec623f7e8  clippy.log
+ccba38215fe7d0420ab83eb226fd10607f0289108ca03f30969601c3157a8b38  clippy2.log
+1b8b0124b197ae1ad0d9633d66570bdc56f15e1cc22211192704711a56108aa2  clippy3.log
+ee25be6336db683f3c76592e6d6fa0d0861ff44c6ada523efb7d1471add4f3fe  final2.log
+b2f3a0905c4abbd51a66878f765513c9c6e18860bdcf31be029c05ed20ed720f  lsp2.log
+```
+
+## Earlier measurements by flint
+
 ## Identity
 
 - Order: `R13` (`flint`)
