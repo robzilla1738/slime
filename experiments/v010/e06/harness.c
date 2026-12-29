@@ -619,7 +619,8 @@ static void unload_library(void *lib) {
 }
 
 static int run_mode(const char *edits_path, const char *manifest_path, const char *csv_path) {
-    Edit edits[MAX_EDITS];
+    static Edit edits[MAX_EDITS];
+    static char libs[MAX_EDITS][2048];
     memset(edits, 0, sizeof edits);
     int nedits = 0;
     FILE *f = fopen(edits_path, "r");
