@@ -107,7 +107,9 @@ fn live_item_still_protects_its_storage() {
     .expect_err("changing the backing buffer must invalidate its borrowed fields");
     for code in ["E0404", "E0409"] {
         assert!(
-            errors.iter().any(|e| e.code.as_deref() == Some(code)),
+            errors
+                .iter()
+                .any(|e| e.code.as_ref().map(|c| c.as_str()) == Some(code)),
             "{errors:?}"
         );
     }
