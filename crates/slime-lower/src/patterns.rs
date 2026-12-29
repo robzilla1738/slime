@@ -129,7 +129,7 @@ impl MirLowerCtx<'_> {
                     rvalue: Rvalue::StaticBytes(value.as_bytes().to_vec()),
                     span,
                 });
-                self.require_equal(bc, place, Place::local(id), ty, Some(&Ty::Str), fail, span);
+                self.require_equal(bc, [place, Place::local(id)], ty, Some(&Ty::Str), fail, span);
             }
             P::Literal { lit, negated } => {
                 let value = self.lower_literal(lit, pat.id, pat.span, *negated);
@@ -413,8 +413,7 @@ impl MirLowerCtx<'_> {
     pub(super) fn aggregate_eq(
         &self,
         bc: &mut BodyCtx,
-        l: Operand,
-        r: Operand,
+        operands: [Operand; 2],
         ty: &Type,
         chk_ty: Option<&Ty>,
         equal: bool,
@@ -422,14 +421,14 @@ impl MirLowerCtx<'_> {
     ) -> Operand {
         // Equality observes both operands. Moving a non-copy aggregate
         // into a temporary would also transfer all of its buffer owners.
-        let [lhs, rhs] = [l, r].map(|value| match value {
+        let [lhs, rhs] = operands.map(|value| match value {
             Operand::Copy(place) | Operand::Move(place) => place,
             value => Place::local(bc.value_local(value, ty.clone(), span)),
         });
         let fail = bc.func.add_block();
         let join = bc.func.add_block();
         let result = bc.new_temp(Type::Bool, span);
-        self.require_equal(bc, lhs, rhs, ty, chk_ty, fail, span);
+        self.require_equal(bc, [lhs, rhs], ty, chk_ty, fail, span);
         for (block, value) in [(bc.cur_block, equal), (fail, !equal)] {
             bc.cur_block = block;
             bc.emit(Statement::Assign {
@@ -446,8 +445,7 @@ impl MirLowerCtx<'_> {
     fn require_equal(
         &self,
         bc: &mut BodyCtx,
-        l: Place,
-        r: Place,
+        [l, r]: [Place; 2],
         ty: &Type,
         chk_ty: Option<&Ty>,
         fail: BlockId,
@@ -486,8 +484,7 @@ impl MirLowerCtx<'_> {
                         };
                         self.require_equal(
                             bc,
-                            project(l.clone()),
-                            project(r.clone()),
+                            [project(l.clone()), project(r.clone())],
                             t,
                             payload_chk,
                             fail,
@@ -510,7 +507,7 @@ impl MirLowerCtx<'_> {
                 let lhs = Place::local(self.buffer_view(bc, l, false, span));
                 let rhs = Place::local(self.buffer_view(bc, r, false, span));
                 let view_ty = self.place_ty(&bc.func, &lhs);
-                self.require_equal(bc, lhs, rhs, &view_ty, chk_ty, fail, span);
+                self.require_equal(bc, [lhs, rhs], &view_ty, chk_ty, fail, span);
             }
             Type::Array(elem, _) | Type::Slice { elem, .. } => {
                 // Narrow byte slices (`str`, `String`, `[u8]`) projected from aggregates
@@ -563,7 +560,7 @@ impl MirLowerCtx<'_> {
                     Some(Ty::Array(e, _) | Ty::Slice(e) | Ty::VecList(e)) => Some(e.as_ref()),
                     _ => None,
                 };
-                self.require_equal(bc, l.index(index), r.index(index), elem, elem_chk, fail, span);
+                self.require_equal(bc, [l.index(index), r.index(index)], elem, elem_chk, fail, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(index),
                     rvalue: Rvalue::BinaryOp {
@@ -582,8 +579,7 @@ impl MirLowerCtx<'_> {
                 for (i, f) in self.module.structs[id.index()].fields.iter().enumerate() {
                     self.require_equal(
                         bc,
-                        l.clone().field(i as u32),
-                        r.clone().field(i as u32),
+                        [l.clone().field(i as u32), r.clone().field(i as u32)],
                         &f.ty,
                         None,
                         fail,
@@ -599,8 +595,7 @@ impl MirLowerCtx<'_> {
                     };
                     self.require_equal(
                         bc,
-                        l.clone().field(i as u32),
-                        r.clone().field(i as u32),
+                        [l.clone().field(i as u32), r.clone().field(i as u32)],
                         t,
                         elem_chk,
                         fail,

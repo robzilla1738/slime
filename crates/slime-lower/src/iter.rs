@@ -319,29 +319,25 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     IterTerm::Collect => {
                         match &out_chk {
-                            Ty::Map(k, _) => {
+                            Ty::Map(_, _) => {
                                 let pair = bc.value_local(cur_val, cur_ty.clone(), span);
                                 let key_op = this.read_place_op(&bc.func, Place::local(pair).field(0));
                                 let val_op = this.read_place_op(&bc.func, Place::local(pair).field(1));
-                                let key_is_string = matches!(k.as_ref(), Ty::String);
                                 this.insert_into_index(
                                     bc,
                                     Place::local(res_ml),
                                     &out_chk,
                                     key_op,
-                                    key_is_string,
                                     Some(val_op),
                                     span,
                                 );
                             }
-                            Ty::Set(k) => {
-                                let key_is_string = matches!(k.as_ref(), Ty::String);
+                            Ty::Set(_) => {
                                 this.insert_into_index(
                                     bc,
                                     Place::local(res_ml),
                                     &out_chk,
                                     cur_val,
-                                    key_is_string,
                                     None,
                                     span,
                                 );

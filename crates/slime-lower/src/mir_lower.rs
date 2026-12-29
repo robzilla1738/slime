@@ -4049,8 +4049,7 @@ impl<'a> MirLowerCtx<'a> {
                     if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                         return self.aggregate_eq(
                             bc,
-                            Operand::Copy(l_view),
-                            Operand::Copy(r_view),
+                            [Operand::Copy(l_view), Operand::Copy(r_view)],
                             &text_type(),
                             Some(&Ty::Str),
                             *op == BinaryOp::Eq,
@@ -4105,7 +4104,7 @@ impl<'a> MirLowerCtx<'a> {
                             if self.recursive_comparison(&lty, &mut Vec::new()) {
                                 return self.unsupported_value(span, "recursive collection equality needs a comparison function");
                             }
-                            return self.aggregate_eq(bc, l, r, &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
+                            return self.aggregate_eq(bc, [l, r], &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
                         }
                         let b = match op {
                             BinaryOp::Eq => BinOp::Eq,

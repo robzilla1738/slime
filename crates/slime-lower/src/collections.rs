@@ -416,7 +416,7 @@ impl OrderedIndex {
         });
         let kv = ctx.buffer_view(b, Place::local(keys_view).index(idx), false, s);
         let view_ty = text_type();
-        let equal = ctx.aggregate_eq(b, Operand::copy_local(kv), Operand::Copy(view.clone()), &view_ty, Some(&Ty::Str), true, s);
+        let equal = ctx.aggregate_eq(b, [Operand::copy_local(kv), Operand::Copy(view.clone())], &view_ty, Some(&Ty::Str), true, s);
         b.fork(equal, done, advance, s);
         b.cur_block = advance;
         let next = b.word_op(BinOp::WrapAdd, slot.clone(), word(1), s);
@@ -1857,7 +1857,7 @@ impl MirLowerCtx<'_> {
             "insert" | "get" | "get_mut" | "entry" | "contains_key" | "contains" | "remove" | "swap_remove" => {
                 let map = map.expect("map method");
                 if map.is_text_key {
-                    return Some(self.text_index_method(b, &map, at, &source, method, args, s));
+                    return Some(self.text_index_method(b, &map, (at, &source), method, args, s));
                 }
                 let key = self.collection_arg(b, &args[0].value, s);
                 if method == "insert" {
@@ -2024,13 +2024,12 @@ impl MirLowerCtx<'_> {
         container: Place,
         source: &Ty,
         key_op: Operand,
-        key_is_string: bool,
         value: Option<Operand>,
         s: MirSpan,
     ) {
-        let text_key = match source {
-            Ty::Map(k, _) | Ty::Set(k) => is_text_ty(k),
-            _ => false,
+        let (text_key, key_is_string) = match source {
+            Ty::Map(k, _) | Ty::Set(k) => (is_text_ty(k), matches!(k.as_ref(), Ty::String)),
+            _ => (false, false),
         };
         let row = self.index_row(source);
         let map = OrderedIndex::new(self, container, row, text_key);
@@ -2057,8 +2056,7 @@ impl MirLowerCtx<'_> {
         &mut self,
         b: &mut BodyCtx,
         map: &OrderedIndex,
-        map_place: Place,
-        source: &Ty,
+        (map_place, source): (Place, &Ty),
         method: &str,
         args: &[HirCallArg],
         s: MirSpan,
