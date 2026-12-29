@@ -1,0 +1,41 @@
+{
+  "database": {
+    "ledger": [
+      [
+        1,
+        2
+      ]
+    ],
+    "orders": [
+      [
+        "900",
+        2
+      ]
+    ],
+    "requests": [
+      [
+        "P0",
+        "377db14b446792f63e01dc25f26afc471a831c39faaa29d396541a0819de7afc",
+        "{\"req_id\":\"P0\",\"decisions\":[4],\"total_cents\":\"2\"}"
+      ],
+      [
+        "P1",
+        "19e093dd7aaee02b7cdc1a27a179a448362f790c02a9a48547a4d08024820be9",
+        "{\"req_id\":\"P1\",\"decisions\":[1],\"total_cents\":\"2\"}"
+      ]
+    ]
+  },
+  "exchanges": {
+    "P0:reply": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 49\r\n\r\n{\"req_id\":\"P0\",\"decisions\":[4],\"total_cents\":\"2\"}",
+    "P1:reply": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 49\r\n\r\n{\"req_id\":\"P1\",\"decisions\":[1],\"total_cents\":\"2\"}",
+    "order900": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"id\":\"900\",\"cents\":\"2\"}"
+  },
+  "exit": {
+    "code": 0,
+    "signal": null
+  },
+  "stderr": "",
+  "stdout": [
+    "{\"port\":\"PORT\"}"
+  ]
+}

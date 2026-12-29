@@ -1,0 +1,10 @@
+fn main() {
+    let mut buffer = String.from("holdout-index-holdout-index")
+    let mut slots: Vec<str> = Vec.new()
+    slots.push("static")
+    slots[0] = buffer.as_str()
+    println(slots[0])
+    buffer.clear()
+    buffer.push_str("after")
+    println(buffer)
+}

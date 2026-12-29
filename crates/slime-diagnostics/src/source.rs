@@ -1,5 +1,6 @@
 //! Source file storage, byte spans, and O(log N) byte-offset to line/column lookup.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Compact identifier for a source file registered in a [`SourceMap`].
@@ -302,7 +303,8 @@ fn compute_line_starts(source: &str) -> Vec<u32> {
 /// Registry of all source files loaded during a compilation or tooling session.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
-    files: Vec<SourceFile>,
+    files: BTreeMap<FileId, SourceFile>,
+    next_id: u32,
 }
 
 impl SourceMap {
@@ -313,15 +315,35 @@ impl SourceMap {
 
     /// Adds a source file and returns its assigned [`FileId`].
     pub fn add_file(&mut self, name: impl Into<String>, source: impl Into<String>) -> FileId {
-        let idx = u32::try_from(self.files.len()).unwrap_or(u32::MAX - 1);
-        let id = FileId(idx);
-        self.files.push(SourceFile::new(id, name, source));
+        let id = loop {
+            let candidate = FileId(self.next_id);
+            self.next_id = self.next_id.saturating_add(1);
+            if !candidate.is_dummy() && !self.files.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        self.files.insert(id, SourceFile::new(id, name, source));
         id
+    }
+
+    /// Registers a source under a reserved [`FileId`], preserving its identity.
+    /// Returns `None` for the synthetic dummy identity.
+    pub fn add_file_with_id(
+        &mut self,
+        id: FileId,
+        name: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Option<()> {
+        if id.is_dummy() {
+            return None;
+        }
+        self.files.insert(id, SourceFile::new(id, name, source));
+        Some(())
     }
 
     /// Update a registered source without changing its file identity.
     pub fn replace_source(&mut self, id: FileId, source: String) -> Option<()> {
-        let file = self.files.get_mut(id.index())?;
+        let file = self.files.get_mut(&id)?;
         *file = SourceFile::new(id, file.name().to_owned(), source);
         Some(())
     }
@@ -332,12 +354,12 @@ impl SourceMap {
         if id.is_dummy() {
             return None;
         }
-        self.files.get(id.index())
+        self.files.get(&id)
     }
 
-    /// Iterates over all registered files.
+    /// Iterates over all registered files in ascending [`FileId`] order.
     pub fn files(&self) -> impl Iterator<Item = &SourceFile> {
-        self.files.iter()
+        self.files.values()
     }
 
     /// Returns the number of registered files.
@@ -384,6 +406,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reserved_file_ids_preserve_identity_and_do_not_shift_sequential_ids() {
+        let mut map = SourceMap::new();
+        let root = map.add_file("root.slime", "a\nb");
+        let reserved = FileId(0x4000_0007);
+        assert!(map.add_file_with_id(reserved, "std/http.slime", "one\ntwo").is_some());
+        assert_eq!(map.get(reserved).expect("reserved std source").name(), "std/http.slime");
+        assert_eq!(map.get(root).expect("root source").name(), "root.slime");
+        assert_eq!(map.files().count(), 2);
+        assert_eq!(map.add_file("next.slime", "c"), FileId(1));
+        assert!(map.add_file_with_id(FileId::DUMMY, "", "").is_none());
+        assert_eq!(map.locate(Span::new(reserved, 4, 7)).expect("reserved span").0.name(), "std/http.slime");
     }
 
     #[test]

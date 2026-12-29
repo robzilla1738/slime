@@ -1,0 +1,5 @@
+@derive(Clone)
+enum Tree {
+    Leaf(i32),
+    Node(Box<Tree>),
+}

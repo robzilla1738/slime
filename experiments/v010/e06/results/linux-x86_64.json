@@ -1,0 +1,228 @@
+{
+  "binary": {
+    "build": "cc -O2 wrapper; see run.py compile_cmd_harness",
+    "driver_sha256": "9d880c8766d390d32f09a9882bc5e1f9d5deb4c370d2d134f7f3452df904b553",
+    "edits_sha256": "4e06b1005b5cc12e1789a4ce21a6b6e48817add1fc5492153acc7c3de8113739",
+    "harness_sha256": "60d97b6c1b54ed1788e176f84dc41032170bb98130087dc38f77a70a53c67745",
+    "harness_source_sha256": "36409cd5b22a4203745dddc09177eb2c2ea5accd16711d68081cb9b47cc3612b"
+  },
+  "compiler": {
+    "command": "cc",
+    "version": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+  },
+  "config": "linux-x86_64",
+  "documented_conditions": {},
+  "edits": 1000,
+  "edits_seed": "0xe06",
+  "experiment": "E06",
+  "fresh_build": {
+    "edit_op_counts": {
+      "0": 346,
+      "1": 327,
+      "10": 315,
+      "11": 287,
+      "12": 295,
+      "2": 318,
+      "3": 297,
+      "4": 287,
+      "5": 322,
+      "6": 299,
+      "7": 331,
+      "8": 300,
+      "9": 324
+    },
+    "fresh_build_failures": 0,
+    "fresh_build_wall_ms": 6044.386,
+    "fresh_builds": 1000,
+    "fresh_compile": {
+      "max_ms": 45.8194,
+      "max_ns": 45819397.0,
+      "mean_ns": 23772050.349,
+      "min_ms": 15.4242,
+      "min_ns": 15424218.0,
+      "n": 1000,
+      "p50_ms": 23.746,
+      "p50_ns": 23745991.0,
+      "p90_ns": 27328824.0,
+      "p95_ms": 28.7276,
+      "p95_ns": 28727611.0,
+      "p99_ms": 32.5141,
+      "p99_ns": 32514123.0,
+      "sum_ms": 23772.05
+    },
+    "jobs": 4
+  },
+  "host": {
+    "cpu_count": 8,
+    "cpu_model": "AMD EPYC",
+    "kernel": "Linux 7.0.0-44-generic x86_64",
+    "machine": "x86_64",
+    "python": "3.12.3",
+    "release": "7.0.0-44-generic",
+    "system": "Linux"
+  },
+  "probes": {
+    "probe_jit": {
+      "exit_code": 0,
+      "json": {
+        "alloc_err": 0,
+        "alloc_ok": true,
+        "initial_ok": true,
+        "initial_val": 7,
+        "method": "mmap RW -> mprotect RX toggle + __builtin___clear_cache",
+        "patch_err": 0,
+        "patched_ok": true,
+        "patched_val": 45,
+        "plain_err": 0,
+        "plain_rwx_ok": true,
+        "probe": "jit"
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"jit\",\"method\":\"mmap RW -> mprotect RX toggle + __builtin___clear_cache\",\"plain_rwx_ok\":true,\"plain_err\":0,\"alloc_ok\":true,\"alloc_err\":0,\"patch_err\":0,\"initial_ok\":true,\"initial_val\":7,\"patched_ok\":true,\"patched_val\":45}"
+    },
+    "probe_text": {
+      "exit_code": 0,
+      "json": {
+        "after": 45,
+        "api": "mprotect(RWX)",
+        "before": 2087528216623933828,
+        "err": 0,
+        "expected": 45,
+        "patch_ok": true,
+        "probe": "text",
+        "prot_ok": true
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":true,\"patch_ok\":true,\"err\":0,\"before\":2087528216623933828,\"after\":45,\"expected\":45}"
+    }
+  },
+  "run": {
+    "code_len_bytes": {
+      "max": 78,
+      "min": 13,
+      "p50": 35
+    },
+    "edits_compared": 1000,
+    "edits_with_mismatch": 0,
+    "exit_code": 0,
+    "fresh_oracle_mismatches": 0,
+    "patched_mismatches": 0,
+    "samples_csv": "results/linux-x86_64.samples.csv",
+    "samples_csv_sha256": "b52629b520493983dea44d1d140d8dcd372847a6309ffef5c7a7081e367011f1",
+    "stale_detected_edits": 1000,
+    "stale_mismatch_inputs_total": 7676,
+    "stderr": "",
+    "stdout_json": {
+      "edits": 1000,
+      "edits_with_mismatch": 0,
+      "fresh_oracle_mismatch_inputs": 0,
+      "lib_failures": 0,
+      "mode": "run",
+      "ok": true,
+      "patch_failures": 0,
+      "patched_mismatch_inputs": 0,
+      "slot_bytes": 512,
+      "stale_detected_edits": 1000,
+      "stale_mismatch_inputs_total": 7676
+    },
+    "test_inputs_per_edit": 8,
+    "timings": {
+      "call_ns": {
+        "max_ms": 0.0071,
+        "max_ns": 7080.0,
+        "mean_ns": 101.205,
+        "min_ms": 0.0,
+        "min_ns": 40.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 90.0,
+        "p90_ns": 120.0,
+        "p95_ms": 0.0001,
+        "p95_ns": 130.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 170.0,
+        "sum_ms": 0.101
+      },
+      "codegen_ns": {
+        "max_ms": 0.0006,
+        "max_ns": 550.0,
+        "mean_ns": 75.932,
+        "min_ms": 0.0,
+        "min_ns": 20.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 80.0,
+        "p90_ns": 100.0,
+        "p95_ms": 0.0001,
+        "p95_ns": 110.0,
+        "p99_ms": 0.0001,
+        "p99_ns": 131.0,
+        "sum_ms": 0.076
+      },
+      "fresh_call_ns": {
+        "max_ms": 0.0003,
+        "max_ns": 330.0,
+        "mean_ns": 161.116,
+        "min_ms": 0.0,
+        "min_ns": 30.0,
+        "n": 1000,
+        "p50_ms": 0.0002,
+        "p50_ns": 160.0,
+        "p90_ns": 200.0,
+        "p95_ms": 0.0002,
+        "p95_ns": 230.0,
+        "p99_ms": 0.0003,
+        "p99_ns": 290.0,
+        "sum_ms": 0.161
+      },
+      "fresh_load_ns": {
+        "max_ms": 0.0904,
+        "max_ns": 90430.0,
+        "mean_ns": 16805.877,
+        "min_ms": 0.0132,
+        "min_ns": 13200.0,
+        "n": 1000,
+        "p50_ms": 0.015,
+        "p50_ns": 15050.0,
+        "p90_ns": 20350.0,
+        "p95_ms": 0.0226,
+        "p95_ns": 22620.0,
+        "p99_ms": 0.0301,
+        "p99_ns": 30090.0,
+        "sum_ms": 16.806
+      },
+      "live_ns": {
+        "max_ms": 0.0141,
+        "max_ns": 14090.0,
+        "mean_ns": 2494.597,
+        "min_ms": 0.0018,
+        "min_ns": 1827.0,
+        "n": 1000,
+        "p50_ms": 0.0022,
+        "p50_ns": 2180.0,
+        "p90_ns": 3110.0,
+        "p95_ms": 0.0034,
+        "p95_ns": 3400.0,
+        "p99_ms": 0.0069,
+        "p99_ns": 6910.0,
+        "sum_ms": 2.495
+      },
+      "patch_ns": {
+        "max_ms": 0.014,
+        "max_ns": 13970.0,
+        "mean_ns": 2317.46,
+        "min_ms": 0.0017,
+        "min_ns": 1690.0,
+        "n": 1000,
+        "p50_ms": 0.002,
+        "p50_ns": 2010.0,
+        "p90_ns": 2910.0,
+        "p95_ms": 0.0032,
+        "p95_ns": 3170.0,
+        "p99_ms": 0.0067,
+        "p99_ns": 6710.0,
+        "sum_ms": 2.317
+      }
+    }
+  }
+}

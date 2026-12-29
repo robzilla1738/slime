@@ -1,0 +1,10 @@
+{
+  "id": "queries",
+  "contract": "slime.queries",
+  "title": "Compiler queries",
+  "version": 1,
+  "encoding": "json",
+  "flow": "oneway",
+  "sides": {"a": "sides/a.py", "b": "sides/b.mjs"},
+  "converters": []
+}

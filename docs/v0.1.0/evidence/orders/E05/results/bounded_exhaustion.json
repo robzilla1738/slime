@@ -1,0 +1,9 @@
+{
+  "accepted": 63090,
+  "accepted_with_concrete_fault": 0,
+  "examples": [],
+  "max_len": 8,
+  "rejected": 114066,
+  "rejected_but_concrete_ok": 1588,
+  "total_programs": 177156
+}

@@ -1,0 +1,12 @@
+fn main() {
+    let o = String.from("alpha alpha alpha alpha alpha")
+    let parts = o.split("zz")
+    let mut pv: Vec<str> = Vec.new()
+    pv.push("static")
+    pv[0] = parts[0]
+    let mut m: Map<i32, String> = Map.new()
+    println(pv[0])
+    { let e = m.entry(1).or_insert(o) }
+    m.clear()
+    println(m.len())
+}

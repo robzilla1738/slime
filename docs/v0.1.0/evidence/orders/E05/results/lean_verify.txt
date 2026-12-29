@@ -1,0 +1,11 @@
+lean=Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)
+lake=Lake version 5.0.0-src+819816b (Lean version 4.33.1)
+exit=0
+--- stdout ---
+lean_version=Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)
+lake_version=Lake version 5.0.0-src+819816b (Lean version 4.33.1)
+✔ [2/3] Built OwnershipCore (1.9s)
+Build completed successfully (3 jobs).
+PASS: axiom audit verified 18/18 theorems (only standard Lean axioms).
+PASS: Lean rejects move with live view and stale view read (REJECTED).
+--- stderr ---

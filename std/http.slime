@@ -1456,8 +1456,7 @@ fn flush_http_out_slot(
     let total = out_bufs[slot].len()
     while out_offs[slot] < total {
         let off = out_offs[slot]
-        let slice = out_bufs[slot].as_slice()
-        match conns[ci].write(slice[off..total], 0u64) {
+        match conns[ci].write(out_bufs[slot].as_slice()[off..total], 0u64) {
             Ok(0usize) => { return true }
             Ok(n) => { out_offs[slot] = off + n }
             Err(e) => {
@@ -1781,28 +1780,33 @@ pub fn serve<H: HttpHandler>(
             WaitEvent.TimeUp => {}
         }
         let now = Clock.now_ns()
-        let mut ti = conn_slots.len()
-        while ti > 0usize {
-            ti = ti - 1usize
-            let ts = conn_slots[ti]
-            let t_dl = deadlines[ts]
-            if t_dl > 0u64 && now >= t_dl {
-                if out_bufs[ts].len() == 0usize && started[ts] {
-                    write_err_nonblock(mut conns[ti], opts.timeout_status)
+        // next_dl is no later than every live connection deadline. If it has
+        // not arrived yet, no connection can have expired, so idle servers
+        // avoid another full scan per wakeup.
+        if now >= next_dl {
+            let mut ti = conn_slots.len()
+            while ti > 0usize {
+                ti = ti - 1usize
+                let ts = conn_slots[ti]
+                let t_dl = deadlines[ts]
+                if t_dl > 0u64 && now >= t_dl {
+                    if out_bufs[ts].len() == 0usize && started[ts] {
+                        write_err_nonblock(mut conns[ti], opts.timeout_status)
+                    }
+                    close_http_slot(
+                        ti,
+                        mut conns,
+                        mut conn_slots,
+                        mut slot_to_conn,
+                        mut free_slots,
+                        mut bufs,
+                        mut out_bufs,
+                        mut out_offs,
+                        mut out_close,
+                        mut started,
+                        mut deadlines,
+                    )
                 }
-                close_http_slot(
-                    ti,
-                    mut conns,
-                    mut conn_slots,
-                    mut slot_to_conn,
-                    mut free_slots,
-                    mut bufs,
-                    mut out_bufs,
-                    mut out_offs,
-                    mut out_close,
-                    mut started,
-                    mut deadlines,
-                )
             }
         }
     }

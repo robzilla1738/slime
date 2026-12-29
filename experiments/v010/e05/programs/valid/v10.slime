@@ -1,0 +1,10 @@
+fn main() {
+    let mut a = String.from(String.from("alpha beta alpha beta alpha beta"))
+    let mut b = String.from("second owner text")
+    let mut v: Vec<str> = Vec.new()
+    v.insert(0usize, a.as_str())
+    v.insert(1usize, b.as_str())
+    println(v[0])
+    a.clear()
+    println(a.len())
+}

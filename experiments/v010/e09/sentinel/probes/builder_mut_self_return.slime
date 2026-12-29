@@ -1,0 +1,7 @@
+struct S { x: i32 }
+impl S {
+    pub fn with_x(mut self, x: i32) -> S {
+        self.x = x
+        self
+    }
+}

@@ -1,0 +1,107 @@
+{
+  "input": {
+    "revisions": [
+      {
+        "revision": 1,
+        "definitions": [
+          {"id": "demo::greet", "signature": "fn greet(String) -> String", "body": "hello + name"},
+          {"id": "demo::main", "signature": "fn main()", "body": "let unused = 1"}
+        ],
+        "tests": [
+          {"name": "test_greet", "uses": ["demo::greet"]},
+          {"name": "test_main", "uses": ["demo::main"]}
+        ],
+        "diagnostics": [
+          {"code": "E0303", "severity": "warning", "message": "unused local", "def_id": "demo::main"}
+        ]
+      },
+      {
+        "revision": 2,
+        "definitions": [
+          {"id": "demo::greet", "signature": "fn greet(String) -> String", "body": "hello + name + \"!\""},
+          {"id": "demo::main", "signature": "fn main()", "body": "let unused = 1"}
+        ],
+        "tests": [
+          {"name": "test_greet", "uses": ["demo::greet"]},
+          {"name": "test_main", "uses": ["demo::main"]}
+        ],
+        "diagnostics": [
+          {"code": "E0303", "severity": "warning", "message": "unused local", "def_id": "demo::main"}
+        ]
+      }
+    ],
+    "queries": [
+      {"seq": 1, "revision": 1, "kind": "definition_fingerprints"},
+      {"seq": 2, "revision": 1, "kind": "diagnostics"},
+      {"seq": 3, "revision": 2, "kind": "definition_fingerprints"},
+      {"seq": 4, "revision": 2, "kind": "affected"},
+      {"seq": 5, "revision": 2, "kind": "hover", "def_id": "demo::greet"},
+      {"seq": 6, "revision": 2, "kind": "diagnostics"},
+      {"seq": 7, "revision": 2, "kind": "affected"}
+    ]
+  },
+  "expected": {
+    "valid": true,
+    "query_count": 7,
+    "latest_revision": 2,
+    "latest_fingerprints": [
+      {"id": "demo::greet", "signature_hash": "f51049f65d0b3c7ec500346e022bef5e9eed0b70b99c7bc8fbeb3efd8efbc322", "body_hash": "53920b12ebed3abd60db84ead6e342654d87daabcd8601d72ab0508c67fd89ad"},
+      {"id": "demo::main", "signature_hash": "635eb842b652ef1ae73abc02ba5b6efdb78044c1181c869feefa9bbce9302e0a", "body_hash": "7124ef435cc9fea1acd3987d4eef0bb8dc4142037c1edf9661f9929bd6c30e60"}
+    ],
+    "cache_hit_seqs": [7],
+    "changed_bodies_at_latest": ["demo::greet"],
+    "latest_affected_tests": ["test_greet"],
+    "latest_diagnostics": [
+      {"code": "E0303", "def_id": "demo::main", "message": "unused local", "severity": "warning"}
+    ]
+  },
+  "negative_wire": [
+    {
+      "name": "tampered_body_hash",
+      "patch": [{"path": ["payload", "responses", 0, "result", 0, "body_hash"], "value": "0000000000000000000000000000000000000000000000000000000000000000"}],
+      "expect_error": "E_QUERY_HASH"
+    },
+    {
+      "name": "dropped_changed_body",
+      "patch": [{"path": ["payload", "responses", 2, "changed_bodies"], "value": []}],
+      "expect_error": "E_QUERY_INVALIDATION"
+    },
+    {
+      "name": "repeat_not_cache_hit",
+      "patch": [{"path": ["payload", "responses", 6, "cache_hit"], "value": false}],
+      "expect_error": "E_QUERY_CACHE"
+    },
+    {
+      "name": "tampered_hover_signature",
+      "patch": [{"path": ["payload", "responses", 4, "result", "signature"], "value": "fn greet()"}],
+      "expect_error": "E_QUERY_HASH"
+    },
+    {
+      "name": "tampered_diagnostics_code",
+      "patch": [{"path": ["payload", "responses", 1, "result", 0, "code"], "value": "E9999"}],
+      "expect_error": "E_QUERY_DIAGNOSTICS"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "duplicate_definition_id",
+      "patch": [{"path": ["revisions", 0, "definitions", 1, "id"], "value": "demo::greet"}],
+      "expect_error": "E_QUERY_STRUCTURE"
+    },
+    {
+      "name": "duplicate_query_seq",
+      "patch": [{"path": ["queries", 1, "seq"], "value": 1}],
+      "expect_error": "E_QUERY_STRUCTURE"
+    },
+    {
+      "name": "unknown_query_kind",
+      "patch": [{"path": ["queries", 0, "kind"], "value": "bogus"}],
+      "expect_error": "E_QUERY_STRUCTURE"
+    },
+    {
+      "name": "hover_missing_definition",
+      "patch": [{"path": ["queries", 4, "def_id"], "value": "demo::missing"}],
+      "expect_error": "E_QUERY_UNKNOWN_DEF"
+    }
+  ]
+}

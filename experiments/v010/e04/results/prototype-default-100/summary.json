@@ -1,0 +1,26 @@
+{
+  "host": "local",
+  "fixture": {
+    "lines": 95000,
+    "bytes": 1900132,
+    "sha256": "589be61122ea3780a68a84bbcab1b91c26904427f3cbbf42bfbed447d96c9670",
+    "editKinds": [
+      "body",
+      "body_len",
+      "signature"
+    ]
+  },
+  "binaries": {
+    "slime": "54c5e1071f2639261751e6bb84effd76b4cb9ec9f5e24055d5b7a8c8137923de",
+    "prototype": "91d9959aa25dd44e42ed217606ed7292ace38406d626ea2c1ca132d219bfccbd"
+  },
+  "roundsPerStratum": 100,
+  "strata": [
+    "body",
+    "body_len",
+    "signature"
+  ],
+  "cachedFacts": false,
+  "records": 300,
+  "load1": 104.884765625
+}

@@ -1,0 +1,73 @@
+{
+  "input": {
+    "package": "demo",
+    "types": [
+      {
+        "kind": "struct",
+        "name": "Point",
+        "fields": [
+          {"name": "x", "ty": "f32", "offset": 0, "visibility": "pub"},
+          {"name": "y", "ty": "f32", "offset": 4, "visibility": "pub"},
+          {"name": "tag", "ty": "u32", "offset": 8, "visibility": "private"}
+        ]
+      },
+      {
+        "kind": "enum",
+        "name": "Shape",
+        "variants": [
+          {"name": "Dot", "tag": 0, "payload": []},
+          {"name": "Circle", "tag": 1, "payload": ["f32"]},
+          {"name": "Rect", "tag": 2, "payload": ["f32", "f32"]}
+        ]
+      }
+    ],
+    "request": {"type": "Point", "query": "fields", "fuel_limit": 1024}
+  },
+  "expected": {
+    "type": "Point",
+    "query": "fields",
+    "kind": "struct",
+    "count": 3,
+    "fuel_used": 3,
+    "limit": 1024,
+    "items": [
+      {"name": "x", "ty": "f32", "offset": 0, "visibility": "pub"},
+      {"name": "y", "ty": "f32", "offset": 4, "visibility": "pub"},
+      {"name": "tag", "ty": "u32", "offset": 8, "visibility": "private"}
+    ]
+  },
+  "negative_wire": [
+    {
+      "name": "wrong_kind",
+      "patch": [{"path": ["payload", "request", "query"], "value": "variants"}],
+      "expect_error": "E_REFLECT_KIND"
+    },
+    {
+      "name": "fuel_exceeded",
+      "patch": [{"path": ["payload", "request", "fuel_limit"], "value": 2}],
+      "expect_error": "E_REFLECT_FUEL"
+    },
+    {
+      "name": "unknown_type",
+      "patch": [{"path": ["payload", "types", 0, "name"], "value": "Nope"}],
+      "expect_error": "E_REFLECT_UNKNOWN_TYPE"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "duplicate_field_name",
+      "patch": [{"path": ["types", 0, "fields", 1, "name"], "value": "x"}],
+      "expect_error": "E_REFLECT_STRUCTURE"
+    },
+    {
+      "name": "non_dense_variant_tag",
+      "patch": [{"path": ["types", 1, "variants", 1, "tag"], "value": 5}],
+      "expect_error": "E_REFLECT_STRUCTURE"
+    },
+    {
+      "name": "non_increasing_offset",
+      "patch": [{"path": ["types", 0, "fields", 1, "offset"], "value": 0}],
+      "expect_error": "E_REFLECT_STRUCTURE"
+    }
+  ]
+}
