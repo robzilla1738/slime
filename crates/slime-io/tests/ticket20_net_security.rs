@@ -190,7 +190,7 @@ fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
         },
     );
     assert_eq!(calls.get(), 0, "ungranted host leaked a DNS lookup");
-    assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res.expect_err("operation must be denied").kind, IoErrorKind::PermissionDenied);
     assert!(dns.is_none());
 
     // Wrong port on granted host must NEVER invoke the resolver.
@@ -205,7 +205,7 @@ fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
         },
     );
     assert_eq!(calls.get(), 0, "wrong port leaked a DNS lookup");
-    assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res.expect_err("operation must be denied").kind, IoErrorKind::PermissionDenied);
 
     // Mixed public + private DNS answer must be refused whole.
     let (res, dns) = net.connect_tcp_host_with_resolver(
@@ -222,7 +222,7 @@ fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
         },
     );
     assert_eq!(calls.get(), 1);
-    assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res.expect_err("operation must be denied").kind, IoErrorKind::PermissionDenied);
     assert_eq!(dns.as_ref().map(Vec::len), Some(2));
 
     // Flipping DNS answer: first call returns forbidden private IP -> refused without connect.
@@ -243,7 +243,7 @@ fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
         },
     );
     assert_eq!(flips.get(), 1, "resolver must be called exactly once per connect");
-    assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res.expect_err("operation must be denied").kind, IoErrorKind::PermissionDenied);
 }
 
 #[test]
@@ -304,22 +304,22 @@ fn os_net_and_loopback_net_support_ipv6_loopback_round_trip() {
     mem_dns.add_dns_ip("rebind.example", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
     mem_dns.add_dns_ip("rebind.example", "::ffff:10.0.0.1".parse().expect("parse test address"));
     let (res, _) = mem_dns.connect_tcp_host_recorded("rebind.example", 80);
-    assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res.expect_err("operation must be denied").kind, IoErrorKind::PermissionDenied);
 
     // Default denied rejects bind_tcp, bind_tcp_addr, connect_tcp, connect_tcp_host.
     let mut denied = OsNet::denied();
     assert_eq!(
-        denied.bind_tcp(SocketAddr::loopback(0)).unwrap_err().kind,
+        denied.bind_tcp(SocketAddr::loopback(0)).expect_err("operation must be denied").kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        denied.bind_tcp_addr("[::1]:0").unwrap_err().kind,
+        denied.bind_tcp_addr("[::1]:0").expect_err("operation must be denied").kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
         denied
             .connect_tcp_host("127.0.0.1", 80, Deadline::NONE, &mut clk)
-            .unwrap_err()
+            .expect_err("operation must be denied")
             .kind,
         IoErrorKind::PermissionDenied
     );
