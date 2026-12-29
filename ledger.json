@@ -242,12 +242,51 @@
     "tools/tests/d01_inventory.py",
     "tools/tests/d01_rust.rs"
    ]
+  }
+ },
+ "held": {},
+ "provisional": {
+  "E01": {
+   "at": "2026-12-29T06:37:12Z",
+   "author": "willow",
+   "commit": "167fbaa46b9f2ebfd7aaff7615808b5781305ddc",
+   "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
+   "open": "hardware: six kinds of graphics chip (NVIDIA, AMD, Intel, Apple, Qualcomm and ARM); only Apple M1 Pro physically measured; NVIDIA, AMD, Intel, Qualcomm and ARM physical runs remain open",
+   "reviewer": "orchid"
   },
+  "E08": {
+   "at": "2026-12-29T06:33:16Z",
+   "author": "yarrow",
+   "commit": "15e3eb72c1a986644d2067eeb96351baf6d98a62",
+   "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
+   "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
+   "reviewer": "wren"
+  },
+  "R02": {
+   "at": "2026-12-29T05:58:44Z",
+   "author": "onyx",
+   "commit": "8889c095f22571a8025ff405a6217a222bb55322",
+   "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
+   "open": "the original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately",
+   "reviewer": "garnet"
+  },
+  "R12": {
+   "at": "2026-12-29T06:29:59Z",
+   "author": "ginkgo",
+   "commit": "9be68db53b57075a79b90e094dede2bb6c084940",
+   "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
+   "open": "a Mac with a keyboard and a second input language for the last paste and typing check",
+   "reviewer": "thyme"
+  }
+ },
+ "review": {
   "R18": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
+   "commit": "6d7ec5ed5e675ecbdbf389950191c236c77a178f",
+   "evidence": "docs/v0.1.0/evidence/orders/R18/README.md",
    "since": "2026-12-29T14:08:33Z",
-   "until": "2026-12-30T04:59:13Z",
+   "submitted": "2026-12-29T16:59:16Z",
    "writes": [
     ".github/workflows/r18-performance.yml",
     "Cargo.lock",
@@ -291,41 +330,5 @@
     "tools/tests/test_r18.py"
    ]
   }
- },
- "held": {},
- "provisional": {
-  "E01": {
-   "at": "2026-12-29T06:37:12Z",
-   "author": "willow",
-   "commit": "167fbaa46b9f2ebfd7aaff7615808b5781305ddc",
-   "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
-   "open": "hardware: six kinds of graphics chip (NVIDIA, AMD, Intel, Apple, Qualcomm and ARM); only Apple M1 Pro physically measured; NVIDIA, AMD, Intel, Qualcomm and ARM physical runs remain open",
-   "reviewer": "orchid"
-  },
-  "E08": {
-   "at": "2026-12-29T06:33:16Z",
-   "author": "yarrow",
-   "commit": "15e3eb72c1a986644d2067eeb96351baf6d98a62",
-   "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
-   "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
-   "reviewer": "wren"
-  },
-  "R02": {
-   "at": "2026-12-29T05:58:44Z",
-   "author": "onyx",
-   "commit": "8889c095f22571a8025ff405a6217a222bb55322",
-   "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
-   "open": "the original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately",
-   "reviewer": "garnet"
-  },
-  "R12": {
-   "at": "2026-12-29T06:29:59Z",
-   "author": "ginkgo",
-   "commit": "9be68db53b57075a79b90e094dede2bb6c084940",
-   "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
-   "open": "a Mac with a keyboard and a second input language for the last paste and typing check",
-   "reviewer": "thyme"
-  }
- },
- "review": {}
+ }
 }
