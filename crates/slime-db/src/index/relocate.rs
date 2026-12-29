@@ -44,10 +44,33 @@ impl Shift {
     }
 }
 
+/// Parent shift for each entry when spans are nested (for example a block-local
+/// function inside its enclosing function). `shifts` must be sorted by
+/// `(old.start, Reverse(old.end))`, so an outer declaration precedes any nested one.
+fn shift_parents(shifts: &[Shift]) -> Vec<Option<usize>> {
+    let mut parents = vec![None; shifts.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (index, shift) in shifts.iter().enumerate() {
+        while let Some(&top) = stack.last() {
+            let outer = &shifts[top];
+            if outer.old.start <= shift.old.start && outer.old.end >= shift.old.end {
+                break;
+            }
+            stack.pop();
+        }
+        parents[index] = stack.last().copied();
+        stack.push(index);
+    }
+    parents
+}
+
 /// Hover and occurrence entries are ordered by length, then offset.
 /// Most consecutive entries belong to the same or the next function.
 /// Jump by binary search when crossing gaps or starting a new length.
+/// Nested declarations overlap their container, so a span that misses the
+/// latest-starting candidate walks its enclosing declarations.
 fn lookup<'a>(shifts: &'a [Shift]) -> impl FnMut(Span) -> Option<&'a Shift> {
+    let parents = shift_parents(shifts);
     let mut pos = 0;
     move |span| {
         let before = |shift: &Shift| shift.old.start <= span.start;
@@ -59,8 +82,14 @@ fn lookup<'a>(shifts: &'a [Shift]) -> impl FnMut(Span) -> Option<&'a Shift> {
         {
             pos = shifts.partition_point(before);
         }
-        let shift = shifts.get(pos.checked_sub(1)?)?;
-        (span.end <= shift.old.end).then_some(shift)
+        let mut candidate = pos.checked_sub(1)?;
+        loop {
+            let shift = &shifts[candidate];
+            if span.start >= shift.old.start && span.end <= shift.old.end {
+                return Some(shift);
+            }
+            candidate = parents[candidate]?;
+        }
     }
 }
 
@@ -68,23 +97,50 @@ fn source(text: &str, span: Span) -> Option<&str> {
     text.get(span.start as usize..span.end as usize)
 }
 
+/// Old local range paired with the shift that owns it and the enclosing range.
+type LocalOwner = (u32, u32, usize, Option<usize>);
+
 /// Old local ranges sorted by start offset, paired with the shift that owns them.
-fn local_owners(shifts: &[Shift]) -> Vec<(u32, u32, usize)> {
+/// A block-local function's locals are nested inside the enclosing function's range.
+fn local_owners(shifts: &[Shift]) -> Vec<LocalOwner> {
     let mut owners: Vec<(u32, u32, usize)> = shifts
         .iter()
         .enumerate()
         .filter(|(_, shift)| shift.old_locals.start < shift.old_locals.end)
         .map(|(index, shift)| (shift.old_locals.start, shift.old_locals.end, index))
         .collect();
-    owners.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+    owners.sort_unstable_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    let mut parents = vec![None; owners.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (index, &(start, end, _)) in owners.iter().enumerate() {
+        while let Some(&top) = stack.last() {
+            let (outer_start, outer_end, _) = owners[top];
+            if outer_start <= start && outer_end >= end {
+                break;
+            }
+            stack.pop();
+        }
+        parents[index] = stack.last().copied();
+        stack.push(index);
+    }
     owners
+        .into_iter()
+        .zip(parents)
+        .map(|((start, end, index), parent)| (start, end, index, parent))
+        .collect()
 }
 
-/// Finds the declaration that owns `local`. Function local ranges are disjoint.
-fn owner_of(owners: &[(u32, u32, usize)], local: LocalId) -> Option<usize> {
-    let pos = owners.partition_point(|&(start, _, _)| start <= local.0);
-    let &(start, end, index) = owners.get(pos.checked_sub(1)?)?;
-    (local.0 >= start && local.0 < end).then_some(index)
+/// Finds the innermost declaration that owns `local`.
+fn owner_of(owners: &[LocalOwner], local: LocalId) -> Option<usize> {
+    let pos = owners.partition_point(|&(start, _, _, _)| start <= local.0);
+    let mut candidate = pos.checked_sub(1)?;
+    loop {
+        let &(start, end, index, parent) = owners.get(candidate)?;
+        if local.0 >= start && local.0 < end {
+            return Some(index);
+        }
+        candidate = parent?;
+    }
 }
 
 /// One occurrence with every translated target resolved and validated.
@@ -100,7 +156,7 @@ fn plan_occurrence(
     occurrence: &super::SymbolOccurrence,
     shift: &Shift,
     shifts: &[Shift],
-    owners: &[(u32, u32, usize)],
+    owners: &[LocalOwner],
     new: &HirModule,
     remapped_defs: Option<&HashMap<DefId, DefId>>,
 ) -> Option<PlannedOccurrence> {
@@ -335,7 +391,7 @@ pub(super) fn restore_from_snapshot(
             new_locals: f.local_ids.clone(),
         });
     }
-    shifts.sort_unstable_by_key(|shift| shift.old.start);
+    shifts.sort_unstable_by_key(|shift| (shift.old.start, std::cmp::Reverse(shift.old.end)));
     let old_keys: Vec<(DefId, String)> = prev
         .fns
         .iter()
@@ -829,7 +885,7 @@ pub(super) fn restore(
             new_locals: f.local_ids.clone(),
         });
     }
-    shifts.sort_unstable_by_key(|shift| shift.old.start);
+    shifts.sort_unstable_by_key(|shift| (shift.old.start, std::cmp::Reverse(shift.old.end)));
     let old_keys: Vec<(DefId, String)> = old
         .fns
         .values()
@@ -866,6 +922,22 @@ mod tests {
         assert!(s
             .relocate(Span { file: slime_diagnostics::FileId(0), start: 120, end: 110 })
             .is_none());
+    }
+
+    #[test]
+    fn nested_local_ranges_resolve_their_innermost_owner() {
+        let mut outer = shift(0, 100, 200, 300);
+        outer.old_locals = 0..5;
+        outer.new_locals = 10..15;
+        let mut inner = shift(20, 50, 220, 250);
+        inner.old_locals = 1..2;
+        inner.new_locals = 11..12;
+        let shifts = vec![outer, inner];
+        let owners = local_owners(&shifts);
+        assert_eq!(owner_of(&owners, LocalId(0)), Some(0));
+        assert_eq!(owner_of(&owners, LocalId(1)), Some(1));
+        assert_eq!(owner_of(&owners, LocalId(4)), Some(0));
+        assert_eq!(owner_of(&owners, LocalId(5)), None);
     }
 
     #[test]

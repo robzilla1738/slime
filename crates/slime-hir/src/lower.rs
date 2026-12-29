@@ -404,6 +404,7 @@ pub fn relower_module(
                         attrs,
                         span: item.span,
                         hash: hash_item(item),
+                        from_std: false,
                     });
                     new_fn_ids.push(new_id);
                 }
@@ -459,6 +460,7 @@ pub fn relower_module(
                         attrs,
                         span: item.span,
                         hash: hash_item(item),
+                        from_std: false,
                     });
                     new_test_ids.push(new_id);
                 }
@@ -1141,6 +1143,7 @@ impl<'a> LowerCtx<'a> {
             attrs,
             span,
             hash,
+            from_std: self.is_std_source || self.names.is_std_file(span.file),
         });
         id
     }
