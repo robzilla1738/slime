@@ -1,0 +1,96 @@
+{
+  "bounded_exhaustion": {
+    "accepted": 63090,
+    "accepted_with_concrete_fault": 0,
+    "max_len": 8,
+    "rejected": 114066,
+    "rejected_but_concrete_ok": 1588,
+    "total_programs": 177156
+  },
+  "compiler": {
+    "unsafe_accepted": 43,
+    "unsafe_rejected": 0,
+    "unsafe_total": 43,
+    "valid_accepted": 43,
+    "valid_rejected": 0,
+    "valid_total": 43
+  },
+  "fixtures_count": 86,
+  "fixtures_sha256": "7c06646ef03c3d97bb07c98c64690c653df0565061e4a838b3819e20169af2e5",
+  "git_head": "d066bd4d35e1ee06e5cae750981c73449ce229a6",
+  "lean": {
+    "definitions": 28,
+    "forbidden_escape_hatches": [],
+    "lines": 360,
+    "machine_checked": true,
+    "theorems": 8,
+    "verify_lean_exit": 0,
+    "verify_lean_stderr": "",
+    "verify_lean_stdout": "lean_version=Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)\nlake_version=Lake version 5.0.0-src+819816b (Lean version 4.33.1)\n\u2714 [2/3] Built OwnershipCore (2.5s)\nBuild completed successfully (3 jobs).\nPASS: axiom audit verified 8/8 theorems (only standard Lean axioms).\n"
+  },
+  "model": {
+    "unsafe_accepted_by_mistake": 0,
+    "unsafe_concrete_faults": 43,
+    "unsafe_rejected": 43,
+    "unsafe_total": 43,
+    "valid_accepted": 43,
+    "valid_concrete_ok": 43,
+    "valid_rejected_by_mistake": 0,
+    "valid_total": 43
+  },
+  "mutants": [
+    {
+      "example_unsafe_accepted": [
+        "u01",
+        "u02",
+        "u03",
+        "u04",
+        "u05",
+        "u06",
+        "u07",
+        "u08"
+      ],
+      "example_valid_rejected": [],
+      "mutant": "no_store_transfer",
+      "unsafe_accepted": 36,
+      "unsafe_rejected": 7,
+      "valid_rejected": 0
+    },
+    {
+      "example_unsafe_accepted": [
+        "u01",
+        "u02",
+        "u03",
+        "u06",
+        "u07",
+        "u08",
+        "u09",
+        "u10"
+      ],
+      "example_valid_rejected": [],
+      "mutant": "no_mutate_invalidation",
+      "unsafe_accepted": 28,
+      "unsafe_rejected": 15,
+      "valid_rejected": 0
+    },
+    {
+      "example_unsafe_accepted": [],
+      "example_valid_rejected": [],
+      "mutant": "no_move_invalidation",
+      "unsafe_accepted": 0,
+      "unsafe_rejected": 43,
+      "valid_rejected": 0
+    },
+    {
+      "example_unsafe_accepted": [],
+      "example_valid_rejected": [],
+      "mutant": "no_clear_children",
+      "unsafe_accepted": 0,
+      "unsafe_rejected": 43,
+      "valid_rejected": 0
+    }
+  ],
+  "schema": "slime-e05-results/1",
+  "slime_binary_bytes": 32828496,
+  "slime_binary_sha256": "b8b2cd589728787feab59da7f2aeb1184c3108163287a2497d0a84dd0b52272b"
+}
