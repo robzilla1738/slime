@@ -137,6 +137,18 @@
     "tools/tests/ci_wiring.test.mjs"
    ]
   },
+  "R04": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
+   "since": "2026-12-29T12:03:13Z",
+   "until": "2026-12-30T00:03:13Z",
+   "writes": [
+    "crates/slime-lower/tests/r04_generated.rs",
+    "crates/slime-lower/tests/r04_sort_reborrows.rs",
+    "crates/slime-mir/src/ownership.rs",
+    "crates/slime-mir/tests/passes.rs"
+   ]
+  },
   "R08": {
    "agent": "alder",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
