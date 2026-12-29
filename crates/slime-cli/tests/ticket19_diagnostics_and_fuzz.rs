@@ -56,8 +56,8 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
         d1.join("src/main.slime"),
         "fn main() -> i32 {\n    let b: Vec<u8> = Vec.new()\n    match String.no_such_assoc(b) {\n        Ok(s) => { println(s); 0 }\n        Err(_) => 1\n    }\n}\n",
     )
-    .unwrap();
-    let o1 = Command::new(slime_bin()).current_dir(&d1).args(["check", "."]).output().unwrap();
+    .expect("write test fixture");
+    let o1 = Command::new(slime_bin()).current_dir(&d1).args(["check", "."]).output().expect("run Slime command");
     let e1 = String::from_utf8_lossy(&o1.stderr);
     assert!(!o1.status.success());
     assert!(e1.contains("E0310") && e1.contains("no_such_assoc"), "{e1}");
@@ -70,19 +70,19 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
         d2.join("src/main.slime"),
         "extern \"c\" fn slime_mut_address(mut data: [u8]) -> usize\nfn main() -> i32 {\n    let mut v: Vec<u8> = Vec.new()\n    v.push(1u8)\n    let p = slime_mut_address(mut v)\n    if p != 0usize { 0 } else { 1 }\n}\n",
     )
-    .unwrap();
+    .expect("write test fixture");
     let o2 = Command::new(slime_bin())
         .current_dir(&d2)
         .args(["run", ".", "--backend", "native", "--no-record"])
         .output()
-        .unwrap();
+        .expect("run Slime command");
     assert!(o2.status.success(), "{}", String::from_utf8_lossy(&o2.stderr));
     let _ = fs::remove_dir_all(&d2);
 
     // 3. Orphan leading `+` after `;` on a new line still suggests moving operator to previous line.
     let d3 = pkg("plus");
-    fs::write(d3.join("src/main.slime"), "fn main() -> i32 {\n    let x = 1;\n    + 2\n}\n").unwrap();
-    let o3 = Command::new(slime_bin()).current_dir(&d3).args(["check", "."]).output().unwrap();
+    fs::write(d3.join("src/main.slime"), "fn main() -> i32 {\n    let x = 1;\n    + 2\n}\n").expect("write test fixture");
+    let o3 = Command::new(slime_bin()).current_dir(&d3).args(["check", "."]).output().expect("run Slime command");
     let e3 = String::from_utf8_lossy(&o3.stderr);
     assert!(!o3.status.success());
     assert!(e3.contains("previous line"), "{e3}");
@@ -94,8 +94,8 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
         d4.join("src/main.slime"),
         "fn main() -> i32 {\n    let v: Vec<i32> = Vec.new()\n    length(v).to_i32()\n}\n",
     )
-    .unwrap();
-    let o4 = Command::new(slime_bin()).current_dir(&d4).args(["check", "."]).output().unwrap();
+    .expect("write test fixture");
+    let o4 = Command::new(slime_bin()).current_dir(&d4).args(["check", "."]).output().expect("run Slime command");
     let e4 = String::from_utf8_lossy(&o4.stderr);
     assert!(!o4.status.success());
     assert!(e4.contains(".len()"), "{e4}");
@@ -107,8 +107,8 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
         d5.join("src/main.slime"),
         "struct Pile { top: i32, list: Vec<i32> }\nimpl Pile { fn add(mut self, n: i32) { self.list.push(n) } }\nfn put(mut p: Pile, n: i32) { p.list.push(n) }\nfn next(p: Pile) -> i32 { p.top + 1 }\nfn main() -> i32 {\n    let mut p = Pile { top: 1, list: Vec.new() }\n    put(mut p, p.top + 1)\n    put(mut p, next(p))\n    p.add(p.top)\n    0\n}\n",
     )
-    .unwrap();
-    let o5 = Command::new(slime_bin()).current_dir(&d5).args(["check", "."]).output().unwrap();
+    .expect("write test fixture");
+    let o5 = Command::new(slime_bin()).current_dir(&d5).args(["check", "."]).output().expect("run Slime command");
     let e5 = String::from_utf8_lossy(&o5.stderr);
     assert!(!o5.status.success());
     assert!(e5.contains("let") && !e5.contains(".clone()"), "{e5}");
@@ -117,13 +117,13 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
     // 6. Reserved words used as struct fields give one error each and `slime fix` leaves file intact.
     let d6 = pkg("reserved_fields");
     let src6 = "struct Line { fn: i32, let: i32 }\nfn main() -> i32 { 0 }\n";
-    fs::write(d6.join("src/main.slime"), src6).unwrap();
-    let o6 = Command::new(slime_bin()).current_dir(&d6).args(["check", "."]).output().unwrap();
+    fs::write(d6.join("src/main.slime"), src6).expect("write test fixture");
+    let o6 = Command::new(slime_bin()).current_dir(&d6).args(["check", "."]).output().expect("run Slime command");
     let e6 = String::from_utf8_lossy(&o6.stderr);
     assert!(!o6.status.success());
     assert_eq!(e6.matches("error[").count(), 2, "{e6}");
-    let _ = Command::new(slime_bin()).current_dir(&d6).args(["fix", "."]).output().unwrap();
-    assert_eq!(fs::read_to_string(d6.join("src/main.slime")).unwrap(), src6);
+    let _ = Command::new(slime_bin()).current_dir(&d6).args(["fix", "."]).output().expect("run Slime command");
+    assert_eq!(fs::read_to_string(d6.join("src/main.slime")).expect("read fixture source"), src6);
     let _ = fs::remove_dir_all(&d6);
 
     // 7. `?` conversion hint uses Slime's actual `impl From for Dst` syntax.
@@ -132,8 +132,8 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
         d7.join("src/main.slime"),
         "struct E1 {}\nstruct E2 {}\nfn inner() -> Result<i32, E1> { Err(E1 {}) }\nfn outer() -> Result<i32, E2> { let x = inner()?\n Ok(x) }\nfn main() -> i32 { 0 }\n",
     )
-    .unwrap();
-    let o7 = Command::new(slime_bin()).current_dir(&d7).args(["check", "."]).output().unwrap();
+    .expect("write test fixture");
+    let o7 = Command::new(slime_bin()).current_dir(&d7).args(["check", "."]).output().expect("run Slime command");
     let e7 = String::from_utf8_lossy(&o7.stderr);
     assert!(!o7.status.success());
     assert!(e7.contains("implement `From` for `E2` with `fn from(e: E1) -> E2`"), "{e7}");
@@ -144,18 +144,18 @@ fn diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate() {
 fn glob_shadowing_mod_fn_namespace_and_ambiguous_import_diagnostics() {
     // 1. Local fn wins over glob import.
     let d1 = pkg("glob_local");
-    fs::write(d1.join("src/one.slime"), "pub fn hem(x: i32) -> i32 { x + 2 }\n").unwrap();
+    fs::write(d1.join("src/one.slime"), "pub fn hem(x: i32) -> i32 { x + 2 }\n").expect("write test fixture");
     fs::write(
         d1.join("src/main.slime"),
         "mod one\nuse crate.one.*\nfn hem(x: i32) -> i32 { x + 1 }\nfn main() -> i32 { hem(1) - 2 }\n",
     )
-    .unwrap();
+    .expect("write test fixture");
     for backend in ["vm", "jit", "native"] {
         let out = Command::new(slime_bin())
             .current_dir(&d1)
             .args(["run", ".", "--backend", backend, "--no-record"])
             .output()
-            .unwrap();
+            .expect("run Slime command");
         assert!(out.status.success(), "{backend}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0", "{backend}");
     }
@@ -163,18 +163,18 @@ fn glob_shadowing_mod_fn_namespace_and_ambiguous_import_diagnostics() {
 
     // 2. Module and imported function share a name in separate namespaces.
     let d2 = pkg("mod_fn");
-    fs::write(d2.join("src/bench.slime"), "pub fn bench(x: i32) -> i32 { x + 2 }\n").unwrap();
+    fs::write(d2.join("src/bench.slime"), "pub fn bench(x: i32) -> i32 { x + 2 }\n").expect("write test fixture");
     fs::write(
         d2.join("src/main.slime"),
         "mod bench\nuse crate.bench.{bench}\nfn main() -> i32 { bench(1) - 3 }\n",
     )
-    .unwrap();
+    .expect("write test fixture");
     for backend in ["vm", "jit", "native"] {
         let out = Command::new(slime_bin())
             .current_dir(&d2)
             .args(["run", ".", "--backend", backend, "--no-record"])
             .output()
-            .unwrap();
+            .expect("run Slime command");
         assert!(out.status.success(), "{backend}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0", "{backend}");
     }
@@ -182,14 +182,14 @@ fn glob_shadowing_mod_fn_namespace_and_ambiguous_import_diagnostics() {
 
     // 3. Genuine explicit import collision shows second definition and no bogus "did you mean".
     let d3 = pkg("ambig");
-    fs::write(d3.join("src/a.slime"), "pub fn clash() -> i32 { 1 }\n").unwrap();
-    fs::write(d3.join("src/b.slime"), "pub fn clash() -> i32 { 2 }\n").unwrap();
+    fs::write(d3.join("src/a.slime"), "pub fn clash() -> i32 { 1 }\n").expect("write test fixture");
+    fs::write(d3.join("src/b.slime"), "pub fn clash() -> i32 { 2 }\n").expect("write test fixture");
     fs::write(
         d3.join("src/main.slime"),
         "mod a\nmod b\nuse crate.a.{clash}\nuse crate.b.{clash}\nfn main() -> i32 { clash() }\n",
     )
-    .unwrap();
-    let o3 = Command::new(slime_bin()).current_dir(&d3).args(["check", "."]).output().unwrap();
+    .expect("write test fixture");
+    let o3 = Command::new(slime_bin()).current_dir(&d3).args(["check", "."]).output().expect("run Slime command");
     let e3 = String::from_utf8_lossy(&o3.stderr);
     assert!(!o3.status.success());
     assert!(e3.contains("already defined") || e3.contains("previous definition"), "{e3}");
@@ -204,23 +204,23 @@ fn shader_manifest_keeps_readable_source_name_in_submodule() {
         dir.join("src/ui.slime"),
         "@gpu(fragment)\npub fn ui_f(@location(0) uv: vec2) -> @location(0) vec4 {\n    vec4(uv.x, uv.y, 0.0, 1.0)\n}\n",
     )
-    .unwrap();
+    .expect("write test fixture");
     fs::write(
         dir.join("src/main.slime"),
         "mod ui\nuse crate.ui.{ui_f}\nfn main() -> i32 { 0 }\n",
     )
-    .unwrap();
+    .expect("write test fixture");
     let out = Command::new(slime_bin())
         .current_dir(&dir)
         .args(["build", ".", "--target", "web", "--emit-shaders", "--out", "sh"])
         .output()
-        .unwrap();
+        .expect("run Slime command");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let mut found = false;
-    for entry in fs::read_dir(dir.join("sh")).unwrap() {
-        let p = entry.unwrap().path();
+    for entry in fs::read_dir(dir.join("sh")).expect("list generated files") {
+        let p = entry.expect("read directory entry").path();
         if p.extension().and_then(|e| e.to_str()) == Some("json") {
-            let text = fs::read_to_string(&p).unwrap();
+            let text = fs::read_to_string(&p).expect("read fixture source");
             if text.contains("\"entry_points\"") {
                 assert!(text.contains("\"source_name\":\"ui_f\""), "mangled source_name:\n{text}");
                 found = true;
@@ -242,10 +242,10 @@ fn safe_autofixes_produce_compiling_code() {
     ];
     for (name, src) in cases {
         let dir = pkg(&format!("autofix_{name}"));
-        fs::write(dir.join("src/main.slime"), src).unwrap();
-        let fix = Command::new(slime_bin()).current_dir(&dir).args(["fix", "."]).output().unwrap();
+        fs::write(dir.join("src/main.slime"), src).expect("write test fixture");
+        let fix = Command::new(slime_bin()).current_dir(&dir).args(["fix", "."]).output().expect("run Slime command");
         assert!(fix.status.success(), "{name}: {}\n{}", String::from_utf8_lossy(&fix.stdout), String::from_utf8_lossy(&fix.stderr));
-        let check = Command::new(slime_bin()).current_dir(&dir).args(["check", "."]).output().unwrap();
+        let check = Command::new(slime_bin()).current_dir(&dir).args(["check", "."]).output().expect("run Slime command");
         assert!(check.status.success(), "{name} check after fix failed:\n{}", String::from_utf8_lossy(&check.stderr));
         let _ = fs::remove_dir_all(&dir);
     }

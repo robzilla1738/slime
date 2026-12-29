@@ -63,7 +63,7 @@ fn to_hex(bytes: &[u8]) -> String {
 fn default_deny_and_single_host_grant_parity_across_all_three_backends() {
     let dir = temp_dir("grants_parity");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
-    let port = listener.local_addr().unwrap().port();
+    let port = listener.local_addr().expect("read bound address").port();
     let other_port = if port == 65535 { port - 1 } else { port + 1 };
 
     let hits = Arc::new(AtomicUsize::new(0));
@@ -71,7 +71,7 @@ fn default_deny_and_single_host_grant_parity_across_all_three_backends() {
     let hits_srv = Arc::clone(&hits);
     let stop_srv = Arc::clone(&stop);
     let srv = thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
+        listener.set_nonblocking(true).expect("set nonblocking mode");
         let start = Instant::now();
         while !stop_srv.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(30) {
             match listener.accept() {
@@ -183,7 +183,7 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
     }
     assert_eq!(hits.load(Ordering::Relaxed), 3);
     stop.store(true, Ordering::Relaxed);
-    srv.join().unwrap();
+    srv.join().expect("join test thread");
 
     // 3. Listen-only grant => listen succeeds, connect denied on all 3 backends.
     for backend in ["vm", "jit", "native"] {
@@ -205,13 +205,13 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
 
     // 4. Hostname grant for "localhost" MUST still refuse resolving to 127.0.0.1 / ::1.
     let guard_srv = TcpListener::bind("127.0.0.1:0").expect("bind guard");
-    let gport = guard_srv.local_addr().unwrap().port();
+    let gport = guard_srv.local_addr().expect("read bound address").port();
     let gstop = Arc::new(AtomicBool::new(false));
     let ghits = Arc::new(AtomicUsize::new(0));
     let gstop_t = Arc::clone(&gstop);
     let ghits_t = Arc::clone(&ghits);
     let gthr = thread::spawn(move || {
-        guard_srv.set_nonblocking(true).unwrap();
+        guard_srv.set_nonblocking(true).expect("set nonblocking mode");
         while !gstop_t.load(Ordering::Relaxed) {
             match guard_srv.accept() {
                 Ok((mut st, _)) => {
@@ -264,7 +264,7 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
         );
     }
     gstop.store(true, Ordering::Relaxed);
-    gthr.join().unwrap();
+    gthr.join().expect("join test thread");
     assert_eq!(
         ghits.load(Ordering::Relaxed),
         0,
@@ -360,7 +360,7 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
              Net\ttcpstream_close\tEU\n"
         ),
     )
-    .unwrap();
+    .expect("write test fixture");
     for backend in ["vm", "jit"] {
         let out = Command::new(slime_bin())
             .args(["run"])
@@ -389,7 +389,7 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
              Net\ttcp_connect_host\tE6:4294967297\n"
         ),
     )
-    .unwrap();
+    .expect("write test fixture");
     let out = Command::new(slime_bin())
         .args(["run"])
         .arg(&pkg)
@@ -411,7 +411,7 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
              Net\ttcp_connect_host\tER:3\n"
         ),
     )
-    .unwrap();
+    .expect("write test fixture");
     let out = Command::new(slime_bin())
         .args(["run"])
         .arg(&pkg)
@@ -427,8 +427,8 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
     );
 
     // 4. Real OS --record-io -> offline --io-mode recorded --replay-io roundtrip.
-    let srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = srv_l.local_addr().unwrap().port();
+    let srv_l = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+    let port = srv_l.local_addr().expect("read bound address").port();
     let rec_pkg = write_pkg(
         &dir,
         "rec_live",
@@ -447,8 +447,8 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
         ),
     );
     let srv_thr = thread::spawn(move || {
-        let (mut st, _) = srv_l.accept().unwrap();
-        st.write_all(b"wire").unwrap();
+        let (mut st, _) = srv_l.accept().expect("accept test client");
+        st.write_all(b"wire").expect("send test bytes");
         let _ = st.shutdown(Shutdown::Write);
     });
     let live_trace = dir.join("live.tsv");
@@ -461,7 +461,7 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
         .arg(&live_trace)
         .output()
         .expect("record live");
-    srv_thr.join().unwrap();
+    srv_thr.join().expect("join test thread");
     assert!(rec_out.status.success(), "{rec_out:?}");
     assert_eq!(
         String::from_utf8_lossy(&rec_out.stdout).lines().next().unwrap_or(""),
@@ -530,7 +530,7 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn srv");
-    let mut stdout = child.stdout.take().unwrap();
+    let mut stdout = child.stdout.take().expect("capture child stdout");
     let mut port_bytes = Vec::new();
     let mut ch = [0u8; 1];
     while stdout.read_exact(&mut ch).is_ok() {
@@ -539,7 +539,7 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
         }
         port_bytes.push(ch[0]);
     }
-    let port: u16 = String::from_utf8(port_bytes).unwrap().trim().parse().unwrap();
+    let port: u16 = String::from_utf8(port_bytes).expect("UTF-8 port").trim().parse().expect("numeric port");
     let addr = format!("127.0.0.1:{port}");
 
     let mut attacks = Vec::new();
@@ -579,8 +579,8 @@ pub fn main() -> i32 uses { Net, Clock, Console } {
         let _ = t.join();
     }
     let mut healthy = TcpStream::connect(&addr).expect("connect healthy");
-    healthy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    healthy.write_all(b"ping").unwrap();
+    healthy.set_read_timeout(Some(Duration::from_secs(2))).expect("set read deadline");
+    healthy.write_all(b"ping").expect("send test bytes");
     let mut resp = [0u8; 8];
     let n = healthy.read(&mut resp).expect("read pong");
     assert_eq!(&resp[..n], b"pong");
@@ -601,17 +601,17 @@ fn gen_cert(dir: &Path, name: &str, ca_crt: &Path, ca_key: &Path, san: &str, exp
     let csr = dir.join(format!("{name}.csr"));
     let crt = dir.join(format!("{name}.crt"));
     let ext = dir.join(format!("{name}.ext"));
-    fs::write(&ext, format!("subjectAltName={san}\nbasicConstraints=CA:FALSE\n")).unwrap();
+    fs::write(&ext, format!("subjectAltName={san}\nbasicConstraints=CA:FALSE\n")).expect("write test fixture");
     let ossl = |args: &[&str]| {
         let out = Command::new("openssl").args(args).output().expect("openssl");
         assert!(out.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
-    ossl(&["req", "-newkey", "rsa:2048", "-nodes", "-keyout", key.to_str().unwrap(), "-out", csr.to_str().unwrap(), "-subj", "/CN=localhost"]);
+    ossl(&["req", "-newkey", "rsa:2048", "-nodes", "-keyout", key.to_str().expect("UTF-8 fixture path"), "-out", csr.to_str().expect("UTF-8 fixture path"), "-subj", "/CN=localhost"]);
     if expired {
         let ca_dir = dir.join("ca_db");
-        fs::create_dir_all(&ca_dir).unwrap();
-        fs::write(ca_dir.join("index.txt"), "").unwrap();
-        fs::write(ca_dir.join("serial"), "01\n").unwrap();
+        fs::create_dir_all(&ca_dir).expect("create fixture directory");
+        fs::write(ca_dir.join("index.txt"), "").expect("write test fixture");
+        fs::write(ca_dir.join("serial"), "01\n").expect("write test fixture");
         let cfg = ca_dir.join("openssl.cnf");
         fs::write(
             &cfg,
@@ -626,19 +626,19 @@ fn gen_cert(dir: &Path, name: &str, ca_crt: &Path, ca_key: &Path, san: &str, exp
                 ca_crt.display()
             ),
         )
-        .unwrap();
+        .expect("write test fixture");
         ossl(&[
-            "ca", "-batch", "-config", cfg.to_str().unwrap(),
+            "ca", "-batch", "-config", cfg.to_str().expect("UTF-8 fixture path"),
             "-startdate", "20200101000000Z", "-enddate", "20200102000000Z",
-            "-in", csr.to_str().unwrap(), "-out", crt.to_str().unwrap(),
-            "-extfile", ext.to_str().unwrap(), "-notext",
+            "-in", csr.to_str().expect("UTF-8 fixture path"), "-out", crt.to_str().expect("UTF-8 fixture path"),
+            "-extfile", ext.to_str().expect("UTF-8 fixture path"), "-notext",
         ]);
         return (crt, key);
     }
     let sign_args = vec![
-        "x509", "-req", "-in", csr.to_str().unwrap(),
-        "-CA", ca_crt.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
-        "-CAcreateserial", "-out", crt.to_str().unwrap(), "-extfile", ext.to_str().unwrap(),
+        "x509", "-req", "-in", csr.to_str().expect("UTF-8 fixture path"),
+        "-CA", ca_crt.to_str().expect("UTF-8 fixture path"), "-CAkey", ca_key.to_str().expect("UTF-8 fixture path"),
+        "-CAcreateserial", "-out", crt.to_str().expect("UTF-8 fixture path"), "-extfile", ext.to_str().expect("UTF-8 fixture path"),
         "-days", "1",
     ];
     ossl(&sign_args);
@@ -656,8 +656,8 @@ fn tls_client_rejects_self_signed_wrong_host_and_expired_certs() {
         let out = Command::new("openssl").args(args).output().expect("openssl");
         assert!(out.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
-    ossl(&["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key.to_str().unwrap(), "-out", ca_crt.to_str().unwrap(), "-days", "1", "-subj", "/CN=Test-CA"]);
-    ossl(&["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", self_key.to_str().unwrap(), "-out", self_crt.to_str().unwrap(), "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]);
+    ossl(&["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key.to_str().expect("UTF-8 fixture path"), "-out", ca_crt.to_str().expect("UTF-8 fixture path"), "-days", "1", "-subj", "/CN=Test-CA"]);
+    ossl(&["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", self_key.to_str().expect("UTF-8 fixture path"), "-out", self_crt.to_str().expect("UTF-8 fixture path"), "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]);
     let (good_crt, good_key) = gen_cert(&dir, "good", &ca_crt, &ca_key, "DNS:localhost,IP:127.0.0.1", false);
     let (wrong_crt, wrong_key) = gen_cert(&dir, "wrong", &ca_crt, &ca_key, "DNS:other.example.com", false);
     let (exp_crt, exp_key) = gen_cert(&dir, "expired", &ca_crt, &ca_key, "DNS:localhost,IP:127.0.0.1", true);
@@ -734,7 +734,7 @@ pub fn main() -> i32 uses { Net, Tls, Clock, Process } {
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn tls srv");
-        let mut stdout = srv.stdout.take().unwrap();
+        let mut stdout = srv.stdout.take().expect("capture child stdout");
         let mut port_s = String::new();
         let mut ch = [0u8; 1];
         while stdout.read_exact(&mut ch).is_ok() {
@@ -775,7 +775,7 @@ fn smallest_binary_size_stays_within_limit() {
         .expect("build min");
     assert!(out.status.success(), "{out:?}");
     let bin = dir.join("out").join("min");
-    let size = fs::metadata(&bin).unwrap().len();
+    let size = fs::metadata(&bin).expect("read binary metadata").len();
     #[cfg(target_os = "linux")]
     assert!(size <= 14_568, "smallest Linux ELF binary grew to {size} bytes (> 14568 clang-23 baseline; clang-18 checked <= 14520)");
     #[cfg(target_os = "macos")]

@@ -20,26 +20,26 @@ fn grant_parser_separates_listen_connect_ipv6_and_fails_closed() {
     )
     .expect("valid grant");
 
-    assert!(g.check_listen_std("0.0.0.0:8080".parse().unwrap()).is_ok());
-    assert!(g.check_listen_std("0.0.0.0:8081".parse().unwrap()).is_err());
-    assert!(g.check_listen_std("127.0.0.1:8080".parse().unwrap()).is_err());
-    assert!(g.check_listen_std("[::]:8443".parse().unwrap()).is_ok());
-    assert!(g.check_listen_std("[::1]:8443".parse().unwrap()).is_err());
+    assert!(g.check_listen_std("0.0.0.0:8080".parse().expect("parse test address")).is_ok());
+    assert!(g.check_listen_std("0.0.0.0:8081".parse().expect("parse test address")).is_err());
+    assert!(g.check_listen_std("127.0.0.1:8080".parse().expect("parse test address")).is_err());
+    assert!(g.check_listen_std("[::]:8443".parse().expect("parse test address")).is_ok());
+    assert!(g.check_listen_std("[::1]:8443".parse().expect("parse test address")).is_err());
 
     // listen grants never authorize connect, and vice versa.
-    assert!(g.check_connect_std("0.0.0.0:8080".parse().unwrap()).is_err());
-    assert!(g.check_listen_std("[::1]:9000".parse().unwrap()).is_err());
-    assert!(g.check_connect_std("[::1]:9000".parse().unwrap()).is_ok());
+    assert!(g.check_connect_std("0.0.0.0:8080".parse().expect("parse test address")).is_err());
+    assert!(g.check_listen_std("[::1]:9000".parse().expect("parse test address")).is_err());
+    assert!(g.check_connect_std("[::1]:9000".parse().expect("parse test address")).is_ok());
     assert!(g
-        .check_connect_std("[0:0:0:0:0:0:0:1]:9000".parse().unwrap())
+        .check_connect_std("[0:0:0:0:0:0:0:1]:9000".parse().expect("parse test address"))
         .is_ok());
-    assert!(g.check_connect_std("[::1]:9001".parse().unwrap()).is_err());
+    assert!(g.check_connect_std("[::1]:9001".parse().expect("parse test address")).is_err());
     assert!(g.check_connect_host("api.example.com", 443).is_ok());
     assert!(g.check_connect_host("api.example.com", 80).is_err());
     assert!(g.check_connect_host("other.example.com", 443).is_err());
 
     // Hostname grant never authorizes raw IP connect.
-    assert!(g.check_connect_std("93.184.216.34:443".parse().unwrap()).is_err());
+    assert!(g.check_connect_std("93.184.216.34:443".parse().expect("parse test address")).is_err());
 
     // Fail closed on any malformed entry (even paired with a valid one).
     for bad in [
@@ -76,7 +76,7 @@ fn grant_parser_separates_listen_connect_ipv6_and_fails_closed() {
 
 #[test]
 fn hostname_and_ip_port_parsers_reject_obfuscation() {
-    assert_eq!(normalize_hostname("API.Example.COM.").unwrap(), "api.example.com");
+    assert_eq!(normalize_hostname("API.Example.COM.").expect("normalize hostname"), "api.example.com");
     for bad in [
         "",
         ".",
@@ -147,7 +147,7 @@ fn forbidden_resolved_ip_blocks_all_private_and_embedded_ranges() {
         "ff02::1",
     ];
     for s in blocked {
-        let ip: IpAddr = s.parse().unwrap();
+        let ip: IpAddr = s.parse().expect("parse test address");
         assert!(is_forbidden_resolved_ip(ip), "expected {s} to be forbidden");
     }
 
@@ -166,14 +166,14 @@ fn forbidden_resolved_ip_blocks_all_private_and_embedded_ranges() {
         "64:ff9b::93.184.216.34",
     ];
     for s in allowed {
-        let ip: IpAddr = s.parse().unwrap();
+        let ip: IpAddr = s.parse().expect("parse test address");
         assert!(!is_forbidden_resolved_ip(ip), "expected {s} to be allowed");
     }
 }
 
 #[test]
 fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
-    let grant = NetGrant::parse("connect:api.example.com:443", 16).unwrap();
+    let grant = NetGrant::parse("connect:api.example.com:443", 16).expect("parse valid grant");
     let mut net = OsNet::with_grant(grant);
     let mut clk = OsClock::new();
 
@@ -217,7 +217,7 @@ fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
             calls.set(calls.get() + 1);
             Ok(vec![
                 IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-                IpAddr::V6("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap()),
+                IpAddr::V6("::ffff:127.0.0.1".parse::<Ipv6Addr>().expect("parse mapped IPv6 address")),
             ])
         },
     );
@@ -248,7 +248,7 @@ fn os_net_blocks_ungranted_dns_and_resolves_only_once() {
 
 #[test]
 fn os_net_and_loopback_net_support_ipv6_loopback_round_trip() {
-    let mut mem = LoopbackNet::with_grant(NetGrant::parse("loopback", 16).unwrap());
+    let mut mem = LoopbackNet::with_grant(NetGrant::parse("loopback", 16).expect("parse valid grant"));
     let mut clk = OsClock::new();
     let l = mem.bind_tcp_addr("[::1]:0").expect("mem v6 listen");
     let port = mem.listener_local_addr(l).expect("mem v6 local_addr").port;
@@ -256,24 +256,24 @@ fn os_net_and_loopback_net_support_ipv6_loopback_round_trip() {
         .connect_tcp_host("::1", port, Deadline::NONE, &mut clk)
         .expect("mem v6 connect");
     let (s, _) = mem.accept_tcp(l).expect("mem v6 accept");
-    assert_eq!(mem.write_stream(c, b"v6-ok").unwrap(), 5);
+    assert_eq!(mem.write_stream(c, b"v6-ok").expect("write loopback stream"), 5);
     let mut buf = [0u8; 16];
-    assert_eq!(mem.read_stream(s, &mut buf).unwrap(), 5);
+    assert_eq!(mem.read_stream(s, &mut buf).expect("read loopback stream"), 5);
     assert_eq!(&buf[..5], b"v6-ok");
-    mem.close_stream(c).unwrap();
-    mem.close_stream(s).unwrap();
-    mem.close_listener(l).unwrap();
+    mem.close_stream(c).expect("close stream");
+    mem.close_stream(s).expect("close stream");
+    mem.close_listener(l).expect("close listener");
 
     // Real OS IPv6 loopback listener + client round-trip (matches if IPv6 loopback exists).
     if TcpListener::bind("[::1]:0").is_ok() {
-        let mut os = OsNet::with_grant(NetGrant::parse("loopback", 16).unwrap());
+        let mut os = OsNet::with_grant(NetGrant::parse("loopback", 16).expect("parse valid grant"));
         let l = os.bind_tcp_addr("[::1]:0").expect("os v6 listen");
         let port = os.listener_local_addr(l).expect("os v6 local_addr").port;
         let client_thr = thread::spawn(move || {
             let mut st = TcpStream::connect(format!("[::1]:{port}")).expect("std v6 connect");
-            st.write_all(b"ping6").unwrap();
+            st.write_all(b"ping6").expect("send test bytes");
             let mut rx = [0u8; 8];
-            let n = st.read(&mut rx).unwrap();
+            let n = st.read(&mut rx).expect("read test response");
             assert_eq!(&rx[..n], b"pong6");
         });
         let (s, _) = loop {
@@ -292,17 +292,17 @@ fn os_net_and_loopback_net_support_ipv6_loopback_round_trip() {
             }
         };
         assert_eq!(&rx[..n], b"ping6");
-        os.write_stream(s, b"pong6").unwrap();
-        client_thr.join().unwrap();
-        os.close_stream(s).unwrap();
-        os.close_listener(l).unwrap();
+        os.write_stream(s, b"pong6").expect("write loopback stream");
+        client_thr.join().expect("join test thread");
+        os.close_stream(s).expect("close stream");
+        os.close_listener(l).expect("close listener");
     }
 
     // Memory mode also refuses hostname resolving to private/loopback/IPv4-mapped IPv6.
     let mut mem_dns =
-        LoopbackNet::with_grant(NetGrant::parse("connect:rebind.example:80", 16).unwrap());
+        LoopbackNet::with_grant(NetGrant::parse("connect:rebind.example:80", 16).expect("parse valid grant"));
     mem_dns.add_dns_ip("rebind.example", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
-    mem_dns.add_dns_ip("rebind.example", "::ffff:10.0.0.1".parse().unwrap());
+    mem_dns.add_dns_ip("rebind.example", "::ffff:10.0.0.1".parse().expect("parse test address"));
     let (res, _) = mem_dns.connect_tcp_host_recorded("rebind.example", 80);
     assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
 

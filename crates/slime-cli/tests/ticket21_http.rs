@@ -186,7 +186,7 @@ pub fn main() -> i32 {
 
     // 4. `slime fmt` round-trips `tasks(max: 4)`.
     let fmt_file = dir.join("fmt_tasks.slime");
-    fs::write(&fmt_file, "pub fn f() { tasks(max: 4) { for i in 0..4 { spawn { let _ = i } } } }\n").unwrap();
+    fs::write(&fmt_file, "pub fn f() { tasks(max: 4) { for i in 0..4 { spawn { let _ = i } } } }\n").expect("write test fixture");
     let fmt_out = Command::new(slime_bin()).args(["fmt", "--check"]).arg(&fmt_file).output().expect("fmt");
     let _ = fmt_out; // Check `--write` or stdout formatting preserves `tasks(max: 4)`
     let fmt_print = Command::new(slime_bin()).args(["fmt", "--stdout"]).arg(&fmt_file).output().expect("fmt stdout");
@@ -204,8 +204,8 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
 
     // Local plaintext HTTP server supporting GET, POST echo, chunked, oversized, and slow endpoints.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().expect("read bound address").port();
+    listener.set_nonblocking(true).expect("set nonblocking mode");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
     let srv = thread::spawn(move || {
@@ -244,15 +244,15 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
 
     // Generate valid CA + valid IPv4/IPv6 SAN cert + wrong-host cert + self-signed cert.
     let cert_dir = dir.join("certs");
-    fs::create_dir_all(&cert_dir).unwrap();
+    fs::create_dir_all(&cert_dir).expect("create fixture directory");
     fs::write(
         cert_dir.join("good.cnf"),
         "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:FALSE\n",
-    ).unwrap();
+    ).expect("write test fixture");
     fs::write(
         cert_dir.join("wrong.cnf"),
         "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=wrong.example\n[ext]\nsubjectAltName=DNS:wrong.example\nbasicConstraints=CA:FALSE\n",
-    ).unwrap();
+    ).expect("write test fixture");
     openssl_cmd(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=SlimeT21CA", "-keyout", "ca.key", "-out", "ca.pem"], &cert_dir);
     for name in ["good", "wrong"] {
         openssl_cmd(&["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", &format!("{name}.key"), "-out", &format!("{name}.csr"), "-config", &format!("{name}.cnf")], &cert_dir);
@@ -320,7 +320,7 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
             .spawn()
             .expect("spawn tls");
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).expect("read port");
+        BufReader::new(child.stdout.take().expect("capture child stdout")).read_line(&mut line).expect("read port");
         let p: u16 = line.trim().parse().expect("parse tls port");
         (child, p)
     };
@@ -621,8 +621,8 @@ fn twenty_line_http_server_holds_1000_open_conns_with_slow_client_isolation() {
     let dir = temp_dir("http_1000");
 
     // Pick a free ephemeral port and release it.
-    let tmp_l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = tmp_l.local_addr().unwrap().port();
+    let tmp_l = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+    let port = tmp_l.local_addr().expect("read bound address").port();
     drop(tmp_l);
 
     // Compact ~20-line Slime HTTP/1.1 server powered by `std.http.serve`.
@@ -694,7 +694,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 
     // While all 1,000 slowloris connections sit open, send 50 fast requests (incl. keep-alive!).
     let mut ka = TcpStream::connect(("127.0.0.1", port)).expect("ka connect");
-    ka.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    ka.set_read_timeout(Some(Duration::from_secs(2))).expect("set read deadline");
     let t0 = Instant::now();
     for i in 0..25 {
         let req = format!("GET /ka-{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
@@ -709,7 +709,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 
     for i in 0..25 {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("fast connect");
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).expect("set read deadline");
         let req = format!("GET /fast-{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).expect("fast write");
         let mut resp = String::new();
@@ -726,7 +726,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     // Oversize header -> 431, oversize body -> 413, malformed -> 400.
     let check_status = |payload: &[u8], expected: &str| {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("probe connect");
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).expect("set read deadline");
         let _ = s.write_all(payload);
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
@@ -756,7 +756,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 fn slow_response_reader_does_not_head_of_line_block() {
     let dir = temp_dir("slow_reader_hol");
     let tmp_l = TcpListener::bind("127.0.0.1:0").expect("pick port");
-    let port = tmp_l.local_addr().unwrap().port();
+    let port = tmp_l.local_addr().expect("read bound address").port();
     drop(tmp_l);
 
     let srv_src = format!(
@@ -811,13 +811,13 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 
     // Open a client requesting 4 MiB and stop reading so the kernel socket buffer fills up.
     let mut slow = TcpStream::connect(("127.0.0.1", port)).expect("slow connect");
-    slow.write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    slow.write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").expect("send test bytes");
     thread::sleep(Duration::from_millis(50));
 
     let t0 = Instant::now();
     let mut fast = TcpStream::connect(("127.0.0.1", port)).expect("fast connect");
-    fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    fast.write_all(b"GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    fast.set_read_timeout(Some(Duration::from_secs(2))).expect("set read deadline");
+    fast.write_all(b"GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").expect("send test bytes");
     let mut fresp = String::new();
     fast.read_to_string(&mut fresp).expect("fast read");
     let fast_ms = t0.elapsed().as_millis();
@@ -829,7 +829,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 
     // Ensure the stalled writer is dropped cleanly without injecting 408 mid-response.
     thread::sleep(Duration::from_millis(1300));
-    slow.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    slow.set_read_timeout(Some(Duration::from_millis(500))).expect("set read deadline");
     let mut sbuf = Vec::new();
     let _ = slow.read_to_end(&mut sbuf);
     assert!(
@@ -840,12 +840,12 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 
     // Pipelined keep-alive request arriving behind a short-written 4 MiB response must be served immediately.
     let mut pipe = TcpStream::connect(("127.0.0.1", port)).expect("pipe connect");
-    pipe.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    pipe.set_read_timeout(Some(Duration::from_secs(3))).expect("set read deadline");
     let pt0 = Instant::now();
     pipe.write_all(
         b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\nGET /after HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
     )
-    .unwrap();
+    .expect("send test bytes");
     let mut pbuf = Vec::new();
     pipe.read_to_end(&mut pbuf).expect("pipe read");
     let pipe_ms = pt0.elapsed().as_millis();
