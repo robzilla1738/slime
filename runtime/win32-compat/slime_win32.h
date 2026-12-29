@@ -657,13 +657,11 @@ static inline int slime_fcntl(int fd, int cmd, ...) {
         va_start(ap, cmd);
         int flags = va_arg(ap, int);
         va_end(ap);
-        if (flags & O_NONBLOCK) {
-            u_long one = 1;
-            SOCKET s = (SOCKET)(intptr_t)fd;
-            if (ioctlsocket(s, FIONBIO, &one) != 0 && WSAGetLastError() != WSAENOTSOCK) {
-                slime_wsa_fail();
-                return -1;
-            }
+        u_long mode = (flags & O_NONBLOCK) ? 1 : 0;
+        SOCKET s = (SOCKET)(intptr_t)fd;
+        if (ioctlsocket(s, FIONBIO, &mode) != 0 && WSAGetLastError() != WSAENOTSOCK) {
+            slime_wsa_fail();
+            return -1;
         }
         return 0;
     }

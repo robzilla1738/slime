@@ -652,102 +652,9 @@ fn c_slice_headers_and_narrow_storage_match_the_linked_library() {
         "--release", "--out", tmp.to_str().expect("out"),
     ], None);
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
-    fs::write(tmp.join("host.c"), r##"#include "views.h"
+    fs::write(tmp.join("host.c"), r#"
+#include "views.h"
 #include <assert.h>
-#if defined(_WIN32)
-/* Windows native exports use LLVM's raw register-pair ABI for 16-byte
- * slice/string values and two-register returns, not the MSVC by-reference
- * aggregate ABI. Exercise the linked symbols with that raw ABI while the
- * included header still verifies every C layout and static assertion above. */
-typedef void (*raw_fn)(void);
-extern void raw_total(void) __asm__("total");
-extern void raw_fill(void) __asm__("fill");
-extern void raw_sum(void) __asm__("sum");
-extern void raw_swap(void) __asm__("swap");
-extern void raw_classify(void) __asm__("classify");
-extern void raw_is_greeting(void) __asm__("is_greeting");
-extern void raw_byte_at(void) __asm__("byte_at");
-extern void raw_greeting(void) __asm__("greeting");
-extern void raw_empty(void) __asm__("empty");
-static uint64_t raw_call3(raw_fn fn, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t ret;
-    __asm__ volatile(
-        "movq %[fn], %%rax\n\t"
-        "movq %[a], %%rcx\n\t"
-        "movq %[b], %%rdx\n\t"
-        "movq %[c], %%r8\n\t"
-        "pushq %%rbx\n\t"
-        "movq %%rsp, %%rbx\n\t"
-        "andq $-16, %%rsp\n\t"
-        "subq $32, %%rsp\n\t"
-        "call *%%rax\n\t"
-        "movq %%rbx, %%rsp\n\t"
-        "popq %%rbx\n\t"
-        : "=&a"(ret)
-        : [fn]"r"(fn), [a]"r"(a), [b]"r"(b), [c]"r"(c)
-        : "rcx", "rdx", "r8", "r9", "r10", "r11",
-          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc"
-    );
-    return ret;
-}
-static uint64_t raw_call2(raw_fn fn, uint64_t a, uint64_t b) {
-    return raw_call3(fn, a, b, 0);
-}
-static SlimeStr raw_ret2(raw_fn fn) {
-    uint64_t lo, hi;
-    __asm__ volatile(
-        "movq %[fn], %%rax\n\t"
-        "pushq %%rbx\n\t"
-        "movq %%rsp, %%rbx\n\t"
-        "andq $-16, %%rsp\n\t"
-        "subq $32, %%rsp\n\t"
-        "call *%%rax\n\t"
-        "movq %%rbx, %%rsp\n\t"
-        "popq %%rbx\n\t"
-        : "=&a"(lo), "=&d"(hi)
-        : [fn]"r"(fn)
-        : "rcx", "r8", "r9", "r10", "r11",
-          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc"
-    );
-    SlimeStr out;
-    out.ptr = (const char *)(uintptr_t)lo;
-    out.len = (size_t)hi;
-    return out;
-}
-static uint64_t raw_slice2(raw_fn fn, const void *ptr, size_t len) {
-    return raw_call2(fn, (uint64_t)(uintptr_t)ptr, (uint64_t)len);
-}
-int main(void) {
-    Px pixels[2] = {{1,2,3},{1,2,3}};
-    uint32_t counter = 5;
-    edit(&pixels[0], &counter);
-    assert(counter == 8 && pixels[0].n == 8);
-    pixels[0].n = 3;
-    assert(local_view() == 10);
-    assert(split_bytes() == 23);
-    SlimeStr hello = raw_ret2(raw_greeting);
-    assert(hello.len == 6 && (unsigned char)hello.ptr[2] == 0xa9);
-    assert(raw_slice2(raw_is_greeting, hello.ptr, hello.len) == 1);
-    assert(raw_slice2(raw_classify, hello.ptr, hello.len) == 1);
-    SlimeStr empty = raw_ret2(raw_empty);
-    assert(empty.len == 0 && raw_slice2(raw_classify, empty.ptr, empty.len) == 2);
-    SlimeStr foreign = {"h\xc3\xa9llo",6};
-    assert(raw_slice2(raw_classify, foreign.ptr, foreign.len) == 1);
-    assert(raw_call3(raw_byte_at, (uint64_t)(uintptr_t)foreign.ptr, foreign.len, 1) == 0xc3);
-    const char *other = "hallo!";
-    assert(raw_slice2(raw_classify, other, 6) == 3);
-    assert(raw_call2(raw_total, (uint64_t)(uintptr_t)pixels, 2) == 642);
-    uint32_t words[4] = {0};
-    raw_call3(raw_fill, (uint64_t)(uintptr_t)words, 4, 7);
-    for (int i = 0; i < 4; ++i) assert(words[i] == 7);
-    uint8_t bytes[] = {99,1,2,3,255};
-    assert(raw_call2(raw_sum, (uint64_t)(uintptr_t)(bytes+1), 4) == 261);
-    int16_t values[] = {55,-512,256,33};
-    raw_call2(raw_swap, (uint64_t)(uintptr_t)(values+1), 2);
-    assert(values[0]==55 && values[1]==256 && values[2]==-512 && values[3]==33);
-    return 0;
-}
-#else
 int main(void) {
     Px pixels[2] = {{1,2,3},{1,2,3}};
     uint32_t counter = 5;
@@ -774,8 +681,7 @@ int main(void) {
     assert(values[0]==55 && values[1]==256 && values[2]==-512 && values[3]==33);
     return 0;
 }
-#endif
-"##).expect("write host");
+"#).expect("write host");
     let probe = executable(&tmp, "probe");
     let link = Command::new("clang").current_dir(&tmp)
         .args(["-std=c11","-Wall","-Werror","host.c","libviews.a","-o"])
