@@ -1,0 +1,96 @@
+{"side": "reference", "compiler_bytes": 32885376, "compiler_sha256": "e59e24f9a858ed07865f60d04317231a77fcb8c739a10869bbceb3abf99d471f"}
+{"side": "candidate", "compiler_bytes": 33338672, "compiler_sha256": "eb31ffe24469d77a124a9b8deeb6d27968f16e70814b964958477460dfed90ff"}
+{"target": "compiler", "metric": "binary_bytes", "reference": 32885376, "candidate": 33338672, "cap_percent": 101, "passed": false}
+{"pair": 0, "side": "candidate", "name": "hello", "check_ms": 4.57, "build_ms": 245.63, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 0, "side": "candidate", "name": "dispatch", "check_ms": 14.69, "build_ms": 3013.07, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 0, "side": "candidate", "name": "shop", "check_ms": 22.06, "build_ms": 1012.42, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 0, "side": "candidate", "name": "order", "check_ms": 26.08, "build_ms": 1771.23, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 0, "side": "reference", "name": "hello", "check_ms": 4.22, "build_ms": 241.14, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 0, "side": "reference", "name": "dispatch", "check_ms": 14.36, "build_ms": 975.23, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 0, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 0, "side": "reference", "name": "order", "check_ms": 25.03, "build_ms": 1994.76, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 1, "side": "reference", "name": "hello", "check_ms": 4.48, "build_ms": 242.82, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 1, "side": "reference", "name": "dispatch", "check_ms": 14.58, "build_ms": 963.94, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 1, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 1, "side": "reference", "name": "order", "check_ms": 25.55, "build_ms": 1986.82, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 1, "side": "candidate", "name": "hello", "check_ms": 4.17, "build_ms": 239.76, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 1, "side": "candidate", "name": "dispatch", "check_ms": 14.49, "build_ms": 952.51, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 1, "side": "candidate", "name": "shop", "check_ms": 21.9, "build_ms": 1013.89, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 1, "side": "candidate", "name": "order", "check_ms": 25.51, "build_ms": 1776.71, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 2, "side": "candidate", "name": "hello", "check_ms": 4.25, "build_ms": 244.76, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 2, "side": "candidate", "name": "dispatch", "check_ms": 15.08, "build_ms": 966.51, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 2, "side": "candidate", "name": "shop", "check_ms": 22.17, "build_ms": 1001.96, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 2, "side": "candidate", "name": "order", "check_ms": 25.07, "build_ms": 1776.32, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 2, "side": "reference", "name": "hello", "check_ms": 4.34, "build_ms": 269.89, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 2, "side": "reference", "name": "dispatch", "check_ms": 15.58, "build_ms": 973.58, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 2, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 2, "side": "reference", "name": "order", "check_ms": 25.16, "build_ms": 1988.79, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 3, "side": "candidate", "name": "hello", "check_ms": 4.31, "build_ms": 243.13, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 3, "side": "candidate", "name": "dispatch", "check_ms": 14.75, "build_ms": 971.56, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 3, "side": "candidate", "name": "shop", "check_ms": 22.21, "build_ms": 993.83, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 3, "side": "candidate", "name": "order", "check_ms": 25.91, "build_ms": 1801.6, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 3, "side": "reference", "name": "hello", "check_ms": 4.78, "build_ms": 241.34, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 3, "side": "reference", "name": "dispatch", "check_ms": 14.49, "build_ms": 966.6, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 3, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 3, "side": "reference", "name": "order", "check_ms": 24.5, "build_ms": 1993.35, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 4, "side": "reference", "name": "hello", "check_ms": 4.27, "build_ms": 242.96, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 4, "side": "reference", "name": "dispatch", "check_ms": 14.91, "build_ms": 999.03, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 4, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 4, "side": "reference", "name": "order", "check_ms": 25.37, "build_ms": 1999.31, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 4, "side": "candidate", "name": "hello", "check_ms": 4.19, "build_ms": 245.51, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 4, "side": "candidate", "name": "dispatch", "check_ms": 14.62, "build_ms": 977.93, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 4, "side": "candidate", "name": "shop", "check_ms": 21.62, "build_ms": 1016.9, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 4, "side": "candidate", "name": "order", "check_ms": 25.75, "build_ms": 1800.99, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 5, "side": "reference", "name": "hello", "check_ms": 4.33, "build_ms": 243.85, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 5, "side": "reference", "name": "dispatch", "check_ms": 14.42, "build_ms": 969.46, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 5, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 5, "side": "reference", "name": "order", "check_ms": 24.51, "build_ms": 1997.39, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 5, "side": "candidate", "name": "hello", "check_ms": 4.13, "build_ms": 245.91, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 5, "side": "candidate", "name": "dispatch", "check_ms": 14.86, "build_ms": 977.32, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 5, "side": "candidate", "name": "shop", "check_ms": 21.59, "build_ms": 1001.56, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 5, "side": "candidate", "name": "order", "check_ms": 24.87, "build_ms": 1774.45, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 6, "side": "candidate", "name": "hello", "check_ms": 4.06, "build_ms": 247.97, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 6, "side": "candidate", "name": "dispatch", "check_ms": 14.54, "build_ms": 974.12, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 6, "side": "candidate", "name": "shop", "check_ms": 22.36, "build_ms": 1010.58, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 6, "side": "candidate", "name": "order", "check_ms": 25.29, "build_ms": 1796.33, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 6, "side": "reference", "name": "hello", "check_ms": 4.18, "build_ms": 231.96, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 6, "side": "reference", "name": "dispatch", "check_ms": 14.55, "build_ms": 975.17, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 6, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 6, "side": "reference", "name": "order", "check_ms": 24.7, "build_ms": 1989.27, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 7, "side": "reference", "name": "hello", "check_ms": 4.34, "build_ms": 246.75, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 7, "side": "reference", "name": "dispatch", "check_ms": 14.62, "build_ms": 965.35, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 7, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 7, "side": "reference", "name": "order", "check_ms": 24.89, "build_ms": 2024.91, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 7, "side": "candidate", "name": "hello", "check_ms": 4.3, "build_ms": 247.58, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 7, "side": "candidate", "name": "dispatch", "check_ms": 14.54, "build_ms": 996.53, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 7, "side": "candidate", "name": "shop", "check_ms": 22.3, "build_ms": 1001.8, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 7, "side": "candidate", "name": "order", "check_ms": 25.74, "build_ms": 1791.49, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 8, "side": "reference", "name": "hello", "check_ms": 4.26, "build_ms": 242.28, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 8, "side": "reference", "name": "dispatch", "check_ms": 14.28, "build_ms": 970.75, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 8, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 8, "side": "reference", "name": "order", "check_ms": 24.56, "build_ms": 1987.25, "binary_bytes": 506984, "cache_bytes": 345536}
+{"pair": 8, "side": "candidate", "name": "hello", "check_ms": 4.31, "build_ms": 244.65, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 8, "side": "candidate", "name": "dispatch", "check_ms": 14.89, "build_ms": 973.68, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 8, "side": "candidate", "name": "shop", "check_ms": 22.49, "build_ms": 1023.52, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 8, "side": "candidate", "name": "order", "check_ms": 25.84, "build_ms": 1773.24, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 9, "side": "candidate", "name": "hello", "check_ms": 4.62, "build_ms": 236.83, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 9, "side": "candidate", "name": "dispatch", "check_ms": 14.43, "build_ms": 970.86, "binary_bytes": 356616, "cache_bytes": 53832}
+{"pair": 9, "side": "candidate", "name": "shop", "check_ms": 21.75, "build_ms": 1008.29, "binary_bytes": 390200, "cache_bytes": 89160}
+{"pair": 9, "side": "candidate", "name": "order", "check_ms": 25.73, "build_ms": 1775.03, "binary_bytes": 490728, "cache_bytes": 335680}
+{"pair": 9, "side": "reference", "name": "hello", "check_ms": 4.27, "build_ms": 244.75, "binary_bytes": 33528, "cache_bytes": 0}
+{"pair": 9, "side": "reference", "name": "dispatch", "check_ms": 15.07, "build_ms": 971.59, "binary_bytes": 356488, "cache_bytes": 54544}
+{"pair": 9, "side": "reference", "name": "shop", "error": "slime check ./target/r10/locked-reference/apps/slime_shop/server/main.slime failed (1):\nerror[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression\n    --> ./target/r10/locked-reference/apps/slime_shop/server/main.slime:1024:1\n     |\n1024 | \n     | ^ view derived from temporary row borrow\n     |\n     = help: use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)\n     = help: return an owned value instead of a borrowed view\n     |   .to_owned()\n"}
+{"pair": 9, "side": "reference", "name": "order", "check_ms": 25.17, "build_ms": 2104.07, "binary_bytes": 506984, "cache_bytes": 345536}
+{"target": "hello", "metric": "check_ms", "reference": 4.3, "candidate": 4.275, "cap_percent": 102, "passed": true}
+{"target": "hello", "metric": "build_ms", "reference": 242.89, "candidate": 245.135, "cap_percent": 102, "passed": true}
+{"target": "hello", "metric": "binary_bytes", "reference": 33528, "candidate": 33528, "cap_percent": 101, "passed": true}
+{"target": "hello", "metric": "cache_bytes", "reference": 0, "candidate": 0, "cap_percent": 115, "passed": true}
+{"target": "dispatch", "metric": "check_ms", "reference": 14.565000000000001, "candidate": 14.655, "cap_percent": 102, "passed": true}
+{"target": "dispatch", "metric": "build_ms", "reference": 971.1700000000001, "candidate": 973.9, "cap_percent": 102, "passed": true}
+{"target": "dispatch", "metric": "binary_bytes", "reference": 356488, "candidate": 356616, "cap_percent": 101, "passed": true}
+{"target": "dispatch", "metric": "cache_bytes", "reference": 54544, "candidate": 53832, "cap_percent": 115, "passed": true}
+{"target": "shop", "complete": false}
+{"target": "order", "metric": "check_ms", "reference": 24.96, "candidate": 25.735, "cap_percent": 102, "passed": false}
+{"target": "order", "metric": "build_ms", "reference": 1994.0549999999998, "candidate": 1776.5149999999999, "cap_percent": 102, "passed": true}
+{"target": "order", "metric": "binary_bytes", "reference": 506984, "candidate": 490728, "cap_percent": 101, "passed": true}
+{"target": "order", "metric": "cache_bytes", "reference": 345536, "candidate": 335680, "cap_percent": 115, "passed": true}

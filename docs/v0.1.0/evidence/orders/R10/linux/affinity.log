@@ -1,0 +1,32 @@
+4d1e9853f608cfabd3345ab9121eaaacedc8fcde662dc61b269f47e72001735a  target/release/slime
+deb80b91fda97abdaeb444d204ec356dbf85e9823e8994217da320701566ad78  target/r10/server
+{"pair": 0, "p99_ms": {"false": 0.17854100042313803, "true": 0.15095900016603991}, "ratio": 0.8455144745927858}
+{"pair": 1, "p99_ms": {"true": 0.2520009998079331, "false": 0.1905419999275182}, "ratio": 1.3225483090541392}
+{"pair": 2, "p99_ms": {"false": 0.1833340002121986, "true": 0.15741700008220505}, "ratio": 0.8586350589634433}
+{"pair": 3, "p99_ms": {"true": 0.21558399976129294, "false": 0.21462499989866046}, "ratio": 1.0044682579526396}
+{"pair": 4, "p99_ms": {"false": 0.16091699990283814, "true": 0.1617500001884764}, "ratio": 1.0051765834942314}
+{"pair": 5, "p99_ms": {"true": 0.25183300022035837, "false": 0.2174580004066229}, "ratio": 1.1580765009770069}
+{"pair": 6, "p99_ms": {"false": 0.20908400028929464, "true": 0.19216700002289144}, "ratio": 0.9190899339834883}
+{"pair": 7, "p99_ms": {"true": 0.19333399995957734, "false": 0.2023749998443236}, "ratio": 0.9553255101089511}
+{"pair": 8, "p99_ms": {"false": 0.1820829997996043, "true": 0.14395900007002638}, "ratio": 0.7906229589168886}
+{"pair": 9, "p99_ms": {"true": 0.24212499965869938, "false": 0.13816699993185466}, "ratio": 1.7524083158649884}
+{"pooled_p99": [0.20575099961206433, 0.23220799994305708], "ratio": 1.1285874692267663, "median_ratio": 0.9798968840307953}
+{"run": 0, "cores": 1, "seconds": 5.00773589299979, "completed": 9819, "rps": 1960.7663442726234}
+{"run": 0, "cores": 2, "seconds": 5.004189201999907, "completed": 19234, "rps": 3843.57969365211}
+{"run": 0, "cores": 3, "seconds": 5.002854888000002, "completed": 28971, "rps": 5790.893529510662}
+{"run": 0, "cores": 4, "seconds": 5.001923907999753, "completed": 38827, "rps": 7762.413166242415}
+{"run": 1, "cores": 4, "seconds": 5.002045972999895, "completed": 38834, "rps": 7763.62316732366}
+{"run": 1, "cores": 3, "seconds": 5.003042414000447, "completed": 29309, "rps": 5858.235364541801}
+{"run": 1, "cores": 2, "seconds": 5.004302231000111, "completed": 19557, "rps": 3908.0373441177094}
+{"run": 1, "cores": 1, "seconds": 5.0073609669998405, "completed": 9770, "rps": 1951.127562879433}
+{"run": 2, "cores": 1, "seconds": 5.008090285000435, "completed": 9918, "rps": 1980.3956070251115}
+{"run": 2, "cores": 2, "seconds": 5.0036904770004185, "completed": 19839, "rps": 3964.873545074467}
+{"run": 2, "cores": 3, "seconds": 5.002884714000174, "completed": 29506, "rps": 5897.797308306907}
+{"run": 2, "cores": 4, "seconds": 5.00185599300039, "completed": 39058, "rps": 7808.70142096411}
+{"median_rps": {"1": 1960.7663442726234, "2": 3908.0373441177094, "3": 5858.235364541801, "4": 7763.62316732366}, "speedup": 3.959484101714167}
+Traceback (most recent call last):
+  File "/work/docs/v0.1.0/evidence/orders/R10/load.py", line 120, in <module>
+    require(passed and scaled, f"latency passed={passed} scaling passed={scaled}")
+  File "/work/docs/v0.1.0/evidence/orders/R10/progress.py", line 20, in require
+    raise AssertionError(detail)
+AssertionError: latency passed=False scaling passed=True

@@ -1774,95 +1774,23 @@ fn step_conn(
     ensure_slot_bufs(slot, in_stride, out_stride, mut in_buf, mut out_buf)
     let ibase = slot * in_stride
     let obase = slot * out_stride
-    let now = Clock.now_ns()
-    let mut should_close = false
+    // Drain completed responses and already-buffered requests in order. A
+    // short write returns to Net.wait. Bytes after a complete response must
+    // start the next deadline even if the socket is never readable again.
+    loop {
+        let now = Clock.now_ns()
+        let mut should_close = false
 
-    let mut just_wrote_reply = false
-    // 1. Check writing phase first so replies flush immediately.
-    if phases[slot] == 3u32 {
-        let pos = out_pos[slot]
-        let len = out_len[slot]
-        if pos < len {
-            match st.write(out_buf[(obase + pos)..(obase + len)], 0u64) {
-                Ok(w) => {
-                    if w > 0usize {
-                        out_pos[slot] = pos + w
-                        progress[0] = 1u32
-                    }
-                },
-                Err(e) => {
-                    if e != IoError.WouldBlock { should_close = true }
-                },
-            }
-        }
-        if !should_close && out_pos[slot] >= out_len[slot] {
-            if close_after[slot] != 0u32 || shutting_down || req_count[slot] >= 256u32 || now >= life_deadline[slot] {
-                should_close = true
-            } else {
-                phases[slot] = 1u32
-                out_len[slot] = 0usize
-                out_pos[slot] = 0usize
-                hdr_end[slot] = 0usize
-                body_need[slot] = 0usize
-                req_deadline[slot] = 0u64
-                idle_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
-                just_wrote_reply = true
-            }
-        }
-    }
-
-    // 2. While waiting for writer, check client disconnect (EOF) or deadline expiry.
-    if !should_close && phases[slot] == 2u32 {
-        // Save pipelined bytes in place. When the slot fills, leave the
-        // rest queued on the socket until the writer frees us to parse.
-        // A zero-length read would look like EOF and cancel a live job.
-        let cur = in_len[slot]
-        let avail = in_stride - cur
-        if avail > 0usize {
-            let cap = if avail < 4096usize { avail } else { 4096usize }
-            let start = ibase + cur
-            match st.read(in_buf[start..(start + cap)], 0u64) {
-                Ok(0) => { should_close = true },
-                Ok(n) => {
-                    in_len[slot] = cur + n
-                    progress[0] = 1u32
-                },
-                Err(e) => {
-                    if e != IoError.WouldBlock { should_close = true }
-                },
-            }
-            if should_close && active_job[slot] >= 0i32 {
-                mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
-            }
-        }
-        if !should_close && req_deadline[slot] > 0u64 && now >= req_deadline[slot] {
-            if active_job[slot] >= 0i32 {
-                mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
-                active_job[slot] = -1i32
-            }
-            queue_http_reply(slot, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-            phases[slot] = 3u32
-            progress[0] = 1u32
-        }
-    }
-
-    // 3. Reading phase: accept incoming bytes, enforce deadlines/caps, validate & admit.
-    if !should_close && phases[slot] == 1u32 && (!just_wrote_reply || in_len[slot] > 0usize) {
-        if shutting_down {
-            should_close = true
-        } else if !just_wrote_reply {
-            // Limit each read to the free tail of this connection's input slot.
-            let cur = in_len[slot]
-            let avail = in_stride - cur
-            if avail > 0usize {
-                let cap = if avail < 4096usize { avail } else { 4096usize }
-                let start = ibase + cur
-                match st.read(in_buf[start..(start + cap)], 0u64) {
-                    Ok(n) => {
-                        if n == 0usize {
-                            should_close = true
-                        } else {
-                            in_len[slot] = cur + n
+        let mut just_wrote_reply = false
+        // 1. Check writing phase first so replies flush immediately.
+        if phases[slot] == 3u32 {
+            let pos = out_pos[slot]
+            let len = out_len[slot]
+            if pos < len {
+                match st.write(out_buf[(obase + pos)..(obase + len)], 0u64) {
+                    Ok(w) => {
+                        if w > 0usize {
+                            out_pos[slot] = pos + w
                             progress[0] = 1u32
                         }
                     },
@@ -1871,222 +1799,267 @@ fn step_conn(
                     },
                 }
             }
+            if should_close || out_pos[slot] < out_len[slot] { return should_close }
+            if close_after[slot] != 0u32 || shutting_down || req_count[slot] >= 256u32 || now >= life_deadline[slot] {
+                return true
+            }
+            phases[slot] = 1u32
+            out_len[slot] = 0usize
+            out_pos[slot] = 0usize
+            hdr_end[slot] = 0usize
+            body_need[slot] = 0usize
+            req_deadline[slot] = 0u64
+            idle_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
+            just_wrote_reply = true
         }
-        if !should_close && in_len[slot] == 0usize && (now >= idle_deadline[slot] || now >= life_deadline[slot]) {
-            should_close = true
-        }
-        if !should_close && req_deadline[slot] > 0u64 && now >= req_deadline[slot] {
-            queue_http_reply(slot, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-            phases[slot] = 3u32
-            progress[0] = 1u32
-        }
-        if !should_close && phases[slot] == 1u32 && in_len[slot] > 0usize {
-            if hdr_end[slot] == 0usize {
-                let he = find_header_end(in_buf[ibase..(ibase + in_len[slot])])
-                if he == 0usize {
-                    if in_len[slot] > 4096usize {
-                        queue_http_reply(slot, 431u32, err_body("header_too_large").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                        phases[slot] = 3u32
+
+        // 2. While waiting for writer, check client disconnect (EOF) or deadline expiry.
+        if !should_close && phases[slot] == 2u32 {
+            // Save pipelined bytes in place. When the slot fills, leave the
+            // rest queued on the socket until the writer frees us to parse.
+            // A zero-length read would look like EOF and cancel a live job.
+            let cur = in_len[slot]
+            let avail = in_stride - cur
+            if avail > 0usize {
+                let cap = if avail < 4096usize { avail } else { 4096usize }
+                let start = ibase + cur
+                match st.read(in_buf[start..(start + cap)], 0u64) {
+                    Ok(0) => { should_close = true },
+                    Ok(n) => {
+                        in_len[slot] = cur + n
                         progress[0] = 1u32
-                    } else if req_deadline[slot] == 0u64 {
-                        req_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
-                    }
-                } else if he > 4096usize {
-                    queue_http_reply(slot, 431u32, err_body("header_too_large").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                    phases[slot] = 3u32
-                    progress[0] = 1u32
-                } else {
-                    hdr_end[slot] = he
-                    if req_deadline[slot] == 0u64 {
-                        req_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
-                    }
-                    // Precheck method/path and Content-Length/Content-Type immediately.
-                    let hdr = in_buf[ibase..(ibase + he)]
-                    let is_imp = bytes_starts_with(hdr, "POST /import ")
-                    out_cl[0] = 0usize
-                    out_keep[0] = 1u32
-                    let mut p_err = String.new()
-                    let pc = precheck_headers(hdr, is_imp, mut out_cl, mut out_keep, mut p_err)
-                    if pc != 0u32 {
-                        queue_http_reply(slot, pc, err_body(p_err.as_str()).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                        phases[slot] = 3u32
-                        progress[0] = 1u32
-                    } else {
-                        body_need[slot] = out_cl[0]
-                        close_after[slot] = if out_keep[0] == 1u32 { 0u32 } else { 1u32 }
+                    },
+                    Err(e) => {
+                        if e != IoError.WouldBlock { should_close = true }
+                    },
+                }
+                if should_close && active_job[slot] >= 0i32 {
+                    mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
+                }
+            }
+            if !should_close && req_deadline[slot] > 0u64 && now >= req_deadline[slot] {
+                if active_job[slot] >= 0i32 {
+                    mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
+                    active_job[slot] = -1i32
+                }
+                queue_http_reply(slot, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                phases[slot] = 3u32
+                progress[0] = 1u32
+            }
+        }
+
+        // 3. Reading phase: accept incoming bytes, enforce deadlines/caps, validate & admit.
+        if !should_close && phases[slot] == 1u32 && (!just_wrote_reply || in_len[slot] > 0usize) {
+            if shutting_down {
+                should_close = true
+            } else if !just_wrote_reply {
+                // Limit each read to the free tail of this connection's input slot.
+                let cur = in_len[slot]
+                let avail = in_stride - cur
+                if avail > 0usize {
+                    let cap = if avail < 4096usize { avail } else { 4096usize }
+                    let start = ibase + cur
+                    match st.read(in_buf[start..(start + cap)], 0u64) {
+                        Ok(n) => {
+                            if n == 0usize {
+                                should_close = true
+                            } else {
+                                in_len[slot] = cur + n
+                                progress[0] = 1u32
+                            }
+                        },
+                        Err(e) => {
+                            if e != IoError.WouldBlock { should_close = true }
+                        },
                     }
                 }
             }
-            if !should_close && phases[slot] == 1u32 && hdr_end[slot] > 0usize {
-                let he = hdr_end[slot]
-                let total_need = he + body_need[slot]
-                if in_len[slot] >= total_need {
-                    let hdr_view = in_buf[ibase..(ibase + he)]
-                    let fast_import = he >= 23usize && bytes_starts_with(hdr_view, "POST /import HTTP/1.") && (hdr_view[20] == 49u8 || hdr_view[20] == 48u8) && hdr_view[21] == 13u8 && hdr_view[22] == 10u8
-                    if fast_import {
-                        let keep = !shutting_down && close_after[slot] == 0u32 && (now < life_deadline[slot]) && (req_count[slot] + 1u32 < 256u32)
-                        let mut req_id_s = String.with_capacity(64usize)
-                        let mut canon_s = String.with_capacity(64usize)
-                        let mut hash_s = String.with_capacity(64usize)
-                        let mut err_s = String.new()
-                        let vc = parse_and_validate_import(in_buf[(ibase + he)..(ibase + total_need)], mut req_id_s, mut canon_s, mut hash_s, mut err_s)
-                        in_len[slot] = compact_prefix(mut in_buf, ibase, in_len[slot], total_need)
-                        hdr_end[slot] = 0usize
-                        body_need[slot] = 0usize
-                        close_after[slot] = 0u32
-                        req_count[slot] = req_count[slot] + 1u32
-                        if vc != 0u32 {
-                            queue_http_reply(slot, vc, err_body(err_s.as_str()).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+            if !should_close && in_len[slot] == 0usize && (now >= idle_deadline[slot] || now >= life_deadline[slot]) {
+                should_close = true
+            }
+            if !should_close && req_deadline[slot] > 0u64 && now >= req_deadline[slot] {
+                queue_http_reply(slot, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                phases[slot] = 3u32
+                progress[0] = 1u32
+            }
+            if !should_close && phases[slot] == 1u32 && in_len[slot] > 0usize {
+                if hdr_end[slot] == 0usize {
+                    let he = find_header_end(in_buf[ibase..(ibase + in_len[slot])])
+                    if he == 0usize {
+                        if in_len[slot] > 4096usize {
+                            queue_http_reply(slot, 431u32, err_body("header_too_large").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                             phases[slot] = 3u32
-                        } else {
-                            let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
-                            if jslot < 0i32 {
-                                queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                phases[slot] = 3u32
-                            } else {
-                                let job = WriterJob { kind: 1u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: req_id_s, hash: hash_s, canon_csv: canon_s, close_after: !keep }
-                                pending_jobs.push(job)
-                                active_job[slot] = jslot
-                                phases[slot] = 2u32
-                            }
+                            progress[0] = 1u32
+                        } else if req_deadline[slot] == 0u64 {
+                            req_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
                         }
+                    } else if he > 4096usize {
+                        queue_http_reply(slot, 431u32, err_body("header_too_large").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                        phases[slot] = 3u32
                         progress[0] = 1u32
                     } else {
-                    let raw = in_buf[ibase..(ibase + total_need)]
-                    match Http.parse_request(raw, 64u32, 4096u32, 16384u32) {
-                        Ok(req) => {
-                            let method = req.method()
-                            let path = req.path()
-                            let body_bytes = req.body()
-                            let keep = !shutting_down && req.keep_alive() && (now < life_deadline[slot]) && (req_count[slot] + 1u32 < 256u32)
-                            let _ = req.free()
+                        hdr_end[slot] = he
+                        if req_deadline[slot] == 0u64 {
+                            req_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
+                        }
+                        // Precheck method/path and Content-Length/Content-Type immediately.
+                        let hdr = in_buf[ibase..(ibase + he)]
+                        let is_imp = bytes_starts_with(hdr, "POST /import ")
+                        out_cl[0] = 0usize
+                        out_keep[0] = 1u32
+                        let mut p_err = String.new()
+                        let pc = precheck_headers(hdr, is_imp, mut out_cl, mut out_keep, mut p_err)
+                        if pc != 0u32 {
+                            queue_http_reply(slot, pc, err_body(p_err.as_str()).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                            phases[slot] = 3u32
+                            progress[0] = 1u32
+                        } else {
+                            body_need[slot] = out_cl[0]
+                            close_after[slot] = if out_keep[0] == 1u32 { 0u32 } else { 1u32 }
+                        }
+                    }
+                }
+                if !should_close && phases[slot] == 1u32 && hdr_end[slot] > 0usize {
+                    let he = hdr_end[slot]
+                    let total_need = he + body_need[slot]
+                    if in_len[slot] >= total_need {
+                        let hdr_view = in_buf[ibase..(ibase + he)]
+                        let fast_import = he >= 23usize && bytes_starts_with(hdr_view, "POST /import HTTP/1.") && (hdr_view[20] == 49u8 || hdr_view[20] == 48u8) && hdr_view[21] == 13u8 && hdr_view[22] == 10u8
+                        if fast_import {
+                            let keep = !shutting_down && close_after[slot] == 0u32 && (now < life_deadline[slot]) && (req_count[slot] + 1u32 < 256u32)
+                            let mut req_id_s = String.with_capacity(64usize)
+                            let mut canon_s = String.with_capacity(64usize)
+                            let mut hash_s = String.with_capacity(64usize)
+                            let mut err_s = String.new()
+                            let vc = parse_and_validate_import(in_buf[(ibase + he)..(ibase + total_need)], mut req_id_s, mut canon_s, mut hash_s, mut err_s)
                             in_len[slot] = compact_prefix(mut in_buf, ibase, in_len[slot], total_need)
                             hdr_end[slot] = 0usize
                             body_need[slot] = 0usize
+                            close_after[slot] = 0u32
                             req_count[slot] = req_count[slot] + 1u32
-
-                            if method == "GET" && path == "/health" {
-                                queue_http_reply(slot, 200u32, "{\"ok\":true}", keep, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                            if vc != 0u32 {
+                                queue_http_reply(slot, vc, err_body(err_s.as_str()).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                 phases[slot] = 3u32
-                                progress[0] = 1u32
-                            } else if method == "GET" && bytes_starts_with(path.as_bytes(), "/orders/") {
-                                let pb = path.as_bytes()
-                                let tail = pb[8usize..pb.len()]
-                                let oid_opt = if tail.len() >= 1usize && tail.len() <= 20usize { parse_u64_slice(tail, 0usize, tail.len()) } else { None }
-                                match oid_opt {
-                                    Some(oid) => {
-                                        let mut okey = String.new()
-                                        okey.push_u64_dec(oid)
+                            } else {
+                                let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
+                                if jslot < 0i32 {
+                                    queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                    phases[slot] = 3u32
+                                } else {
+                                    let job = WriterJob { kind: 1u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: req_id_s, hash: hash_s, canon_csv: canon_s, close_after: !keep }
+                                    pending_jobs.push(job)
+                                    active_job[slot] = jslot
+                                    phases[slot] = 2u32
+                                }
+                            }
+                            progress[0] = 1u32
+                        } else {
+                        let raw = in_buf[ibase..(ibase + total_need)]
+                        match Http.parse_request(raw, 64u32, 4096u32, 16384u32) {
+                            Ok(req) => {
+                                let method = req.method()
+                                let path = req.path()
+                                let body_bytes = req.body()
+                                let keep = !shutting_down && req.keep_alive() && (now < life_deadline[slot]) && (req_count[slot] + 1u32 < 256u32)
+                                let _ = req.free()
+                                in_len[slot] = compact_prefix(mut in_buf, ibase, in_len[slot], total_need)
+                                hdr_end[slot] = 0usize
+                                body_need[slot] = 0usize
+                                req_count[slot] = req_count[slot] + 1u32
+
+                                if method == "GET" && path == "/health" {
+                                    queue_http_reply(slot, 200u32, "{\"ok\":true}", keep, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                    phases[slot] = 3u32
+                                    progress[0] = 1u32
+                                } else if method == "GET" && bytes_starts_with(path.as_bytes(), "/orders/") {
+                                    let pb = path.as_bytes()
+                                    let tail = pb[8usize..pb.len()]
+                                    let oid_opt = if tail.len() >= 1usize && tail.len() <= 20usize { parse_u64_slice(tail, 0usize, tail.len()) } else { None }
+                                    match oid_opt {
+                                        Some(oid) => {
+                                            let mut okey = String.new()
+                                            okey.push_u64_dec(oid)
+                                            let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
+                                            if jslot < 0i32 {
+                                                queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                                phases[slot] = 3u32
+                                            } else {
+                                                let job = WriterJob { kind: 2u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: okey, hash: String.new(), canon_csv: String.new(), close_after: !keep }
+                                                pending_jobs.push(job)
+                                                active_job[slot] = jslot
+                                                phases[slot] = 2u32
+                                            }
+                                        },
+                                        None => {
+                                            queue_http_reply(slot, 404u32, err_body("not_found").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                            phases[slot] = 3u32
+                                        },
+                                    }
+                                    progress[0] = 1u32
+                                } else if method == "GET" && bytes_starts_with(path.as_bytes(), "/requests/") {
+                                    let pb = path.as_bytes()
+                                    let tail = pb[10usize..pb.len()]
+                                    if is_valid_req_id_bytes(tail) {
+                                        let rkey = slice_to_ascii_string(tail)
                                         let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
                                         if jslot < 0i32 {
                                             queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                             phases[slot] = 3u32
                                         } else {
-                                            let job = WriterJob { kind: 2u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: okey, hash: String.new(), canon_csv: String.new(), close_after: !keep }
+                                            let job = WriterJob { kind: 3u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: rkey, hash: String.new(), canon_csv: String.new(), close_after: !keep }
                                             pending_jobs.push(job)
                                             active_job[slot] = jslot
                                             phases[slot] = 2u32
                                         }
-                                    },
-                                    None => {
+                                    } else {
                                         queue_http_reply(slot, 404u32, err_body("not_found").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                         phases[slot] = 3u32
-                                    },
-                                }
-                                progress[0] = 1u32
-                            } else if method == "GET" && bytes_starts_with(path.as_bytes(), "/requests/") {
-                                let pb = path.as_bytes()
-                                let tail = pb[10usize..pb.len()]
-                                if is_valid_req_id_bytes(tail) {
-                                    let rkey = slice_to_ascii_string(tail)
-                                    let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
-                                    if jslot < 0i32 {
-                                        queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                    }
+                                    progress[0] = 1u32
+                                } else if method == "POST" && path == "/import" {
+                                    let mut req_id_s = String.with_capacity(64usize)
+                                    let mut canon_s = String.with_capacity(64usize)
+                                    let mut hash_s = String.with_capacity(64usize)
+                                    let mut err_s = String.new()
+                                    let vc = parse_and_validate_import(body_bytes.as_slice(), mut req_id_s, mut canon_s, mut hash_s, mut err_s)
+                                    if vc != 0u32 {
+                                        queue_http_reply(slot, vc, err_body(err_s.as_str()).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                         phases[slot] = 3u32
                                     } else {
-                                        let job = WriterJob { kind: 3u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: rkey, hash: String.new(), canon_csv: String.new(), close_after: !keep }
-                                        pending_jobs.push(job)
-                                        active_job[slot] = jslot
-                                        phases[slot] = 2u32
+                                        let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
+                                        if jslot < 0i32 {
+                                            queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                                            phases[slot] = 3u32
+                                        } else {
+                                            let job = WriterJob { kind: 1u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: req_id_s, hash: hash_s, canon_csv: canon_s, close_after: !keep }
+                                            pending_jobs.push(job)
+                                            active_job[slot] = jslot
+                                            phases[slot] = 2u32
+                                        }
                                     }
+                                    progress[0] = 1u32
                                 } else {
                                     queue_http_reply(slot, 404u32, err_body("not_found").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                     phases[slot] = 3u32
+                                    progress[0] = 1u32
                                 }
-                                progress[0] = 1u32
-                            } else if method == "POST" && path == "/import" {
-                                let mut req_id_s = String.with_capacity(64usize)
-                                let mut canon_s = String.with_capacity(64usize)
-                                let mut hash_s = String.with_capacity(64usize)
-                                let mut err_s = String.new()
-                                let vc = parse_and_validate_import(body_bytes.as_slice(), mut req_id_s, mut canon_s, mut hash_s, mut err_s)
-                                if vc != 0u32 {
-                                    queue_http_reply(slot, vc, err_body(err_s.as_str()).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                    phases[slot] = 3u32
-                                } else {
-                                    let jslot = alloc_job_slot(mut job_busy, capacity, cancel_mask)
-                                    if jslot < 0i32 {
-                                        queue_http_reply(slot, 429u32, err_body("queue_full").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                        phases[slot] = 3u32
-                                    } else {
-                                        let job = WriterJob { kind: 1u32, conn_slot: slot.to_u32(), conn_gen: conn_gen[slot], job_slot: jslot.to_u32(), deadline_ns: req_deadline[slot], key: req_id_s, hash: hash_s, canon_csv: canon_s, close_after: !keep }
-                                        pending_jobs.push(job)
-                                        active_job[slot] = jslot
-                                        phases[slot] = 2u32
-                                    }
-                                }
-                                progress[0] = 1u32
-                            } else {
-                                queue_http_reply(slot, 404u32, err_body("not_found").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                            },
+                            Err(code) => {
+                                let st_code = if code == -3i32 { 431u32 } else if code == -4i32 { 413u32 } else { 400u32 }
+                                let emsg = if code == -3i32 { "header_too_large" } else if code == -4i32 { "body_too_large" } else { "invalid_json" }
+                                queue_http_reply(slot, st_code, err_body(emsg).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
                                 phases[slot] = 3u32
                                 progress[0] = 1u32
-                            }
-                        },
-                        Err(code) => {
-                            let st_code = if code == -3i32 { 431u32 } else if code == -4i32 { 413u32 } else { 400u32 }
-                            let emsg = if code == -3i32 { "header_too_large" } else if code == -4i32 { "body_too_large" } else { "invalid_json" }
-                            queue_http_reply(slot, st_code, err_body(emsg).as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                            phases[slot] = 3u32
-                            progress[0] = 1u32
-                        },
-                    }
+                            },
+                        }
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Immediate write attempt if we just transitioned into phase 3.
-    if !should_close && phases[slot] == 3u32 && out_pos[slot] < out_len[slot] {
-        let pos = out_pos[slot]
-        let len = out_len[slot]
-        match st.write(out_buf[(obase + pos)..(obase + len)], 0u64) {
-            Ok(w) => {
-                if w > 0usize {
-                    out_pos[slot] = pos + w
-                    progress[0] = 1u32
-                }
-            },
-            Err(e) => {
-                if e != IoError.WouldBlock { should_close = true }
-            },
-        }
-        if !should_close && out_pos[slot] >= out_len[slot] {
-            if close_after[slot] != 0u32 || shutting_down || req_count[slot] >= 256u32 || now >= life_deadline[slot] {
-                should_close = true
-            } else {
-                phases[slot] = 1u32
-                out_len[slot] = 0usize
-                out_pos[slot] = 0usize
-                hdr_end[slot] = 0usize
-                body_need[slot] = 0usize
-                req_deadline[slot] = 0u64
-                idle_deadline[slot] = now + timeout_ms.to_u64() * 1000000u64
-            }
-        }
+        if should_close || phases[slot] != 3u32 { return should_close }
     }
-
-    should_close
 }
 
 // Both polling and blocking accept own the same slot lifecycle. Reset every
@@ -2361,17 +2334,18 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                     while di < conn_slots.len() {
                         let ds = conn_slots[di]
                         let dp = phases[ds]
-                        if dp == 1u32 {
-                            let idl = idle_deadline[ds]
-                            if idl > 0u64 && idl < next_dl { next_dl = idl }
-                            let rdl = req_deadline[ds]
-                            if rdl > 0u64 && rdl < next_dl { next_dl = rdl }
-                            let ldl = life_deadline[ds]
-                            if ldl > 0u64 && ldl < next_dl { next_dl = ldl }
-                        } else if dp == 2u32 {
-                            let rdl = req_deadline[ds]
-                            if rdl > 0u64 && rdl < next_dl { next_dl = rdl }
+                        // Once the first byte arrives the absolute request deadline
+                        // replaces the idle deadline. Reads never extend it.
+                        let request_end = req_deadline[ds]
+                        let end = if dp == 1u32 && request_end == 0u64 {
+                            idle_deadline[ds]
+                        } else if dp == 3u32 {
+                            life_deadline[ds]
+                        } else {
+                            request_end
                         }
+                        if end > 0u64 && end < next_dl { next_dl = end }
+                        if dp == 1u32 && life_deadline[ds] < next_dl { next_dl = life_deadline[ds] }
                         di = di + 1usize
                     }
                 }
@@ -2496,34 +2470,40 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                             let _ = stream.close()
                         }
                     },
-                    WaitEvent.TimeUp => {
-                        let now = Clock.now_ns()
-                        let mut ti = conns.len()
-                        while ti > 0usize {
-                            ti = ti - 1usize
-                            let slot = conn_slots[ti]
-                            let ph = phases[slot]
-                            if ph == 1u32 {
-                                let expired = shutting_down || (idle_deadline[slot] > 0u64 && now >= idle_deadline[slot]) || (req_deadline[slot] > 0u64 && now >= req_deadline[slot]) || (life_deadline[slot] > 0u64 && now >= life_deadline[slot])
-                                if expired {
-                                    close_conn_at(ti, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut phases, mut in_len, mut out_len, mut out_pos, mut close_after, mut req_count, mut active_job, mut hdr_end, mut body_need, mut conn_gen, mut live_conns)
-                                }
-                            } else if ph == 2u32 {
-                                if req_deadline[slot] > 0u64 && now >= req_deadline[slot] {
-                                    if active_job[slot] >= 0i32 {
-                                        mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
-                                        active_job[slot] = -1i32
-                                    }
-                                    queue_http_reply(slot, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
-                                    phases[slot] = 3u32
-                                    let close_now = step_conn(mut conns[ti], slot, cfg_cap, cfg_timeout, in_stride, out_stride, mut pending_jobs, cancel_mask, shutting_down, mut phases, mut conn_gen, mut in_buf, mut in_len, mut out_buf, mut out_len, mut out_pos, mut close_after, mut req_count, mut active_job, mut hdr_end, mut body_need, mut req_deadline, mut idle_deadline, mut life_deadline, mut job_busy, mut live_conns, mut progress, mut out_cl, mut out_keep)
-                                    if close_now {
-                                        close_conn_at(ti, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut phases, mut in_len, mut out_len, mut out_pos, mut close_after, mut req_count, mut active_job, mut hdr_end, mut body_need, mut conn_gen, mut live_conns)
-                                    }
-                                }
+                    WaitEvent.TimeUp => {},
+                }
+
+                // Readiness and writer replies can keep winning the wait. Expire
+                // overdue slots after any wake, with a single writer for each
+                // reply. A partial upload has no storage job to cancel.
+                let now = Clock.now_ns()
+                if shutting_down || now >= next_dl {
+                    let mut ti = conns.len()
+                    while ti > 0usize {
+                        ti = ti - 1usize
+                        let slot = conn_slots[ti]
+                        let ph = phases[slot]
+                        let reading = ph == 1u32
+                        let waiting = ph == 2u32
+                        let idle = reading && in_len[slot] == 0usize
+                        let lifetime_over = now >= life_deadline[slot]
+                        let overdue = req_deadline[slot] > 0u64 && now >= req_deadline[slot]
+                        let mut close_now = (reading && shutting_down) || (ph == 3u32 && lifetime_over)
+                        if idle {
+                            close_now = close_now || now >= idle_deadline[slot] || lifetime_over
+                        } else if (reading && (overdue || lifetime_over)) || (waiting && overdue) {
+                            if waiting && active_job[slot] >= 0i32 {
+                                mark_job_cancelled(cancel_mask, active_job[slot].to_u32())
+                                active_job[slot] = -1i32
                             }
+                            queue_http_reply(slot, 504u32, err_body("deadline").as_str(), false, out_stride, mut out_buf, mut out_len, mut out_pos, mut close_after)
+                            phases[slot] = 3u32
+                            close_now = step_conn(mut conns[ti], slot, cfg_cap, cfg_timeout, in_stride, out_stride, mut pending_jobs, cancel_mask, shutting_down, mut phases, mut conn_gen, mut in_buf, mut in_len, mut out_buf, mut out_len, mut out_pos, mut close_after, mut req_count, mut active_job, mut hdr_end, mut body_need, mut req_deadline, mut idle_deadline, mut life_deadline, mut job_busy, mut live_conns, mut progress, mut out_cl, mut out_keep)
                         }
-                    },
+                        if close_now {
+                            close_conn_at(ti, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut phases, mut in_len, mut out_len, mut out_pos, mut close_after, mut req_count, mut active_job, mut hdr_end, mut body_need, mut conn_gen, mut live_conns)
+                        }
+                    }
                 }
 
                 // Flush admitted jobs together in FIFO order so the writer coalesces each batch.

@@ -1,0 +1,44 @@
+8 LLVM units (0 reused)
+Built 1 artifact(s) (release):
+  target/r10/main
+
+Artifact: target/r10/main (elf)
+  Raw size:     788432 B (769.95 KiB)
+  Code size:    634908 B (620.03 KiB)
+
+Sections:
+  .text                    632652 B   80.2%  |################    |
+  .rodata                   57791 B    7.3%  |#                   |
+  .eh_frame                 40872 B    5.2%  |#                   |
+  .rela.dyn                  9072 B    1.2%  |                    |
+  .eh_frame_hdr              6852 B    0.9%  |                    |
+  .data.rel.ro               5920 B    0.8%  |                    |
+  .dynsym                    4272 B    0.5%  |                    |
+  .gcc_except_table          3452 B    0.4%  |                    |
+  .rela.plt                  3072 B    0.4%  |                    |
+  .data                      2544 B    0.3%  |                    |
+  .dynstr                    2449 B    0.3%  |                    |
+  .plt                       2064 B    0.3%  |                    |
+  .got.plt                   1048 B    0.1%  |                    |
+  .dynamic                    544 B    0.1%  |                    |
+  .got                        392 B    0.0%  |                    |
+  .gnu.version                356 B    0.0%  |                    |
+4d1e9853f608cfabd3345ab9121eaaacedc8fcde662dc61b269f47e72001735a  target/release/slime
+c857f54321ef10e64e74c5c36c6debe3e7ecfb7e00af37bdadba406fdd25af8c  target/r10/main
+deb80b91fda97abdaeb444d204ec356dbf85e9823e8994217da320701566ad78  target/r10/server
+deadline from first byte=165.00 ms after 60 ms of idle
+shared channel handoffs=50 workers=1
+partial uploads=281 deadline=150 ms observed min/max=152.21/162.13 ms
+fast control passed
+two slow handlers: fast p99=0.271 ms, all fast=0.012s
+1000 slow clients: fast p99=0.442 ms
+complete import passed
+partial uploads=281 deadline=150 ms observed min/max=152.10/162.51 ms
+Traceback (most recent call last):
+  File "/work/docs/v0.1.0/evidence/orders/R10/progress.py", line 299, in <module>
+    main()
+  File "/work/docs/v0.1.0/evidence/orders/R10/progress.py", line 295, in main
+    require(not failures, failures)
+  File "/work/docs/v0.1.0/evidence/orders/R10/progress.py", line 20, in require
+    raise AssertionError(detail)
+AssertionError: ["serve: OSError(24, 'Too many open files')"]

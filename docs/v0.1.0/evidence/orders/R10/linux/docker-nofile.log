@@ -1,0 +1,13 @@
+8192
+8192
+4d1e9853f608cfabd3345ab9121eaaacedc8fcde662dc61b269f47e72001735a  target/release/slime
+c857f54321ef10e64e74c5c36c6debe3e7ecfb7e00af37bdadba406fdd25af8c  target/r10/main
+deb80b91fda97abdaeb444d204ec356dbf85e9823e8994217da320701566ad78  target/r10/server
+deadline from first byte=164.96 ms after 60 ms of idle
+shared channel handoffs=50 workers=1
+partial uploads=281 deadline=150 ms observed min/max=154.54/162.19 ms
+fast control passed
+two slow handlers: fast p99=0.350 ms, all fast=0.011s
+1000 slow clients: fast p99=0.349 ms
+complete import passed
+partial uploads=281 deadline=150 ms observed min/max=159.36/162.63 ms
