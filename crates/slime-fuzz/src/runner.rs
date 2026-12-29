@@ -6,9 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::extra::{ExtraCheck, ExtraProgram};
@@ -202,24 +203,57 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    // Drain both pipes while the child is alive. Waiting first can turn a
+    // verbose but correct diagnostic into a spurious timeout.
+    let stdout = child.stdout.take().ok_or("missing compiler stdout")?;
+    let stderr = child.stderr.take().ok_or("missing compiler stderr")?;
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)
+                .map(|_| bytes)
+                .map_err(|e| format!("collect failed: {e}"))
+        })
+    };
+    let output = drain(Box::new(stdout));
+    let errors = drain(Box::new(stderr));
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("timed out after {} ms", timeout.as_millis()));
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            Ok(Some(status)) => {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: output.join().map_err(|_| "stdout reader failed")??,
+                    stderr: errors.join().map_err(|_| "stderr reader failed")??,
+                })
             }
-            Err(e) => return Err(format!("wait failed: {e}")),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(3)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match result {
+                    Err(e) => format!("wait failed: {e}"),
+                    _ => format!("timed out after {} ms", timeout.as_millis()),
+                });
+            }
         }
     }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("collect failed: {e}"))
+}
+
+fn fresh_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let path = parent.join(format!(
+            "{name}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("fresh directory failed: {e}")),
+        }
+    }
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -339,7 +373,7 @@ fn check_positive(
                 };
                 match test_result {
                     Err(e) => Err(e),
-                    Ok(()) => check_gpu_shaders(config, source_path),
+                    Ok(()) => check_gpu_shaders(config, source_path).map(|_| ()),
                 }
             }
             Engine::Wasm => check_wasm(config, source_path, expected_probe),
@@ -389,15 +423,11 @@ fn check_positive(
     }
 }
 
-fn check_gpu_shaders(config: &RunnerConfig, source_path: &Path) -> Result<(), String> {
-    let out_dir = config.work_dir.join(format!(
-        "gpu_{}",
-        source_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("p")
-    ));
-    let _ = fs::remove_dir_all(&out_dir);
+pub(crate) fn check_gpu_shaders(
+    config: &RunnerConfig,
+    source_path: &Path,
+) -> Result<Vec<u8>, String> {
+    let out_dir = fresh_dir(&config.work_dir, "gpu")?;
     let mut cmd = compiler_command(config, &[]);
     cmd.args([
         "build",
@@ -430,7 +460,7 @@ fn check_gpu_shaders(config: &RunnerConfig, source_path: &Path) -> Result<(), St
             ));
         }
     }
-    Ok(())
+    fs::read(out_dir.join(format!("{stem}.wgsl"))).map_err(|e| format!("read shader: {e}"))
 }
 
 fn check_wasm(
@@ -438,14 +468,7 @@ fn check_wasm(
     source_path: &Path,
     expected_probe: i64,
 ) -> Result<(), String> {
-    let out_dir = config.work_dir.join(format!(
-        "wasm_{}",
-        source_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("p")
-    ));
-    let _ = fs::remove_dir_all(&out_dir);
+    let out_dir = fresh_dir(&config.work_dir, "wasm")?;
     let mut cmd = compiler_command(config, &[]);
     cmd.args([
         "build",
@@ -850,24 +873,21 @@ pub fn check_extra_program(config: &RunnerConfig, extra: &ExtraProgram) -> Progr
                     "--backend",
                     backend,
                 ]);
-                let mut fs_root = None;
                 if *needs_fs_grant {
-                    let root = config
-                        .work_dir
-                        .join(format!("fs_{slug}_{}", backend.replace('-', "_")));
-                    let _ = fs::remove_dir_all(&root);
-                    if let Err(e) = fs::create_dir_all(&root) {
-                        observations.push(Observation {
-                            engine,
-                            passed: false,
-                            ms: start.elapsed().as_secs_f64() * 1000.0,
-                            detail: format!("fresh fs grant mkdir failed: {e}"),
-                        });
-                        continue;
+                    match fresh_dir(&config.work_dir, &format!("fs_{slug}_{backend}")) {
+                        Ok(root) => {
+                            cmd.arg("--grant-fs").arg(&root).current_dir(root);
+                        }
+                        Err(detail) => {
+                            observations.push(Observation {
+                                engine,
+                                passed: false,
+                                ms: start.elapsed().as_secs_f64() * 1000.0,
+                                detail,
+                            });
+                            continue;
+                        }
                     }
-                    cmd.args(["--grant-fs", root.to_str().unwrap_or("")]);
-                    cmd.current_dir(&root);
-                    fs_root = Some(root);
                 }
                 let result = match run_with_timeout(&mut cmd, config.timeout) {
                     Ok(out) => {
@@ -886,9 +906,6 @@ pub fn check_extra_program(config: &RunnerConfig, extra: &ExtraProgram) -> Progr
                     }
                     Err(e) => Err(e),
                 };
-                if let Some(root) = fs_root {
-                    let _ = fs::remove_dir_all(root);
-                }
                 observations.push(Observation {
                     engine,
                     passed: result.is_ok(),

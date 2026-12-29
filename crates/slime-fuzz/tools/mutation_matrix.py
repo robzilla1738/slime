@@ -168,8 +168,12 @@ fn __slime_fuzz_literal(c: &ConstValue) -> ConstValue {
 
 
 def add_matrix(patcher):
+    start = len(patcher.faults)
     operators(patcher)
     diagnostic_codes(patcher)
     builtin_types(patcher)
     shader_operators(patcher)
     scalar_literals(patcher)
+    for fault in patcher.faults[start:]:
+        route, value, *_ = fault["description"].split()
+        fault["probe"] = value if route == "diagnostic" else route

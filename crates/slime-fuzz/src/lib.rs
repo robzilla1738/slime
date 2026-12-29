@@ -8,6 +8,7 @@ pub mod generate;
 pub mod h04;
 pub mod model;
 pub mod num;
+mod probes;
 pub mod rng;
 pub mod runner;
 pub mod shrink;

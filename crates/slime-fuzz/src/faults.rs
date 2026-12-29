@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use crate::generate::{
     generate_positive, generate_reject, generate_trap, generate_typed_ops_program,
 };
-use crate::model::{Program, ProgramMode};
+use crate::model::{Oracle, Program, ProgramMode};
+use crate::probes;
+use crate::runner::check_gpu_shaders;
 use crate::runner::{check_program, extract_json_string, extract_json_token, Engine, RunnerConfig};
 
 /// One planted fault from the instrumented catalog.
@@ -91,6 +93,14 @@ impl FaultSummary {
 
 /// Parses the catalog JSON emitted by `fault_inject.py` without external deps.
 pub fn load_catalog(path: &Path) -> Result<Vec<FaultSpec>, String> {
+    Ok(routed_catalog(path)?
+        .into_iter()
+        .map(|(fault, _)| fault)
+        .collect())
+}
+
+fn routed_catalog(path: &Path) -> Result<Vec<(FaultSpec, String)>, String> {
+    let mut ids = std::collections::BTreeSet::new();
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut faults = Vec::new();
     let mut rest = text.as_str();
@@ -105,13 +115,20 @@ pub fn load_catalog(path: &Path) -> Result<Vec<FaultSpec>, String> {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
         let description = extract_json_string(chunk, "description").unwrap_or_default();
-        faults.push(FaultSpec {
-            id,
-            pass,
-            file,
-            line,
-            description,
-        });
+        if !ids.insert(id.clone()) {
+            return Err(format!("duplicate fault {id}"));
+        }
+        let probe = extract_json_string(chunk, "probe").unwrap_or_default();
+        faults.push((
+            FaultSpec {
+                id,
+                pass,
+                file,
+                line,
+                description,
+            },
+            probe,
+        ));
         rest = &obj_rest[end + 1..];
     }
     if faults.is_empty() {
@@ -278,21 +295,162 @@ fn evaluate_fault(
     }
 }
 
-/// Runs the planted-fault campaign against a previously built instrumented binary.
+struct Matrix {
+    operators: Program,
+    types: Program,
+    literals: Program,
+    shader: PathBuf,
+    wgsl: Vec<u8>,
+}
+
+fn run_config(cfg: &FaultCampaignConfig, id: &str, engines: Vec<Engine>) -> RunnerConfig {
+    make_config(&cfg.fault_bin, &cfg.work_dir, id, engines, cfg.timeout)
+}
+
+fn baseline(
+    cfg: &FaultCampaignConfig,
+    program: &Program,
+    engines: Vec<Engine>,
+) -> Result<(), String> {
+    let verdict = check_program(&run_config(cfg, "", engines), program);
+    if !verdict.is_pass() {
+        return Err(format!(
+            "unmutated program {} failed: {}",
+            program.id,
+            verdict_detail(&verdict)
+        ));
+    }
+    Ok(())
+}
+
+impl Matrix {
+    fn prepare(cfg: &FaultCampaignConfig) -> Result<Self, String> {
+        let operators = probes::operators(cfg.seed)?;
+        let types = probes::builtin_types(cfg.seed)?;
+        let literals = probes::literals(cfg.seed)?;
+        baseline(cfg, &operators, vec![Engine::Vm])?;
+        baseline(cfg, &types, vec![Engine::Check])?;
+        baseline(
+            cfg,
+            &literals,
+            vec![Engine::Vm, Engine::Jit, Engine::Native],
+        )?;
+        let shader = cfg.work_dir.join("operators.slime");
+        fs::write(&shader, probes::shader(cfg.seed)).map_err(|e| e.to_string())?;
+        let config = run_config(cfg, "", vec![]);
+        let wgsl = check_gpu_shaders(&config, &shader)?;
+        if check_gpu_shaders(&config, &shader)? != wgsl {
+            return Err("non-deterministic WGSL baseline".into());
+        }
+        Ok(Self {
+            operators,
+            types,
+            literals,
+            shader,
+            wgsl,
+        })
+    }
+
+    fn evaluate(
+        &self,
+        cfg: &FaultCampaignConfig,
+        fault: &FaultSpec,
+        probe: &str,
+        corpus: &[Program],
+    ) -> Result<FaultRow, String> {
+        let started = Instant::now();
+        let engine = match fault.pass.as_str() {
+            "llvm" => Engine::Native,
+            "cranelift" => Engine::Jit,
+            "gpu" => Engine::GpuOracle,
+            "diagnostics" | "checker" => Engine::Check,
+            _ => Engine::Vm,
+        };
+        let config = run_config(cfg, &fault.id, vec![engine]);
+        let detail = if probe == "shader" {
+            match check_gpu_shaders(&config, &self.shader) {
+                Ok(wgsl) if wgsl != self.wgsl => "operator changed emitted WGSL".to_owned(),
+                Ok(_) => String::new(),
+                Err(err) => err,
+            }
+        } else {
+            let program=match probe {
+                "operators"=>&self.operators,
+                "builtin"=>&self.types,
+                "literal"=>&self.literals,
+                code if code.starts_with('E')=>corpus.iter().find(|p| matches!(&p.oracle,
+                    Oracle::Reject{diagnostics,..} if diagnostics.iter().any(|d| d.code==code)
+                )).ok_or_else(|| format!("missing refusal probe for {code}"))?,
+                other=>return Err(format!("unknown probe {other}")),
+            };
+            verdict_detail(&check_program(&config, program))
+        };
+        Ok(FaultRow {
+            fault: fault.clone(),
+            caught: !detail.is_empty(),
+            detector: format!("{probe}:{}", engine.as_str()),
+            detail: detail.chars().take(500).collect(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}
+
+/// Run clean controls before trusting any mismatch from a selected mutation.
 pub fn run_fault_campaign(cfg: &FaultCampaignConfig) -> Result<FaultSummary, String> {
-    let faults = load_catalog(&cfg.catalog)?;
+    let faults = routed_catalog(&cfg.catalog)?;
     fs::create_dir_all(&cfg.work_dir).map_err(|e| format!("mkdir: {e}"))?;
     let corpus = build_corpus(cfg.seed)?;
     let backend_probe = generate_typed_ops_program(cfg.seed ^ 0xbeef, 900)?;
     let start = Instant::now();
+    let matrix = Matrix::prepare(cfg)?;
+    baseline(
+        cfg,
+        &backend_probe,
+        vec![Engine::Vm, Engine::Jit, Engine::Native],
+    )?;
+    for program in &corpus {
+        let engines = match program.mode {
+            ProgramMode::Positive => {
+                vec![Engine::Vm, Engine::Jit, Engine::Native, Engine::GpuOracle]
+            }
+            ProgramMode::Reject => vec![Engine::Check],
+            ProgramMode::Trap => vec![Engine::Vm],
+        };
+        baseline(cfg, program, engines)?;
+    }
     let mut rows = Vec::new();
-    for fault in &faults {
-        if let Some(only) = &cfg.only {
-            if &fault.id != only {
-                continue;
+    for (fault, probe) in &faults {
+        if cfg.only.as_ref().is_some_and(|id| id != &fault.id) {
+            continue;
+        }
+        let row = if probe.is_empty() {
+            evaluate_fault(cfg, fault, &corpus, &backend_probe)
+        } else {
+            matrix.evaluate(cfg, fault, probe, &corpus)?
+        };
+        for error in [
+            "spawn failed:",
+            "wait failed:",
+            "collect failed:",
+            "fresh directory failed:",
+            "read shader:",
+            "mkdir ",
+            "write ",
+        ] {
+            if row.detail.contains(error) {
+                return Err(format!(
+                    "infrastructure error for {}: {}",
+                    fault.id, row.detail
+                ));
             }
         }
-        rows.push(evaluate_fault(cfg, fault, &corpus, &backend_probe));
+        if rows.len() % 50 == 0 || !row.caught {
+            eprintln!("{} {} caught={}", fault.id, fault.pass, row.caught);
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        return Err("no matching fault".into());
     }
     let caught = rows.iter().filter(|r| r.caught).count();
     Ok(FaultSummary {
