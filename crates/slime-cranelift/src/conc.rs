@@ -15,12 +15,14 @@ use slime_tasks::{
 };
 use slime_vm::Value;
 
+#[cfg(unix)]
 use crate::net_wait::{WaitHandle, WaitOutcome};
 
 struct WaitNotify {
     mu: Mutex<u64>,
     cv: Condvar,
     net_waiters: Mutex<Vec<TaskId>>,
+    #[cfg(unix)]
     blocking_waiters: Mutex<Vec<WaitHandle>>,
     pool_wake: Option<slime_tasks::sync::WakeFn>,
 }
@@ -32,6 +34,7 @@ impl WaitNotify {
             mu: Mutex::new(0),
             cv: Condvar::new(),
             net_waiters: Mutex::new(Vec::new()),
+            #[cfg(unix)]
             blocking_waiters: Mutex::new(Vec::new()),
             pool_wake: Some(Arc::clone(&pool_wake)),
         });
@@ -63,13 +66,12 @@ impl WaitNotify {
                 pool_wake(task);
             }
         }
-        let blocking = self
-            .blocking_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for wait in blocking {
-            wait.wake();
+        #[cfg(unix)]
+        {
+            let blocking = self.blocking_waiters.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for wait in blocking {
+                wait.wake();
+            }
         }
     }
 
@@ -87,6 +89,7 @@ impl WaitNotify {
             .retain(|&id| id != task);
     }
 
+    #[cfg(unix)]
     fn watch_blocking(&self, wait: WaitHandle) {
         self.blocking_waiters
             .lock()
@@ -94,6 +97,7 @@ impl WaitNotify {
             .push(wait);
     }
 
+    #[cfg(unix)]
     fn unwatch_blocking(&self, id: u64) {
         self.blocking_waiters
             .lock()
@@ -120,11 +124,13 @@ impl Drop for NetWatchGuard {
     }
 }
 
+#[cfg(unix)]
 struct BlockingNetGuard {
     notify: Arc<WaitNotify>,
     handle: WaitHandle,
 }
 
+#[cfg(unix)]
 impl BlockingNetGuard {
     fn new(
         poller: &crate::net_wait::NetPoller,
@@ -142,6 +148,7 @@ impl BlockingNetGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for BlockingNetGuard {
     fn drop(&mut self) {
         self.handle.wake();
@@ -222,6 +229,7 @@ pub(crate) struct JitSyncState {
     next_id: AtomicU64,
     pub(super) release_log: OnceLock<Arc<Mutex<super::collection_trace::ReleaseLog>>>,
     pool: OnceLock<TaskPool>,
+    #[cfg(unix)]
     net_poller: OnceLock<Option<crate::net_wait::NetPoller>>,
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -238,6 +246,7 @@ impl JitSyncState {
             next_id: AtomicU64::new(1),
             release_log: OnceLock::new(),
             pool: OnceLock::new(),
+            #[cfg(unix)]
             net_poller: OnceLock::new(),
             atomic_u64s: Mutex::new(HashMap::new()),
             atomic_bools: Mutex::new(HashMap::new()),
@@ -267,6 +276,7 @@ impl JitSyncState {
         self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some()
     }
 
+    #[cfg(unix)]
     fn net_poller(&self) -> Option<&crate::net_wait::NetPoller> {
         self.net_poller
             .get_or_init(|| {
@@ -325,12 +335,14 @@ impl JitHostState {
         self.scope_failure.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
     }
 
+    #[cfg(unix)]
     fn network_plan(&mut self, method: &str, args: &[Value]) -> Option<Vec<(u64, i32, u8)>> {
         self.caps_slot
             .call_provider(|caps| caps.net_poll_plan(method, args))
             .flatten()
     }
 
+    #[cfg(unix)]
     fn network_wait_plan(
         &mut self,
         listener: u64,
@@ -341,6 +353,7 @@ impl JitHostState {
             .flatten()
     }
 
+    #[cfg(unix)]
     fn park_net(
         &mut self,
         plan: Vec<(u64, i32, u8)>,
@@ -409,13 +422,9 @@ impl JitHostState {
                 }
                 deadline - now
             };
-            let host_deadline = if remaining == u64::MAX {
-                u64::MAX
-            } else {
-                monotonic_now_ns().saturating_add(remaining)
-            };
-            let plan = if cap == "Net" { self.network_plan(method, &args) } else { None };
-            if let Some(plan) = plan {
+            #[cfg(unix)]
+            if let Some(plan) = self.network_plan(method, &args) {
+                let host_deadline = monotonic_now_ns().saturating_add(remaining);
                 if let Some(outcome) = self.park_net(plan, host_deadline) {
                     match outcome {
                         WaitOutcome::Cancelled => {
@@ -976,6 +985,10 @@ pub(super) extern "C" fn rt_net_wait(
                 _ => {}
             }
         }
+        // Other hosts expose no Unix descriptors and use timed provider probes.
+        #[cfg(not(unix))]
+        let plan: Option<()> = None;
+        #[cfg(unix)]
         let plan = if deadline_ns != 0 {
             with_host_mut(ctx, |host| {
                 if host.sync.net_poller().is_none() {
@@ -1051,6 +1064,7 @@ pub(super) extern "C" fn rt_net_wait(
         if deadline_ns == 0 || (plan.is_none() && deadline_ns != u64::MAX && now >= deadline_ns) {
             return if write_raw_u32(out_kind, 3) { 0 } else { TrapCode::Panic as u32 };
         }
+        #[cfg(unix)]
         if let Some(plan) = plan {
             if has_fiber {
                 let parked = with_host_mut(ctx, |host| host.park_net(plan, deadline_ns));

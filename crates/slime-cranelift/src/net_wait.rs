@@ -4,38 +4,16 @@
 //! the real-OS capability provider and wakes parked fibers through the task
 //! pool's wake callback. Opaque providers (memory, recorded, scripted tests)
 //! return no poll plan and keep the existing timer probe path.
-#![allow(unsafe_code)]
-
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use libc::{pollfd as PollFd, POLLIN, POLLOUT};
 use slime_tasks::sync::WakeFn;
 use slime_tasks::{monotonic_now_ns, TaskId};
-
-const POLLIN: i16 = 0x001;
-const POLLOUT: i16 = 0x004;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-extern "C" {
-    #[link_name = "poll"]
-    fn sys_poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
-    #[link_name = "read"]
-    fn sys_read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
-    #[link_name = "write"]
-    fn sys_write(fd: i32, buf: *const std::ffi::c_void, len: usize) -> isize;
-}
 
 /// Result of parking on a host poll set. `Ready` carries the plan tags whose
 /// descriptors poll reported, so callers can probe only those streams instead
@@ -70,40 +48,30 @@ struct PollerState {
 
 struct PollerShared {
     state: Mutex<PollerState>,
-    _wake_rd: UnixStream,
-    _wake_wr: UnixStream,
-    wake_rd_fd: i32,
-    wake_wr_fd: i32,
+    wake_rd: UnixStream,
+    wake_wr: UnixStream,
     wake_fn: WakeFn,
-    closed: AtomicBool,
 }
 
 impl PollerShared {
     fn signal(&self) {
-        let byte = 1u8;
-        // SAFETY: wake_wr_fd is an owned non-blocking UnixStream descriptor.
-        unsafe {
-            let _ = sys_write(
-                self.wake_wr_fd,
-                (&byte as *const u8).cast::<std::ffi::c_void>(),
-                1,
-            );
+        // A full nonblocking socket already contains a wakeup.
+        if let Err(error) = (&self.wake_wr).write_all(&[1]) {
+            debug_assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         }
     }
 
     fn drain(&self) {
         let mut buf = [0u8; 128];
         loop {
-            // SAFETY: wake_rd_fd is an owned non-blocking UnixStream descriptor.
-            let n = unsafe {
-                sys_read(
-                    self.wake_rd_fd,
-                    buf.as_mut_ptr().cast::<std::ffi::c_void>(),
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                break;
+            match (&self.wake_rd).read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    debug_assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
             }
         }
     }
@@ -158,20 +126,15 @@ impl NetPoller {
         let (wake_rd, wake_wr) = UnixStream::pair().ok()?;
         wake_rd.set_nonblocking(true).ok()?;
         wake_wr.set_nonblocking(true).ok()?;
-        let wake_rd_fd = wake_rd.as_raw_fd();
-        let wake_wr_fd = wake_wr.as_raw_fd();
         let shared = Arc::new(PollerShared {
             state: Mutex::new(PollerState {
                 waiters: HashMap::new(),
                 next_id: 0,
                 stop: false,
             }),
-            _wake_rd: wake_rd,
-            _wake_wr: wake_wr,
-            wake_rd_fd,
-            wake_wr_fd,
+            wake_rd,
+            wake_wr,
             wake_fn,
-            closed: AtomicBool::new(false),
         });
         let thread_shared = Arc::clone(&shared);
         let join = std::thread::Builder::new()
@@ -271,7 +234,6 @@ impl NetPoller {
 
 impl Drop for NetPoller {
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::Release);
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.stop = true;
@@ -309,7 +271,7 @@ fn poller_main(shared: &Arc<PollerShared>) {
                 return;
             }
             let mut pfds = Vec::with_capacity(1 + state.waiters.values().map(|w| w.fds.len()).sum::<usize>());
-            pfds.push(PollFd { fd: shared.wake_rd_fd, events: POLLIN, revents: 0 });
+            pfds.push(PollFd { fd: shared.wake_rd.as_raw_fd(), events: POLLIN, revents: 0 });
             let mut owners: Vec<(u64, u64)> = Vec::new();
             let mut deadline = u64::MAX;
             for (&id, reg) in &state.waiters {
@@ -347,10 +309,7 @@ fn poller_main(shared: &Arc<PollerShared>) {
             };
             (pfds, owners, timeout_ms)
         };
-        // SAFETY: pfds is a valid mutable array of C pollfd records for the call.
-        let rc = unsafe { sys_poll(pfds.as_mut_ptr(), pfds.len() as u64, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
+        if let Err(err) = crate::trampoline::poll_descriptors(&mut pfds, timeout_ms) {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -360,7 +319,7 @@ fn poller_main(shared: &Arc<PollerShared>) {
         let mut wakes: Vec<TaskId> = Vec::new();
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.stop || shared.closed.load(Ordering::Acquire) {
+            if state.stop {
                 return;
             }
             if pfds[0].revents & POLLIN != 0 {
