@@ -452,6 +452,19 @@ def compare_equal(actual, expected, what: str):
         )
 
 
+def validate_result_schema(schema, result, what: str):
+    result_schema = None
+    if isinstance(schema, dict):
+        defs = schema.get("$defs")
+        if isinstance(defs, dict):
+            result_schema = defs.get("result")
+    if result_schema is not None:
+        try:
+            validate_schema(result, result_schema, schema)
+        except JoinError as exc:
+            raise JoinError(f"{what}: result fails schema.json #/$defs/result: {exc}") from exc
+
+
 def compare_subset(expected, actual, path: str):
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
@@ -503,7 +516,23 @@ def test_oneway(meta, fixture, a_path, b_path):
 
         result = run_ok(cmd_for(b_path), wire, d, f"{name} side B")
         result_obj = parse_json(result, f"{name} result")
+        validate_result_schema(schema, result_obj, f"{name} join result")
         compare_equal(result_obj, expected, f"{name} join result")
+
+        for case in fixture.get("extra_cases", []):
+            case_name = case["name"]
+            mutated = apply_patch(wire_obj, case["patch"], f"{name} case {case_name}")
+            validate_schema(mutated, schema)
+            case_bytes = run_ok(
+                cmd_for(b_path),
+                canon_bytes(mutated),
+                d,
+                f"{name} case {case_name} side B",
+            )
+            case_obj = parse_json(case_bytes, f"{name} case {case_name} result")
+            validate_result_schema(schema, case_obj, f"{name} case {case_name} result")
+            compare_equal(case_obj, case["expected"], f"{name} case {case_name} result")
+            controls += 1
 
         auto = [
             ("version_bump", [{"path": ["version"], "value": meta["version"] + 1}], "E_CONTRACT_VERSION"),
@@ -553,9 +582,21 @@ def test_oneway(meta, fixture, a_path, b_path):
             )
             controls += 1
         for neg in fixture.get("negative_wire", []):
+            if "fixture" in neg:
+                fixture_path = d / neg["fixture"]
+                raw = fixture_path.read_bytes()
+                if neg["fixture"].endswith(".hex"):
+                    try:
+                        bad_wire = bytes.fromhex(raw.decode("ascii").strip())
+                    except Exception as exc:
+                        raise JoinError(f"{name}: bad hex fixture {neg['fixture']}: {exc}") from exc
+                else:
+                    bad_wire = raw
+            else:
+                bad_wire = mutate_binary(wire, neg["mutation"])
             expect_error(
                 cmd_for(b_path),
-                mutate_binary(wire, neg["mutation"]),
+                bad_wire,
                 d,
                 f"{name} control {neg['name']}",
                 neg["expect_error"],
@@ -658,6 +699,7 @@ def test_handshake(meta, fixture, a_path, b_path):
         cmd_for(a_path, ["--mode", "verify"]), verify_in, d, f"{name} side A verify"
     )
     result_obj = parse_json(result, f"{name} verify result")
+    validate_result_schema(schema, result_obj, f"{name} handshake result")
     compare_equal(result_obj, expected, f"{name} handshake result")
 
     auto = [

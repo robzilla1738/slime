@@ -49,5 +49,114 @@
       "signature": "() -> i32",
       "value": 42
     }
-  }
+  },
+  "extra_cases": [
+    {
+      "name": "nop_statement",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "functions",
+            0,
+            "blocks",
+            0,
+            "statements"
+          ],
+          "value": [
+            {
+              "kind": "assign",
+              "place": {
+                "local": 1,
+                "projections": []
+              },
+              "rvalue": {
+                "kind": "use",
+                "operand": {
+                  "kind": "const",
+                  "value": {
+                    "kind": "i32",
+                    "value": 40
+                  }
+                }
+              },
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            },
+            {
+              "kind": "assign",
+              "place": {
+                "local": 2,
+                "projections": []
+              },
+              "rvalue": {
+                "kind": "use",
+                "operand": {
+                  "kind": "const",
+                  "value": {
+                    "kind": "i32",
+                    "value": 2
+                  }
+                }
+              },
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            },
+            {
+              "kind": "nop",
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            },
+            {
+              "kind": "assign",
+              "place": {
+                "local": 0,
+                "projections": []
+              },
+              "rvalue": {
+                "kind": "binary",
+                "op": "add",
+                "lhs": {
+                  "kind": "copy",
+                  "place": {
+                    "local": 1,
+                    "projections": []
+                  }
+                },
+                "rhs": {
+                  "kind": "copy",
+                  "place": {
+                    "local": 2,
+                    "projections": []
+                  }
+                }
+              },
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "verified": true,
+        "module": "demo",
+        "entry": "answer",
+        "signature": "() -> i32",
+        "value": 42,
+        "instruction_count": 5
+      }
+    }
+  ]
 }

@@ -60,5 +60,162 @@
       "patch": [{"path": ["buffers", 0, "access"], "value": "write"}],
       "expect_error": "E_KERNEL_LOWER"
     }
+  ],
+  "extra_cases": [
+    {
+      "name": "uniform_binding",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "bindings"
+          ],
+          "value": [
+            {
+              "group": 0,
+              "binding": 0,
+              "name": "a",
+              "space": "storage",
+              "access": "read",
+              "ty": {
+                "kind": "array",
+                "elem": "f32"
+              }
+            },
+            {
+              "group": 0,
+              "binding": 1,
+              "name": "b",
+              "space": "storage",
+              "access": "read",
+              "ty": {
+                "kind": "array",
+                "elem": "f32"
+              }
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "name": "out",
+              "space": "storage",
+              "access": "write",
+              "ty": {
+                "kind": "array",
+                "elem": "f32"
+              }
+            },
+            {
+              "group": 0,
+              "binding": 3,
+              "name": "gain",
+              "space": "uniform",
+              "access": "read",
+              "ty": "f32"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "valid": true,
+        "entry": "add_arrays",
+        "stage": "compute",
+        "workgroup_size": [
+          64,
+          1,
+          1
+        ],
+        "bindings": [
+          {
+            "group": 0,
+            "binding": 0,
+            "name": "a",
+            "space": "storage",
+            "access": "read",
+            "elem": "f32"
+          },
+          {
+            "group": 0,
+            "binding": 1,
+            "name": "b",
+            "space": "storage",
+            "access": "read",
+            "elem": "f32"
+          },
+          {
+            "group": 0,
+            "binding": 2,
+            "name": "out",
+            "space": "storage",
+            "access": "write",
+            "elem": "f32"
+          },
+          {
+            "group": 0,
+            "binding": 3,
+            "name": "gain",
+            "space": "uniform",
+            "access": "read",
+            "elem": "f32"
+          }
+        ],
+        "shader": "@group(0) @binding(0) var<storage, read> a: array<f32>;\n@group(0) @binding(1) var<storage, read> b: array<f32>;\n@group(0) @binding(2) var<storage, read_write> out: array<f32>;\n@group(0) @binding(3) var<uniform> gain: f32;\n@compute @workgroup_size(64, 1, 1)\nfn add_arrays(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let idx: u32 = gid.x;\n  let lhs: f32 = a[idx];\n  let rhs: f32 = b[idx];\n  let sum: f32 = (lhs + rhs);\n  out[idx] = sum;\n}"
+      }
+    },
+    {
+      "name": "empty_params_and_body",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "params"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "payload",
+            "body"
+          ],
+          "value": []
+        }
+      ],
+      "expected": {
+        "valid": true,
+        "entry": "add_arrays",
+        "stage": "compute",
+        "workgroup_size": [
+          64,
+          1,
+          1
+        ],
+        "bindings": [
+          {
+            "group": 0,
+            "binding": 0,
+            "name": "a",
+            "space": "storage",
+            "access": "read",
+            "elem": "f32"
+          },
+          {
+            "group": 0,
+            "binding": 1,
+            "name": "b",
+            "space": "storage",
+            "access": "read",
+            "elem": "f32"
+          },
+          {
+            "group": 0,
+            "binding": 2,
+            "name": "out",
+            "space": "storage",
+            "access": "write",
+            "elem": "f32"
+          }
+        ],
+        "shader": "@group(0) @binding(0) var<storage, read> a: array<f32>;\n@group(0) @binding(1) var<storage, read> b: array<f32>;\n@group(0) @binding(2) var<storage, read_write> out: array<f32>;\n@compute @workgroup_size(64, 1, 1)\nfn add_arrays() {\n}"
+      }
+    }
   ]
 }
