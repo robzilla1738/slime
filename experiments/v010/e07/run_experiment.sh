@@ -19,7 +19,7 @@ build="$here/build"
     echo "git_head=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)"
     echo "git_status_porcelain:"
     git -C "$here" status --porcelain 2>/dev/null || true
-    echo "uname=$(uname -a)"
+    echo "platform=$(uname -srm)"
     echo "cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
     echo "ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
     echo "source_sha256:"

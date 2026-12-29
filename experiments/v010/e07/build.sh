@@ -25,4 +25,4 @@ cflags=(-std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math)
 "$cc" "${cflags[@]}" -fno-vectorize -fno-slp-vectorize -c "$here/scalar.c" -o "$out/scalar_novec.o"
 "$cc" "$out/main.o" "$out/scalar_novec.o" "$out/packed.o" -o "$out/e07_bench_novec" -lm
 
-echo "built $out/e07_bench, e07_bench_mutant, e07_stats, e07_bench_novec with $($cc --version | head -1)"
+echo "built e07_bench, e07_bench_mutant, e07_stats, e07_bench_novec with $($cc --version | head -1)"
