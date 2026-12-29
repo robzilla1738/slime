@@ -483,7 +483,7 @@ fn format_mir_value_for_main(mir: &MirModule, ty: &MirType, val: &Value, depth: 
     }
 }
 
-const NATIVE_BINARY_STDIO: &str = "#if defined(_WIN32)\n#include <io.h>\n#include <fcntl.h>\nstatic void __slime_binary_stdio(void) {\n  (void)_setmode(_fileno(stdout), _O_BINARY);\n  (void)_setmode(_fileno(stderr), _O_BINARY);\n}\n#else\nstatic void __slime_binary_stdio(void) {}\n#endif\n";
+const NATIVE_BINARY_STDIO: &str = "#if defined(_WIN32)\n#include <io.h>\n#include <fcntl.h>\nstatic void __slime_binary_stdio(void) {\n  (void)_setmode(_fileno(stdin), _O_BINARY);\n  (void)_setmode(_fileno(stdout), _O_BINARY);\n  (void)_setmode(_fileno(stderr), _O_BINARY);\n}\n#else\nstatic void __slime_binary_stdio(void) {}\n#endif\n";
 
 fn build_result_main_harness(split_result: bool) -> String {
     let helpers = slime_llvm::result_main::c_format_helpers_extern(split_result);
