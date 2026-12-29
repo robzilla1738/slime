@@ -3229,3 +3229,27 @@ fn reborrow_of_a_swapped_slice_field_keeps_its_backing_array_live() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].code, "E_ALIAS_CONFLICT");
 }
+
+#[test]
+fn sparse_live_words_survive_overlapping_unions_and_removals() {
+    let mut a = LocalBitSet::with_len(8193);
+    let mut b = a.clone();
+    for bit in [0, 63, 64, 4095, 4096, 8192] {
+        assert!(a.insert(bit));
+        assert!(!a.insert(bit));
+    }
+    b.insert(3);
+    b.insert(64);
+    b.insert(8192);
+    a.remove(0);
+    a.remove(4096);
+    assert!(b.union_from(&a));
+    assert!(!b.union_from(&a));
+    for bit in 0..8193 {
+        assert_eq!(b.contains(bit), matches!(bit, 3 | 63 | 64 | 4095 | 8192));
+    }
+    b.clear();
+    assert!(!b.union_from(&LocalBitSet::with_len(8193)));
+    assert!(b.union_from(&a));
+    assert!(a == b);
+}
