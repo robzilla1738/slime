@@ -3667,251 +3667,15 @@ impl<'a> MirLowerCtx<'a> {
                 Operand::Const(self.lower_literal(lit, expr.id, expr.span, false))
             }
             HirExprKind::Path { res, .. } => self.lower_path_expr(bc, expr, res, span),
-            HirExprKind::EnumShorthand { name, args } => {
-                let Some(chk_ty) = self.check.expr_types.get(&expr.id).cloned() else {
-                    return Operand::Const(ConstValue::Unit);
-                };
-                let (eid, vidx) = match chk_ty {
-                    Ty::Int(IntTy::U16) if args.is_none() => {
-                        return match slime_check::ty::input_key_code(name) {
-                            Some(code) => Operand::Const(ConstValue::U32(u32::from(code))),
-                            None => self.unsupported_value(span, "unknown input key"),
-                        };
-                    }
-                    Ty::Named(enum_did, args) => {
-                        let Some(eid) = self.enum_instance(enum_did, &args) else {
-                            return self.unsupported_value(span, "missing concrete enum type");
-                        };
-                        let vidx = self.hir.enums[&enum_did]
-                            .variants
-                            .iter()
-                            .position(|v| v.name == *name)
-                            .unwrap_or(0) as u32;
-                        (eid, vidx)
-                    }
-                    Ty::Option(inner) => {
-                        let inner_ty = self.lower_checked_ty(&inner);
-                        let eid = self.ensure_option_enum(inner_ty);
-                        let vidx = if name == "Some" { 1u32 } else { 0u32 };
-                        (eid, vidx)
-                    }
-                    Ty::Result(ok, err) => {
-                        let ok_ty = self.lower_checked_ty(&ok);
-                        let err_ty = self.lower_checked_ty(&err);
-                        let eid = self.ensure_result_enum(ok_ty, err_ty);
-                        let vidx = if name == "Err" { 1u32 } else { 0u32 };
-                        (eid, vidx)
-                    }
-                    _ => return Operand::Const(ConstValue::Unit),
-                };
-                let operands: Vec<Operand> = args
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|a| self.lower_expr(bc, &a.value))
-                    .collect();
-                let tmp = bc.new_temp(Type::Enum(eid), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Aggregate {
-                        kind: AggregateKind::Enum {
-                            enum_id: eid,
-                            variant: vidx,
-                        },
-                        operands,
-                    },
-                    span,
-                });
-                self.read_place_op(&bc.func, Place::local(tmp))
-            }
+            HirExprKind::EnumShorthand { name, args } => self.lower_shorthand(bc, expr, name, args.as_deref(), span),
             HirExprKind::Range { start: Some(lo), end: Some(hi), inclusive } => {
                 self.range_literal(bc, lo, hi, *inclusive, span)
             }
-            HirExprKind::Tuple(elems) => {
-                if elems.is_empty() {
-                    return Operand::Const(ConstValue::Unit);
-                }
-                let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
-                let tys: Vec<Type> = ops.iter().map(|o| self.operand_ty(&bc.func, o)).collect();
-                let tmp = bc.new_temp(Type::Tuple(tys), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Aggregate {
-                        kind: AggregateKind::Tuple,
-                        operands: ops,
-                    },
-                    span,
-                });
-                self.read_place_op(&bc.func, Place::local(tmp))
-            }
-            HirExprKind::Array(elems) => {
-                if self.check.is_coerced_vec_literal(expr.id) {
-                    let elem_chk = match self.check.expr_types.get(&expr.id).cloned() {
-                        Some(Ty::VecList(inner)) => slime_check::ty::subst_ty(&inner, &self.type_args),
-                        _ => return Operand::Const(ConstValue::Unit),
-                    };
-                    let ety = self.lower_checked_ty(&elem_chk);
-                    let (etid, tid) = self.buffer_for_elem(ety);
-                    let cap = Operand::Const(ConstValue::U32(elems.len().max(1) as u32));
-                    let tmp = bc.new_temp(Type::Table(etid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::TableNew { table_id: tid, capacity: cap },
-                        span,
-                    });
-                    for e in elems {
-                        let v = self.lower_expr(bc, e);
-                        t10::mark_moved_expr(bc, e);
-                        let _ = bc.value(
-                            Type::Handle(tid),
-                            Rvalue::TableInsert { table: Place::local(tmp), value: v },
-                            span,
-                        );
-                    }
-                    return Operand::Move(Place::local(tmp));
-                }
-                let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
-                let ety = if let Some(first) = ops.first() {
-                    self.operand_ty(&bc.func, first)
-                } else if let Some(Ty::Array(inner, _) | Ty::Slice(inner)) =
-                    self.check.expr_types.get(&expr.id).cloned()
-                {
-                    self.lower_checked_ty(&inner)
-                } else {
-                    Type::I32
-                };
-                let arr_ty = Type::Array(Box::new(ety.clone()), ops.len() as u32);
-                let tmp = bc.new_temp(arr_ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Aggregate {
-                        kind: AggregateKind::Array(ety),
-                        operands: ops,
-                    },
-                    span,
-                });
-                self.read_place_op(&bc.func, Place::local(tmp))
-            }
-            HirExprKind::ArrayRepeat { value, const_len, .. } => {
-                let v = self.lower_expr(bc, value);
-                let ety = self.operand_ty(&bc.func, &v);
-                let len = const_len
-                    .or_else(|| {
-                        if let Some((idx, _)) = self.hir.array_const_params.get(&expr.id) {
-                            return match self.type_args.get(*idx as usize) {
-                                Some(Ty::ConstVal(k)) => Some(*k),
-                                _ => None,
-                            };
-                        }
-                        let cexpr = self.hir.array_const_exprs.get(&expr.id)?;
-                        match cexpr.eval(&|idx| match self.type_args.get(idx as usize) {
-                            Some(Ty::ConstVal(k)) => Some(*k),
-                            _ => None,
-                        }) {
-                            Ok(Some(k)) => Some(k),
-                            Ok(None) => None,
-                            Err(reason) => {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!("invalid array length `{}`: {reason}", cexpr.display()))
-                                        .with_code("E0320"),
-                                );
-                                None
-                            }
-                        }
-                    })
-                    .unwrap_or(0);
-                let ops = vec![v; len];
-                let tmp = bc.new_temp(Type::Array(Box::new(ety.clone()), len as u32), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Aggregate {
-                        kind: AggregateKind::Array(ety),
-                        operands: ops,
-                    },
-                    span,
-                });
-                self.read_place_op(&bc.func, Place::local(tmp))
-            }
-            HirExprKind::StructLit { res, fields, rest, .. } => match res {
-                Resolution::Def(did) => {
-                    let sid = if let Some(&sid) = self.struct_map.get(did) {
-                        sid
-                    } else if let Some(Ty::Named(id, args)) = self.check.expr_types.get(&expr.id) {
-                        let Type::Struct(sid) = self.specialize_struct(*id, args) else {
-                            return Operand::Const(ConstValue::Unit);
-                        };
-                        sid
-                    } else {
-                        return self.unsupported_value(span, "missing concrete struct type");
-                    };
-                    let declared = self.hir.structs[did].fields.clone();
-                    let ops = self.named_operands(bc, &declared, fields, Some(sid), rest.as_deref());
-                    if bc.terminated { return Operand::Const(ConstValue::Unit); }
-                    let tmp = bc.new_temp(Type::Struct(sid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Struct(sid),
-                            operands: ops,
-                        },
-                        span,
-                    });
-                    self.read_place_op(&bc.func, Place::local(tmp))
-                }
-                Resolution::Variant(enum_did, vidx) => {
-                    let Some(eid) = self.enum_for_expr(expr.id) else {
-                        return self.unsupported_value(span, "missing concrete enum type");
-                    };
-                    let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
-                        HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None, rest.as_deref()),
-                        _ => Vec::new(),
-                    };
-                    if bc.terminated { return Operand::Const(ConstValue::Unit); }
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: *vidx as u32,
-                            },
-                            operands: ops,
-                        },
-                        span,
-                    });
-                    self.read_place_op(&bc.func, Place::local(tmp))
-                }
-                _ => self.unsupported_value(span, "unsupported record constructor"),
-            },
-            HirExprKind::Unary { op, expr: inner } => {
-                if *op == UnaryOp::Neg {
-                    if let Some(v) = self.lower_op_trait_call(bc, expr.id, inner, &[], "neg", span) {
-                        return v;
-                    }
-                }
-                if let (UnaryOp::Neg, HirExprKind::Literal(lit @ Literal::Int { .. })) = (op, &inner.kind) {
-                    return Operand::Const(self.lower_literal(lit, inner.id, expr.span, true));
-                }
-                let operand = self.lower_expr(bc, inner);
-                let ty = self.operand_ty(&bc.func, &operand);
-                let uop = match op {
-                    UnaryOp::Neg if ty.is_float() => UnOp::FNeg,
-                    UnaryOp::Neg if ty.is_vec() => UnOp::VecNeg,
-                    UnaryOp::Neg => UnOp::CheckedNeg,
-                    UnaryOp::Not => UnOp::Not,
-                    UnaryOp::BitNot => UnOp::BitNot,
-                };
-                let source = self.check.expr_types.get(&inner.id);
-                if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source, &ty) {
-                    return vectors::unary(bc, *elem.clone(), *n, uop, operand, span);
-                }
-                let result = scalar_unary(bc, ty, uop, operand, span);
-                match uop {
-                    UnOp::CheckedNeg => check_source_width(bc, source, result, span),
-                    UnOp::BitNot => wrap_to_source_width(bc, source, result, span),
-                    _ => result,
-                }
-            }
+            HirExprKind::Tuple(elems) => self.lower_tuple_expr(bc, elems, span),
+            HirExprKind::Array(elems) => self.lower_array_expr(bc, expr, elems, span),
+            HirExprKind::ArrayRepeat { value, const_len, .. } => self.lower_array_repeat(bc, expr, value, *const_len, span),
+            HirExprKind::StructLit { res, fields, rest, .. } => self.lower_struct_expr(bc, expr, res, fields, rest.as_deref(), span),
+            HirExprKind::Unary { op, expr: inner } => self.lower_unary_expr(bc, expr, op, inner, span),
             HirExprKind::Binary { op, lhs, rhs } => self.lower_binary_expr(bc, expr, op, lhs, rhs, span),
             HirExprKind::Try(inner) => self.lower_try_expr(bc, expr, inner, span),
             HirExprKind::Field { base, field, .. } => self.lower_field_expr(bc, expr, base, field, span),
@@ -3947,76 +3711,14 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Match { scrutinee, arms } => {
                 self.lower_match(bc, scrutinee, arms, expr.id, None, span)
             }
-            HirExprKind::While { cond, body } => {
-                let head_bb = bc.func.add_block();
-                let body_bb = bc.func.add_block();
-                let exit_bb = bc.func.add_block();
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(head_bb));
-                bc.cur_block = head_bb;
-                let c_op = self.lower_expr(bc, cond);
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                    cond: c_op,
-                    then_block: body_bb,
-                    else_block: exit_bb,
-                    span,
-                });
-                bc.loop_stack.push(LoopFrame::new(exit_bb, head_bb, None));
-                bc.cur_block = body_bb;
-                bc.terminated = false;
-                let _ = self.lower_block(bc, body);
-                if !bc.terminated {
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(head_bb));
-                }
-                bc.loop_stack.pop();
-                bc.cur_block = exit_bb;
-                bc.terminated = false;
-                Operand::Const(ConstValue::Unit)
-            }
-            HirExprKind::Loop(body) => {
-                let body_bb = bc.func.add_block();
-                let exit_bb = bc.func.add_block();
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(body_bb));
-                let ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Unit);
-                let result_ty = self.lower_checked_ty(&ty);
-                let result = (result_ty != Type::Unit).then(|| bc.new_temp(result_ty, span));
-                bc.loop_stack.push(LoopFrame { exit: exit_bb, resume: body_bb, writeback: None, result });
-                bc.cur_block = body_bb;
-                bc.terminated = false;
-                let _ = self.lower_block(bc, body);
-                if !bc.terminated {
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(body_bb));
-                }
-                bc.loop_stack.pop();
-                bc.cur_block = exit_bb;
-                bc.terminated = matches!(ty, Ty::Never);
-                result.map(|local| self.read_place_op(&bc.func, Place::local(local)))
-                    .unwrap_or(Operand::Const(ConstValue::Unit))
-            }
+            HirExprKind::While { cond, body } => self.lower_while_expr(bc, cond, body, span),
+            HirExprKind::Loop(body) => self.lower_loop_expr(bc, expr, body, span),
             HirExprKind::For {
                 binders,
                 iter,
                 body,
             } => self.lower_for(bc, binders, iter, body, span),
-            HirExprKind::Break(value) => {
-                if let Some(frame) = bc.loop_stack.last().cloned() {
-                    if let Some(expr) = value {
-                        let operand = self.lower_expr(bc, expr);
-                        if bc.terminated { return Operand::Const(ConstValue::Unit); }
-                        if let Some(result) = frame.result {
-                            bc.emit(Statement::Assign {
-                                place: Place::local(result), rvalue: Rvalue::Use(operand), span,
-                            });
-                        }
-                    }
-                    let exit_bb = frame.exit;
-                    if let Some(ref w) = frame.writeback {
-                        self.emit_loop_writeback(bc, w, span);
-                    }
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(exit_bb));
-                    bc.terminated = true;
-                }
-                Operand::Const(ConstValue::Unit)
-            }
+            HirExprKind::Break(value) => self.lower_break_expr(bc, value.as_deref(), span),
             HirExprKind::Continue => {
                 if let Some(frame) = bc.loop_stack.last() {
                     let cont_bb = frame.resume;
@@ -4025,42 +3727,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Operand::Const(ConstValue::Unit)
             }
-            HirExprKind::Return(val) => {
-                let ret_ty = bc.func.ret_ty.clone();
-                let v = val
-                    .as_ref()
-                    .map(|e| {
-                        let op = if ret_ty == Type::Unit {
-                            let _ = self.lower_expr(bc, e);
-                            Operand::Const(ConstValue::Unit)
-                        } else {
-                            self.lower_expr_coerced(bc, e, &ret_ty, span)
-                        };
-                        t10::mark_moved_expr(bc, e);
-                        op
-                    })
-                    .unwrap_or(Operand::Const(if bc.task_worker {
-                        ConstValue::I32(0)
-                    } else {
-                        ConstValue::Unit
-                    }));
-                let wbs: Vec<LoopWriteback> = bc
-                    .loop_stack
-                    .iter()
-                    .rev()
-                    .filter_map(|frame| frame.writeback.clone())
-                    .collect();
-                for w in &wbs {
-                    self.emit_loop_writeback(bc, w, span);
-                }
-                self.emit_all_owned_drops(bc, span);
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
-                    value: v,
-                    span,
-                });
-                bc.terminated = true;
-                Operand::Const(ConstValue::Unit)
-            }
+            HirExprKind::Return(val) => self.lower_return_expr(bc, val.as_deref(), span),
             HirExprKind::Assert { cond, message } => {
                 if let Some(HirExprKind::Literal(Literal::String(text) | Literal::RawString { value: text, .. })) =
                     message.as_ref().map(|m| &m.kind)
@@ -4100,6 +3767,421 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Provide { providers, body } => self.lower_provide(bc, providers, body),
             _ => self.unsupported_value(span, "unsupported expression"),
         }
+    }
+
+    fn lower_shorthand(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        name: &str,
+        args: Option<&[HirCallArg]>,
+        span: MirSpan,
+    ) -> Operand {
+        let Some(chk_ty) = self.check.expr_types.get(&expr.id).cloned() else {
+            return Operand::Const(ConstValue::Unit);
+        };
+        let (eid, vidx) = match chk_ty {
+            Ty::Int(IntTy::U16) if args.is_none() => {
+                return match slime_check::ty::input_key_code(name) {
+                    Some(code) => Operand::Const(ConstValue::U32(u32::from(code))),
+                    None => self.unsupported_value(span, "unknown input key"),
+                };
+            }
+            Ty::Named(enum_did, args) => {
+                let Some(eid) = self.enum_instance(enum_did, &args) else {
+                    return self.unsupported_value(span, "missing concrete enum type");
+                };
+                let vidx = self.hir.enums[&enum_did]
+                    .variants
+                    .iter()
+                    .position(|v| v.name == name)
+                    .unwrap_or(0) as u32;
+                (eid, vidx)
+            }
+            Ty::Option(inner) => {
+                let inner_ty = self.lower_checked_ty(&inner);
+                let eid = self.ensure_option_enum(inner_ty);
+                let vidx = if name == "Some" { 1u32 } else { 0u32 };
+                (eid, vidx)
+            }
+            Ty::Result(ok, err) => {
+                let ok_ty = self.lower_checked_ty(&ok);
+                let err_ty = self.lower_checked_ty(&err);
+                let eid = self.ensure_result_enum(ok_ty, err_ty);
+                let vidx = if name == "Err" { 1u32 } else { 0u32 };
+                (eid, vidx)
+            }
+            _ => return Operand::Const(ConstValue::Unit),
+        };
+        let operands: Vec<Operand> = args
+            .unwrap_or(&[])
+            .iter()
+            .map(|a| self.lower_expr(bc, &a.value))
+            .collect();
+        let tmp = bc.new_temp(Type::Enum(eid), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum {
+                    enum_id: eid,
+                    variant: vidx,
+                },
+                operands,
+            },
+            span,
+        });
+        self.read_place_op(&bc.func, Place::local(tmp))
+    }
+
+    fn lower_tuple_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        elems: &[HirExpr],
+        span: MirSpan,
+    ) -> Operand {
+        if elems.is_empty() {
+            return Operand::Const(ConstValue::Unit);
+        }
+        let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
+        let tys: Vec<Type> = ops.iter().map(|o| self.operand_ty(&bc.func, o)).collect();
+        let tmp = bc.new_temp(Type::Tuple(tys), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Tuple,
+                operands: ops,
+            },
+            span,
+        });
+        self.read_place_op(&bc.func, Place::local(tmp))
+    }
+
+    fn lower_array_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        elems: &[HirExpr],
+        span: MirSpan,
+    ) -> Operand {
+        if self.check.is_coerced_vec_literal(expr.id) {
+            let elem_chk = match self.check.expr_types.get(&expr.id).cloned() {
+                Some(Ty::VecList(inner)) => slime_check::ty::subst_ty(&inner, &self.type_args),
+                _ => return Operand::Const(ConstValue::Unit),
+            };
+            let ety = self.lower_checked_ty(&elem_chk);
+            let (etid, tid) = self.buffer_for_elem(ety);
+            let cap = Operand::Const(ConstValue::U32(elems.len().max(1) as u32));
+            let tmp = bc.new_temp(Type::Table(etid), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::TableNew { table_id: tid, capacity: cap },
+                span,
+            });
+            for e in elems {
+                let v = self.lower_expr(bc, e);
+                t10::mark_moved_expr(bc, e);
+                let _ = bc.value(
+                    Type::Handle(tid),
+                    Rvalue::TableInsert { table: Place::local(tmp), value: v },
+                    span,
+                );
+            }
+            return Operand::Move(Place::local(tmp));
+        }
+        let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
+        let ety = if let Some(first) = ops.first() {
+            self.operand_ty(&bc.func, first)
+        } else if let Some(Ty::Array(inner, _) | Ty::Slice(inner)) =
+            self.check.expr_types.get(&expr.id).cloned()
+        {
+            self.lower_checked_ty(&inner)
+        } else {
+            Type::I32
+        };
+        let arr_ty = Type::Array(Box::new(ety.clone()), ops.len() as u32);
+        let tmp = bc.new_temp(arr_ty, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Array(ety),
+                operands: ops,
+            },
+            span,
+        });
+        self.read_place_op(&bc.func, Place::local(tmp))
+    }
+
+    fn lower_array_repeat(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        value: &HirExpr,
+        const_len: Option<usize>,
+        span: MirSpan,
+    ) -> Operand {
+        let v = self.lower_expr(bc, value);
+        let ety = self.operand_ty(&bc.func, &v);
+        let len = const_len
+            .or_else(|| {
+                if let Some((idx, _)) = self.hir.array_const_params.get(&expr.id) {
+                    return match self.type_args.get(*idx as usize) {
+                        Some(Ty::ConstVal(k)) => Some(*k),
+                        _ => None,
+                    };
+                }
+                let cexpr = self.hir.array_const_exprs.get(&expr.id)?;
+                match cexpr.eval(&|idx| match self.type_args.get(idx as usize) {
+                    Some(Ty::ConstVal(k)) => Some(*k),
+                    _ => None,
+                }) {
+                    Ok(Some(k)) => Some(k),
+                    Ok(None) => None,
+                    Err(reason) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("invalid array length `{}`: {reason}", cexpr.display()))
+                                .with_code("E0320"),
+                        );
+                        None
+                    }
+                }
+            })
+            .unwrap_or(0);
+        let ops = vec![v; len];
+        let tmp = bc.new_temp(Type::Array(Box::new(ety.clone()), len as u32), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Array(ety),
+                operands: ops,
+            },
+            span,
+        });
+        self.read_place_op(&bc.func, Place::local(tmp))
+    }
+
+    fn lower_struct_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        res: &Resolution,
+        fields: &[(String, HirExpr, SrcSpan)],
+        rest: Option<&HirExpr>,
+        span: MirSpan,
+    ) -> Operand {
+        match res {
+            Resolution::Def(did) => {
+                let sid = if let Some(&sid) = self.struct_map.get(did) {
+                    sid
+                } else if let Some(Ty::Named(id, args)) = self.check.expr_types.get(&expr.id) {
+                    let Type::Struct(sid) = self.specialize_struct(*id, args) else {
+                        return Operand::Const(ConstValue::Unit);
+                    };
+                    sid
+                } else {
+                    return self.unsupported_value(span, "missing concrete struct type");
+                };
+                let declared = self.hir.structs[did].fields.clone();
+                let ops = self.named_operands(bc, &declared, fields, Some(sid), rest);
+                if bc.terminated { return Operand::Const(ConstValue::Unit); }
+                let tmp = bc.new_temp(Type::Struct(sid), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Struct(sid),
+                        operands: ops,
+                    },
+                    span,
+                });
+                self.read_place_op(&bc.func, Place::local(tmp))
+            }
+            Resolution::Variant(enum_did, vidx) => {
+                let Some(eid) = self.enum_for_expr(expr.id) else {
+                    return self.unsupported_value(span, "missing concrete enum type");
+                };
+                let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
+                    HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None, rest),
+                    _ => Vec::new(),
+                };
+                if bc.terminated { return Operand::Const(ConstValue::Unit); }
+                let tmp = bc.new_temp(Type::Enum(eid), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum {
+                            enum_id: eid,
+                            variant: *vidx as u32,
+                        },
+                        operands: ops,
+                    },
+                    span,
+                });
+                self.read_place_op(&bc.func, Place::local(tmp))
+            }
+            _ => self.unsupported_value(span, "unsupported record constructor"),
+        }
+    }
+
+    fn lower_unary_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        op: &UnaryOp,
+        inner: &HirExpr,
+        span: MirSpan,
+    ) -> Operand {
+        if *op == UnaryOp::Neg {
+            if let Some(v) = self.lower_op_trait_call(bc, expr.id, inner, &[], "neg", span) {
+                return v;
+            }
+        }
+        if let (UnaryOp::Neg, HirExprKind::Literal(lit @ Literal::Int { .. })) = (op, &inner.kind) {
+            return Operand::Const(self.lower_literal(lit, inner.id, expr.span, true));
+        }
+        let operand = self.lower_expr(bc, inner);
+        let ty = self.operand_ty(&bc.func, &operand);
+        let uop = match op {
+            UnaryOp::Neg if ty.is_float() => UnOp::FNeg,
+            UnaryOp::Neg if ty.is_vec() => UnOp::VecNeg,
+            UnaryOp::Neg => UnOp::CheckedNeg,
+            UnaryOp::Not => UnOp::Not,
+            UnaryOp::BitNot => UnOp::BitNot,
+        };
+        let source = self.check.expr_types.get(&inner.id);
+        if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source, &ty) {
+            return vectors::unary(bc, *elem.clone(), *n, uop, operand, span);
+        }
+        let result = scalar_unary(bc, ty, uop, operand, span);
+        match uop {
+            UnOp::CheckedNeg => check_source_width(bc, source, result, span),
+            UnOp::BitNot => wrap_to_source_width(bc, source, result, span),
+            _ => result,
+        }
+    }
+
+    fn lower_while_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        cond: &HirExpr,
+        body: &HirBlock,
+        span: MirSpan,
+    ) -> Operand {
+        let head_bb = bc.func.add_block();
+        let body_bb = bc.func.add_block();
+        let exit_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(head_bb));
+        bc.cur_block = head_bb;
+        let c_op = self.lower_expr(bc, cond);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+            cond: c_op,
+            then_block: body_bb,
+            else_block: exit_bb,
+            span,
+        });
+        bc.loop_stack.push(LoopFrame::new(exit_bb, head_bb, None));
+        bc.cur_block = body_bb;
+        bc.terminated = false;
+        let _ = self.lower_block(bc, body);
+        if !bc.terminated {
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(head_bb));
+        }
+        bc.loop_stack.pop();
+        bc.cur_block = exit_bb;
+        bc.terminated = false;
+        Operand::Const(ConstValue::Unit)
+    }
+
+    fn lower_loop_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        body: &HirBlock,
+        span: MirSpan,
+    ) -> Operand {
+        let body_bb = bc.func.add_block();
+        let exit_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(body_bb));
+        let ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Unit);
+        let result_ty = self.lower_checked_ty(&ty);
+        let result = (result_ty != Type::Unit).then(|| bc.new_temp(result_ty, span));
+        bc.loop_stack.push(LoopFrame { exit: exit_bb, resume: body_bb, writeback: None, result });
+        bc.cur_block = body_bb;
+        bc.terminated = false;
+        let _ = self.lower_block(bc, body);
+        if !bc.terminated {
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(body_bb));
+        }
+        bc.loop_stack.pop();
+        bc.cur_block = exit_bb;
+        bc.terminated = matches!(ty, Ty::Never);
+        result.map(|local| self.read_place_op(&bc.func, Place::local(local)))
+            .unwrap_or(Operand::Const(ConstValue::Unit))
+    }
+
+    fn lower_break_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Option<&HirExpr>,
+        span: MirSpan,
+    ) -> Operand {
+        if let Some(frame) = bc.loop_stack.last().cloned() {
+            if let Some(expr) = value {
+                let operand = self.lower_expr(bc, expr);
+                if bc.terminated { return Operand::Const(ConstValue::Unit); }
+                if let Some(result) = frame.result {
+                    bc.emit(Statement::Assign {
+                        place: Place::local(result), rvalue: Rvalue::Use(operand), span,
+                    });
+                }
+            }
+            let exit_bb = frame.exit;
+            if let Some(ref w) = frame.writeback {
+                self.emit_loop_writeback(bc, w, span);
+            }
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(exit_bb));
+            bc.terminated = true;
+        }
+        Operand::Const(ConstValue::Unit)
+    }
+
+    fn lower_return_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        val: Option<&HirExpr>,
+        span: MirSpan,
+    ) -> Operand {
+        let ret_ty = bc.func.ret_ty.clone();
+        let v = val
+            .map(|e| {
+                let op = if ret_ty == Type::Unit {
+                    let _ = self.lower_expr(bc, e);
+                    Operand::Const(ConstValue::Unit)
+                } else {
+                    self.lower_expr_coerced(bc, e, &ret_ty, span)
+                };
+                t10::mark_moved_expr(bc, e);
+                op
+            })
+            .unwrap_or(Operand::Const(if bc.task_worker {
+                ConstValue::I32(0)
+            } else {
+                ConstValue::Unit
+            }));
+        let wbs: Vec<LoopWriteback> = bc
+            .loop_stack
+            .iter()
+            .rev()
+            .filter_map(|frame| frame.writeback.clone())
+            .collect();
+        for w in &wbs {
+            self.emit_loop_writeback(bc, w, span);
+        }
+        self.emit_all_owned_drops(bc, span);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
+            value: v,
+            span,
+        });
+        bc.terminated = true;
+        Operand::Const(ConstValue::Unit)
     }
 
     fn lower_path_expr(
