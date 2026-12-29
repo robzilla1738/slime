@@ -244,12 +244,10 @@ impl<'a> Resolver<'a> {
             return;
         }
         let file_id = self.sources.add_file(display_path, source);
-        // Embedded `std/` modules use Edition 0.4 string literals (e.g. JSON `"{"`/`"}"`).
-        let mod_edition = if mod_key.starts_with("std.") {
-            Edition::V04
-        } else {
-            self.edition
-        };
+        let mod_edition = mod_key
+            .strip_prefix("std.")
+            .and_then(slime_stdlib::get_module)
+            .map_or(self.edition, |module| module.edition);
         let parsed = parse_with_edition(file_id, source, mod_edition);
         self.diagnostics.extend(parsed.diagnostics.into_vec());
 

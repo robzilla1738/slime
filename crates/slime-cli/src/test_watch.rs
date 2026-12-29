@@ -1288,6 +1288,7 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
             let mut inputs = Inputs::single(file, &source, edition, db.verified_mir(id))?;
             inputs.track_requests(db.check_result(id));
             sources.add_file(file, source);
+            slime_hir::register_std_sources(&mut sources);
             let diagnostics = render_mapped_diags(&sources, &diags, json);
             if diags
                 .iter()

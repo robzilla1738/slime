@@ -1,0 +1,2 @@
+use std.http.{default_client_options}
+pub fn main() { let opts = default_client_options() }
