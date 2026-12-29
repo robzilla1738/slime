@@ -328,7 +328,7 @@ pub fn package_sources(
                     .map(|pkg| pkg.root.join(relative))
             })
             .unwrap_or_else(|| source.name().into());
-        mapped.add_file(path.display().to_string(), source.source());
+        mapped.add_file_with_id(source.id(), path.display().to_string(), source.source());
     }
     mapped
 }

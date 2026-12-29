@@ -77,7 +77,7 @@ fn both_editions_import_http_as_package_and_file() {
         )
         .expect("write manifest with lib");
         let standalone = pkg.join("tools/entry.slime");
-        fs::create_dir_all(standalone.parent().unwrap()).expect("create tools");
+        fs::create_dir_all(standalone.parent().expect("tools parent")).expect("create tools");
         fs::write(&standalone, source).expect("write standalone entry");
         let (ok, text) = run_check(&standalone);
         assert!(ok, "edition {edition} standalone file import failed:\n{text}");
@@ -89,6 +89,42 @@ fn both_editions_import_http_as_package_and_file() {
     let (ok, text) = run_check(&solo);
     assert!(ok, "default edition standalone import failed:\n{text}");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_std_modules_import_in_both_editions() {
+    let root = temp_dir("all_public_std");
+    // Built-in implementation modules (option, result, vec, str, map, set) and
+    // a11y are tracked by L09/R14; every other standard module is a public import.
+    let modules = [
+        "assets", "audio", "cli", "collections", "color", "csv", "http", "io", "iter", "json",
+        "math", "physics2d", "rand", "render", "rpc", "serde", "sim", "sql", "store", "ui",
+        "utf8", "verify", "wire", "ws",
+    ];
+    for edition in ["0.4", "0.5"] {
+        for module in modules {
+            let name = format!("{module}_{}", edition.replace('.', "_"));
+            let body = format!("use std.{module}.*\npub fn mark() {{}}\n");
+            let pkg = create_pkg(&root, &name, edition, "", &body);
+            let (ok, text) = run_check(&pkg);
+            assert!(ok, "edition {edition} could not import std.{module}:\n{text}");
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shop_and_order_service_check() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for target in [
+        repo.join("apps/slime_shop"),
+        repo.join("apps/slime_shop/server/main.slime"),
+        repo.join("apps/order_service"),
+        repo.join("apps/order_service/slime_native/src/main.slime"),
+    ] {
+        let (ok, text) = run_check(&target);
+        assert!(ok, "{} failed to check:\n{text}", target.display());
+    }
 }
 
 #[test]
@@ -133,9 +169,31 @@ fn std_module_spans_keep_library_identity() {
     );
     let second = slime_hir::resolve_std_module("http", FileId(99)).expect("std.http");
     assert_eq!(
-        first.module.items.first().unwrap().span.file,
-        second.module.items.first().unwrap().span.file,
+        first.module.items.first().expect("item").span.file,
+        second.module.items.first().expect("item").span.file,
         "standard library source identity must be stable across importers"
+    );
+}
+
+#[test]
+fn standard_library_diagnostic_spans_resolve_inside_library_source() {
+    use slime_diagnostics::SourceMap;
+    let mut sources = SourceMap::new();
+    let importing = sources.add_file(
+        "server/main.slime",
+        "use std.http.{default_client_options}\npub fn main() {}\n",
+    );
+    slime_hir::register_std_sources(&mut sources);
+    let parsed = slime_hir::resolve_std_module("http", importing).expect("std.http");
+    let last = parsed.module.items.last().expect("http item");
+    let (file, start, _) = sources
+        .locate(last.span)
+        .expect("standard-library span must resolve");
+    assert_eq!(file.name(), "std/http.slime");
+    assert!(start.line > 1 && start.line <= file.line_count());
+    assert!(
+        !file.line_text(start.line - 1).unwrap_or("").trim().is_empty(),
+        "diagnostic line must not fall on blank importing-file line 1024"
     );
 }
 
@@ -232,7 +290,7 @@ fn serde_keeps_library_edition_in_both_client_editions() {
 fn partial_writes_and_retries_preserve_response_bytes() {
     let root = temp_dir("partial_write");
     let tmp = TcpListener::bind("127.0.0.1:0").expect("bind probe");
-    let port = tmp.local_addr().unwrap().port();
+    let port = tmp.local_addr().expect("probe address").port();
     drop(tmp);
     let src = format!(
         r#"
@@ -319,7 +377,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     assert!(head.starts_with("HTTP/1.1 200 OK"), "bad head: {head}");
     let body = &response[split + 4..];
     assert_eq!(body.len(), 524_288, "response body truncated or duplicated");
-    for (idx, chunk) in body.chunks_exact(4).enumerate() {
+    for (idx, chunk) in body.chunks(4).enumerate() {
         assert_eq!(chunk, b"ABCD", "body diverged at block {idx}");
     }
 
