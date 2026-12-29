@@ -139,7 +139,7 @@ def mk_probe(body: Expr, helpers: list[Func] | None = None, public_probe: bool =
 
 
 def wrap_unique(g: Generated, seed: int) -> Generated:
-    """Make every seed's AST unique with a seed literal that adds zero.
+    """Tag every seed for traceability without changing the probe result.
 
     The original probe body runs first in the zero-add expression and keeps
     its exact trap order.
@@ -155,6 +155,29 @@ def wrap_unique(g: Generated, seed: int) -> Generated:
     probe.body = Let("__core_seed", False, IntLit(seed), wrapped)
     assign_nids(program)
     return g
+
+
+def canonical_source(g: Generated) -> str:
+    """Render the generated program without its trace-only seed wrapper."""
+    probe = next((f for f in g.program.funcs if f.name == "probe"), None)
+    if probe is None:
+        raise ValueError("generated program has no probe")
+    wrapper = probe.body
+    if not (isinstance(wrapper, Let) and wrapper.name == "__core_seed"
+            and not wrapper.mutable and isinstance(wrapper.init, IntLit)
+            and wrapper.init.value == g.seed and isinstance(wrapper.body, BinOp)
+            and wrapper.body.op == "add"):
+        raise ValueError("generated program has no expected seed wrapper")
+    zero = wrapper.body.right
+    if not (isinstance(zero, BinOp) and zero.op == "sub"
+            and isinstance(zero.left, Var) and zero.left.name == "__core_seed"
+            and isinstance(zero.right, Var) and zero.right.name == "__core_seed"):
+        raise ValueError("generated seed wrapper is not a no-op")
+    probe.body = wrapper.body.left
+    try:
+        return render_program(g.program)
+    finally:
+        probe.body = wrapper
 
 
 def buf_with(vals: list[int], cont: Expr, name: str = "v", mutable: bool = True) -> Expr:

@@ -14,15 +14,28 @@ def check_reference(reference, unique):
     if (not reference["ok"] or reference["seed_start"] != 0 or reference["mismatches"]
             or reference["checked_ok"] != count):
         raise ValueError("the interpreter did not agree with every generated oracle")
-    if (not unique["ok"] or unique["seed_start"] != 0 or unique["duplicates"]
-            or any(unique[name] != count for name in ("count", "rendered", "unique"))):
-        raise ValueError("missing or duplicate generated programs")
     traps = list(reference["traps"].values())
     if any(type(n) is not int or n < 0 for n in traps):
         raise ValueError("invalid trap count")
     values = count - sum(traps)
-    if values < 1_000_000:
-        raise ValueError("fewer than one million value programs")
+    required = ("identity", "count", "rendered", "value_programs", "trap_programs",
+                "unique_values", "value_duplicates", "unique_traps", "trap_duplicates",
+                "unique", "duplicates", "cross_status_collisions")
+    if any(name not in unique for name in required):
+        raise ValueError("canonical generated-program diversity fields are missing")
+    if (not unique["ok"] or unique["seed_start"] != 0
+            or unique["identity"] != "program-without-trace-seed-wrapper"
+            or any(unique[name] != count for name in ("count", "rendered"))
+            or unique["value_programs"] != values
+            or unique["trap_programs"] != count - values
+            or unique["unique_values"] + unique["value_duplicates"] != values
+            or unique["unique_traps"] + unique["trap_duplicates"] != count - values
+            or unique["unique"] + unique["duplicates"] != count
+            or unique["unique"] != unique["unique_values"] + unique["unique_traps"]
+            or unique["cross_status_collisions"] != 0):
+        raise ValueError("canonical generated-program diversity audit is incomplete")
+    if unique["unique_values"] < 1_000_000:
+        raise ValueError("fewer than one million distinct nontrapping programs")
     return count, values
 
 
@@ -66,7 +79,9 @@ def verify(rows, reference, unique, compiler):
         baseline = ranges
     return {
         "comparison": "exact-i32", "binary_sha256": compiler, "seeds": count,
-        "traps": reference["traps"], "values_per_backend": values, "backends": summary,
+        "traps": reference["traps"], "values_per_backend": values,
+        "distinct_value_programs": unique["unique_values"],
+        "distinct_trap_programs": unique["unique_traps"], "backends": summary,
         "blocks_sha256": hashlib.sha256(json.dumps(
             sorted(rows, key=lambda r: (r["backend"], r["seed_start"])),
             sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest(),

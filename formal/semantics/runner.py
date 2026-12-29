@@ -509,14 +509,13 @@ def _reject_chunk(args):
 
 def _unique_chunk(args):
     start, count = args
-    from generate import generate
-    from core_ast import render_program
+    from generate import canonical_source, generate
 
     digests = []
     for seed in range(start, start + count):
         g = generate(seed)
-        src = render_program(g.program).encode("utf-8")
-        digests.append(hashlib.blake2b(src, digest_size=16).digest())
+        src = canonical_source(g).encode("utf-8")
+        digests.append((hashlib.blake2b(src, digest_size=16).digest(), g.expected["status"]))
     return digests
 
 
@@ -537,31 +536,45 @@ def run_uniqueness(count: int, workers: int, seed_start: int = 0):
     else:
         pool = mp.Pool(workers)
         results = pool.imap_unordered(_unique_chunk, jobs)
-    seen = set()
-    dups = 0
+    values, traps = set(), set()
+    value_count = trap_count = 0
     total = 0
     try:
         for chunk in results:
-            for d in chunk:
+            for digest, status in chunk:
                 total += 1
-                if d in seen:
-                    dups += 1
+                if status == "ok":
+                    value_count += 1
+                    values.add(digest)
+                elif status == "trap":
+                    trap_count += 1
+                    traps.add(digest)
                 else:
-                    seen.add(d)
+                    raise ValueError(f"unexpected generated status {status!r}")
     finally:
         if pool is not None:
             pool.close()
             pool.join()
+    overlap = len(values & traps)
+    unique = len(values) + len(traps) - overlap
     return {
         "command": "uniqueness",
+        "identity": "program-without-trace-seed-wrapper",
         "count": count,
         "seed_start": seed_start,
         "workers": workers,
         "rendered": total,
-        "unique": len(seen),
-        "duplicates": dups,
+        "unique": unique,
+        "duplicates": total - unique,
+        "value_programs": value_count,
+        "unique_values": len(values),
+        "value_duplicates": value_count - len(values),
+        "trap_programs": trap_count,
+        "unique_traps": len(traps),
+        "trap_duplicates": trap_count - len(traps),
+        "cross_status_collisions": overlap,
         "elapsed_s": round(time.perf_counter() - t0, 3),
-        "ok": dups == 0 and total == count,
+        "ok": total == count and len(values) >= 1_000_000 and overlap == 0,
     }
 
 
