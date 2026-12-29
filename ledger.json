@@ -25,6 +25,12 @@
    "since": "2026-12-29T04:41:47Z",
    "until": "2026-12-29T16:41:47Z"
   },
+  "R08": {
+   "agent": "iris",
+   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
+   "since": "2026-12-29T04:43:24Z",
+   "until": "2026-12-29T16:43:24Z"
+  },
   "R09": {
    "agent": "cedar",
    "branch": "v0.1.0/work/R09-admit-the-next-jit-child-immediately",
