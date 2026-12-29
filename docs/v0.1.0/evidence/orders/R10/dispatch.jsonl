@@ -1,0 +1,11 @@
+{"pair": 0, "first": 1, "base_ms": 17.93, "r10_ms": 17.31}
+{"pair": 1, "first": 0, "base_ms": 14.49, "r10_ms": 14.32}
+{"pair": 2, "first": 1, "base_ms": 14.44, "r10_ms": 13.6}
+{"pair": 3, "first": 1, "base_ms": 14.11, "r10_ms": 14.59}
+{"pair": 4, "first": 0, "base_ms": 14.76, "r10_ms": 14.64}
+{"pair": 5, "first": 0, "base_ms": 14.13, "r10_ms": 15.01}
+{"pair": 6, "first": 1, "base_ms": 14.8, "r10_ms": 14.49}
+{"pair": 7, "first": 0, "base_ms": 14.65, "r10_ms": 14.33}
+{"pair": 8, "first": 0, "base_ms": 14.9, "r10_ms": 15.54}
+{"pair": 9, "first": 1, "base_ms": 15.68, "r10_ms": 15.42}
+{"base_ms": 14.705, "r10_ms": 14.615, "ratio": 0.9938796327779666, "passed": true}

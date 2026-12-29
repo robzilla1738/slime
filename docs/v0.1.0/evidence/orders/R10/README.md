@@ -382,3 +382,123 @@ python3 -B docs/v0.1.0/evidence/orders/R10/load.py target/r10/server
 | Five series | `f883a8625c4ef2d79850fd0d8a85b4dae37dac778a7e33308a5e245387524c30` |
 | Quiet | `4c366f4282bae6f235e7c46524d490f4a1ea093164d37c665057fa31b65d48a6` |
 | Workflow descriptor limit | `d5dd45ec0982d6477b73b40f1e4c40f707841074a0355d46b5459fec82a6f27e` |
+
+## Resubmission after integration update
+
+The author merged integration `1ddd91fb4ebc151a02834556e4befe423dd05ad1`
+at `9780a5a2a2a4a7d25668b829fd72affd39959721`. Only rules, the swarm
+tool, its tests and the audited Linux workspace record changed on the
+integration side. No compiler, runtime or application input changed.
+The rebuilt Mac CLI retained SHA-256
+`81ef145ca1ba20e021ecee449a9379cbec7c911692c122d6b3463a1827161684`.
+The independent pipeline passed again, as did 29/29 Cargo tests and
+6/6 W5 tests. The following commands ran with two Cargo build jobs.
+
+```sh
+git fetch --no-tags origin v0.1.0/integration
+git merge --no-edit origin/v0.1.0/integration
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+nice -n 12 cargo build --locked --release -p slime-cli
+nice -n 12 python3 -B docs/v0.1.0/evidence/orders/R10/review_pipeline.py target/release/slime
+nice -n 12 cargo test --locked --release -p slime-cli --test ticket21_http --test r06_http_imports --test v007_server_surface --test ticket27_net_wait --test r08_native_net_wait_progress --no-fail-fast -- --test-threads=1
+env SLIME_ORDER_BIN="$PWD/target/r10/final/main" nice -n 12 node --test --test-concurrency=1 apps/order_service/slime_native/verify_connections.mjs apps/order_service/slime_native/verify_writes.mjs
+```
+
+The W5 binary in `target/r10/final/main` is the unmodified executable
+with hash `a7c926c2cc82821396ce30fcee10414202951a092894cb3bee01985b845b32b7`
+from the local checks. The repeated test log hashes were
+`f3a5b7efe33fad68219765673cead64f292ea62cc8dc8b596060c24c090f07f6`
+for Cargo and
+`2613c53cb84601e688b85eb623e75ad565494e25e14cca2d7cc976d396973c09`
+for W5. The pipeline log hash stayed unchanged.
+
+The earlier hosted Linux [HTTP comparison](https://github.com/robzilla1738/slime/actions/runs/52537974826)
+and [one-worker controls](https://github.com/robzilla1738/slime/actions/runs/52537974583)
+passed at `63f68452`. The first yielded 3.85555× throughput with
+pooled latency ratio 0.96923 and median pair ratio 1.03982. The second
+yielded an idle-client median p99 ratio 0.84147 and 40,000 resets in
+four successful worker-count trials. Those results preceded the
+pipeline fixes and cannot qualify the submitted implementation.
+
+### Direct frozen comparison
+
+The Mac release compiler exceeds the strict 1% frozen size ceiling.
+The excess was present on entry to R10. The immediate pre-R10 build
+and the submitted compiler have identical sizes. The R10 compiler input
+change is the embedded `std/http.slime`, down from 62,561 to 53,019 B.
+
+| Mac compiler | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Frozen cdc18ee3 | 32,885,376 | `e59e24f9a858ed07865f60d04317231a77fcb8c739a10869bbceb3abf99d471f` |
+| Integration db2aa277 | 33,338,672 | `eb31ffe24469d77a124a9b8deeb6d27968f16e70814b964958477460dfed90ff` |
+| R10 9780a5a2 | 33,338,672 | `81ef145ca1ba20e021ecee449a9379cbec7c911692c122d6b3463a1827161684` |
+
+The increase from the frozen build is 453,296 B (+1.37841%). R10
+contributed zero additional compiler bytes relative to integration.
+The 1% ceiling remains unchanged. R18 owns the combined compiler guard.
+
+```sh
+mkdir -p target/r10/locked-reference target/r10/pre-r10-reference
+git archive cdc18ee3c36aed33e01f7665327025b71faa9d04 | tar -C target/r10/locked-reference -xf -
+git archive db2aa277eb8ea655d43eca54c7f5076c58da858b | tar -C target/r10/pre-r10-reference -xf -
+(cd target/r10/locked-reference && env CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 nice -n 12 cargo build --locked --offline --release -p slime-cli)
+(cd target/r10/pre-r10-reference && env CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 nice -n 12 cargo build --locked --offline --release -p slime-cli)
+env PYTHONPATH=tools python3 -B docs/v0.1.0/evidence/orders/R10/guard.py target/r10/locked-reference target/r10/paired --pairs 10
+```
+
+The [direct guard](guard.py) at `dfcc8ae1` calls the unchanged
+`tools/ci_perf_guard.py` functions. Each of ten balanced, randomized pairs
+used separate processes, best of three check times and a fresh release
+build cache. It reports median times and maximum bytes. The original
+limits remain 2% for check/build time, 1% for compiler and executable
+bytes and 15% for cache. These measurements compare each checkout's own
+programs. They are guard checks, not cross-language benchmark claims.
+
+**The frozen gate returned 1.** The CLI, Dispatch check and order check
+missed the frozen limits. The frozen Shop server failed checking in all
+ten pairs with E0409. The candidate checked and built it in all ten.
+An incomplete comparison cannot count as a pass.
+[All 80 observations and verdicts](paired.jsonl) have SHA-256
+`969ddfc21188d2fee8d6d61e99c08b96dc7e8766d76e7f87ca25ed0ac6378897`.
+
+| Guarded program | Check ms, frozen → R10 | Release ms, frozen → R10 | Executable B | Cache B |
+| --- | ---: | ---: | ---: | ---: |
+| Return-zero | 4.520 → 4.265 | 240.380 → 236.765 | 33,528 → 33,528 | 0 → 0 |
+| Dispatch | 14.440 → 14.815 (+2.60%) | 973.945 → 970.550 | 356,488 → 356,616 | 54,544 → 53,832 |
+| Shop | E0409 → 20.895 | unavailable → 1,006.150 | unavailable → 390,216 | unavailable → 89,760 |
+| Order service | 24.720 → 26.195 (+5.97%) | 1,973.770 → 1,772.205 | 506,984 → 490,728 | 345,536 → 328,936 |
+
+### Attribution controls
+
+The second ten-pair block used the exact pre-R10 integration source and
+compiler `db2aa277` against the same frozen reference. The process also
+returned 1. [All results](paired-base.jsonl) retain the frozen E0409
+diagnostics with checkout paths made relative.
+
+```sh
+root="$PWD"
+(cd target/r10/pre-r10-reference && env PYTHONPATH="$root/tools" python3 -B "$root/docs/v0.1.0/evidence/orders/R10/guard.py" ../locked-reference ../paired-base --pairs 10)
+env PYTHONPATH=tools python3 -B docs/v0.1.0/evidence/orders/R10/dispatch.py
+```
+
+| Guarded program | Check ms, frozen → db2aa277 | Release ms, frozen → db2aa277 | Executable B | Cache B |
+| --- | ---: | ---: | ---: | ---: |
+| Return-zero | 4.300 → 4.275 | 242.890 → 245.135 | 33,528 → 33,528 | 0 → 0 |
+| Dispatch | 14.565 → 14.655 | 971.170 → 973.900 | 356,488 → 356,616 | 54,544 → 53,832 |
+| Shop | E0409 → 22.115 | unavailable → 1,009.435 | unavailable → 390,200 | unavailable → 89,160 |
+| Order service | 24.960 → 25.735 (+3.11%) | 1,994.055 → 1,776.515 | 506,984 → 490,728 | 345,536 → 335,680 |
+
+The order service check already exceeded the frozen 2% limit before R10.
+The Dispatch miss did not recur in that block. A [third direct check](dispatch.py)
+used both the db2aa277 and R10 compilers on the very same Dispatch file
+with SHA-256
+`e9ff79c2bbd3def081e88c7702ca188bab5f3c7722dad417d9f4d6e4d76d5341`.
+Across [ten randomized pairs](dispatch.jsonl) median times were
+14.705 and 14.615 ms respectively, ratio **0.99388**, exit 0. This
+comparison found no Dispatch regression attributable to R10. The direct
+frozen Dispatch miss remains recorded above.
+
+The [hosted one-worker checks](https://github.com/robzilla1738/slime/actions/runs/52539151868)
+at `5bf0ea87`, the final implementation before evidence and workflow
+changes, passed with median p99 ratio 0.86851 for 1,000 idle peers, 40,000
+resets over four worker settings and two of two SQLite contention tests.
