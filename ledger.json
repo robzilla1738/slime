@@ -137,6 +137,28 @@
     "tools/tests/ci_wiring.test.mjs"
    ]
   },
+  "R08": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
+   "since": "2026-12-29T11:58:14Z",
+   "until": "2026-12-29T23:58:14Z",
+   "writes": [
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/commands.rs",
+    "crates/slime-cranelift/src/conc.rs",
+    "crates/slime-cranelift/src/net_wait.rs",
+    "crates/slime-io/src/lib.rs",
+    "crates/slime-io/src/os.rs",
+    "crates/slime-llvm/src/conc.rs",
+    "crates/slime-tasks/src/scheduler.rs",
+    "crates/slime-vm/src/caps.rs",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-tasks/slime_tasks.c",
+    "runtime/slime-rt-tasks/slime_tasks.h",
+    "runtime/slime-rt-tasks/test_slime_tasks_io.c",
+    "std/http.slime"
+   ]
+  },
   "R11": {
    "agent": "larch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
