@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/mod.rs"]
+mod support;
 
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
@@ -308,7 +310,8 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     }
 
     // Run standalone server with explicit narrow grants from an isolated empty directory.
-    let mut child = Command::new(&bin)
+    let mut srv_cmd = Command::new(&bin);
+    srv_cmd
         .current_dir(&dir)
         .env("SLIME_TEST_MODE", "1")
         .env(
@@ -320,9 +323,9 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         .env("SLIME_GRANT_DB", &db_path)
         .arg("--marker")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn srv");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn srv");
 
     let stdout = child.stdout.take().expect("stdout");
     let mut reader = BufReader::new(stdout);
@@ -363,11 +366,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     }
 
     // Deliver SIGTERM and confirm graceful shutdown.
-    let kill = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .output()
-        .expect("send SIGTERM");
-    assert!(kill.status.success(), "kill -TERM failed");
+    support::request_graceful_shutdown(&child);
     let mut rest = String::new();
     reader.read_to_string(&mut rest).expect("read rest");
     let mut err_buf = String::new();
