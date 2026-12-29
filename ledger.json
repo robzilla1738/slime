@@ -95,12 +95,6 @@
    "submitted": "2026-12-29T05:52:26Z",
    "until": "2026-12-29T18:07:21Z"
   },
-  "H06": {
-   "agent": "holly",
-   "branch": "v0.1.0/work/H06-build-a-speed-lab-that-can-t-fool-us",
-   "since": "2026-12-29T05:24:12Z",
-   "until": "2026-12-29T17:24:12Z"
-  },
   "R01": {
    "agent": "hale",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
@@ -244,6 +238,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
    "since": "2026-12-29T05:46:25Z",
    "submitted": "2026-12-29T06:27:36Z"
+  },
+  "H06": {
+   "agent": "holly",
+   "branch": "v0.1.0/work/H06-build-a-speed-lab-that-can-t-fool-us",
+   "commit": "bdf2e03e11ffc817f782b05a9d0110c52f839184",
+   "evidence": "docs/v0.1.0/evidence/orders/H06/README.md",
+   "since": "2026-12-29T05:24:12Z",
+   "submitted": "2026-12-29T06:36:15Z"
   },
   "H07": {
    "agent": "elm",
