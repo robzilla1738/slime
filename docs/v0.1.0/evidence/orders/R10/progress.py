@@ -118,12 +118,12 @@ def slow_handlers(port):
         require(3 <= monotonic() - start + 0.005, "slow handlers returned early")
 
 
-def verify_import(port, rid):
+def verify_import(port, rid, total):
     payload = json.dumps({"req_id": rid, "csv": f"{rid},7"}).encode()
     with connect(port) as s:
         s.sendall(request("/import", payload))
         result = json.loads(reply(s, 200))
-        require(result["req_id"] == rid and result["total_cents"] == "7", result)
+        require(result == {"req_id": rid, "decisions": [1], "total_cents": str(total)}, result)
 
 
 def upload_boundaries(port):
@@ -157,10 +157,10 @@ def uploads(binary, db):
     with process(binary, args, 4, db) as child:
         require(select.select([child.stdout], [], [], 5)[0], "startup timeout")
         port = json.loads(child.stdout.readline())["port"]
-        verify_import(port, "1")
+        verify_import(port, "1", 7)
         print("complete import passed", flush=True)
         upload_boundaries(port)
-        verify_import(port, "3")
+        verify_import(port, "3", 14)
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         require(conn.execute("SELECT req_id FROM requests ORDER BY req_id").fetchall()
                 == [("1",), ("3",)], "timed-out request stored")
