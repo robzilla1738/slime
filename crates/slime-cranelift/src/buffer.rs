@@ -42,6 +42,22 @@ impl Buffer {
         Ok(buffer)
     }
 
+    /// Share this buffer's backing storage copy-on-write with a scoped child task.
+    /// Reads see the same bytes; the parent keeps its own handle map and can keep
+    /// working on unrelated buffers while children run.
+    pub(super) fn share_for_scope(&self) -> Self {
+        Self {
+            table_id: self.table_id,
+            elem: self.elem.clone(),
+            data: self.data.shared_clone(),
+            stride: self.stride,
+            capacity: self.capacity,
+            len: self.len,
+            shadow_id: self.shadow_id,
+            shadow_epoch: self.shadow_epoch,
+        }
+    }
+
     pub(super) fn verify_canary(&self, shadow: &mut ShadowVerifier, module: &Module) -> u32 {
         if let Err(off) = self.data.verify_canary() {
             return shadow.record_canary_error(
@@ -562,6 +578,26 @@ mod tests {
         host.release_tables(&[temp, temp, external]);
         assert!(host.buffers.is_empty());
         assert_eq!((host.drop_count, host.free_count), (3, 3));
+    }
+
+    #[test]
+    fn shared_scope_buffer_stays_independent_of_parent_mutation() {
+        let m = buffer_module();
+        let mut shadow = ShadowVerifier::new(false);
+        let mut buf = Buffer::new(&m, 0, Type::U32, 2, &mut shadow).expect("buffer");
+        for v in [7u32, 9u32] {
+            let raw = v.to_ne_bytes();
+            let mut h = [0u8; 12];
+            assert_eq!(buf.push(raw.as_ptr(), 4, h.as_mut_ptr(), &mut shadow, &m), Ok(false));
+        }
+        let snapshot = buf.share_for_scope();
+        let changed = 11u32.to_ne_bytes();
+        buf.write(0, changed.as_ptr(), 4).expect("write parent");
+        let mut read = [0u8; 4];
+        snapshot.read(0, read.as_mut_ptr(), 4).expect("read snapshot");
+        assert_eq!(u32::from_ne_bytes(read), 7);
+        buf.read(0, read.as_mut_ptr(), 4).expect("read parent");
+        assert_eq!(u32::from_ne_bytes(read), 11);
     }
 
     #[test]

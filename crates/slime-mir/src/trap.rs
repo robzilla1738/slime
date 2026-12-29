@@ -402,6 +402,7 @@ pub fn format_trap_detail(
             format!("refinement failed for value {}", format_trap_float(f64::from_bits(val0)))
         }
         TrapOperandKind::Oom => format!("out of memory requesting {val0} bytes"),
+        TrapOperandKind::TaskFailure if !site_detail.is_empty() => site_detail.to_owned(),
         TrapOperandKind::TaskFailure => match u32::try_from(val0).ok().and_then(TrapCode::from_u32) {
             Some(child) => format!("panic after child task trapped with {child:?} ({val0})"),
             None => format!("panic after child task returned status {val0}"),
@@ -818,7 +819,7 @@ fn task_status_test(
         &b.terminator,
         Terminator::Call { callee: Operand::FuncRef(id), dst: Some(dst), span: site, .. }
         if *site == span && dst == status &&
-            matches!(module.functions[id.index()].intrinsic, Some(MirIntrinsic::TaskScopeRun { .. }))
+            matches!(module.functions[id.index()].intrinsic, Some(MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeJoin))
     )).then(|| Operand::Copy(status.clone()))
 }
 

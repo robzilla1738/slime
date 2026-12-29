@@ -1,0 +1,15 @@
+pub fn main() {
+    let blocked: Chan<u64> = Chan.bounded(1usize)
+    let never = 18446744073709551615u64
+    let pending = AtomicU64.new(1u64)
+    tasks(max: 2u32, running: 1u32) {
+        spawn { let _ = blocked.recv_wait(never) }
+        spawn { let _ = pending.fetch_add(1u64) }
+        spawn {
+            let a = [1u32]
+            println(a[pending.load().to_u32()])
+        }
+        spawn { println(888); assert false }
+    }
+    println(999)
+}
