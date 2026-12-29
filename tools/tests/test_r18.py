@@ -11,6 +11,8 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import ci_perf_guard as perf
+sys.path.insert(0, str(TOOLS.parent / "docs/v0.1.0/evidence/orders/R18"))
+import pairs as perf_pairs
 
 
 class Performance(unittest.TestCase):
@@ -79,6 +81,29 @@ class Performance(unittest.TestCase):
         self.assertFalse(perf.compare_against_baseline(new, ref, 15, 25))
         new["targets"]["shop"]["cache_bytes"] += 1
         self.assertTrue(perf.compare_against_baseline(new, ref, 15, 25))
+
+    def test_paired_timing_keeps_frozen_size_reference(self):
+        frozen = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
+        audit = [copy.deepcopy(frozen) for _ in range(10)]
+        for sample in audit:
+            sample["targets"]["shop"]["check_ms"] = 30.0
+        reference = perf_pairs.paired_reference(frozen, audit)
+        self.assertEqual(reference["targets"]["shop"]["check_ms"], 30.0)
+        self.assertEqual(reference["targets"]["shop"]["binary_bytes"],
+                         frozen["targets"]["shop"]["binary_bytes"])
+        self.assertEqual(reference["targets"]["shop"]["cache_bytes"],
+                         frozen["targets"]["shop"]["cache_bytes"])
+        self.assertEqual(reference["compiler_bytes"], frozen["compiler_bytes"])
+        candidate = copy.deepcopy(reference)
+        candidate["targets"]["shop"]["check_ms"] = 30.6
+        self.assertEqual(perf.compare_release(candidate, reference), [])
+        candidate["targets"]["shop"]["check_ms"] = 30.601
+        self.assertTrue(perf.compare_release(candidate, reference))
+        candidate = copy.deepcopy(reference)
+        candidate["targets"]["shop"]["binary_bytes"] = (
+            frozen["targets"]["shop"]["binary_bytes"] * 101 // 100 + 1
+        )
+        self.assertTrue(perf.compare_release(candidate, reference))
 
 
 class Everyday(unittest.TestCase):

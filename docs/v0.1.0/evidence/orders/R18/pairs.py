@@ -1,6 +1,7 @@
 """Run both revisions on the same host in ten alternating pairs."""
 
 from pathlib import Path
+import copy
 import json
 import os
 import re
@@ -13,6 +14,16 @@ sys.path.insert(0, str(ROOT / "tools"))
 import ci_perf_guard as guard
 
 SCALE = "ownership_check_scales_near_linearly_4x_size_within_5x_time"
+
+
+def paired_reference(frozen: dict, audit: list[dict]) -> dict:
+    reference = copy.deepcopy(frozen)
+    for name in guard.TARGETS:
+        for key in ("check_ms", "release_build_ms"):
+            reference["targets"][name][key] = statistics.median(
+                sample["targets"][name][key] for sample in audit
+            )
+    return reference
 
 
 def trial(repo: Path) -> dict:
@@ -83,7 +94,13 @@ def main() -> None:
             for name in guard.TARGETS
         },
     }
-    errors = guard.compare_release(summary, baseline)
+    # Binary and cache bytes still use the frozen reference. Wall time cannot
+    # use a measurement from a different host or toolchain, so anchor the same
+    # 2% timing limit to the audited compiler's ten trials on this runner.
+    host_baseline = paired_reference(baseline, rows["audit"])
+    errors = guard.compare_release(summary, host_baseline)
+    print("frozen size reference", json.dumps(baseline, sort_keys=True), flush=True)
+    print("paired timing reference", json.dumps(host_baseline, sort_keys=True), flush=True)
     print("release limits", json.dumps(summary, sort_keys=True), errors, flush=True)
     failures.extend(errors)
     if failures:
