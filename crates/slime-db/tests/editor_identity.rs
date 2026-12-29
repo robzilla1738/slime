@@ -632,3 +632,22 @@ fn moving_a_callback_out_of_an_error_and_back_preserves_navigation() {
         }
     }
 }
+
+#[test]
+fn moving_module_trust_rechecks_foreign_declarations() {
+    let body = "extern \"c\" fn get_byte() -> u8\nfn lookup() -> u8 { missing }\n";
+    let trusted = format!("@!trusted\n{body}");
+    let rotated = format!("{body}@!trusted\n");
+    let mut warm = SlimeDb::new();
+    for text in [&trusted, rotated.as_str(), body, &trusted, body] {
+        let mut clean = SlimeDb::new();
+        let id = warm.set_file(PATH, text).file;
+        let fresh = clean.set_file(PATH, text).file;
+        let expected = clean.diagnostics_json(fresh);
+        if text == body {
+            assert!(expected.contains("E0221"), "{expected}");
+        }
+        assert_eq!(warm.diagnostics_json(id), expected, "{text}");
+        compare_index(&warm, &clean, id, text);
+    }
+}
