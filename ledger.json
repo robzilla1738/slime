@@ -70,7 +70,7 @@
    "agent": "birch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
    "since": "2026-12-29T04:41:43Z",
-   "until": "2026-12-29T16:54:34Z",
+   "until": "2026-12-29T16:59:17Z",
    "writes": [
     "crates/slime-cranelift/src/imports.rs",
     "crates/slime-cranelift/src/lower.rs",
@@ -79,6 +79,7 @@
     "crates/slime-llvm/src/print.rs",
     "crates/slime-lower/src/float_fmt.slime",
     "crates/slime-lower/src/fmt.rs",
+    "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
     "crates/slime-math",
     "crates/slime-mir/src/ir.rs",
     "crates/slime-mir/src/verify.rs",
