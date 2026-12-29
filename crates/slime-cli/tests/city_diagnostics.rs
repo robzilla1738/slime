@@ -94,10 +94,13 @@ fn contextual_hints_are_consistent() {
     let path = p.0.join("case.slime");
     for (src, hint) in [
         (
-            "static U: [i32; 3] = [1, 2, 3]",
+            "static U: [i32; 3] = [1, 2, 3]\npub fn main() -> i32 { 0 }\n",
             "compile-time constant with `const`",
         ),
-        ("fn f(x: f32) -> i32 { i32(x) }", "x.trunc_i32()"),
+        (
+            "fn f(x: f32) -> i32 { i32(x) }\npub fn main() -> i32 { f(1.0) }\n",
+            "x.trunc_i32()",
+        ),
     ] {
         fs::write(&path, src).expect("write hint fixture");
         for cmd in ["check", "test", "build"] {
