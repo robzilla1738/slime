@@ -148,6 +148,12 @@
    "since": "2026-12-29T12:33:28Z",
    "until": "2026-12-30T00:33:28Z"
   },
+  "H05": {
+   "agent": "larch",
+   "branch": "v0.1.0/work/H05-freeze-slime-s-own-final-exam",
+   "since": "2026-12-29T12:39:03Z",
+   "until": "2026-12-30T00:39:03Z"
+  },
   "H07": {
    "agent": "alder",
    "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
