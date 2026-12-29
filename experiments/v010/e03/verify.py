@@ -34,6 +34,7 @@ REQUIRED_MODES = (
     "event32_release_each",
     "event32_plus_payload",
     "copy_payload_only",
+    "event32_copy_empty",
     "control_loop_events",
     "control_loop_payload",
 )
