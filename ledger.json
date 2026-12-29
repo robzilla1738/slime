@@ -121,18 +121,6 @@
   }
  },
  "active": {
-  "R04": {
-   "agent": "maple",
-   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
-   "since": "2026-12-29T07:27:30Z",
-   "until": "2026-12-29T19:43:08Z",
-   "writes": [
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-check/src/views.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/tests/passes.rs"
-   ]
-  },
   "R05": {
    "agent": "dawn",
    "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
