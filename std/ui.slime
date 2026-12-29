@@ -1288,6 +1288,56 @@ impl MessageBoxState {
     }
 }
 
+@copy
+pub enum ConfirmChoice {
+    None,
+    Primary,
+    Secondary,
+    Cancel,
+}
+
+pub struct ConfirmState {
+    pub open: bool,
+    pub title: String,
+    pub body: String,
+    pub primary_label: String,
+    pub secondary_label: String,
+    pub cancel_label: String,
+}
+
+impl ConfirmState {
+    pub fn closed() -> ConfirmState {
+        ConfirmState {
+            open: false,
+            title: String.new(),
+            body: String.new(),
+            primary_label: String.new(),
+            secondary_label: String.new(),
+            cancel_label: String.new(),
+        }
+    }
+
+    pub fn ask(
+        mut self,
+        title: str,
+        body: str,
+        primary: str,
+        secondary: str,
+        cancel: str,
+    ) {
+        self.open = true
+        self.title = String.from(title)
+        self.body = String.from(body)
+        self.primary_label = String.from(primary)
+        self.secondary_label = String.from(secondary)
+        self.cancel_label = String.from(cancel)
+    }
+
+    pub fn close(mut self) {
+        self.open = false
+    }
+}
+
 pub struct ScrollState {
     pub offset_y: f32,
     pub content_height: f32,
@@ -1999,6 +2049,55 @@ impl UiFrame {
         dismissed
     }
 
+    pub fn confirm_dialog(mut self, id: u32, viewport: Rect, mut state: ConfirmState) -> ConfirmChoice {
+        let th = self.theme
+        if !state.open {
+            return ConfirmChoice.None
+        }
+        let w = min(460.0, max(280.0, viewport.w - 40.0))
+        let h = 176.0
+        let box_r = Rect {
+            x: viewport.x + (viewport.w - w) * 0.5,
+            y: viewport.y + (viewport.h - h) * 0.5,
+            w,
+            h,
+        }
+        self.draw_box(box_r, th.menu_bg, th.border_focus, 8.0, 2.0)
+        self.draw_text(Rect { x: box_r.x + 16.0, y: box_r.y + 14.0, w: w - 32.0, h: 26.0 }, state.title.as_str(), th.text, 16.0)
+        self.draw_text(Rect { x: box_r.x + 16.0, y: box_r.y + 46.0, w: w - 32.0, h: 56.0 }, state.body.as_str(), th.text_muted, 14.0)
+        self.push_node(id, state.title.as_str(), UiRole.Dialog, box_r, state.body.as_str(), true, false)
+        let bw = 96.0
+        let gap = 8.0
+        let total = bw * 3.0 + gap * 2.0
+        let bx = box_r.x + box_r.w - 16.0 - total
+        let by = box_r.y + h - 44.0
+        let r_primary = Rect { x: bx, y: by, w: bw, h: 30.0 }
+        let r_secondary = Rect { x: bx + bw + gap, y: by, w: bw, h: 30.0 }
+        let r_cancel = Rect { x: bx + (bw + gap) * 2.0, y: by, w: bw, h: 30.0 }
+        let esc_key = match self.key { UiKey.Escape => true, _ => false }
+        if !self.key_consumed && esc_key {
+            self.key_consumed = true
+            state.close()
+            return ConfirmChoice.Cancel
+        }
+        let primary = self.button(id + 1u32, state.primary_label.as_str(), r_primary, state.primary_label.as_str())
+        let secondary = self.button(id + 2u32, state.secondary_label.as_str(), r_secondary, state.secondary_label.as_str())
+        let cancel = self.button(id + 3u32, state.cancel_label.as_str(), r_cancel, state.cancel_label.as_str())
+        if primary {
+            state.close()
+            return ConfirmChoice.Primary
+        }
+        if secondary {
+            state.close()
+            return ConfirmChoice.Secondary
+        }
+        if cancel {
+            state.close()
+            return ConfirmChoice.Cancel
+        }
+        ConfirmChoice.None
+    }
+
     pub fn request_open_file(mut self, title: str, filter: str) {
         self.file_dialog = FileDialogRequest.OpenFile {
             title: String.from(title),
@@ -2265,4 +2364,32 @@ test "all desktop controls, keyboard shortcuts, ime cancel, menu bar, context me
     let before = frame.draw_cmds.len()
     let _ = frame.menu_bar(90u32, "Mac menu", Rect { x: 0.0, y: 0.0, w: 400.0, h: 24.0 }, menus.as_slice(), mut open_menu)
     assert frame.draw_cmds.len() == before
+}
+
+test "confirm dialog offers Save, Discard and Cancel choices" {
+    let mut frame = UiFrame.new(UiTheme.light())
+    let viewport = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+    let mut state = ConfirmState.closed()
+    state.ask("Unsaved changes", "Save changes?", "Save", "Discard", "Cancel")
+    frame.begin_frame()
+    frame.pointer = vec2(350.0, 355.0)
+    frame.pointer_pressed = true
+    let first = frame.confirm_dialog(60u32, viewport, mut state)
+    let is_primary = match first { ConfirmChoice.Primary => true, _ => false }
+    assert is_primary && !state.open
+    state.ask("Unsaved changes", "Save changes?", "Save", "Discard", "Cancel")
+    frame.begin_frame()
+    frame.pointer = vec2(450.0, 355.0)
+    frame.pointer_pressed = true
+    let second = frame.confirm_dialog(60u32, viewport, mut state)
+    let is_secondary = match second { ConfirmChoice.Secondary => true, _ => false }
+    assert is_secondary && !state.open
+    state.ask("Unsaved changes", "Save changes?", "Save", "Discard", "Cancel")
+    frame.begin_frame()
+    frame.pointer = vec2(-1.0, -1.0)
+    frame.pointer_pressed = false
+    frame.key = UiKey.Escape
+    let third = frame.confirm_dialog(60u32, viewport, mut state)
+    let is_cancel = match third { ConfirmChoice.Cancel => true, _ => false }
+    assert is_cancel && !state.open
 }

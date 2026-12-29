@@ -78,7 +78,8 @@ pub fn compile_source_for_target_with_edition(
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
     }
-    let hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
+    let mut hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
+    slime_hir::attach_std_source_editions(&mut hir);
     let mut hir_diags = hir.diagnostics.as_slice().to_vec();
     slime_hir::check_unresolved_imports(&hir, &mut hir_diags);
     if hir_diags.iter().any(|d| d.severity == slime_diagnostics::Severity::Error) {
