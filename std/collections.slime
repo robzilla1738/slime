@@ -742,6 +742,232 @@ pub fn sort_unstable<T: Ord>(mut items: [T]) {
     pattern_sort(mut items, 0usize, n, budget)
 }
 
+// Built-in sort_by supplies one scoped operation on indices. Applying a
+// comparison borrows both rows, exchanging them moves neither owner out of
+// the slice. All auxiliary storage comes from distinct rows of the input.
+fn reverse_rows(first: usize, end: usize, op: fn(usize, usize, bool) -> bool) {
+    for i in 0usize..(end - first) / 2usize {
+        let _ = op(first + i, end - i - 1usize, true)
+    }
+}
+
+fn rotate_rows(first: usize, middle: usize, end: usize, op: fn(usize, usize, bool) -> bool) {
+    if first == middle || middle == end { return }
+    reverse_rows(first, middle, op)
+    reverse_rows(middle, end, op)
+    reverse_rows(first, end, op)
+}
+
+fn insertion_rows(first: usize, end: usize, op: fn(usize, usize, bool) -> bool) {
+    if first == end { return }
+    for i in first + 1usize..end {
+        let mut j = i
+        while j > first && op(j, j - 1usize, false) {
+            let _ = op(j, j - 1usize, true)
+            j -= 1usize
+        }
+    }
+}
+
+// Extract the FIRST occurrence of each distinct key. Keeping the growing
+// sorted set next to the last selection moves skipped intervals only twice.
+// Moving O(sqrt(n)) keys past one another adds only O(n) work.
+fn collect_keys(n: usize, limit: usize, op: fn(usize, usize, bool) -> bool) -> usize {
+    let mut first = 0usize
+    let mut count = 1usize
+    for i in 1usize..n {
+        let mut left = 0usize
+        let mut right = count
+        while left < right {
+            let mid = left + (right - left) / 2usize
+            if op(first + mid, i, false) { left = mid + 1usize } else { right = mid }
+        }
+        if left == count || op(i, first + left, false) {
+            rotate_rows(first, first + count, i, op)
+            first = i - count
+            rotate_rows(first + left, i, i + 1usize, op)
+            count += 1usize
+            if count == limit { break }
+        }
+    }
+    rotate_rows(0usize, first, first + count, op)
+    count
+}
+
+// Blocks were ordered by their first keys. The unconsumed tail belongs
+// entirely to one of the two original runs. Preserve that side on ties.
+fn merge_fragment(first: usize, middle: usize, end: usize, from_right: bool,
+                  scratch: usize, op: fn(usize, usize, bool) -> bool) -> (usize, bool) {
+    let mut out = first
+    let mut right = middle
+    if scratch != 0usize {
+        let stop = scratch + (middle - first)
+        let mut left = scratch
+        for i in 0usize..middle - first { let _ = op(first + i, scratch + i, true) }
+        while left < stop && right < end {
+            let take_right = if from_right { !op(left, right, false) } else { op(right, left, false) }
+            if take_right {
+                let _ = op(out, right, true)
+                right += 1usize
+            } else {
+                let _ = op(out, left, true)
+                left += 1usize
+            }
+            out += 1usize
+        }
+        if left == stop { return (out, !from_right) }
+        for i in 0usize..stop - left { let _ = op(out + i, left + i, true) }
+        return (out, from_right)
+    }
+
+    // With too few distinct keys for scratch storage, rotate whole runs
+    // of equal keys. The pending tail is at most one block long.
+    while out < right && right < end {
+        let mut after = right
+        while after < end {
+            let take_right = if from_right { !op(out, after, false) } else { op(after, out, false) }
+            if !take_right { break }
+            after += 1usize
+        }
+        if after == right {
+            out += 1usize
+        } else {
+            rotate_rows(out, right, after, op)
+            out += after - right
+            right = after
+        }
+    }
+    if out == right { (out, !from_right) } else { (out, from_right) }
+}
+
+// Merge the short final right block backwards so rotations move at most
+// its width per group of keys. With a scratch block, every row moves O(1).
+fn merge_remainder(start: usize, middle: usize, end: usize, scratch: usize,
+                   op: fn(usize, usize, bool) -> bool) {
+    let mut left = middle
+    let mut out = end
+    if scratch != 0usize {
+        let mut right = scratch + (end - middle)
+        for i in 0usize..end - middle { let _ = op(middle + i, scratch + i, true) }
+        while right > scratch {
+            out -= 1usize
+            if left > start && op(right - 1usize, left - 1usize, false) {
+                left -= 1usize
+                let _ = op(out, left, true)
+            } else {
+                right -= 1usize
+                let _ = op(out, right, true)
+            }
+        }
+        return
+    }
+    while left > start && out > left {
+        let mut before = left
+        while before > start && op(out - 1usize, before - 1usize, false) { before -= 1usize }
+        if before == left {
+            out -= 1usize
+        } else {
+            rotate_rows(before, left, out, op)
+            out -= left - before
+            left = before
+        }
+    }
+}
+
+// Each complete block has a distinct tag in the prefix. Selection by
+// (head, tag) costs O(blocks²) comparisons, bounded by the merge length.
+// Exchange a block only after finding its final position.
+fn merge_blocks(start: usize, middle: usize, end: usize, tags: usize,
+                op: fn(usize, usize, bool) -> bool) {
+    let width = middle - start
+    let mut size = tags
+    let mut scratch = tags
+    if width / (tags / 2usize) > tags {
+        // Fewer than 4*tags distinct keys exist in the whole input. A
+        // merge then has O(tags) alternations, each rotating O(size) rows.
+        size = width / (tags / 2usize)
+        scratch = 0usize
+    }
+    let blocks = (end - start) / size
+    let mut first_right = width / size
+    let mut tail = start
+    let mut from_right = false
+    for block in 0usize..blocks {
+        let mut best = block
+        for next in block + 1usize..blocks {
+            let x = start + next * size
+            let y = start + best * size
+            if op(x, y, false) || (!op(y, x, false) && op(next, best, false)) {
+                best = next
+            }
+        }
+        let pos = start + block * size
+        if best != block {
+            let src = start + best * size
+            for i in 0usize..size { let _ = op(pos + i, src + i, true) }
+            let _ = op(block, best, true)
+            if first_right == best { first_right = block }
+            else if first_right == block { first_right = best }
+        }
+        let right = first_right < blocks && !op(block, first_right, false)
+        if block == 0usize || right == from_right {
+            tail = pos
+            from_right = right
+        } else {
+            let (at, side) = merge_fragment(tail, pos, pos + size, from_right, scratch, op)
+            tail = at
+            from_right = side
+        }
+    }
+    insertion_rows(0usize, blocks, op)
+    let partial = start + blocks * size
+    if partial < end { merge_remainder(start, partial, end, scratch, op) }
+}
+
+// Stable in-place block merge sort. The tag and scratch regions never
+// overlap. Restore both before merging their first occurrences back in.
+fn stable_order(n: usize, op: fn(usize, usize, bool) -> bool) {
+    if n <= 16usize { insertion_rows(0usize, n, op); return }
+    let mut scan = 1usize
+    while scan < n && !op(scan, scan - 1usize, false) { scan += 1usize }
+    if scan == n { return }
+    let mut goal = 1usize
+    while goal <= (n - 1usize) / goal { goal *= 2usize }
+    let keys = collect_keys(n, goal * 2usize, op)
+    if keys == 1usize { return }
+    let mut tags = 1usize
+    while tags <= keys / 4usize { tags *= 2usize }
+
+    let mut start = keys
+    while start < n {
+        let end = if n - start > 16usize { start + 16usize } else { n }
+        insertion_rows(start, end, op)
+        start = end
+    }
+
+    let mut width = 16usize
+    while width < n - keys {
+        start = keys
+        while n - start > width {
+            let middle = start + width
+            let end = if n - middle > width { middle + width } else { n }
+            if op(middle, middle - 1usize, false) {
+                if width <= tags || tags == 1usize {
+                    let scratch = if width <= tags { tags } else { 0usize }
+                    let _ = merge_fragment(start, middle, end, false, scratch, op)
+                } else {
+                    merge_blocks(start, middle, end, tags, op)
+                }
+            }
+            start = end
+        }
+        if width >= n - keys - width { break }
+        width *= 2usize
+    }
+    insertion_rows(tags, tags + tags, op)
+    let _ = merge_fragment(0usize, keys, n, false, 0usize, op)
+}
+
 /// Stable O(n log n) sort for Copy rows, with one O(n) scratch buffer.
 /// On ties the left run wins, preserving the order of equivalent values.
 pub fn sort_buffered_by<T: Copy>(mut items: [T], less: fn(T, T) -> bool) {

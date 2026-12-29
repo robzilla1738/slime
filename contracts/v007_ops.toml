@@ -3355,6 +3355,7 @@ doc = "Keeps only elements for which pred returns true."
 [[builtins]]
 receiver = "Vec"
 method = "sort_by"
+std_mod = "collections"
 kind = "method"
 signature = "Vec<T>.sort_by(mut self, less: Fn(T, T) -> bool)"
 params = ["Fn(T,T)->Bool"]
@@ -4371,6 +4372,7 @@ doc = "Swaps elements at i and j."
 [[builtins]]
 receivers = ["Array", "Slice"]
 method = "sort_by"
+std_mod = "collections"
 kind = "method"
 signature = "{R}.sort_by(mut self, less: Fn(T, T) -> bool)"
 params = ["Fn(T,T)->Bool"]
