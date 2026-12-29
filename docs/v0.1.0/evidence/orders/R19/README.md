@@ -93,9 +93,10 @@ R13 attack does not assert that those originals were supplied.
 
 ## Same-commit qualification
 
-Run three `ci.yml` manual dispatches sequentially on the accepted integration
-merge SHA. Each dispatch includes Linux, Mac ARM64, Mac Intel and Windows, so
-the three dispatches give three runs on each system. The `ci_result` promotion
+The integration push starts the first full `ci.yml` run on the accepted merge
+SHA. Then manually dispatch the workflow twice, sequentially, without moving
+the integration ref. Each run includes Linux, Mac ARM64, Mac Intel and Windows,
+so the three runs give three runs on each system. The `ci_result` promotion
 artifact names every required job and step, counts tests, records skips and
 checks the checkout SHA. Also run `qualify-linux.yml` with its candidate input
 set to the same SHA for sustained work, fault sweeps and installer proof.
@@ -103,6 +104,8 @@ Keep each run's raw artifacts and separately list any red check or named skip.
 
 ```sh
 git rev-parse v0.1.0/integration
+# The merge push starts run 1. Wait for it to finish before each dispatch.
+gh workflow run ci.yml --repo robzilla1738/slime --ref v0.1.0/integration
 gh workflow run ci.yml --repo robzilla1738/slime --ref v0.1.0/integration
 gh workflow run qualify-linux.yml --repo robzilla1738/slime --ref v0.1.0/integration -f candidate="$(git rev-parse v0.1.0/integration)"
 gh run view RUN_ID --repo robzilla1738/slime --json headSha,conclusion,jobs
