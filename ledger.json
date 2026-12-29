@@ -49,7 +49,14 @@
    "agent": "sage",
    "branch": "v0.1.0/work/Q01-register-independent-evaluation",
    "since": "2026-12-29T05:14:04Z",
-   "until": "2026-12-29T17:14:04Z"
+   "until": "2026-12-29T17:16:07Z",
+   "writes": [
+    "bench/evaluation",
+    "bench/v008/agents",
+    "bench/v008/manifest.toml",
+    "bench/v008/peers",
+    "docs/v0.0.8-roadmap.md"
+   ]
   },
   "R01": {
    "agent": "hale",
