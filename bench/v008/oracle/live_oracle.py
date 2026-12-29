@@ -19,6 +19,7 @@ I32_MIN = -2147483648
 I32_MAX = 2147483647
 COORD_MAX = 32767
 RADIUS_MAX = 65535
+MAX_DISTANCE_SQUARED = 2 * COORD_MAX * COORD_MAX
 TOP_K = 8
 TICK_PERIOD = 65534
 FRAME_MIN = 1
@@ -112,6 +113,8 @@ def _uint(value, high, code, name, low=0):
 def _keys(value, expected, code, label):
     if type(value) is not dict:
         raise LiveError(code, f"{label} must be an object")
+    if any(type(key) is not str for key in value):
+        raise LiveError(code, f"{label} keys must be strings")
     if set(value) != set(expected):
         missing = sorted(set(expected) - set(value))
         extra = sorted(set(value) - set(expected))
@@ -208,16 +211,14 @@ def rank_locations(snapshot, query):
 def check_selection(snapshot, query, observed):
     """Check one selection result exactly against the independent oracle."""
     expected = rank_locations(snapshot, query)
-    if type(observed) is not dict:
-        raise LiveError("MALFORMED_RESULT", "selection result must be an object")
-    if set(observed) != {"generation", "query", "results", "tick_seq"}:
-        raise LiveError("MALFORMED_RESULT", "selection result keys differ")
-    if (type(observed["generation"]) is not int
-            or type(observed["tick_seq"]) is not int
-            or type(observed["query"]) is not dict
-            or observed["generation"] != expected["generation"]
-            or observed["tick_seq"] != expected["tick_seq"]
-            or observed["query"] != expected["query"]):
+    _keys(observed, ("generation", "query", "results", "tick_seq"),
+          "MALFORMED_RESULT", "selection result")
+    generation = _uint(observed["generation"], U64_MAX, "MALFORMED_RESULT", "generation")
+    tick_seq = _uint(observed["tick_seq"], U64_MAX, "MALFORMED_RESULT", "tick_seq")
+    observed_query = validate_query(observed["query"], code="MALFORMED_RESULT")
+    if (generation != expected["generation"]
+            or tick_seq != expected["tick_seq"]
+            or observed_query != expected["query"]):
         raise LiveError("RESULT_HEADER_MISMATCH",
                         "selection generation, tick_seq or query differs from oracle")
     rows = observed["results"]
@@ -227,7 +228,8 @@ def check_selection(snapshot, query, observed):
         if type(row) is not dict or set(row) != {"distance_squared", "id"}:
             raise LiveError("MALFORMED_RESULT", "result row keys differ")
         if (type(row["distance_squared"]) is not int or type(row["id"]) is not int
-                or row["distance_squared"] < 0 or not 0 <= row["id"] <= U32_MAX):
+                or not 0 <= row["distance_squared"] <= MAX_DISTANCE_SQUARED
+                or not 0 <= row["id"] <= U32_MAX):
             raise LiveError("MALFORMED_RESULT", "result row has invalid integer")
     if len(rows) > TOP_K:
         raise LiveError("MALFORMED_RESULT", "result has more than eight rows")
@@ -342,9 +344,9 @@ def _sha256_hex(value, code, name):
 
 def _validate_raster(raster):
     _keys(raster, ("mode", "profile", "sha256"), "malformed_trace", "raster")
-    if raster["mode"] not in ("cpu_reference", "device"):
+    if type(raster["mode"]) is not str or raster["mode"] not in ("cpu_reference", "device"):
         raise LiveError("UNREGISTERED_TOLERANCE", "unknown raster mode")
-    if raster["profile"] not in TOLERANCE_PROFILES:
+    if type(raster["profile"]) is not str or raster["profile"] not in TOLERANCE_PROFILES:
         raise LiveError("UNREGISTERED_TOLERANCE",
                         f"tolerance profile {raster['profile']!r} is not registered")
     _sha256_hex(raster["sha256"], "RASTER_MISMATCH", "raster sha256")
@@ -394,27 +396,38 @@ def check_frame(snapshot, query, frame, reference_raster_sha256=None):
         _uint(frame["height"], FRAME_MAX, "LOGICAL_FRAME_MISMATCH", "height", low=FRAME_MIN)
         _uint(frame["generation"], U64_MAX, "LOGICAL_FRAME_MISMATCH", "generation")
         _uint(frame["tick_seq"], U64_MAX, "LOGICAL_FRAME_MISMATCH", "tick_seq")
+        frame_query = validate_query(frame["query"], code="LOGICAL_FRAME_MISMATCH")
+        _sha256_hex(frame["state_sha256"], "LOGICAL_FRAME_MISMATCH", "state_sha256")
     except LiveError as error:
         raise LiveError("LOGICAL_FRAME_MISMATCH", error.detail) from error
     if frame["generation"] != snapshot["generation"] or frame["tick_seq"] != snapshot["tick_seq"]:
         raise LiveError("LOGICAL_FRAME_MISMATCH", "frame generation or tick_seq differs")
-    if frame["query"] != query:
+    if frame_query != query:
         raise LiveError("LOGICAL_FRAME_MISMATCH", "frame query differs")
     if frame["state_sha256"] != snapshot_digest(snapshot):
         raise LiveError("LOGICAL_FRAME_MISMATCH", "frame state_sha256 differs")
-    expected_ids = [row["id"] for row in _rank_validated(snapshot["locations"], query)]
-    if frame["selected_ids"] != expected_ids:
+    selected = frame["selected_ids"]
+    if type(selected) is not list or len(selected) > TOP_K:
         raise LiveError("LOGICAL_FRAME_MISMATCH",
-                        f"selected IDs {frame['selected_ids']} != {expected_ids}")
-    raster = frame.get("raster")
-    if raster is not None:
+                        "selected_ids must be a list of at most eight u32 IDs")
+    checked_ids = []
+    for ident in selected:
+        if type(ident) is not int or not 0 <= ident <= U32_MAX:
+            raise LiveError("LOGICAL_FRAME_MISMATCH", "selected_ids must contain only u32 IDs")
+        checked_ids.append(ident)
+    expected_ids = [row["id"] for row in _rank_validated(snapshot["locations"], query)]
+    if checked_ids != expected_ids:
+        raise LiveError("LOGICAL_FRAME_MISMATCH",
+                        f"selected IDs {checked_ids} != {expected_ids}")
+    if "raster" in frame:
+        raster = frame["raster"]
         if type(raster) is not dict:
             raise LiveError("LOGICAL_FRAME_MISMATCH", "raster must be an object")
         _keys(raster, ("mode", "profile", "sha256"), "LOGICAL_FRAME_MISMATCH", "raster")
-        if raster["profile"] not in TOLERANCE_PROFILES:
+        if type(raster["profile"]) is not str or raster["profile"] not in TOLERANCE_PROFILES:
             raise LiveError("UNREGISTERED_TOLERANCE",
                             f"tolerance profile {raster['profile']!r} is not registered")
-        if raster["mode"] not in ("cpu_reference", "device"):
+        if type(raster["mode"]) is not str or raster["mode"] not in ("cpu_reference", "device"):
             raise LiveError("UNREGISTERED_TOLERANCE", "unknown raster mode")
         _sha256_hex(raster["sha256"], "RASTER_MISMATCH", "raster sha256")
         if reference_raster_sha256 is not None:
@@ -422,6 +435,7 @@ def check_frame(snapshot, query, frame, reference_raster_sha256=None):
             if raster["sha256"] != reference_raster_sha256:
                 raise LiveError("RASTER_MISMATCH", "raster digest differs from reference")
     elif reference_raster_sha256 is not None:
+        _sha256_hex(reference_raster_sha256, "RASTER_MISMATCH", "reference raster sha256")
         raise LiveError("RASTER_MISMATCH", "reference raster required but frame has none")
     return True
 

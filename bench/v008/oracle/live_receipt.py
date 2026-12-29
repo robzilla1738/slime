@@ -27,7 +27,11 @@ def _uint(value, high, name, low=0):
 
 
 def _keys(value, expected, label):
-    if type(value) is not dict or set(value) != set(expected):
+    if type(value) is not dict:
+        raise LiveError("malformed_request", f"{label} must be an object")
+    if any(type(key) is not str for key in value):
+        raise LiveError("malformed_request", f"{label} keys must be strings")
+    if set(value) != set(expected):
         raise LiveError("malformed_request", f"{label} keys differ")
     return value
 
@@ -253,6 +257,8 @@ def _first_difference(expected, observed, path="root"):
     if type(expected) is not type(observed):
         return f"{path}: expected type {type(expected).__name__}, got {type(observed).__name__}"
     if isinstance(expected, dict):
+        if any(type(key) is not str for key in observed):
+            return f"{path}: keys must be strings"
         if set(expected) != set(observed):
             missing = sorted(set(expected) - set(observed))
             extra = sorted(set(observed) - set(expected))
