@@ -649,8 +649,11 @@ fn moving_module_trust_rechecks_foreign_declarations() {
         let id = warm.set_file(PATH, text).file;
         let fresh = clean.set_file(PATH, text).file;
         let expected = clean.diagnostics_json(fresh);
-        if text == body || text == removed {
+        if text == removed {
             assert_eq!(expected.matches("E0221").count(), 18);
+        } else if text == body {
+            // Restoring send adds two calls to untrusted foreign functions.
+            assert_eq!(expected.matches("E0221").count(), 20);
         }
         assert_eq!(warm.diagnostics_json(id), expected);
         compare_index(&warm, &clean, id, text);
