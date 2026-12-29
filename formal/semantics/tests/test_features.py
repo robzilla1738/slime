@@ -1,0 +1,53 @@
+"""Executable H04 feature translations must be bound to the reviewed Slime source."""
+
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core_ast import parse
+from core_interp import interpret
+from h04_features import bindings, project, validate
+
+
+class FeatureTests(unittest.TestCase):
+    source = b"""pub fn main() {
+    let mut total = 0i32
+    let _unused = 1i32
+    for i in 0usize..4usize {
+        if i == 2usize { continue }
+        total += i.to_i32()
+    }
+    assert total == 4i32
+}
+"""
+
+    def test_every_feature_has_a_checked_translation(self):
+        self.assertEqual(len(bindings()), 70)
+        for key, item in bindings().items():
+            with self.subTest(feature=key):
+                validate(item)
+
+    def test_changed_slime_needs_retranslation(self):
+        row = "feature.lex_identifiers_keywords"
+        item = project(row, self.source)
+        self.assertEqual(interpret(parse(item.source))["value"], 0)
+        with self.assertRaises(ValueError):
+            project(row, self.source.replace(b"continue", b"break"))
+
+    def test_mutated_witness_must_trip_assertion(self):
+        source = project("feature.lex_identifiers_keywords", self.source).source
+        changed = source.replace("(eq i 2)", "(eq i 3)")
+        self.assertNotEqual(source, changed)
+        self.assertEqual(interpret(parse(changed))["trap"], "AssertFailed")
+
+    def test_legality_checks_respond_to_fixed_inputs(self):
+        for item in bindings().values():
+            if item.repair:
+                with self.subTest(item=item.reason):
+                    self.assertEqual(interpret(parse(item.repair))["value"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
