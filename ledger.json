@@ -224,42 +224,6 @@
     "std/a11y.slime"
    ]
   },
-  "R09": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R09-admit-the-next-jit-child-immediately",
-   "since": "2026-12-29T13:18:34Z",
-   "until": "2026-12-30T01:19:00Z",
-   "writes": [
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-check/src/t12.rs",
-    "crates/slime-cli/tests/r09_task_admission.rs",
-    "crates/slime-cli/tests/r09_task_graphs.rs",
-    "crates/slime-cranelift/src/buffer.rs",
-    "crates/slime-cranelift/src/conc.rs",
-    "crates/slime-cranelift/src/imports.rs",
-    "crates/slime-cranelift/src/lower.rs",
-    "crates/slime-cranelift/src/session.rs",
-    "crates/slime-cranelift/src/trampoline.rs",
-    "crates/slime-llvm/src/conc.rs",
-    "crates/slime-lower/examples/r09_graphs.rs",
-    "crates/slime-lower/src/t12.rs",
-    "crates/slime-lower/tests/t11_t12_t13_t14_t20_t21_parity.rs",
-    "crates/slime-mir/src/ir.rs",
-    "crates/slime-mir/src/no_alloc.rs",
-    "crates/slime-mir/src/no_alloc/tests.rs",
-    "crates/slime-mir/src/shake.rs",
-    "crates/slime-mir/src/trap.rs",
-    "crates/slime-mir/src/verify.rs",
-    "crates/slime-syntax/src/format.rs",
-    "crates/slime-syntax/src/parser.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-tasks/tests/r09_parked_query.rs",
-    "crates/slime-vm/src/vm.rs",
-    "docs/v0.0.10-runtime.md",
-    "runtime/slime-rt-tasks/slime_tasks.c",
-    "runtime/slime-rt-tasks/slime_tasks.h"
-   ]
-  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
