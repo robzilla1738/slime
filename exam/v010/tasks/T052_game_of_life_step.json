@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T052",
+  "slug": "game_of_life_step",
+  "title": "Conway's Game of Life step",
+  "category": "games",
+  "rust_shape": true,
+  "rust_shape_note": "grid cellular automaton / game loop step",
+  "prompt": "Read from standard input: the first line is two integers `R C` (rows, columns), followed by R lines of length C using `#` for live cells and `.` for dead cells. Compute one standard Conway's Game of Life step with finite, non-wrapping boundaries (a live cell with 2 or 3 live neighbors survives; a dead cell with exactly 3 live neighbors becomes alive). Print R lines of length C using `#` and `.`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3 3\n...\n###\n...\n",
+      "expected_stdout": ".#.\n.#.\n.#.\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 2\n##\n##\n",
+      "expected_stdout": "##\n##\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T052.json"
+}

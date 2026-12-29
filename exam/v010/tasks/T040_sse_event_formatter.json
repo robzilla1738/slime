@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T040",
+  "slug": "sse_event_formatter",
+  "title": "Server-Sent Events formatter",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read event lines from standard input. Each non-empty line is `<event_name> <data>` (split at the first single space; if there is no space, data is empty). Print each event as two lines `event: <name>` and `data: <data>`, followed by one blank line (including after the last event). Ignore empty lines and lines with an empty event name.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "tick 1\nmsg hello world\n",
+      "expected_stdout": "event: tick\ndata: 1\n\nevent: msg\ndata: hello world\n\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "ping\n",
+      "expected_stdout": "event: ping\ndata: \n\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T040.json"
+}

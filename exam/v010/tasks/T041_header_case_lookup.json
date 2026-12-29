@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T041",
+  "slug": "header_case_lookup",
+  "title": "Case-insensitive HTTP header lookup",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is the header name to find (trimmed), line 2 is an integer header count N, and the next N lines are headers formatted `Name: Value`. Match names case-insensitively after trimming surrounding whitespace. If multiple headers match, use the last one. Print the trimmed value of the last matching header, or `missing` if none matches. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "Content-Type\n2\ncontent-type: text/plain\nX-A: 1\n",
+      "expected_stdout": "text/plain\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x-a\n2\nX-A: first\nx-a: second\n",
+      "expected_stdout": "second\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T041.json"
+}

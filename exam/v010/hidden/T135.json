@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T135",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "ADD a\nADD b\nREMOVE 1\nPLAY\nNEXT\n",
+      "expected_stdout": "ok\nok\nok\nplaying b\nend\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "NEXT\n",
+      "expected_stdout": "err\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "ADD x\nPLAY\nREMOVE 1\nNEXT\n",
+      "expected_stdout": "ok\nplaying x\nok\nend\n"
+    }
+  ]
+}

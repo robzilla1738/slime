@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T150",
+  "slug": "weather_station_dashboard",
+  "title": "Weather station dashboard",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read measurements `<city> <temp> <humidity>` from standard input where temp and humidity are integer readings; ignore malformed lines. For each city compute the arithmetic mean of temperature and humidity truncating toward zero. Print `<city> temp=<mean temp> humidity=<mean humidity>` per city sorted by name, then `cities=<distinct city count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "Paris 20 50\nParis 22 60\nRome 30 40\n",
+      "expected_stdout": "Paris temp=21 humidity=55\nRome temp=30 humidity=40\ncities=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "bad\n",
+      "expected_stdout": "cities=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T150.json"
+}

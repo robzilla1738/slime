@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T112",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1\nKICK\n",
+      "expected_stdout": "kicked\nalive tick=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "3\nTICK 1\nTICK 1\n",
+      "expected_stdout": "alive tick=2\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "4\nTICK 2\n",
+      "expected_stdout": "alive tick=2\n"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T173",
+  "slug": "multi_key_sort_job",
+  "title": "Multi-key record sorter",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<a> <b> <c>` with three integers from standard input (ignore malformed lines). Sort rows by a ascending, then b descending, then c ascending, and print each original trimmed line in sorted order. Print nothing for no valid rows.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2 5 1\n1 3 9\n1 7 2\n",
+      "expected_stdout": "1 7 2\n1 3 9\n2 5 1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5 1 1\n",
+      "expected_stdout": "5 1 1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T173.json"
+}

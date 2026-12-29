@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T177",
+  "slug": "linear_regression_model",
+  "title": "Ordinary least squares line fit",
+  "category": "models",
+  "rust_shape": true,
+  "rust_shape_note": "Rust statistics/regression fitting over paired observations",
+  "prompt": "Read from standard input: line 1 is integer N (number of points, >= 2); next N lines are `x y` integer points. Fit ordinary least squares `y = slope*x + intercept`: slope = (N*sum(xy)-sum(x)*sum(y))/(N*sum(x^2)-sum(x)^2), intercept = (sum(y)-slope*sum(x))/N. Print `slope=<:.4> intercept=<:.4>` formatted to exactly four decimal places, or `ERR` if malformed or denominator is zero.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3\n1 3\n2 5\n3 7\n",
+      "expected_stdout": "slope=2.0000 intercept=1.0000\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\n0 1\n1 1\n2 1\n",
+      "expected_stdout": "slope=0.0000 intercept=1.0000\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T177.json"
+}

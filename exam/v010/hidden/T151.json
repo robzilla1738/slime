@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T151",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "x,-3\nx,3\n",
+      "expected_stdout": "x count=2 sum=0\ngroups=1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "only,4\n",
+      "expected_stdout": "only count=1 sum=4\ngroups=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "bad\n",
+      "expected_stdout": "groups=0\n"
+    }
+  ]
+}

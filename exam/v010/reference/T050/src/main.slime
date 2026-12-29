@@ -1,0 +1,32 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) { Ok(b) => b, Err(_) => Vec.<u8>.new() }
+    match str.from_utf8(bytes.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+}
+pub fn main() uses { Stdio, Net, Clock } {
+    let input = read_stdin()
+    let payload = input.trim_end()
+    let deadline = Clock.deadline_after_ns(5000000000u64)
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(x) => x, Err(_) => { println("listen_err"); return } }
+    let addr = match listener.local_addr() { Ok(x) => x, Err(_) => { let _ = listener.close(); println("addr_err"); return } }
+    let client = match Net.tcp_connect(addr, deadline) { Ok(x) => x, Err(_) => { let _ = listener.close(); println("connect_err"); return } }
+    let pair = match listener.accept(deadline) { Ok(x) => x, Err(_) => { let _ = client.close(); let _ = listener.close(); println("accept_err"); return } }
+    let (server, _peer) = pair
+    let out = match client.write(payload.as_bytes(), deadline) { Ok(_) => true, Err(_) => false }
+    if !out {
+        let _ = client.close(); let _ = server.close(); let _ = listener.close()
+        println("write_err"); return
+    }
+    let mut buf = [0u8; 256]
+    let n = match server.read(buf.as_slice(), deadline) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = client.close(); let _ = server.close(); let _ = listener.close()
+            println("read_err"); return
+        },
+    }
+    let got = match str.from_utf8(buf[0usize..n]) { Ok(s) => s, Err(_) => String.new() }
+    println("echo={got}")
+    let _ = client.close()
+    let _ = server.close()
+    let _ = listener.close()
+}

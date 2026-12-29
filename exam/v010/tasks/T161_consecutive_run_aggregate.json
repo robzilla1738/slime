@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T161",
+  "slug": "consecutive_run_aggregate",
+  "title": "Consecutive-key run aggregation",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read comma-separated `<key>,<value>` lines from standard input (ignore malformed lines or non-integer values). Collapse consecutive runs of the same key (after trimming key) by summing their values; a later run of the same key after a different key starts a new output entry. Print each run as `<key>:<summed value>` in order.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a,1\na,2\nb,5\na,3\n",
+      "expected_stdout": "a:3\nb:5\na:3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "k,4\n",
+      "expected_stdout": "k:4\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T161.json"
+}

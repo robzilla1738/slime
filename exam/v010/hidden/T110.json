@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T110",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "0 3\n",
+      "expected_stdout": "key=A\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "x y\n",
+      "expected_stdout": ""
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "3 0\n",
+      "expected_stdout": "key=*\n"
+    }
+  ]
+}

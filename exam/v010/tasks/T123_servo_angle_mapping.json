@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T123",
+  "slug": "servo_angle_mapping",
+  "title": "Servo angle to pulse mapping",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is two integers `min_pulse max_pulse`; each later non-empty line is an integer angle in degrees (ignore non-integer lines). Clamp each angle to 0..180, then compute `pulse = min_pulse + (max_pulse - min_pulse) * angle / 180` using integer division truncating toward zero. Print each pulse on its own line. Print `ERR` if the pulse line is missing/malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "500 2500\n0\n90\n180\n",
+      "expected_stdout": "500\n1500\n2500\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1000 2000\n-10\n200\n",
+      "expected_stdout": "1000\n2000\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T123.json"
+}

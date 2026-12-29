@@ -1,0 +1,73 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn rank_val(b: u8) -> i64 {
+    const R: str = "23456789TJQKA"
+    let mut i = 0usize
+    while i < R.len() {
+        if R.as_bytes()[i] == b { return i.to_i64() }
+        i += 1usize
+    }
+    -1i64
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let cards = input.trim().split_whitespace()
+    if cards.len() != 5usize { println("ERR"); return }
+    let mut rv: Vec<i64> = Vec.new()
+    let mut suits: Vec<u8> = Vec.new()
+    for card in cards {
+        let b = card.as_str().as_bytes()
+        let mut r = 0u8
+        let mut s = 0u8
+        if b.len() == 3usize && b[0] == 49u8 && b[1] == 48u8 { r = 84u8; s = b[2] }
+        else if b.len() == 2usize { r = b[0]; s = b[1] }
+        else { println("ERR"); return }
+        if r >= 97u8 && r <= 122u8 { r -= 32u8 }
+        if s >= 97u8 && s <= 122u8 { s -= 32u8 }
+        let v = rank_val(r)
+        if v < 0i64 || (s != 83u8 && s != 72u8 && s != 68u8 && s != 67u8) { println("ERR"); return }
+        rv.push(v); suits.push(s)
+    }
+    let mut counts: [i64; 13] = [0i64; 13]
+    let mut i = 0usize
+    while i < 5usize { counts[rv[i].to_usize()] += 1i64; i += 1usize }
+    let mut vals: Vec<i64> = Vec.new()
+    let mut uniq: Vec<i64> = Vec.new()
+    i = 0usize
+    while i < 13usize {
+        if counts[i] > 0i64 { vals.push(counts[i]); uniq.push(i.to_i64()) }
+        i += 1usize
+    }
+    let mut sorted_vals: Vec<i64> = Vec.new()
+    for v in vals { sorted_vals.push(v) }
+    sorted_vals.sort_by(|a, b| a > b)
+    let flush = suits[0] == suits[1] && suits[1] == suits[2] && suits[2] == suits[3] && suits[3] == suits[4]
+    let mut straight = uniq.len() == 5usize
+    if straight {
+        let mut consec = 0i64
+        i = 0usize
+        while i < 4usize { if uniq[i + 1usize] == uniq[i] + 1i64 { consec += 1i64 }; i += 1usize }
+        let wheel = uniq[0] == 0i64 && uniq[1] == 1i64 && uniq[2] == 2i64 && uniq[3] == 3i64 && uniq[4] == 12i64
+        if consec != 4i64 && !wheel { straight = false }
+    }
+    let v0 = sorted_vals[0]
+    let v1 = if sorted_vals.len() > 1usize { sorted_vals[1] } else { 0i64 }
+    if straight && flush { println("straight_flush") }
+    else if v0 == 4i64 { println("four_of_kind") }
+    else if v0 == 3i64 && v1 == 2i64 { println("full_house") }
+    else if flush { println("flush") }
+    else if straight { println("straight") }
+    else if v0 == 3i64 { println("three_of_kind") }
+    else if v0 == 2i64 && v1 == 2i64 { println("two_pair") }
+    else if v0 == 2i64 { println("one_pair") }
+    else { println("high_card") }
+}

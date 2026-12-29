@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T017",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "k\n1\n",
+      "expected_stdout": "| k |\n| - |\n| 1 |\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "id,label\n1,x\n2,long\n",
+      "expected_stdout": "| id | label |\n| -- | ----- |\n| 1  | x     |\n| 2  | long  |\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "h1,h2\n,val\n",
+      "expected_stdout": "| h1 | h2  |\n| -- | --- |\n|    | val |\n"
+    }
+  ]
+}

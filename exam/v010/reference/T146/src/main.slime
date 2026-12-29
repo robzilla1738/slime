@@ -1,0 +1,33 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut vol: Map<String, i64> = Map.new()
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 5usize && p[0usize].as_str() == "EXERCISE" {
+            let s = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+            let r = match p[3usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+            let w = match p[4usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+            let k = p[1usize].as_str()
+            let prev = match vol.get(k) { Some(v) => v, None => 0i64 }
+            vol.insert(String.from(k), prev + s * r * w)
+        }
+    }
+    let mut ks = vol.keys(); ks.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    let mut total = 0i64
+    for k in ks {
+        let v = match vol.get(k.as_str()) { Some(x) => x, None => 0i64 }
+        println("{k}={v}"); total += v
+    }
+    println("total={total}")
+}

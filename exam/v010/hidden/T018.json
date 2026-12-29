@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T018",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\n\n",
+      "expected_stdout": "unique=0 total=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "a\nb\nc\nd\na\n",
+      "expected_stdout": "a\nb\nc\nd\nunique=4 total=5\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "x\nx\nx\nx\n",
+      "expected_stdout": "x\nunique=1 total=4\n"
+    }
+  ]
+}

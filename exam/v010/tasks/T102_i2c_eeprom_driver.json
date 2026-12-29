@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T102",
+  "slug": "i2c_eeprom_driver",
+  "title": "I2C EEPROM byte driver",
+  "category": "device_drivers",
+  "rust_shape": true,
+  "rust_shape_note": "embedded I2C EEPROM register/byte access driver",
+  "prompt": "Simulate a 16-byte I2C EEPROM initialized to all zeros. Read commands from standard input, one per line: `WRITE <address> <value>` sets byte at 0..15 to integer 0..255 and prints `ok`, or prints `err` if invalid/out of range/non-integer; `READ <address>` prints the byte value in decimal at 0..15, or `err` if out of range/non-integer; other lines print `err`. Finally print `mem=<16 comma-separated byte values from address 0 to 15>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "WRITE 3 42\nREAD 3\n",
+      "expected_stdout": "ok\n42\nmem=0,0,0,42,0,0,0,0,0,0,0,0,0,0,0,0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "WRITE 20 1\nREAD 0\n",
+      "expected_stdout": "err\n0\nmem=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T102.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T089",
+  "slug": "semaphore_simulator",
+  "title": "Counting semaphore simulator",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is the initial number of permits (integer); each later line is `P <pid>` or `V`. `P pid` takes a permit and prints `go` if one is available, otherwise queues pid and prints `wait`. `V` wakes the oldest waiter and prints `go <pid>` leaving permits unchanged, or if there is no waiter increments permits and prints `ok`. Unknown commands print `err`. Finally print `permits=<n> waiting=<count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1\nP a\nP b\nV\nV\n",
+      "expected_stdout": "go\nwait\ngo b\nok\npermits=1 waiting=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2\nV\nP a\n",
+      "expected_stdout": "ok\ngo\npermits=2 waiting=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T089.json"
+}

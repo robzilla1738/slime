@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T019",
+  "slug": "mini_template_engine",
+  "title": "Mustache-style template renderer",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines from standard input. Lines before the first line equal to exactly `--` are `key=value` definitions (split at the first `=`, later definitions win; ignore lines without `=`). Everything after the `--` line is the template (if there is no `--`, the template is empty). Replace each `{{key}}` placeholder with the matching value. If a key is undefined, substitute `<missing:key>`. Leave text without placeholders unchanged and join template lines with newlines. Print the rendered template followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "name=Ada\nlang=Slime\n--\nHello {{name}}, welcome to {{lang}}!\n",
+      "expected_stdout": "Hello Ada, welcome to Slime!\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a=1\n--\n{{a}}+{{a}}={{missing}}\n",
+      "expected_stdout": "1+1=<missing:missing>\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T019.json"
+}

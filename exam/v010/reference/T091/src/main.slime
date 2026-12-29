@@ -1,0 +1,55 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let n = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let toks = lines[1usize].split_whitespace()
+    if toks.len().to_i64() != n { println("ERR"); return }
+    let mut nxt: Vec<i64> = Vec.new()
+    for t in toks {
+        let v = match t.as_str().parse.<i64>() { Ok(x) => x, Err(_) => -99i64 }
+        nxt.push(v)
+    }
+    let mut li = 2usize
+    while li < lines.len() {
+        let st = match lines[li].trim().parse.<i64>() { Ok(v) => v, Err(_) => -99i64 }
+        li += 1usize
+        if st < 0i64 || st >= n { println("invalid"); continue }
+        let mut seen: Vec<i64> = Vec.new()
+        let mut chain: Vec<i64> = Vec.new()
+        let mut cur = st
+        let mut looped = false
+        while cur != -1i64 {
+            if cur < 0i64 || cur >= n { looped = true; break }
+            let mut dup = false
+            let mut k = 0usize
+            while k < seen.len() { if seen[k] == cur { dup = true }; k += 1usize }
+            if dup { looped = true; break }
+            seen.push(cur); chain.push(cur)
+            cur = nxt[cur.to_usize()]
+        }
+        if looped { println("loop") }
+        else {
+            let mut s = String.new()
+            s.push_str("chain ")
+            let mut k = 0usize
+            while k < chain.len() {
+                if k > 0usize { s.push_str("->") }
+                s.push_str(chain[k].to_string().as_str())
+                k += 1usize
+            }
+            println(s)
+        }
+    }
+}

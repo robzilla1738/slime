@@ -1,0 +1,31 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T006",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "",
+      "expected_stdout": "\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "a",
+      "expected_stdout": "YQ==\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "ab",
+      "expected_stdout": "YWI=\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "abc",
+      "expected_stdout": "YWJj\n"
+    },
+    {
+      "name": "hidden-5",
+      "stdin": "The quick brown fox.\n",
+      "expected_stdout": "VGhlIHF1aWNrIGJyb3duIGZveC4K\n"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T165",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "4\n-1 k 2\n",
+      "expected_stdout": "bucket -4 k=2\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "3\nbad\n",
+      "expected_stdout": ""
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "2\n0 b 1\n0 a 2\n0 a 3\n",
+      "expected_stdout": "bucket 0 a=5 b=1\n"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T026",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "GET / HTTP/1.1\r\n\r\n",
+      "expected_stdout": "method=GET\ntarget=/\npath=/\nquery=\nversion=HTTP/1.1\nbody_len=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "DELETE /a/b?k=v&z=9 HTTP/1.1\r\nX-A: 1\r\nX-B: two \r\n\r\nbody!",
+      "expected_stdout": "method=DELETE\ntarget=/a/b?k=v&z=9\npath=/a/b\nquery=k=v&z=9\nversion=HTTP/1.1\nheader X-A=1\nheader X-B=two\nbody_len=5\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "BADLINE\n",
+      "expected_stdout": "ERR\n"
+    }
+  ]
+}

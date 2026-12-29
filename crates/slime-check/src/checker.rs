@@ -3005,7 +3005,7 @@ impl<'a> Checker<'a> {
                 Literal::Bool(_) => Ty::Bool,
             },
             HirExprKind::Path { segments, res } => {
-                self.check_path_res(expr.id, segments, res, expr.span)
+                self.check_path_res(expr.id, segments, res, expr.span, expected)
             }
             HirExprKind::EnumShorthand { name, args } => {
                 self.check_enum_shorthand(name, args.as_deref(), expected, expr.span)
@@ -3328,7 +3328,15 @@ impl<'a> Checker<'a> {
                 if self.non_copy_index_ids.contains(&base.id)
                     && matches!(self.tctx.resolve(&ty), Ty::Str | Ty::Slice(_))
                 {
-                    self.temp_row_view_ids.insert(expr.id);
+                    // An indexed str is already a view. Its subviews borrow
+                    // the backing bytes, not the Vec slot holding the descriptor.
+                    let edition = self.hir.source_editions.get(&expr.span.file).copied().unwrap_or(self.edition);
+                    let indexed_str = edition == Edition::V05
+                        && matches!(base.kind, HirExprKind::Index { .. })
+                        && self.expr_types.get(&base.id).is_some_and(|t| self.tctx.resolve(t) == Ty::Str);
+                    if !indexed_str {
+                        self.temp_row_view_ids.insert(expr.id);
+                    }
                 }
                 ty
             }
@@ -3806,7 +3814,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_path_res(&mut self, id: HirId, segments: &[String], res: &Resolution, span: Span) -> Ty {
+    fn check_path_res(
+        &mut self,
+        id: HirId,
+        segments: &[String],
+        res: &Resolution,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
         match res {
             Resolution::Local(lid) => {
                 if let Some((_, split)) = self.split_owners.iter().find(|(owner, _)| owner == lid) {
@@ -3950,7 +3965,12 @@ impl<'a> Checker<'a> {
                         self.gpu_error(span, "GPU types and operations cannot be used as values");
                         Ty::Error
                     }
-                    BuiltinSym::None => Ty::Option(Box::new(self.tctx.fresh(InferKind::General))),
+                    // A broken sibling branch may have type Error and supply no
+                    // constraints. The expected Option still determines None.
+                    BuiltinSym::None => match expected.map(|ty| self.tctx.resolve(ty)) {
+                        Some(option @ Ty::Option(_)) => option,
+                        _ => Ty::Option(Box::new(self.tctx.fresh(InferKind::General))),
+                    },
                     BuiltinSym::Some => {
                         let t = self.tctx.fresh(InferKind::General);
                         Ty::Fn {
@@ -4057,12 +4077,36 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if let Some(call_args) = args {
-            for a in call_args {
-                let _ = self.check_expr(&a.value, None);
+        // Built-in sums have no user enum definition. They still require
+        // the declared variant and payload. Treating the expected type as
+        // the result of an arbitrary shorthand can invent a checked buffer
+        // where MIR only has a unit value.
+        let payload = match (&resolved_exp, name) {
+            (Some(Ty::Option(_)), "None") if args.is_none() => return resolved_exp.unwrap_or(Ty::Error),
+            (Some(Ty::Option(inner)), "Some")
+            | (Some(Ty::Result(inner, _)), "Ok")
+            | (Some(Ty::Result(_, inner)), "Err") => Some(inner.as_ref()),
+            _ => None,
+        };
+        if let (Some(expected), Some([arg])) = (payload, args) {
+            let actual = self.check_expr(&arg.value, Some(expected));
+            self.record_move(&arg.value, expected);
+            if !self.tctx.unify_coerce(&actual, expected) {
+                self.type_mismatch(arg.span, expected, &actual);
             }
+            return resolved_exp.unwrap_or(Ty::Error);
         }
-        resolved_exp.unwrap_or(Ty::Error)
+        for arg in args.unwrap_or_default() {
+            let _ = self.check_expr(&arg.value, None);
+        }
+        if payload.is_some() {
+            self.diagnostics.push(Diagnostic::error("variant expects one argument")
+                .with_code("E0309").with_primary(span, "incorrect variant payload"));
+        } else if !matches!(resolved_exp, Some(Ty::Error)) {
+            self.diagnostics.push(Diagnostic::error(format!("cannot resolve variant `.{name}`"))
+                .with_code("E0305").with_primary(span, "expected an enum declaring this variant"));
+        }
+        Ty::Error
     }
 
     fn emit_unknown_variant(

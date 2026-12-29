@@ -1,0 +1,50 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut start = String.new()
+    let mut have_start = false
+    let mut froms: Vec<String> = Vec.new()
+    let mut tos: Vec<String> = Vec.new()
+    for raw in input.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize { continue }
+        if !have_start { start = String.from(line); have_start = true; continue }
+        match line.split_once("->") {
+            Some((a, b)) => { froms.push(String.from(a.trim())); tos.push(String.from(b.trim())) },
+            None => {},
+        }
+    }
+    if !have_start { println("loop"); return }
+    let mut cur = start
+    let mut seen: Vec<String> = Vec.new()
+    let mut hops = 0i64
+    while true {
+        let mut next = String.new()
+        let mut found = false
+        let mut i = 0usize
+        while i < froms.len() {
+            if froms[i].as_str() == cur.as_str() { next = String.from(tos[i].as_str()); found = true; break }
+            i += 1usize
+        }
+        if !found { break }
+        let mut looping = false
+        let mut j = 0usize
+        while j < seen.len() { if seen[j].as_str() == cur.as_str() { looping = true; break }; j += 1usize }
+        if looping { println("loop hops={hops}"); return }
+        seen.push(String.from(cur.as_str()))
+        cur = String.from(next.as_str())
+        hops += 1i64
+        if hops > 1000i64 { println("loop"); return }
+    }
+    println("{cur} hops={hops}")
+}

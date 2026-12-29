@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T048",
+  "slug": "cursor_pagination",
+  "title": "Cursor pagination page generator",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is page size N (non-negative integer), line 2 is a cursor integer, and each later non-empty line is one integer id. Sort ids ascending and remove duplicates. Return up to N ids strictly greater than the cursor in ascending order, one per line. Then print `next=<last returned id, or the input cursor if none>` on its own line. If the first two lines are missing print `next=`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\n0\n5\n1\n3\n2\n",
+      "expected_stdout": "1\n2\nnext=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\n2\n2\n3\n4\n5\n",
+      "expected_stdout": "3\n4\n5\nnext=5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T048.json"
+}

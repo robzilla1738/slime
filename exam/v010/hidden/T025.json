@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T025",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "--a=1\n--a=2\n--b=3\n",
+      "expected_stdout": "kvs=2 flags=0 short=0 pos=0 term=no\nkv a=2\nkv b=3\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "a\nb\n",
+      "expected_stdout": "kvs=0 flags=0 short=0 pos=2 term=no\npos a\npos b\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "--flag\n--flag\n-x\n-y\n",
+      "expected_stdout": "kvs=0 flags=1 short=2 pos=0 term=no\nflag flag\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "",
+      "expected_stdout": "kvs=0 flags=0 short=0 pos=0 term=no\n"
+    }
+  ]
+}

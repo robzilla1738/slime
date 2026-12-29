@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T011",
+  "slug": "semver_compare_cli",
+  "title": "Semantic version comparator",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line containing two space-separated version strings `a b`. Each version is exactly three non-negative decimal integers separated by dots (`MAJOR.MINOR.PATCH`), with no pre-release or build suffix. Print `-1` if `a < b`, `0` if equal, and `1` if `a > b`, comparing numeric fields in order. If the line does not have exactly two valid versions, print `ERR`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1.2.3 1.10.0\n",
+      "expected_stdout": "-1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2.0.1 2.0.1\n",
+      "expected_stdout": "0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T011.json"
+}

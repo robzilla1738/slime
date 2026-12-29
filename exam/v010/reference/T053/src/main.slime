@@ -1,0 +1,100 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn slide(v: [i64], rev: bool) -> [i64; 4] {
+    let mut src: [i64; 4] = [0i64; 4]
+    let mut i = 0usize
+    while i < 4usize {
+        src[i] = if rev { v[3usize - i] } else { v[i] }
+        i += 1usize
+    }
+    let mut tmp: [i64; 4] = [0i64; 4]
+    let mut n = 0usize
+    i = 0usize
+    while i < 4usize {
+        if src[i] != 0i64 {
+            tmp[n] = src[i]
+            n += 1usize
+        }
+        i += 1usize
+    }
+    let mut merged: [i64; 4] = [0i64; 4]
+    let mut m = 0usize
+    i = 0usize
+    while i < n {
+        if i + 1usize < n && tmp[i] == tmp[i + 1usize] {
+            merged[m] = tmp[i] * 2i64
+            m += 1usize
+            i += 2usize
+        } else {
+            merged[m] = tmp[i]
+            m += 1usize
+            i += 1usize
+        }
+    }
+    let mut out: [i64; 4] = [0i64; 4]
+    i = 0usize
+    while i < m {
+        out[if rev { 3usize - i } else { i }] = merged[i]
+        i += 1usize
+    }
+    out
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 5usize { println("ERR"); return }
+    let mut grid: [i64; 16] = [0i64; 16]
+    let mut r = 0usize
+    while r < 4usize {
+        let p = lines[r].split_whitespace()
+        if p.len() < 4usize { println("ERR"); return }
+        let mut c = 0usize
+        while c < 4usize {
+            let v = match p[c].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+            grid[r * 4usize + c] = v
+            c += 1usize
+        }
+        r += 1usize
+    }
+    let dir = lines[4usize].trim()
+    let mut out: [i64; 16] = [0i64; 16]
+    if dir == "L" || dir == "R" {
+        let rev = dir == "R"
+        r = 0usize
+        while r < 4usize {
+            let mut row: [i64; 4] = [0i64; 4]
+            let mut c = 0usize
+            while c < 4usize { row[c] = grid[r * 4usize + c]; c += 1usize }
+            let s = slide(row, rev)
+            c = 0usize
+            while c < 4usize { out[r * 4usize + c] = s[c]; c += 1usize }
+            r += 1usize
+        }
+    } else if dir == "U" || dir == "D" {
+        let rev = dir == "D"
+        let mut c = 0usize
+        while c < 4usize {
+            let mut col: [i64; 4] = [0i64; 4]
+            let mut rr = 0usize
+            while rr < 4usize { col[rr] = grid[rr * 4usize + c]; rr += 1usize }
+            let s = slide(col, rev)
+            rr = 0usize
+            while rr < 4usize { out[rr * 4usize + c] = s[rr]; rr += 1usize }
+            c += 1usize
+        }
+    } else { println("ERR"); return }
+    r = 0usize
+    while r < 4usize {
+        println("{out[r * 4usize]} {out[r * 4usize + 1usize]} {out[r * 4usize + 2usize]} {out[r * 4usize + 3usize]}")
+        r += 1usize
+    }
+}

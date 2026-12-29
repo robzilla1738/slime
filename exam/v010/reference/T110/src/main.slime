@@ -1,0 +1,26 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let keys = "123A456B789C*0#D"
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() != 2usize { continue }
+        let r = match p[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { continue } }
+        let c = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { continue } }
+        if r >= 0i64 && r < 4i64 && c >= 0i64 && c < 4i64 {
+            let idx = (r * 4i64 + c).to_usize()
+            let k = keys[idx..idx + 1usize]
+            println("key={k}")
+        } else { println("none") }
+    }
+}

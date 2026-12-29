@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T032",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\n",
+      "expected_stdout": "Cookie:\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "x=\ny = 2\n",
+      "expected_stdout": "Cookie: x=; y=2\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "k=a=b\nz=9\n",
+      "expected_stdout": "Cookie: k=a=b; z=9\n"
+    }
+  ]
+}

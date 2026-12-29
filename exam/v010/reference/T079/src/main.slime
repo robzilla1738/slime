@@ -1,0 +1,53 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut data: Map<String, String> = Map.new()
+    for raw in input.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize { continue }
+        if line == "CHK" {
+            let mut ks = data.keys()
+            ks.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+            let mut s = String.new()
+            s.push_str("chk=")
+            let mut j = 0usize
+            while j < ks.len() {
+                if j > 0usize { s.push_str(",") }
+                let v = match data.get(ks[j].as_str()) { Some(x) => x, None => "" }
+                s.push_str(ks[j].as_str()); s.push_str(":"); s.push_str(v)
+                j += 1usize
+            }
+            println(s)
+        } else {
+            let mut it = line.split_whitespace()
+            let parts = line.split(" ")
+            let op = parts[0usize]
+            if op == "SET" && parts.len() >= 3usize {
+                let k = parts[1usize]
+                // value is rest after second space
+                let prefix = "SET ".len() + k.len() + 1usize
+                if prefix <= line.len() { data.insert(String.from(k), String.from(line[prefix..line.len()])) }
+            } else if op == "DEL" && parts.len() >= 2usize {
+                let _ = data.remove(parts[1usize])
+            }
+        }
+    }
+    let mut ks = data.keys()
+    ks.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    for k in ks {
+        let v = match data.get(k.as_str()) { Some(x) => x, None => "" }
+        println("{k}={v}")
+    }
+    let n = data.len()
+    println("count={n}")
+}

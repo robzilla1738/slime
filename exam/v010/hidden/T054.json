@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T054",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1 3\nSFF\nRRL\n",
+      "expected_stdout": "dead step=3 score=2\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "2 2\nS.\n..\nRD",
+      "expected_stdout": "alive length=1 score=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "3 3\nS..\n...\n...\nRRDLLU\n",
+      "expected_stdout": "alive length=1 score=0\n"
+    }
+  ]
+}

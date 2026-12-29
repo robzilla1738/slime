@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T167",
+  "slug": "matrix_transpose_job",
+  "title": "Matrix transpose job",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `R C`; next R lines each contain C space-separated integers. Print the transposed matrix: C lines each with R space-separated integers. Print `ERR` if dimensions are malformed or a row has the wrong count/non-integers.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2 3\n1 2 3\n4 5 6\n",
+      "expected_stdout": "1 4\n2 5\n3 6\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 1\n7\n",
+      "expected_stdout": "7\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T167.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T028",
+  "slug": "token_bucket_limiter",
+  "title": "Token-bucket rate limiter",
+  "category": "servers",
+  "rust_shape": true,
+  "rust_shape_note": "tower/governor style token bucket admission middleware",
+  "prompt": "Read lines from standard input. The first line is `capacity refill_rate` (non-negative integers). The bucket starts full at `capacity`. Each later line is either `t <delta_ticks>` (add `delta_ticks * refill_rate` tokens, capped at capacity) or `r <tokens>` (if at least that many tokens are available, subtract them and print `allow`; otherwise print `deny`). Ignore empty lines. After all events print `tokens=<remaining>` on its own line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "5 2\nt 1\nr 5\nr 1\nt 2\nr 4\n",
+      "expected_stdout": "allow\ndeny\nallow\ntokens=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3 1\nr 4\nr 3\n",
+      "expected_stdout": "deny\nallow\ntokens=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T028.json"
+}

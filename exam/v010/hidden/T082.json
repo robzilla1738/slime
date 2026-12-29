@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T082",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "MAP 0 9\nMAP 0 10\nACCESS 0\n",
+      "expected_stdout": "ok\nok\nppn=10\nmappings=1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "UNMAP 3\n",
+      "expected_stdout": "fault\nmappings=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "MAP 7 1\nMAP 8 2\n",
+      "expected_stdout": "ok\nok\nmappings=2\n"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { println("ERR"); return }
+    let w = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if w <= 0i64 { println("ERR"); return }
+    let mut bs: Vec<i64> = Vec.new(); let mut cs: Vec<i64> = Vec.new()
+    let mut i = 1usize
+    while i < lines.len() {
+        let t = lines[i].trim(); i += 1usize
+        if t.len() == 0usize { continue }
+        match t.parse.<i64>() {
+            Ok(v) => {
+                let mut q = v / w
+                if v % w != 0i64 && v < 0i64 { q -= 1i64 }
+                let b = q * w
+                let mut idx = -1i64
+                let mut j = 0usize
+                while j < bs.len() { if bs[j] == b { idx = j.to_i64(); break }; j += 1usize }
+                if idx < 0i64 { bs.push(b); cs.push(1i64) } else { cs[idx.to_usize()] += 1i64 }
+            },
+            Err(_) => {},
+        }
+    }
+    let n = bs.len()
+    let mut order: Vec<usize> = Vec.new(); i = 0usize
+    while i < n { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < n { let mut best = a; let mut b = a + 1usize; while b < n { if bs[order[b]] < bs[order[best]] { best = b }; b += 1usize }; if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }; a += 1usize }
+    i = 0usize
+    while i < n { let k = order[i]; println("{bs[k]}:{cs[k]}"); i += 1usize }
+}

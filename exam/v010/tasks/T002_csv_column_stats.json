@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T002",
+  "slug": "csv_column_stats",
+  "title": "CSV numeric column statistics",
+  "category": "tools",
+  "rust_shape": true,
+  "rust_shape_note": "csv crate style typed column statistics CLI",
+  "prompt": "Read a comma-separated table from standard input. The first non-empty line is a header of column names (trim surrounding spaces). Every later non-empty line has one signed decimal integer per column (no quoted fields). Ignore blank lines. For each column in header order, print `<name> sum=<sum> min=<min> max=<max> mean=<mean>` where `<mean>` is the arithmetic mean formatted with exactly two decimal places, rounded to the nearest hundredth with exact halves rounded away from zero. Print one line per column.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "qty,price\n10,150\n4,600\n8,75\n",
+      "expected_stdout": "qty sum=22 min=4 max=10 mean=7.33\nprice sum=825 min=75 max=600 mean=275.00\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a,b\n-3,2\n-4,4\n",
+      "expected_stdout": "a sum=-7 min=-4 max=-3 mean=-3.50\nb sum=6 min=2 max=4 mean=3.00\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T002.json"
+}

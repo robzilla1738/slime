@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T178",
+  "slug": "matrix_determinant_3x3",
+  "title": "3x3 matrix determinant",
+  "category": "models",
+  "rust_shape": true,
+  "rust_shape_note": "Rust linear algebra determinant kernel",
+  "prompt": "Read exactly nine whitespace-separated integers from standard input representing a 3x3 matrix in row-major order. Compute its integer determinant `a(ei-fh) - b(di-fg) + c(dh-eg)` and print it on one line. Print `ERR` if there are not exactly nine integer tokens.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 2 3\n4 5 6\n7 8 9\n",
+      "expected_stdout": "0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 0 1\n1 3 2\n1 1 1\n",
+      "expected_stdout": "0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T178.json"
+}

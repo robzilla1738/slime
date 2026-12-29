@@ -1,0 +1,48 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut names: Vec<String> = Vec.new()
+    let mut cnts: Vec<i64> = Vec.new(); let mut chars: Vec<i64> = Vec.new()
+    for raw in input.lines() {
+        match raw.split_once(":") {
+            Some((u0, msg0)) => {
+                let u = u0.trim()
+                if u.len() == 0usize { continue }
+                let msg = msg0.trim()
+                let mut idx = -1i64
+                let mut i = 0usize
+                while i < names.len() { if names[i].as_str() == u { idx = i.to_i64(); break }; i += 1usize }
+                if idx < 0i64 { names.push(String.from(u)); cnts.push(0i64); chars.push(0i64); idx = (names.len() - 1usize).to_i64() }
+                let ii = idx.to_usize(); cnts[ii] += 1i64; chars[ii] += msg.len().to_i64()
+            },
+            None => {},
+        }
+    }
+    let total = names.len()
+    let mut order: Vec<usize> = Vec.new(); let mut i = 0usize
+    while i < total { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < total {
+        let mut best = a; let mut b = a + 1usize
+        while b < total { if names[order[b]].cmp(names[order[best]].as_str()) < 0 { best = b }; b += 1usize }
+        if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }
+        a += 1usize
+    }
+    i = 0usize
+    while i < total {
+        let k = order[i]
+        println("{names[k].as_str()} messages={cnts[k]} chars={chars[k]}")
+        i += 1usize
+    }
+    println("users={total}")
+}

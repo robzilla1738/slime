@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T108",
+  "slug": "accelerometer_fifo_parser",
+  "title": "Accelerometer FIFO parser",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<axis> <value>` from standard input where axis is `X`, `Y`, or `Z` and value is an integer. Ignore malformed lines (wrong token count, unknown axis, non-integer value). For each axis in order X, Y, Z print `X count=<n> sum=<sum> min=<min> max=<max>` (with 0 for all statistics when that axis has no samples).",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "X 1\nY 2\nX 3\n",
+      "expected_stdout": "X count=2 sum=4 min=1 max=3\nY count=1 sum=2 min=2 max=2\nZ count=0 sum=0 min=0 max=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "Z -5\n",
+      "expected_stdout": "X count=0 sum=0 min=0 max=0\nY count=0 sum=0 min=0 max=0\nZ count=1 sum=-5 min=-5 max=-5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T108.json"
+}

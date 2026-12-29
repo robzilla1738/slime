@@ -1,0 +1,48 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut lines: Vec<String> = Vec.new()
+    for l in input.lines() { lines.push(String.from(l)) }
+    let mut sep = -1i64
+    let mut i = 0usize
+    while i < lines.len() {
+        if lines[i] == "---" && sep < 0i64 { sep = i.to_i64() }
+        i += 1usize
+    }
+    let na = if sep >= 0i64 { sep.to_usize() } else { lines.len() }
+    let nb = if sep >= 0i64 { lines.len() - sep.to_usize() - 1usize } else { 0usize }
+    let bstart = if sep >= 0i64 { sep.to_usize() + 1usize } else { lines.len() }
+    let mut dp: Vec<i64> = Vec.new()
+    let mut j = 0usize
+    while j <= nb { dp.push(0i64); j += 1usize }
+    i = 0usize
+    while i < na {
+        let mut prev_diag = 0i64
+        j = 1usize
+        while j <= nb {
+            let old = dp[j]
+            if lines[i] == lines[bstart + j - 1usize] {
+                dp[j] = prev_diag + 1i64
+            } else if dp[j - 1usize] > dp[j] {
+                dp[j] = dp[j - 1usize]
+            }
+            prev_diag = old
+            j += 1usize
+        }
+        i += 1usize
+    }
+    let lcs = dp[nb]
+    let added = nb.to_i64() - lcs
+    let removed = na.to_i64() - lcs
+    println("added={added} removed={removed} common={lcs}")
+}

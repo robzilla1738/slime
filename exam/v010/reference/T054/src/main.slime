@@ -1,0 +1,87 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { println("ERR"); return }
+    let dims = lines[0usize].trim().split_whitespace()
+    if dims.len() < 2usize { println("ERR"); return }
+    let r = match dims[0usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    let c = match dims[1usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    let cmds = if lines.len() > 1usize + r { lines[1usize + r].trim().as_bytes() } else { "".as_bytes() }
+    let mut grid: Vec<u8> = Vec.new()
+    let mut sr = -1i64
+    let mut sc = -1i64
+    let mut i = 0usize
+    while i < r {
+        let row = if i + 1usize < lines.len() { lines[i + 1usize].as_bytes() } else { "".as_bytes() }
+        let mut j = 0usize
+        while j < c {
+            let b = if j < row.len() { row[j] } else { 46u8 }
+            if b == 83u8 { sr = i.to_i64(); sc = j.to_i64() }
+            grid.push(b)
+            j += 1usize
+        }
+        i += 1usize
+    }
+    if sr < 0i64 { println("ERR"); return }
+    let mut body_r: Vec<i64> = Vec.new()
+    let mut body_c: Vec<i64> = Vec.new()
+    body_r.push(sr); body_c.push(sc)
+    let mut score = 0i64
+    let mut step = 0usize
+    while step < cmds.len() {
+        let ch = cmds[step]
+        let mut dr = 0i64
+        let mut dc = 0i64
+        if ch == 85u8 { dr = -1i64 } else if ch == 68u8 { dr = 1i64 }
+        else if ch == 76u8 { dc = -1i64 } else if ch == 82u8 { dc = 1i64 }
+        else { let sn = step + 1usize; println("ERR step={sn}"); return }
+        let hr = body_r[0]
+        let hc = body_c[0]
+        let nr = hr + dr
+        let nc = hc + dc
+        if nr < 0i64 || nr >= r.to_i64() || nc < 0i64 || nc >= c.to_i64() {
+            let sn = step + 1usize
+            println("dead step={sn} score={score}"); return
+        }
+        let cell = grid[nr.to_usize() * c + nc.to_usize()]
+        if cell == 35u8 { let sn = step + 1usize; println("dead step={sn} score={score}"); return }
+        let grow = cell == 70u8
+        let mut k = 0usize
+        let limit = if grow { body_r.len() } else if body_r.len() > 0usize { body_r.len() - 1usize } else { 0usize }
+        while k < limit {
+            if body_r[k] == nr && body_c[k] == nc {
+                let sn = step + 1usize
+                println("dead step={sn} score={score}"); return
+            }
+            k += 1usize
+        }
+        let mut new_r: Vec<i64> = Vec.new()
+        let mut new_c: Vec<i64> = Vec.new()
+        new_r.push(nr); new_c.push(nc)
+        k = 0usize
+        while k < body_r.len() {
+            new_r.push(body_r[k]); new_c.push(body_c[k]); k += 1usize
+        }
+        if grow {
+            score += 1i64
+            body_r = new_r; body_c = new_c
+        } else {
+            let _ = new_r.pop(); let _ = new_c.pop()
+            body_r = new_r; body_c = new_c
+        }
+        step += 1usize
+    }
+    let ln = body_r.len()
+    println("alive length={ln} score={score}")
+}

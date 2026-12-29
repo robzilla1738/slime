@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T047",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "SET a 1 3\nEXPIRE 2\nGET a\nEXPIRE 3\nGET a\n",
+      "expected_stdout": "ok\ncount=1\n1\ncount=0\nmiss\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "SET a 1\nSET a 2\nGET a\n",
+      "expected_stdout": "ok\nok\n2\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "",
+      "expected_stdout": ""
+    }
+  ]
+}

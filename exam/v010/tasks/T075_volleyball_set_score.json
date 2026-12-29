@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T075",
+  "slug": "volleyball_set_score",
+  "title": "Volleyball set score tracker",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line of point winners (`A` or `B`) from standard input, with no spaces. Starting at 0-0, award each point in order; the set ends at the first moment one side has at least 25 points and leads by at least 2 (win-by-two). If the set ends print `winner=<A|B> score=<a>-<b>` at that moment; if input ends with no winner print `playing score=<a>-<b>`. Print `ERR` for empty or non-`A`/`B` input. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "AAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expected_stdout": "winner=A score=25-0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "AAAAAAAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBBBBAB",
+      "expected_stdout": "winner=A score=25-0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T075.json"
+}

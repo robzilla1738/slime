@@ -1,0 +1,78 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn is_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+fn lower(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { return }
+    let k = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+    let mut counts: Map<String, i64> = Map.new()
+    let mut keys: Vec<String> = Vec.new()
+    let mut li = 1usize
+    while li < lines.len() {
+        let bytes = lines[li].as_bytes()
+        let mut cur = String.new()
+        let mut i = 0usize
+        while i <= bytes.len() {
+            let end = i == bytes.len()
+            let b = if end { 0u8 } else { bytes[i] }
+            if !end && is_alnum(b) {
+                let _ = cur.push_scalar(lower(b).to_u32())
+            } else {
+                if cur.len() > 0usize {
+                    let w = cur.as_str()
+                    let prev = match counts.get(w) { Some(v) => v, None => 0i64 }
+                    if prev == 0i64 { keys.push(String.from(w)) }
+                    counts.insert(String.from(w), prev + 1i64)
+                    cur = String.new()
+                }
+            }
+            i += 1usize
+        }
+        li += 1usize
+    }
+    let n = keys.len()
+    let mut used: Vec<bool> = Vec.new()
+    let mut i = 0usize
+    while i < n { used.push(false); i += 1usize }
+    let mut taken = 0i64
+    while taken < k && taken < n.to_i64() {
+        let mut best = -1i64
+        i = 0usize
+        while i < n {
+            if !used[i] {
+                if best < 0i64 {
+                    best = i.to_i64()
+                } else {
+                    let b = best.to_usize()
+                    let cb = match counts.get(keys[b].as_str()) { Some(v) => v, None => 0i64 }
+                    let ci = match counts.get(keys[i].as_str()) { Some(v) => v, None => 0i64 }
+                    if ci > cb || (ci == cb && keys[i].cmp(keys[b].as_str()) < 0) {
+                        best = i.to_i64()
+                    }
+                }
+            }
+            i += 1usize
+        }
+        let bi = best.to_usize()
+        used[bi] = true
+        let c = match counts.get(keys[bi].as_str()) { Some(v) => v, None => 0i64 }
+        println("{keys[bi]} {c}")
+        taken += 1i64
+    }
+    let d = keys.len()
+    println("distinct={d}")
+}

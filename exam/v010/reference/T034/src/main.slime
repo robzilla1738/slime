@@ -1,0 +1,59 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let bytes = input.as_bytes()
+    let mut sep = -1i64
+    let mut i = 0usize
+    let mut width = 4usize
+    while i + 1usize < bytes.len() {
+        if bytes[i] == 10u8 && bytes[i + 1usize] == 10u8 {
+            sep = i.to_i64()
+            width = 2usize
+            break
+        }
+        if i + 3usize < bytes.len() && bytes[i] == 13u8 && bytes[i + 1usize] == 10u8 && bytes[i + 2usize] == 13u8 && bytes[i + 3usize] == 10u8 {
+            sep = i.to_i64()
+            break
+        }
+        i += 1usize
+    }
+    let mut head = input.as_str()
+    let mut body_len = 0usize
+    if sep >= 0i64 {
+        let s = sep.to_usize()
+        head = input[0usize..s]
+        body_len = input.len() - s - width
+    }
+    let lines = head.split("\n")
+    if lines.len() == 0usize { println("bad request"); return }
+    let first = lines[0usize].trim()
+    if !first.starts_with("POST ") && !first.starts_with("PUT ") { println("bad request"); return }
+    let mut has_cl = false
+    let mut cl = 0i64
+    let mut l = 1usize
+    while l < lines.len() {
+        let line = lines[l].trim()
+        let low = line.to_lowercase()
+        if low.starts_with("content-length:") {
+            has_cl = true
+            let val = line[15usize..line.len()].trim()
+            match val.parse.<i64>() { Ok(v) => { if v < 0i64 { println("invalid"); return }; cl = v }, Err(_) => { println("invalid"); return } }
+        }
+        l += 1usize
+    }
+    if !has_cl { println("missing"); return }
+    let actual = body_len.to_i64()
+    if actual == cl { println("complete") }
+    else if actual < cl { println("incomplete") }
+    else { println("excess") }
+}

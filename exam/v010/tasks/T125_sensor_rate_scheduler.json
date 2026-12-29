@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T125",
+  "slug": "sensor_rate_scheduler",
+  "title": "Sensor polling rate counters",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line `rate_a rate_b rate_c duration` from standard input (all integers). Periodically polled sensors sample at ticks 0, rate, 2*rate, ... up to and including duration. Print `A=<samples for rate_a> B=<samples for rate_b> C=<samples for rate_c>` where samples = floor(duration / rate) + 1. Print `ERR` if the line is malformed, any rate is non-positive, or duration is negative.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10 20 30 60\n",
+      "expected_stdout": "A=7 B=4 C=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5 5 5 0\n",
+      "expected_stdout": "A=1 B=1 C=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T125.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T026",
+  "slug": "http_request_parser",
+  "title": "HTTP/1.1 request parser",
+  "category": "servers",
+  "rust_shape": true,
+  "rust_shape_note": "hyper/http request parsing and header collection",
+  "prompt": "Read one raw HTTP/1.1 request from standard input. The request line is `METHOD SP request-target SP HTTP-version`. Headers follow one per line until an empty line (`\\r\\n\\r\\n` or `\n\n`; accept LF line endings). The bytes after the empty line are the body. Split request-target at the first `?` into path and query (query is empty if absent). Print `method=<m>`, `target=<target>`, `path=<p>`, `query=<q>`, `version=<v>`, then for each header line `header <name>=<trimmed value>` in input order, then `body_len=<byte length of body>`. Trim surrounding whitespace from header names and values. If the request line is malformed print `ERR`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "GET /hello?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\nhi",
+      "expected_stdout": "method=GET\ntarget=/hello?x=1\npath=/hello\nquery=x=1\nversion=HTTP/1.1\nheader Host=example.com\nheader Accept=*/*\nbody_len=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "POST /submit HTTP/1.1\nContent-Length: 3\n\na=1\n",
+      "expected_stdout": "method=POST\ntarget=/submit\npath=/submit\nquery=\nversion=HTTP/1.1\nheader Content-Length=3\nbody_len=4\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T026.json"
+}

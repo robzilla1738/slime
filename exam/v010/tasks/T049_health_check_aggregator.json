@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T049",
+  "slug": "health_check_aggregator",
+  "title": "Health check aggregator",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read service status lines from standard input, each `name up|down latency_ms` (ignore malformed lines and negative/non-integer latency). Print `status=healthy up=<count> down=<count> slowest=<name>:<latency> failing=<comma-joined names in input order, empty if none>` where status is `healthy` only when down is 0, and slowest picks the greatest latency breaking ties by lexicographically smallest name. If no valid lines exist print `status=healthy up=0 down=0 slowest=none failing=`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "api up 12\ndb up 30\n",
+      "expected_stdout": "status=healthy up=2 down=0 slowest=db:30 failing=\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "api up 10\ncache down 5\nworker down 20\n",
+      "expected_stdout": "status=degraded up=1 down=2 slowest=worker:20 failing=cache,worker\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T049.json"
+}

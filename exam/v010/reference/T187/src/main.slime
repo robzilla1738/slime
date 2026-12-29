@@ -1,0 +1,46 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn cos_at(k: i64, t: i64, n: i64) -> f64 {
+    let m = (k * t) % n
+    if m == 0i64 { 1.0f64 } else if n == 2i64 { if m == 1i64 { -1.0f64 } else { 1.0f64 } }
+    else { if m == 0i64 { 1.0f64 } else if m == 1i64 { 0.0f64 } else if m == 2i64 { -1.0f64 } else { 0.0f64 } }
+}
+fn sin_neg_at(k: i64, t: i64, n: i64) -> f64 {
+    let m = (k * t) % n
+    if n == 2i64 { 0.0f64 }
+    else { if m == 0i64 { 0.0f64 } else if m == 1i64 { -1.0f64 } else if m == 2i64 { 0.0f64 } else { 1.0f64 } }
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let n = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if n != 2i64 && n != 4i64 { println("ERR"); return }
+    let p = lines[1usize].trim().split_whitespace()
+    if p.len().to_i64() != n { println("ERR"); return }
+    let mut xs: Vec<i64> = Vec.new()
+    for t in p { match t.as_str().parse.<i64>() { Ok(v) => xs.push(v), Err(_) => { println("ERR"); return } } }
+    let mut k = 0i64
+    while k < n {
+        let mut re = 0.0f64; let mut im = 0.0f64
+        let mut t = 0i64
+        while t < n {
+            let x = xs[t.to_usize()].to_f64()
+            re += x * cos_at(k, t, n)
+            im += x * sin_neg_at(k, t, n)
+            t += 1i64
+        }
+        let mag = sqrt(re * re + im * im)
+        println("k={k} mag={mag:.2}")
+        k += 1i64
+    }
+}

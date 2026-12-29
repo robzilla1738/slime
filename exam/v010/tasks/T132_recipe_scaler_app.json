@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T132",
+  "slug": "recipe_scaler_app",
+  "title": "Recipe serving scaler",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is an integer scale factor; each later line is `<quantity> <unit> <ingredient>` with integer quantity. For each valid three-token line with integer quantity print `<quantity*factor> <unit> <ingredient>`; ignore malformed lines. Print `ERR` if the factor line is missing or not an integer.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\n100 g flour\n2 cup milk\n",
+      "expected_stdout": "200 g flour\n4 cup milk\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\n1 tsp salt\n",
+      "expected_stdout": "3 tsp salt\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T132.json"
+}

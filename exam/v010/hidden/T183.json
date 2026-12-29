@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T183",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "x y\n---\na x\na y\nb x\n",
+      "expected_stdout": "class=a\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "word\n---\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "word only\n---\na word\n",
+      "expected_stdout": "class=a\n"
+    }
+  ]
+}

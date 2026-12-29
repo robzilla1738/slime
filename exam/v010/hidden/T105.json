@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T105",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1\nSET 1\nTICK 10\n",
+      "expected_stdout": "ok on=1 off=0\ntick=10\non_time=10 off_time=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "8\nTICK 3\n",
+      "expected_stdout": "tick=3\non_time=0 off_time=24\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "5\nSET x\n",
+      "expected_stdout": "err\non_time=0 off_time=0\n"
+    }
+  ]
+}

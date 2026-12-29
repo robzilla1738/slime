@@ -1,0 +1,64 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    let mut env: Map<String, String> = Map.new()
+    let mut sep = lines.len()
+    let mut i = 0usize
+    while i < lines.len() {
+        if lines[i] == "--" { sep = i; break }
+        match lines[i].split_once("=") {
+            Some((k, v)) => { env.insert(String.from(k), String.from(v)) },
+            None => {},
+        }
+        i += 1usize
+    }
+    let mut tmpl = String.new()
+    i = sep + 1usize
+    while i < lines.len() {
+        if i > sep + 1usize { tmpl.push_str("\n") }
+        tmpl.push_str(lines[i])
+        i += 1usize
+    }
+    let s = tmpl.as_str()
+    let bytes = s.as_bytes()
+    let mut out = String.new()
+    let mut p = 0usize
+    while p < bytes.len() {
+        if p + 1usize < bytes.len() && bytes[p] == 123u8 && bytes[p + 1usize] == 123u8 {
+            let mut q = p + 2usize
+            let mut found = false
+            while q + 1usize < bytes.len() {
+                if bytes[q] == 125u8 && bytes[q + 1usize] == 125u8 {
+                    let key = s[p + 2usize..q]
+                    match env.get(key) {
+                        Some(v) => out.push_str(v.as_str()),
+                        None => {
+                            out.push_str("<missing:")
+                            out.push_str(key)
+                            out.push_str(">")
+                        },
+                    }
+                    p = q + 2usize
+                    found = true
+                    break
+                }
+                q += 1usize
+            }
+            if found { continue }
+        }
+        let _ = out.push_scalar(bytes[p].to_u32())
+        p += 1usize
+    }
+    println(out)
+}
