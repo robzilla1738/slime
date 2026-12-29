@@ -1,0 +1,8 @@
+use std.sim.{SimClock}
+pub type Alias = i32
+pub fn main() {
+    let x: Alias = 42
+    assert x == 42
+    let c = SimClock.new(1000u64)
+    assert c.step_us == 1000u64
+}

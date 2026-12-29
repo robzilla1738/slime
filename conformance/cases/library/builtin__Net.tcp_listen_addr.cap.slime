@@ -1,0 +1,1 @@
+pub fn main() uses { Net } { if false { match Net.tcp_listen_addr("127.0.0.1:0") { Ok(l) => { let _ = l.close() }, Err(_) => {} } } }

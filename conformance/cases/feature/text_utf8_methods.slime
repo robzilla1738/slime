@@ -1,0 +1,18 @@
+pub fn main() {
+    let s = "hello world"
+    assert s.starts_with("hello") && s.ends_with("world")
+    assert s.contains("lo w")
+    assert s.find("world") == Some(6usize)
+    let parts = s.split(" ")
+    assert parts.len() == 2usize && parts[1] == "world"
+    assert s.split_once(" ") == Some(("hello", "world"))
+    let lines = "a\nb".lines()
+    assert lines.len() == 2usize
+    assert " x ".trim() == "x" && " x ".trim_start() == "x " && " x ".trim_end() == " x"
+    assert "abc".replace("b", "x") == "axc"
+    assert "a\u{1f600}".chars().len() == 2usize
+    assert "abc".bytes().len() == 3usize
+    assert "42".parse.<i32>() == Ok(42i32)
+    assert String.from("a") == "a"
+    assert "a".to_string() == "a"
+}

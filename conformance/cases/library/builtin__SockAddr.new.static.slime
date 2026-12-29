@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = SockAddr.new(2130706433u32, 80u32)
+    assert a.port() == 80u32
+}

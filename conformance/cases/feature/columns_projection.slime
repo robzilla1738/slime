@@ -1,0 +1,21 @@
+@copy
+struct Particle { pos: vec2, vel: vec2, life: f32 }
+fn advect(mut pv: columns<Particle, pos>, vv: columns<Particle, vel>, dt: f32) {
+    let n = pv.len()
+    for i in 0usize..n {
+        pv.pos[i] = pv.pos[i] + vv.vel[i] * dt
+    }
+}
+pub fn main() {
+    let mut cols = columns.<Particle>.new()
+    cols.push(Particle { pos: vec2(0.0f32, 0.0f32), vel: vec2(1.0f32, 0.0f32), life: 1.0f32 })
+    let proj = cols.project(pos)
+    assert proj.len() == 1usize
+    let t = cols.into_table()
+    assert t.len() == 1usize
+    let mut c2 = table.<Particle>.new()
+    let _ = c2.insert(Particle { pos: vec2(0.0f32, 0.0f32), vel: vec2(1.0f32, 0.0f32), life: 1.0f32 })
+    let mut cols2 = c2.into_columns()
+    let n = cols2.len()
+    assert n == 1usize
+}

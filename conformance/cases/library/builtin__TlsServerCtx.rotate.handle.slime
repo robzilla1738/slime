@@ -1,0 +1,1 @@
+pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx("c", "k", 771u32, "") { Ok(mut c) => { let _ = c.rotate("c", "k"); let _ = c.free() }, Err(_) => {} } } }

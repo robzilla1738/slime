@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = vec4(1.0, 2.0, 0.0, 0.0)
+    assert abs(a.dot(a) - 5.0) < 0.001
+}

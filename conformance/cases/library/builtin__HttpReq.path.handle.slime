@@ -1,0 +1,1 @@
+pub fn main() uses { Http } { match Http.parse_request("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.path().as_str() == "/hi"; let _ = r.free() }, Err(_) => { assert false } } }

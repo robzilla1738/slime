@@ -1,0 +1,8 @@
+use std.verify.{explore, ExploreConfig, SearchStatus}
+fn next(s: u64, action: u32) -> Option<u64> { if s < 3u64 { Some(s + 1u64) } else { Some(s) } }
+fn check(s: u64) -> bool { s <= 3u64 }
+pub fn main() {
+    let cfg = ExploreConfig { action_count: 1u32, max_depth: 4u32, max_states: 8u32 }
+    let result = explore(0u64, cfg, next, check)
+    assert result.status == SearchStatus.Exhausted
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (9.0f64).sqrt() == 3.0f64
+}

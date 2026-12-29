@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "a,b,c".split(",").len() == 3usize
+}

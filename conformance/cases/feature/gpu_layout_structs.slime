@@ -1,0 +1,18 @@
+@copy
+struct Camera {
+    view_proj: mat4,
+    time: f32,
+}
+@copy
+struct Vertex {
+    @location(0) pos: vec3,
+    @location(1) uv: vec2,
+}
+@gpu(vertex)
+fn move_vertex(v: Vertex, @uniform cam: Camera) -> @builtin(position) vec4 {
+    cam.view_proj * vec4(v.pos, 1.0f32)
+}
+pub fn main() {
+    let v = Vertex { pos: vec3(1.0f32, 2.0f32, 3.0f32), uv: vec2(0.0f32, 1.0f32) }
+    assert v.pos.x == 1.0f32
+}

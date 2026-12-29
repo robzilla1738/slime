@@ -1,0 +1,4 @@
+pub fn main() {
+    let v: Vec<i32> = Vec.with_capacity(8usize)
+    assert v.len() == 0usize
+}

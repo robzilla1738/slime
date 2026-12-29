@@ -1,0 +1,3 @@
+pub fn main() uses { Stdio } {
+    match Stdio.read_bytes(0usize) { Ok(v) => { assert v.len() == 0usize }, Err(_) => () }
+}

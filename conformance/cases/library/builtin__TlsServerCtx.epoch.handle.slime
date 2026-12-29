@@ -1,0 +1,1 @@
+pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx("c", "k", 771u32, "") { Ok(c) => { let _ = c.epoch(); let _ = c.free() }, Err(_) => {} } } }

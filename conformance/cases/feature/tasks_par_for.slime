@@ -1,0 +1,10 @@
+pub fn main() {
+    let a = AtomicU64.new(0u64)
+    par for i in 0usize..8usize { let _ = a.fetch_add(1u64) }
+    assert a.load() == 8u64
+    let mut total = AtomicU64.new(0u64)
+    par for i in 1u64..5u64 {
+        let _ = total.fetch_add(i)
+    }
+    assert total.load() == 10u64
+}

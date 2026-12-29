@@ -1,0 +1,18 @@
+struct Product { name: String, qty: i32 }
+struct Stock { product: Product }
+fn read(s: String) -> str from s { s.as_str() }
+fn label(first: String, second: String, trim: bool) -> str from second {
+    let mut current = first.as_str()
+    if trim { current = second.as_str().trim() }
+    else { current = second.as_str() }
+    current
+}
+pub fn main() {
+    let mut stock = Stock { product: Product { name: String.from("tea"), qty: 2 } }
+    let name = read(stock.product.name)
+    stock.product.qty += 1
+    assert name == "tea"
+    let a = String.from("a")
+    let b = String.from(" b ")
+    assert label(a, b, true) == "b"
+}

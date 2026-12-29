@@ -1,0 +1,14 @@
+fn transform(xs: [i32]) -> i32 {
+    let mut total = 0
+    for x in xs {
+        if x > 0 { total += x * 2 }
+    }
+    total
+}
+pub fn main() {
+    let xs = [1, -2, 3]
+    let s = xs
+        .len()
+        .to_i32()
+    assert s == 3 && transform(xs) == 8
+}

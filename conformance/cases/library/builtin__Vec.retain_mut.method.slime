@@ -1,0 +1,7 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    v.push(2)
+    v.retain_mut(|mut x| x > 1)
+    assert v.len() == 1usize
+}

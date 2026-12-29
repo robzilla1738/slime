@@ -1,0 +1,14 @@
+pub fn main() {
+    let dec = 1_000i32
+    let hex = 0xFfu32
+    let oct = 0o77u32
+    let bin = 0b1010u32
+    let big = 4294967295u32
+    let wide = 9_000_000_000i64
+    assert dec == 1000i32
+    assert hex == 255u32
+    assert oct == 63u32
+    assert bin == 10u32
+    assert big == 4294967295u32
+    assert wide == 9000000000i64
+}

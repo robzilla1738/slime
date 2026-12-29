@@ -1,0 +1,10 @@
+fn run() -> bool uses { Fs } {
+    let f = match Fs.open("a.txt", 15u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    assert match Fs.rename("a.txt", "b.txt") { Ok(_) => true, Err(_) => false }
+    assert match Fs.exists("b.txt") { Ok(v) => v, Err(_) => false }
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

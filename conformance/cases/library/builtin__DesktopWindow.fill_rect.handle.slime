@@ -1,0 +1,1 @@
+pub fn main() uses { Desktop } { if false { match Desktop.open("App", 640u32, 480u32) { Ok(mut w) => { let _ = w.fill_rect(0.0, 0.0, 10.0, 10.0, 0.0, 0u32); let _ = w.close() }, Err(_) => {} } } }

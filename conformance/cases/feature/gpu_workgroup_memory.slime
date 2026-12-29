@@ -1,0 +1,20 @@
+@copy
+struct Sample { v: f32 }
+@gpu(compute)
+@workgroup_size(64)
+fn tiled(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_columns<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    tile[li] = input[gid.x]
+    Gpu.workgroup_barrier()
+    output[gid.x] = tile[li] * 2.0f32
+}
+pub fn main() {
+    let s = Sample { v: 1.0f32 }
+    assert s.v == 1.0f32
+}

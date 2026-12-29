@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "aba".replace("a", "z").as_str() == "zbz"
+}

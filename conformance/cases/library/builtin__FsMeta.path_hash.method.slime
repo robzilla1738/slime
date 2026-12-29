@@ -1,0 +1,1 @@
+pub fn main() uses { Fs } { if let Ok(m) = Fs.stat("a") { let _ = m.path_hash() } }

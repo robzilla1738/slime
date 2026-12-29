@@ -1,0 +1,4 @@
+pub fn main() {
+    let s: Set<i32> = Set.with_capacity(8usize)
+    assert s.len() == 0usize
+}

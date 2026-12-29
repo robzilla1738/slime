@@ -1,0 +1,1 @@
+pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx("", true, 771u32, "") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, "localhost", 100u32) { Ok(ts) => { let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }

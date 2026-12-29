@@ -1,0 +1,1 @@
+pub fn main() uses { Ws } { if false { let _ = Ws.verify_client_upgrade("".as_bytes(), "", 1024u32) } }

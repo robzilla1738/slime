@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7i16).checked_rem(3i16).unwrap() == 1i16
+}

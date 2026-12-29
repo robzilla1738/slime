@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7i8).to_i8() == 7i8
+}

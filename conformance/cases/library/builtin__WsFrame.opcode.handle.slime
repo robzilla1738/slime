@@ -1,0 +1,1 @@
+pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, "hi".as_bytes(), false, 0u32) { Ok(b) => { match Ws.decode_frame(b.as_slice(), false, 64u32) { Ok(f) => { assert f.opcode() == 1u32; let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }

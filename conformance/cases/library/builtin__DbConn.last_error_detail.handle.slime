@@ -1,0 +1,1 @@
+pub fn main() uses { Db } { match Db.open(":memory:", 0u64) { Ok(c) => { let _ = c.last_error_detail(); let _ = c.close() }, Err(_) => {} } }

@@ -1,0 +1,21 @@
+pub fn main() {
+    let a: i8 = -8i8
+    let b: u16 = 12u16
+    let c: u64 = 7u64
+    let d: f64 = 0.5f64
+    assert a.to_i32() == -8
+    assert b.to_u32() == 12u32
+    assert c.to_u32() == 7u32
+    assert d == 0.5f64
+    let v = vec2(3.0f32, 4.0f32)
+    let w = vec3(1.0f32, 2.0f32, 3.0f32)
+    assert v.len() == 5.0f32
+    assert v.dot(v) == 25.0f32
+    assert w.x == 1.0f32 && w.zy.x == 3.0f32
+    let m = mat4.identity()
+    let mv = m * vec4(v, 0.0f32, 1.0f32)
+    assert mv.x == 3.0f32 && mv.y == 4.0f32
+    assert clamp(5.0f32, 0.0f32, 4.0f32) == 4.0f32
+    assert round(2.5f32) == 3.0f32 && round(-0.5f32) == -1.0f32
+    assert fract(-0.25f32) == 0.75f32
+}

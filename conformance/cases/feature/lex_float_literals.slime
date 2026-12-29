@@ -1,0 +1,8 @@
+pub fn main() {
+    let a = 1.5f32
+    let b = 2.5e2f64
+    let c = 1e3f32
+    assert a == 1.5f32
+    assert b == 250.0f64
+    assert c == 1000.0f32
+}

@@ -1,0 +1,1 @@
+pub fn main() uses { Process } { if false { let _ = Process.stdin_readline() } }

@@ -1,0 +1,24 @@
+fn run() -> bool uses { Db } {
+    let dl = 18446744073709551615u64
+    let mut conn = match Db.open(":memory:", dl) { Ok(v) => v, Err(_) => { return false } }
+    let setup = match conn.prepare("CREATE TABLE sample(n INTEGER, f REAL, t TEXT, b BLOB, z TEXT)") { Ok(v) => v, Err(_) => { let _ = conn.close(); return false } }
+    assert match setup.exec(dl) { Ok(_) => true, Err(_) => false }
+    assert match setup.finalize() { Ok(_) => true, Err(_) => false }
+    let ins = match conn.prepare("INSERT INTO sample VALUES (?1, ?2, ?3, ?4, ?5)") { Ok(v) => v, Err(_) => { let _ = conn.close(); return false } }
+    assert match ins.bind_i64(1i32, 42i64) { Ok(_) => true, Err(_) => false }
+    assert match ins.bind_f64(2i32, 1.5f64) { Ok(_) => true, Err(_) => false }
+    assert match ins.bind_text(3i32, "test") { Ok(_) => true, Err(_) => false }
+    assert match ins.bind_blob(4i32, "x".as_bytes()) { Ok(_) => true, Err(_) => false }
+    assert match ins.bind_null(5i32) { Ok(_) => true, Err(_) => false }
+    assert match ins.exec(dl) { Ok(n) => n == 1u64, Err(_) => false }
+    assert match ins.finalize() { Ok(_) => true, Err(_) => false }
+    let sel = match conn.prepare("SELECT n, z FROM sample") { Ok(v) => v, Err(_) => { let _ = conn.close(); return false } }
+    let rows = match sel.query(dl) { Ok(v) => v, Err(_) => { let _ = sel.finalize(); let _ = conn.close(); return false } }
+    assert match rows.cell_type(0u32, 0u32) { Ok(_) => true, Err(_) => false }
+    assert match rows.cell_type(0u32, 1u32) { Ok(_) => true, Err(_) => false }
+    assert match rows.free() { Ok(_) => true, Err(_) => false }
+    assert match sel.finalize() { Ok(_) => true, Err(_) => false }
+    assert match conn.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Db } { assert run() }

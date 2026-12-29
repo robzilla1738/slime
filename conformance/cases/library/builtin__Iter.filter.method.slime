@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = [1, 2, 3, 4]
+    assert a.iter().filter(|x| x > 2).sum() == 7
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert tan(0.0) == 0.0
+}

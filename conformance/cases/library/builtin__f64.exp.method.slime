@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0.0f64).exp() == 1.0f64
+}

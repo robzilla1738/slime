@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut m: Map<i32, i32> = Map.new()
+    m.insert(1, 2)
+    assert m.remove(1).unwrap() == 2
+    assert m.is_empty()
+}

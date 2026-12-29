@@ -1,0 +1,4 @@
+pub fn main() {
+    let s: Option<String> = Some(String.from("hi"))
+    assert s.as_view().is_some()
+}

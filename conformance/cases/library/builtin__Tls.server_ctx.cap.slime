@@ -1,0 +1,1 @@
+pub fn main() uses { Tls, Net } { if false { match Tls.server_ctx("cert.pem", "key.pem", 771u32, "http/1.1") { Ok(c) => { let _ = c.free() }, Err(_) => {} } } }

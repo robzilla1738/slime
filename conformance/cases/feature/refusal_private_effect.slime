@@ -1,0 +1,6 @@
+fn frame() -> f32 { Clock.delta_secs() }
+fn sample() -> f32 {
+    let read = frame
+    read()
+}
+pub fn tick() -> f32 { sample() }

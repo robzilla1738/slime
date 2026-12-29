@@ -1,0 +1,1 @@
+pub fn main() uses { Process } { if Process.arg_count() > 0u32 { let _ = Process.arg(0u32) } }

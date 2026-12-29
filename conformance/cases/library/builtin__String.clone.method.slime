@@ -1,0 +1,5 @@
+pub fn main() {
+    let s = String.from("ok")
+    let c = s.clone()
+    assert c.as_str() == "ok"
+}
