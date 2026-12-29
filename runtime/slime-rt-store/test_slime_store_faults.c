@@ -1099,6 +1099,88 @@ static void test_query_row_fault_sweep(void) {
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
 }
 
+static const char *SWEEP20_SQL =
+    "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<20) "
+    "SELECT 'r' || i AS a, zeroblob(2) AS b, i AS c FROM t ORDER BY i;";
+
+static void verify_sweep20_rows(slime_store_handle_t rows) {
+    uint32_t rc = 0u, cc = 0u;
+    assert(slime_store_v1_rows_row_count(rows, &rc) == SLIME_DB_OK && rc == 20u);
+    assert(slime_store_v1_rows_col_count(rows, &cc) == SLIME_DB_OK && cc == 3u);
+    const uint8_t *p = NULL;
+    size_t n = 0u;
+    assert(slime_store_v1_rows_cell_bytes(rows, 19u, 0u, &p, &n) == SLIME_DB_OK);
+    assert(n == 3u && memcmp(p, "r20", 3u) == 0);
+    int64_t c = 0;
+    assert(slime_store_v1_rows_cell_i64(rows, 19u, 2u, &c) == SLIME_DB_OK && c == 20);
+}
+
+static void test_query_row_multirow_fault_sweep(void) {
+    uint32_t alloc_base = 0u, sqlite_base = 0u;
+    {
+        slime_store_handle_t conn = 0, stmt = 0, rows = 0;
+        assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+        assert(slime_store_v1_prepare(conn, SWEEP20_SQL, &stmt) == SLIME_DB_OK);
+        slime_store_v1_test_reset_fault_counters();
+        assert(slime_store_v1_query_owned(stmt, 0, &rows) == SLIME_DB_OK);
+        alloc_base = slime_store_v1_test_alloc_count();
+        verify_sweep20_rows(rows);
+        assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        slime_store_v1_test_reset_fault_counters();
+        assert(slime_store_v1_query_owned(stmt, 0, &rows) == SLIME_DB_OK);
+        sqlite_base = slime_store_v1_test_sqlite_count();
+        assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        slime_store_v1_test_reset_fault_counters();
+        assert(slime_store_v1_finalize(stmt) == SLIME_DB_OK);
+        assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+    }
+    assert(alloc_base >= 40u && sqlite_base >= 100u);
+    for (unsigned mode = 0u; mode < 2u; ++mode) {
+        uint32_t base = mode == 0u ? alloc_base : sqlite_base;
+        for (uint32_t n = 1u; n <= base; ++n) {
+            slime_store_handle_t conn = 0, stmt = 0, rows = 0x12345678ULL;
+            assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+            assert(slime_store_v1_prepare(conn, SWEEP20_SQL, &stmt) == SLIME_DB_OK);
+            if (mode == 0u) slime_store_v1_test_fail_alloc_at(n);
+            else slime_store_v1_test_fail_sqlite_at(n);
+            int rc = slime_store_v1_query_owned(stmt, 0, &rows);
+            slime_store_v1_test_reset_fault_counters();
+            assert(rc == SLIME_DB_ERR_OTHER);
+            assert(rows == SLIME_STORE_HANDLE_INVALID);
+            int db_err = SLIME_DB_OK, ext_err = 0;
+            char msg[256];
+            assert(slime_store_v1_last_error(conn, &db_err, &ext_err, msg, sizeof(msg)) == SLIME_DB_OK);
+            assert(db_err == SLIME_DB_ERR_OTHER && ext_err == SQLITE_NOMEM);
+            rows = 0;
+            assert(slime_store_v1_query_owned(stmt, 0, &rows) == SLIME_DB_OK);
+            verify_sweep20_rows(rows);
+            assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(stmt) == SLIME_DB_OK);
+            assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+        }
+    }
+    {
+        slime_store_handle_t stmt = 0;
+        slime_store_handle_t conn = open_sweep_query(SWEEP20_SQL, &stmt);
+        slime_store_v1_test_reset_fault_counters();
+        slime_store_v1_test_fail_next_handle_alloc();
+        slime_store_handle_t rows = 0x12345678ULL;
+        assert(slime_store_v1_query_owned(stmt, 0, &rows) == SLIME_DB_ERR_OTHER);
+        assert(rows == SLIME_STORE_HANDLE_INVALID);
+        int db_err = SLIME_DB_OK, ext_err = 0;
+        char msg[256];
+        assert(slime_store_v1_last_error(conn, &db_err, &ext_err, msg, sizeof(msg)) == SLIME_DB_OK);
+        assert(db_err == SLIME_DB_ERR_OTHER && ext_err == SQLITE_NOMEM);
+        slime_store_v1_test_reset_fault_counters();
+        rows = 0;
+        assert(slime_store_v1_query_owned(stmt, 0, &rows) == SLIME_DB_OK);
+        verify_sweep20_rows(rows);
+        assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        assert(slime_store_v1_finalize(stmt) == SLIME_DB_OK);
+        assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--crash-order")) {
         char tmp[256];
@@ -1123,6 +1205,7 @@ int main(int argc, char **argv) {
     test_concurrent_close_cleanup_and_cancel_interrupt();
     test_five_barrier_crash_reopen(argv[0]);
     test_query_row_fault_sweep();
+    test_query_row_multirow_fault_sweep();
     printf("slime-rt-store recording/prestate + fault matrix + 5-barrier crash-reopen tests PASS\n");
     return 0;
 }
