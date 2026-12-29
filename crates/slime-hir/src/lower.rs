@@ -1012,7 +1012,9 @@ fn lower_scoped_module_inner(
     ctx.register_top_level(module);
     ctx.resolve_pending_std_uses(module, width);
     ctx.lower_all(module);
-    ctx.finish(module.edition)
+    let mut hir = ctx.finish(module.edition);
+    crate::std_imports::attach_std_source_editions(&mut hir);
+    hir
 }
 
 struct LowerCtx<'a> {
