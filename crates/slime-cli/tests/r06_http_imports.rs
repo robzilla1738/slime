@@ -517,3 +517,36 @@ pub fn main() -> i32 {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn empty_buffer_agrees_with_codegen_and_grows_on_first_write() {
+    let root = temp_dir("empty_buffer");
+    let path = root.join("empty.slime");
+    fs::write(&path, r#"@no_alloc
+pub fn empty() -> String { String.new() }
+pub fn main() -> i32 {
+    let mut s = empty()
+    assert s.len() == 0usize
+    assert s.as_str() == ""
+    s.push_str("abc")
+    assert s.as_str() == "abc"
+    0i32
+}
+"#).expect("write input");
+    for backend in ["vm", "jit", "native"] {
+        let out = Command::new(slime_bin())
+            .arg("run").arg(&path).args(["--backend", backend, "--no-record"])
+            .output().expect("execute");
+        assert!(out.status.success(), "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out = Command::new(slime_bin())
+        .args(["explain", "codegen"]).arg(&path)
+        .args(["--fn", "empty", "--target", "native", "--opt", "speed", "--json"])
+        .output().expect("inspect codegen");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = String::from_utf8(out.stdout).expect("utf8");
+    for field in ["\"no_alloc_verified\":true", "\"mir_heap_allocs\":[]", "\"alloc_chains\":[]"] {
+        assert!(report.contains(field), "missing {field} in {report}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
