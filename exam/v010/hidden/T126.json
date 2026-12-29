@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T126",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "LIST\n",
+      "expected_stdout": "total=0 done=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "ADD a\nDONE 1\nREMOVE 1\nLIST\n",
+      "expected_stdout": "ok\nok\nok\ntotal=0 done=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "BAD\n",
+      "expected_stdout": "err\n"
+    }
+  ]
+}

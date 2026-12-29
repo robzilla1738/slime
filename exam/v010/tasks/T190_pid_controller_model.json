@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T190",
+  "slug": "pid_controller_model",
+  "title": "Discrete PID controller step log",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is three integers `Kp Ki Kd`; each later line is `<setpoint> <measurement>` integers (ignore malformed lines). Maintain integral sum (starts 0) and previous error (starts 0). For each valid row set `e=setpoint-measurement`, `integral+=e`, `u=Kp*e + Ki*integral + Kd*(e-prev)`, then `prev=e`; print `u=<value>`. Finally print `integral=<sum>`. Print `ERR` for missing/malformed gains.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2 1 1\n10 8\n10 9\n",
+      "expected_stdout": "u=8\nu=4\nintegral=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 0 0\n5 5\n",
+      "expected_stdout": "u=0\nintegral=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T190.json"
+}

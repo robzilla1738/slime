@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T022",
+  "slug": "number_base_converter",
+  "title": "Integer base converter",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line with three whitespace-separated tokens: input base (decimal integer 2..16), unsigned value digits (case-insensitive, digits 0-9 and letters a-f), and output base (2..16). If any base is out of range, the token count is wrong, or any digit is invalid for the input base, print `ERR`. Otherwise print the value in the output base using lowercase letters, with no prefix; zero prints `0`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10 255 16\n",
+      "expected_stdout": "ff\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 1010 10\n",
+      "expected_stdout": "10\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T022.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T021",
+  "slug": "path_normalize_cli",
+  "title": "POSIX path normalizer",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line from standard input and trim surrounding whitespace. Normalize a Unix path lexically: collapse repeated slashes, remove `.` segments, resolve `..` against the preceding non-`..` segment; keep leading `..` segments for relative paths and discard `..` at the root of an absolute path. Preserve a leading `/` for absolute paths. Normalize an empty relative result to `.` and an empty absolute result to `/`. Print the result with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a/b/../c/./d\n",
+      "expected_stdout": "a/c/d\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "/a//b/../../c\n",
+      "expected_stdout": "/c\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T021.json"
+}

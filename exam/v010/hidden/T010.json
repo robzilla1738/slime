@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T010",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "0\nHello, World!\n",
+      "expected_stdout": "Hello, World!\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "26\nSame\n",
+      "expected_stdout": "Same\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "29\nAz-m\n",
+      "expected_stdout": "Dc-p\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "100\nxyz ABC\n",
+      "expected_stdout": "tuv WXY\n"
+    }
+  ]
+}

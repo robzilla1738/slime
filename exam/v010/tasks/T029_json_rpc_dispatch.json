@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T029",
+  "slug": "json_rpc_dispatch",
+  "title": "Line JSON-RPC dispatcher",
+  "category": "servers",
+  "rust_shape": true,
+  "rust_shape_note": "JSON-RPC 2.0 method dispatch over request lines",
+  "prompt": "Read request lines from standard input (blank lines ignored). Each line is space-separated tokens: `id method args...`. Supported methods: `add a b` returns the integer sum as `{\"id\":<id>,\"result\":<sum>}`; `echo text` returns `{\"id\":<id>,\"result\":\"<text>\"}` using only the single next token (no spaces); unknown methods return `{\"id\":<id>,\"error\":\"method not found\"}`; wrong argument count or non-integer `add` arguments return `{\"id\":<id>,\"error\":\"bad args\"}`; a line with fewer than two tokens returns `{\"id\":0,\"error\":\"bad request\"}`. Print one response line per input request.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 add 2 3\n2 echo hello\n3 nope\n",
+      "expected_stdout": "{\"id\":1,\"result\":5}\n{\"id\":2,\"result\":\"hello\"}\n{\"id\":3,\"error\":\"method not found\"}\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "7 add 1\n8 add x 2\n",
+      "expected_stdout": "{\"id\":7,\"error\":\"bad args\"}\n{\"id\":8,\"error\":\"bad args\"}\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T029.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T088",
+  "slug": "mutex_wait_queue",
+  "title": "Mutex wait queue simulator",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate a FIFO mutex from standard input commands `<op> <pid>`: `LOCK p` acquires and prints `acquired` if free, otherwise queues p and prints `wait`; `UNLOCK p` on the current owner either hands ownership to the oldest waiter and prints `owner=<pid>`, or frees the mutex and prints `free`; unlocking by a non-owner prints `err`. Other commands print `err`. At the end print `owner=<owner-pid or none> wait=<number queued>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "LOCK a\nLOCK b\nUNLOCK a\nUNLOCK b\n",
+      "expected_stdout": "acquired\nwait\nowner=b\nfree\nowner=none wait=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "UNLOCK x\n",
+      "expected_stdout": "err\nowner=none wait=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T088.json"
+}

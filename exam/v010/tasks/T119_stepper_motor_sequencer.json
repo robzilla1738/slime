@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T119",
+  "slug": "stepper_motor_sequencer",
+  "title": "Stepper motor phase sequencer",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate a 4-phase full-step stepper driver from standard input commands: `STEP <1|-1>` advances the phase index modulo 4 (wrapping in 0..3, +1 or -1), increments the total step counter, and prints `phase=<index>`; other direction values print `err`. `RESET` sets phase and step count to 0 and prints `ok`. Other lines print `err`. Finally print `phase=<phase> steps=<step count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "STEP 1\nSTEP 1\nSTEP -1\n",
+      "expected_stdout": "phase=1\nphase=2\nphase=1\nphase=1 steps=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "STEP 0\nRESET\n",
+      "expected_stdout": "err\nok\nphase=0 steps=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T119.json"
+}

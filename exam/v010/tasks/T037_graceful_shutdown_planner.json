@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T037",
+  "slug": "graceful_shutdown_planner",
+  "title": "Graceful shutdown drain planner",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read server shutdown simulation commands from standard input, one per line. `S <id> <duration>` registers an active request (ids are unique while active). `C <id>` cancels/removes an active request if present. `D <grace>` begins a drain: print `active=<count>`, then for each currently active request in registration order print `complete <id>` if its duration is at most grace, otherwise `cancel <id>`; then clear the active set. Ignore unknown commands and blank lines. End output with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "S a 5\nS b 20\nD 10\n",
+      "expected_stdout": "active=2\ncomplete a\ncancel b\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "S x 3\nC x\nD 5\n",
+      "expected_stdout": "active=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T037.json"
+}

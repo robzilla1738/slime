@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T133",
+  "slug": "habit_tracker_app",
+  "title": "Habit tracker",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input: `HABIT <name>` registers a habit (idempotent) and prints `ok`; `MARK <name> <day>` marks an integer day for a registered habit (duplicates allowed but counted once) printing `ok`, or `err` if unregistered/invalid; `REPORT` prints one line `<name> days=<distinct marked days> streak=<longest consecutive-day run>` per habit sorted by name; anything else prints `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "HABIT read\nMARK read 1\nMARK read 2\nREPORT\n",
+      "expected_stdout": "ok\nok\nok\nread days=2 streak=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "MARK x 1\n",
+      "expected_stdout": "err\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T133.json"
+}

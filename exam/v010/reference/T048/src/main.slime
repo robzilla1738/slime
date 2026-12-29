@@ -1,0 +1,42 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("next="); return }
+    let size = match lines[0usize].trim().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    let cursor = match lines[1usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+    let mut ids: Vec<i64> = Vec.new()
+    let mut i = 2usize
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.len() > 0usize {
+            match t.parse.<i64>() { Ok(v) => ids.push(v), Err(_) => {} }
+        }
+        i += 1usize
+    }
+    ids.sort_by(|a, b| a < b)
+    let mut uniq: Vec<i64> = Vec.new()
+    for v in ids {
+        if uniq.len() == 0usize || uniq[uniq.len() - 1usize] != v { uniq.push(v) }
+    }
+    let mut last = cursor
+    let mut count = 0usize
+    for v in uniq {
+        if v > cursor && count < size {
+            println(v)
+            last = v
+            count += 1usize
+        }
+    }
+    println("next={last}")
+}

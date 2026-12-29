@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T085",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "SET a 0\nTICK 0\n",
+      "expected_stdout": "ok\nfire a\nnow=0 pending=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "TICK 4\nSET z 3\nTICK 2\n",
+      "expected_stdout": "ok\nnow=6 pending=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "SET m 10\nSET n 5\nTICK 6\n",
+      "expected_stdout": "ok\nok\nfire n\nnow=6 pending=1\n"
+    }
+  ]
+}

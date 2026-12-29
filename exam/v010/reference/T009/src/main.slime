@@ -1,0 +1,53 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 1usize { println("ERR"); return }
+    let mode = lines[0usize].trim()
+    let data = if lines.len() > 1usize { lines[1usize] } else { "" }
+    let bytes = data.as_bytes()
+    let mut out = String.new()
+    if mode == "E" {
+        let mut i = 0usize
+        while i < bytes.len() {
+            let mut j = i + 1usize
+            while j < bytes.len() && bytes[j] == bytes[i] { j += 1usize }
+            let _ = out.push_scalar(bytes[i].to_u32())
+            let n = j - i
+            out.push_str(n.to_string().as_str())
+            i = j
+        }
+        println(out)
+    } else if mode == "D" {
+        let mut i = 0usize
+        while i < bytes.len() {
+            let ch = bytes[i]
+            i += 1usize
+            let start = i
+            let mut n = 0i64
+            while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+                n = n * 10i64 + (bytes[i] - 48u8).to_i64()
+                i += 1usize
+            }
+            if i == start || n <= 0i64 { println("ERR"); return }
+            let mut k = 0i64
+            while k < n {
+                let _ = out.push_scalar(ch.to_u32())
+                k += 1i64
+            }
+        }
+        println(out)
+    } else {
+        println("ERR")
+    }
+}

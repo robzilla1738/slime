@@ -65,6 +65,7 @@ fn tasks_include_both_normal_and_cancellation_edges() {
     spawn.intrinsic = Some(MirIntrinsic::TaskSpawn {
         task_fn: FuncId(1),
         on_cancel: Some(FuncId(2)),
+        discard: None,
     });
     let (direct, indirect) = callees_of(&spawn);
     assert!(indirect.is_empty());

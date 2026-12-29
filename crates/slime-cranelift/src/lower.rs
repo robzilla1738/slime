@@ -1648,16 +1648,6 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         };
                         self.runtime_call(Helper::PrintUnsigned, &[self.ctx_ptr, wide, nl])?
                     }
-                    PrintFormat::F32 => {
-                        let op = value.as_ref().ok_or("missing print f32 operand")?;
-                        let (v, _) = self.eval_operand_scalar(op, *span)?;
-                        self.runtime_call(Helper::PrintF32, &[self.ctx_ptr, v, nl])?
-                    }
-                    PrintFormat::F64 => {
-                        let op = value.as_ref().ok_or("missing print f64 operand")?;
-                        let (v, _) = self.eval_operand_scalar(op, *span)?;
-                        self.runtime_call(Helper::PrintF64, &[self.ctx_ptr, v, nl])?
-                    }
                 };
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span)?;
@@ -4264,15 +4254,18 @@ fn compile_intrinsic_stub(
         MirIntrinsic::TaskScopeSetLimit => {
             let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let lim = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
-            let st = call_helper(&mut fb, jit, Helper::TaskScopeSetLimit, &[ctx_ptr, sid, lim])?;
+            let flag = fb.ins().load(types::I8, MemFlagsData::new(), args_ptr, 16);
+            let running = fb.ins().uextend(types::I32, flag);
+            let st = call_helper(&mut fb, jit, Helper::TaskScopeSetLimit, &[ctx_ptr, sid, lim, running])?;
             emit_stub_check_status(&mut fb, st);
         }
-        MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
             let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let c_arg = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
             let tf_v = fb.ins().iconst(types::I32, i64::from(task_fn.0));
             let cf_v = fb.ins().iconst(types::I32, on_cancel.map_or(-1, |c| i64::from(c.0)));
-            let st = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, c_arg, ret_ptr])?;
+            let discard_v = fb.ins().iconst(types::I32, discard.map_or(-1, |c| i64::from(c.0)));
+            let st = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, discard_v, c_arg, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::TaskScopeJoin => {
@@ -4292,7 +4285,10 @@ fn compile_intrinsic_stub(
             for (i, &tf) in tasks.iter().enumerate() {
                 let tf_v = fb.ins().iconst(types::I32, i64::from(tf.0));
                 let cf_v = fb.ins().iconst(types::I32, on_cancel.get(i).map_or(-1, |c| i64::from(c.0)));
-                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, c_arg, tid_ptr])?;
+                // A static scope registers each cancellation hook at admission.
+                // Its shared context already exists even if another child traps
+                // before this worker first runs. Finalization picks only one path.
+                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, cf_v, c_arg, tid_ptr])?;
                 emit_stub_check_status(&mut fb, spst);
             }
             let jst = call_helper(&mut fb, jit, Helper::TaskScopeJoin, &[ctx_ptr, sid, ret_ptr])?;

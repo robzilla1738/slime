@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T054",
+  "slug": "snake_simulation",
+  "title": "Snake game movement simulator",
+  "category": "games",
+  "rust_shape": true,
+  "rust_shape_note": "grid game loop with collision, growth and scripted inputs",
+  "prompt": "Read from standard input: line 1 is `R C`; next R lines are the grid (`.` empty, `#` wall, `S` snake head start, `F` food; other cells empty), and the final line is a command string of `U`, `D`, `L`, `R` moves. The snake starts as one segment at `S` and moves one cell per command. Moving outside the grid, into `#`, or into its own body (the tail cell is vacated before collision unless the move eats food) kills it. Eating `F` increments score and length. After all commands print `alive length=<n> score=<n>`. On death at step number `s` (1-based) print `dead step=<s> score=<n>`. Invalid command prints `ERR step=<s>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3 3\nS..\n.F.\n...\nRRD\n",
+      "expected_stdout": "alive length=1 score=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 2\nS.\n.#\nDR\n",
+      "expected_stdout": "dead step=2 score=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T054.json"
+}

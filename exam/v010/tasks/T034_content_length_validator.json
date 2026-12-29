@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T034",
+  "slug": "content_length_validator",
+  "title": "Content-Length request validator",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read a raw HTTP request from standard input (header block separated by `\\r\\n\\r\\n` or `\n\n`). The method must be `POST` or `PUT` (otherwise `bad request`). Look case-insensitively for a `Content-Length` header. If missing print `missing`; if non-integer or negative print `invalid`; if the byte length of the body equals the declared value print `complete`; if shorter print `incomplete`; if longer print `excess`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "POST /x HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc",
+      "expected_stdout": "complete\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc",
+      "expected_stdout": "incomplete\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T034.json"
+}

@@ -1,0 +1,37 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio, Fs } {
+    let input = read_stdin()
+    let path = input.trim()
+    for seg in path.split("/") {
+        if seg == ".." { println("403"); return }
+    }
+    let mut rel = path
+    if rel.starts_with("/") { rel = rel[1usize..rel.len()] }
+    if rel.len() == 0usize { rel = "index.html" }
+    let bytes = match Fs.read_bytes(rel) {
+        Ok(b) => b,
+        Err(_) => { println("404"); return },
+    }
+    let mut ctype = "application/octet-stream"
+    if rel.ends_with(".html") || rel.ends_with(".htm") { ctype = "text/html" }
+    else if rel.ends_with(".css") { ctype = "text/css" }
+    else if rel.ends_with(".js") { ctype = "application/javascript" }
+    else if rel.ends_with(".txt") { ctype = "text/plain" }
+    let n = bytes.len()
+    println("200")
+    println("Content-Type: {ctype}")
+    println("Content-Length: {n}")
+    println("")
+    let body = match str.from_utf8(bytes.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+    println(body)
+}

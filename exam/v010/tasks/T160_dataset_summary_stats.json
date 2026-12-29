@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T160",
+  "slug": "dataset_summary_stats",
+  "title": "Dataset summary statistics",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read whitespace-separated integer values from standard input (ignore non-integers). If none print `count=0`. Otherwise print `count=<n> sum=<sum> mean=<truncated integer mean> median=<lower/average-of-two-middle integer median> mode=<most frequent value, smallest on tie> distinct=<distinct values>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 2 2 3 4\n",
+      "expected_stdout": "count=5 sum=12 mean=2 median=2 mode=2 distinct=4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5 5 1\n",
+      "expected_stdout": "count=3 sum=11 mean=3 median=5 mode=5 distinct=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T160.json"
+}

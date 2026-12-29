@@ -1,0 +1,46 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let n = match lines[0usize].trim().parse.<usize>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if n == 0usize { println("ERR"); return }
+    let cleaned = lines[1usize].to_lowercase()
+    let raw = cleaned.as_str().split_whitespace()
+    let mut words: Vec<String> = Vec.new()
+    for w in raw {
+        let w2 = w.as_str().replace(",", "").replace(".", "")
+        let t = w2.trim()
+        if t.len() > 0usize { words.push(String.from(t)) }
+    }
+    if words.len() < n { return }
+    let mut grams: Vec<String> = Vec.new(); let mut cnts: Vec<i64> = Vec.new()
+    let mut i = 0usize
+    while i + n <= words.len() {
+        let mut g = String.new()
+        let mut j = 0usize
+        while j < n { if j > 0usize { g.push_str(" ") }; g.push_str(words[i + j].as_str()); j += 1usize }
+        let mut idx = -1i64
+        let mut k = 0usize
+        while k < grams.len() { if grams[k].as_str() == g.as_str() { idx = k.to_i64(); break }; k += 1usize }
+        if idx < 0i64 { grams.push(String.from(g.as_str())); cnts.push(1i64) } else { cnts[idx.to_usize()] += 1i64 }
+        i += 1usize
+    }
+    let total = grams.len()
+    let mut order: Vec<usize> = Vec.new(); i = 0usize
+    while i < total { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < total { let mut best = a; let mut b = a + 1usize; while b < total { if grams[order[b]].cmp(grams[order[best]].as_str()) < 0 { best = b }; b += 1usize }; if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }; a += 1usize }
+    i = 0usize
+    while i < total { let k = order[i]; println("{grams[k].as_str()} {cnts[k]}"); i += 1usize }
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T188",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "3 3\n1 2 3\n4 5 6\n",
+      "expected_stdout": "32\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "2 3\n1 2\n1\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "0 0\n\n\n",
+      "expected_stdout": "ERR\n"
+    }
+  ]
+}

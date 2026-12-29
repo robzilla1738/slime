@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T085",
+  "slug": "timer_wheel",
+  "title": "Kernel timer wheel",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read timer commands from standard input: `SET <id> <delay>` schedules a timer to fire at `now + delay` and prints `ok`; `TICK <delta>` advances current time by delta and then fires every due timer (deadline <= now) in order of deadline, breaking equal deadlines by ascending id bytes, printing `fire <id>` for each and removing it. Negative delays and deltas are allowed; deadline comparison is inclusive. Ignore unknown commands. Finally print `now=<time> pending=<count of unfired timers>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "SET a 5\nSET b 2\nTICK 3\nTICK 2\n",
+      "expected_stdout": "ok\nok\nfire b\nfire a\nnow=5 pending=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "SET x 1\nSET y 1\nTICK 1\n",
+      "expected_stdout": "ok\nok\nfire x\nfire y\nnow=1 pending=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T085.json"
+}

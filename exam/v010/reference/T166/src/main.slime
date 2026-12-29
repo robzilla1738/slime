@@ -1,0 +1,29 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut split_at = -1i64
+    let bytes = input.as_bytes()
+    let mut i = 0usize
+    while i + 2usize < bytes.len() { if bytes[i] == 45u8 && bytes[i + 1usize] == 45u8 && bytes[i + 2usize] == 45u8 { split_at = i.to_i64(); break }; i += 1usize }
+    if split_at < 0i64 { println("ERR"); return }
+    let si = split_at.to_usize()
+    let left = input[0usize..si]; let right = input[si + 3usize..input.len()]
+    let mut xs: Vec<i64> = Vec.new()
+    for t in left.split_whitespace() { match t.as_str().parse.<i64>() { Ok(v) => xs.push(v), Err(_) => {} } }
+    for t in right.split_whitespace() { match t.as_str().parse.<i64>() { Ok(v) => xs.push(v), Err(_) => {} } }
+    xs.sort_by(|a, b| a < b)
+    let mut s = String.new()
+    i = 0usize
+    while i < xs.len() { if i > 0usize { s.push_str(",") }; s.push_str(xs[i].to_string().as_str()); i += 1usize }
+    println(s)
+}

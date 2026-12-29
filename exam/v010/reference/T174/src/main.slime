@@ -1,0 +1,36 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut doms: Vec<String> = Vec.new(); let mut cnts: Vec<i64> = Vec.new()
+    for raw in input.lines() {
+        let line = raw.trim()
+        let b = line.as_bytes()
+        let mut at = -1i64
+        let mut i = 0usize
+        while i < b.len() { if b[i] == 64u8 { at = i.to_i64() }; i += 1usize }
+        if at < 0i64 || at.to_usize() + 1usize >= b.len() { continue }
+        let dom = line[at.to_usize() + 1usize..line.len()].trim().to_lowercase()
+        if dom.len() == 0usize { continue }
+        let mut idx = -1i64
+        i = 0usize
+        while i < doms.len() { if doms[i].as_str() == dom.as_str() { idx = i.to_i64(); break }; i += 1usize }
+        if idx < 0i64 { doms.push(String.from(dom.as_str())); cnts.push(1i64) } else { cnts[idx.to_usize()] += 1i64 }
+    }
+    let n = doms.len()
+    let mut order: Vec<usize> = Vec.new(); let mut i = 0usize
+    while i < n { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < n { let mut best = a; let mut c = a + 1usize; while c < n { if doms[order[c]].cmp(doms[order[best]].as_str()) < 0 { best = c }; c += 1usize }; if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }; a += 1usize }
+    i = 0usize
+    while i < n { let k = order[i]; println("{doms[k].as_str()} {cnts[k]}"); i += 1usize }
+}

@@ -621,12 +621,14 @@ pub enum MirIntrinsic {
     },
     /// T12b: Create a dynamic structured task scope (`() -> u64`).
     TaskScopeNew,
-    /// Ticket 21: Set max concurrent in-flight tasks on a dynamic scope (`(scope: u64, limit: u64) -> ()`).
+    /// Set a scope’s live or running bound (`(scope: u64, limit: u64, running: bool) -> ()`).
     TaskScopeSetLimit,
     /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
     TaskSpawn {
         task_fn: FuncId,
         on_cancel: Option<FuncId>,
+        /// Release the transferred context only if the task never started.
+        discard: Option<FuncId>,
     },
     /// T12b: Join all tasks in a dynamic scope, running `on_cancel` LIFO on trap (`(scope: u64) -> i32`).
     TaskScopeJoin,
@@ -1563,8 +1565,6 @@ pub enum PrintFormat {
     Bool,
     Signed,
     Unsigned,
-    F32,
-    F64,
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]

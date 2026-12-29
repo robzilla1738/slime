@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T084",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "3\nW x\nR\nR\n",
+      "expected_stdout": "ok\nx\nempty\ncount=0 buf=\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1\nW z\nW y\nR\nR\n",
+      "expected_stdout": "ok\nfull\nz\nempty\ncount=0 buf=\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "2\nW a\nW b\nW c\n",
+      "expected_stdout": "ok\nok\nfull\ncount=2 buf=ab\n"
+    }
+  ]
+}

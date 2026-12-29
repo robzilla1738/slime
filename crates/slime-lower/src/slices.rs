@@ -14,6 +14,49 @@ pub(super) struct Window {
     pub(super) span: MirSpan,
 }
 
+// A failed access needs an explicit exit so the shared ownership pass
+// can drop the storage that was just allocated for a temporary view.
+fn require_bounds(bc: &mut BodyCtx, valid: Operand, span: MirSpan) {
+    let success = bc.func.add_block();
+    let fail = bc.func.add_block();
+    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+        cond: valid,
+        then_block: success,
+        else_block: fail,
+        span,
+    });
+    bc.func.trap_cleanup.insert(fail, fail);
+    bc.func.block_mut(fail).set_term(Terminator::Trap {
+        code: TrapCode::OutOfBounds,
+        span,
+    });
+    bc.cur_block = success;
+}
+
+pub(super) fn check_temporary_index(
+    bc: &mut BodyCtx,
+    storage: &Place,
+    index: LocalId,
+    span: MirSpan,
+) {
+    let index_value = Operand::Copy(Place::local(index));
+    let wide = match bc.func.locals[index.index()].ty {
+        Type::U64 => index_value,
+        Type::I32 => {
+            let bits = emit_cast(bc, CastKind::I32ToU32Wrap, index_value, Type::U32, span);
+            emit_cast(bc, CastKind::U32ToU64, bits, Type::U64, span)
+        }
+        _ => emit_cast(bc, CastKind::U32ToU64, index_value, Type::U64, span),
+    };
+    let len = slice_len(bc, storage, span);
+    let valid = bc.value(
+        Type::Bool,
+        Rvalue::BinaryOp { op: BinOp::Lt, lhs: wide, rhs: len },
+        span,
+    );
+    require_bounds(bc, valid, span);
+}
+
 impl Window {
     pub(super) fn emit(self, bc: &mut BodyCtx, place: Place) {
         let Self {
@@ -26,7 +69,10 @@ impl Window {
             span,
             ..
         } = self;
-        let len = (inclusive || is_utf8).then(|| slice_len(bc, &place, span));
+        // A byte span can outlive a temporary string just like a str.
+        // Byte spans need range checks but allow arbitrary byte boundaries.
+        let check_range = is_utf8 || bc.func.narrow_views.get(&destination.local) == Some(&8);
+        let len = (inclusive || check_range).then(|| slice_len(bc, &place, span));
         let mut end = end.unwrap_or_else(|| len.clone().unwrap_or_else(|| slice_len(bc, &place, span)));
         if inclusive {
             let len = len.as_ref().expect("len computed for inclusive");
@@ -39,11 +85,7 @@ impl Window {
                 },
                 span,
             );
-            bc.emit(Statement::Assert {
-                cond: valid,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
+            require_bounds(bc, valid, span);
             end = bc.value(
                 Type::U64,
                 Rvalue::BinaryOp {
@@ -54,8 +96,8 @@ impl Window {
                 span,
             );
         }
-        if is_utf8 {
-            let len = len.expect("len computed for utf8");
+        if check_range {
+            let len = len.clone().expect("length available for range check");
             let ordered = bc.value(
                 Type::Bool,
                 Rvalue::BinaryOp {
@@ -65,11 +107,7 @@ impl Window {
                 },
                 span,
             );
-            bc.emit(Statement::Assert {
-                cond: ordered,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
+            require_bounds(bc, ordered, span);
             let bounded = bc.value(
                 Type::Bool,
                 Rvalue::BinaryOp {
@@ -79,11 +117,10 @@ impl Window {
                 },
                 span,
             );
-            bc.emit(Statement::Assert {
-                cond: bounded,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
+            require_bounds(bc, bounded, span);
+        }
+        if is_utf8 {
+            let len = len.expect("length available for UTF-8 check");
             for bound in [&start, &end] {
                 let at_end = bc.value(
                     Type::Bool,
@@ -128,11 +165,7 @@ impl Window {
                     },
                     span,
                 );
-                bc.emit(Statement::Assert {
-                    cond: not_cont,
-                    code: TrapCode::OutOfBounds,
-                    span,
-                });
+                require_bounds(bc, not_cont, span);
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(ok_bb));
                 bc.cur_block = ok_bb;
             }
@@ -239,14 +272,60 @@ impl MirLowerCtx<'_> {
     ) -> Place {
         self.place_for_access(bc, expr, mutable).unwrap_or_else(|| {
             let value = self.lower_expr(bc, expr);
-            let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
-            bc.emit(Statement::Assign {
-                place: Place::local(tmp),
-                rvalue: Rvalue::Use(value),
-                span,
-            });
-            Place::local(tmp)
+            self.materialize_temporary(bc, expr, value, span)
         })
+    }
+
+    pub(super) fn materialize_temporary(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        value: Operand,
+        span: MirSpan,
+    ) -> Place {
+        let ty = self.operand_ty(&bc.func, &value);
+        if matches!(self.effective_expr_ty(expr), Some(Ty::String | Ty::VecList(_)))
+            && matches!(ty, Type::Table(_))
+            && bc.cur_block != bc.func.entry_block
+        {
+            return self.conditional_buffer(bc, value, ty, span);
+        }
+        let tmp = bc.new_temp(ty, span);
+        // A projected slice has its own stride. Its container may hold
+        // descriptors, while the temporary points at packed UTF-8 bytes.
+        self.record_view_width(bc, tmp, expr);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(value),
+            span,
+        });
+        Place::local(tmp)
+    }
+
+    // A slice can leave the branch that produced its buffer. Keep the
+    // owner in a single stack slot whose empty state is also initialized,
+    // so the merge does not destroy it as a branch-local allocation.
+    fn conditional_buffer(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Operand,
+        ty: Type,
+        span: MirSpan,
+    ) -> Place {
+        let enum_id = self.ensure_option_enum(ty);
+        let slot = Place::local(bc.new_temp(Type::Enum(enum_id), span));
+        let set = |variant, operands| Statement::Assign {
+            place: slot.clone(),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id, variant },
+                operands,
+            },
+            span,
+        };
+        let entry = bc.func.entry_block;
+        bc.func.block_mut(entry).stmts.push(set(0, Vec::new()));
+        bc.emit(set(1, vec![value]));
+        slot.downcast(1).field(0)
     }
 
     pub(super) fn collect_window_mutability(

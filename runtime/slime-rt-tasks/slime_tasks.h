@@ -128,6 +128,13 @@ bool slime_task_pool_detect_deadlock(slime_task_pool_t *pool, slime_deadlock_rep
 void slime_deadlock_report_free(slime_deadlock_report_t *report);
 
 slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool);
+/* Compiler-owned scopes have no host producer. At a blocked admission or
+ * join, a group of exclusively internal waits can therefore be cancelled.
+ * Externally driven scopes created above remain open to host notification. */
+slime_task_scope_t *slime_task_scope_create_closed(slime_task_pool_t *pool);
+/* Configure before spawning. Unlike max_in_flight, suspended tasks do not
+ * hold a running permit. Zero leaves the running count unbounded. */
+bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit);
 /* A full deterministic scope rejects admission if no runnable task can free a slot. */
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight);
 void slime_task_scope_destroy(slime_task_scope_t *scope);
@@ -155,6 +162,15 @@ slime_task_id_t slime_task_scope_spawn_fiber(
     const char *call_site,
     slime_task_step_fn step,
     void *task_ctx);
+/* Once admitted, exactly one of step or discard takes ownership of task_ctx.
+ * Rejection returns zero and leaves ownership with the submitter. */
+slime_task_id_t slime_task_scope_spawn_fiber_guarded(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx,
+    void (*discard)(void *));
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
 /* In deterministic mode SLIME_SCOPE_ERR can mean pending external input.
  * Resume or cancel those tasks and join again before destroying their scope. */

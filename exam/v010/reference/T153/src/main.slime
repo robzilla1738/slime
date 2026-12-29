@@ -1,0 +1,36 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut xs: Vec<i64> = Vec.new()
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        let last = p[p.len() - 1usize].as_str()
+        match last.parse.<i64>() { Ok(v) => xs.push(v), Err(_) => {} }
+    }
+    let n = xs.len()
+    if n == 0usize { println("count=0"); return }
+    xs.sort_by(|a, b| a < b)
+    let p50 = pct(xs, 50i64)
+    let p90 = pct(xs, 90i64)
+    let p99 = pct(xs, 99i64)
+    println("count={n} p50={p50} p90={p90} p99={p99}")
+    0
+}
+fn pct(xs: Vec<i64>, q: i64) -> i64 {
+    let n = xs.len().to_i64()
+    let mut idx = (n * q + 99i64) / 100i64 - 1i64
+    if idx < 0i64 { idx = 0i64 }
+    if idx >= n { idx = n - 1i64 }
+    xs[idx.to_usize()]
+}

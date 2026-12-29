@@ -60,7 +60,11 @@ fn finalize_jit_trap(
     capture: TrapCapture,
 ) -> CraneliftError {
     let pending = host.pending_trap_ops.take();
-    let (kind, val0, val1, rt_detail) = if capture.operand_kind != TrapOperandKind::None {
+    // A joined task carries a numeric status and may also carry the
+    // scheduler's wait report. Keep the report attached to this status.
+    let has_wait_report = capture.operand_kind == TrapOperandKind::TaskFailure
+        && matches!(pending, Some((TrapOperandKind::TaskFailure, rc, _, Some(_))) if rc == capture.val0);
+    let (kind, val0, val1, rt_detail) = if capture.operand_kind != TrapOperandKind::None && !has_wait_report {
         (capture.operand_kind, capture.val0, capture.val1, None)
     } else if let Some((pk, pv0, pv1, pd)) = pending {
         (pk, pv0, pv1, pd)

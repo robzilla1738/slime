@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T147",
+  "slug": "gradebook_app",
+  "title": "Student gradebook",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<student> <score>` from standard input with integer scores; ignore malformed lines. For each student compute count and arithmetic mean rounded to the nearest integer with exact halves rounded away from zero. Print `<student> count=<n> avg=<rounded mean>` per student sorted by name, then `students=<distinct student count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "alice 90\nalice 80\nbob 70\n",
+      "expected_stdout": "alice count=2 avg=85\nbob count=1 avg=70\nstudents=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "carol 85\n",
+      "expected_stdout": "carol count=1 avg=85\nstudents=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T147.json"
+}

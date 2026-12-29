@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T166",
+  "slug": "merge_sorted_lists",
+  "title": "Merge sorted integer lists",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two blocks of whitespace-separated integers separated by a line equal to `---` (either may be empty). Ignore non-integer tokens, merge all integers, sort ascending and print them comma-separated on one line (empty line if none). Print `ERR` if the separator line is missing.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 3 5\n---\n2 4\n",
+      "expected_stdout": "1,2,3,4,5\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "9\n---\n1\n",
+      "expected_stdout": "1,9\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T166.json"
+}

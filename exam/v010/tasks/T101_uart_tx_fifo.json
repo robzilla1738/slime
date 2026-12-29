@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T101",
+  "slug": "uart_tx_fifo",
+  "title": "UART transmit FIFO driver",
+  "category": "device_drivers",
+  "rust_shape": true,
+  "rust_shape_note": "embedded UART peripheral polling TX FIFO",
+  "prompt": "Simulate a UART transmit FIFO. Read from standard input: line 1 is FIFO capacity C (non-negative integer); each later line is `TX <char>` (single character token), `FLUSH`, or `STATUS`. `TX` queues the first character and prints `queued`, or prints `full` if the FIFO already holds C characters. `FLUSH` prints `flush=<queued characters in order>` and empties the FIFO. `STATUS` prints `count=<queued count>`. Other commands print `err`. Finally print `count=<remaining queued count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\nTX a\nTX b\nTX c\nSTATUS\nFLUSH\n",
+      "expected_stdout": "queued\nqueued\nfull\ncount=2\nflush=ab\ncount=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0\nTX x\n",
+      "expected_stdout": "full\ncount=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T101.json"
+}

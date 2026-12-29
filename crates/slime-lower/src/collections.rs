@@ -846,8 +846,12 @@ impl MirLowerCtx<'_> {
     ) -> Operand {
         let capacity = if method == "with_capacity" {
             let cap = self.lower_expr(b, &args[0].value);
-            match self.operand_ty(&b.func, &cap) {
-                Type::U64 => emit_cast(b, CastKind::U64ToU32Checked, cap, Type::U32, s),
+            match cap {
+                // Keep an explicitly empty buffer visible to allocation analysis.
+                Operand::Const(ConstValue::U64(0)) => word(0),
+                _ if self.operand_ty(&b.func, &cap) == Type::U64 => {
+                    emit_cast(b, CastKind::U64ToU32Checked, cap, Type::U32, s)
+                }
                 _ => cap,
             }
         } else {

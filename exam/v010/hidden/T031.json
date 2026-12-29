@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T031",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\n",
+      "expected_stdout": "count=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "k=%E2%9C%93&z=a%20b\n",
+      "expected_stdout": "k=\u2713\nz=a b\ncount=2\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "a=1&&b=2&\n",
+      "expected_stdout": "a=1\nb=2\ncount=2\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "raw&x=%ZZ\n",
+      "expected_stdout": "raw=\nx=%ZZ\ncount=2\n"
+    }
+  ]
+}

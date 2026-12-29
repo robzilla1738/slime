@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T091",
+  "slug": "fat_cluster_chain",
+  "title": "FAT cluster chain walker",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is cluster count N; line 2 is N space-separated next-cluster integers (use -1 for end of chain); each later non-empty line is a starting cluster index. For each start: print `invalid` if it is out of range; otherwise follow next pointers and print `chain <c0>-><c1>...` if the chain reaches -1, or `loop` if it revisits a cluster or points outside 0..N-1. Print `ERR` if the table is malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "4\n1 2 -1 -1\n0\n3\n",
+      "expected_stdout": "chain 0->1->2\nchain 3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2\n1 0\n0\n",
+      "expected_stdout": "loop\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T091.json"
+}

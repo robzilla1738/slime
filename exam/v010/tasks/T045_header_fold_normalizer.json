@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T045",
+  "slug": "header_fold_normalizer",
+  "title": "Obsolete header folding normalizer",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read headers from standard input, one per line. A line starting with a space or tab is a continuation of the previous line: append one space and the trimmed continuation text to the previous output line (if its trimmed content is non-empty). Every other line is trimmed and becomes a new output line. Ignore a leading continuation before any header. Print the normalized lines in order, each followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "X-Long: part one\n  part two\nHost: a\n",
+      "expected_stdout": "X-Long: part one part two\nHost: a\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "A: 1\n\t2\n\t3\nB: 2\n",
+      "expected_stdout": "A: 1 2 3\nB: 2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T045.json"
+}

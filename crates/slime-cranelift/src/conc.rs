@@ -3,15 +3,15 @@
 //! deterministic binary chunk-tree `ParForReduce` (`slime-tasks::par_for_reduce`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use slime_io::IoErrorKind;
-use slime_mir::{FuncId, Module, TrapCode};
+use slime_mir::{FuncId, Module, TrapCode, TrapOperandKind};
 use slime_tasks::{
     monotonic_now_ns, par_for_reduce, Chan, Lock, RecvState, RecvWaitState, ScheduleMode,
-    SendOwnedResult, SendWaitOutcome, SendWaitState, TaskId, TaskPool, TaskPoll,
+    SendOwnedResult, SendWaitOutcome, SendWaitState, TaskId, TaskPool, TaskPoll, TaskScope,
 };
 use slime_vm::Value;
 
@@ -162,21 +162,122 @@ type LockEntry = (SharedLock, Arc<WaitNotify>);
 
 use crate::trampoline::{
     call_dispatch, call_dispatch_with_child, snapshot_dispatch_header, with_bytes, with_bytes_mut, with_host_mut,
-    write_raw_u32, write_raw_u64, write_raw_u8, AlignedBuf, JitContext,
+    write_raw_u32, write_raw_u64, write_raw_u8, AlignedBuf, DispatchHeader, JitContext,
 };
 
 use super::JitHostState;
 
-type ScopeItem = (FuncId, Option<FuncId>, u64);
-
 /// A task can follow read-only handles in a borrowed parameter, including
-/// nested vectors. Transfer the map once per scope, never the payload bytes.
+/// nested vectors. Each child receives a copy-on-write view of its parent's
+/// buffer metadata; payload bytes are shared, never duplicated unless the
+/// parent later mutates a buffer that a child snapshotted.
 /// Workers allocate above the parent's IDs and cannot free or mutate them.
 pub(super) struct ScopedInputs {
-    types: Vec<slime_mir::Type>,
+    types: Arc<Vec<slime_mir::Type>>,
     buffers: HashMap<u64, super::Buffer>,
     parent: Option<Arc<ScopedInputs>>,
     next_handle: u64,
+}
+
+/// Why one live task is currently parked. Used to name each task and wait in a
+/// deadlock report and to distinguish indefinite waits from timed or socket waits.
+struct TaskWaitSlot {
+    parked: AtomicBool,
+    has_timer: AtomicBool,
+    has_socket: AtomicBool,
+    label: Mutex<String>,
+}
+
+impl TaskWaitSlot {
+    fn new() -> Self {
+        Self {
+            parked: AtomicBool::new(false),
+            has_timer: AtomicBool::new(false),
+            has_socket: AtomicBool::new(false),
+            label: Mutex::new(String::new()),
+        }
+    }
+
+    fn begin(&self, label: &str, has_timer: bool, has_socket: bool) {
+        *self.label.lock().unwrap_or_else(|e| e.into_inner()) = label.to_string();
+        self.has_timer.store(has_timer, Ordering::Release);
+        self.has_socket.store(has_socket, Ordering::Release);
+        self.parked.store(true, Ordering::Release);
+    }
+
+    fn end(&self) {
+        self.parked.store(false, Ordering::Release);
+        self.has_timer.store(false, Ordering::Release);
+        self.has_socket.store(false, Ordering::Release);
+    }
+
+    fn is_indefinite_parked(&self) -> bool {
+        self.parked.load(Ordering::Acquire)
+            && !self.has_timer.load(Ordering::Acquire)
+            && !self.has_socket.load(Ordering::Acquire)
+    }
+
+    fn describe(&self) -> String {
+        let label = self.label.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if label.is_empty() {
+            "an unlabelled wait".to_string()
+        } else {
+            label
+        }
+    }
+}
+
+#[derive(Default)]
+struct ChildResult {
+    stdout: String,
+    allocs: u64,
+    frees: u64,
+    drops: u64,
+}
+
+impl ChildResult {
+    fn add(&mut self, child: &JitHostState) {
+        self.stdout.push_str(&child.stdout);
+        self.allocs += child.alloc_count;
+        self.frees += child.free_count;
+        self.drops += child.drop_count;
+    }
+}
+
+struct ScopeChild {
+    discard: Option<FuncId>,
+    started: AtomicBool,
+    cleanup: Option<FuncId>,
+    ctx_arg: u64,
+    inputs: Option<Arc<ScopedInputs>>,
+    caps: crate::trampoline::ScopedCapsSlot,
+    result: Mutex<ChildResult>,
+    wait_slot: Arc<TaskWaitSlot>,
+    tid: AtomicU64,
+    finished: AtomicBool,
+}
+
+struct ScopeInner {
+    scope: Option<TaskScope>,
+    items: Vec<Arc<ScopeChild>>,
+    limit: Option<usize>,
+    running_limit: Option<usize>,
+    running_live: usize,
+    live: usize,
+    wait_gen: u64,
+    waiters: Vec<TaskId>,
+    joining: bool,
+}
+
+struct ScopeRuntime {
+    deadlock: OnceLock<String>,
+    id: u64,
+    inner: Mutex<ScopeInner>,
+    cv: Condvar,
+    failed: Arc<AtomicI32>,
+    cancel: Arc<dyn Fn() + Send + Sync>,
+    wake: Arc<dyn Fn(TaskId) + Send + Sync>,
+    types: Arc<Vec<slime_mir::Type>>,
 }
 
 impl JitHostState {
@@ -218,13 +319,6 @@ impl JitHostState {
     }
 }
 
-/// Shared synchronization table across scoped worker threads spawned inside a `LiveSession`.
-struct ScopeState {
-    items: Vec<ScopeItem>,
-    limit: Option<usize>,
-    failed: i32,
-}
-
 pub(crate) struct JitSyncState {
     next_id: AtomicU64,
     pub(super) release_log: OnceLock<Arc<Mutex<super::collection_trace::ReleaseLog>>>,
@@ -235,7 +329,8 @@ pub(crate) struct JitSyncState {
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     chans: Mutex<HashMap<u64, ChanEntry>>,
     locks: Mutex<HashMap<u64, LockEntry>>,
-    scopes: Mutex<HashMap<u64, ScopeState>>,
+    scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
+    task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
 }
@@ -253,6 +348,7 @@ impl JitSyncState {
             chans: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
+            task_waits: Mutex::new(HashMap::new()),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
         }
@@ -263,8 +359,15 @@ impl JitSyncState {
     }
 
     fn pool(&self) -> &TaskPool {
-        self.pool
-            .get_or_init(|| TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None))
+        self.pool.get_or_init(|| {
+            // Match the native explicit worker setting, keeping the JIT default.
+            let threads = std::env::var("SLIME_TASK_WORKERS").ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| (1..=4096).contains(n))
+                .unwrap_or(4);
+            TaskPool::new(ScheduleMode::WorkStealing { threads }, None)
+        })
     }
 
     fn lock_entry(&self, handle: u64) -> Result<LockEntry, TrapCode> {
@@ -303,6 +406,29 @@ impl JitHostState {
         }
     }
 
+    fn wait_slot_for(&self, tid: TaskId) -> Option<Arc<TaskWaitSlot>> {
+        self.sync
+            .task_waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tid)
+            .cloned()
+    }
+
+    fn yield_fiber_wait(&self, label: &str, has_timer: bool, has_socket: bool) {
+        let Some(fiber) = self.parking_fiber() else {
+            return;
+        };
+        let slot = self.wait_slot_for(fiber.task_id());
+        if let Some(slot) = &slot {
+            slot.begin(label, has_timer, has_socket);
+        }
+        fiber.yield_pending();
+        if let Some(slot) = &slot {
+            slot.end();
+        }
+    }
+
     fn lock_acquire(&self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
         let (lock, notify) = self.sync.lock_entry(handle)?;
         let task = self.task_id();
@@ -310,6 +436,7 @@ impl JitHostState {
             return Err(TrapCode::Panic);
         }
         let fiber = self.parking_fiber();
+        let wait_label = format!("Lock.acquire(lock #{handle})");
         loop {
             if self.task_cancelled() || fiber.is_some_and(|f| f.is_cancelled()) {
                 return Err(TrapCode::Panic);
@@ -318,8 +445,8 @@ impl JitHostState {
             if lock.poll_acquire(task) {
                 return Ok((lock, task));
             }
-            if let Some(fiber) = fiber {
-                fiber.yield_pending();
+            if fiber.is_some() {
+                self.yield_fiber_wait(&wait_label, false, false);
             } else {
                 notify.wait_since(seen, Duration::from_millis(5));
             }
@@ -449,12 +576,29 @@ impl JitHostState {
             return false;
         }
         if let Some(fiber) = self.parking_fiber() {
-            let _alarm = self.sync.pool().wake_at(fiber.task_id(), retry_at);
-            fiber.yield_pending();
+            let tid = fiber.task_id();
+            let _alarm = self.sync.pool().wake_at(tid, retry_at);
+            self.yield_fiber_wait("Net wait", true, true);
             return !self.task_cancelled() && !fiber.is_cancelled();
         }
         std::thread::sleep(Duration::from_nanos(retry_at.saturating_sub(monotonic_now_ns())));
         !self.task_cancelled()
+    }
+}
+
+fn yield_slot_wait(
+    fiber: &crate::trampoline::fiber::FiberHandle,
+    slot: Option<&TaskWaitSlot>,
+    label: &str,
+    has_timer: bool,
+    has_socket: bool,
+) {
+    if let Some(slot) = slot {
+        slot.begin(label, has_timer, has_socket);
+    }
+    fiber.yield_pending();
+    if let Some(slot) = slot {
+        slot.end();
     }
 }
 
@@ -1178,11 +1322,12 @@ pub(super) extern "C" fn rt_chan_recv_wait(
     elem_sz: u32,
     out: *mut u8,
 ) -> u32 {
-    let Some((entry, fiber, tid, scope_failure)) = with_host_mut(ctx, |host| {
+    let Some((entry, fiber, tid, scope_failure, wait_slot)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let fiber = host.parking_fiber().cloned();
         let tid = host.task_id();
-        (entry, fiber, tid, host.scope_failure.clone())
+        let wait_slot = host.wait_slot_for(tid);
+        (entry, fiber, tid, host.scope_failure.clone(), wait_slot)
     }) else {
         return TrapCode::Panic as u32;
     };
@@ -1191,6 +1336,7 @@ pub(super) extern "C" fn rt_chan_recv_wait(
         scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
             || fiber.as_ref().is_some_and(|f| f.is_cancelled())
     };
+    let wait_label = format!("Chan.recv_wait(chan #{handle})");
     let code = loop {
         let seen = if fiber.is_some() { 0 } else { notify.gen() };
         let now = monotonic_now_ns();
@@ -1210,7 +1356,7 @@ pub(super) extern "C" fn rt_chan_recv_wait(
             RecvWaitState::Cancelled => break -3i32,
             RecvWaitState::Pending => {
                 if let Some(ref f) = fiber {
-                    f.yield_pending();
+                    yield_slot_wait(f, wait_slot.as_deref(), &wait_label, deadline_ns != u64::MAX, false);
                 } else {
                     let rem_ns = deadline_ns.saturating_sub(monotonic_now_ns());
                     notify.wait_since(seen, Duration::from_nanos(rem_ns));
@@ -1230,12 +1376,13 @@ pub(super) extern "C" fn rt_chan_send_wait(
     rej_ptr: *mut u8,
     out: *mut u8,
 ) -> u32 {
-    let Some((entry, fiber, tid, scope_failure, item)) = with_host_mut(ctx, |host| {
+    let Some((entry, fiber, tid, scope_failure, item, wait_slot)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec());
         let fiber = host.parking_fiber().cloned();
         let tid = host.task_id();
-        (entry, fiber, tid, host.scope_failure.clone(), item)
+        let wait_slot = host.wait_slot_for(tid);
+        (entry, fiber, tid, host.scope_failure.clone(), item, wait_slot)
     }) else {
         return TrapCode::Panic as u32;
     };
@@ -1245,6 +1392,7 @@ pub(super) extern "C" fn rt_chan_send_wait(
         scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
             || fiber.as_ref().is_some_and(|f| f.is_cancelled())
     };
+    let wait_label = format!("Chan.send_wait(chan #{handle})");
     let seen0 = if fiber.is_some() { 0 } else { notify.gen() };
     let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
     let (code, rejected) = match ch.poll_send_wait(tid, item, dl, monotonic_now_ns(), is_cancelled()) {
@@ -1293,7 +1441,7 @@ pub(super) extern "C" fn rt_chan_send_wait(
                     continue;
                 }
                 if let Some(ref f) = fiber {
-                    f.yield_pending();
+                    yield_slot_wait(f, wait_slot.as_deref(), &wait_label, deadline_ns != u64::MAX, false);
                 } else {
                     let rem_ns = deadline_ns.saturating_sub(now);
                     notify.wait_since(last_seen, Duration::from_nanos(rem_ns));
@@ -1427,64 +1575,379 @@ pub(super) extern "C" fn rt_lock_drop(ctx: *mut JitContext, handle: u64) -> u32 
 pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let id = host.sync.alloc_id();
-        host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        let (task_scope, cancel, wake) = {
+            let pool = host.sync.pool();
+            let task_scope = pool.scope();
+            let cancel = task_scope.cancel_callback();
+            let wake = pool.wake_callback();
+            (task_scope, cancel, wake)
+        };
+        let runtime = Arc::new(ScopeRuntime {
+            deadlock: OnceLock::new(),
             id,
-            ScopeState { items: Vec::new(), limit: None, failed: 0 },
-        );
+            inner: Mutex::new(ScopeInner {
+                scope: Some(task_scope),
+                items: Vec::new(),
+                limit: None,
+                running_limit: None,
+                running_live: 0,
+                live: 0,
+                wait_gen: 0,
+                waiters: Vec::new(),
+                joining: false,
+            }),
+            cv: Condvar::new(),
+            failed: Arc::new(AtomicI32::new(0)),
+            cancel,
+            wake,
+            types: Arc::new(host.type_pool.clone()),
+        });
+        host.sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, runtime);
         host.alloc_count += 1;
-        if write_raw_u64(out, id) { 0 } else { TrapCode::Panic as u32 }
+        if write_raw_u64(out, id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
 
-pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id: u64, limit: u64) -> u32 {
+pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id: u64, limit: u64, running: u32) -> u32 {
     if limit == 0 {
         return TrapCode::Panic as u32;
     }
     with_host_mut(ctx, |host| {
-        let mut scopes = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = scopes.get_mut(&scope_id) else {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        let Some(scope) = scope else {
             return TrapCode::StaleHandle as u32;
         };
-        state.limit = Some(limit as usize);
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.scope.is_none() || inner.joining {
+            return TrapCode::StaleHandle as u32;
+        }
+        if running != 0 {
+            inner.running_limit = Some(limit as usize);
+        } else {
+            inner.limit = Some(limit as usize);
+        }
         0
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
 
-fn run_batch_with_host_inputs(
+fn snapshot_scopes(sync: &JitSyncState, current: &Arc<ScopeRuntime>) -> Vec<Arc<ScopeRuntime>> {
+    let mut by_id = HashMap::new();
+    {
+        let scopes = sync.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        for (&id, scope) in scopes.iter() {
+            by_id.insert(id, Arc::clone(scope));
+        }
+    }
+    by_id.insert(current.id, Arc::clone(current));
+    by_id.into_values().collect()
+}
+
+fn detect_task_deadlock(
+    sync: &JitSyncState,
+    current: &Arc<ScopeRuntime>,
+    observed_gen: u64,
+    extra: &str,
+) -> Option<String> {
+    // Only the outer driver can know no more children will be admitted.
+    // A child may have finished while we inspected the pool. In that case
+    // retry admission before inferring anything from the remaining waiters.
+    if !sync.pool().all_nonterminal_tasks_parked_except(None) {
+        return None;
+    }
+    let scopes = snapshot_scopes(sync, current);
+    if current.inner.lock().unwrap_or_else(|e| e.into_inner()).wait_gen != observed_gen {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for scope in scopes {
+        let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for child in &inner.items {
+            if child.finished.load(Ordering::Acquire) {
+                continue;
+            }
+            let tid = TaskId(child.tid.load(Ordering::Acquire));
+            if !child.wait_slot.is_indefinite_parked() {
+                return None;
+            }
+            lines.push((tid.0, child.wait_slot.describe()));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort();
+    let mut report = String::from(
+        "task deadlock: every admitted task is parked with no timer or socket pending",
+    );
+    for (tid, wait) in lines {
+        report.push_str(&format!("\n  task #{tid} waits for {wait}"));
+    }
+    if !extra.is_empty() {
+        report.push_str("\n  ");
+        report.push_str(extra);
+    }
+    Some(report)
+}
+
+fn abort_deadlock(sync: &JitSyncState, current: &Arc<ScopeRuntime>, report: &str) {
+    let _ = current.deadlock.set(report.to_string());
+    for scope in snapshot_scopes(sync, current) {
+        let _ = scope.failed.compare_exchange(
+            0,
+            TrapCode::Panic as i32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let cancel = Arc::clone(&scope.cancel);
+        let waiters = {
+            let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.wait_gen = inner.wait_gen.wrapping_add(1);
+            std::mem::take(&mut inner.waiters)
+        };
+        cancel();
+        scope.cv.notify_all();
+        for tid in waiters {
+            (scope.wake)(tid);
+        }
+    }
+}
+
+enum RunningPermit {
+    Free,
+    Acquired,
+    Blocked,
+}
+
+fn try_acquire_running(scope: &Arc<ScopeRuntime>, tid: TaskId, priority: bool) -> RunningPermit {
+    let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(limit) = inner.running_limit else {
+        return RunningPermit::Free;
+    };
+    if priority || inner.running_live < limit {
+        inner.running_live += 1;
+        RunningPermit::Acquired
+    } else {
+        if !inner.waiters.contains(&tid) {
+            inner.waiters.push(tid);
+        }
+        RunningPermit::Blocked
+    }
+}
+
+fn release_running(scope: &Arc<ScopeRuntime>) {
+    let waiters = {
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.running_limit.is_none() {
+            return;
+        }
+        inner.running_live = inner.running_live.saturating_sub(1);
+        if inner
+            .running_limit
+            .is_some_and(|limit| inner.running_live < limit)
+        {
+            std::mem::take(&mut inner.waiters)
+        } else {
+            Vec::new()
+        }
+    };
+    scope.cv.notify_all();
+    for tid in waiters {
+        (scope.wake)(tid);
+    }
+}
+
+fn finish_child(
+    scope: &Arc<ScopeRuntime>,
+    child: &Arc<ScopeChild>,
+    sync: &JitSyncState,
+    had_permit: bool,
+) {
+    if child.finished.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let tid = TaskId(child.tid.load(Ordering::Acquire));
+    if tid.0 != 0 {
+        sync.task_waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tid);
+    }
+    let waiters = {
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if had_permit && inner.running_limit.is_some() {
+            inner.running_live = inner.running_live.saturating_sub(1);
+        }
+        inner.live = inner.live.saturating_sub(1);
+        inner.wait_gen = inner.wait_gen.wrapping_add(1);
+        std::mem::take(&mut inner.waiters)
+    };
+    scope.cv.notify_all();
+    for tid in waiters {
+        (scope.wake)(tid);
+    }
+}
+
+fn park_scope_tick(
     ctx: *mut JitContext,
-    hdr: crate::trampoline::DispatchHeader,
+    scope: &Arc<ScopeRuntime>,
+    fiber_tid: Option<TaskId>,
+    label: &str,
+    observed_gen: u64,
+) {
+    match fiber_tid {
+        Some(tid) => {
+            {
+                let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.wait_gen != observed_gen {
+                    return;
+                }
+                inner.waiters.push(tid);
+            }
+            let _ = with_host_mut(ctx, |host| host.yield_fiber_wait(label, false, false));
+            let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.waiters.retain(|waiting| *waiting != tid);
+        }
+        None => {
+            let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.wait_gen == observed_gen {
+                let _ = scope.cv.wait_timeout(inner, Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn finalize_scope(
+    ctx: *mut JitContext,
+    hdr: DispatchHeader,
+    module: &Arc<Module>,
+    sync: &Arc<JitSyncState>,
+    items: Vec<Arc<ScopeChild>>,
+    failed: i32,
+) -> i32 {
+    let mut totals = ChildResult::default();
+    for item in &items {
+        let child = item.result.lock().unwrap_or_else(|e| e.into_inner());
+        totals.stdout.push_str(&child.stdout);
+        totals.allocs += child.allocs;
+        totals.frees += child.frees;
+        totals.drops += child.drops;
+    }
+    for item in items.iter().rev() {
+        let cleanup = if item.started.load(Ordering::Acquire) {
+            if failed == 0 { continue; }
+            item.cleanup
+        } else {
+            item.discard
+        };
+        if let Some(cf) = cleanup {
+            let mut ret = [0u8; 4];
+            let mut child = spawn_child_host(Arc::clone(module), Arc::clone(sync), item.caps.share());
+            child.inherit_inputs(item.inputs.clone());
+            let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[item.ctx_arg], &mut ret);
+            totals.add(&child);
+        }
+    }
+    let _ = with_host_mut(ctx, |host| {
+        host.stdout.push_str(&totals.stdout);
+        host.alloc_count += totals.allocs;
+        host.free_count += totals.frees;
+        host.drop_count += totals.drops;
+    });
+    failed
+}
+
+// The scheduler wakes a cancelled parent. Its lexical child group has a
+// different cancellation token and must also drain before the parent returns.
+fn cancel_if_parent_stopped(ctx: *mut JitContext, scope: &ScopeRuntime) {
+    if scope.failed.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let stopped = with_host_mut(ctx, |host| {
+        host.parking_fiber().is_some_and(|fiber| fiber.is_cancelled())
+            || host.scope_failure.as_ref().is_some_and(|rc| rc.load(Ordering::Acquire) != 0)
+    });
+    if stopped == Some(true)
+        && scope.failed.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    {
+        (scope.cancel)();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_scope_and_finalize(
+    ctx: *mut JitContext,
+    hdr: DispatchHeader,
     module: Arc<Module>,
     sync: Arc<JitSyncState>,
-    items: &[ScopeItem],
-) -> Result<i32, u32> {
-    let (inputs, parent_caps) = with_host_mut(ctx, |host| {
-        let shared_caps = host.caps_slot.share();
-        let inputs = if host.buffers.is_empty() && host.type_pool.is_empty() && host.parent_inputs.is_none() {
-            None
-        } else {
-            Some(Arc::new(ScopedInputs {
-                types: std::mem::take(&mut host.type_pool),
-                buffers: std::mem::take(&mut host.buffers),
-                parent: host.parent_inputs.clone(),
-                next_handle: host.next_table_handle,
-            }))
+    scope: Arc<ScopeRuntime>,
+    scope_id: u64,
+    fiber_tid: Option<TaskId>,
+    extra_join: &str,
+) -> i32 {
+    loop {
+        let (live, wait_gen) = {
+            let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.live, inner.wait_gen)
         };
-        (inputs, shared_caps)
-    })
-    .unwrap_or_else(|| (None, crate::trampoline::ScopedCapsSlot::default()));
-    let trap_rc = run_tasks_on_pool(hdr, module, sync, parent_caps, items, inputs.as_ref(), ctx);
-    if let Some(shared) = inputs {
-        let Ok(layer) = Arc::try_unwrap(shared) else {
-            return Err(TrapCode::Panic as u32);
-        };
-        with_host_mut(ctx, |host| {
-            host.buffers = layer.buffers;
-            host.type_pool = layer.types;
+        if live == 0 {
+            break;
+        }
+        if fiber_tid.is_some() {
+            cancel_if_parent_stopped(ctx, &scope);
+        } else if scope.failed.load(Ordering::Acquire) == 0 {
+            if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, extra_join) {
+                abort_deadlock(&sync, &scope, &report);
+                continue;
+            }
+        }
+        let label = format!("join of scope #{scope_id}");
+        park_scope_tick(ctx, &scope, fiber_tid, &label, wait_gen);
+    }
+    let task_scope = {
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.scope.take()
+    };
+    if let Some(mut task_scope) = task_scope {
+        let _ = task_scope.join_all();
+    }
+    let removed = sync
+        .scopes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&scope_id);
+    if removed.is_some() {
+        let _ = with_host_mut(ctx, |host| host.free_count += 1);
+    }
+    let items = {
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut inner.items)
+    };
+    let failed = scope.failed.load(Ordering::Acquire);
+    let status = finalize_scope(ctx, hdr, &module, &sync, items, failed);
+    if let Some(report) = scope.deadlock.get() {
+        let _ = with_host_mut(ctx, |host| {
+            if host.pending_trap_ops.is_none() {
+                host.record_rt_trap_ops(TrapOperandKind::TaskFailure, status as u64, 0, Some(report.clone()));
+            }
         });
     }
-    Ok(trap_rc)
+    status
 }
 
 pub(super) extern "C" fn rt_task_spawn(
@@ -1492,186 +1955,282 @@ pub(super) extern "C" fn rt_task_spawn(
     scope_id: u64,
     task_fid: u32,
     cancel_fid: i32,
+    discard_fid: i32,
     ctx_arg: u64,
     out: *mut u8,
 ) -> u32 {
-    let prep = with_host_mut(ctx, |host| {
-        let mut scopes = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = scopes.get_mut(&scope_id) else {
-            return Err(TrapCode::StaleHandle as u32);
-        };
-        if state.failed != 0 {
-            return Ok((0u64, None, Arc::clone(&host.module), Arc::clone(&host.sync)));
-        }
-        let cancel = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
-        let tid = state.items.len() as u64 + 1;
-        state.items.push((FuncId(task_fid), cancel, ctx_arg));
-        let batch = state
-            .limit
-            .filter(|&lim| state.items.len() >= lim)
-            .map(|_| std::mem::take(&mut state.items));
-        Ok((tid, batch, Arc::clone(&host.module), Arc::clone(&host.sync)))
-    });
-    let (tid, batch, module, sync) = match prep {
-        Some(Ok(v)) => v,
-        Some(Err(rc)) => return rc,
-        None => return TrapCode::Panic as u32,
+    let Some(hdr) = snapshot_dispatch_header(ctx) else {
+        return TrapCode::Panic as u32;
     };
-    if let Some(items) = batch {
-        let Some(hdr) = snapshot_dispatch_header(ctx) else {
-            return TrapCode::Panic as u32;
-        };
-        match run_batch_with_host_inputs(ctx, hdr, module, sync, &items) {
-            Ok(trap_rc) if trap_rc != 0 => {
-                let _ = with_host_mut(ctx, |host| {
-                    if let Some(state) = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&scope_id) {
-                        state.failed = trap_rc;
-                    }
-                });
-            }
-            Ok(_) => {}
-            Err(rc) => return rc,
+    let Some((scope, module, sync)) = with_host_mut(ctx, |host| {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        (scope, Arc::clone(&host.module), Arc::clone(&host.sync))
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let Some(scope) = scope else {
+        return TrapCode::StaleHandle as u32;
+    };
+    let fiber_tid = with_host_mut(ctx, |host| host.parking_fiber().map(|f| f.task_id())).flatten();
+    let task_func = FuncId(task_fid);
+    let cleanup = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
+    loop {
+        if fiber_tid.is_some() {
+            cancel_if_parent_stopped(ctx, &scope);
         }
+        if scope.failed.load(Ordering::Acquire) != 0 {
+            return if write_raw_u64(out, 0) { 0 } else { TrapCode::Panic as u32 };
+        }
+        let (live, limit, gone, wait_gen) = {
+            let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.live,
+                inner.limit,
+                inner.scope.is_none() || inner.joining,
+                inner.wait_gen,
+            )
+        };
+        if gone {
+            return TrapCode::StaleHandle as u32;
+        }
+        if limit.is_none_or(|lim| live < lim) {
+            let (caps, buffers, parent_inputs, next_handle) = match with_host_mut(ctx, |host| {
+                let caps = host.caps_slot.share();
+                let buffers = host
+                    .buffers
+                    .iter()
+                    .map(|(&id, buf)| (id, buf.share_for_scope()))
+                    .collect();
+                (caps, buffers, host.parent_inputs.clone(), host.next_table_handle)
+            }) {
+                Some(v) => v,
+                None => return TrapCode::Panic as u32,
+            };
+            let wait_slot = Arc::new(TaskWaitSlot::new());
+            let child = Arc::new(ScopeChild {
+                cleanup,
+                ctx_arg,
+                inputs: Some(Arc::new(ScopedInputs {
+                    types: Arc::clone(&scope.types),
+                    buffers,
+                    parent: parent_inputs,
+                    next_handle,
+                })),
+                caps: caps.share(),
+                result: Mutex::default(),
+                discard: (discard_fid >= 0).then_some(FuncId(discard_fid as u32)),
+                started: AtomicBool::new(false),
+                wait_slot,
+                tid: AtomicU64::new(0),
+                finished: AtomicBool::new(false),
+            });
+            let scope_failed = Arc::clone(&scope.failed);
+            let scope_cancel = Arc::clone(&scope.cancel);
+            let scope_rt = Arc::clone(&scope);
+            let sync_step = Arc::clone(&sync);
+            let module_step = Arc::clone(&module);
+            let child_setup = Arc::clone(&child);
+            let child_step = Arc::clone(&child);
+            let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
+            let mut has_permit = false;
+            let mut waiting_permit = false;
+            let step = Box::new(move |frame: &mut slime_tasks::TaskFrame| -> TaskPoll {
+                if child_step.finished.load(Ordering::Acquire) {
+                    return TaskPoll::Completed;
+                }
+                let canceled = frame.cancelled || scope_failed.load(Ordering::Acquire) != 0;
+                if !has_permit {
+                    match try_acquire_running(&scope_rt, frame.id, canceled) {
+                        RunningPermit::Free => {}
+                        RunningPermit::Acquired => has_permit = true,
+                        RunningPermit::Blocked => {
+                            if !waiting_permit {
+                                child_step.wait_slot.begin(
+                                    &format!("task running limit in scope #{}", scope_rt.id),
+                                    false,
+                                    false,
+                                );
+                                waiting_permit = true;
+                            }
+                            return TaskPoll::Pending;
+                        }
+                    }
+                }
+                if waiting_permit {
+                    child_step.wait_slot.end();
+                    waiting_permit = false;
+                }
+                if fiber.is_none() {
+                    sync_step
+                        .task_waits
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(frame.id, Arc::clone(&child_step.wait_slot));
+                    if canceled {
+                        finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                        has_permit = false;
+                        return TaskPoll::Cancelled;
+                    }
+                    let mod_f = Arc::clone(&module_step);
+                    let sync_f = Arc::clone(&sync_step);
+                    let caps_f = child_step.caps.share();
+                    let fail_f = Arc::clone(&scope_failed);
+                    let cancel_f = Arc::clone(&scope_cancel);
+                    let child_f = Arc::clone(&child_step);
+                    let inputs_f = child_step.inputs.clone();
+                    let created = crate::trampoline::fiber::TaskFiber::new(
+                        frame.id,
+                        Box::new(move |handle| {
+                            let mut ret = [0u8; 4];
+                            let mut host = spawn_child_host(mod_f, sync_f, caps_f);
+                            host.inherit_inputs(inputs_f.clone());
+                            host.scope_failure = Some(Arc::clone(&fail_f));
+                            host.fiber = Some(handle);
+                            child_f.started.store(true, Ordering::Release);
+                            let st = call_dispatch_with_child(
+                                hdr,
+                                &mut host,
+                                task_func.0,
+                                &[ctx_arg],
+                                &mut ret,
+                            );
+                            child_f.result.lock().unwrap_or_else(|e| e.into_inner()).add(&host);
+                            let rc = if st != 0 { st as i32 } else { i32::from_ne_bytes(ret) };
+                            if rc != 0 {
+                                let _ = fail_f.compare_exchange(
+                                    0,
+                                    rc,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                                cancel_f();
+                            }
+                        }),
+                    );
+                    let Some(f) = created else {
+                        let _ = scope_failed.compare_exchange(
+                            0,
+                            TrapCode::Panic as i32,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        scope_cancel();
+                        finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                        has_permit = false;
+                        return TaskPoll::Completed;
+                    };
+                    fiber = Some(f);
+                }
+                let Some(fib) = fiber.as_mut() else {
+                    return TaskPoll::Completed;
+                };
+                fib.set_cancelled(frame.cancelled || scope_failed.load(Ordering::Acquire) != 0);
+                frame.resumable = true;
+                if fib.resume() {
+                    finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                    has_permit = false;
+                    TaskPoll::Completed
+                } else {
+                    if has_permit {
+                        release_running(&scope_rt);
+                        has_permit = false;
+                    }
+                    TaskPoll::Pending
+                }
+            });
+            let tid = {
+                let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.scope.is_none() || inner.joining {
+                    return TrapCode::StaleHandle as u32;
+                }
+                if scope.failed.load(Ordering::Acquire) != 0 {
+                    drop(inner);
+                    return if write_raw_u64(out, 0) { 0 } else { TrapCode::Panic as u32 };
+                }
+                if inner.limit.is_some_and(|lim| inner.live >= lim) {
+                    continue;
+                }
+                inner.live += 1;
+                inner.items.push(Arc::clone(&child));
+                let setup_child = Arc::clone(&child_setup);
+                inner.scope.as_ref().expect("live scope").spawn(
+                    0,
+                    move |frame| {
+                        frame.resumable = true;
+                        setup_child.tid.store(frame.id.0, Ordering::Release);
+                    },
+                    step,
+                )
+            };
+            return if write_raw_u64(out, tid.0) { 0 } else { TrapCode::Panic as u32 };
+        }
+        if fiber_tid.is_none() {
+            let extra = format!("caller waits for a task slot in scope #{scope_id}");
+            if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, &extra) {
+                abort_deadlock(&sync, &scope, &report);
+                // Return a rejected admission so the parent frees the pending
+                // capture. The ordinary join drains children and reports it.
+                return if write_raw_u64(out, 0) { 0 } else { TrapCode::Panic as u32 };
+            }
+        }
+        let label = format!("task slot in scope #{scope_id}");
+        park_scope_tick(ctx, &scope, fiber_tid, &label, wait_gen);
     }
-    if write_raw_u64(out, tid) { 0 } else { TrapCode::Panic as u32 }
 }
 
 pub(super) extern "C" fn rt_task_scope_join(ctx: *mut JitContext, scope_id: u64, out: *mut u8) -> u32 {
     let Some(hdr) = snapshot_dispatch_header(ctx) else {
         return TrapCode::Panic as u32;
     };
-    let (state, module, sync) = match with_host_mut(ctx, |host| {
-        let state = host.sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&scope_id);
-        if state.is_some() {
-            host.free_count += 1;
-        }
-        (state, Arc::clone(&host.module), Arc::clone(&host.sync))
-    }) {
-        Some((Some(state), m, s)) => (state, m, s),
-        Some((None, _, _)) => return TrapCode::StaleHandle as u32,
-        None => return TrapCode::Panic as u32,
-    };
-    let trap_rc = if state.failed != 0 {
-        state.failed
-    } else {
-        match run_batch_with_host_inputs(ctx, hdr, module, sync, &state.items) {
-            Ok(rc) => rc,
-            Err(rc) => return rc,
-        }
-    };
-    if write_raw_u32(out, trap_rc as u32) { 0 } else { TrapCode::Panic as u32 }
-}
-
-fn run_tasks_on_pool(
-    hdr: crate::trampoline::DispatchHeader,
-    module: Arc<Module>,
-    sync: Arc<JitSyncState>,
-    parent_caps: crate::trampoline::ScopedCapsSlot,
-    items: &[ScopeItem],
-    inputs: Option<&Arc<ScopedInputs>>,
-    parent_ctx: *mut JitContext,
-) -> i32 {
-    if items.is_empty() {
-        return 0;
-    }
-    let pool = sync.pool();
-    let mut scope = pool.scope();
-    let cancel_scope = scope.cancel_callback();
-    let first_trap = Arc::new(std::sync::atomic::AtomicI32::new(0));
-    let mut task_outs = Vec::with_capacity(items.len());
-    for &(tf, _, ctx_arg) in items {
-        let parent_inputs = inputs.cloned();
-        let mod_c = Arc::clone(&module);
-        let sync_c = Arc::clone(&sync);
-        let caps_c = parent_caps.share();
-        let trap_c = Arc::clone(&first_trap);
-        let cancel_c = Arc::clone(&cancel_scope);
-        let out_slot = Arc::new(Mutex::new(String::new()));
-        let out_c = Arc::clone(&out_slot);
-        task_outs.push(out_slot);
-        let mut fiber: Option<Box<crate::trampoline::fiber::TaskFiber>> = None;
-        let _ = scope.spawn(0, move |_f| {}, Box::new(move |frame| {
-            let fib = match fiber.as_mut() {
-                Some(f) => f,
-                None => {
-                    let inputs = parent_inputs.clone();
-                    let mod_f = Arc::clone(&mod_c);
-                    let sync_f = Arc::clone(&sync_c);
-                    let caps_f = caps_c.share();
-                    let trap_f = Arc::clone(&trap_c);
-                    let cancel_f = Arc::clone(&cancel_c);
-                    let out_f = Arc::clone(&out_c);
-                    let created = crate::trampoline::fiber::TaskFiber::new(frame.id, Box::new(move |handle| {
-                        let mut ret = [0u8; 4];
-                        let mut child = spawn_child_host(mod_f, sync_f, caps_f);
-                        child.inherit_inputs(inputs);
-                        child.scope_failure = Some(Arc::clone(&trap_f));
-                        child.fiber = Some(handle);
-                        let st = call_dispatch_with_child(hdr, &mut child, tf.0, &[ctx_arg], &mut ret);
-                        if !child.stdout.is_empty() {
-                            out_f.lock().unwrap_or_else(|e| e.into_inner()).push_str(&child.stdout);
-                        }
-                        let rc = if st != 0 {
-                            st as i32
-                        } else {
-                            i32::from_ne_bytes(ret)
-                        };
-                        if rc != 0 {
-                            let _ = trap_f.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire);
-                            cancel_f();
-                        }
-                    }));
-                    let Some(f) = created else {
-                        let _ = trap_c.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire);
-                        cancel_c();
-                        return TaskPoll::Completed;
-                    };
-                    fiber = Some(f);
-                    match fiber.as_mut() {
-                        Some(f) => f,
-                        None => return TaskPoll::Completed,
-                    }
-                }
-            };
-            fib.set_cancelled(frame.cancelled);
-            frame.resumable = true;
-            if fib.resume() {
-                frame.resumable = false;
-                TaskPoll::Completed
-            } else {
-                TaskPoll::Pending
+    let Some((scope, module, sync)) = with_host_mut(ctx, |host| {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        let scope = scope.and_then(|scope| {
+            let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.scope.is_none() || inner.joining {
+                return None;
             }
-        }));
-    }
-    let fail = || {
-        let _ = first_trap.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire);
-    };
-    if scope.join_blocking(fail).is_err() { fail(); }
-    let trap_rc = first_trap.load(Ordering::Acquire);
-    let mut captured = String::new();
-    for out_slot in task_outs {
-        let chunk = out_slot.lock().unwrap_or_else(|e| e.into_inner());
-        captured.push_str(&chunk);
-    }
-    if trap_rc != 0 {
-        for &(_, cleanup, ctx_arg) in items.iter().rev() {
-            let Some(cf) = cleanup else { continue };
-            let mut ret = [0u8; 4];
-            let mut child = spawn_child_host(Arc::clone(&module), Arc::clone(&sync), parent_caps.share());
-            child.inherit_inputs(inputs.cloned());
-            let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[ctx_arg], &mut ret);
-            captured.push_str(&child.stdout);
-        }
-    }
-    if !captured.is_empty() {
-        let _ = with_host_mut(parent_ctx, |host| {
-            host.stdout.push_str(&captured);
+            inner.joining = true;
+            drop(inner);
+            Some(scope)
         });
+        (scope, Arc::clone(&host.module), Arc::clone(&host.sync))
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let Some(scope) = scope else {
+        return TrapCode::StaleHandle as u32;
+    };
+    let fiber_tid = with_host_mut(ctx, |host| host.parking_fiber().map(|f| f.task_id())).flatten();
+    let extra = format!("caller waits for join of scope #{scope_id}");
+    let trap_rc = close_scope_and_finalize(
+        ctx,
+        hdr,
+        module,
+        sync,
+        scope,
+        scope_id,
+        fiber_tid,
+        &extra,
+    );
+    if write_raw_u32(out, trap_rc as u32) {
+        0
+    } else {
+        TrapCode::Panic as u32
     }
-    trap_rc
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) extern "C" fn rt_par_for_reduce(
     ctx: *mut JitContext,
     threads: u64,

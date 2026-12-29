@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T065",
+  "slug": "tetris_row_clear",
+  "title": "Tetris filled-row detector",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read non-empty lines from standard input, each a 10-character tetris row using `#` for a filled block and `.` for empty. Print `cleared=<number of completely filled rows> rows_left=<number of not completely filled rows>` followed by one newline. If there are no rows or any line is not length 10, print `ERR`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "##########\n##....####\n##########\n",
+      "expected_stdout": "cleared=2 rows_left=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "..........\n",
+      "expected_stdout": "cleared=0 rows_left=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T065.json"
+}

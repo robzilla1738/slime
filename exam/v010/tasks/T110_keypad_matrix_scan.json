@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T110",
+  "slug": "keypad_matrix_scan",
+  "title": "4x4 keypad matrix scanner",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<row> <col>` from standard input (0-based). A 4x4 matrix keypad maps rows then columns to the 16 characters `123A` / `456B` / `789C` / `*0#D`. For each line with exactly two integer tokens: if row and column are in 0..3 print `key=<character at index row*4+col>`, otherwise print `none`. Ignore non-integer or malformed lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "0 0\n1 2\n3 3\n",
+      "expected_stdout": "key=1\nkey=6\nkey=D\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 1\n4 0\n",
+      "expected_stdout": "key=8\nnone\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T110.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T149",
+  "slug": "file_organizer_plan",
+  "title": "File organizer classifier",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one file path per line from standard input (trim whitespace; ignore empty lines). Classify by the lowercase extension of the final path segment (text after the last dot, or empty if none): `jpg`/`png`/`gif` -> `images`; `pdf`/`txt`/`md` -> `docs`; `slime`/`rs`/`py` -> `code`; anything else -> `other`. Print `<trimmed path> -> <folder>` per line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a/b/photo.PNG\ndocs/report.pdf\nnotes/final.txt\n",
+      "expected_stdout": "a/b/photo.PNG -> images\ndocs/report.pdf -> docs\nnotes/final.txt -> docs\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "src/main.slime\narchive.tar.gz\n",
+      "expected_stdout": "src/main.slime -> code\narchive.tar.gz -> other\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T149.json"
+}

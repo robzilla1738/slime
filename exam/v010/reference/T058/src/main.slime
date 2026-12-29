@@ -1,0 +1,95 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn is_wall(grid: [u8], r: usize, c: usize, i: i64, j: i64) -> bool {
+    if i < 0i64 || j < 0i64 || i >= r.to_i64() || j >= c.to_i64() { return true }
+    grid[i.to_usize() * c + j.to_usize()] == 35u8
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { println("ERR"); return }
+    let dims = lines[0usize].trim().split_whitespace()
+    if dims.len() < 2usize { println("ERR"); return }
+    let r = match dims[0usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let c = match dims[1usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if lines.len() < 1usize + r { println("ERR"); return }
+    let mut grid: Vec<u8> = Vec.new()
+    let mut pr = -1i64
+    let mut pc = -1i64
+    let mut br: Vec<i64> = Vec.new()
+    let mut bc: Vec<i64> = Vec.new()
+    let mut gr: Vec<i64> = Vec.new()
+    let mut gc: Vec<i64> = Vec.new()
+    let mut i = 0usize
+    while i < r {
+        let row = lines[1usize + i].as_bytes()
+        let mut j = 0usize
+        while j < c {
+            let ch = if j < row.len() { row[j] } else { 35u8 }
+            grid.push(ch)
+            let rr = i.to_i64(); let cc = j.to_i64()
+            if ch == 64u8 { pr = rr; pc = cc }
+            else if ch == 36u8 { br.push(rr); bc.push(cc) }
+            else if ch == 42u8 { br.push(rr); bc.push(cc); gr.push(rr); gc.push(cc) }
+            else if ch == 46u8 { gr.push(rr); gc.push(cc) }
+            else if ch == 43u8 { pr = rr; pc = cc; gr.push(rr); gc.push(cc) }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    if pr < 0i64 { println("ERR"); return }
+    let moves = if lines.len() > 1usize + r { lines[1usize + r].trim().as_bytes() } else { "".as_bytes() }
+    let mut step = 0usize
+    while step < moves.len() {
+        let ch = moves[step]
+        let mut dr = 0i64; let mut dc = 0i64
+        if ch == 85u8 { dr = -1i64 } else if ch == 68u8 { dr = 1i64 }
+        else if ch == 76u8 { dc = -1i64 } else if ch == 82u8 { dc = 1i64 }
+        else { println("ERR"); return }
+        let nr = pr + dr; let nc = pc + dc
+        if is_wall(grid, r, c, nr, nc) { step += 1usize; continue }
+        let mut bi = -1i64
+        let mut k = 0usize
+        while k < br.len() {
+            if br[k] == nr && bc[k] == nc { bi = k.to_i64(); break }
+            k += 1usize
+        }
+        if bi >= 0i64 {
+            let bri = nr + dr; let bci = nc + dc
+            if is_wall(grid, r, c, bri, bci) { step += 1usize; continue }
+            let mut occupied = false
+            k = 0usize
+            while k < br.len() {
+                if br[k] == bri && bc[k] == bci { occupied = true }
+                k += 1usize
+            }
+            if occupied { step += 1usize; continue }
+            br[bi.to_usize()] = bri; bc[bi.to_usize()] = bci
+        }
+        pr = nr; pc = nc
+        step += 1usize
+    }
+    let mut on = 0i64
+    let mut k = 0usize
+    while k < br.len() {
+        let mut g = 0usize
+        while g < gr.len() {
+            if br[k] == gr[g] && bc[k] == gc[g] { on += 1i64; break }
+            g += 1usize
+        }
+        k += 1usize
+    }
+    let nb = br.len()
+    let nm = moves.len()
+    if nb > 0usize && on == nb.to_i64() { println("win moves={nm} boxes={on}/{nb}") }
+    else { println("stuck moves={nm} boxes={on}/{nb}") }
+}

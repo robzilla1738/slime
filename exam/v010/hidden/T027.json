@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T027",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "GET\n/items/7/edit?x=1\n1\nGET /items/:id/edit edit\n",
+      "expected_stdout": "route edit\nparam id=7\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "GET\n/a/b\n2\nGET /a/:x first\nGET /:x/b second\n",
+      "expected_stdout": "route first\nparam x=b\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "GET\n/\n1\nGET / home\n",
+      "expected_stdout": "route home\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "PUT\n/x\n1\nGET /x get\n",
+      "expected_stdout": "no route\n"
+    }
+  ]
+}

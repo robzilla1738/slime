@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T005",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "",
+      "expected_stdout": "cbf29ce484222325 0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "The quick brown fox jumps over the lazy dog\n",
+      "expected_stdout": "75c4b0d9092c2f2e 44\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "\u00c3\u00a9\n",
+      "expected_stdout": "9a64acace826668c 5\n"
+    }
+  ]
+}

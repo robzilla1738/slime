@@ -1,0 +1,22 @@
+pub fn main() uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    let mut out: Vec<u8> = Vec.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 {
+            let v = ((b - 97u8).to_i64() + 13i64) % 26i64
+            out.push((v + 97i64).to_u8())
+        } else if b >= 65u8 && b <= 90u8 {
+            let v = ((b - 65u8).to_i64() + 13i64) % 26i64
+            out.push((v + 65i64).to_u8())
+        } else {
+            out.push(b)
+        }
+        i += 1usize
+    }
+    let _ = Stdio.write_bytes(out.as_slice())
+}

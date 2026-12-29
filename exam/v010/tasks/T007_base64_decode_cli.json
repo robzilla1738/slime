@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T007",
+  "slug": "base64_decode_cli",
+  "title": "Base64 decoder",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read standard input, trim leading and trailing whitespace, and decode standard Base64 (RFC 4648 `A-Za-z0-9+/`, `=` padding). If the input is valid Base64 and the decoded bytes are valid UTF-8, print the decoded text followed by one newline. If the padding or characters are invalid, or the decoded bytes are not UTF-8, print exactly `ERR` followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "aGVsbG8=\n",
+      "expected_stdout": "hello\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "U2xpbWUgZXhhbQ==\n",
+      "expected_stdout": "Slime exam\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T007.json"
+}

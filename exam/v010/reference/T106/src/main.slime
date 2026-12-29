@@ -1,0 +1,29 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let vals = input.split_whitespace()
+    let mut n = 0i64; let mut s = 0i64; let mut mn = 0i64; let mut mx = 0i64
+    for v in vals {
+        match v.as_str().parse.<i64>() {
+            Ok(x) => {
+                if n == 0i64 || x < mn { mn = x }
+                if n == 0i64 || x > mx { mx = x }
+                s += x; n += 1i64
+            },
+            Err(_) => {},
+        }
+    }
+    if n == 0i64 { println("count=0") }
+    else { let avg = s / n
+        println("count={n} sum={s} min={mn} max={mx} avg={avg}") }
+}

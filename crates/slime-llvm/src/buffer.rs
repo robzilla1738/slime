@@ -23,9 +23,16 @@ pub(super) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: 
         out,
         r#"
 define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
+entry:
+  %empty = icmp eq i32 %cap, 0
+  br i1 %empty, label %init, label %allocate
+allocate:
   %n = zext i32 %cap to i64
   %bytes = mul i64 %n, {size}
-  %data = call ptr @__slime_alloc(i64 %bytes)
+  %storage = call ptr @__slime_alloc(i64 %bytes)
+  br label %init
+init:
+  %data = phi ptr [ null, %entry ], [ %storage, %allocate ]
   %t0 = insertvalue %slime.Table zeroinitializer, ptr %data, 0
   %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
   %t2 = insertvalue %slime.Table %t1, i32 %tid, 3

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T105",
+  "slug": "pwm_duty_driver",
+  "title": "PWM duty-cycle driver",
+  "category": "device_drivers",
+  "rust_shape": true,
+  "rust_shape_note": "embedded timer/PWM channel duty and elapsed time accounting",
+  "prompt": "Read from standard input: line 1 is positive PWM period P (integer ticks); each later line is `SET <duty>` or `TICK <n>`. `SET d` clamps d to 0..P, sets the duty, and prints `ok on=<d> off=<P-d>`. `TICK n` advances n periods, accumulating `on_time += duty*n` and `off_time += (P-duty)*n`, and prints `tick=<n>`. Unknown lines print `err`. Initially duty is 0. Finally print `on_time=<total> off_time=<total>`. Print `ERR` for missing/non-positive period.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10\nSET 3\nTICK 2\nSET 20\nTICK 1\n",
+      "expected_stdout": "ok on=3 off=7\ntick=2\nok on=10 off=0\ntick=1\non_time=16 off_time=14\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "4\nSET -1\nTICK 5\n",
+      "expected_stdout": "ok on=0 off=4\ntick=5\non_time=0 off_time=20\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T105.json"
+}

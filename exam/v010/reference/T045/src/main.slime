@@ -1,0 +1,30 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut out: Vec<String> = Vec.new()
+    for raw in input.lines() {
+        if raw.starts_with(" ") || raw.starts_with("\t") {
+            if out.len() > 0usize {
+                let idx = out.len() - 1usize
+                let cont = raw.trim()
+                if cont.len() > 0usize {
+                    let prev = match out.get(idx) { Some(s) => String.from(s.as_str()), None => String.new() }
+                    out[idx] = "{prev} {cont}"
+                }
+            }
+        } else {
+            out.push(String.from(raw.trim()))
+        }
+    }
+    for l in out { println(l) }
+}

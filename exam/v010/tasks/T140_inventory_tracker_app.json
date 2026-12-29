@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T140",
+  "slug": "inventory_tracker_app",
+  "title": "Warehouse inventory tracker",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read inventory commands from standard input: `RESTOCK <sku> <qty>` adds non-negative integer qty and prints `ok` (or `err` invalid/negative); `SHIP <sku> <qty>` subtracts qty if enough stock and prints `ok`, else `err`; `LEVEL <sku>` prints `<sku>=<current quantity>` (0 if unknown); `REPORT` prints `inv=` followed by `sku:qty` pairs sorted by sku and comma-separated; other lines print `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "RESTOCK a 5\nSHIP a 2\nLEVEL a\nREPORT\n",
+      "expected_stdout": "ok\nok\na=3\ninv=a:3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "SHIP z 1\n",
+      "expected_stdout": "err\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T140.json"
+}

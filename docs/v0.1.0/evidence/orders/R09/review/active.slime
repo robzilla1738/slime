@@ -1,0 +1,20 @@
+pub fn exercise() -> i32 {
+    let active = AtomicU64.new(0u64)
+    let finished = AtomicU64.new(0u64)
+    let overlaps = AtomicU64.new(0u64)
+    let calls = AtomicU64.new(0u64)
+    tasks(running: calls.fetch_add(1u64).to_u32() + 1u32, max: 6u32) {
+        for i in 0u32..32u32 {
+            spawn {
+                if active.fetch_add(1u64) != 0u64 { let _ = overlaps.fetch_add(1u64) }
+                for k in 0u32..256u32 { let _ = finished.fetch_add(1u64) }
+                active.store(0u64)
+            }
+        }
+    }
+    if active.load() != 0u64 || overlaps.load() != 0u64 { return 11 }
+    if calls.load() != 1u64 { return 12 }
+    if finished.load() != 8192u64 { return 13 }
+    42
+}
+pub fn main() { println(exercise()) }

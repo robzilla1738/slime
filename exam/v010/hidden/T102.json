@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T102",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "WRITE 0 255\nWRITE 15 7\nREAD 15\n",
+      "expected_stdout": "ok\nok\n7\nmem=255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "WRITE 1 256\n",
+      "expected_stdout": "err\nmem=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "READ x\n",
+      "expected_stdout": "err\nmem=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
+    }
+  ]
+}

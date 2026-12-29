@@ -1,0 +1,45 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut statuses: Map<i64, i64> = Map.new()
+    let mut skeys: Vec<i64> = Vec.new()
+    let mut durs: Vec<i64> = Vec.new()
+    let mut total = 0i64
+    let mut errors = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() >= 4usize {
+            let st = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
+            let ms = match p[3usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+            if st >= 0i64 {
+                total += 1i64
+                if st >= 400i64 { errors += 1i64 }
+                let prev = match statuses.get(st) { Some(v) => v, None => 0i64 }
+                if prev == 0i64 { skeys.push(st) }
+                statuses.insert(st, prev + 1i64)
+                durs.push(ms)
+            }
+        }
+    }
+    let mut med = 0i64
+    if durs.len() > 0usize {
+        durs.sort_by(|a, b| a < b)
+        med = durs[(durs.len() - 1usize) / 2usize]
+    }
+    println("total={total} errors={errors} median={med}")
+    skeys.sort_by(|a, b| a < b)
+    for st in skeys {
+        let c = match statuses.get(st) { Some(v) => v, None => 0i64 }
+        println("status {st}:{c}")
+    }
+}

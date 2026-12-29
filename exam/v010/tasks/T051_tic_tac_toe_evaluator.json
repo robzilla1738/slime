@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T051",
+  "slug": "tic_tac_toe_evaluator",
+  "title": "Tic-tac-toe position evaluator",
+  "category": "games",
+  "rust_shape": true,
+  "rust_shape_note": "board game state validation and winner search",
+  "prompt": "Read exactly three lines from standard input, each a 3-character row of `X`, `O`, or `.`. Validate that counts are legal (`X` count equals `O` count or exceeds it by one) and that at most one player has a winning line. Print `invalid` for an illegal board; otherwise print `X` or `O` if that player has a winning line, `draw` if the board is full with no winner, or `none` if the game is unfinished. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "XOX\nOXO\nXOX\n",
+      "expected_stdout": "X\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "X.O\n.XO\n..X\n",
+      "expected_stdout": "X\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T051.json"
+}

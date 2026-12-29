@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T168",
+  "slug": "ewma_filter_job",
+  "title": "Exponentially weighted moving average",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is integer alpha in 0..100 (weight percent); each later non-empty line is an integer observation (ignore non-integer lines). The first observation initializes EWMA e to itself. For each later observation compute `e = (alpha * x + (100 - alpha) * e) / 100` using integer division truncating toward zero. Print each resulting e value on its own line. Print `ERR` for missing/out-of-range alpha.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "50\n10\n20\n30\n",
+      "expected_stdout": "10\n15\n22\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0\n5\n9\n",
+      "expected_stdout": "5\n5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T168.json"
+}

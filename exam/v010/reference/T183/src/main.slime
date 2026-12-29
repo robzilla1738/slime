@@ -1,0 +1,61 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    let mut sep = -1i64
+    let mut i = 0usize
+    while i < lines.len() { if lines[i].trim() == "---" { sep = i.to_i64(); break }; i += 1usize }
+    if sep < 0i64 || lines.len() == 0usize { println("ERR"); return }
+    let query = lines[0usize].trim().split_whitespace()
+    let mut labels: Vec<String> = Vec.new(); let mut docs: Vec<i64> = Vec.new()
+    let mut wi: Vec<Vec<String>> = Vec.new(); let mut wc: Vec<Vec<i64>> = Vec.new()
+    i = sep.to_usize() + 1usize
+    while i < lines.len() {
+        let p = lines[i].split_whitespace()
+        i += 1usize
+        if p.len() < 2usize { continue }
+        let lab = p[0usize].as_str()
+        let mut ci = -1i64
+        let mut k = 0usize
+        while k < labels.len() { if labels[k].as_str() == lab { ci = k.to_i64(); break }; k += 1usize }
+        if ci < 0i64 { labels.push(String.from(lab)); docs.push(0i64); wi.push(Vec.<String>.new()); wc.push(Vec.<i64>.new()); ci = (labels.len() - 1usize).to_i64() }
+        let cii = ci.to_usize(); docs[cii] += 1i64
+        k = 1usize
+        while k < p.len() {
+            let w = p[k].as_str()
+            let mut wi_idx = -1i64
+            let mut j = 0usize
+            while j < wi[cii].len() { if wi[cii][j].as_str() == w { wi_idx = j.to_i64(); break }; j += 1usize }
+            if wi_idx < 0i64 { wi[cii].push(String.from(w)); wc[cii].push(1i64) } else { wc[cii][wi_idx.to_usize()] += 1i64 }
+            k += 1usize
+        }
+    }
+    if labels.len() == 0usize { println("ERR"); return }
+    let mut best = 0usize; let mut best_score = -1i64
+    i = 0usize
+    while i < labels.len() {
+        let mut score = docs[i]
+        let mut q = 0usize
+        while q < query.len() {
+            let w = query[q].as_str()
+            let mut c = 0i64
+            let mut j = 0usize
+            while j < wi[i].len() { if wi[i][j].as_str() == w { c = wc[i][j]; break }; j += 1usize }
+            score *= c + 1i64
+            q += 1usize
+        }
+        if score > best_score || (score == best_score && labels[i].cmp(labels[best].as_str()) < 0) { best = i; best_score = score }
+        i += 1usize
+    }
+    println("class={labels[best].as_str()}")
+}

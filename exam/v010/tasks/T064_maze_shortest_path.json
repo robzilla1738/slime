@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T064",
+  "slug": "maze_shortest_path",
+  "title": "Maze shortest path (BFS)",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `R C`; the next R lines are a maze with `#` walls, `.` open, `S` start and `E` exit; all other cells are open. Moving orthogonally one cell per step, print `steps=<shortest step count>` from `S` to `E`, or `unreachable` if no path exists (also for malformed/missing markers). End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3 3\nS.#\n.#.\n..E\n",
+      "expected_stdout": "steps=4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3 3\nS##\n###\n##E\n",
+      "expected_stdout": "unreachable\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T064.json"
+}

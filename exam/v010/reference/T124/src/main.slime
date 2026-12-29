@@ -1,0 +1,36 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut reg = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        if p[0usize].as_str() == "SET" && p.len() == 3usize {
+            let bit = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
+            let val = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
+            if bit < 0i64 || bit >= 8i64 || (val != 0i64 && val != 1i64) { println("err") }
+            else {
+                let mask = 1i64 << bit.to_u32()
+                if val == 1i64 { reg = reg | mask } else { reg = reg & (~mask) }
+                println("ok")
+            }
+        } else if p[0usize].as_str() == "SHIFT" && p.len() == 2usize {
+            let d = p[1usize].as_str()
+            if d == "LEFT" { reg = (reg << 1u32) & 255i64; println("reg={reg}") }
+            else if d == "RIGHT" { reg = (reg >> 1u32) & 255i64; println("reg={reg}") }
+            else { println("err") }
+        } else if p[0usize].as_str() == "READ" { println("reg={reg}") }
+        else { println("err") }
+    }
+    println("reg={reg}")
+}

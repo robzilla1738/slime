@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T154",
+  "slug": "inverted_index_job",
+  "title": "Document inverted index",
+  "category": "data_jobs",
+  "rust_shape": true,
+  "rust_shape_note": "Rust iterator/collection text indexing pipeline",
+  "prompt": "Read lines `<doc_id> <word> <word> ...` from standard input (ignore lines with fewer than two tokens). For each word lowercased with ASCII case folding, collect the distinct doc ids containing it. Print `<word>:<doc1>,<doc2>,...` with words sorted ascending and each doc list sorted ascending, unique and comma-separated, then print `terms=<distinct word count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "d1 Alpha beta\nd2 alpha gamma\n",
+      "expected_stdout": "alpha:d1,d2\nbeta:d1\ngamma:d2\nterms=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "d2 x\nd1 x\n",
+      "expected_stdout": "x:d1,d2\nterms=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T154.json"
+}

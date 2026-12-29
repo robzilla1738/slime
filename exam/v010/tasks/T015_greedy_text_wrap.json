@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T015",
+  "slug": "greedy_text_wrap",
+  "title": "Greedy word wrapper",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: a positive integer width, then a line of words separated by spaces. Greedily fill output lines: append the next word on the current line with one space if the resulting line length is at most the width; otherwise start a new line. A word longer than the width occupies its own line. Print each output line followed by one newline in order. If there are no words, print nothing.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10\nthe quick brown fox jumps\n",
+      "expected_stdout": "the quick\nbrown fox\njumps\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5\na bb ccc dddd\n",
+      "expected_stdout": "a bb\nccc\ndddd\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T015.json"
+}

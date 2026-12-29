@@ -1,0 +1,39 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let s = lines[0usize].trim().as_bytes()
+    let g = lines[1usize].trim().as_bytes()
+    if s.len() != 4usize || g.len() != 4usize { println("ERR"); return }
+    let mut i = 0usize
+    let mut black = 0i64
+    while i < 4usize {
+        if s[i] < 48u8 || s[i] > 57u8 || g[i] < 48u8 || g[i] > 57u8 { println("ERR"); return }
+        if s[i] == g[i] { black += 1i64 }
+        i += 1usize
+    }
+    let mut sc: [i64; 10] = [0i64; 10]
+    let mut gc: [i64; 10] = [0i64; 10]
+    i = 0usize
+    while i < 4usize { sc[(s[i] - 48u8).to_usize()] += 1i64; gc[(g[i] - 48u8).to_usize()] += 1i64; i += 1usize }
+    let mut common = 0i64
+    i = 0usize
+    while i < 10usize {
+        let a = sc[i]; let b = gc[i]
+        common += if a < b { a } else { b }
+        i += 1usize
+    }
+    let white = common - black
+    println("black={black} white={white}")
+}

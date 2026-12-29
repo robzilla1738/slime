@@ -889,9 +889,9 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
                     }
                 }
             }
-            crate::ir::MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+            crate::ir::MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 if module.functions.get(task_fn.index()).is_none()
-                    || on_cancel.is_some_and(|c| module.functions.get(c.index()).is_none())
+                    || on_cancel.iter().chain(discard).any(|c| module.functions.get(c.index()).is_none())
                 {
                     diags.push(err(
                         "E_BAD_FUNC_ID",
@@ -1734,8 +1734,6 @@ fn verify_stmt(
                         crate::ir::PrintFormat::Bool => ty == Type::Bool,
                         crate::ir::PrintFormat::Signed => matches!(ty, Type::I32 | Type::I64),
                         crate::ir::PrintFormat::Unsigned => matches!(ty, Type::U32 | Type::U64),
-                        crate::ir::PrintFormat::F32 => ty == Type::F32,
-                        crate::ir::PrintFormat::F64 => ty == Type::F64,
                     };
                     if !ok {
                         diags.push(err(

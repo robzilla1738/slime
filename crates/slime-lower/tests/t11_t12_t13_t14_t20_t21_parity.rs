@@ -1944,3 +1944,21 @@ pub fn result() -> i32 {
 "#;
     run_4_backends_i32("fixed_clock_extended", source, &[("result", 42)], false);
 }
+
+#[test]
+fn r09_dual_bounds_admit_all_children_on_every_task_backend() {
+    let source = r#"
+pub fn total() -> i32 {
+    let live = 2u8
+    let running = 1i16
+    let sum = AtomicU64.new(0u64)
+    tasks(running: running, max: live) {
+        spawn { let _ = sum.fetch_add(12u64) }
+        spawn { let _ = sum.fetch_add(13u64) }
+        spawn { let _ = sum.fetch_add(17u64) }
+    }
+    if sum.load() == 42u64 { 42i32 } else { 0i32 }
+}
+"#;
+    run_4_backends_i32("dual_bounds", source, &[("total", 42)], true);
+}

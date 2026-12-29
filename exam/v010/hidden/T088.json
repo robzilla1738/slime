@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T088",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "LOCK a\nUNLOCK b\n",
+      "expected_stdout": "acquired\nerr\nowner=a wait=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "LOCK a\nLOCK b\nLOCK c\nUNLOCK a\nUNLOCK b\n",
+      "expected_stdout": "acquired\nwait\nwait\nowner=b\nowner=c\nowner=c wait=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "LOCK a\nUNLOCK a\n",
+      "expected_stdout": "acquired\nfree\nowner=none wait=0\n"
+    }
+  ]
+}

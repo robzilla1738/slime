@@ -1,0 +1,46 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn b64_char(v: u32) -> u8 {
+    B64[v.to_usize()..v.to_usize() + 1usize].as_bytes()[0u32]
+}
+
+pub fn main() uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let a = bytes[i].to_u32()
+        let has_b = i + 1usize < bytes.len()
+        let has_c = i + 2usize < bytes.len()
+        let b = if has_b { bytes[i + 1usize].to_u32() } else { 0u32 }
+        let c = if has_c { bytes[i + 2usize].to_u32() } else { 0u32 }
+        let _ = out.push_scalar(b64_char(a >> 2u32).to_u32())
+        let _ = out.push_scalar(b64_char(((a & 3u32) << 4u32) | (b >> 4u32)).to_u32())
+        if has_b {
+            let _ = out.push_scalar(b64_char(((b & 15u32) << 2u32) | (c >> 6u32)).to_u32())
+        } else {
+            let _ = out.push_scalar(61u32)
+        }
+        if has_c {
+            let _ = out.push_scalar(b64_char(c & 63u32).to_u32())
+        } else {
+            let _ = out.push_scalar(61u32)
+        }
+        i += 3usize
+    }
+    println(out)
+}
