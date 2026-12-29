@@ -85,14 +85,14 @@ if [[ "$BULK_BACKEND" == all ]]; then
     size=$BATCH_SIZE
     if [[ "$1" == wasm ]] && (( size > 500 )); then size=500; fi
     dest="$OUT/blocks/$1-$2"
-    python3 "$HERE/runner.py" bulk-backend --exact --slime "$SLIME" --backend "$1" \
+    python3 "$HERE/runner.py" bulk-backend --slime "$SLIME" --backend "$1" \
       --seed-start "$2" --seed-end "$end" --batch-size "$size" --workers 1 \
       --out "$dest" --json-out "$dest.json" >"$dest.log" || exit 255
   ' checkpoint
   python3 "$HERE/campaign.py" --blocks "$OUT/blocks" --interpreter "$OUT/interp.json" \
     --unique "$OUT/uniqueness.json" --slime "$SLIME" --json-out "$OUT/campaign.json"
 elif [ -n "$BULK_BACKEND" ]; then
-  python3 "$HERE/runner.py" bulk-backend --exact --slime "$SLIME" --backend "$BULK_BACKEND" \
+  python3 "$HERE/runner.py" bulk-backend --slime "$SLIME" --backend "$BULK_BACKEND" \
     --seed-start 0 --seed-end "$BULK_SEED_END" --batch-size "$BATCH_SIZE" \
     --workers "$BULK_WORKERS" --out "$OUT/bulk" --json-out "$OUT/bulk.json"
 fi

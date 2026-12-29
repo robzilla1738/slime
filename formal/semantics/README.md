@@ -52,7 +52,7 @@ python3 formal/semantics/generate.py --seed 0 --family views
 `Eval.lean` to `.olean` files in its `--work-dir` (ignored by git) and runs
 the generated corpus.  No Mathlib or extra Lean package is required.
 
-For large backend runs, `runner.py bulk-backend --exact` partitions a seed
+For large backend runs, `runner.py bulk-backend` partitions a seed
 range across worker processes and batches every non-trapping value program.
 The Slime module compares each i32 result against the independently supplied
 oracle value. A zero aggregate requires all 32 bits to match in every case.

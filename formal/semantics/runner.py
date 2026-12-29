@@ -27,7 +27,7 @@ from core_ast import CoreSyntaxError, parse_file, parse
 from core_check import check_program
 from core_interp import interpret
 from generate import generate, generate_accept, generate_reject
-from slime_translate import batch_digest, translate, translate_batch
+from slime_translate import translate, translate_batch
 
 CORE_TO_SLIME_TRAP = {
     "Overflow": "IntegerOverflow",
@@ -617,7 +617,7 @@ def select_value_programs(count: int, seed_start: int, max_scan: int | None = No
         scanned += 1
         if g.expected.get("status") != "ok":
             continue
-        # Cross-check the interpreter before using the value in a backend digest.
+        # Cross-check the interpreter before using the oracle value in a backend comparison.
         out = interpret(g.program, skip_check=True)
         if not compare_core_expected(g.expected, outcome_of_interp(out)):
             raise RuntimeError(f"interpreter disagreement on backend case seed {g.seed}")
@@ -678,7 +678,7 @@ def run_generated_backends(
                     actual = payload.get("result")
                 except Exception:
                     actual = None
-                ok = actual == expected
+                ok = type(actual) is int and actual == expected
                 r = {
                     "batch": name,
                     "backend": "wasm",
@@ -706,7 +706,7 @@ def run_generated_backends(
                     actual = json.loads(cp.stdout).get("result")
                 except Exception:
                     actual = None
-            ok = actual == expected
+            ok = type(actual) is int and actual == expected
             r = {
                 "batch": name,
                 "backend": backend,
@@ -729,9 +729,8 @@ def run_generated_backends(
 
 
 def _bulk_backend_worker(args):
-    slime, backend, seed_start, seed_end, batch_size, out_dir, tag, exact = args
+    slime, backend, seed_start, seed_end, batch_size, out_dir, tag = args
     from generate import generate
-    from slime_translate import translate_batch, batch_digest
 
     progs = []
     vals = []
@@ -744,12 +743,12 @@ def _bulk_backend_worker(args):
         nonlocal batches, cases, progs, vals
         if not progs:
             return
-        expected = 0 if exact else batch_digest(vals)
+        expected = 0
         name = f"bulk_{tag}_{batches:05d}"
         path = os.path.join(out_dir, name + ".slime")
         try:
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(translate_batch(progs, vals if exact else None))
+                fh.write(translate_batch(progs, vals))
             if backend == "wasm":
                 bdir = os.path.join(out_dir, name + "_w")
                 shutil.rmtree(bdir, ignore_errors=True)
@@ -824,7 +823,7 @@ def cmd_bulk_backend(args):
         s = args.seed_start + (total_seeds * i) // workers
         e = args.seed_start + (total_seeds * (i + 1)) // workers
         if s < e:
-            ranges.append((args.slime, args.backend, s, e, args.batch_size, out_dir, i, args.exact))
+            ranges.append((args.slime, args.backend, s, e, args.batch_size, out_dir, i))
     t0 = time.perf_counter()
     if workers == 1:
         results = [_bulk_backend_worker(ranges[0])]
@@ -842,7 +841,7 @@ def cmd_bulk_backend(args):
         failures.extend(r["failures"])
     report = {
         "command": "bulk-backend",
-        "comparison": "exact-i32" if args.exact else "digest",
+        "comparison": "exact-i32",
         "backend": args.backend,
         "seed_start": args.seed_start,
         "seed_end": args.seed_end,
@@ -1199,7 +1198,6 @@ def main(argv=None):
     p.set_defaults(func=cmd_generated)
 
     p = sub.add_parser("bulk-backend")
-    p.add_argument("--exact", action="store_true")
     p.add_argument("--slime", required=True)
     p.add_argument("--backend", choices=["vm", "jit", "native", "wasm"], required=True)
     p.add_argument("--seed-start", type=int, default=0)
