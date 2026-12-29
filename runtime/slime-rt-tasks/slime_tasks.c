@@ -4368,7 +4368,7 @@ static void io_timer_fix(slime_task_pool_t *pool, size_t i, st_io_wait_t *n) {
     io_timer_place(pool, i, n);
 }
 
-static bool io_reserve(slime_task_pool_t *pool, int fd, uint64_t deadline_ns) {
+static bool io_reserve_fd(slime_task_pool_t *pool, int fd) {
     if ((size_t)fd >= pool->io_slots_cap) {
         if (fcntl(fd, F_GETFD) < 0) return false;
         size_t cap = pool->io_slots_cap ? pool->io_slots_cap : 64;
@@ -4379,6 +4379,10 @@ static bool io_reserve(slime_task_pool_t *pool, int fd, uint64_t deadline_ns) {
         pool->io_slots = slots;
         pool->io_slots_cap = cap;
     }
+    return true;
+}
+
+static bool io_reserve_timer(slime_task_pool_t *pool, uint64_t deadline_ns) {
     if (deadline_ns != UINT64_MAX && pool->io_timers_len == pool->io_timers_cap) {
         size_t cap = pool->io_timers_cap ? pool->io_timers_cap * 2 : 64;
         st_io_wait_t **timers = realloc(pool->io_timers, cap * sizeof(*timers));
@@ -4648,7 +4652,7 @@ int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_re
         .timer = SIZE_MAX, .tid = fib->tid, .result = 1, .revents = 0
     };
     st_mutex_lock(&pool->io_mu);
-    if (!io_reserve(pool, fd, deadline_ns) || !ensure_io_poller_locked(pool)) {
+    if (!io_reserve_fd(pool, fd) || !io_reserve_timer(pool, deadline_ns) || !ensure_io_poller_locked(pool)) {
         st_mutex_unlock(&pool->io_mu);
         return -1;
     }
@@ -4695,7 +4699,7 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
     if (!fib || !fib->pool || fib->pool->deterministic) return 1;
     if (deadline_ns == 0) return 1;
     if (fib->frame->cancelled || slime_monotonic_now_ns() >= deadline_ns) return -2;
-    if (count == 0 || !fds || !events || !out_revents) {
+    if (count && (!fds || !events || !out_revents)) {
         errno = EINVAL;
         return -1;
     }
@@ -4727,13 +4731,8 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
         .timer = SIZE_MAX, .tid = fib->tid, .result = 1, .revents = 0
     };
     st_mutex_lock(&pool->io_mu);
-    bool ready_ok = true;
-    for (size_t i = 0; i < count; i++) {
-        if (!io_reserve(pool, arms[i].fd, deadline_ns)) {
-            ready_ok = false;
-            break;
-        }
-    }
+    bool ready_ok = io_reserve_timer(pool, deadline_ns);
+    for (size_t i = 0; ready_ok && i < count; i++) ready_ok = io_reserve_fd(pool, arms[i].fd);
     if (ready_ok && !ensure_io_poller_locked(pool)) ready_ok = false;
     size_t attached = 0;
     if (ready_ok) {

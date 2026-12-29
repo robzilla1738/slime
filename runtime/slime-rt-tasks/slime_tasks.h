@@ -136,7 +136,8 @@ void slime_task_scope_destroy(slime_task_scope_t *scope);
  * Returns: 0 ready, -2 timed out/cancelled, -1 error, 1 caller is not on a fiber. */
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
 /* Park a fiber until any of `count` descriptors has readiness in `events`,
- * `deadline_ns` expires, or the task is cancelled. Writes per-descriptor
+ * `deadline_ns` expires, or the task is cancelled. With zero descriptors,
+ * wait only for the deadline or cancellation. Writes per-descriptor
  * revents for the ready wait and returns: 0 ready, -2 timed out/cancelled,
  * -1 error, 1 caller is not on a threaded fiber. */
 int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,

@@ -1814,7 +1814,7 @@ slime_io_err_t slime_net_v1_wait(
             timeout_ms = (ms > (uint64_t)INT_MAX) ? INT_MAX : (int)ms;
         }
         int hooked = 0;
-        if (deadline_ns != 0 && m > 0) {
+        if (deadline_ns != 0) {
             slime_net_wait_many_fn hook = atomic_load_explicit(&g_wait_many_hook, memory_order_acquire);
             if (hook) {
                 int hrc = hook(map_fds, map_events, map_revents, m, deadline_ns);
