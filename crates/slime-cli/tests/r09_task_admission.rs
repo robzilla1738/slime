@@ -1,0 +1,261 @@
+//! R09: rolling admission for bounded task scopes and task deadlock diagnosis.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct RunResult {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+    elapsed: Duration,
+}
+
+fn temp_case(name: &str, source: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "slime-r09-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create case dir");
+    let path = dir.join("main.slime");
+    fs::write(&path, source).expect("write case");
+    path
+}
+
+fn wait_with_watchdog(mut child: Child, timeout: Duration) -> RunResult {
+    let start = Instant::now();
+    let mut timed_out = false;
+    loop {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().expect("collect output");
+    RunResult {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        timed_out,
+        elapsed: start.elapsed(),
+    }
+}
+
+fn run_case(path: &PathBuf, backend: &str, timeout: Duration) -> RunResult {
+    let child = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args(["run"])
+        .arg(path)
+        .args(["--no-record", "--backend", backend])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn slime");
+    wait_with_watchdog(child, timeout)
+}
+
+fn refill_source(max: u32, deadline: Option<u64>) -> String {
+    let deadline_line = match deadline {
+        Some(ns) => format!("let deadline = Clock.deadline_after_ns({ns}u64)"),
+        None => "let deadline = 18446744073709551615u64".to_string(),
+    };
+    let uses = if deadline.is_some() { " uses { Clock }" } else { "" };
+    let arg = match deadline {
+        Some(_) => "deadline",
+        None => "deadline",
+    };
+    format!(
+        r#"pub fn main(){uses} {{
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let n = AtomicU64.new(0u64)
+    {deadline_line}
+    tasks(max: {max}u32) {{
+        spawn {{
+            match ch.recv_wait({arg}) {{
+                RecvWaitResult.Item(v) => {{ let _ = n.fetch_add(v) }},
+                _ => {{}},
+            }}
+        }}
+        spawn {{ let _ = n.fetch_add(1u64) }}
+        spawn {{ let _ = ch.send(41u64) }}
+    }}
+    println(n.load())
+}}
+"#
+    )
+}
+
+#[test]
+fn refill_two_and_three_slots_with_deadline_and_without() {
+    for (label, deadline, timeout) in [
+        ("deadline", Some(250_000_000u64), Duration::from_secs(4)),
+        ("forever", None, Duration::from_secs(4)),
+    ] {
+        for max in [2u32, 3u32] {
+            let path = temp_case(&format!("refill-{label}-{max}"), &refill_source(max, deadline));
+            for backend in ["jit", "native"] {
+                let result = run_case(&path, backend, timeout);
+                assert!(
+                    !result.timed_out,
+                    "{label} max={max} {backend} hung: stdout={:?} stderr={:?}",
+                    result.stdout, result.stderr
+                );
+                assert_eq!(
+                    result.code,
+                    Some(0),
+                    "{label} max={max} {backend} failed: stdout={:?} stderr={:?}",
+                    result.stdout, result.stderr
+                );
+                assert_eq!(
+                    result.stdout.lines().next(),
+                    Some("42"),
+                    "{label} max={max} {backend} elapsed={:?} stdout={:?} stderr={:?}",
+                    result.elapsed,
+                    result.stdout,
+                    result.stderr
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_groups_progress_while_a_slot_is_released() {
+    let source = r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let n = AtomicU64.new(0u64)
+    tasks(max: 2u32) {
+        spawn {
+            tasks(max: 1u32) {
+                spawn {
+                    match ch.recv_wait(18446744073709551615u64) {
+                        RecvWaitResult.Item(v) => { let _ = n.fetch_add(v) },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        spawn { let _ = n.fetch_add(1u64) }
+        spawn { let _ = ch.send(41u64) }
+    }
+    println(n.load())
+}
+"#;
+    let path = temp_case("nested", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(4));
+        assert!(
+            !result.timed_out,
+            "nested {backend} hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert_eq!(result.code, Some(0), "nested {backend}: {:?}", result.stderr);
+        assert_eq!(
+            result.stdout.lines().next(),
+            Some("42"),
+            "nested {backend} stdout={:?} stderr={:?}",
+            result.stdout,
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn true_deadlock_is_reported_instead_of_hanging() {
+    let source = r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let n = AtomicU64.new(0u64)
+    tasks(max: 1u32) {
+        spawn {
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(v) => { let _ = n.fetch_add(v) },
+                _ => {},
+            }
+        }
+        spawn { let _ = ch.send(41u64) }
+    }
+    println(n.load())
+}
+"#;
+    let path = temp_case("deadlock", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(4));
+        assert!(
+            !result.timed_out,
+            "deadlock {backend} hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert_ne!(
+            result.code,
+            Some(0),
+            "deadlock {backend} should fail: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert!(
+            result.stderr.contains("task") && result.stderr.contains("recv_wait"),
+            "deadlock {backend} report missing task/wait names: {:?}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn failed_sibling_cancels_indefinite_parked_work() {
+    let source = r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(4usize)
+    tasks(max: 4u32) {
+        spawn {
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(_) => {},
+                _ => {},
+            }
+        }
+        spawn {
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(_) => {},
+                _ => {},
+            }
+        }
+        spawn {
+            let zero = 0u32
+            let _ = 1u32 / zero
+        }
+        spawn {
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(_) => {},
+                _ => {},
+            }
+        }
+    }
+    println("done")
+}
+"#;
+    let path = temp_case("cancel", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(4));
+        assert!(
+            !result.timed_out,
+            "cancelled scope {backend} hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert_ne!(
+            result.code,
+            Some(0),
+            "cancelled scope {backend} should fail: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert!(
+            result.stdout.contains("done") || result.stderr.contains("DivideByZero"),
+            "cancelled scope {backend} lost failure/report: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+    }
+}
