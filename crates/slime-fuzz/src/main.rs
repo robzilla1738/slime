@@ -1,0 +1,335 @@
+//! Command-line entry point for the Slime typed whole-program generator.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use slime_fuzz::faults::{render_json, render_tsv, run_fault_campaign, FaultCampaignConfig};
+use slime_fuzz::generate::{generate_positive, generate_reject, generate_trap};
+use slime_fuzz::model::{all_feature_keys, missing_features, Oracle};
+use slime_fuzz::runner::{check_program, run_campaign, Engine, RunnerConfig};
+use slime_fuzz::shrink::shrink_failure;
+
+fn usage() -> &'static str {
+    "usage: slime-fuzz <generate|check|features|shrink> [options]\n\
+     \n\
+     generate --seed N [--count K] [--mode positive|reject|trap] --out DIR\n\
+     check --slime PATH --dir DIR [--engines vm,jit,native,wasm,gpu-oracle] [--count K]\n\
+     features --count K --seed N\n\
+     shrink --slime PATH --file SOURCE.slime [--seed N --id N --fault-id ID] [--engines vm] [--timeout S]\n\
+     faults --fault-bin PATH --catalog PATH --dir DIR --seed N [--only ID] [--report JSON] [--tsv TSV]\n"
+}
+
+fn parse_flag(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("slime-fuzz error: {err}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first() else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    match cmd.as_str() {
+        "generate" => cmd_generate(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "features" => cmd_features(&args[1..]),
+        "shrink" => cmd_shrink(&args[1..]),
+        "faults" => cmd_faults(&args[1..]),
+        "--help" | "-h" | "help" => {
+            print!("{}", usage());
+            Ok(())
+        }
+        other => Err(format!("unknown command `{other}`\n{}", usage())),
+    }
+}
+
+fn cmd_generate(args: &[String]) -> Result<(), String> {
+    let seed: u64 = parse_flag(args, "--seed")
+        .ok_or("missing --seed")?
+        .parse()
+        .map_err(|_| "invalid --seed")?;
+    let count: usize = parse_flag(args, "--count")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|_| "invalid --count")?;
+    let mode = parse_flag(args, "--mode").unwrap_or_else(|| "positive".into());
+    let out = PathBuf::from(parse_flag(args, "--out").ok_or("missing --out")?);
+    fs::create_dir_all(&out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
+    for i in 0..count {
+        let id = seed.wrapping_add(i as u64);
+        let program = match mode.as_str() {
+            "positive" => generate_positive(seed.wrapping_add(i as u64 * 7919), id)?,
+            "reject" => generate_reject(seed.wrapping_add(i as u64 * 7919), id, i)?,
+            "trap" => generate_trap(seed.wrapping_add(i as u64 * 7919), id)?,
+            other => return Err(format!("unknown mode `{other}`")),
+        };
+        let path = out.join(format!("{mode}_{id}.slime"));
+        fs::write(&path, &program.source).map_err(|e| format!("write {}: {e}", path.display()))?;
+        match &program.oracle {
+            Oracle::Output { stdout, probe } => {
+                fs::write(
+                    path.with_extension("expected"),
+                    format!("probe={probe}\n{stdout}"),
+                )
+                .map_err(|e| format!("write expected: {e}"))?;
+            }
+            Oracle::Reject { code, line } => {
+                fs::write(
+                    path.with_extension("expected"),
+                    format!("reject:{code}:{line}\n"),
+                )
+                .map_err(|e| format!("write expected: {e}"))?;
+            }
+            Oracle::Trap { code } => {
+                fs::write(path.with_extension("expected"), format!("trap:{code}\n"))
+                    .map_err(|e| format!("write expected: {e}"))?;
+            }
+        }
+        println!(
+            "{} mode={} features={} bytes={}",
+            path.display(),
+            mode,
+            program.features.len(),
+            program.source.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    let slime = PathBuf::from(parse_flag(args, "--slime").ok_or("missing --slime")?);
+    let dir = PathBuf::from(parse_flag(args, "--dir").ok_or("missing --dir")?);
+    let seed: u64 = parse_flag(args, "--seed")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|_| "invalid --seed")?;
+    let count: usize = parse_flag(args, "--count")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|_| "invalid --count")?;
+    let mode = parse_flag(args, "--mode").unwrap_or_else(|| "positive".into());
+    let engines = match parse_flag(args, "--engines") {
+        Some(list) => Engine::parse_list(&list)?,
+        None => vec![
+            Engine::Vm,
+            Engine::Jit,
+            Engine::Native,
+            Engine::Wasm,
+            Engine::GpuOracle,
+        ],
+    };
+    let timeout_secs: u64 = parse_flag(args, "--timeout")
+        .unwrap_or_else(|| "60".into())
+        .parse()
+        .map_err(|_| "invalid --timeout")?;
+    let config = RunnerConfig {
+        slime,
+        work_dir: dir,
+        engines,
+        timeout: Duration::from_secs(timeout_secs),
+        env: Vec::new(),
+    };
+    let mut programs = Vec::new();
+    for i in 0..count {
+        let id = seed.wrapping_add(i as u64);
+        let program = match mode.as_str() {
+            "positive" => generate_positive(seed.wrapping_add(i as u64 * 7919), id)?,
+            "reject" => generate_reject(seed.wrapping_add(i as u64 * 7919), id, i)?,
+            "trap" => generate_trap(seed.wrapping_add(i as u64 * 7919), id)?,
+            other => return Err(format!("unknown mode `{other}`")),
+        };
+        programs.push(program);
+    }
+    let summary = run_campaign(&config, &programs);
+    println!(
+        "checked={} passed={} failed={} elapsed_ms={:.1}",
+        summary.total,
+        summary.passed,
+        summary.failures.len(),
+        summary.elapsed_ms
+    );
+    for (engine, (pass, fail)) in &summary.per_engine {
+        println!("engine {engine}: pass={pass} fail={fail}");
+    }
+    for (id, detail) in &summary.failures {
+        println!("FAIL program {id}: {detail}");
+    }
+    if summary.failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} program(s) failed", summary.failures.len()))
+    }
+}
+
+fn cmd_features(args: &[String]) -> Result<(), String> {
+    let seed: u64 = parse_flag(args, "--seed")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|_| "invalid --seed")?;
+    let count: usize = parse_flag(args, "--count")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|_| "invalid --count")?;
+    let mut covered: Vec<&'static str> = Vec::new();
+    let mut reject_covered: Vec<&'static str> = Vec::new();
+    for i in 0..count {
+        let p = generate_positive(
+            seed.wrapping_add(i as u64 * 7919),
+            seed.wrapping_add(i as u64),
+        )?;
+        for f in p.features {
+            if !covered.contains(&f) {
+                covered.push(f);
+            }
+        }
+        for kind in 0..8 {
+            let r = generate_reject(
+                seed.wrapping_add(kind as u64),
+                seed.wrapping_add(kind as u64),
+                kind,
+            )?;
+            for f in r.features {
+                if !reject_covered.contains(&f) {
+                    reject_covered.push(f);
+                }
+            }
+        }
+        let t = generate_trap(seed, seed)?;
+        for f in t.features {
+            if !reject_covered.contains(&f) {
+                reject_covered.push(f);
+            }
+        }
+    }
+    let mut all: Vec<&'static str> = all_feature_keys();
+    let total = all.len();
+    for f in reject_covered {
+        if !covered.contains(&f) {
+            covered.push(f);
+        }
+    }
+    let _ = &mut all;
+    let missing = missing_features(&covered);
+    println!(
+        "features_total={total} covered={} missing={}",
+        covered.len(),
+        missing.len()
+    );
+    if !missing.is_empty() {
+        println!("missing: {}", missing.join(", "));
+    }
+    println!("reached: {}", covered.join(","));
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} feature(s) missing", missing.len()))
+    }
+}
+
+fn cmd_shrink(args: &[String]) -> Result<(), String> {
+    let slime = PathBuf::from(parse_flag(args, "--slime").ok_or("missing --slime")?);
+    let file = PathBuf::from(parse_flag(args, "--file").ok_or("missing --file")?);
+    let source = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let seed: u64 = parse_flag(args, "--seed")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|_| "invalid --seed")?;
+    let id: u64 = parse_flag(args, "--id")
+        .unwrap_or_else(|| seed.to_string())
+        .parse()
+        .map_err(|_| "invalid --id")?;
+    let program = generate_positive(seed, id)?;
+    if program.source != source {
+        return Err("input file does not match generated program for this seed/id".into());
+    }
+    let fault_id = parse_flag(args, "--fault-id");
+    let engines = match parse_flag(args, "--engines") {
+        Some(list) => Engine::parse_list(&list)?,
+        None => vec![Engine::Vm],
+    };
+    let timeout_secs: u64 = parse_flag(args, "--timeout")
+        .unwrap_or_else(|| "60".into())
+        .parse()
+        .map_err(|_| "invalid --timeout")?;
+    let mut config = RunnerConfig {
+        slime,
+        work_dir: env::temp_dir().join("slime-fuzz-shrink"),
+        engines,
+        timeout: Duration::from_secs(timeout_secs),
+        env: Vec::new(),
+    };
+    if let Some(id) = fault_id {
+        config.env.push(("SLIME_FUZZ_FAULT".to_owned(), id));
+    }
+    let verdict = check_program(&config, &program);
+    if verdict.is_pass() {
+        return Err("program passes; nothing to shrink".into());
+    }
+    let result = shrink_failure(&config, &program, &verdict);
+    println!(
+        "removed_sections={} attempts={} bytes={}",
+        result.removed,
+        result.attempts,
+        result.program.source.len()
+    );
+    fs::write(file.with_extension("shrunk.slime"), &result.program.source)
+        .map_err(|e| format!("write shrunk: {e}"))?;
+    Ok(())
+}
+
+fn cmd_faults(args: &[String]) -> Result<(), String> {
+    let fault_bin = PathBuf::from(parse_flag(args, "--fault-bin").ok_or("missing --fault-bin")?);
+    let catalog = PathBuf::from(parse_flag(args, "--catalog").ok_or("missing --catalog")?);
+    let dir = PathBuf::from(parse_flag(args, "--dir").ok_or("missing --dir")?);
+    let seed: u64 = parse_flag(args, "--seed")
+        .unwrap_or_else(|| "20261228".into())
+        .parse()
+        .map_err(|_| "invalid --seed")?;
+    let timeout_secs: u64 = parse_flag(args, "--timeout")
+        .unwrap_or_else(|| "90".into())
+        .parse()
+        .map_err(|_| "invalid --timeout")?;
+    let only = parse_flag(args, "--only");
+    let config = FaultCampaignConfig {
+        fault_bin,
+        catalog,
+        work_dir: dir,
+        seed,
+        timeout: Duration::from_secs(timeout_secs),
+        only,
+    };
+    let summary = run_fault_campaign(&config)?;
+    println!(
+        "faults total={} caught={} missed={} percent={:.2} elapsed_ms={:.1}",
+        summary.total,
+        summary.caught,
+        summary.total - summary.caught,
+        summary.percent(),
+        summary.elapsed_ms
+    );
+    for row in &summary.rows {
+        if !row.caught {
+            println!(
+                "MISSED {} pass={} {}:{} {}",
+                row.fault.id, row.fault.pass, row.fault.file, row.fault.line, row.fault.description
+            );
+        }
+    }
+    if let Some(report) = parse_flag(args, "--report") {
+        fs::write(&report, render_json(&summary))
+            .map_err(|e| format!("write report {report}: {e}"))?;
+    }
+    if let Some(tsv) = parse_flag(args, "--tsv") {
+        fs::write(&tsv, render_tsv(&summary)).map_err(|e| format!("write tsv {tsv}: {e}"))?;
+    }
+    Ok(())
+}

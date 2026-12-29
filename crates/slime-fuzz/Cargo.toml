@@ -1,0 +1,20 @@
+[package]
+name = "slime-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Typed whole-program generator, independent oracle, shrinker and planted-fault harness for Slime."
+
+[lib]
+name = "slime_fuzz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slime-fuzz"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
