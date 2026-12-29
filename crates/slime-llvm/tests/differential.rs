@@ -2441,9 +2441,8 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
                _Static_assert(offsetof(SliceI32, len) == 8, "native SliceI32.len offset");
                _Static_assert(sizeof(Packet) == 24, "native Packet size");
                _Static_assert(offsetof(Packet, data) == 8, "native Packet.data offset");
+               extern int32_t pkt_sum(Packet p);
 #if defined(_WIN32)
-               extern int32_t pkt_sum(int32_t tag, const int32_t *ptr, uint64_t len);
-#define pkt_sum(p) pkt_sum((p).tag, (p).data.ptr, (p).data.len)
                extern void slice_id(void);
                static SliceI32 call_slice_id(SliceI32 s) {
                    uint64_t lo = 0, hi = 0;
@@ -2466,7 +2465,6 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
                }
 #define slice_id(s) call_slice_id((s))
 #else
-               extern int32_t pkt_sum(Packet p);
                extern SliceI32 slice_id(SliceI32 s);
 #endif
                int main(void) {
@@ -2499,12 +2497,7 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
            #include <stddef.h>
            typedef struct { const int32_t *ptr; size_t len; } SliceI32;
            typedef struct { int32_t tag; SliceI32 data; } Packet;
-#if defined(_WIN32)
-           extern int32_t pkt_sum(int32_t tag, const int32_t *ptr, uint64_t len);
-#define pkt_sum(p) pkt_sum((p).tag, (p).data.ptr, (p).data.len)
-#else
            extern int32_t pkt_sum(Packet p);
-#endif
            int main(void) {
                int32_t arr[2] = { 1, 2 };
                Packet p = { 0, { arr, ((size_t)UINT32_MAX) + 1 } };
@@ -2520,12 +2513,7 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
            #include <stddef.h>
            typedef struct { const int32_t *ptr; size_t len; } SliceI32;
            typedef struct { int32_t tag; SliceI32 data; } Packet;
-#if defined(_WIN32)
-           extern int32_t pkt_sum(int32_t tag, const int32_t *ptr, uint64_t len);
-#define pkt_sum(p) pkt_sum((p).tag, (p).data.ptr, (p).data.len)
-#else
            extern int32_t pkt_sum(Packet p);
-#endif
            int main(void) {
                Packet p = { 0, { (const int32_t *)(UINTPTR_MAX - 3), 2 } };
                return pkt_sum(p);
