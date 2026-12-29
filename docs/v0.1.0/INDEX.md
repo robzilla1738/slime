@@ -49,7 +49,7 @@ The prerequisites in each row must all be accepted. Use the dispatch tool for a 
 | [R16 · Explain the Mac connection timeout](work/R16.md) ★ | 1 | Open | tcp-evidence |
 | [R17 · Eliminate silent language errors](work/R17.md) | 1 | Open | syntax |
 | [R18 · Make diagnostics and speed checks enforceable](work/R18.md) | 1 | R01 R14 | lint perf-guard |
-| [R19 · Freeze a trustworthy integration base](work/R19.md) ★ | 1 | R01 R02 R03 R04 R05 R06 R07 R08 R09 R10 R11 R12 R13 R14 R15 R16 R17 R18 D01 | integration |
+| [R19 · Freeze a trustworthy integration base](work/R19.md) ★ | 1 | R01 R02 R03 R04 R05 R06 R07 R08 R09 R10 R11 R12 R13 R14 R15 R16 R17 R18 D01 H05 | integration |
 
 ## H · Groundwork for the swarm
 
@@ -138,7 +138,7 @@ The prerequisites in each row must all be accepted. Use the dispatch tool for a 
 | [S03 · Make every wait cooperative](work/S03.md) | 3 | S01 L06 | reactor |
 | [S04 · Scale scopes without a memory cliff](work/S04.md) | 3 | S01 L11 | task-pool |
 | [S05 · Finish the network library](work/S05.md) | 3 | S03 L10 D05 | http-lib |
-| [S06 · Keep durable work observable](work/S06.md) | 3 | S03 L05 | order store |
+| [S06 · Keep durable work observable](work/S06.md) ★ | 3 | S03 L05 | order store |
 | [S07 · Make task composition natural](work/S07.md) | 3 | S02 S03 S04 L04 | tasks-api |
 | [S08 · Make a second machine a normal target](work/S08.md) | 4 | S05 S06 T03 L10 W05 | distributed |
 
@@ -146,10 +146,10 @@ The prerequisites in each row must all be accepted. Use the dispatch tool for a 
 
 | Work order | Stage | Prerequisites | Coordination keys |
 | --- | --- | --- | --- |
-| [G01 · Define one typed compute graph](work/G01.md) | 3 | L01 L07 L02 L06 | graph |
+| [G01 · Define one typed compute graph](work/G01.md) ★ | 3 | L01 L07 L02 L06 | graph |
 | [G02 · Turn ownership into layout intelligence](work/G02.md) | 3 | G01 L02 | layout |
 | [G03 · Make native CPU a first-class target](work/G03.md) | 3 | G02 S01 | cpu |
-| [G04 · Give Wasm a complete execution path](work/G04.md) | 3 | G01 L11 | web |
+| [G04 · Give Wasm a complete execution path](work/G04.md) ★ | 3 | G01 L11 | web |
 | [G05 · Make device buffers obey ownership](work/G05.md) | 3 | G01 L02 L11 | resources |
 | [G06 · Ship real native and browser GPU execution](work/G06.md) ★ | 3 | G05 V01 | device |
 | [G07 · Fuse stages and reuse resident memory](work/G07.md) | 3 | G02 G03 G04 G06 | graph |
@@ -157,7 +157,7 @@ The prerequisites in each row must all be accepted. Use the dispatch tool for a 
 | [G09 · Recover without repeating effects](work/G09.md) ★ | 3 | G05 G07 | device-recovery |
 | [G10 · Make performance explainable at the source](work/G10.md) | 4 | G08 G09 | explain |
 | [G11 · Support real-time systems](work/G11.md) ★ | 3 | L06 L11 G03 | realtime |
-| [G12 · Run scientific and tensor workloads](work/G12.md) | 4 | G07 G10 | tensor |
+| [G12 · Run scientific and tensor workloads](work/G12.md) ★ | 4 | G07 G10 | tensor |
 
 ## B · Compiler speed and footprint
 
@@ -225,7 +225,7 @@ The prerequisites in each row must all be accepted. Use the dispatch tool for a 
 | [X02 · Make Notes a reference desktop app](work/X02.md) ★ | 3 | L10 P08 S07 | desktop notes |
 | [X03 · Deliver complete desktop installers](work/X03.md) ★ | 3 | X02 P02 B05 | dist |
 | [X04 · Use the same core on phones](work/X04.md) ★ | 4 | P07 G06 T04 | mobile |
-| [X05 · Build a real asset and game pipeline](work/X05.md) | 3 | L10 G07 T07 | assets |
+| [X05 · Build a real asset and game pipeline](work/X05.md) ★ | 3 | L10 G07 T07 | assets |
 | [X06 · Run browser games and simulation offline](work/X06.md) ★ | 4 | G04 G09 T05 | web-apps |
 | [X07 · Ship an audio processor across hosts](work/X07.md) ★ | 3 | G11 P07 T07 | audio |
 | [X08 · Serve an end-to-end product](work/X08.md) | 4 | S05 S06 P03 T04 S08 | shop |
@@ -246,12 +246,12 @@ The prerequisites in each row must all be accepted. Use the dispatch tool for a 
 | Work order | Stage | Prerequisites | Coordination keys |
 | --- | --- | --- | --- |
 | [Y01 · Win the first project](work/Y01.md) ★ | 3 | R19 P01 T06 | onboarding |
-| [Y02 · Offer a full web application stack](work/Y02.md) | 3 | S05 L10 P07 | web-stack |
-| [Y03 · Give application authors a shared UI core](work/Y03.md) | 4 | X02 P07 G04 X04 | ui-kit |
+| [Y02 · Offer a full web application stack](work/Y02.md) ★ | 3 | S05 L10 P07 | web-stack |
+| [Y03 · Give application authors a shared UI core](work/Y03.md) ★ | 4 | X02 P07 G04 X04 | ui-kit |
 | [Y04 · Support production data applications](work/Y04.md) | 3 | L10 P04 S05 S06 | database |
 | [Y05 · Operate a service through failure](work/Y05.md) | 4 | S08 T02 P08 D08 | operations |
 | [Y06 · Make data exploration productive](work/Y06.md) | 4 | L10 G12 P07 | data-tools |
-| [Y07 · Make games and tools extensible](work/Y07.md) | 4 | X05 X07 T07 D09 | game-sdk |
+| [Y07 · Make games and tools extensible](work/Y07.md) ★ | 4 | X05 X07 T07 D09 | game-sdk |
 | [Y08 · Bring scripting and automation into the toolchain](work/Y08.md) | 4 | X01 X10 T06 | scripting |
 | [Y09 · Make a large codebase pleasant to change](work/Y09.md) | 4 | B04 T06 T07 P03 | refactors |
 | [Y10 · Make package discovery trustworthy](work/Y10.md) | 4 | P02 P03 Q06 | catalog |

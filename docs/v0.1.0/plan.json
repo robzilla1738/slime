@@ -6,7 +6,7 @@
  "publication_authorized": false,
  "counts": {
   "orders": 177,
-  "gates": 43,
+  "gates": 45,
   "inherited": 28
  },
  "lanes": {
@@ -174,15 +174,7 @@
    "inherited": [
     "26"
    ],
-   "raise": [
-    {
-     "from": "draft R16",
-     "title": "Finish the standard library and pass all 40 everyday programs",
-     "design": "Finish the 19 missing operations with documented growth and allocation. Fix the language or library when a natural program fails; never bend the exam. Keep the frozen exam and publish the idiomatic answers beside it.",
-     "tests": "`bench/v009/everyday/run_exam.py` on every backend and system.",
-     "finish": "40 of 40 and 142 of 142, with the frozen exam unchanged by hash."
-    }
-   ],
+   "raise": [],
    "external": [
     {
      "kind": "people",
@@ -229,7 +221,7 @@
      "from": "draft R02",
      "title": "Close the borrowed text hole",
      "design": "`collections.rs` follows a borrow only through `push`. Replace the method list with one rule: any argument that carries a loan, stored through any `mut` receiver, extends that loan to the receiver. Cover `insert`, index and map assignment, `or_insert`, helper functions, struct fields and nested containers. Derive the rule from signatures so a new method can't be forgotten.",
-     "tests": "All 1,167 unsafe ownership cases (43 are still accepted on Linux, most of them through this hole), each paired with a valid twin that must still compile. The failing program below becomes a permanent test on every backend.",
+     "tests": "All 1,167 unsafe ownership cases (43 are still accepted on Linux, most of them through this hole), each paired with a valid twin that must still compile. The three programs in `evidence/0.0.10/check-only` become permanent tests that must be refused. They are only ever checked, never run.",
      "finish": "1,167 of 1,167 unsafe cases refused, every valid twin accepted, and no VM panic from any source program."
     }
    ],
@@ -277,7 +269,7 @@
      "from": "draft R03",
      "title": "Accept the valid programs the checker refuses",
      "design": "Carry loans through `break` values the way a plain move does. Treat a call on a field of an exclusively borrowed row as a reborrow of that field, not a second borrow of the row.",
-     "tests": "The two programs above plus 200 generated valid variants, and the full unsafe set from R03 rerun after every change.",
+     "tests": "Two programs that are wrongly refused today, plus 200 generated valid variants, and the full unsafe set from R03 rerun after every change. The first hands borrowed text out of a loop: `fn first(o: str) -> str { let r = loop { break o }  r }`. The second sorts a field of a borrowed row: `for mut t in teams { t.names.sort_by(...) }`.",
      "finish": "All valid variants accepted with zero unsafe case newly accepted."
     }
    ],
@@ -355,7 +347,7 @@
     "std/set.slime"
    ],
    "deliverable": "`sort_by` is written as an insertion sort (`mir_lower.rs:10492`): doubling the list makes it four times slower, 40,000 numbers took 124 ms and 5 million did not finish in two minutes. `Map.remove` and `Set.remove` rebuild the whole index on each call (`map.reindex`): removing 40,000 entries took over 2 seconds. `sort_by` is accepted in `@no_alloc` code, so keep it stable and allocation free with an in-place stable sort that grows as n log n, and offer a faster buffered sort under its own name. Use pattern-defeating quicksort for `sort_unstable`. Make removal touch one slot with backward shift deletion, and compact ordered rows only when a quarter are empty.",
-   "proof": "A growth test for every collection method: time 4 sizes, fit the curve and compare it with the documented one. Finished when: every method matches its documented growth, and five million integers sort within 1.2 times Rust on the same machine. `sort_unstable` takes 1,348 ms against Rust's 201 ms today.",
+   "proof": "A growth test for every collection method: time 4 sizes, fit the curve and compare it with the documented one. Finished when: every method matches its documented growth, and five million integers sort within 1.2 times Rust on the same machine, `sort_by` against Rust's stable `sort_by` and `sort_unstable` against Rust's `sort_unstable`. `sort_unstable` takes 1,348 ms against Rust's 201 ms today.",
    "brief": "work/D01.md",
    "review_gates": [
     "A01",
@@ -560,7 +552,7 @@
     {
      "from": "draft R07",
      "title": "Don't let one waiting connection starve a small server",
-     "design": "Park the task and return the worker to the pool. Keep the 0.0.10 scheduler; change only the wait path in `conc.rs` near line 118.",
+     "design": "Park the task and return the worker to the pool. Keep the 0.0.10 scheduler; change the wait path: the JIT half is `wait_since` and `wait_for_net` in `crates/slime-cranelift/src/conc.rs`, and the native half is the task runtime under `runtime`.",
      "tests": "Servers pinned to 1, 2 and 4 cores with idle, slow and busy clients mixed, for a sustained run.",
      "finish": "With one core and 1,000 idle connections, a new request is answered at the same 99th percentile, within 10%, as with none."
     }
@@ -604,7 +596,7 @@
     {
      "from": "draft R08",
      "title": "End the three tasks, two slots deadlock",
-     "design": "Keep `max` as the limit on live children, because `docs/v0.0.10-runtime.md` and existing programs rely on it. Admit the next child the moment a slot frees. If every admitted task is parked on work that only a waiting child could do, with no timer or socket pending, stop with a report that names each task and what it waits for. Offer a separate named limit for tasks running at once. The JIT half lives in `crates/slime-cranelift`.",
+     "design": "Keep `max` as the limit on live children, because `docs/v0.0.10-runtime.md` and existing programs rely on it. Admit the next child the moment a slot frees. If every admitted task is parked on work that only a waiting child could do, with no timer or socket pending, stop with a report that names each task and what it waits for. Offer a separate named limit for tasks running at once. The JIT half is in `crates/slime-cranelift/src/conc.rs`.",
      "tests": "All dependency graphs of up to six tasks with one to six slots, on every backend that runs tasks.",
      "finish": "Every graph that can finish does, and every true deadlock is reported instead of hanging."
     }
@@ -661,9 +653,9 @@
     {
      "from": "draft F12",
      "title": "Write Slime's own final exam",
-     "design": "Freeze 200 programs people really write, with inputs, outputs and limits on time, memory and size: tools, servers, games, kernels, device drivers, apps, data jobs and models. 40 are ports of common Rust program shapes. A fresh agent with only the docs writes each one, so the exam also measures how learnable Slime is.",
-     "tests": "Each answer is checked by a hidden test set written by a different agent.",
-     "finish": "The exam is frozen by hash before any language ticket starts, with a first honest score."
+     "design": "Register the exam from H05 with the other comparisons: who keeps the hidden tests, how answers are scored and which limits count. Never build a second exam.",
+     "tests": "Try to read a hidden test from an implementation workspace, and score one planted wrong answer.",
+     "finish": "The rules are fixed before the first answer is scored, and the exam's hash joins the register when H05 freezes it."
     }
    ],
    "external": [],
@@ -865,7 +857,7 @@
     "experiments/v010/e04/"
    ],
    "deliverable": "Question: `slime check --watch` rechecks everything after a one line edit: about 1,100 ms for 95,000 lines, and its report says `incremental: false`. First experiment: cache results for each function in the 95,000 line program and time one body edit. Fallback: answer types first and borrows a moment later, while V05 keeps the 10 ms target open.",
-   "proof": "Measured time for a body edit and a signature edit, with zero differences from a clean check over 10,000 edits. A clear no with evidence completes this order too. Record the decision, the raw numbers and which later orders it changes. An experiment never counts as the feature.",
+   "proof": "Measured time for a body edit and a signature edit, from the file save to the printed message and timed outside the tool, with zero differences from a clean check over 10,000 edits. A clear no with evidence completes this order too. Record the decision, the raw numbers and which later orders it changes. An experiment never counts as the feature.",
    "brief": "work/E04.md",
    "review_gates": [
     "A01",
@@ -1066,7 +1058,7 @@
     "formal/semantics/"
    ],
    "deliverable": "Write a small core language, Core Slime, with moves, views, loans, effects, traps and tasks. Implement it as a plain, slow interpreter that shares no code with the compiler, and state the same rules in Lean 4.",
-   "proof": "Run generated programs, from H07 as it grows and from a small hand-written set before that, through the interpreter and every backend. Finished when: every row of the feature table H04 translates to Core Slime or is listed as unproved by name, and one million generated programs agree with it.",
+   "proof": "Run generated programs, from H07 as it grows and from a small hand-written set before that, through the interpreter and every backend. Finished when: every row of the feature table H04 translates to Core Slime, and one million generated programs agree with it.",
    "brief": "work/H03.md",
    "review_gates": [
     "A01",
@@ -1138,7 +1130,7 @@
     "exam/v010/"
    ],
    "deliverable": "Freeze 200 programs people really write, with inputs, outputs and limits on time, memory and size: tools, servers, games, kernels, device drivers, apps, data jobs and models. Forty are ports of common Rust program shapes. The questions are the project's own; no outside benchmark decides whether Slime is good. A fresh agent with only the docs writes each answer, so the exam also measures how learnable Slime is.",
-   "proof": "Each answer is checked by a hidden test set written by a different agent and kept out of implementation workspaces. Finished when: the exam is frozen by hash before any language order after R19 starts, with a first honest score.",
+   "proof": "Each answer is checked by a hidden test set written by a different agent and kept out of implementation workspaces. Finished when: the exam is frozen by hash before R19 is accepted, so before any language work starts, with a first honest score.",
    "brief": "work/H05.md",
    "review_gates": [
     "A01",
@@ -1150,6 +1142,7 @@
    "external": [],
    "priority": 26,
    "unlocks": [
+    "R19",
     "D02",
     "Z01",
     "T09"
@@ -1408,8 +1401,8 @@
      "from": "draft R15",
      "title": "Fix every remaining failing test",
      "design": "Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.",
-     "tests": "The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.",
-     "finish": "Zero failures and zero unexplained skips in nine full runs."
+     "tests": "The failures named for this order, three times on each system where they appeared.",
+     "finish": "Each named failure passes in all three runs, has its line in the ledger, and nothing else got worse. R19 then runs the whole suite nine times."
     }
    ],
    "external": [],
@@ -1456,8 +1449,8 @@
      "from": "draft R15",
      "title": "Fix every remaining failing test",
      "design": "Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.",
-     "tests": "The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.",
-     "finish": "Zero failures and zero unexplained skips in nine full runs."
+     "tests": "The failures named for this order, three times on each system where they appeared.",
+     "finish": "Each named failure passes in all three runs, has its line in the ledger, and nothing else got worse. R19 then runs the whole suite nine times."
     },
     {
      "from": "draft R19",
@@ -1552,8 +1545,8 @@
      "from": "draft R15",
      "title": "Fix every remaining failing test",
      "design": "Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.",
-     "tests": "The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.",
-     "finish": "Zero failures and zero unexplained skips in nine full runs."
+     "tests": "The failures named for this order, three times on each system where they appeared.",
+     "finish": "Each named failure passes in all three runs, has its line in the ledger, and nothing else got worse. R19 then runs the whole suite nine times."
     }
    ],
    "external": [],
@@ -1663,7 +1656,7 @@
     {
      "from": "draft R18",
      "title": "Meet the speed and size guards",
-     "design": "Use the size ledger to find what grew, share repeated cleanup code, and fix the slow path. Do not raise a limit.",
+     "design": "Use the size ledger to find what grew, share repeated cleanup code, and remove the cause of the cache growth. Do not raise a limit.",
      "tests": "The existing guards, run on a quiet machine with at least 10 alternating pairs.",
      "finish": "Every guard passes with its limit unchanged."
     }
@@ -1695,7 +1688,8 @@
     "R16",
     "R17",
     "R18",
-    "D01"
+    "D01",
+    "H05"
    ],
    "locks": [
     "integration"
@@ -1740,6 +1734,13 @@
    ],
    "inherited": [],
    "raise": [
+    {
+     "from": "draft R15",
+     "title": "Fix every remaining failing test",
+     "design": "Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.",
+     "tests": "The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.",
+     "finish": "Zero failures and zero unexplained skips in nine full runs."
+    },
     {
      "from": "draft R22",
      "title": "Qualify the repaired base",
@@ -2056,13 +2057,14 @@
    "writes": [
     "tools/hunt/"
    ],
-   "deliverable": "Run the generator, parser and format fuzzers, sanitizer builds, the interpreter comparison and the crash sweeps on the newest commit for as long as the swarm works. Shrink each new failure, match it against known ones, trace it to its commit and file it as a failing test with an owner.",
-   "proof": "Plant one fault a day in a private copy and measure how fast it is found. Finished when: Planted faults are found before 100 more changes land, and no known failure is ever untracked.",
+   "deliverable": "Run the generator, parser and format fuzzers, sanitizer builds, the interpreter comparison and the crash sweeps on the newest commit for as long as the swarm works. Shrink each new failure, match it against known ones, trace it to its commit and file it as a failing test with an owner. Test the reviewers too: slip changes with a planted fault into the review queue on throwaway branches that can never reach a shared branch, and count how many are returned.",
+   "proof": "Plant one fault a day in a private copy and measure how fast it is found. Then 200 planted review faults of ten kinds, such as a lost case, a weakened check, a hidden copy and a silent fallback. Finished when: Planted faults are found before 100 more changes land, and no known failure is ever untracked. At least 95% of the planted review faults are returned, and each one that slipped through adds a line to the review guide.",
    "brief": "work/H15.md",
    "review_gates": [
     "A01",
     "A03",
-    "A43"
+    "A43",
+    "A45"
    ],
    "inherited": [],
    "raise": [],
@@ -2171,8 +2173,7 @@
     "A08",
     "A09",
     "A19",
-    "A22",
-    "A31"
+    "A22"
    ],
    "inherited": [
     "05"
@@ -2237,8 +2238,8 @@
      "from": "draft V05",
      "title": "Smallest programs of any safe language",
      "design": "Merge equal functions, share panics, layout and drop code, split cold paths, and load rare features on demand. Every pull request shows its size change by cause. Support Wasm components.",
-     "tests": "Every app and 50 sample programs, on every target.",
-     "finish": "Hello stays at or below 14,504 and 181 bytes, and every app is smaller than its 0.0.10 version despite the new features."
+     "tests": "Every part of this that the order can already run: Every app and 50 sample programs, on every target.",
+     "finish": "This order's part works and leaves nothing that would keep B05 from the full bar, which is measured once, in B05: Hello stays at or below 14,504 and 181 bytes, and every app is smaller than its 0.0.10 version despite the new features."
     }
    ],
    "external": [],
@@ -2292,8 +2293,8 @@
      "from": "draft K01",
      "title": "A registry that can't be quietly changed",
      "design": "Every version is signed, stored by content and written to a public log anyone can check. Names have owners, deleted versions stay blocked and mirrors are easy. Build it in Slime, on Slime's own server and tables.",
-     "tests": "Attack it: stolen key, changed file, rolled back index, look-alike name.",
-     "finish": "All attacks are blocked or shown to the user, and installs work while the registry is down."
+     "tests": "Every part of this that the order can already run: Attack it: stolen key, changed file, rolled back index, look-alike name.",
+     "finish": "This order's part works and leaves nothing that would keep Y10 from the full bar, which is measured once, in Y10: All attacks are blocked or shown to the user, and installs work while the registry is down."
     }
    ],
    "external": [],
@@ -2573,9 +2574,9 @@
     {
      "from": "draft E01",
      "title": "A scheduler for a million waiting tasks",
-     "design": "Small stacks that grow, parking on every backend including VM and Wasm, work stealing with per core queues, fair wake order and priorities. The same seed gives the same order in simulation. Keep code plain: no function is marked async. One million waiting tasks in 1 GB leaves about 1,070 bytes each, so functions that can wait are compiled to growable frames on the heap in lowering, LLVM and Cranelift.",
-     "tests": "A million timers, a chain of a million tasks and a storm of wakes, under sanitizers.",
-     "finish": "One million parked tasks in under 1 GB here, a switch under 100 ns, and the same program runs on VM, JIT, native and Wasm."
+     "design": "Choose the frame layout that lets a waiting task fit in about 1 KB, write it down in the task runtime contract and use it for the waits built here. Keep code plain: no function is marked async. The same seed gives the same order in simulation.",
+     "tests": "Measure the bytes that one waiting task keeps for each kind of wait, on every engine this order touches.",
+     "finish": "The layout is written, each wait built here uses it, and its measured size leaves room for a million tasks in 1 GB. S04 grows it to every engine and proves the million."
     }
    ],
    "external": [],
@@ -2838,7 +2839,7 @@
    "writes": [
     "formal/ownership/"
    ],
-   "deliverable": "In Lean 4, prove that a Core Slime program the rules accept never reads freed memory, never has two writers and never races. RustBelt proved a core of Rust this way; the new step is to cover the rules Slime ships and to run the proof every day. Extract a small checker from the proof and run it beside the real one on every build in CI. An order that adds a language form also adds its core meaning and proof case, or the form is listed as unproved.",
+   "deliverable": "In Lean 4, prove that a Core Slime program the rules accept never reads freed memory, never has two writers and never races. RustBelt proved a core of Rust this way; the new step is to cover the rules Slime ships and to run the proof every day. Extract a small checker from the proof and run it beside the real one on every build in CI. An order that adds a language form also adds its core meaning and its proof case, so nothing the language ships is left unproved.",
    "proof": "The proof builds from clean in CI with no assumed steps, and the extracted checker is compared with L02 on the corpus. Refresh the proof on the final candidate. Finished when: there are zero unproved steps for moves, views, collections, closures and tasks, and zero disagreements over 10 million programs.",
    "brief": "work/C02.md",
    "review_gates": [
@@ -2939,7 +2940,7 @@
     "crates/slime-lower/src/callbacks/",
     "std/iter.slime"
    ],
-   "deliverable": "User types can't be used in `for` and there are no labelled breaks. Add an iterator trait that can lend views safely, `yield` to write one as a plain function (proposed), labelled `break` and `continue`, and loops that fuse to the same machine code as a hand written one. Capturing closures stored in struct fields work today; finish the rest: closures that own, lend or change their captures, boxed or generic, with effects in their type. A closure without captures stays a plain function pointer. Cover parser, checker, lowering, VM, JIT, native, Wasm and GPU, or give a named refusal.",
+   "deliverable": "User types can't be used in `for` and there are no labelled breaks. Add an iterator trait that can lend views safely, `yield` to write one as a plain function (proposed), labelled `break` and `continue`, and loops that fuse to the same machine code as a hand written one. Capturing closures stored in struct fields work today; finish the rest: closures that own, lend or change their captures, boxed or generic, with effects in their type. A closure without captures stays a plain function pointer. Cover parser, checker, lowering, VM, JIT, native, Wasm and GPU, or refuse by name during the check where a GPU can't hold it.",
    "proof": "Compare 40 chains with hand written loops in the speed lab. Finished when: Every chain is within 2% of its loop and allocates nothing. Event handlers, middleware, sort keys, retries and a plugin table. Finished when: Every pattern compiles without a helper type, and a direct call through a generic closure costs nothing extra.",
    "brief": "work/D03.md",
    "review_gates": [
@@ -3049,9 +3050,9 @@
     {
      "from": "draft L11",
      "title": "Finish effects",
-     "design": "User declared capabilities with user written providers, effects as type parameters, narrowing (\"may read this folder only\"), and all built-in capabilities working. Calls with a known provider compile to direct calls. The recorder hooks in here, so every new capability is replayable from its first day. Decide in the open whether console output is an effect: `println` needs no `uses` today. Ship any change with the edition rewriter.",
+     "design": "User declared capabilities with user written providers, effects as type parameters, narrowing (\"may read this folder only\"), and all built-in capabilities working. Calls with a known provider compile to direct calls. The recorder hooks in here, so every new capability is replayable from its first day. `println` needs no `uses` today. Give console output a named effect that ordinary programs are granted by default (proposed), and ship the change with the edition rewriter so no program breaks.",
      "tests": "Run every app with real, memory, recorded and failing providers.",
-     "finish": "No operation in std touches the world without a documented effect or a documented exception, and a statically known provider costs nothing."
+     "finish": "No operation in std touches the world without an effect, console output included, and a statically known provider costs nothing."
     }
    ],
    "external": [],
@@ -3135,7 +3136,7 @@
     "crates/slime-mir/src/passes/"
    ],
    "deliverable": "The planets test takes 251 ms against Rust's 181. Slime knows more about aliasing and effects than Rust does and should use it. Pass proved facts to LLVM: no overlap, known ranges, no effects, alignment. Remove bounds and overflow checks that can't fail, lift the rest out of loops, inline across packages and pick the layout of data that isn't shared outside. Faster than C is the goal; the number below is the bar.",
-   "proof": "The project's own 60 kernels against the matching Rust with overflow checks on in both, with B03 checking each pass. Publish the gap against Rust's default release build beside it. Finished when: no kernel is slower than Rust by more than 2%, and at least 20 are faster by 10% or more.",
+   "proof": "The project's own 60 kernels against the matching Rust with overflow checks on in both, with B03 checking each pass. Publish the gap against Rust's default release build beside it. Finished when: no kernel is slower than Rust by more than 2%, at least 20 are faster by 10% or more, and none is more than 5% behind Rust's default release build, which leaves overflow checks off.",
    "brief": "work/V02.md",
    "review_gates": [
     "A01",
@@ -3256,8 +3257,8 @@
      "from": "draft V06",
      "title": "Change one function, run it at once",
      "design": "A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.",
-     "tests": "Random edits, comparing the patched program with a fresh build.",
-     "finish": "An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
+     "tests": "Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.",
+     "finish": "This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
     },
     {
      "from": "draft T08",
@@ -3335,7 +3336,7 @@
     "crates/slime-db/"
    ],
    "deliverable": "`slime check --watch` rechecks the whole program after a one line edit: 1,100 ms for 95,000 lines, no faster than starting cold at 1,195 ms, and its own report says `incremental: false`. Make small, cached questions the only way to compile: parse this file, type this function, borrow check this body. An edit inside a function reruns only that function. An edit to its signature reruns its users. The command line, editor, test runner and builds all ask the same questions. Parse and check on all cores with no shared locks on the hot path, pack the trees tightly and reuse memory.",
-   "proof": "Random edits on projects from 1,000 to 5 million lines, compared with a clean check every time. Finished when: A body edit answers in under 10 ms at 95,000 lines and under 50 ms at 4 million here, with zero differences in one million edits. Generated projects and our own, on 1 to 64 cores. Finished when: One million lines check from cold in 2 seconds on these 4 cores, with identical output at any core count.",
+   "proof": "Random edits on projects from 1,000 to 5 million lines, compared with a clean check every time. Generated projects and our own, on 1 to 64 cores. Time every answer from the file save to the printed message, measured outside the tool, and report the 99th percentile. Finished when: A body edit answers in under 10 ms at 95,000 lines and under 50 ms at 4 million here, with zero differences in one million edits. One million lines check from cold in 2 seconds on these 4 cores, with identical output at any core count.",
    "brief": "work/V05.md",
    "review_gates": [
     "A01",
@@ -3408,9 +3409,9 @@
     {
      "from": "draft T03",
      "title": "An editor experience people love",
-     "design": "Completion, references and quick fixes exist. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.",
-     "tests": "Scripted sessions on large projects and random edits with broken code.",
-     "finish": "Every answer in under 50 ms at one million lines, and a rename never changes meaning in 10,000 tries."
+     "design": "Completion, references and quick fixes exist. Make completion know types and effects. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.",
+     "tests": "Every part of this that the order can already run: Scripted sessions on large projects and random edits with broken code.",
+     "finish": "This order's part works and leaves nothing that would keep Y09 from the full bar, which is measured once, in Y09: Every answer in under 50 ms at one million lines, and a rename never changes meaning in 10,000 tries."
     },
     {
      "from": "draft T07",
@@ -3423,8 +3424,8 @@
      "from": "draft T09",
      "title": "The best language for agents to write",
      "design": "One command that says pass or fail with the next step. Short context packs for any function: types, effects, users, tests and past runs. A repair loop from recording to smallest case to fix to proof. Report the cost of each step.",
-     "tests": "The exam from H05, plus 100 repair tasks, by fresh agents with only these tools.",
-     "finish": "At least 95% solved, with fewer tokens than the same tasks in Rust by the same agents."
+     "tests": "Every part of this that the order can already run: The exam from H05, plus 100 repair tasks, by fresh agents with only these tools.",
+     "finish": "This order's part works and leaves nothing that would keep T09 from the full bar, which is measured once, in T09: At least 95% solved, with fewer tokens than the same tasks in Rust by the same agents."
     }
    ],
    "external": [],
@@ -3771,7 +3772,12 @@
      "finish": "All heap free pure std functions run on the GPU, and no kernel passes the check and then fails to build."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "a real GPU for the first compiled pipeline. The scalar executor and a software device cover the rest"
+    }
+   ],
    "source": "kit",
    "stage": 3
   },
@@ -3820,8 +3826,8 @@
      "from": "draft K01",
      "title": "A registry that can't be quietly changed",
      "design": "Every version is signed, stored by content and written to a public log anyone can check. Names have owners, deleted versions stay blocked and mirrors are easy. Build it in Slime, on Slime's own server and tables.",
-     "tests": "Attack it: stolen key, changed file, rolled back index, look-alike name.",
-     "finish": "All attacks are blocked or shown to the user, and installs work while the registry is down."
+     "tests": "Every part of this that the order can already run: Attack it: stolen key, changed file, rolled back index, look-alike name.",
+     "finish": "This order's part works and leaves nothing that would keep Y10 from the full bar, which is measured once, in Y10: All attacks are blocked or shown to the user, and installs work while the registry is down."
     },
     {
      "from": "draft K02",
@@ -3965,8 +3971,8 @@
      "from": "draft T10",
      "title": "Teach it to anyone",
      "design": "A book for beginners, a guide for Rust users and one for Blood users, a reference, and a playground where you can run, rewind and use the GPU in the browser. Every example runs in CI.",
-     "tests": "Fresh agents and willing people do the exercises with only the book.",
-     "finish": "90% finish each chapter's exercise without other help, and every page works on a phone."
+     "tests": "Every part of this that the order can already run: Fresh agents and willing people do the exercises with only the book.",
+     "finish": "This order's part works and leaves nothing that would keep Q05 from the full bar, which is measured once, in Q05: 90% finish each chapter's exercise without other help, and every page works on a phone."
     }
    ],
    "external": [
@@ -4145,7 +4151,7 @@
     "crates/slime-mir/src/containment/",
     "crates/slime-tasks/src/containment/"
    ],
-   "deliverable": "A native trap ends the whole process with exit code 105 today. End only the task instead: run its cleanup, release its locks in a marked state, tell its owner what happened and keep the server alive. A `main` that traps still ends the program with the same clear message. Bare metal keeps its chosen trap behaviour.",
+   "deliverable": "A native trap ends the whole process today, with exit code 100 plus the trap number, such as 103 for an index out of range. End only the task instead: run its cleanup, release its locks in a marked state, tell its owner what happened and keep the server alive. A `main` that traps still ends the program with the same clear message. Bare metal keeps its chosen trap behaviour.",
    "proof": "Trap at every kind of operation inside one of 1,000 busy tasks, on VM, JIT, native and Wasm, with sanitizers. Include a trap during cleanup and a trap while holding a lock. Finished when: 999 tasks finish correctly every time, the owner gets a typed error with the source line, and nothing leaks.",
    "brief": "work/C04.md",
    "review_gates": [
@@ -4450,7 +4456,12 @@
      "finish": "No accepted write lost and no half write seen in one million simulated power cuts, plus 1,000 real ones."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "a machine whose power can be cut 1,000 times by a switch, for the last crash check"
+    }
+   ],
    "source": "kit",
    "stage": 3
   },
@@ -4680,12 +4691,17 @@
     {
      "from": "draft U04",
      "title": "The best way to write for the web",
-     "design": "Full page access, components, server rendering that wakes up in the browser, waiting tasks through the browser's own suspension, workers and WebGPU. Generate types for JavaScript in both directions.",
-     "tests": "Three sites in Chrome, Safari and Firefox, on slow phones and links.",
-     "finish": "A working interactive page under 10 KB compressed, and all three sites pass in all three browsers."
+     "design": "Workers, waiting tasks through the browser's own suspension and WebGPU, with types for JavaScript in both directions.",
+     "tests": "Each route in Chrome, Safari and Firefox.",
+     "finish": "Each part works in all three browsers. Y02 proves the page under 10 KB and X06 the three sites."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "an iPhone or a Mac for Safari"
+    }
+   ],
    "source": "kit",
    "stage": 3
   },
@@ -4788,8 +4804,8 @@
      "from": "draft K03",
      "title": "Builds anyone can repeat",
      "design": "Workspaces, features that only add, several targets, foreign libraries, tests and packaging in one declared graph with a shared cache. No clock, path or machine detail may enter a build.",
-     "tests": "Build every app twice on different machines, folders and users.",
-     "finish": "Every output matches byte for byte, and a clean checkout with a warm shared cache builds in under 5 seconds."
+     "tests": "Every part of this that the order can already run: Build every app twice on different machines, folders and users.",
+     "finish": "This order's part works and leaves nothing that would keep Q09 from the full bar, which is measured once, in Q09: Every output matches byte for byte, and a clean checkout with a warm shared cache builds in under 5 seconds."
     }
    ],
    "external": [
@@ -4955,15 +4971,15 @@
      "from": "draft I01",
      "title": "Use any C library, safely",
      "design": "Import headers directly, including macros, callbacks, unions and variable arguments. Propose ownership notes and check them in debug builds. A risky library can run in its own sandbox. Ship a C compiler so no other tool is needed. `slime bind` already imports simple headers and is the base.",
-     "tests": "SQLite, zlib, libpng, SDL, OpenSSL and the system headers of each platform.",
-     "finish": "All six work from their unmodified headers, and direct calls cost the same as from C."
+     "tests": "Every part of this that the order can already run: SQLite, zlib, libpng, SDL, OpenSSL and the system headers of each platform.",
+     "finish": "This order's part works and leaves nothing that would keep P07 from the full bar, which is measured once, in P07: All six work from their unmodified headers, and direct calls cost the same as from C."
     },
     {
      "from": "draft I02",
      "title": "Work with C++",
      "design": "Import classes, templates, exceptions and standard containers as views, and export Slime types back. Build both sides in one step.",
-     "tests": "Mix Slime into three large open C++ projects.",
-     "finish": "One file in each is replaced, all their tests pass, and strings and vectors cross without a copy."
+     "tests": "Every part of this that the order can already run: Mix Slime into three large open C++ projects.",
+     "finish": "This order's part works and leaves nothing that would keep P07 from the full bar, which is measured once, in P07: One file in each is replaced, all their tests pass, and strings and vectors cross without a copy."
     }
    ],
    "external": [],
@@ -5172,9 +5188,9 @@
     {
      "from": "draft G03",
      "title": "Use everything a modern GPU can do",
-     "design": "Expose each as a checked capability of the device with a portable fallback. Prove kernels free of races with the same rules as CPU tasks. Add indirect dispatch, async readback, timing queries and several queues.",
+     "design": "Add subgroups, storage atomics, half floats, storage textures and matrix units. Expose each as a checked capability of the device with a portable fallback. Prove kernels free of races with the same rules as CPU tasks. Add indirect dispatch, async readback, timing queries and several queues.",
      "tests": "Sort, prefix sum, hash map, matrix multiply and ray casting on each chip family.",
-     "finish": "Our prefix sum and sort reach 85% of the best published result for the same chip, and no racy kernel is accepted."
+     "finish": "Our prefix sum and sort reach 85% of the fastest native kernel that can be found or written for the same chip, measured on the same machine, and no racy kernel is accepted."
     },
     {
      "from": "draft G04",
@@ -5561,8 +5577,8 @@
      "from": "draft V06",
      "title": "Change one function, run it at once",
      "design": "A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.",
-     "tests": "Random edits, comparing the patched program with a fresh build.",
-     "finish": "An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
+     "tests": "Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.",
+     "finish": "This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
     },
     {
      "from": "draft T04",
@@ -5666,8 +5682,8 @@
      "from": "draft U02",
      "title": "First class desktop apps",
      "design": "Native windows on Windows, Mac and Linux (X11 and Wayland) behind the platform contract, with several windows, high density screens, drag and drop, and signed self updating installers.",
-     "tests": "The installer walk from Q04, driven by real input, for each feature.",
-     "finish": "The same app source passes on all three systems, installs under 5 MB and opens in under 150 ms."
+     "tests": "Real input through the running app for each feature on each system: typing, pasting, dragging, several windows and high density screens.",
+     "finish": "The same app source passes on all three systems. X03 builds the installer walk and proves the size and the start time."
     }
    ],
    "external": [
@@ -5744,8 +5760,8 @@
      "from": "draft R21",
      "title": "Make the docs tell one story",
      "design": "Generate versions, counts and tables from the code. Run every code block. List what is not finished.",
-     "tests": "`tools/check_docs_codeblocks.sh` plus a contradiction check on generated facts.",
-     "finish": "Every block runs or is marked as a refusal, and no generated fact is typed by hand."
+     "tests": "Every part of this that the order can already run: `tools/check_docs_codeblocks.sh` plus a contradiction check on generated facts.",
+     "finish": "This order's part works and leaves nothing that would keep Q05 from the full bar, which is measured once, in Q05: Every block runs or is marked as a refusal, and no generated fact is typed by hand."
     },
     {
      "from": "draft L13",
@@ -5758,8 +5774,8 @@
      "from": "draft S03",
      "title": "A language people can rely on",
      "design": "Write the full spec, with each rule numbered and tied to tests and to Core Slime. State what is stable: language, std, file formats and C interface. Pass the evidence a safety auditor needs.",
-     "tests": "An agent writes a second small front end from the spec alone.",
-     "finish": "The second front end passes at least 98% of the conformance table, and every gap became a fix to the spec."
+     "tests": "Every part of this that the order can already run: An agent writes a second small front end from the spec alone.",
+     "finish": "This order's part works and leaves nothing that would keep Y11 from the full bar, which is measured once, in Y11: The second front end passes at least 98% of the conformance table, and every gap became a fix to the spec."
     }
    ],
    "external": [],
@@ -5980,8 +5996,8 @@
      "from": "draft U06",
      "title": "Sound that never clicks",
      "design": "Real devices on every platform, plugins, MIDI, mixing and effects. `@realtime` refuses anything that can block or allocate, all the way down.",
-     "tests": "A synth and an effect in three hosts under full CPU load.",
-     "finish": "No missed buffer at 64 samples in a sustained run, and the checker refuses all 25 planted blocking calls."
+     "tests": "Every part of this that the order can already run: A synth and an effect in three hosts under full CPU load.",
+     "finish": "This order's part works and leaves nothing that would keep X07 from the full bar, which is measured once, in X07: No missed buffer at 64 samples in a sustained run, and the checker refuses all 25 planted blocking calls."
     }
    ],
    "external": [
@@ -6139,8 +6155,8 @@
      "from": "draft P07",
      "title": "Check a change against last week",
      "design": "Run a new version against thousands of saved runs in parallel and group the differences by cause. Each group is marked wanted or not. A deployment can require it. When the new code asks the world for something the recording doesn't have, say so instead of guessing.",
-     "tests": "Order service history with 40 planted changes, half harmless.",
-     "finish": "All 20 harmful changes found, all 20 harmless ones passed, and a day of requests checked in under a minute here."
+     "tests": "Every part of this that the order can already run: Order service history with 40 planted changes, half harmless.",
+     "finish": "This order's part works and leaves nothing that would keep P03 from the full bar, which is measured once, in P03: All 20 harmful changes found, all 20 harmless ones passed, and a day of requests checked in under a minute here."
     }
    ],
    "external": [],
@@ -6288,7 +6304,7 @@
      "from": "draft U02",
      "title": "First class desktop apps",
      "design": "Native windows on Windows, Mac and Linux (X11 and Wayland) behind the platform contract, with several windows, high density screens, drag and drop, and signed self updating installers.",
-     "tests": "The installer walk from Q04, driven by real input, for each feature.",
+     "tests": "Build the installer walk here and drive it by real input for each feature. Q04 runs it again on the final candidate.",
      "finish": "The same app source passes on all three systems, installs under 5 MB and opens in under 150 ms."
     }
    ],
@@ -6348,9 +6364,9 @@
     {
      "from": "draft I05",
      "title": "Move from Blood, C and Go too",
-     "design": "Add readers for Blood, C, Go and TypeScript that share the checking half of Z01. Blood's `needs` becomes `uses` and its `fails` becomes `Result`.",
-     "tests": "Our three matched Blood programs, then 20 open packages.",
-     "finish": "At least 85% of Blood functions translated without edits, and every translated test agrees."
+     "design": "Blood's `needs` becomes `uses` and its `fails` becomes `Result`. Write each mapping so that Z02 can build its translator from it.",
+     "tests": "The three matched Blood programs in the repo.",
+     "finish": "All three move with every test agreeing, and the share of functions that needed no edit is recorded. Z02 measures the full bar of 85%."
     }
    ],
    "external": [],
@@ -6405,8 +6421,8 @@
      "from": "draft T06",
      "title": "Format, lint and document in one style",
      "design": "`slime fmt` works today. Keep it free of options and prove it stable, add lints written in Slime, and docs whose examples run and whose pages show effects, growth and allocation for each function.",
-     "tests": "Format every file twice, format random programs and compare meaning.",
-     "finish": "Formatting is stable, never changes meaning and takes under 1 second for a million lines."
+     "tests": "Every part of this that the order can already run: Format every file twice, format random programs and compare meaning.",
+     "finish": "This order's part works and leaves nothing that would keep Y09 from the full bar, which is measured once, in Y09: Formatting is stable, never changes meaning and takes under 1 second for a million lines."
     }
    ],
    "external": [],
@@ -6501,11 +6517,16 @@
      "from": "draft U04",
      "title": "The best way to write for the web",
      "design": "Full page access, components, server rendering that wakes up in the browser, waiting tasks through the browser's own suspension, workers and WebGPU. Generate types for JavaScript in both directions.",
-     "tests": "Three sites in Chrome, Safari and Firefox, on slow phones and links.",
-     "finish": "A working interactive page under 10 KB compressed, and all three sites pass in all three browsers."
+     "tests": "An interactive page in Chrome, Safari and Firefox, on slow phones and links.",
+     "finish": "A working interactive page is under 10 KB compressed and passes in all three browsers. X06 proves the three full sites."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "a slow phone and an iPhone with Safari"
+    }
+   ],
    "source": "kit",
    "stage": 3
   },
@@ -6767,11 +6788,16 @@
      "from": "draft G09",
      "title": "A renderer worth building a game on",
      "design": "Meshes, materials, lights, shadows, many instances, text in 3D, post effects and ray queries where the chip has them. Shaders are Slime functions, so CPU code and shader share types, and one can test the other.",
-     "tests": "Golden pictures per chip with stated tolerance, and frame time on five scenes.",
-     "finish": "One million visible instances at 60 frames a second on a mid range GPU, and shader and CPU versions of each material agree."
+     "tests": "Every part of this that the order can already run: Golden pictures per chip with stated tolerance, and frame time on five scenes.",
+     "finish": "This order's part works and leaves nothing that would keep Y07 from the full bar, which is measured once, in Y07: One million visible instances at 60 frames a second on a mid range GPU, and shader and CPU versions of each material agree."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "a mid range graphics card, to run the scene and lose the device on purpose"
+    }
+   ],
    "source": "kit",
    "stage": 3
   },
@@ -7125,8 +7151,8 @@
      "from": "draft T05",
      "title": "Show where time and memory go",
      "design": "Time, allocation, cache, lock and GPU views from one command, on live runs or recordings. A replay can be profiled again and again with exact counts. Suggest a cause and check it by trying the change.",
-     "tests": "20 programs with planted slow spots.",
-     "finish": "The top suggestion names the planted cause in 19 of 20."
+     "tests": "Every part of this that the order can already run: 20 programs with planted slow spots.",
+     "finish": "This order's part works and leaves nothing that would keep G10 from the full bar, which is measured once, in G10: The top suggestion names the planted cause in 19 of 20."
     }
    ],
    "external": [],
@@ -7152,7 +7178,7 @@
    "writes": [
     "packages/kernel/"
    ],
-   "deliverable": "A Linux module interface first, then a small kernel of our own with paging, processes, a network stack and a real device driver with bounded DMA and recovery. Check lifetime and layout duties at every edge with C. This carries the roadmap's kernels and operating systems direction into v0.1.0.",
+   "deliverable": "A Linux module interface first, then a small kernel of our own with paging, processes, a network stack and real device drivers for storage and network with bounded DMA and recovery. Check lifetime and layout duties at every edge with C. This carries the roadmap's kernels and operating systems direction into v0.1.0.",
    "proof": "Boot in an emulator and on a real machine; run the module under the kernel's own checkers. Finished when: Our kernel boots and serves a web page, and the module passes a sustained stress run.",
    "brief": "work/K03.md",
    "review_gates": [
@@ -7445,7 +7471,12 @@
      "finish": "Four different machines stay in step for one million ticks, and rollback of 10 ticks fits in one frame."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "a mid range graphics card for the million instances, and a second host"
+    }
+   ],
    "source": "kit",
    "stage": 4
   },
@@ -7604,7 +7635,7 @@
     {
      "from": "draft T03",
      "title": "An editor experience people love",
-     "design": "Completion, references and quick fixes exist. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.",
+     "design": "Completion, references and quick fixes exist. Make completion know types and effects. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.",
      "tests": "Scripted sessions on large projects and random edits with broken code.",
      "finish": "Every answer in under 50 ms at one million lines, and a rename never changes meaning in 10,000 tries."
     },
@@ -7663,7 +7694,16 @@
      "finish": "All seven pass, a million row list scrolls at 120 frames a second, and typing shows within one frame."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "one iPhone and one Android phone"
+    },
+    {
+     "kind": "hardware",
+     "what": "screen readers on each system"
+    }
+   ],
    "source": "kit",
    "stage": 4
   },
@@ -7758,7 +7798,12 @@
      "finish": "Stated error bounds hold on every backend, and dense multiply reaches 80% of the chip's peak here."
     }
    ],
-   "external": [],
+   "external": [
+    {
+     "kind": "hardware",
+     "what": "a real GPU with its tuned vendor library"
+    }
+   ],
    "source": "kit",
    "stage": 4
   },
@@ -8456,10 +8501,21 @@
     "A22",
     "A23",
     "A25",
-    "A26"
+    "A26",
+    "A27",
+    "A29",
+    "A44"
    ],
    "inherited": [],
-   "raise": [],
+   "raise": [
+    {
+     "from": "draft V06",
+     "title": "Change one function, run it at once",
+     "design": "A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.",
+     "tests": "Random edits, comparing the patched program with a fresh build.",
+     "finish": "An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
+    }
+   ],
    "external": [],
    "source": "kit",
    "stage": 4
@@ -8730,7 +8786,7 @@
     "bench/v010/moonshot/"
    ],
    "deliverable": "The scorecard has a Required column and a Moonshot column. Required must pass. This order works the Moonshot column inside v0.1.0 instead of leaving it for later: measure every row, open one focused improvement for each row that is not there yet, and repeat until each row is met or the evidence shows what blocks it.",
-   "proof": "For every row: the measured value, the exact commit and host, and each attempt made. A row that is not met is reported as not met with its best result. It is never moved, relabelled or quietly dropped. Finished when: every Moonshot row is met, or has at least three recorded attempts by different agents, an explained limit and a decision by the project owner.",
+   "proof": "For every row: the measured value, the exact commit and host, and each attempt made. A row that is not met is reported as not met with its best result. It is never moved, relabelled or quietly dropped. Finished when: every Moonshot row is met, or has at least three recorded attempts by different agents, each with its own prediction, its own code change and its own measurements, an explained limit and a decision by the project owner.",
    "brief": "work/Z06.md",
    "review_gates": [
     "A01",
@@ -8873,7 +8929,26 @@
     "A23",
     "A24",
     "A25",
-    "A26"
+    "A26",
+    "A27",
+    "A28",
+    "A29",
+    "A30",
+    "A31",
+    "A32",
+    "A33",
+    "A34",
+    "A35",
+    "A36",
+    "A37",
+    "A38",
+    "A39",
+    "A40",
+    "A41",
+    "A42",
+    "A43",
+    "A44",
+    "A45"
    ],
    "inherited": [],
    "raise": [
@@ -9204,13 +9279,14 @@
   {
    "id": "A27",
    "metric": "Edit to answer",
-   "required": "A changed function body is answered in under 10 ms at 95,000 lines and under 50 ms at 4 million. Zero differences from a clean check over one million edits.",
+   "required": "A changed function body is answered in under 10 ms at 95,000 lines and under 50 ms at 4 million. Zero differences from a clean check over one million edits. Each time runs from the file save to the printed message, measured outside the tool, at the 99th percentile.",
    "moonshot": "Under 10 ms at one million lines.",
    "lanes": [
     "E",
     "L",
     "B",
-    "V"
+    "V",
+    "Q"
    ]
   },
   {
@@ -9220,7 +9296,8 @@
    "moonshot": "1 s.",
    "lanes": [
     "B",
-    "V"
+    "V",
+    "Q"
    ]
   },
   {
@@ -9230,7 +9307,8 @@
    "moonshot": "Under 50 ms at one million lines.",
    "lanes": [
     "E",
-    "B"
+    "B",
+    "Q"
    ]
   },
   {
@@ -9240,16 +9318,18 @@
    "moonshot": "At least 99%.",
    "lanes": [
     "E",
-    "T"
+    "T",
+    "Q"
    ]
   },
   {
    "id": "A31",
    "metric": "Tasks at rest",
    "required": "One million waiting tasks in under 1 GB and a switch in under 100 ns.",
-   "moonshot": "Ten million on a machine with room for them.",
+   "moonshot": "Ten million, at 512 bytes or less for each.",
    "lanes": [
-    "S"
+    "S",
+    "Q"
    ]
   },
   {
@@ -9269,7 +9349,7 @@
   {
    "id": "A33",
    "metric": "Kernels against Rust",
-   "required": "On 60 kernels with overflow checks on in both languages, none more than 2% behind and at least 20 ahead by 10% or more. The gap to Rust with its default settings is printed beside it.",
+   "required": "On 60 kernels with overflow checks on in both languages, none more than 2% behind and at least 20 ahead by 10% or more. None is more than 5% behind Rust with its default settings, which leave those checks off.",
    "moonshot": "1.25 times ahead on the geometric mean.",
    "lanes": [
     "Q",
@@ -9311,7 +9391,8 @@
    "lanes": [
     "E",
     "T",
-    "W"
+    "W",
+    "Q"
    ]
   },
   {
@@ -9322,7 +9403,8 @@
    "lanes": [
     "E",
     "W",
-    "G"
+    "G",
+    "Q"
    ]
   },
   {
@@ -9332,7 +9414,8 @@
    "moonshot": "At or below 12 KiB native and 150 B on the web.",
    "lanes": [
     "B",
-    "D"
+    "D",
+    "Q"
    ]
   },
   {
@@ -9347,7 +9430,7 @@
   {
    "id": "A40",
    "metric": "No hidden slow paths",
-   "required": "Every collection operation grows as documented in its own test. Sorting five million numbers takes at most 1.2 times as long as Rust.",
+   "required": "Every collection operation grows as documented in its own test. Sorting five million numbers takes at most 1.2 times as long as Rust, stable against stable and unstable against unstable.",
    "moonshot": "Faster than Rust.",
    "lanes": [
     "D",
@@ -9363,7 +9446,8 @@
    "moonshot": "The Rust compiler is retired.",
    "lanes": [
     "P",
-    "Z"
+    "Z",
+    "Q"
    ]
   },
   {
@@ -9375,7 +9459,8 @@
     "E",
     "P",
     "Z",
-    "Y"
+    "Y",
+    "Q"
    ]
   },
   {
@@ -9386,6 +9471,25 @@
    "lanes": [
     "H",
     "T",
+    "Q"
+   ]
+  },
+  {
+   "id": "A44",
+   "metric": "Cause from the recording",
+   "required": "50 planted production faults, each found by an agent that has only the recording and the docs. The tools name the write or message that caused it in under 60 s for each.",
+   "moonshot": "Under 10 s for each.",
+   "lanes": [
+    "Q"
+   ]
+  },
+  {
+   "id": "A45",
+   "metric": "Reviewers catch faults",
+   "required": "At least 95% of 200 changes with a planted fault are returned in review. None ever reaches a shared branch.",
+   "moonshot": "All of them.",
+   "lanes": [
+    "H",
     "Q"
    ]
   }
@@ -10426,14 +10530,14 @@
     "places": [
      "R14",
      "R15",
-     "R17"
+     "R17",
+     "R19"
     ]
    },
    {
     "item": "draft R16 Finish the standard library and pass all 40 everyday programs",
     "places": [
-     "L09",
-     "R02"
+     "L09"
     ]
    },
    {
@@ -10788,7 +10892,8 @@
     "item": "draft V06 Change one function, run it at once",
     "places": [
      "B04",
-     "T07"
+     "T07",
+     "Q08"
     ]
    },
    {
@@ -12034,10 +12139,10 @@
     ]
    },
    {
-    "item": "A loop that breaks with an owned value is wrongly refused",
+    "item": "A loop that hands out text borrowed from a parameter is wrongly refused",
     "places": [
-     "L02",
-     "D07"
+     "R04",
+     "L02"
     ]
    },
    {

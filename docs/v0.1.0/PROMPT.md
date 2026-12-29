@@ -9,6 +9,7 @@ Build Slime v0.1.0 until everything agents can do is finished and ready for my r
 
 Repo: https://github.com/robzilla1738/slime
 Branch: v0.1.0/integration if it exists, otherwise claude/project-thread-e4uoym
+If neither branch exists or the clone is empty, stop and tell me.
 Read AGENTS.md and docs/v0.1.0/START-HERE.md first and follow them.
 
 You coordinate. Run as many agents at once as you can. Each gets its own clone, a fixed name and one order at a time from docs/v0.1.0/swarm.py. A different agent reviews each order by rerunning its proof and trying to break it. Merge what passes, hand out the next order, and go through every stage without waiting for me. After an interruption, run swarm.py status and carry on.

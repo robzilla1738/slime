@@ -157,8 +157,8 @@
 | draft R12 Print the same decimal everywhere | [R11](work/R11.md) |
 | draft R13 Protect notes and pasted text | [R12](work/R12.md) |
 | draft R14 Stop the editor crash when code moves | [R13](work/R13.md) |
-| draft R15 Fix every remaining failing test | [R14](work/R14.md) [R15](work/R15.md) [R17](work/R17.md) |
-| draft R16 Finish the standard library and pass all 40 everyday programs | [L09](work/L09.md) [R02](work/R02.md) |
+| draft R15 Fix every remaining failing test | [R14](work/R14.md) [R15](work/R15.md) [R17](work/R17.md) [R19](work/R19.md) |
+| draft R16 Finish the standard library and pass all 40 everyday programs | [L09](work/L09.md) |
 | draft R17 Record at 90% of full speed | [T02](work/T02.md) |
 | draft R18 Meet the speed and size guards | [R18](work/R18.md) |
 | draft R19 Bring the offline kit under its size limit | [R15](work/R15.md) |
@@ -216,7 +216,7 @@
 | draft V03 Beat C where the compiler knows more | [V02](work/V02.md) |
 | draft V04 SIMD without the pain | [V03](work/V03.md) |
 | draft V05 Smallest programs of any safe language | [B05](work/B05.md) [B01](work/B01.md) |
-| draft V06 Change one function, run it at once | [B04](work/B04.md) [T07](work/T07.md) |
+| draft V06 Change one function, run it at once | [B04](work/B04.md) [T07](work/T07.md) [Q08](work/Q08.md) |
 | draft V07 Tune releases with real runs | [V04](work/V04.md) |
 | draft V08 Run on every machine that matters | [P08](work/P08.md) |
 | draft G01 Write normal Slime for the GPU | [G01](work/G01.md) |
@@ -428,7 +428,7 @@
 | sort_unstable is about seven times slower than Rust on five million numbers | [D01](work/D01.md) A40 |
 | The live checker rechecks 95,000 lines after a one line edit | [V05](work/V05.md) [E04](work/E04.md) A27 |
 | Trait defaults are missing from the bound check | [L04](work/L04.md) |
-| A loop that breaks with an owned value is wrongly refused | [L02](work/L02.md) [D07](work/D07.md) |
+| A loop that hands out text borrowed from a parameter is wrongly refused | [R04](work/R04.md) [L02](work/L02.md) |
 | NaN keeps a different sign on some backends | [R11](work/R11.md) [L07](work/L07.md) [V01](work/V01.md) |
 | match, wrapping_mul and list loops are refused in GPU functions | [G01](work/G01.md) [G06](work/G06.md) |
 | The planets kernel runs behind Rust | [V02](work/V02.md) [V03](work/V03.md) A33 |

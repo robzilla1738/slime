@@ -73,20 +73,70 @@ def main():
         assert sum(f"claim {name} by" in t for t in out) == 1
         print(f"{count} agents for one order: one winner")
 
-        # Refusals.
+        # Refusals, with real commits.
         _, state = ledger.load()
-        agent = state["active"][name]["agent"]
+        record = state["active"][name]
+        agent, base = record["agent"], swarm.base_branch(jobs, name, set())
+        proof = f"{swarm.EVIDENCE}/{name}/README.md"
+        inside = sorted(swarm.paths(jobs[name], record))[0]
+
+        def write(work, base, files):
+            """Add files to a work branch, push it and return the commit."""
+            g = lambda *a, ok=True: sh("git", "-C", repo, *a, ok=ok)
+            g("fetch", "-q", "origin")
+            if g("switch", "-q", work, ok=False).returncode:
+                g("switch", "-q", "-c", work, f"origin/{base}")
+            for path in files:
+                target = repo / path
+                if target.is_dir() or not target.suffix:
+                    target = target / "made_by_test.txt"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text((target.read_text() if target.exists() else "") + "line\n")
+                g("add", target)
+            g("commit", "-q", "-m", "work")
+            g("push", "-q", "origin", work)
+            return g("rev-parse", "HEAD").stdout.strip()
+
+        def merge(work, base):
+            g = lambda *a: sh("git", "-C", repo, *a)
+            g("fetch", "-q", "origin")
+            g("switch", "-q", "--detach", f"origin/{base}")
+            g("merge", "-q", "--no-ff", "-m", "merge", work)
+            g("push", "-q", "origin", f"HEAD:refs/heads/{base}")
+            return g("rev-parse", "HEAD").stdout.strip()
+
+        def submit(commit, evidence=proof, ok=True):
+            return tool(repo, "submit", name, "--agent", agent, "--commit", commit, "--evidence", evidence, ok=ok)
+
+        def accept(*more, commit, by="judge", ok=True):
+            return tool(repo, "accept", name, "--reviewer", by, "--commit", commit, "--evidence", proof, *more, ok=ok)
+
+        work = record["branch"]
         tool(repo, "release", name, "--agent", "stranger", ok=False)
         tool(repo, "claim", "Q10", "--agent", "early", ok=False)
-        tool(repo, "submit", name, "--agent", agent, "--commit", head, "--evidence", "proof.md")
-        tool(repo, "accept", name, "--reviewer", agent.upper(), "--commit", head, "--evidence", "proof.md", ok=False)
-        tool(repo, "accept", name, "--reviewer", "judge", "--commit", "0" * 40, "--evidence", "proof.md", ok=False)
+        submit(head, ok=False)                                   # nothing was pushed
+        first = write(work, base, [inside])
+        assert "is not in" in submit(first, ok=False)            # no evidence file
+        assert "belongs in" in submit(first, "https://example.com", ok=False)
+        second = write(work, base, [proof, "somewhere/else.txt"])
+        assert "doesn't hold somewhere/else.txt" in submit(second, ok=False)
+        tool(repo, "renew", name, "--agent", agent, "--writes", "somewhere/else.txt")
+        submit(second)
+        accept(commit=second, by=agent.upper(), ok=False)        # reviews own work
+        accept(commit=second, ok=False)                          # not merged
+        accept(commit=head, ok=False)                            # merged, but not this work
         tool(repo, "return", name, "--reviewer", "judge", "--reason", "one case missing")
-        tool(repo, "submit", name, "--agent", agent, "--commit", head, "--evidence", "proof.md")
-        tool(repo, "accept", name, "--reviewer", "judge", "--commit", head, "--evidence", "proof.md", "--missed", "x", ok=False)
-        tool(repo, "accept", name, "--reviewer", "judge", "--commit", head, "--evidence", "proof.md")
+        third = write(work, base, [inside, "crates/x/tests/new_case.rs"])
+        submit(second, ok=False)                                 # not the newest pushed commit
+        submit(third)
+        landed = merge(work, base)
+        accept("--missed", "x", commit=landed, ok=False)         # needs a second reviewer
+        accept("--missed", "x", "--second", "judge", commit=landed, ok=False)
+        accept("--missed", "10 ms wanted, 14 ms reached", "--second", "birch", commit=landed)
+        tool(repo, "close", name, "--reviewer", "judge", "--evidence", proof, ok=False)
+        tool(repo, "close", name, "--reviewer", "judge", "--evidence", proof, "--decision", "test")
         tool(repo, "reopen", name, "--reason", "test")
-        print("wrong owner, early start, self review, unmerged work and lone misses are refused")
+        print("unpushed, undocumented, unclaimed, unmerged, own and lone reviews and owner decisions are all held back")
 
         # The whole plan can be walked to its end, and open checks hold the decision.
         def fresh(edit):
@@ -112,9 +162,12 @@ def main():
             waves += 1
         fresh(lambda s: s.update(json.loads(json.dumps(state))))
         tool(repo, "claim", final, "--agent", "z")
-        tool(repo, "submit", final, "--agent", "z", "--commit", head, "--evidence", "e")
-        tool(repo, "accept", final, "--reviewer", "y", "--commit", head, "--evidence", "e", ok=False)
-        tool(repo, "hold", final, "--reviewer", "y", "--commit", head, "--evidence", "e", "--open", "owner list")
+        proof, work = f"{swarm.EVIDENCE}/{final}/README.md", swarm.work_branch(jobs[final])
+        last = write(work, swarm.INTEGRATION, [proof])
+        tool(repo, "submit", final, "--agent", "z", "--commit", last, "--evidence", proof)
+        done = merge(work, swarm.INTEGRATION)
+        tool(repo, "accept", final, "--reviewer", "y", "--commit", done, "--evidence", proof, ok=False)
+        tool(repo, "hold", final, "--reviewer", "y", "--commit", done, "--evidence", proof, "--open", "owner list")
         assert "AGENTS FINISHED" in tool(repo, "status")
         print(f"all {len(jobs)} orders can be finished in {waves + 1} waves, and open checks hold the decision")
     print("PASS")

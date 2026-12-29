@@ -71,12 +71,15 @@ jobs:
       - name: Strict workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check wasm32-unknown-unknown crates
+        if: ${{ !cancelled() }}
         run: |
           cargo check -p slime-lower --target wasm32-unknown-unknown
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Run full CI suite
+        if: ${{ !cancelled() }}
         run: bash tools/ci.sh
       - name: Run Dispatch online and from a local file in sandboxed Chrome
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/dispatch-browser.XXXXXX")"
@@ -92,6 +95,7 @@ jobs:
           target/release/slime build tools/slimefall/resources/typed.slime --lib --target web --release --emit-shaders --emit-glsl-es --out "$work/webgl2"
           NODE_PATH="$work/node_modules" SLIME_TEST_CHROME="$chrome" node tools/slimefall/resources/webgl2.cjs "$work/webgl2"
       - name: Build the Linux showcase and enforce client budgets
+        if: ${{ !cancelled() }}
         env:
           SLIME_DIST_OUT: ${{ env.SLIME_SOURCE_CAMPAIGN == 'full' && 'dist/toolchain' || '' }}
           SLIME_PERF_OVERRIDE: ${{ github.event.pull_request.body }}
@@ -196,6 +200,7 @@ jobs:
           node bench/v06/selection/report.mjs "$out"/{0,100,200,300}.jsonl > "$out/report.json"
           cat "$out/report.json"
       - name: Verify deterministic order_policy.wasm build (Linux)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -215,6 +220,7 @@ jobs:
           python3 -B bench/v008/verify/cold_wasm.py build target/release/slime target/wasm-determinism/cold
           cmp target/wasm-determinism/order_policy.wasm target/wasm-determinism/cold/order_policy.wasm
       - name: Check the native Dispatch viewer
+        if: ${{ !cancelled() }}
         run: xvfb-run -a dbus-run-session -- sh apps/dispatch/desktop/linux/build.sh --test
       - name: Preserve short-load evidence even on failure
         if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
@@ -231,6 +237,7 @@ jobs:
             target/qualification-full.*/launch-failures/**
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: wasm-linux
           path: target/wasm-determinism/
@@ -282,6 +289,7 @@ jobs:
       - name: Strict workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build and check the candidate used by integration tests
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked --release -p slime-cli
           echo "SLIME_BIN=$PWD/target/release/slime" >> "$GITHUB_ENV"
@@ -308,8 +316,10 @@ jobs:
           SLIME_BIN="$PWD/target/release/slime" node apps/fluid/build.mjs
           SLIME_BIN="$PWD/target/release/slime" node apps/orbit/build.mjs
       - name: Compare wrapping arithmetic against Python integers
+        if: ${{ !cancelled() }}
         run: python3 bench/v06/conformance/wrapping-fold.py target/release/slime
       - name: Build all seven applications and enforce client size budgets
+        if: ${{ !cancelled() }}
         env:
           SLIME_DIST_OUT: ${{ env.SLIME_SOURCE_CAMPAIGN == 'full' && 'dist/toolchain' || '' }}
         run: |
@@ -381,18 +391,22 @@ jobs:
           target/release/slime test apps/relay/relay.slime
           target/release/slime test apps/slime_editor/highlight.slime
       - name: Workspace tests including native AppKit and web parity
+        if: ${{ !cancelled() }}
         env:
           SLIME_ENFORCE_TIMING: "0"
         run: cargo test --workspace --no-fail-fast
       - name: Check and test slime-wasm and wasm32 lowering
+        if: ${{ !cancelled() }}
         run: |
           cargo check -p slime-lower --target wasm32-unknown-unknown
           cargo clippy --manifest-path crates/slime-wasm/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path crates/slime-wasm/Cargo.toml
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Verify docs code blocks
+        if: ${{ !cancelled() }}
         run: bash tools/check_docs_codeblocks.sh
       - name: Run release perf gate
+        if: ${{ !cancelled() }}
         run: bash tools/perf_gate.sh
       - name: Qualify watched execution across 10,000 edits
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
@@ -433,6 +447,7 @@ jobs:
           node bench/v06/selection/report.mjs "$out"/{0,100,200,300}.jsonl > "$out/report.json"
           cat "$out/report.json"
       - name: Verify deterministic order_policy.wasm build (macOS)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -455,6 +470,7 @@ jobs:
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
         run: cp target/showcase/Slime-offline-demos.zip dist/
       - name: Check the native Dispatch viewer
+        if: ${{ !cancelled() }}
         run: sh apps/dispatch/desktop/build.sh --test
       - name: Preserve short-load evidence even on failure
         if: always() && env.SLIME_SOURCE_CAMPAIGN == 'full'
@@ -471,6 +487,7 @@ jobs:
             target/qualification-full.*/launch-failures/**
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: wasm-macos
           path: target/wasm-determinism/
@@ -780,7 +797,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
             gcc-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list

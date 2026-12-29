@@ -32,7 +32,9 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+          if ! git ls-remote --exit-code origin refs/heads/v0.1.0/integration >/dev/null; then
+            echo "Work hasn't started, so the plan isn't frozen yet. It freezes when swarm.py init creates v0.1.0/integration."
+          elif [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             python3 -B docs/v0.1.0/swarm.py verify --against "$BASE"
           else
             echo "New branch. Nothing to compare."

@@ -38,27 +38,27 @@ This is the project owner's first rule. It has no exceptions.
 
 ## One order, start to finish
 
-1. **Claim.** `python3 docs/v0.1.0/swarm.py claim next --agent YOUR-NAME`. Keep one fixed name. If you will change files outside the listed ones, name them all with `--writes`. The tool refuses work that would overlap.
+1. **Claim.** `python3 docs/v0.1.0/swarm.py claim next --agent YOUR-NAME`. Keep one fixed name. If you will change files outside the listed ones, name them all with `--writes`. The tool refuses work that would overlap. Found out later that you need another file? `swarm.py renew ID --agent YOUR-NAME --writes PATH` adds it when nobody else holds it.
 2. **Read** the brief in `docs/v0.1.0/work/ID.md`, the scorecard rows it names and the code it points to.
 3. **Prove the problem first.** Commit a failing test or an independent expected answer, and a control that passes.
-4. **Build it** on the work branch. Fix the cause. Stay inside the files you claimed.
+4. **Build it** on the work branch. Fix the cause. Stay inside the files you claimed. `submit` checks this. New test files are fine anywhere, and so are a few lines in shared lists such as `Cargo.toml`, `Cargo.lock`, `lib.rs` and `mod.rs`.
 5. **Check it.** Run the commands below that touch your change, then the whole gate. Renew the claim during long work.
 6. **Write the evidence** in `docs/v0.1.0/evidence/orders/ID/README.md`: commit, machine, tool versions, exact commands, results before and after, cost in time and size, and what is still not true. Keep big logs out of Git and record their hash.
 7. **Open a pull request** to the base branch the tool printed, using the template. Never to `main`.
-8. **Submit.** `swarm.py submit ID --agent YOUR-NAME --commit HEAD --evidence docs/v0.1.0/evidence/orders/ID/README.md`. Then take the next order.
+8. **Submit.** Push first. `swarm.py submit ID --agent YOUR-NAME --commit HEAD --evidence docs/v0.1.0/evidence/orders/ID/README.md`. It refuses work without a new pushed commit and an evidence file in it. Then take the next order.
 
 ## Review
 
 - The reviewer didn't write any of it and says so with a different name.
-- Rerun the proof from a clean clone. Read the change for lost behavior, hidden copies, silent fallback and weakened checks. Try to break it with at least one case the author didn't have.
-- Return it with a reason, or merge it into the base branch with a normal merge and then `accept` it with the merged commit.
+- Rerun the proof from a clean clone. Read the change for lost behavior, hidden copies, silent fallback and weakened checks. Try to break it with at least one case the author didn't have, written before you read their tests. Keep that case to yourself until you decide, then add it to the suite.
+- Return it with a reason, or merge it into the base branch with a normal merge, never a squash, and then `accept` it with the merged commit.
 - One change merges at a time. Update it from its base, wait for the checks on the merged result, then land it. Order H01 replaces this by hand queue with a real one.
 - When a repair lands on integration, merge integration into next. When R19 is accepted, merge next into integration, run the whole gate and continue there.
 - When something accepted turns out to be wrong, use `reopen`. It takes back everything that was built on it too.
 
 ## Build and test
 
-You need Rust stable (1.98 or newer), LLVM, Clang and LLD 23, Node 24, Python 3.11 or newer and the platform C compiler. Put LLVM first on `PATH`. The SDL and accessibility libraries are needed for desktop work only.
+You need Rust stable (1.98 or newer, although `Cargo.toml` still names 1.80), LLVM, Clang and LLD 23, Node 24, Python 3.11 or newer and the platform C compiler. Put LLVM first on `PATH`. The SDL and accessibility libraries are needed for desktop work only.
 
 ```sh
 tools/check_env.sh --verify

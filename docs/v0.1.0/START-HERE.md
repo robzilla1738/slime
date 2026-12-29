@@ -2,7 +2,10 @@
 
 **One plan, one line of work.** v0.1.0 starts from [cdc18ee3](https://github.com/robzilla1738/slime/commit/cdc18ee3c36aed33e01f7665327025b71faa9d04), the head of `v0.0.10/integration`. Everything planned as 0.0.10 is stage 1 here, and there is no separate 0.0.10 release. No release, tag, distribution or outside message is authorized by this plan.
 
-[Prompt for the swarm](PROMPT.md) · [Roadmap](ROADMAP.md) · [Product brief](VISION.md) · [All 177 orders](INDEX.md) · [Scorecard](SCORECARD.md) · [Coverage check](COVERAGE.md) · [What changed](CHANGES.md) · [Owner list](OWNER-LIST.md) · [Known failures](evidence/0.0.10/README.md) · [plan.json](plan.json)
+- **The plan:** [roadmap](ROADMAP.md), [all 177 orders](INDEX.md) and [scorecard](SCORECARD.md)
+- **Why it looks this way:** [product brief](VISION.md), [coverage check](COVERAGE.md) and [what changed in the merge](CHANGES.md)
+- **For the project owner:** [prompt for the swarm](PROMPT.md) and [what needs people, hardware or money](OWNER-LIST.md)
+- **What is broken today:** [the audit](evidence/0.0.10/README.md)
 
 Read [AGENTS.md](../../AGENTS.md) before anything else. It holds the rules on nerfs, branches, tests and review.
 
@@ -32,7 +35,9 @@ python3 docs/v0.1.0/swarm.py batch     # orders that can run side by side now
 - **Freeze and judge.** [R01](work/R01.md) records the baseline and checks. [R02](work/R02.md) owns the failure corpus. [Q01](work/Q01.md) registers comparisons and [F01](work/F01.md) the product's expected answers. Give these to agents that won't build.
 - **Protect data.** [R03](work/R03.md) follows views through writes and moves. [R04](work/R04.md) fixes valid reborrows. [R05](work/R05.md) keeps temporary text alive. [R07](work/R07.md) handles rejected database rows. [R12](work/R12.md) protects documents.
 - **Restore programs and progress.** [R06](work/R06.md), [R08](work/R08.md) and [R09](work/R09.md) repair HTTP and the native and JIT stalls.
-- **Beside them,** the groundwork H01 to H07 and the nine experiments E01 to E09 run on `v0.1.0/next`.
+- **Repair the rest.** [R11](work/R11.md) numbers and printing, [R13](work/R13.md) the editor, [R14](work/R14.md) and [R15](work/R15.md) named failures and packages, [R16](work/R16.md) network delays, [R17](work/R17.md) silent syntax errors and [D01](work/D01.md) slow sorting. [R10](work/R10.md) and [R18](work/R18.md) follow.
+- **Freeze the exam.** [H05](work/H05.md) must be frozen before R19 can pass.
+- **Beside them,** the groundwork H01 to H04, H06 and H07 and the nine experiments E01 to E09 run on `v0.1.0/next`.
 - **Then [R19](work/R19.md)** qualifies the repaired base. Feature work starts from there.
 
 ## One order
@@ -45,7 +50,7 @@ git fetch origin && git switch -c v0.1.0/work/R05-keep-temporary-text-alive orig
 python3 docs/v0.1.0/swarm.py submit R05 --agent maple --commit HEAD --evidence docs/v0.1.0/evidence/orders/R05/README.md
 ```
 
-`claim` prints the exact branch name and where to start from. A claim lasts 12 hours. `renew` extends it, and an expired one can be taken over.
+`claim` prints the exact branch name and where to start from. `submit` checks that the commit is pushed, that the evidence file is in it and that every changed file belongs to the claim. A claim lasts 12 hours. `renew` extends it, and an expired one can be taken over.
 
 **If the brief is too big for one agent,** split it by backend, system or fixture inside the claimed files. The order stays open until every part has evidence.
 
@@ -68,6 +73,17 @@ python3 docs/v0.1.0/swarm.py return R05 --reviewer cedar --reason "native split(
 | A proof is wrong or missing | `return` with the reason |
 | Something accepted broke | `reopen --reason`. Orders built on it reopen too |
 | The missing check was done later | `close --reviewer --evidence` |
+| The project owner decided on a missed target | `close --reviewer --evidence --decision "their own words, and where they wrote them"` |
+
+## When status says STUCK
+
+Nothing runs, nothing waits for review and nothing can start, yet the plan isn't finished.
+
+1. Run `verify`. If it fails, the last change to the plan broke it. Undo that change in its own pull request.
+2. Run `ready`. An empty list means that some order is missing an acceptance. Open `show ID` for the orders after the last accepted ones and look for a prerequisite that isn't in the ledger.
+3. If work was merged but never accepted, claim that order again, add its evidence in a new commit, submit it and have it reviewed.
+4. If an order can't be done as written, use `accept --missed` with the evidence. Never edit the plan to get past it.
+5. If none of this helps, tell the project owner which order blocks and why. Leave everything else as it is.
 
 ## Baseline commands for R01 and R02
 
@@ -91,5 +107,5 @@ The reduced audit is a smoke test with a synthetic clipboard and doesn't prove f
 [Q10](work/Q10.md) decides on one commit.
 
 1. If every order is accepted, the reviewer uses `accept Q10`. `status` prints `FINISHED`.
-2. If checks for people, hardware or money are still open, or a target was missed, the reviewer uses `hold Q10 --open "see OWNER-LIST.md"`. `status` prints `AGENTS FINISHED`. That is the normal end for agents alone.
+2. If checks for people, hardware or money are still open, or a target was missed, the reviewer uses `hold Q10 --open "see OWNER-LIST.md"`. `status` prints `AGENTS FINISHED`. That is the normal end for agents alone. It passes nothing. Once the project owner's list is empty, `reopen Q10` and decide again.
 3. Open **one draft pull request** from `v0.1.0/integration` to `main`. Put in it what was built, each scorecard row with its evidence, every missed target, the open checks from `swarm.py status`, known risks and how to try it. Don't merge it.

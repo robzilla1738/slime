@@ -59,29 +59,31 @@ The inherited references include the [performance protocol](https://github.com/r
 | A25 | Reason to switch | Against each peer separately, win ≥20% on a registered runtime or resource outcome and ≥20% on a verified developer workflow on two different complete products. Intervals exclude parity. Hold protected results and the seven-family floor. Each migration is reversible and survives an upgrade. | Win runtime, resource cost and time to verified changes across all three common products, with lower or equal recurring maintenance work over two upgrades. |
 | A26 | Maintenance and trust | One independent team diagnoses an incident, upgrades a dependency, migrates a public API and rolls back on every reference application using published tooling. All exposed unsafe boundaries, capability changes and unsupported targets are visible in the review. | Retain the entire adoption suite under a new compiler and target without application-specific patches. External users resolve a documented issue from a portable case alone. |
 
-### Beyond the kit
+### Rows added in the merge
 
-These rows come from the draft roadmap and are required like the others. Where one overlaps an earlier row, the stricter limit wins.
+These rows are required like the others. Where one overlaps an earlier row, the stricter limit wins. A30 is stricter than A09 on recording, and A31 is stricter than A06 on waiting tasks.
 
 | ID | Measure | Required | Moonshot |
 | --- | --- | --- | --- |
-| A27 | Edit to answer | A changed function body is answered in under 10 ms at 95,000 lines and under 50 ms at 4 million. Zero differences from a clean check over one million edits. | Under 10 ms at one million lines. |
+| A27 | Edit to answer | A changed function body is answered in under 10 ms at 95,000 lines and under 50 ms at 4 million. Zero differences from a clean check over one million edits. Each time runs from the file save to the printed message, measured outside the tool, at the 99th percentile. | Under 10 ms at one million lines. |
 | A28 | Cold check | One million lines checked from nothing in 2 s on 4 cores. | 1 s. |
 | A29 | Edit to running | A changed function runs in the live program in under 50 ms at 95,000 lines. Zero differences from a clean build over 100,000 edits. | Under 50 ms at one million lines. |
 | A30 | Always on recording | At least 98% of full speed with recording always on, for programs that use recordable effects. Under 50 MB holds the last ten minutes and is readable after a forced kill. | At least 99%. |
-| A31 | Tasks at rest | One million waiting tasks in under 1 GB and a switch in under 100 ns. | Ten million on a machine with room for them. |
+| A31 | Tasks at rest | One million waiting tasks in under 1 GB and a switch in under 100 ns. | Ten million, at 512 bytes or less for each. |
 | A32 | Same answer everywhere | In exact mode VM, JIT, native, Wasm and graphics chips from six makers give the same bits, at under 1.3 times the cost of the fast mode on 30 kernels. | Under 1.1 times. |
-| A33 | Kernels against Rust | On 60 kernels with overflow checks on in both languages, none more than 2% behind and at least 20 ahead by 10% or more. The gap to Rust with its default settings is printed beside it. | 1.25 times ahead on the geometric mean. |
+| A33 | Kernels against Rust | On 60 kernels with overflow checks on in both languages, none more than 2% behind and at least 20 ahead by 10% or more. None is more than 5% behind Rust with its default settings, which leave those checks off. | 1.25 times ahead on the geometric mean. |
 | A34 | Ownership proof | Zero unproved steps for the rules that ship. A checker produced from the proof agrees with the real one on ten million programs. Ten million planted errors, none accepted. | The proved checker is the one that ships. |
 | A35 | Slime's own exam | 200 of 200 by the reference answers and at least 95% solved by fresh agents who have only the docs. | 200 of 200 by fresh agents. |
 | A36 | Multicore replay | 10,000 of 10,000 multicore runs repeat exactly while recording keeps 98% of full speed. | 100,000 runs on 64 cores. |
 | A37 | Ten thousand futures | 1,000 of 1,000 forked worlds match the same world run alone. 10,000 copies on a mid range graphics card run at least 100 times faster than one after another on the CPU. | 100,000 copies. |
 | A38 | Smallest programs | Hello at or below 14,504 B native on Linux and 181 B on the web, the sizes measured at the start. | At or below 12 KiB native and 150 B on the web. |
 | A39 | Package depth | 300 packages with consumer tests. At least 200 of them ask for no access to the machine at all. | 1,000 packages. |
-| A40 | No hidden slow paths | Every collection operation grows as documented in its own test. Sorting five million numbers takes at most 1.2 times as long as Rust. | Faster than Rust. |
+| A40 | No hidden slow paths | Every collection operation grows as documented in its own test. Sorting five million numbers takes at most 1.2 times as long as Rust, stable against stable and unstable against unstable. | Faster than Rust. |
 | A41 | Slime in Slime | The compiler written in Slime builds itself, and the second and third builds are identical. | The Rust compiler is retired. |
 | A42 | Real code moves over | One real Rust service moved using only public tools and docs, and kept running through an upgrade. | 20 open repositories. |
 | A43 | Bugs found fast | A planted fault is found within 100 changes, with zero faults left without an owner and a test. | Within 10 changes. |
+| A44 | Cause from the recording | 50 planted production faults, each found by an agent that has only the recording and the docs. The tools name the write or message that caused it in under 60 s for each. | Under 10 s for each. |
+| A45 | Reviewers catch faults | At least 95% of 200 changes with a planted fault are returned in review. None ever reaches a shared branch. | All of them. |
 
 ### What counts as evidence
 

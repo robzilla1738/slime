@@ -23,7 +23,7 @@ Most languages make you choose. Rust is fast and safe, but building is slow and 
 - **GPU and CPU.** When both give the same answer, a program can move to whichever is faster.
 - **Replay.** When inputs are known, recording them is enough to repeat the run, even across many cores.
 - **Safety.** When a package must say that it wants the network, a stolen package can't quietly use it.
-- **Size.** Nothing hidden means nothing extra is shipped. Hello world is 14,504 bytes native and 181 on the web today.
+- **Size.** Nothing hidden means nothing extra is shipped. A program that prints hello is 14,504 bytes native on Linux, built with LLVM 23, and 181 on the web today.
 
 **What nobody else can offer together:**
 
@@ -32,7 +32,7 @@ Most languages make you choose. Rust is fast and safe, but building is slow and 
 3. **A program that tries ten thousand futures.** Freeze a live simulation, copy it across a graphics chip with small changes and keep the best result. It needs exact state, exact replay and exact arithmetic in one language.
 4. **One function in five places.** The same tested code in a phone app, a server, a web page, a Rust service and a sensor with 16 KB of memory.
 
-**What the plan holds.** 177 work orders, 43 scorecard rows and all 28 earlier commitments. Stage 1 is every repair that was planned as 0.0.10. There is no separate 0.0.10 release. Nothing in this plan is optional, and nothing may be made smaller to finish sooner. [COVERAGE.md](COVERAGE.md) shows where every item from every earlier plan and audit went. [OWNER-LIST.md](OWNER-LIST.md) lists the checks that need people, hardware or money.
+**What the plan holds.** 177 work orders, 45 scorecard rows and all 28 earlier commitments. Stage 1 is every repair that was planned as 0.0.10. There is no separate 0.0.10 release. Nothing in this plan is optional, and nothing may be made smaller to finish sooner. [COVERAGE.md](COVERAGE.md) shows where every item from every earlier plan and audit went. [OWNER-LIST.md](OWNER-LIST.md) lists the checks that need people, hardware or money.
 
 ## The rules nobody may break
 
@@ -63,7 +63,7 @@ These hold for every work order. A change that breaks one isn't merged, whatever
 
 ### What must be good enough to switch
 
-**For a Blood user** — Match the experience of direct-style concurrency, resource ownership, typed services, property tests, libraries and packaging. Make the switch worthwhile through ordinary functions that let workers do other work while waiting, hardware-portable compute and replayable incidents. Compare the same real programs against a pinned toolchain. The [Blood project](https://github.com/anomalyco/blood), [language guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/language.md) and [concurrency guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/concurrency.md) define the comparison surface. The earlier [Slime pilot](https://github.com/robzilla1738/slime/blob/cdc18ee3c36aed33e01f7665327025b71faa9d04/docs/v0.4-blood-status.md) pinned v0.0.22. Recheck versions and capabilities. Treat the screenshots as inspiration only. Import no thread limit or speedup from them.
+**For a Blood user** — Match the experience of direct-style concurrency, resource ownership, typed services, property tests, libraries and packaging. Make the switch worthwhile through ordinary functions that let workers do other work while waiting, hardware-portable compute and replayable incidents. Compare the same real programs against a pinned toolchain. The [Blood project](https://github.com/anomalyco/blood), [language guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/language.md) and [concurrency guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/concurrency.md) define the comparison surface. The earlier [Slime pilot](https://github.com/robzilla1738/slime/blob/cdc18ee3c36aed33e01f7665327025b71faa9d04/docs/v0.4-blood-status.md) pinned v0.0.22. Recheck versions and capabilities. Pictures of Blood that were shared earlier are ideas only. Take no speed figure or limit from them.
 
 **For a Rust user** — Start with one module that is easy to adopt and remove. Follow with complete tools and services, then low-level libraries. Preserve control over representation, allocation, atomics, error handling, linking and targets. Meet developers inside [Cargo](https://doc.rust-lang.org/cargo/), interoperate with [Rust async code](https://doc.rust-lang.org/book/ch17-00-async-await.html) and support the kinds of constrained targets covered by [Rust’s embedded guide](https://doc.rust-lang.org/embedded-book/intro/no-std.html). The strongest evidence is an outside maintainer choosing to keep the Slime component after measuring it.
 

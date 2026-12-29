@@ -2,7 +2,7 @@
 
 [Start here](START-HERE.md) · [Roadmap](ROADMAP.md) · [Coverage](COVERAGE.md)
 
-**The base is the owner's v0.1.0 kit.** Its 112 orders, 26 scorecard rows, 28 earlier commitments, language contract, application journeys and flagship are all here. The draft roadmap added 65 orders, 17 scorecard rows and a raised bar on 90 kit orders.
+**The base is the project owner's own v0.1.0 plan,** called the kit in this file and in the coverage check. Its 112 orders, 26 scorecard rows, 28 earlier commitments, language contract, application journeys and flagship are all here. The draft roadmap added 65 orders, 19 scorecard rows and a raised bar on 90 kit orders.
 
 ## From the kit
 
@@ -22,11 +22,15 @@ The groundwork for a busy swarm, the nine first experiments, exact answers acros
 6. **Some kit orders wait for more.** The added prerequisites are below. None was removed.
 7. **Priorities were renumbered** to fit the new orders between. The kit's own order is unchanged.
 8. **The ledger moved to its own Git branch.** Agents can claim work at the same moment without overwriting each other.
-9. **The overlap check got stricter.** A file inside a claimed folder now counts as an overlap.
+9. **The overlap check got stricter.** A file inside a claimed folder now counts as an overlap, and finished work that touches an unclaimed file is refused.
+10. **R09 keeps counting `max` as live children.** Existing programs rely on it, so a limit on tasks that run at once gets its own name.
+11. **The exam, the installer walk and each shared target are built and measured once,** in the order that owns them. The other orders deliver their part.
+12. **Three sentences were reworded** in the roadmap because they were hard to follow. Their meaning is the same.
+13. **Finished work is checked before review.** `submit` refuses work without a pushed commit, an evidence file and a match with the claimed files.
 
 | Kit order | Also waits for |
 | --- | --- |
-| [R19](work/R19.md) | [D01](work/D01.md) |
+| [R19](work/R19.md) | [D01](work/D01.md) [H05](work/H05.md) |
 | [L01](work/L01.md) | [H02](work/H02.md) [H08](work/H08.md) [H09](work/H09.md) |
 | [S01](work/S01.md) | [H02](work/H02.md) [H09](work/H09.md) |
 | [B01](work/B01.md) | [H09](work/H09.md) [H10](work/H10.md) [H14](work/H14.md) |
@@ -74,8 +78,8 @@ The draft used its own numbers. They clash with the kit's, so only the kit's and
 | R12 Print the same decimal everywhere | [R11](work/R11.md) |
 | R13 Protect notes and pasted text | [R12](work/R12.md) |
 | R14 Stop the editor crash when code moves | [R13](work/R13.md) |
-| R15 Fix every remaining failing test | [R14](work/R14.md) [R15](work/R15.md) [R17](work/R17.md) |
-| R16 Finish the standard library and pass all 40 everyday programs | [L09](work/L09.md) [R02](work/R02.md) |
+| R15 Fix every remaining failing test | [R14](work/R14.md) [R15](work/R15.md) [R17](work/R17.md) [R19](work/R19.md) |
+| R16 Finish the standard library and pass all 40 everyday programs | [L09](work/L09.md) |
 | R17 Record at 90% of full speed | [T02](work/T02.md) |
 | R18 Meet the speed and size guards | [R18](work/R18.md) |
 | R19 Bring the offline kit under its size limit | [R15](work/R15.md) |
@@ -133,7 +137,7 @@ The draft used its own numbers. They clash with the kit's, so only the kit's and
 | V03 Beat C where the compiler knows more | [V02](work/V02.md) |
 | V04 SIMD without the pain | [V03](work/V03.md) |
 | V05 Smallest programs of any safe language | [B05](work/B05.md) [B01](work/B01.md) |
-| V06 Change one function, run it at once | [B04](work/B04.md) [T07](work/T07.md) |
+| V06 Change one function, run it at once | [B04](work/B04.md) [T07](work/T07.md) [Q08](work/Q08.md) |
 | V07 Tune releases with real runs | [V04](work/V04.md) |
 | V08 Run on every machine that matters | [P08](work/P08.md) |
 | G01 Write normal Slime for the GPU | [G01](work/G01.md) |

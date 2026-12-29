@@ -24,7 +24,7 @@ Most languages make you choose. Rust is fast and safe, but building is slow and 
 - **GPU and CPU.** When both give the same answer, a program can move to whichever is faster.
 - **Replay.** When inputs are known, recording them is enough to repeat the run, even across many cores.
 - **Safety.** When a package must say that it wants the network, a stolen package can't quietly use it.
-- **Size.** Nothing hidden means nothing extra is shipped. Hello world is 14,504 bytes native and 181 on the web today.
+- **Size.** Nothing hidden means nothing extra is shipped. A program that prints hello is 14,504 bytes native on Linux, built with LLVM 23, and 181 on the web today.
 
 **What nobody else can offer together:**
 
@@ -33,7 +33,7 @@ Most languages make you choose. Rust is fast and safe, but building is slow and 
 3. **A program that tries ten thousand futures.** Freeze a live simulation, copy it across a graphics chip with small changes and keep the best result. It needs exact state, exact replay and exact arithmetic in one language.
 4. **One function in five places.** The same tested code in a phone app, a server, a web page, a Rust service and a sensor with 16 KB of memory.
 
-**What the plan holds.** 177 work orders, 43 scorecard rows and all 28 earlier commitments. Stage 1 is every repair that was planned as 0.0.10. There is no separate 0.0.10 release. Nothing in this plan is optional, and nothing may be made smaller to finish sooner. [COVERAGE.md](COVERAGE.md) shows where every item from every earlier plan and audit went. [OWNER-LIST.md](OWNER-LIST.md) lists the checks that need people, hardware or money.
+**What the plan holds.** 177 work orders, 45 scorecard rows and all 28 earlier commitments. Stage 1 is every repair that was planned as 0.0.10. There is no separate 0.0.10 release. Nothing in this plan is optional, and nothing may be made smaller to finish sooner. [COVERAGE.md](COVERAGE.md) shows where every item from every earlier plan and audit went. [OWNER-LIST.md](OWNER-LIST.md) lists the checks that need people, hardware or money.
 
 ## The rules nobody may break
 
@@ -64,7 +64,7 @@ These hold for every work order. A change that breaks one isn't merged, whatever
 
 ### What must be good enough to switch
 
-**For a Blood user** — Match the experience of direct-style concurrency, resource ownership, typed services, property tests, libraries and packaging. Make the switch worthwhile through ordinary functions that let workers do other work while waiting, hardware-portable compute and replayable incidents. Compare the same real programs against a pinned toolchain. The [Blood project](https://github.com/anomalyco/blood), [language guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/language.md) and [concurrency guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/concurrency.md) define the comparison surface. The earlier [Slime pilot](https://github.com/robzilla1738/slime/blob/cdc18ee3c36aed33e01f7665327025b71faa9d04/docs/v0.4-blood-status.md) pinned v0.0.22. Recheck versions and capabilities. Treat the screenshots as inspiration only. Import no thread limit or speedup from them.
+**For a Blood user** — Match the experience of direct-style concurrency, resource ownership, typed services, property tests, libraries and packaging. Make the switch worthwhile through ordinary functions that let workers do other work while waiting, hardware-portable compute and replayable incidents. Compare the same real programs against a pinned toolchain. The [Blood project](https://github.com/anomalyco/blood), [language guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/language.md) and [concurrency guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/concurrency.md) define the comparison surface. The earlier [Slime pilot](https://github.com/robzilla1738/slime/blob/cdc18ee3c36aed33e01f7665327025b71faa9d04/docs/v0.4-blood-status.md) pinned v0.0.22. Recheck versions and capabilities. Pictures of Blood that were shared earlier are ideas only. Take no speed figure or limit from them.
 
 **For a Rust user** — Start with one module that is easy to adopt and remove. Follow with complete tools and services, then low-level libraries. Preserve control over representation, allocation, atomics, error handling, linking and targets. Meet developers inside [Cargo](https://doc.rust-lang.org/cargo/), interoperate with [Rust async code](https://doc.rust-lang.org/book/ch17-00-async-await.html) and support the kinds of constrained targets covered by [Rust’s embedded guide](https://doc.rust-lang.org/embedded-book/intro/no-std.html). The strongest evidence is an outside maintainer choosing to keep the Slime component after measuring it.
 
@@ -131,12 +131,12 @@ The reference is [cdc18ee3 on v0.0.10/integration](https://github.com/robzilla17
 | --- | --- | --- |
 | Linux ownership checks rejected 1,124 of 1,167 unsafe variations | 39 misses involved stored views. Four involved other transfers. Keep valid last-use and disjoint-field programs working | R02–R05 |
 | On the Mac, 1,336 Rust tests passed, 21 failed and 10 were ignored across a resumed run | Ten failures share an HTTP import error. The JIT stall, clipboard truncation, strict lint and full SDK failure are additional blockers | R06, R09, R12–R15, R18 |
-| Linux reported 12 failing test programs out of 257, and 16 of 28 plan tickets passed | The remaining tickets comprised ten incomplete and two failed. Test programs and Rust test functions use different units | R01, R19, Q07 |
+| Linux reported 12 failing test programs out of 257, and 16 of 28 plan tickets passed | Of the other 12 tickets, ten are incomplete and two failed. A test program holds many Rust test functions, so the two counts differ | R01, R19, Q07 |
 | 30 of 40 everyday programs passed on the first attempt. An earlier sample passed 123 of 142 operations | Reconstructed tasks 01–16 need a separate original-source run. Preserve every passing ID and collect actual answers | R02, L09 |
 | Four-core Linux measurements on earlier code put lock-heavy work at 0.93 s versus 10.7 s and post-join memory at 5.0 versus 20.9 MB for 4,095 readers | Preserve the scheduler. Investigate the smaller 256-reader drain of 14.8 versus 4.5 ms. Separate native one-core starvation, JIT admission, VM support and Mac TCP behavior | R08–R10, R16, S01–S07 |
 | On earlier Linux builds recording kept 81–92% throughput. Shop cache grew 16%. Two apps grew 5.7% and 4.5% | Recording, cache and shipped size require independent corrections and fresh controlled measurements | R15, R18, B01–B05, T02 |
 
-Only the latest Linux ownership, exam and suite counts above and the Mac review are for the named candidate. The prior Linux runtime and application results came from several revisions including 8a355dd6 and ce3e5b73. The kit includes selected reproducers and the full review. The historical 1,167-case source corpus and original tasks are **evidence to recover**. Generated additions cannot stand in for the original cases.
+The Linux counts for ownership, the exam and the test suite, and the whole Mac review, were taken on the reference commit. The Linux speed and application results are older and come from several commits, among them 8a355dd6 and ce3e5b73. [The audit](evidence/0.0.10/README.md) holds the full review and some of the failing programs. The historical 1,167-case source corpus and original tasks are **evidence to recover**. Generated additions cannot stand in for the original cases.
 
 ### Measured in this review
 
@@ -155,7 +155,7 @@ Measured on 29 December 2026 at the reference commit on one 4 core Linux x86-64 
 | Recorded crash checked against its fix | Works, in 3 ms |
 | Exact answers on a GPU | Unmeasured. [E01](work/E01.md) settles it first |
 
-**Problems found in this review.** `sort_by` gets four times slower each time a list doubles, and removing map entries does the same ([D01](work/D01.md)). The live checker rechecks all 95,000 lines after a one line edit, in about 1,100 ms ([V05](work/V05.md)). Decimals print differently on two backends although the numbers match ([R11](work/R11.md)). A loop that breaks with an owned value is wrongly refused ([L02](work/L02.md)). The JIT hang and the cut clipboard text were first found on a Mac and also happen on Linux ([R09](work/R09.md), [R12](work/R12.md)).
+**Problems found in this review.** `sort_by` gets four times slower each time a list doubles, and removing map entries does the same ([D01](work/D01.md)). The live checker rechecks all 95,000 lines after a one line edit, in about 1,100 ms ([V05](work/V05.md)). Decimals print differently on two backends although the numbers match ([R11](work/R11.md)). A loop that hands out text borrowed from a parameter is wrongly refused ([R04](work/R04.md)). The JIT hang and the cut clipboard text were first found on a Mac and also happen on Linux ([R09](work/R09.md), [R12](work/R12.md)).
 
 ### Protect the user before extending the language
 
@@ -396,29 +396,31 @@ The inherited references include the [performance protocol](https://github.com/r
 | A25 | Reason to switch | Against each peer separately, win ≥20% on a registered runtime or resource outcome and ≥20% on a verified developer workflow on two different complete products. Intervals exclude parity. Hold protected results and the seven-family floor. Each migration is reversible and survives an upgrade. | Win runtime, resource cost and time to verified changes across all three common products, with lower or equal recurring maintenance work over two upgrades. |
 | A26 | Maintenance and trust | One independent team diagnoses an incident, upgrades a dependency, migrates a public API and rolls back on every reference application using published tooling. All exposed unsafe boundaries, capability changes and unsupported targets are visible in the review. | Retain the entire adoption suite under a new compiler and target without application-specific patches. External users resolve a documented issue from a portable case alone. |
 
-### Beyond the kit
+### Rows added in the merge
 
-These rows come from the draft roadmap and are required like the others. Where one overlaps an earlier row, the stricter limit wins.
+These rows are required like the others. Where one overlaps an earlier row, the stricter limit wins. A30 is stricter than A09 on recording, and A31 is stricter than A06 on waiting tasks.
 
 | ID | Measure | Required | Moonshot |
 | --- | --- | --- | --- |
-| A27 | Edit to answer | A changed function body is answered in under 10 ms at 95,000 lines and under 50 ms at 4 million. Zero differences from a clean check over one million edits. | Under 10 ms at one million lines. |
+| A27 | Edit to answer | A changed function body is answered in under 10 ms at 95,000 lines and under 50 ms at 4 million. Zero differences from a clean check over one million edits. Each time runs from the file save to the printed message, measured outside the tool, at the 99th percentile. | Under 10 ms at one million lines. |
 | A28 | Cold check | One million lines checked from nothing in 2 s on 4 cores. | 1 s. |
 | A29 | Edit to running | A changed function runs in the live program in under 50 ms at 95,000 lines. Zero differences from a clean build over 100,000 edits. | Under 50 ms at one million lines. |
 | A30 | Always on recording | At least 98% of full speed with recording always on, for programs that use recordable effects. Under 50 MB holds the last ten minutes and is readable after a forced kill. | At least 99%. |
-| A31 | Tasks at rest | One million waiting tasks in under 1 GB and a switch in under 100 ns. | Ten million on a machine with room for them. |
+| A31 | Tasks at rest | One million waiting tasks in under 1 GB and a switch in under 100 ns. | Ten million, at 512 bytes or less for each. |
 | A32 | Same answer everywhere | In exact mode VM, JIT, native, Wasm and graphics chips from six makers give the same bits, at under 1.3 times the cost of the fast mode on 30 kernels. | Under 1.1 times. |
-| A33 | Kernels against Rust | On 60 kernels with overflow checks on in both languages, none more than 2% behind and at least 20 ahead by 10% or more. The gap to Rust with its default settings is printed beside it. | 1.25 times ahead on the geometric mean. |
+| A33 | Kernels against Rust | On 60 kernels with overflow checks on in both languages, none more than 2% behind and at least 20 ahead by 10% or more. None is more than 5% behind Rust with its default settings, which leave those checks off. | 1.25 times ahead on the geometric mean. |
 | A34 | Ownership proof | Zero unproved steps for the rules that ship. A checker produced from the proof agrees with the real one on ten million programs. Ten million planted errors, none accepted. | The proved checker is the one that ships. |
 | A35 | Slime's own exam | 200 of 200 by the reference answers and at least 95% solved by fresh agents who have only the docs. | 200 of 200 by fresh agents. |
 | A36 | Multicore replay | 10,000 of 10,000 multicore runs repeat exactly while recording keeps 98% of full speed. | 100,000 runs on 64 cores. |
 | A37 | Ten thousand futures | 1,000 of 1,000 forked worlds match the same world run alone. 10,000 copies on a mid range graphics card run at least 100 times faster than one after another on the CPU. | 100,000 copies. |
 | A38 | Smallest programs | Hello at or below 14,504 B native on Linux and 181 B on the web, the sizes measured at the start. | At or below 12 KiB native and 150 B on the web. |
 | A39 | Package depth | 300 packages with consumer tests. At least 200 of them ask for no access to the machine at all. | 1,000 packages. |
-| A40 | No hidden slow paths | Every collection operation grows as documented in its own test. Sorting five million numbers takes at most 1.2 times as long as Rust. | Faster than Rust. |
+| A40 | No hidden slow paths | Every collection operation grows as documented in its own test. Sorting five million numbers takes at most 1.2 times as long as Rust, stable against stable and unstable against unstable. | Faster than Rust. |
 | A41 | Slime in Slime | The compiler written in Slime builds itself, and the second and third builds are identical. | The Rust compiler is retired. |
 | A42 | Real code moves over | One real Rust service moved using only public tools and docs, and kept running through an upgrade. | 20 open repositories. |
 | A43 | Bugs found fast | A planted fault is found within 100 changes, with zero faults left without an owner and a test. | Within 10 changes. |
+| A44 | Cause from the recording | 50 planted production faults, each found by an agent that has only the recording and the docs. The tools name the write or message that caused it in under 60 s for each. | Under 10 s for each. |
+| A45 | Reviewers catch faults | At least 95% of 200 changes with a planted fault are returned in review. None ever reaches a shared branch. | All of them. |
 
 ### What counts as evidence
 
@@ -448,7 +450,7 @@ Every target gets an explicit status for parsing, checking, emitting, linking, r
 
 ## The biggest risks
 
-1. **Agents build faster than they can check.** This is the largest one, and it already happened: features landed while 43 unsafe programs passed. *What removes it:* R19, an independent reviewer for each order, the merge queue and rule 6.
+1. **Agents build faster than they can check.** This is the largest one, and it already happened: features landed while 43 unsafe programs passed. *What removes it:* R19, an independent reviewer for each order, planted faults that test the reviewers (A45), the merge queue and rule 6.
 2. **The language grows until nobody can hold it in their head.** *What removes it:* one way to do each thing, the fresh agent exam in [H05](work/H05.md), and a rule that a new form must remove an old one or raise the exam score.
 3. **The exact GPU bet fails.** *What removes it:* it is tested first, and the CPU, replay and size strengths don't depend on it.
 4. **Foundations change under the tracks.** *What removes it:* the shared interfaces in [H02](work/H02.md) and the split of the giant files before language work starts.
@@ -468,7 +470,7 @@ A stage describes progress. It never holds work back. An agent waits only for th
 | 4. Build the products and prove them | Applications, live updates, forks, kernels, translators, Slime in Slime and moving real code. | 36 |
 | 5. Drive every target home and decide | The moonshot column, the full package and the decision on one commit. | 3 |
 
-**34 orders can start at once:** [R01](work/R01.md) · [R02](work/R02.md) · [R03](work/R03.md) · [R04](work/R04.md) · [R05](work/R05.md) · [R07](work/R07.md) · [R12](work/R12.md) · [R06](work/R06.md) · [R08](work/R08.md) · [R09](work/R09.md) · [Q01](work/Q01.md) · [H01](work/H01.md) · [H02](work/H02.md) · [E01](work/E01.md) · [E02](work/E02.md) · [E03](work/E03.md) · [E04](work/E04.md) · [E05](work/E05.md) · [E06](work/E06.md) · [E07](work/E07.md) · [E08](work/E08.md) · [E09](work/E09.md) · [H03](work/H03.md) · [H04](work/H04.md) · [H05](work/H05.md) · [H06](work/H06.md) · [H07](work/H07.md) · [F01](work/F01.md) · [R11](work/R11.md) · [R13](work/R13.md) · [R14](work/R14.md) · [R15](work/R15.md) · [R16](work/R16.md) · [R17](work/R17.md).
+**34 orders have no prerequisites:** [R01](work/R01.md) · [R02](work/R02.md) · [R03](work/R03.md) · [R04](work/R04.md) · [R05](work/R05.md) · [R07](work/R07.md) · [R12](work/R12.md) · [R06](work/R06.md) · [R08](work/R08.md) · [R09](work/R09.md) · [Q01](work/Q01.md) · [H01](work/H01.md) · [H02](work/H02.md) · [E01](work/E01.md) · [E02](work/E02.md) · [E03](work/E03.md) · [E04](work/E04.md) · [E05](work/E05.md) · [E06](work/E06.md) · [E07](work/E07.md) · [E08](work/E08.md) · [E09](work/E09.md) · [H03](work/H03.md) · [H04](work/H04.md) · [H05](work/H05.md) · [H06](work/H06.md) · [H07](work/H07.md) · [F01](work/F01.md) · [R11](work/R11.md) · [R13](work/R13.md) · [R14](work/R14.md) · [R15](work/R15.md) · [R16](work/R16.md) · [R17](work/R17.md). 31 of them can run side by side. The rest share a file with one of those and follow it.
 
 **The longest chain** is 21 orders: R06 → R10 → R19 → H08 → L01 → L04 → L06 → G01 → G02 → G03 → G07 → G08 → G10 → T05 → F03 → Q05 → Y11 → Y12 → Z06 → Q09 → Q10. Put the strongest agents there, because every other track can catch up and this one can't.
 
@@ -478,7 +480,7 @@ A stage describes progress. It never holds work back. An agent waits only for th
 
 **Give the first available implementation capacity to R03, R04, R05, R07 and R12.** They cover the most consequential correctness and data-loss risks. R06 restores web packages. R08 and R09 isolate runtime progress by engine. R11, R13–R17 cover numbers, compiler tools, packaging, network evidence and silent syntax errors. R10 and R18 need earlier repairs. R19 consolidates them.
 
-**Beside the repairs** run H01–H07 and E01–E09. They have their own branch, `v0.1.0/next`, and touch no repair file. **After the repair decision** launch H08–H15 first, because they split the largest files. Then launch L01, S01, B01 and P01 as their own prerequisites open. Let the semantic contracts unlock the optimizer, runtime, tooling, packages and GPU paths. Create independent public interfaces before specializing targets. Bring the scalar application up first. Deliver small end-to-end results through the graph, then run the cross-cutting checks at Q10. An earlier certificate becomes stale if its inputs change.
+**Beside the repairs** run H01–H07 and E01–E09. All but H05 have their own branch, `v0.1.0/next`, and touch no repair file. H05 freezes the exam that R19 waits for. **After the repair decision** launch H08–H15 first, because they split the largest files. Then launch L01, S01, B01 and P01 as their own prerequisites open. Let the semantic contracts unlock the optimizer, runtime, tooling, packages and GPU paths. Create independent public interfaces before specializing targets. Bring the scalar application up first. Deliver small end-to-end results through the graph, then run the cross-cutting checks at Q10. An earlier certificate becomes stale if its inputs change.
 
 | Lane | Work orders | Purpose |
 | --- | --- | --- |
@@ -550,7 +552,7 @@ Keep each inherited ticket open until its original proof and the new regression 
 
 ## Beyond the first replacement
 
-The kit kept these seven directions for later. All seven are now part of v0.1.0 and have their own work orders. The entry criteria still hold.
+These seven directions were first meant for later. All seven are now part of v0.1.0 and have their own work orders. The entry criteria still hold.
 
 | Direction | Begins once | Proof worth pursuing |
 | --- | --- | --- |
@@ -602,16 +604,6 @@ Import the accompanying reproductions as data, inventory the earlier Linux 1,167
 
 **Proof**  Prove which baseline each counterexample fails on. The supplied invalid programs run through check only. Include a valid counterpart per rejected pattern. Missing original cases are listed by source and cannot be silently replaced by generated ones.
 
-##### Raised bar
-
-This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
-
-**Finish the standard library and pass all 40 everyday programs.** Finish the 19 missing operations with documented growth and allocation. Fix the language or library when a natural program fails; never bend the exam. Keep the frozen exam and publish the idiomatic answers beside it.
-
-*Attack it with:* `bench/v009/everyday/run_exam.py` on every backend and system.
-
-*Finished when:* 40 of 40 and 142 of 142, with the frozen exam unchanged by hash.
-
 **Needs outside help to finish**  **People.** The original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately.
 
 **Start in**  `bench/v009/everyday` · `crates/slime-cli/tests/owner_moves.rs` · `crates/slime-lower/tests`
@@ -631,7 +623,7 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Close the borrowed text hole.** `collections.rs` follows a borrow only through `push`. Replace the method list with one rule: any argument that carries a loan, stored through any `mut` receiver, extends that loan to the receiver. Cover `insert`, index and map assignment, `or_insert`, helper functions, struct fields and nested containers. Derive the rule from signatures so a new method can't be forgotten.
 
-*Attack it with:* All 1,167 unsafe ownership cases (43 are still accepted on Linux, most of them through this hole), each paired with a valid twin that must still compile. The failing program below becomes a permanent test on every backend.
+*Attack it with:* All 1,167 unsafe ownership cases (43 are still accepted on Linux, most of them through this hole), each paired with a valid twin that must still compile. The three programs in `evidence/0.0.10/check-only` become permanent tests that must be refused. They are only ever checked, never run.
 
 *Finished when:* 1,167 of 1,167 unsafe cases refused, every valid twin accepted, and no VM panic from any source program.
 
@@ -652,7 +644,7 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Accept the valid programs the checker refuses.** Carry loans through `break` values the way a plain move does. Treat a call on a field of an exclusively borrowed row as a reborrow of that field, not a second borrow of the row.
 
-*Attack it with:* The two programs above plus 200 generated valid variants, and the full unsafe set from R03 rerun after every change.
+*Attack it with:* Two programs that are wrongly refused today, plus 200 generated valid variants, and the full unsafe set from R03 rerun after every change. The first hands borrowed text out of a loop: `fn first(o: str) -> str { let r = loop { break o }  r }`. The second sorts a field of a borrowed row: `for mut t in teams { t.names.sort_by(...) }`.
 
 *Finished when:* All valid variants accepted with zero unsafe case newly accepted.
 
@@ -734,7 +726,7 @@ Park multi-descriptor Net.wait on readiness, message, cancellation and deadline.
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Don't let one waiting connection starve a small server.** Park the task and return the worker to the pool. Keep the 0.0.10 scheduler; change only the wait path in `conc.rs` near line 118.
+**Don't let one waiting connection starve a small server.** Park the task and return the worker to the pool. Keep the 0.0.10 scheduler; change the wait path: the JIT half is `wait_since` and `wait_for_net` in `crates/slime-cranelift/src/conc.rs`, and the native half is the task runtime under `runtime`.
 
 *Attack it with:* Servers pinned to 1, 2 and 4 cores with idle, slow and busy clients mixed, for a sustained run.
 
@@ -755,7 +747,7 @@ Replace full-batch joins with rolling admission. Keep per-child cleanup, inherit
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**End the three tasks, two slots deadlock.** Keep `max` as the limit on live children, because `docs/v0.0.10-runtime.md` and existing programs rely on it. Admit the next child the moment a slot frees. If every admitted task is parked on work that only a waiting child could do, with no timer or socket pending, stop with a report that names each task and what it waits for. Offer a separate named limit for tasks running at once. The JIT half lives in `crates/slime-cranelift`.
+**End the three tasks, two slots deadlock.** Keep `max` as the limit on live children, because `docs/v0.0.10-runtime.md` and existing programs rely on it. Admit the next child the moment a slot frees. If every admitted task is parked on work that only a waiting child could do, with no timer or socket pending, stop with a report that names each task and what it waits for. Offer a separate named limit for tasks running at once. The JIT half is in `crates/slime-cranelift/src/conc.rs`.
 
 *Attack it with:* All dependency graphs of up to six tasks with one to six slots, on every backend that runs tasks.
 
@@ -870,9 +862,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Fix every remaining failing test.** Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.
 
-*Attack it with:* The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.
+*Attack it with:* The failures named for this order, three times on each system where they appeared.
 
-*Finished when:* Zero failures and zero unexplained skips in nine full runs.
+*Finished when:* Each named failure passes in all three runs, has its line in the ledger, and nothing else got worse. R19 then runs the whole suite nine times.
 
 **Start in**  `contracts/v007_ops.toml` · `crates/slime-cli/src/fix.rs` · `crates/slime-cli/tests/city_diagnostics.rs` · `crates/slime-llvm/tests` · `crates/slime-lower/tests/print_parity.rs`
 
@@ -891,9 +883,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Fix every remaining failing test.** Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.
 
-*Attack it with:* The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.
+*Attack it with:* The failures named for this order, three times on each system where they appeared.
 
-*Finished when:* Zero failures and zero unexplained skips in nine full runs.
+*Finished when:* Each named failure passes in all three runs, has its line in the ledger, and nothing else got worse. R19 then runs the whole suite nine times.
 
 **Bring the offline kit under its size limit.** Ship symbols separately, drop duplicate runtime archives and compress once. Keep every feature.
 
@@ -931,9 +923,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Fix every remaining failing test.** Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.
 
-*Attack it with:* The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.
+*Attack it with:* The failures named for this order, three times on each system where they appeared.
 
-*Finished when:* Zero failures and zero unexplained skips in nine full runs.
+*Finished when:* Each named failure passes in all three runs, has its line in the ledger, and nothing else got worse. R19 then runs the whole suite nine times.
 
 **Start in**  `crates/slime-syntax/src` · `crates/slime-hir/src` · `crates/slime-cli/tests/ticket03_no_silent_programs.rs`
 
@@ -950,7 +942,7 @@ Clear strict workspace lint findings with justified local changes. Bind the exam
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Meet the speed and size guards.** Use the size ledger to find what grew, share repeated cleanup code, and fix the slow path. Do not raise a limit.
+**Meet the speed and size guards.** Use the size ledger to find what grew, share repeated cleanup code, and remove the cause of the cache growth. Do not raise a limit.
 
 *Attack it with:* The existing guards, run on a quiet machine with at least 10 alternating pairs.
 
@@ -960,7 +952,7 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 #### R19 · Freeze a trustworthy integration base
 
-**Prerequisites**  [R01](work/R01.md) · [R02](work/R02.md) · [R03](work/R03.md) · [R04](work/R04.md) · [R05](work/R05.md) · [R06](work/R06.md) · [R07](work/R07.md) · [R08](work/R08.md) · [R09](work/R09.md) · [R10](work/R10.md) · [R11](work/R11.md) · [R12](work/R12.md) · [R13](work/R13.md) · [R14](work/R14.md) · [R15](work/R15.md) · [R16](work/R16.md) · [R17](work/R17.md) · [R18](work/R18.md) · [D01](work/D01.md)  
+**Prerequisites**  [R01](work/R01.md) · [R02](work/R02.md) · [R03](work/R03.md) · [R04](work/R04.md) · [R05](work/R05.md) · [R06](work/R06.md) · [R07](work/R07.md) · [R08](work/R08.md) · [R09](work/R09.md) · [R10](work/R10.md) · [R11](work/R11.md) · [R12](work/R12.md) · [R13](work/R13.md) · [R14](work/R14.md) · [R15](work/R15.md) · [R16](work/R16.md) · [R17](work/R17.md) · [R18](work/R18.md) · [D01](work/D01.md) · [H05](work/H05.md)  
 **Coordination keys**  integration
 
 Collect the entire repaired baseline on one commit, including regressions discovered during this work. Keep branch 0.0.9 intact. No publication is implied. Freeze public behavior and available reference binaries for every subsequent lane.
@@ -970,6 +962,12 @@ Collect the entire repaired baseline on one commit, including regressions discov
 ##### Raised bar
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
+
+**Fix every remaining failing test.** Give each failure one line in a ledger: cause, fixing commit, test. No failure may be skipped, muted or have its expectation loosened without a written reason.
+
+*Attack it with:* The full suite on Linux, macOS and Windows, three times each, to expose flaky tests.
+
+*Finished when:* Zero failures and zero unexplained skips in nine full runs.
 
 **Qualify the repaired base.** Take one commit and run every repair check on it. A fix makes a new candidate and starts the run again. This is an internal gate for the repaired base: no tag, no release and no 0.0.10 publication.
 
@@ -1014,7 +1012,7 @@ Write 12 short contracts, each with types, an example and a tiny stub: MIR 2, ef
 
 Write a small core language, Core Slime, with moves, views, loans, effects, traps and tasks. Implement it as a plain, slow interpreter that shares no code with the compiler, and state the same rules in Lean 4.
 
-**Proof**  Run generated programs, from H07 as it grows and from a small hand-written set before that, through the interpreter and every backend. Finished when: every row of the feature table H04 translates to Core Slime or is listed as unproved by name, and one million generated programs agree with it.
+**Proof**  Run generated programs, from H07 as it grows and from a small hand-written set before that, through the interpreter and every backend. Finished when: every row of the feature table H04 translates to Core Slime, and one million generated programs agree with it.
 
 **Start in**  `docs/spec` · `docs/v0.0.8-semantics.md`
 
@@ -1036,7 +1034,7 @@ One row per language feature and library operation, one column per backend, each
 
 Freeze 200 programs people really write, with inputs, outputs and limits on time, memory and size: tools, servers, games, kernels, device drivers, apps, data jobs and models. Forty are ports of common Rust program shapes. The questions are the project's own; no outside benchmark decides whether Slime is good. A fresh agent with only the docs writes each answer, so the exam also measures how learnable Slime is.
 
-**Proof**  Each answer is checked by a hidden test set written by a different agent and kept out of implementation workspaces. Finished when: the exam is frozen by hash before any language order after R19 starts, with a first honest score.
+**Proof**  Each answer is checked by a hidden test set written by a different agent and kept out of implementation workspaces. Finished when: the exam is frozen by hash before R19 is accepted, so before any language work starts, with a first honest score.
 
 **Start in**  `bench/v009/everyday`
 
@@ -1144,9 +1142,9 @@ About 28,200 lines of C, plus 8,100 lines of its tests, sit beneath safe program
 **Prerequisites**  [R19](work/R19.md) · [H03](work/H03.md) · [H06](work/H06.md) · [H07](work/H07.md)  
 **Coordination keys**  bug-hunt
 
-Run the generator, parser and format fuzzers, sanitizer builds, the interpreter comparison and the crash sweeps on the newest commit for as long as the swarm works. Shrink each new failure, match it against known ones, trace it to its commit and file it as a failing test with an owner.
+Run the generator, parser and format fuzzers, sanitizer builds, the interpreter comparison and the crash sweeps on the newest commit for as long as the swarm works. Shrink each new failure, match it against known ones, trace it to its commit and file it as a failing test with an owner. Test the reviewers too: slip changes with a planted fault into the review queue on throwaway branches that can never reach a shared branch, and count how many are returned.
 
-**Proof**  Plant one fault a day in a private copy and measure how fast it is found. Finished when: Planted faults are found before 100 more changes land, and no known failure is ever untracked.
+**Proof**  Plant one fault a day in a private copy and measure how fast it is found. Then 200 planted review faults of ten kinds, such as a lost case, a weakened check, a hidden copy and a silent fallback. Finished when: Planted faults are found before 100 more changes land, and no known failure is ever untracked. At least 95% of the planted review faults are returned, and each one that slipped through adds a line to the review guide.
 
 **Start in**  `crates/slime-replay/src/prop.rs` · `tools/check_jit_asan.sh`
 
@@ -1196,7 +1194,7 @@ Question: recording keeps 81 to 92% of full speed today. Can it keep 98%? First 
 
 Question: `slime check --watch` rechecks everything after a one line edit: about 1,100 ms for 95,000 lines, and its report says `incremental: false`. First experiment: cache results for each function in the 95,000 line program and time one body edit. Fallback: answer types first and borrows a moment later, while V05 keeps the 10 ms target open.
 
-**Proof**  Measured time for a body edit and a signature edit, with zero differences from a clean check over 10,000 edits. A clear no with evidence completes this order too. Record the decision, the raw numbers and which later orders it changes. An experiment never counts as the feature.
+**Proof**  Measured time for a body edit and a signature edit, from the file save to the printed message and timed outside the tool, with zero differences from a clean check over 10,000 edits. A clear no with evidence completes this order too. Record the decision, the raw numbers and which later orders it changes. An experiment never counts as the feature.
 
 **Start in**  `crates/slime-db/src` · `crates/slime-cli/src/test_watch.rs`
 
@@ -1377,11 +1375,11 @@ Propagate capability, allocation and suspension requirements through higher-orde
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Finish effects.** User declared capabilities with user written providers, effects as type parameters, narrowing ("may read this folder only"), and all built-in capabilities working. Calls with a known provider compile to direct calls. The recorder hooks in here, so every new capability is replayable from its first day. Decide in the open whether console output is an effect: `println` needs no `uses` today. Ship any change with the edition rewriter.
+**Finish effects.** User declared capabilities with user written providers, effects as type parameters, narrowing ("may read this folder only"), and all built-in capabilities working. Calls with a known provider compile to direct calls. The recorder hooks in here, so every new capability is replayable from its first day. `println` needs no `uses` today. Give console output a named effect that ordinary programs are granted by default (proposed), and ship the change with the edition rewriter so no program breaks.
 
 *Attack it with:* Run every app with real, memory, recorded and failing providers.
 
-*Finished when:* No operation in std touches the world without a documented effect or a documented exception, and a statically known provider costs nothing.
+*Finished when:* No operation in std touches the world without an effect, console output included, and a statically known provider costs nothing.
 
 **Start in**  `crates/slime-check/src/t11.rs` · `crates/slime-mir/src/no_alloc.rs` · `crates/slime-cli/src/cap_providers.rs`
 
@@ -1513,9 +1511,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Make the docs tell one story.** Generate versions, counts and tables from the code. Run every code block. List what is not finished.
 
-*Attack it with:* `tools/check_docs_codeblocks.sh` plus a contradiction check on generated facts.
+*Attack it with:* Every part of this that the order can already run: `tools/check_docs_codeblocks.sh` plus a contradiction check on generated facts.
 
-*Finished when:* Every block runs or is marked as a refusal, and no generated fact is typed by hand.
+*Finished when:* This order's part works and leaves nothing that would keep Q05 from the full bar, which is measured once, in Q05: Every block runs or is marked as a refusal, and no generated fact is typed by hand.
 
 **Change the language without breaking anyone.** Each package states its edition and packages of different editions link freely. Every change ships with a rewriter that is checked: the program before and after must behave the same on its own tests and recordings.
 
@@ -1525,9 +1523,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **A language people can rely on.** Write the full spec, with each rule numbered and tied to tests and to Core Slime. State what is stable: language, std, file formats and C interface. Pass the evidence a safety auditor needs.
 
-*Attack it with:* An agent writes a second small front end from the spec alone.
+*Attack it with:* Every part of this that the order can already run: An agent writes a second small front end from the spec alone.
 
-*Finished when:* The second front end passes at least 98% of the conformance table, and every gap became a fix to the spec.
+*Finished when:* This order's part works and leaves nothing that would keep Y11 from the full bar, which is measured once, in Y11: The second front end passes at least 98% of the conformance table, and every gap became a fix to the spec.
 
 **Start in**  `docs/spec` · `skills/slime/SKILL.md` · `crates/slime-syntax`
 
@@ -1563,7 +1561,7 @@ Fill the gaps in everyday language and library use that neither a small tool nor
 
 `sort_by` is written as an insertion sort (`mir_lower.rs:10492`): doubling the list makes it four times slower, 40,000 numbers took 124 ms and 5 million did not finish in two minutes. `Map.remove` and `Set.remove` rebuild the whole index on each call (`map.reindex`): removing 40,000 entries took over 2 seconds. `sort_by` is accepted in `@no_alloc` code, so keep it stable and allocation free with an in-place stable sort that grows as n log n, and offer a faster buffered sort under its own name. Use pattern-defeating quicksort for `sort_unstable`. Make removal touch one slot with backward shift deletion, and compact ordered rows only when a quarter are empty.
 
-**Proof**  A growth test for every collection method: time 4 sizes, fit the curve and compare it with the documented one. Finished when: every method matches its documented growth, and five million integers sort within 1.2 times Rust on the same machine. `sort_unstable` takes 1,348 ms against Rust's 201 ms today.
+**Proof**  A growth test for every collection method: time 4 sizes, fit the curve and compare it with the documented one. Finished when: every method matches its documented growth, and five million integers sort within 1.2 times Rust on the same machine, `sort_by` against Rust's stable `sort_by` and `sort_unstable` against Rust's `sort_unstable`. `sort_unstable` takes 1,348 ms against Rust's 201 ms today.
 
 **Start in**  `crates/slime-lower/src/mir_lower.rs` · `crates/slime-lower/src/collections.rs` · `std/collections.slime` · `std/map.slime` · `std/set.slime`
 
@@ -1583,7 +1581,7 @@ Fix the small refusals: quotes inside `{}` in a string, `42.to_string()`, inline
 **Prerequisites**  [L04](work/L04.md) · [L02](work/L02.md) · [H12](work/H12.md) · [L01](work/L01.md)  
 **Coordination keys**  grammar syntax-loops
 
-User types can't be used in `for` and there are no labelled breaks. Add an iterator trait that can lend views safely, `yield` to write one as a plain function (proposed), labelled `break` and `continue`, and loops that fuse to the same machine code as a hand written one. Capturing closures stored in struct fields work today; finish the rest: closures that own, lend or change their captures, boxed or generic, with effects in their type. A closure without captures stays a plain function pointer. Cover parser, checker, lowering, VM, JIT, native, Wasm and GPU, or give a named refusal.
+User types can't be used in `for` and there are no labelled breaks. Add an iterator trait that can lend views safely, `yield` to write one as a plain function (proposed), labelled `break` and `continue`, and loops that fuse to the same machine code as a hand written one. Capturing closures stored in struct fields work today; finish the rest: closures that own, lend or change their captures, boxed or generic, with effects in their type. A closure without captures stays a plain function pointer. Cover parser, checker, lowering, VM, JIT, native, Wasm and GPU, or refuse by name during the check where a GPU can't hold it.
 
 **Proof**  Compare 40 chains with hand written loops in the speed lab. Finished when: Every chain is within 2% of its loop and allocates nothing. Event handlers, middleware, sort keys, retries and a plugin table. Finished when: Every pattern compiles without a helper type, and a direct call through a generic closure costs nothing extra.
 
@@ -1688,7 +1686,7 @@ List every trusted primitive in one file with its contract and its proof or test
 **Prerequisites**  [H03](work/H03.md) · [L02](work/L02.md) · [E05](work/E05.md)  
 **Coordination keys**  ownership-proof
 
-In Lean 4, prove that a Core Slime program the rules accept never reads freed memory, never has two writers and never races. RustBelt proved a core of Rust this way; the new step is to cover the rules Slime ships and to run the proof every day. Extract a small checker from the proof and run it beside the real one on every build in CI. An order that adds a language form also adds its core meaning and proof case, or the form is listed as unproved.
+In Lean 4, prove that a Core Slime program the rules accept never reads freed memory, never has two writers and never races. RustBelt proved a core of Rust this way; the new step is to cover the rules Slime ships and to run the proof every day. Extract a small checker from the proof and run it beside the real one on every build in CI. An order that adds a language form also adds its core meaning and its proof case, so nothing the language ships is left unproved.
 
 **Proof**  The proof builds from clean in CI with no assumed steps, and the extracted checker is compared with L02 on the corpus. Refresh the proof on the final candidate. Finished when: there are zero unproved steps for moves, views, collections, closures and tasks, and zero disagreements over 10 million programs.
 
@@ -1710,7 +1708,7 @@ Give each task a growing stack and one stated depth budget that all backends cou
 **Prerequisites**  [S04](work/S04.md) · [V01](work/V01.md) · [C03](work/C03.md) · [L05](work/L05.md)  
 **Coordination keys**  trap-containment
 
-A native trap ends the whole process with exit code 105 today. End only the task instead: run its cleanup, release its locks in a marked state, tell its owner what happened and keep the server alive. A `main` that traps still ends the program with the same clear message. Bare metal keeps its chosen trap behaviour.
+A native trap ends the whole process today, with exit code 100 plus the trap number, such as 103 for an index out of range. End only the task instead: run its cleanup, release its locks in a marked state, tell its owner what happened and keep the server alive. A `main` that traps still ends the program with the same clear message. Bare metal keeps its chosen trap behaviour.
 
 **Proof**  Trap at every kind of operation inside one of 1,000 busy tasks, on VM, JIT, native and Wasm, with sanitizers. Include a trap during cleanup and a trap while holding a lock. Finished when: 999 tasks finish correctly every time, the owner gets a typed error with the source line, and nothing leaks.
 
@@ -1786,11 +1784,11 @@ Represent continuations and wait sets explicitly. Add virtual time, cancellation
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**A scheduler for a million waiting tasks.** Small stacks that grow, parking on every backend including VM and Wasm, work stealing with per core queues, fair wake order and priorities. The same seed gives the same order in simulation. Keep code plain: no function is marked async. One million waiting tasks in 1 GB leaves about 1,070 bytes each, so functions that can wait are compiled to growable frames on the heap in lowering, LLVM and Cranelift.
+**A scheduler for a million waiting tasks.** Choose the frame layout that lets a waiting task fit in about 1 KB, write it down in the task runtime contract and use it for the waits built here. Keep code plain: no function is marked async. The same seed gives the same order in simulation.
 
-*Attack it with:* A million timers, a chain of a million tasks and a storm of wakes, under sanitizers.
+*Attack it with:* Measure the bytes that one waiting task keeps for each kind of wait, on every engine this order touches.
 
-*Finished when:* One million parked tasks in under 1 GB here, a switch under 100 ns, and the same program runs on VM, JIT, native and Wasm.
+*Finished when:* The layout is written, each wait built here uses it, and its measured size leaves room for a million tasks in 1 GB. S04 grows it to every engine and proves the million.
 
 **Start in**  `crates/slime-vm/src/vm.rs` · `crates/slime-tasks/src/scheduler.rs`
 
@@ -1876,6 +1874,8 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 *Finished when:* No accepted write lost and no half write seen in one million simulated power cuts, plus 1,000 real ones.
 
+**Needs outside help to finish**  **Hardware.** A machine whose power can be cut 1,000 times by a switch, for the last crash check.
+
 **Start in**  `apps/order_service/slime_native` · `apps/slime_shop` · `runtime/slime-rt-store` · `crates/slime-store`
 
 #### S07 · Make task composition natural
@@ -1943,6 +1943,8 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 *Finished when:* All heap free pure std functions run on the GPU, and no kernel passes the check and then fails to build.
 
+**Needs outside help to finish**  **Hardware.** A real GPU for the first compiled pipeline. The scalar executor and a software device cover the rest.
+
 **Start in**  `crates/slime-mir/src/gpu.rs` · `crates/slime-lower/src/gpu_pointwise.rs` · `docs/spec/03-gpu-and-shaders.md`
 
 #### G02 · Turn ownership into layout intelligence
@@ -1980,11 +1982,13 @@ Ship scalar, SIMD128, worker and streaming adapters with shared typed views, cro
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**The best way to write for the web.** Full page access, components, server rendering that wakes up in the browser, waiting tasks through the browser's own suspension, workers and WebGPU. Generate types for JavaScript in both directions.
+**The best way to write for the web.** Workers, waiting tasks through the browser's own suspension and WebGPU, with types for JavaScript in both directions.
 
-*Attack it with:* Three sites in Chrome, Safari and Firefox, on slow phones and links.
+*Attack it with:* Each route in Chrome, Safari and Firefox.
 
-*Finished when:* A working interactive page under 10 KB compressed, and all three sites pass in all three browsers.
+*Finished when:* Each part works in all three browsers. Y02 proves the page under 10 KB and X06 the three sites.
+
+**Needs outside help to finish**  **Hardware.** An iPhone or a Mac for Safari.
 
 **Start in**  `crates/slime-wasm` · `runtime/slime-rt-web` · `tools/compute-runtime`
 
@@ -2012,11 +2016,11 @@ Implement interchangeable physical Metal, Vulkan, D3D12 and WebGPU execution beh
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Use everything a modern GPU can do.** Expose each as a checked capability of the device with a portable fallback. Prove kernels free of races with the same rules as CPU tasks. Add indirect dispatch, async readback, timing queries and several queues.
+**Use everything a modern GPU can do.** Add subgroups, storage atomics, half floats, storage textures and matrix units. Expose each as a checked capability of the device with a portable fallback. Prove kernels free of races with the same rules as CPU tasks. Add indirect dispatch, async readback, timing queries and several queues.
 
 *Attack it with:* Sort, prefix sum, hash map, matrix multiply and ray casting on each chip family.
 
-*Finished when:* Our prefix sum and sort reach 85% of the best published result for the same chip, and no racy kernel is accepted.
+*Finished when:* Our prefix sum and sort reach 85% of the fastest native kernel that can be found or written for the same chip, measured on the same machine, and no racy kernel is accepted.
 
 **Talk to the chip directly.** Keep it for the web. Add direct SPIR-V for Vulkan, Metal, DirectX and PTX, from one kernel form, with the native driver called by our own small runtime.
 
@@ -2121,9 +2125,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Sound that never clicks.** Real devices on every platform, plugins, MIDI, mixing and effects. `@realtime` refuses anything that can block or allocate, all the way down.
 
-*Attack it with:* A synth and an effect in three hosts under full CPU load.
+*Attack it with:* Every part of this that the order can already run: A synth and an effect in three hosts under full CPU load.
 
-*Finished when:* No missed buffer at 64 samples in a sustained run, and the checker refuses all 25 planted blocking calls.
+*Finished when:* This order's part works and leaves nothing that would keep X07 from the full bar, which is measured once, in X07: No missed buffer at 64 samples in a sustained run, and the checker refuses all 25 planted blocking calls.
 
 **Needs outside help to finish**  **Hardware.** An audio interface for the million block run.
 
@@ -2148,6 +2152,8 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 *Finished when:* Stated error bounds hold on every backend, and dense multiply reaches 80% of the chip's peak here.
 
+**Needs outside help to finish**  **Hardware.** A real GPU with its tuned vendor library.
+
 **Start in**  `packages` · `crates/slime-gpu` · `bench/v008/compute`
 
 ### B · Compiler speed and footprint
@@ -2169,9 +2175,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Smallest programs of any safe language.** Merge equal functions, share panics, layout and drop code, split cold paths, and load rare features on demand. Every pull request shows its size change by cause. Support Wasm components.
 
-*Attack it with:* Every app and 50 sample programs, on every target.
+*Attack it with:* Every part of this that the order can already run: Every app and 50 sample programs, on every target.
 
-*Finished when:* Hello stays at or below 14,504 and 181 bytes, and every app is smaller than its 0.0.10 version despite the new features.
+*Finished when:* This order's part works and leaves nothing that would keep B05 from the full bar, which is measured once, in B05: Hello stays at or below 14,504 and 181 bytes, and every app is smaller than its 0.0.10 version despite the new features.
 
 **Start in**  `crates/slime-mir/src/shake.rs` · `crates/slime-llvm/src/driver.rs` · `tools/dist/stage-runtime.sh`
 
@@ -2228,9 +2234,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Change one function, run it at once.** A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.
 
-*Attack it with:* Random edits, comparing the patched program with a fresh build.
+*Attack it with:* Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.
 
-*Finished when:* An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
+*Finished when:* This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
 
 **Tests that run only what changed.** Cache each result by the code and data it used. Because effects are known, a skipped test is provably unaffected. Add random tests with shrinking, coverage, planted faults that check the tests, and snapshots.
 
@@ -2329,9 +2335,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Check a change against last week.** Run a new version against thousands of saved runs in parallel and group the differences by cause. Each group is marked wanted or not. A deployment can require it. When the new code asks the world for something the recording doesn't have, say so instead of guessing.
 
-*Attack it with:* Order service history with 40 planted changes, half harmless.
+*Attack it with:* Every part of this that the order can already run: Order service history with 40 planted changes, half harmless.
 
-*Finished when:* All 20 harmful changes found, all 20 harmless ones passed, and a day of requests checked in under a minute here.
+*Finished when:* This order's part works and leaves nothing that would keep P03 from the full bar, which is measured once, in P03: All 20 harmful changes found, all 20 harmless ones passed, and a day of requests checked in under a minute here.
 
 **Start in**  `crates/slime-cli/src/portable_case.rs` · `crates/slime-cli/src/behavior_diff.rs` · `apps/dispatch/replay`
 
@@ -2361,11 +2367,11 @@ Give the CLI, LSP and agent queries one snapshot, schema and source map. Provide
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**An editor experience people love.** Completion, references and quick fixes exist. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.
+**An editor experience people love.** Completion, references and quick fixes exist. Make completion know types and effects. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.
 
-*Attack it with:* Scripted sessions on large projects and random edits with broken code.
+*Attack it with:* Every part of this that the order can already run: Scripted sessions on large projects and random edits with broken code.
 
-*Finished when:* Every answer in under 50 ms at one million lines, and a rename never changes meaning in 10,000 tries.
+*Finished when:* This order's part works and leaves nothing that would keep Y09 from the full bar, which is measured once, in Y09: Every answer in under 50 ms at one million lines, and a rename never changes meaning in 10,000 tries.
 
 **Errors that hand you the fix.** Each error shows the cause, the rule and a fix that has been compiled before it is offered. Give agents the same thing as short JSON with the exact edit. Group errors that share one cause.
 
@@ -2375,9 +2381,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **The best language for agents to write.** One command that says pass or fail with the next step. Short context packs for any function: types, effects, users, tests and past runs. A repair loop from recording to smallest case to fix to proof. Report the cost of each step.
 
-*Attack it with:* The exam from H05, plus 100 repair tasks, by fresh agents with only these tools.
+*Attack it with:* Every part of this that the order can already run: The exam from H05, plus 100 repair tasks, by fresh agents with only these tools.
 
-*Finished when:* At least 95% solved, with fewer tokens than the same tasks in Rust by the same agents.
+*Finished when:* This order's part works and leaves nothing that would keep T09 from the full bar, which is measured once, in T09: At least 95% solved, with fewer tokens than the same tasks in Rust by the same agents.
 
 **Start in**  `crates/slime-lsp` · `crates/slime-diagnostics` · `crates/slime-cli/src/context.rs` · `crates/slime-cli/src/mcp.rs` · `crates/slime-cli/src/fix.rs`
 
@@ -2396,9 +2402,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Change one function, run it at once.** A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.
 
-*Attack it with:* Random edits, comparing the patched program with a fresh build.
+*Attack it with:* Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.
 
-*Finished when:* An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
+*Finished when:* This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
 
 **A debugger that shows real values.** Show lists, maps, enums, ids and tasks as Slime values in every debugger, call functions safely, and break inside kernels through the CPU copy. Optimised builds keep enough to show each variable or say where it went.
 
@@ -2471,9 +2477,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **A registry that can't be quietly changed.** Every version is signed, stored by content and written to a public log anyone can check. Names have owners, deleted versions stay blocked and mirrors are easy. Build it in Slime, on Slime's own server and tables.
 
-*Attack it with:* Attack it: stolen key, changed file, rolled back index, look-alike name.
+*Attack it with:* Every part of this that the order can already run: Attack it: stolen key, changed file, rolled back index, look-alike name.
 
-*Finished when:* All attacks are blocked or shown to the user, and installs work while the registry is down.
+*Finished when:* This order's part works and leaves nothing that would keep Y10 from the full bar, which is measured once, in Y10: All attacks are blocked or shown to the user, and installs work while the registry is down.
 
 **Start in**  `crates/slime-pkg/src/graph.rs` · `crates/slime-pkg/src/lockfile.rs` · `crates/slime-pkg/src/vendor.rs` · `crates/slime-pkg/src/manifest.rs`
 
@@ -2492,9 +2498,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **A registry that can't be quietly changed.** Every version is signed, stored by content and written to a public log anyone can check. Names have owners, deleted versions stay blocked and mirrors are easy. Build it in Slime, on Slime's own server and tables.
 
-*Attack it with:* Attack it: stolen key, changed file, rolled back index, look-alike name.
+*Attack it with:* Every part of this that the order can already run: Attack it: stolen key, changed file, rolled back index, look-alike name.
 
-*Finished when:* All attacks are blocked or shown to the user, and installs work while the registry is down.
+*Finished when:* This order's part works and leaves nothing that would keep Y10 from the full bar, which is measured once, in Y10: All attacks are blocked or shown to the user, and installs work while the registry is down.
 
 **Give each dependency only what it needs.** Building a package runs none of its code outside the compile-time sandbox. The manifest lists what each dependency may do, an update that asks for more stops and asks, and foreign code is marked as able to do anything.
 
@@ -2546,15 +2552,15 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Use any C library, safely.** Import headers directly, including macros, callbacks, unions and variable arguments. Propose ownership notes and check them in debug builds. A risky library can run in its own sandbox. Ship a C compiler so no other tool is needed. `slime bind` already imports simple headers and is the base.
 
-*Attack it with:* SQLite, zlib, libpng, SDL, OpenSSL and the system headers of each platform.
+*Attack it with:* Every part of this that the order can already run: SQLite, zlib, libpng, SDL, OpenSSL and the system headers of each platform.
 
-*Finished when:* All six work from their unmodified headers, and direct calls cost the same as from C.
+*Finished when:* This order's part works and leaves nothing that would keep P07 from the full bar, which is measured once, in P07: All six work from their unmodified headers, and direct calls cost the same as from C.
 
 **Work with C++.** Import classes, templates, exceptions and standard containers as views, and export Slime types back. Build both sides in one step.
 
-*Attack it with:* Mix Slime into three large open C++ projects.
+*Attack it with:* Every part of this that the order can already run: Mix Slime into three large open C++ projects.
 
-*Finished when:* One file in each is replaced, all their tests pass, and strings and vectors cross without a copy.
+*Finished when:* This order's part works and leaves nothing that would keep P07 from the full bar, which is measured once, in P07: One file in each is replaced, all their tests pass, and strings and vectors cross without a copy.
 
 **Start in**  `crates/slime-interop/src/abi.rs` · `crates/slime-interop/src/c_emit.rs` · `crates/slime-interop/src/audit.rs`
 
@@ -2592,11 +2598,11 @@ Pin the actual Blood release. Map resource ownership, service effects, error uni
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Move from Blood, C and Go too.** Add readers for Blood, C, Go and TypeScript that share the checking half of Z01. Blood's `needs` becomes `uses` and its `fails` becomes `Result`.
+**Move from Blood, C and Go too.** Blood's `needs` becomes `uses` and its `fails` becomes `Result`. Write each mapping so that Z02 can build its translator from it.
 
-*Attack it with:* Our three matched Blood programs, then 20 open packages.
+*Attack it with:* The three matched Blood programs in the repo.
 
-*Finished when:* At least 85% of Blood functions translated without edits, and every translated test agrees.
+*Finished when:* All three move with every test agreeing, and the share of functions that needed no edit is recorded. Z02 measures the full bar of 85%.
 
 **Start in**  `docs/v0.4-blood-status.md` · `bench/v03` · `apps/order_service`
 
@@ -2654,9 +2660,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Builds anyone can repeat.** Workspaces, features that only add, several targets, foreign libraries, tests and packaging in one declared graph with a shared cache. No clock, path or machine detail may enter a build.
 
-*Attack it with:* Build every app twice on different machines, folders and users.
+*Attack it with:* Every part of this that the order can already run: Build every app twice on different machines, folders and users.
 
-*Finished when:* Every output matches byte for byte, and a clean checkout with a warm shared cache builds in under 5 seconds.
+*Finished when:* This order's part works and leaves nothing that would keep Q09 from the full bar, which is measured once, in Q09: Every output matches byte for byte, and a clean checkout with a warm shared cache builds in under 5 seconds.
 
 **Needs outside help to finish**  **Hardware.** One real machine for each promised target. **People.** Signing identities for Mac and Windows, which belong to the project owner.
 
@@ -2700,9 +2706,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Format, lint and document in one style.** `slime fmt` works today. Keep it free of options and prove it stable, add lints written in Slime, and docs whose examples run and whose pages show effects, growth and allocation for each function.
 
-*Attack it with:* Format every file twice, format random programs and compare meaning.
+*Attack it with:* Every part of this that the order can already run: Format every file twice, format random programs and compare meaning.
 
-*Finished when:* Formatting is stable, never changes meaning and takes under 1 second for a million lines.
+*Finished when:* This order's part works and leaves nothing that would keep Y09 from the full bar, which is measured once, in Y09: Formatting is stable, never changes meaning and takes under 1 second for a million lines.
 
 **Start in**  `crates/slime-syntax` · `crates/slime-stdlib` · `packages/stream_parser` · `tools/check_docs_codeblocks.sh`
 
@@ -2728,7 +2734,7 @@ One table describes each MIR operation: types, traps, effects, meaning and tests
 
 The planets test takes 251 ms against Rust's 181. Slime knows more about aliasing and effects than Rust does and should use it. Pass proved facts to LLVM: no overlap, known ranges, no effects, alignment. Remove bounds and overflow checks that can't fail, lift the rest out of loops, inline across packages and pick the layout of data that isn't shared outside. Faster than C is the goal; the number below is the bar.
 
-**Proof**  The project's own 60 kernels against the matching Rust with overflow checks on in both, with B03 checking each pass. Publish the gap against Rust's default release build beside it. Finished when: no kernel is slower than Rust by more than 2%, and at least 20 are faster by 10% or more.
+**Proof**  The project's own 60 kernels against the matching Rust with overflow checks on in both, with B03 checking each pass. Publish the gap against Rust's default release build beside it. Finished when: no kernel is slower than Rust by more than 2%, at least 20 are faster by 10% or more, and none is more than 5% behind Rust's default release build, which leaves overflow checks off.
 
 **Start in**  `crates/slime-check/src/output.rs` · `crates/slime-llvm/src/emit.rs`
 
@@ -2771,7 +2777,7 @@ Turn recordings into a profile and use it for layout, inlining and specialisatio
 
 `slime check --watch` rechecks the whole program after a one line edit: 1,100 ms for 95,000 lines, no faster than starting cold at 1,195 ms, and its own report says `incremental: false`. Make small, cached questions the only way to compile: parse this file, type this function, borrow check this body. An edit inside a function reruns only that function. An edit to its signature reruns its users. The command line, editor, test runner and builds all ask the same questions. Parse and check on all cores with no shared locks on the hot path, pack the trees tightly and reuse memory.
 
-**Proof**  Random edits on projects from 1,000 to 5 million lines, compared with a clean check every time. Finished when: A body edit answers in under 10 ms at 95,000 lines and under 50 ms at 4 million here, with zero differences in one million edits. Generated projects and our own, on 1 to 64 cores. Finished when: One million lines check from cold in 2 seconds on these 4 cores, with identical output at any core count.
+**Proof**  Random edits on projects from 1,000 to 5 million lines, compared with a clean check every time. Generated projects and our own, on 1 to 64 cores. Time every answer from the file save to the printed message, measured outside the tool, and report the 99th percentile. Finished when: A body edit answers in under 10 ms at 95,000 lines and under 50 ms at 4 million here, with zero differences in one million edits. One million lines check from cold in 2 seconds on these 4 cores, with identical output at any core count.
 
 **Start in**  `crates/slime-db/src` · `crates/slime-cli/src/test_watch.rs`
 
@@ -2859,9 +2865,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **First class desktop apps.** Native windows on Windows, Mac and Linux (X11 and Wayland) behind the platform contract, with several windows, high density screens, drag and drop, and signed self updating installers.
 
-*Attack it with:* The installer walk from Q04, driven by real input, for each feature.
+*Attack it with:* Real input through the running app for each feature on each system: typing, pasting, dragging, several windows and high density screens.
 
-*Finished when:* The same app source passes on all three systems, installs under 5 MB and opens in under 150 ms.
+*Finished when:* The same app source passes on all three systems. X03 builds the installer walk and proves the size and the start time.
 
 **Needs outside help to finish**  **Hardware.** Real keyboards, Japanese and Chinese input and a screen reader on a Mac, a Windows machine and a Linux machine.
 
@@ -2882,7 +2888,7 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **First class desktop apps.** Native windows on Windows, Mac and Linux (X11 and Wayland) behind the platform contract, with several windows, high density screens, drag and drop, and signed self updating installers.
 
-*Attack it with:* The installer walk from Q04, driven by real input, for each feature.
+*Attack it with:* Build the installer walk here and drive it by real input for each feature. Q04 runs it again on the final candidate.
 
 *Finished when:* The same app source passes on all three systems, installs under 5 MB and opens in under 150 ms.
 
@@ -2928,9 +2934,11 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **A renderer worth building a game on.** Meshes, materials, lights, shadows, many instances, text in 3D, post effects and ray queries where the chip has them. Shaders are Slime functions, so CPU code and shader share types, and one can test the other.
 
-*Attack it with:* Golden pictures per chip with stated tolerance, and frame time on five scenes.
+*Attack it with:* Every part of this that the order can already run: Golden pictures per chip with stated tolerance, and frame time on five scenes.
 
-*Finished when:* One million visible instances at 60 frames a second on a mid range GPU, and shader and CPU versions of each material agree.
+*Finished when:* This order's part works and leaves nothing that would keep Y07 from the full bar, which is measured once, in Y07: One million visible instances at 60 frames a second on a mid range GPU, and shader and CPU versions of each material agree.
+
+**Needs outside help to finish**  **Hardware.** A mid range graphics card, to run the scene and lose the device on purpose.
 
 **Start in**  `packages/asset_3d` · `packages/geom_3d` · `bench/asset_3d` · `apps/slime_importer` · `apps/apex_vela`
 
@@ -3094,9 +3102,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Teach it to anyone.** A book for beginners, a guide for Rust users and one for Blood users, a reference, and a playground where you can run, rewind and use the GPU in the browser. Every example runs in CI.
 
-*Attack it with:* Fresh agents and willing people do the exercises with only the book.
+*Attack it with:* Every part of this that the order can already run: Fresh agents and willing people do the exercises with only the book.
 
-*Finished when:* 90% finish each chapter's exercise without other help, and every page works on a phone.
+*Finished when:* This order's part works and leaves nothing that would keep Q05 from the full bar, which is measured once, in Q05: 90% finish each chapter's exercise without other help, and every page works on a phone.
 
 **Needs outside help to finish**  **People.** At least 20 first time developers.
 
@@ -3117,9 +3125,11 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **The best way to write for the web.** Full page access, components, server rendering that wakes up in the browser, waiting tasks through the browser's own suspension, workers and WebGPU. Generate types for JavaScript in both directions.
 
-*Attack it with:* Three sites in Chrome, Safari and Firefox, on slow phones and links.
+*Attack it with:* An interactive page in Chrome, Safari and Firefox, on slow phones and links.
 
-*Finished when:* A working interactive page under 10 KB compressed, and all three sites pass in all three browsers.
+*Finished when:* A working interactive page is under 10 KB compressed and passes in all three browsers. X06 proves the three full sites.
+
+**Needs outside help to finish**  **Hardware.** A slow phone and an iPhone with Safari.
 
 **Start in**  `std/http.slime` · `apps/slime_shop` · `tools/bundle_web.mjs`
 
@@ -3141,6 +3151,8 @@ This is part of the order, on top of what is above. Where two limits differ, the
 *Attack it with:* Seven real apps, tested by keyboard alone and by a screen reader, with golden pictures.
 
 *Finished when:* All seven pass, a million row list scrolls at 120 frames a second, and typing shows within one frame.
+
+**Needs outside help to finish**  **Hardware.** One iPhone and one Android phone. **Hardware.** Screen readers on each system.
 
 **Start in**  `std/ui.slime` · `apps/notes` · `apps/slime_editor` · `runtime/slime-rt-desktop`
 
@@ -3186,9 +3198,9 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 **Show where time and memory go.** Time, allocation, cache, lock and GPU views from one command, on live runs or recordings. A replay can be profiled again and again with exact counts. Suggest a cause and check it by trying the change.
 
-*Attack it with:* 20 programs with planted slow spots.
+*Attack it with:* Every part of this that the order can already run: 20 programs with planted slow spots.
 
-*Finished when:* The top suggestion names the planted cause in 19 of 20.
+*Finished when:* This order's part works and leaves nothing that would keep G10 from the full bar, which is measured once, in G10: The top suggestion names the planted cause in 19 of 20.
 
 **Start in**  `apps/order_service` · `apps/relay` · `tools/dist`
 
@@ -3238,6 +3250,8 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 *Finished when:* Four different machines stay in step for one million ticks, and rollback of 10 ticks fits in one frame.
 
+**Needs outside help to finish**  **Hardware.** A mid range graphics card for the million instances, and a second host.
+
 **Start in**  `apps/apex_vela` · `apps/slime_editor` · `apps/slime_studio` · `packages/geom_3d`
 
 #### Y08 · Bring scripting and automation into the toolchain
@@ -3274,7 +3288,7 @@ Deliver semantic rename, extract function, inline, organize imports, move module
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**An editor experience people love.** Completion, references and quick fixes exist. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.
+**An editor experience people love.** Completion, references and quick fixes exist. Make completion know types and effects. Add rename, signature help, inline hints for borrows and cost and safe refactors, in VS Code, Zed, JetBrains, Neovim and Emacs.
 
 *Attack it with:* Scripted sessions on large projects and random edits with broken code.
 
@@ -3380,7 +3394,7 @@ Work out the worst stack, allocation and number of steps for a function, with lo
 **Prerequisites**  [P09](work/P09.md) · [D10](work/D10.md) · [K01](work/K01.md)  
 **Coordination keys**  kernel
 
-A Linux module interface first, then a small kernel of our own with paging, processes, a network stack and a real device driver with bounded DMA and recovery. Check lifetime and layout duties at every edge with C. This carries the roadmap's kernels and operating systems direction into v0.1.0.
+A Linux module interface first, then a small kernel of our own with paging, processes, a network stack and real device drivers for storage and network with bounded DMA and recovery. Check lifetime and layout duties at every edge with C. This carries the roadmap's kernels and operating systems direction into v0.1.0.
 
 **Proof**  Boot in an emulator and on a real machine; run the module under the kernel's own checkers. Finished when: Our kernel boots and serves a web page, and the module passes a sustained stress run.
 
@@ -3499,11 +3513,11 @@ Freeze hosts, peer commits, toolchain flags, input distributions, workload weigh
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Write Slime's own final exam.** Freeze 200 programs people really write, with inputs, outputs and limits on time, memory and size: tools, servers, games, kernels, device drivers, apps, data jobs and models. 40 are ports of common Rust program shapes. A fresh agent with only the docs writes each one, so the exam also measures how learnable Slime is.
+**Write Slime's own final exam.** Register the exam from H05 with the other comparisons: who keeps the hidden tests, how answers are scored and which limits count. Never build a second exam.
 
-*Attack it with:* Each answer is checked by a hidden test set written by a different agent.
+*Attack it with:* Try to read a hidden test from an implementation workspace, and score one planted wrong answer.
 
-*Finished when:* The exam is frozen by hash before any language ticket starts, with a first honest score.
+*Finished when:* The rules are fixed before the first answer is scored, and the exam's hash joins the register when H05 freezes it.
 
 **Start in**  `bench/v008/manifest.toml` · `bench/v008/peers` · `bench/v008/agents` · `docs/v0.0.8-roadmap.md`
 
@@ -3636,6 +3650,16 @@ Compare a checked private edit, public API change, ownership repair, deployment 
 
 **Proof**  Meet all developer-loop ceilings. Verify the incremental output against the clean result after every trial. Report p95, memory and invalidation fanout across 100k and 1M lines. Withhold advantage claims unless matched peer trials meet the declared interval.
 
+##### Raised bar
+
+This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
+
+**Change one function, run it at once.** A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.
+
+*Attack it with:* Random edits, comparing the patched program with a fresh build.
+
+*Finished when:* An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
+
 **Start in**  `bench/v008/editor` · `bench/v008/ci` · `bench/v008/peers`
 
 #### Q09 · Rehearse a complete release locally
@@ -3748,7 +3772,7 @@ Replace one complete production application in Rust with Slime, piece by piece, 
 
 The scorecard has a Required column and a Moonshot column. Required must pass. This order works the Moonshot column inside v0.1.0 instead of leaving it for later: measure every row, open one focused improvement for each row that is not there yet, and repeat until each row is met or the evidence shows what blocks it.
 
-**Proof**  For every row: the measured value, the exact commit and host, and each attempt made. A row that is not met is reported as not met with its best result. It is never moved, relabelled or quietly dropped. Finished when: every Moonshot row is met, or has at least three recorded attempts by different agents, an explained limit and a decision by the project owner.
+**Proof**  For every row: the measured value, the exact commit and host, and each attempt made. A row that is not met is reported as not met with its best result. It is never moved, relabelled or quietly dropped. Finished when: every Moonshot row is met, or has at least three recorded attempts by different agents, each with its own prediction, its own code change and its own measurements, an explained limit and a decision by the project owner.
 
 **Needs outside help to finish**  **People.** The project owner's decision on any stretch target the evidence says can't be reached.
 

@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parent
 LEDGER = "v0.1.0/ledger"
 INTEGRATION = "v0.1.0/integration"
 NEXT = "v0.1.0/next"
+EVIDENCE = "docs/v0.1.0/evidence/orders"
 TABLES = ("accepted", "provisional", "review", "active", "held")
 EMPTY = {name: {} for name in TABLES}
 
@@ -116,13 +117,15 @@ def check_kept(plan, old):
         if not mine:
             lost.append(f'order {job["id"]} is gone')
             continue
-        for field in ("title", "deliverable", "proof"):
+        for field in ("title", "deliverable", "proof", "lane", "brief"):
             if mine[field] != job[field]:
                 lost.append(f'{job["id"]} {field} was changed')
-        for field in ("needs", "review_gates", "raise", "external", "inherited"):
+        for field in ("needs", "review_gates", "raise", "external", "inherited", "locks", "anchors", "writes"):
             for item in job.get(field, []):
                 if item not in mine.get(field, []):
                     lost.append(f'{job["id"]} lost part of its {field}')
+        if len(mine.get("external", [])) > len(job.get("external", [])):
+            lost.append(f'{job["id"]} got a new outside check, which would let it pass as open. Use accept --missed instead')
     for group, key in (("gates", "id"), ("inherited", "number")):
         now_has = {row[key]: row for row in plan[group]}
         for row in old[group]:
@@ -134,6 +137,33 @@ def check_kept(plan, old):
     if plan["publication_authorized"] != old["publication_authorized"]:
         lost.append("the publication setting was changed")
     require(not lost, "the plan got weaker. Only the project owner may do that: " + "; ".join(lost[:12]))
+
+
+def section(text, title):
+    """The lines of one Markdown section, up to the next heading of the same level."""
+    lines, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside = line[3:].strip() == title
+        elif inside and line.strip():
+            lines.append(line)
+    return lines
+
+
+def check_rules(repo, ref, top):
+    """The scorecard and the rules against nerfs may grow. No line of them may go or change."""
+    here = ROOT.relative_to(top).as_posix()
+    watched = ((f"{here}/SCORECARD.md", None), (f"{here}/ROADMAP.md", ["The rules nobody may break"]), ("AGENTS.md", ["No nerfs", "Never"]))
+    lost = []
+    for path, titles in watched:
+        found = git(repo, "show", f"{ref}:{path}", ok=False)
+        if found.returncode:
+            continue
+        mine = (top / path).read_text(encoding="utf-8") if (top / path).is_file() else ""
+        pairs = [(found.stdout.splitlines(), mine.splitlines())] if titles is None else [(section(found.stdout, t), section(mine, t)) for t in titles]
+        for old, new in pairs:
+            lost += [f'{path}: "{line[:90]}"' for line in old if line.strip() and line not in set(new)]
+    require(not lost, "a rule or a scorecard line was changed or removed. Only the project owner may do that: " + "; ".join(lost[:8]))
 
 
 def ancestors(jobs, name, seen=None):
@@ -368,6 +398,46 @@ def full(ledger, commit):
     return git(ledger.repo, "rev-parse", "--verify", commit + "^{commit}").stdout.strip()
 
 
+REGISTERS = {"Cargo.toml", "lib.rs", "mod.rs", "main.rs"}
+
+
+def allowed(path, status, added, removed, own, name):
+    """Claimed files, the order's evidence, new test files and a few lines in shared lists."""
+    if path.startswith(f"{EVIDENCE}/{name}/") or any(path == p or path.startswith(p + "/") for p in own):
+        return True
+    parts = path.split("/")
+    if status == "A" and "tests" in parts[:-1]:
+        return True
+    return parts[-1] == "Cargo.lock" or (parts[-1] in REGISTERS and status == "M" and added <= 20 and removed <= 5)
+
+
+def check_work(ledger, jobs, name, record, commit, evidence, where):
+    """Finished work is pushed, new, documented and inside the files its order holds."""
+    repo = ledger.repo
+    require(not git(repo, "cat-file", "-e", commit + "^{commit}", ok=False).returncode, f"{commit[:12]} is not in this clone")
+    branch = record.get("branch") if isinstance(record, dict) else None
+    pushed = ledger.heads().get(branch or work_branch(jobs[name]))
+    require(pushed == commit, f"push {commit[:12]} to {branch or work_branch(jobs[name])} first")
+    git(repo, "fetch", "-q", "--no-tags", ledger.remote, f"refs/heads/{where}")
+    base = git(repo, "rev-parse", "FETCH_HEAD").stdout.strip()
+    require(git(repo, "merge-base", "--is-ancestor", commit, base, ok=False).returncode, f"{commit[:12]} has nothing new. It is already in {where}")
+    clean_evidence(repo, name, commit, evidence)
+    kinds = [line.split("\t") for line in git(repo, "diff", "--no-renames", "--name-status", f"{base}...{commit}").stdout.splitlines()]
+    counts = {row[2]: row[:2] for row in (line.split("\t") for line in git(repo, "diff", "--no-renames", "--numstat", f"{base}...{commit}").stdout.splitlines())}
+    own, outside = paths(jobs[name], record), []
+    for status, path in kinds:
+        added, removed = (int(n) if n.isdigit() else 10**9 for n in counts.get(path, ("-", "-")))
+        if not allowed(path, status[0], added, removed, own, name):
+            outside.append(path)
+    require(not outside, f"{name} doesn't hold {', '.join(outside[:8])}. Add them with: swarm.py renew {name} --agent YOU --writes PATHS")
+
+
+def clean_evidence(repo, name, commit, evidence):
+    path = clean(evidence)
+    require(path.startswith(f"{EVIDENCE}/{name}/"), f"evidence for {name} belongs in {EVIDENCE}/{name}/")
+    require(not git(repo, "cat-file", "-e", f"{commit}:{path}", ok=False).returncode, f"{path} is not in {commit[:12]}")
+
+
 def describe(jobs, name, done):
     job = jobs[name]
     where = base_branch(jobs, name, done)
@@ -420,13 +490,15 @@ def act(args, plan, jobs, ledger):
                 return f"release {name} by {agent}: {args.reason or 'no reason given'}"
             if args.action == "renew":
                 record["until"] = stamp(now() + timedelta(hours=args.hours))
-                if args.writes:
-                    record["writes"] = sorted({clean(p) for p in args.writes.split(",") if p.strip()})
+                if args.writes:  # adds to what the order already holds
+                    record["writes"] = sorted(paths(jobs[name], record) | {clean(p) for p in args.writes.split(",") if p.strip()})
                 return f"renew {name} by {agent}"
             require(args.commit and args.evidence, "submit needs --commit and --evidence")
+            commit = full(ledger, args.commit)
+            check_work(ledger, jobs, name, record, commit, args.evidence, base_branch(jobs, name, done))
             del state["active"][name]
             record.pop("until", None)
-            record.update(commit=full(ledger, args.commit), evidence=args.evidence, submitted=stamp(now()))
+            record.update(commit=commit, evidence=args.evidence, submitted=stamp(now()))
             state["review"][name] = record
             return f"submit {name} by {agent}"
         if args.action == "return":
@@ -444,6 +516,9 @@ def act(args, plan, jobs, ledger):
             commit = full(ledger, args.commit)
             where = base_branch(jobs, name, done)
             require(merged(ledger, commit, where), f"{commit[:12]} is not merged into {where} yet")
+            require(not git(ledger.repo, "merge-base", "--is-ancestor", record["commit"], commit, ok=False).returncode,
+                    f'{commit[:12]} does not contain the submitted {record["commit"][:12]}. Merge that one, without squashing')
+            clean_evidence(ledger.repo, name, commit, args.evidence)
             entry = {"author": record["agent"], "reviewer": args.reviewer, "commit": commit,
                      "evidence": args.evidence, "at": stamp(now())}
             final = name == plan["decision"]
@@ -468,6 +543,9 @@ def act(args, plan, jobs, ledger):
             record = state["provisional"].pop(name, None)
             require(record, f"{name} has no open check")
             require(args.reviewer.strip().casefold() != record["author"].strip().casefold(), "the author can't review")
+            if record.get("missed"):
+                require(args.decision, "a missed target closes only with --decision: the project owner's own words and where they were written")
+                record["decision"] = args.decision
             record["closed"] = {"what": record.pop("open"), "reviewer": args.reviewer, "evidence": args.evidence, "at": stamp(now())}
             state["accepted"][name] = record
             return f"close {name} by {args.reviewer}"
@@ -507,7 +585,7 @@ def status(plan, jobs, state):
     elif final in state["held"]:
         print("AGENTS FINISHED: everything agents can do is accepted. The open checks above are for the project owner.")
     elif not ids and not state["active"] and not state["review"]:
-        print("STUCK: nothing is running and nothing can start. Check the ledger.")
+        print("STUCK: nothing is running and nothing can start. See 'When status says STUCK' in START-HERE.md.")
 
 
 def external(jobs, state=None):
@@ -541,6 +619,7 @@ def main():
     parser.add_argument("--open", help="the exact people, hardware or money check that is still missing")
     parser.add_argument("--missed", help="a target that was really tried and not reached, with the best result. For the owner to decide")
     parser.add_argument("--second", help="a second independent reviewer, needed with --missed")
+    parser.add_argument("--decision", help="close: the project owner's own words on a missed target, and where they were written")
     parser.add_argument("--reason")
     parser.add_argument("--against", help="verify: a commit whose plan must still be fully present")
     args = parser.parse_args()
@@ -561,6 +640,7 @@ def main():
             print(f"No older plan at {args.against}. Nothing to compare.")
         else:
             check_kept(plan, parse(found.stdout))
+            check_rules(args.repo, args.against, top)
             print(f"Nothing was dropped or reworded since {args.against}.")
     if args.action == "init":
         return init(ledger, args)
