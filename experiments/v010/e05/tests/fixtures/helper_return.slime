@@ -1,0 +1,7 @@
+fn pick(s: str) -> str { s }
+fn main() {
+    let mut o = String.from("alpha beta alpha beta alpha beta")
+    let x = pick(o.as_str())
+    o.clear()
+    println(x)
+}

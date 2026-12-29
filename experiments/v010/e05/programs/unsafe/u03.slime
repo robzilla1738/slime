@@ -1,0 +1,7 @@
+fn main() {
+    let mut s = String.from("alpha beta alpha beta alpha beta")
+    let mut v: Vec<str> = Vec.new()
+    v.insert(0usize, s.as_str())
+    s.push_str(" more text")
+    println(v[0])
+}
