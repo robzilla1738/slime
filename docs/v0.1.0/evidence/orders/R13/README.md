@@ -1,5 +1,53 @@
 # R13 · Repair editor identity after a move
 
+## Queue rehearsal e14 on the 961-file corpus
+
+The independent review `bae3b4af` included the equal-length trust
+header test `64d7e02b`. The merged tree of `526e9d9d` has exactly the
+same tree ID as the failed rehearsal,
+`cf7573c2f4dd496da9fe8019c8265a144ab88170`. Two additional files from
+R11 and a changed standard library altered the seeded edit stream.
+
+| Failure | Cause | Correction | Proof |
+| --- | --- | --- | --- |
+| Removing `slab_axis` changed the hover at byte 1511 in `packages/geom_3d/src/lib.slime` | A broken sibling branch stopped contributing type constraints, so the checker gave the final `None` a fresh type variable even though the enclosing function declared an option return type | `fd8517be` uses the expected option when checking the builtin and keeps inference for an unconstrained `None` | `493c5b5a`, with the expression location corrected in `46c3a524`, checks the hover and the full index before, during and after deletion |
+
+The failure occurred on this file's second edit with decimal seed
+`4815162342`. The focused control produced `Option<_3>` in the live
+session and `Option<_7>` after a fresh check. The test requires
+`Option<f32>` in all four generations, including the one with the
+deleted helper. It still compares every diagnostic and navigation
+row. The fix changes type checking and preserves the normal type
+formatter and full equality checks.
+
+Run on `46c3a524` for the focused failure and
+`fd8517beaabc413936986118a13c29cbafb9ea54` for the repaired version.
+The environment is the same as in the earlier local measurements.
+
+```sh
+cargo test --release --locked --offline -p slime-db --test editor_identity removed_geometry_helper
+cargo test --release --locked --offline -p slime-db --test editor_identity
+cargo test --release --locked --offline -p slime-db --test r13_repo_attack -- --nocapture
+R13_ATTACK_EDITS=100000 R13_ATTACK_SEED=4815162342 \
+    cargo test --release --locked --offline -p slime-db --test r13_repo_attack -- --nocapture
+```
+
+Both 100,000-edit repository trials passed in parallel on all 961 files,
+59.11 s with seed `0x123456789abcdef0` and 59.29 s with
+`0x11f018be6`. The editor suite passed all 19 cases in 13.58 s including
+the 10,000 mixed edits. No ignored or filtered cases in those three
+runs. SHA-256 digests of the local logs follow.
+
+```text
+5c8e76b5867e803497ec1e23f451bfc4fa81933181ba700e7df37ada45255fce  geom-before.log
+b88477d3b7a3583e0b165ea8003beae3e7c4337733d32bc5d9cc5bea2193cb60  geom-original.log
+4c0bddc67ce2873b110600fc3ba00a59c300f68b3495ee5fb8c3922f42174cf5  geom-merge-control.log
+a5f450815bb22ebecfb643782517310ea16c7231e2fd5cc33924c3bc01c7318e  geom-after.log
+dd2bd58219e9fb1f041979373ce7240bccebd46d261635d0c61f4eac7efe7834  geom-seed1.log
+56d38f80d71566c189a152d93522073ba97e13a500c2cfc2d186f43e82e5cd73  geom-seed2.log
+c41d7d28f01b2deed0ef07b3d2c2f7514b590b9179b19f96ddc91beae0cd9cd2  geom-edits.log
+```
+
 ## Second return, preserving module trust across recovery
 
 Cypress ran a second seed (`4815162342`) against `86fea2be` and found
