@@ -121,19 +121,6 @@
   }
  },
  "active": {
-  "R04": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
-   "since": "2026-12-29T12:03:13Z",
-   "until": "2026-12-30T00:08:14Z",
-   "writes": [
-    "crates/slime-lower/tests/r04_generated.rs",
-    "crates/slime-lower/tests/r04_sort_reborrows.rs",
-    "crates/slime-mir/src/move_states.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/tests/passes.rs"
-   ]
-  },
   "R08": {
    "agent": "alder",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
@@ -255,6 +242,21 @@
     "tools/ci_result.mjs",
     "tools/tests/ci_result.test.mjs",
     "tools/tests/ci_wiring.test.mjs"
+   ]
+  },
+  "R04": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
+   "commit": "f67727909f6b3897d143e1dbbecb6f84627904b4",
+   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
+   "since": "2026-12-29T12:03:13Z",
+   "submitted": "2026-12-29T12:13:42Z",
+   "writes": [
+    "crates/slime-lower/tests/r04_generated.rs",
+    "crates/slime-lower/tests/r04_sort_reborrows.rs",
+    "crates/slime-mir/src/move_states.rs",
+    "crates/slime-mir/src/ownership.rs",
+    "crates/slime-mir/tests/passes.rs"
    ]
   }
  }
