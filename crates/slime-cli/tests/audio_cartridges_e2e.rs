@@ -249,13 +249,12 @@ fn dsp_cartridge_builds_and_verifies_web_worklet_and_clap() {
     // Node test: SPSC concurrency (worker_threads producer + worklet consumer), overflow,
     // 64/128/256-frame bit-exact parity, pure-sine THD+N, zero growth, and reference PCM dump.
     let wasm_ref_pcm = tmp.0.join("wasm_ref.f32");
-    let node_script = format!(
-        r#"
+    let node_script = r#"
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import {{ Worker }} from "node:worker_threads";
-import {{ SlimeSpscRing }} from "./slime_worklet.mjs";
-import {{ SlimeDspCartridgeProcessor, DSP_CMD_LAYOUT }} from "./dsp_cartridge.worklet.mjs";
+import { Worker } from "node:worker_threads";
+import { SlimeSpscRing } from "./slime_worklet.mjs";
+import { SlimeDspCartridgeProcessor, DSP_CMD_LAYOUT } from "./dsp_cartridge.worklet.mjs";
 
 const wasmBytes = fs.readFileSync("./dsp_cartridge.wasm");
 assert.equal(DSP_CMD_LAYOUT.byteLength, 16);
@@ -265,22 +264,22 @@ assert.equal(DSP_CMD_LAYOUT.offsets.key, 8);
 assert.equal(DSP_CMD_LAYOUT.offsets.velocity, 12);
 
 // 1. Overflow accounting + header validation + larger aligned strideBytes support.
-const smallRing = new SlimeSpscRing({{ capacity: 4, strideBytes: 16 }});
+const smallRing = new SlimeSpscRing({ capacity: 4, strideBytes: 16 });
 for (let i = 0; i < 4; i++) assert.equal(smallRing.noteOn(0, 60 + i, 0.5), true);
 assert.equal(smallRing.noteOn(0, 64, 0.5), false);
 assert.equal(smallRing.dropped, 1);
 
-const makeBadSab = (cap, stride, magic = 0x534c5247, version = 1, bytes = 64 + Math.max(cap, 0) * Math.max(stride, 0)) => {{
+const makeBadSab = (cap, stride, magic = 0x534c5247, version = 1, bytes = 64 + Math.max(cap, 0) * Math.max(stride, 0)) => {
   const sab = new SharedArrayBuffer(bytes);
-  if (bytes >= 64) {{
+  if (bytes >= 64) {
     const c = new Int32Array(sab, 0, 16);
     Atomics.store(c, 0, magic);
     Atomics.store(c, 1, version);
     Atomics.store(c, 2, cap);
     Atomics.store(c, 3, stride);
-  }}
+  }
   return sab;
-}};
+};
 for (const bad of [
   new ArrayBuffer(128),
   makeBadSab(4, 16, 0xdeadbeef, 1),
@@ -289,59 +288,59 @@ for (const bad of [
   makeBadSab(4, 8),
   makeBadSab(4, 18),
   makeBadSab(4, 16, 0x534c5247, 1, 80),
-]) {{
-  assert.throws(() => new SlimeDspCartridgeProcessor({{ processorOptions: {{ wasmBytes, ringBuffer: bad, sampleRate: 48000 }} }}));
-}}
-const wideRing = new SlimeSpscRing({{ capacity: 8, strideBytes: 24 }});
-const wideProc = new SlimeDspCartridgeProcessor({{
-  processorOptions: {{ wasmBytes, ringBuffer: wideRing.buffer, maxBlockFrames: 256, sampleRate: 48000 }},
-}});
+]) {
+  assert.throws(() => new SlimeDspCartridgeProcessor({ processorOptions: { wasmBytes, ringBuffer: bad, sampleRate: 48000 } }));
+}
+const wideRing = new SlimeSpscRing({ capacity: 8, strideBytes: 24 });
+const wideProc = new SlimeDspCartridgeProcessor({
+  processorOptions: { wasmBytes, ringBuffer: wideRing.buffer, maxBlockFrames: 256, sampleRate: 48000 },
+});
 assert.ok(wideRing.setParam(0, 0.5));
 assert.ok(wideRing.noteOn(0, 69, 1.0));
 const wl = new Float32Array(64), wr = new Float32Array(64);
-assert.equal(wideProc.process([], [[wl, wr]], {{}}), true);
+assert.equal(wideProc.process([], [[wl, wr]], {}), true);
 assert.equal(wideRing.commandsConsumed, 2);
 assert.ok(Math.abs(wl[10]) > 0.01);
 
 // 2. Real cross-thread SPSC concurrency test (2000 ordered commands across wrapping 16-slot ring).
-const concRing = new SlimeSpscRing({{ capacity: 16, strideBytes: 16 }});
-const concProc = new SlimeDspCartridgeProcessor({{
-  processorOptions: {{ wasmBytes, ringBuffer: concRing.buffer, maxBlockFrames: 256, sampleRate: 48000 }},
-}});
+const concRing = new SlimeSpscRing({ capacity: 16, strideBytes: 16 });
+const concProc = new SlimeDspCartridgeProcessor({
+  processorOptions: { wasmBytes, ringBuffer: concRing.buffer, maxBlockFrames: 256, sampleRate: 48000 },
+});
 const TOTAL = 2000;
 const workerFile = "./_spsc_producer.mjs";
 fs.writeFileSync(workerFile, `
-  import {{ workerData, parentPort }} from "node:worker_threads";
-  import {{ SlimeSpscRing }} from "./slime_worklet.mjs";
-  const ring = new SlimeSpscRing({{ buffer: workerData.sab, capacity: 16, strideBytes: 16 }});
+  import { workerData, parentPort } from "node:worker_threads";
+  import { SlimeSpscRing } from "./slime_worklet.mjs";
+  const ring = new SlimeSpscRing({ buffer: workerData.sab, capacity: 16, strideBytes: 16 });
   const pauseBuf = new Int32Array(new SharedArrayBuffer(4));
   let retries = 0;
-  for (let i = 0; i < workerData.total; i++) {{
-    while (!ring.pushCommand(2, 0, 2, i % 4)) {{
+  for (let i = 0; i < workerData.total; i++) {
+    while (!ring.pushCommand(2, 0, 2, i % 4)) {
       retries += 1;
       Atomics.wait(pauseBuf, 0, 0, 1);
-    }}
-  }}
+    }
+  }
   parentPort.postMessage(retries);
 `);
-const worker = new Worker(new URL(workerFile, import.meta.url), {{
-  workerData: {{ sab: concRing.buffer, total: TOTAL }},
-}});
+const worker = new Worker(new URL(workerFile, import.meta.url), {
+  workerData: { sab: concRing.buffer, total: TOTAL },
+});
 let workerErr = null;
 let workerDone = false;
 let workerRetries = -1;
-worker.on("error", (err) => {{ workerErr = err; }});
-worker.on("message", (r) => {{ workerRetries = r; workerDone = true; }});
+worker.on("error", (err) => { workerErr = err; });
+worker.on("message", (r) => { workerRetries = r; workerDone = true; });
 const dummyL = new Float32Array(64);
 const dummyR = new Float32Array(64);
 const deadline = Date.now() + 10_000;
-while ((!workerDone || concRing.commandsConsumed < TOTAL) && !workerErr) {{
-  concProc.process([], [[dummyL, dummyR]], {{}});
+while ((!workerDone || concRing.commandsConsumed < TOTAL) && !workerErr) {
+  concProc.process([], [[dummyL, dummyR]], {});
   if (Date.now() > deadline) throw new Error("SPSC worker timed out");
-  if (!workerDone && concRing.available === 0) {{
+  if (!workerDone && concRing.available === 0) {
     await new Promise((r) => setImmediate(r));
-  }}
-}}
+  }
+}
 await worker.terminate();
 if (workerErr) throw workerErr;
 assert.equal(concRing.commandsConsumed, TOTAL);
@@ -349,11 +348,11 @@ assert.equal(concRing.dropped, workerRetries);
 assert.equal(concRing.faultCode, 0);
 
 // 3. Bit-exact PCM parity across 64 / 128 / 256 frames + no memory growth + THD+N.
-function render(blockSize, totalSamples, gain = 0.5) {{
-  const ring = new SlimeSpscRing({{ capacity: 64, strideBytes: 16 }});
-  const proc = new SlimeDspCartridgeProcessor({{
-    processorOptions: {{ wasmBytes, ringBuffer: ring.buffer, maxBlockFrames: 256, sampleRate: 48000 }},
-  }});
+function render(blockSize, totalSamples, gain = 0.5) {
+  const ring = new SlimeSpscRing({ capacity: 64, strideBytes: 16 });
+  const proc = new SlimeDspCartridgeProcessor({
+    processorOptions: { wasmBytes, ringBuffer: ring.buffer, maxBlockFrames: 256, sampleRate: 48000 },
+  });
   const initMemBytes = proc._memory.buffer.byteLength;
   assert.ok(ring.setParam(0, gain));
   assert.ok(ring.setParam(1, 1.0));
@@ -364,44 +363,43 @@ function render(blockSize, totalSamples, gain = 0.5) {{
   const out = new Float32Array(blocks * blockSize);
   const l = new Float32Array(blockSize);
   const r = new Float32Array(blockSize);
-  for (let b = 0; b < blocks; b++) {{
-    assert.equal(proc.process([], [[l, r]], {{}}), true);
+  for (let b = 0; b < blocks; b++) {
+    assert.equal(proc.process([], [[l, r]], {}), true);
     for (let i = 0; i < blockSize; i++) assert.equal(l[i], r[i]);
     out.set(l, b * blockSize);
-  }}
+  }
   assert.equal(proc._memory.buffer.byteLength, initMemBytes, "linear memory must not grow in process()");
   assert.equal(ring.faultCode, 0);
   return out.slice(0, totalSamples);
-}}
+}
 
 const N = 1200; // exact 11 cycles of 440 Hz @ 48 kHz
 const p64 = render(64, N, 0.5);
 const p128 = render(128, N, 0.5);
 const p256 = render(256, N, 0.5);
-for (let i = 0; i < N; i++) {{
-  assert.equal(p64[i], p128[i], `64 vs 128 mismatch at ${{i}}`);
-  assert.equal(p256[i], p128[i], `256 vs 128 mismatch at ${{i}}`);
+for (let i = 0; i < N; i++) {
+  assert.equal(p64[i], p128[i], `64 vs 128 mismatch at ${i}`);
+  assert.equal(p256[i], p128[i], `256 vs 128 mismatch at ${i}`);
   // Compare against independent f32 sine reference (note 69 = 440 Hz, gain=0.5, pan=0.5).
   const expected = 0.25 * (0.5 * 0.5 * 1.4142135) * Math.sin((2 * Math.PI * 440 * i) / 48000);
-  assert.ok(Math.abs(p128[i] - expected) < 1e-4, `sample ${{i}}: got=${{p128[i]}} exp=${{expected}}`);
-}}
+  assert.ok(Math.abs(p128[i] - expected) < 1e-4, `sample ${i}: got=${p128[i]} exp=${expected}`);
+}
 // THD+N check.
 let sumSq = 0, re = 0, im = 0;
 const w = (2 * Math.PI * 440) / 48000;
-for (let i = 0; i < N; i++) {{
+for (let i = 0; i < N; i++) {
   sumSq += p128[i] * p128[i];
   re += p128[i] * Math.cos(w * i);
   im += p128[i] * Math.sin(w * i);
-}}
+}
 const amp = (2 / N) * Math.hypot(re, im);
 const thdnDb = 10 * Math.log10(Math.max(sumSq / N - 0.5 * amp * amp, 1e-18) / (0.5 * amp * amp));
-assert.ok(thdnDb < -70, `THD+N too high: ${{thdnDb}} dB`);
+assert.ok(thdnDb < -70, `THD+N too high: ${thdnDb} dB`);
 fs.writeFileSync(process.env.SLIME_PCM_REF, Buffer.from(p128.buffer));
-console.log(`NODE_WORKLET_OK:thdn=${{thdnDb.toFixed(2)}}dB`);
-"#,
-    );
+console.log(`NODE_WORKLET_OK:thdn=${thdnDb.toFixed(2)}dB`);
+"#;
     let node_test_path = worklet_dir.join("_node_worklet_test.mjs");
-    fs::write(&node_test_path, &node_script).expect("write node test script");
+    fs::write(&node_test_path, node_script).expect("write node test script");
     let node_out = run_ok(
         Command::new("node")
             .current_dir(&worklet_dir)
@@ -418,30 +416,28 @@ console.log(`NODE_WORKLET_OK:thdn=${{thdnDb.toFixed(2)}}dB`);
             .args([
                 "--input-type=module",
                 "-e",
-                &format!(
-                    r#"
+                r#"
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import {{ SlimeSpscRing }} from "./slime_worklet.mjs";
-import {{ SlimeDspCartridgeProcessor }} from "./dsp_cartridge.worklet.mjs";
+import { SlimeSpscRing } from "./slime_worklet.mjs";
+import { SlimeDspCartridgeProcessor } from "./dsp_cartridge.worklet.mjs";
 const rawRef = fs.readFileSync(process.env.SLIME_PCM_REF);
 const ref = new Float32Array(rawRef.buffer, rawRef.byteOffset, rawRef.byteLength / 4);
 const wasmBytes = fs.readFileSync("./dsp_cartridge.wasm");
-const ring = new SlimeSpscRing({{ capacity: 16, strideBytes: 16 }});
-const proc = new SlimeDspCartridgeProcessor({{
-  processorOptions: {{ wasmBytes, ringBuffer: ring.buffer, maxBlockFrames: 256, sampleRate: 48000 }},
-}});
+const ring = new SlimeSpscRing({ capacity: 16, strideBytes: 16 });
+const proc = new SlimeDspCartridgeProcessor({
+  processorOptions: { wasmBytes, ringBuffer: ring.buffer, maxBlockFrames: 256, sampleRate: 48000 },
+});
 ring.setParam(0, 0.5); ring.setParam(1, 1.0); ring.setParam(2, 0); ring.setParam(3, 0.5);
 ring.noteOn(0, 69, 1.0);
 const l = new Float32Array(128), r = new Float32Array(128);
-for (let i = 0; i < ref.length; i += 128) {{
-  proc.process([], [[l, r]], {{}});
+for (let i = 0; i < ref.length; i += 128) {
+  proc.process([], [[l, r]], {});
   const take = Math.min(128, ref.length - i);
   for (let j = 0; j < take; j++) assert.ok(Math.abs(l[j] - ref[i + j]) < 1e-6);
-}}
+}
 console.log("SIMD128_PARITY_OK");
 "#,
-                ),
             ])
             .env("SLIME_PCM_REF", &wasm_ref_pcm),
         "node web-worklet simd128 parity",

@@ -483,17 +483,25 @@ fn format_mir_value_for_main(mir: &MirModule, ty: &MirType, val: &Value, depth: 
     }
 }
 
+const NATIVE_BINARY_STDIO: &str = "#if defined(_WIN32)\n#include <io.h>\n#include <fcntl.h>\nstatic void __slime_binary_stdio(void) {\n  (void)_setmode(_fileno(stdout), _O_BINARY);\n  (void)_setmode(_fileno(stderr), _O_BINARY);\n}\n#else\nstatic void __slime_binary_stdio(void) {}\n#endif\n";
+
 fn build_result_main_harness(split_result: bool) -> String {
     let helpers = slime_llvm::result_main::c_format_helpers_extern(split_result);
     if split_result {
         format!(
-            "#include <stdint.h>\n#include <stdio.h>\n{helpers}extern int32_t __slime_result_main(void);\nint main(int argc, char **argv) {{\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"w\") : NULL;\n  if (!rf) return 2;\n  __slime_cli_ok_fp = rf;\n  int32_t rc = __slime_result_main();\n  fclose(rf);\n  return (int)rc;\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{helpers}{NATIVE_BINARY_STDIO}extern int32_t __slime_result_main(void);\nint main(int argc, char **argv) {{\n  __slime_binary_stdio();\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"wb\") : NULL;\n  if (!rf) return 2;\n  __slime_cli_ok_fp = rf;\n  int32_t rc = __slime_result_main();\n  fclose(rf);\n  return (int)rc;\n}}\n"
         )
     } else {
         format!(
-            "#include <stdint.h>\n#include <stdio.h>\n{helpers}extern int32_t __slime_result_main(void);\nint main(void) {{\n  return (int)__slime_result_main();\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{helpers}{NATIVE_BINARY_STDIO}extern int32_t __slime_result_main(void);\nint main(void) {{\n  __slime_binary_stdio();\n  return (int)__slime_result_main();\n}}\n"
         )
     }
+}
+
+fn build_native_args_harness() -> String {
+    format!(
+        "#include <stdint.h>\n#include <stdio.h>\n{NATIVE_BINARY_STDIO}extern int32_t __slime_user_main(int32_t, uintptr_t);\nint main(int argc, char **argv) {{\n  __slime_binary_stdio();\n  return (int)__slime_user_main((int32_t)argc, (uintptr_t)argv);\n}}\n"
+    )
 }
 
 pub(crate) fn value_to_json(val: &Value) -> String {
@@ -615,11 +623,11 @@ fn build_native_harness(
     };
     if split_result {
         Ok(format!(
-            "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(int argc, char **argv) {{\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"w\") : NULL;\n  if (!rf) return 2;\n{body}  fclose(rf);\n  return 0;\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{NATIVE_BINARY_STDIO}extern {ret_c} {fn_name}({decl_args});\nint main(int argc, char **argv) {{\n  __slime_binary_stdio();\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"wb\") : NULL;\n  if (!rf) return 2;\n{body}  fclose(rf);\n  return 0;\n}}\n"
         ))
     } else {
         Ok(format!(
-            "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n{body}  return 0;\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{NATIVE_BINARY_STDIO}extern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n  __slime_binary_stdio();\n{body}  return 0;\n}}\n"
         ))
     }
 }
@@ -3550,9 +3558,16 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                         && main_fn.param_locals().iter().map(|p| &p.ty)
                             .eq([&MirType::I32, &MirType::U64])
                     {
-                        // On the native 64-bit ABI, argc and argv arrive in
-                        // the same registers as Slime's (i32, usize).
-                        (emitted.llvm_ir, String::new())
+                        if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                            // Windows text-mode stdio would rewrite newlines in
+                            // printed and binary output; wrap the entry so the
+                            // process switches stdout/stderr to binary first.
+                            (rename_llvm_main(&emitted.llvm_ir), build_native_args_harness())
+                        } else {
+                            // On the native 64-bit ABI, argc and argv arrive in
+                            // the same registers as Slime's (i32, usize).
+                            (emitted.llvm_ir, String::new())
+                        }
                     } else {
                         return Err(
                             "invalid `main` signature: expected `fn main()`, `fn main() -> T`, or `fn main(argc: i32, argv: usize) -> i32`"
