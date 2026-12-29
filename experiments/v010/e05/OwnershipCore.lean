@@ -15,7 +15,7 @@ the two rules the E05 experiment studies:
 
 The file was built from clean in E05 with the already-installed Lean 4.33.1
 toolchain (see lean-toolchain and verify_lean.sh); the build has no warnings
-and the axiom audit covers all eight theorems.  It uses no escape hatches.
+and the final audit covers all eight theorems.  It uses no escape hatches.
 -/
 
 namespace Slime.E05
