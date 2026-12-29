@@ -162,6 +162,104 @@
           "properties": {"responses": {"type": "array", "items": {"$ref": "#/$defs/response"}}}
         }
       ]
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verified",
+        "outcomes"
+      ],
+      "properties": {
+        "verified": {
+          "const": true
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "request_id",
+                  "status",
+                  "op",
+                  "value"
+                ],
+                "properties": {
+                  "request_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "status": {
+                    "const": "ok"
+                  },
+                  "op": {
+                    "enum": [
+                      "clock.monotonic_ns",
+                      "fs.open",
+                      "fs.read",
+                      "fs.write",
+                      "fs.close",
+                      "net.tcp_connect",
+                      "process.env",
+                      "desktop.clipboard.read",
+                      "desktop.clipboard.write"
+                    ]
+                  },
+                  "value": {
+                    "type": "object"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "request_id",
+                  "status",
+                  "op",
+                  "code"
+                ],
+                "properties": {
+                  "request_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "status": {
+                    "const": "error"
+                  },
+                  "op": {
+                    "enum": [
+                      "clock.monotonic_ns",
+                      "fs.open",
+                      "fs.read",
+                      "fs.write",
+                      "fs.close",
+                      "net.tcp_connect",
+                      "process.env",
+                      "desktop.clipboard.read",
+                      "desktop.clipboard.write"
+                    ]
+                  },
+                  "code": {
+                    "enum": [
+                      "permission_denied",
+                      "path_escape",
+                      "not_found",
+                      "invalid_argument",
+                      "limit_exceeded",
+                      "io_error",
+                      "unsupported"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
     }
   }
 }

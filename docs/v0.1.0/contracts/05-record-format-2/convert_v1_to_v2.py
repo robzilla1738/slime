@@ -61,6 +61,26 @@ class Cursor:
             fail("E_CONVERT_STRUCTURE", "invalid UTF-8 string in v1 payload")
 
 
+def check_json_value(value, what):
+    if value is None or isinstance(value, bool) or isinstance(value, str):
+        return
+    if isinstance(value, int):
+        if value < -9007199254740991 or value > 9007199254740991:
+            fail("E_CONVERT_STRUCTURE", f"{what}: integer outside exact JSON range")
+        return
+    if isinstance(value, float):
+        fail("E_CONVERT_STRUCTURE", f"{what}: floating-point payload is not allowed")
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            check_json_value(item, f"{what}[{idx}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            check_json_value(item, f"{what}.{key}")
+        return
+    fail("E_CONVERT_STRUCTURE", f"{what}: unsupported JSON value")
+
+
 def main():
     wire = sys.stdin.buffer.read()
     if len(wire) < 24:
@@ -108,6 +128,7 @@ def main():
             fail("E_CONVERT_STRUCTURE", f"v1 event {idx}: invalid payload JSON: {exc}")
         if canon(payload) != raw_payload or not isinstance(payload, dict):
             fail("E_CONVERT_STRUCTURE", f"v1 event {idx}: payload is not canonical JSON object")
+        check_json_value(payload, f"v1 event {idx} payload")
         kind_name = next((name for name, kid in KINDS.items() if kid == kind_id), None)
         if kind_name is None:
             fail("E_CONVERT_STRUCTURE", f"v1 event {idx}: unknown kind id {kind_id}")

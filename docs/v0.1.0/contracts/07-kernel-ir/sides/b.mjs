@@ -96,6 +96,18 @@ function typeName(ty) {
   return ty.comparison ? "sampler_comparison" : "sampler";
 }
 
+function bindingDecl(binding) {
+  const head = `@group(${binding.group}) @binding(${binding.binding})`;
+  if (binding.space === "storage") {
+    const access = binding.access === "read" ? "read" : "read_write";
+    return `${head} var<storage, ${access}> ${binding.name}: array<${typeName(binding.ty.elem)}>;`;
+  }
+  if (binding.space === "uniform") {
+    return `${head} var<uniform> ${binding.name}: ${typeName(binding.ty)};`;
+  }
+  return `${head} var ${binding.name}: ${typeName(binding.ty)};`;
+}
+
 function checkExpr(expr, env, params, bindings, what) {
   if (!isObj(expr) || typeof expr.kind !== "string") fail("E_KERNEL_STRUCTURE", `${what}: malformed expr`);
   if (expr.kind === "const") {
@@ -200,10 +212,12 @@ function main() {
     const slotKey = `${binding.group}:${binding.binding}`;
     if (slots.has(slotKey)) fail("E_KERNEL_BINDING_DUP", `duplicate binding slot (${binding.group},${binding.binding})`);
     slots.add(slotKey);
-    if (previousSlot !== null && previousSlot >= slotKey) {
+    if (previousSlot !== null &&
+        (binding.group < previousSlot[0] ||
+         (binding.group === previousSlot[0] && binding.binding <= previousSlot[1]))) {
       fail("E_KERNEL_NONCANONICAL", "bindings must be sorted by (group, binding)");
     }
-    previousSlot = slotKey;
+    previousSlot = [binding.group, binding.binding];
     if (!["storage", "uniform", "handle"].includes(binding.space)) fail("E_KERNEL_STRUCTURE", `bindings[${idx}]: bad space`);
     if (!["read", "write", "read_write", "sample"].includes(binding.access)) fail("E_KERNEL_STRUCTURE", `bindings[${idx}]: bad access`);
     checkType(binding.ty, `bindings[${idx}].ty`);
@@ -240,29 +254,28 @@ function main() {
       fail("E_KERNEL_TYPE", `params[${idx}]: builtin must be vec3<u32>`);
     }
   }
-  if (!params.has("gid")) fail("E_KERNEL_STRUCTURE", "compute kernel needs gid global_invocation_id param");
-
   if (!Array.isArray(payload.body)) fail("E_KERNEL_STRUCTURE", "body must be an array");
   const env = new Map();
   const names = new Map();
+  const letNames = new Set();
+  let letCount = 0;
   const lines = [];
   for (const [idx, stmt] of payload.body.entries()) {
     if (!isObj(stmt) || typeof stmt.kind !== "string") fail("E_KERNEL_STRUCTURE", `body[${idx}] malformed`);
     if (stmt.kind === "let") {
       checkKeys(stmt, ["expr", "id", "kind", "name"], "E_KERNEL_STRUCTURE", `body[${idx}]`);
-      if (stmt.id !== idx) fail("E_KERNEL_BODY", `let id ${stmt.id} at index ${idx} is not dense`);
-      if (typeof stmt.name !== "string" || !IDENT.test(stmt.name) || names.size !== idx || [...names.values()].includes(stmt.name)) {
+      if (stmt.id !== letCount) fail("E_KERNEL_BODY", `let id ${stmt.id} at position ${letCount} is not dense`);
+      if (typeof stmt.name !== "string" || !IDENT.test(stmt.name) || letNames.has(stmt.name)) {
         fail("E_KERNEL_STRUCTURE", `body[${idx}]: let name must be a unique identifier`);
       }
       const ty = checkExpr(stmt.expr, env, params, bindings, `body[${idx}].expr`);
       env.set(stmt.id, ty);
       names.set(stmt.id, stmt.name);
+      letNames.add(stmt.name);
+      letCount += 1;
       lines.push(`  let ${stmt.name}: ${typeName(ty)} = ${formatExpr(stmt.expr, names)};`);
     } else if (stmt.kind === "store") {
       checkKeys(stmt, ["buffer", "index", "kind", "value"], "E_KERNEL_STRUCTURE", `body[${idx}]`);
-      if (stmt.id === undefined) {
-        // let ids are dense by statement index; a store cannot appear before all lets its refs need
-      }
       const binding = bindings.get(stmt.buffer);
       if (!binding) fail("E_KERNEL_STRUCTURE", `body[${idx}]: unknown buffer ${stmt.buffer}`);
       if (binding.space !== "storage") fail("E_KERNEL_BINDING_ACCESS", `body[${idx}]: store to non-storage ${stmt.buffer}`);
@@ -286,11 +299,7 @@ function main() {
     }
   }
 
-  const decl = [];
-  for (const binding of payload.bindings) {
-    const access = binding.access === "read" ? "read" : "read_write";
-    decl.push(`@group(${binding.group}) @binding(${binding.binding}) var<storage, ${access}> ${binding.name}: array<${typeName(binding.ty.elem)}>;`);
-  }
+  const decl = payload.bindings.map((binding) => bindingDecl(binding));
   const wg = payload.workgroup_size.join(", ");
   const paramText = payload.params.map((p) => `@builtin(${p.builtin}) ${p.name}: ${typeName(p.ty)}`).join(", ");
   const shader = [

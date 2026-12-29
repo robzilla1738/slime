@@ -2,25 +2,36 @@
 
 - Contract: `slime.queries`
 - Version: **1**
-- Encoding: canonical JSON envelope
+- Encoding: canonical JSON envelope; `schema.json` also has `$defs.result`
 - Sides: **A** `sides/a.py` (incremental query engine stub) → **B** `sides/b.mjs` (independent consumer / LSP verifier)
 - Unblocks: H13, B01; one query result and invalidation model for CLI, LSP and incremental builds
 
 ## Types
 
-- `Definition { id, signature, body }` — ids are unique in a revision and definitions are sorted by `id`. `signature_hash = sha256(UTF-8(signature))` hex and `body_hash = sha256(UTF-8(body))` hex.
-- `TestRef { name, uses: string[] }` — tests sorted by `name`, `uses` sorted unique and referring to definitions of the same revision.
-- `Diagnostic { code (E####), severity, message, def_id }` — sorted by `(code, def_id, message, severity)`.
-- `Revision { revision:u64, definitions: Definition[], tests: TestRef[], diagnostics: Diagnostic[] }` — revisions strictly increase.
-- `Query { seq:u64, revision, kind:"definition_fingerprints"|"diagnostics"|"affected"|"hover", def_id? }` — `seq` is dense from 1; `def_id` is required for `hover` and absent otherwise.
+- `Definition { id, signature, body }` — ids unique in a revision and sorted by `id` in wire. `signature_hash = sha256(UTF-8(signature))` lowercase hex and `body_hash = sha256(UTF-8(body))` lowercase hex.
+- `TestRef { name, uses: string[] }` — tests sorted by `name`; `uses` sorted unique and referring to definitions of the same revision.
+- `Diagnostic { code (^E[0-9]{4}$), severity:"error"|"warning"|"note"|"help", message, def_id }` — `def_id` refers to a definition of the same revision; sorted by `(code, def_id, message, severity)`.
+- `Revision { revision:u64, definitions, tests, diagnostics }` — revisions strictly increase.
+- `Query { seq:u64, revision, kind:"definition_fingerprints"|"diagnostics"|"affected"|"hover", def_id? }` — `seq` is dense from 1 query order; `def_id` is required for `hover` and absent otherwise.
 - `QueryResponse { seq, revision, kind, cache_hit, changed_sigs, changed_bodies, rechecked_defs, result }`.
-  - Invalidation of revision `r` is computed against `r-1` when present (else against empty): `changed_sigs` lists definition ids whose signature hash changed, `changed_bodies` ids whose body hash changed, `rechecked_defs` = sorted union.
+  - Invalidation of revision `r` is computed against `r-1` when a revision with number `r-1` exists (else against empty): `changed_sigs` lists definition ids whose signature hash changed or that did not exist before; `changed_bodies` ids whose body hash changed or that did not exist before; `rechecked_defs` = sorted unique union.
   - Cache key is `(revision, kind, def_id or "")`; the first query with a key has `cache_hit:false`, an exact repeat has `cache_hit:true`.
   - `definition_fingerprints` result is the sorted array `{id, signature_hash, body_hash}`.
   - `diagnostics` result is the revision's sorted diagnostic array.
   - `affected` result is `{affected_tests:[names]}` where tests whose `uses` intersect `rechecked_defs` are listed sorted.
   - `hover` result is `{id, signature, signature_hash, body_hash}` for `def_id`.
-- Wire payload: `{ revisions, queries, responses }` where Side A includes normalized revisions/queries and its answers; Side B re-derives every hash, invalidation list, cache decision and result from the definitions and rejects any disagreement (`E_QUERY_HASH`, `E_QUERY_INVALIDATION`, `E_QUERY_CACHE`, `E_QUERY_DIAGNOSTICS`, `E_QUERY_AFFECTED`, `E_QUERY_STRUCTURE`).
+- Wire payload: `{ revisions, queries, responses }` with normalized revisions/queries and Side A answers. Side B re-derives every hash, invalidation list, cache decision and result from the definitions and rejects any disagreement (`E_QUERY_HASH`, `E_QUERY_INVALIDATION`, `E_QUERY_CACHE`, `E_QUERY_DIAGNOSTICS`, `E_QUERY_AFFECTED`, `E_QUERY_STRUCTURE`, `E_QUERY_UNKNOWN_DEF`).
+- Side B result (`schema.json` `$defs.result`): `{valid:true, query_count, latest_revision, latest_fingerprints, cache_hit_seqs, changed_bodies_at_latest, latest_affected_tests, latest_diagnostics}` where:
+  - `query_count` = number of responses/queries; `latest_revision` = last revision in the sorted revision table;
+  - `latest_fingerprints` = fingerprint array computed from the latest revision's definitions;
+  - `cache_hit_seqs` = seq numbers of responses with `cache_hit:true`, in order;
+  - `changed_bodies_at_latest` = invalidation `changed_bodies` for the latest revision;
+  - `latest_affected_tests` = affected test names for the latest revision against its invalidation;
+  - `latest_diagnostics` = sorted diagnostics of the latest revision.
+
+### Side A input
+
+Input is `{revisions:[{revision, definitions, tests, diagnostics}], queries:[{seq, revision, kind, def_id?}]}`. Revisions must be strictly increasing positive integers; definitions have unique non-empty ids, unique test names, test uses referencing definitions of the same revision, diagnostics referencing existing definitions and valid codes/severities. Side A normalizes: definitions sorted by id; test `uses` sorted unique then tests sorted by name; diagnostics normalized then sorted by `(code,def_id,message,severity)`; queries must have `seq == index+1`, known kind, known revision, and `def_id` present only for `hover` and existing. It computes fingerprints, invalidation, cache hits and responses, and emits the wire. Errors: `E_QUERY_STRUCTURE`, `E_QUERY_UNKNOWN_DEF`.
 
 ## Example
 
@@ -48,7 +59,7 @@ Queries: v1 fingerprints, v1 diagnostics, v2 fingerprints, v2 affected, v2 hover
 
 ## Tiny stub
 
-- `sides/a.py` validates revisions/queries/tests, computes SHA-256 fingerprints, diffs each revision against the previous one, serves queries with the exact-key cache, and emits the canonical query log. Missing definitions/references fail `E_QUERY_UNKNOWN_DEF`; malformed input fails `E_QUERY_STRUCTURE`.
+- `sides/a.py` validates revisions/queries/tests, computes SHA-256 fingerprints, diffs each revision against the previous one, serves queries with the exact-key cache, and emits the canonical query log.
 - `sides/b.mjs` parses the log, re-validates canonical order and every response independently, then returns the latest summary above.
 
 ## Negative controls

@@ -87,6 +87,62 @@
         "packages": {"type": "array", "items": {"$ref": "#/$defs/package"}},
         "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "admitted",
+        "root",
+        "closure",
+        "edge_grants",
+        "grants"
+      ],
+      "properties": {
+        "admitted": {
+          "const": true
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "closure": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "edge_grants": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/capability"
+            }
+          }
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "edge",
+              "grant"
+            ],
+            "properties": {
+              "edge": {
+                "type": "string",
+                "minLength": 1
+              },
+              "grant": {
+                "$ref": "#/$defs/grant"
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

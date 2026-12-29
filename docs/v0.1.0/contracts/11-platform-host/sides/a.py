@@ -46,6 +46,8 @@ def parse_grants(raw, code):
     names = raw["env"]["names"]
     if not isinstance(names, list) or any(not isinstance(n, str) or not n for n in names):
         fail(code, "grants.env.names must be non-empty strings")
+    if len(set(names)) != len(names):
+        fail(code, "duplicate env name")
     check_keys(raw["fs"], ["open_limit", "roots"], code, "grants.fs")
     if not is_int(raw["fs"]["open_limit"]) or raw["fs"]["open_limit"] < 1:
         fail(code, "grants.fs.open_limit must be >= 1")

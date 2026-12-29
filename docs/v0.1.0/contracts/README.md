@@ -3,7 +3,7 @@
 Twelve short contracts written before the stage 2 splits and language work build on them. Each contract has:
 
 - `README.md` — the short contract: types, invariants, example and the tiny stub.
-- `schema.json` — JSON Schema 2020-12 for the contract's types.
+- `schema.json` — JSON Schema 2020-12 for the contract's types (top-level wire envelope, plus `$defs.result` for Side B's result where it is not the envelope).
 - `example.json` — canonical input, expected result, negative controls and (where relevant) conversion fixture.
 - `sides/a.py` and `sides/b.mjs` — two independently built halves: a Python producer and a Node.js consumer that share no code.
 - `contract.json` — identity, version, encoding, sides and converter registry.

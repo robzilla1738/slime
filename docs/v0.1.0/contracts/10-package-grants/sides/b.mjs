@@ -158,7 +158,7 @@ function main() {
     edgesByParent.get(edge.parent).push(edge);
   }
 
-  // Cycle detection on the reachable graph.
+  // Cycle detection across the whole package graph.
   const color = new Map();
   const visit = (name) => {
     color.set(name, 1);
@@ -169,7 +169,9 @@ function main() {
     }
     color.set(name, 2);
   };
-  visit(payload.root);
+  for (const name of [...packages.keys()].sort()) {
+    if ((color.get(name) || 0) === 0) visit(name);
+  }
 
   // Reachable closure.
   const closure = new Set();
@@ -208,7 +210,6 @@ function main() {
   const edgeGrants = {};
   const grantList = [];
   for (const edge of edges) {
-    if (!closure.has(edge.parent)) continue;
     const allowed = new Set(edge.capabilities);
     for (const grant of edge.grants) allowed.add(grant.capability);
     const required = reqOf(edge.child);
@@ -226,6 +227,7 @@ function main() {
       grantList.push({edge: key, grant});
     }
   }
+  grantList.sort((a, b) => (a.edge < b.edge ? -1 : a.edge > b.edge ? 1 : canon(a.grant) < canon(b.grant) ? -1 : canon(a.grant) > canon(b.grant) ? 1 : 0));
   fs.writeSync(1, canon({
     admitted: true,
     root: payload.root,

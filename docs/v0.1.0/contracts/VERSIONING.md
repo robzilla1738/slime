@@ -77,6 +77,12 @@ Every contract has exactly two tiny sides that share no code and run as separate
 - **Side A**, `sides/a.py` (Python 3, standard library only): reads the canonical JSON input from stdin and writes wire bytes to stdout. For a handshake contract it also supports `--mode verify` after the host replies.
 - **Side B**, `sides/b.mjs` (Node.js, standard library only): reads wire bytes from stdin, validates the envelope and payload, and writes one canonical JSON result to stdout with exit 0, or the error envelope with exit 2.
 
+Each contract's `README.md` and `schema.json` are sufficient without reading the other side's source:
+
+- `schema.json`'s top-level schema validates the logical wire envelope (or the decoded logical envelope for binary contracts), and its `$defs.result` validates Side B's result document where the result is not the envelope itself. `join.py` validates both.
+- `README.md` fixes Side A's input object, normalization/sorting rules, the exact Side B result shape, all error codes, and any deterministic text rendering (including whitespace).
+- A binary contract's Side B result is the canonical logical envelope validated by the top-level schema; there is no separate `$defs.result`.
+
 No side imports another file in this directory. `join.py` invokes Side A once, passes those exact bytes to Side B once (no retries or normalisation between them), and compares the result with the fixture. For `11-platform-host` the handshake is: A request -> B host responses -> A verify.
 
 To test a freshly written independent side, run:

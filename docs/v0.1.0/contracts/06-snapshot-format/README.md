@@ -4,6 +4,7 @@
 - Version: **1**
 - Encoding: binary frame `SLMSNP01` on the common frame from [VERSIONING.md](../VERSIONING.md); logical envelope uses `"encoding":"binary"`
 - Sides: **A** `sides/a.py` (snapshot writer) → **B** `sides/b.mjs` (snapshot restorer)
+- Side B result: the decoded logical envelope validated by the top-level `schema.json` (no separate `$defs.result`)
 - Unblocks: W01, T01; canonical pointer-free world and SoA table state
 
 ## Types
@@ -44,12 +45,12 @@ Canonical rules enforced by both sides:
 
 ## Example
 
-World `GameWorld` is a struct with sorted fields (`flags`, `name`, `ratio` = f32 `0xbf800000` (-1.0), `score` = 42, `tag` = u64 max as string, `vec` = `[1,2,3]`) and two sorted tables `players` (columns `active`, `id`, `score`; 2 rows; generations `[1,2,3]`, free list `[2]`) and `zones` (column `hp`, 1 row). Side A writes the binary frame; Side B restores exactly the logical envelope.
+World `GameWorld` is a struct with sorted fields (`flags`, `name`, `ratio` = f32 `0xbf800000` (-1.0), `score` = 42, `tag` = u64 max as string, `vec` = `[1,2,3]`) and two sorted tables `players` (columns `active`, `id`, `score`; 2 rows; generations `[1,2,3]`, free list `[2]`) and `zones` (column `hp`, 1 row). Side A input is this canonical logical envelope (`contract:"slime.snapshot", encoding:"binary", version:1`); Side A writes the binary frame and Side B restores exactly the logical envelope.
 
 ## Tiny stub
 
-- `sides/a.py` validates every type/range/order/table invariant and writes the `SLMSNP01` frame with FNV-1a checksum.
-- `sides/b.mjs` validates the frame, decodes every tag with a strict cursor, re-checks all invariants, and returns the canonical logical envelope.
+- `sides/a.py` validates every type/range/order/table invariant and writes the `SLMSNP01` frame with FNV-1a checksum. It caps nesting depth at 256, container counts at 1,000,000 and payload length at `u32::MAX`.
+- `sides/b.mjs` validates the frame, decodes every tag with a strict cursor, re-checks all invariants and trailing bytes, and returns the canonical logical envelope. Errors: `E_SNAPSHOT_STRUCTURE` (shape/unknown tag/trailing bytes), `E_SNAPSHOT_CANONICAL` (ordering/duplicates), `E_SNAPSHOT_TABLE` (column/row/generation/free-list mismatch), `E_SNAPSHOT_RANGE` (integer/bool out of range); frame errors use `E_CONTRACT_*`.
 
 ## Negative controls
 

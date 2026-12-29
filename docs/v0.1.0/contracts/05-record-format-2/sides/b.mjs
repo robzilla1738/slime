@@ -67,6 +67,25 @@ class Cursor {
   }
 }
 
+function checkJsonValue(value, what) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      fail("E_RECORD_PAYLOAD", `${what}: payload numbers must be exact integers (no floats)`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => checkJsonValue(item, `${what}[${idx}]`));
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) checkJsonValue(item, `${what}.${key}`);
+    return;
+  }
+  fail("E_RECORD_PAYLOAD", `${what}: unsupported JSON value`);
+}
+
 function parseCanonicalObject(raw, what) {
   const text = new TextDecoder("utf-8", {fatal: true}).decode(raw);
   let obj;
@@ -79,6 +98,7 @@ function parseCanonicalObject(raw, what) {
   if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
     fail("E_RECORD_PAYLOAD", `${what}: payload must be an object`);
   }
+  checkJsonValue(obj, what);
   return obj;
 }
 

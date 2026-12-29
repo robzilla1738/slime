@@ -118,6 +118,92 @@
         "params": {"type": "array", "items": {"$ref": "#/$defs/param"}},
         "body": {"type": "array", "items": {"$ref": "#/$defs/stmt"}}
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "entry",
+        "stage",
+        "workgroup_size",
+        "bindings",
+        "shader"
+      ],
+      "properties": {
+        "valid": {
+          "const": true
+        },
+        "entry": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "stage": {
+          "const": "compute"
+        },
+        "workgroup_size": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024
+          }
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "group",
+              "binding",
+              "name",
+              "space",
+              "access",
+              "elem"
+            ],
+            "properties": {
+              "group": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "binding": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "space": {
+                "enum": [
+                  "storage",
+                  "uniform",
+                  "handle"
+                ]
+              },
+              "access": {
+                "enum": [
+                  "read",
+                  "write",
+                  "read_write",
+                  "sample"
+                ]
+              },
+              "elem": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "shader": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   }
 }

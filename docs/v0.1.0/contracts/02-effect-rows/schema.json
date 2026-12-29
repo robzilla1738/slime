@@ -49,6 +49,51 @@
         "row": {"$ref": "#/$defs/row"},
         "providers": {"type": "array", "items": {"$ref": "#/$defs/provider"}}
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry",
+        "complete",
+        "residual",
+        "bindings"
+      ],
+      "properties": {
+        "entry": {
+          "type": "string",
+          "minLength": 1
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "residual": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/atom"
+          }
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "effect",
+              "provider"
+            ],
+            "properties": {
+              "effect": {
+                "$ref": "#/$defs/atom"
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

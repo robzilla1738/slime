@@ -295,5 +295,52 @@
       ],
       "expect_error": "E_PACKAGE_GRANT"
     }
+  ],
+  "extra_cases": [
+    {
+      "name": "alias_key_uses_alias",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "edges",
+            0,
+            "alias"
+          ],
+          "value": "doc_files"
+        }
+      ],
+      "expected": {
+        "admitted": true,
+        "root": "app",
+        "closure": [
+          "app",
+          "files",
+          "helper",
+          "metrics"
+        ],
+        "edge_grants": {
+          "app->doc_files": [
+            "Fs"
+          ],
+          "app->metrics": [
+            "Clock"
+          ],
+          "files->helper": [
+            "Fs"
+          ]
+        },
+        "grants": [
+          {
+            "edge": "app->doc_files",
+            "grant": {
+              "capability": "Fs",
+              "readonly": true,
+              "root": "/data"
+            }
+          }
+        ]
+      }
+    }
   ]
 }

@@ -70,6 +70,96 @@
         "types": {"type": "array", "items": {"$ref": "#/$defs/type_desc"}},
         "request": {"$ref": "#/$defs/request"}
       }
+    },
+    "result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query",
+            "kind",
+            "count",
+            "fuel_used",
+            "limit",
+            "items"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "query": {
+              "const": "fields"
+            },
+            "kind": {
+              "const": "struct"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fuel_used": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/field"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "query",
+            "kind",
+            "count",
+            "fuel_used",
+            "limit",
+            "items"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "query": {
+              "const": "variants"
+            },
+            "kind": {
+              "const": "enum"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fuel_used": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/variant"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

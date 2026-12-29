@@ -189,7 +189,7 @@ function evalConst(c) {
   if (c.kind === "unit") return 0n;
   if (c.kind === "bool") return c.value ? 1n : 0n;
   if (["i32", "i64", "u32", "u64"].includes(c.kind)) return BigInt(c.value);
-  fail("E_MIR_UNSUPPORTED", `cannot evaluate ${c.kind} constant`);
+  return null;
 }
 
 function checkModule(payload) {
@@ -239,14 +239,46 @@ function checkModule(payload) {
       if (block.id !== bi) fail("E_MIR_BLOCK", `block id ${block.id} at index ${bi} is not dense`);
       if (!Array.isArray(block.statements)) fail("E_MIR_STRUCTURE", `block ${bi} statements must be an array`);
       block.statements.forEach((stmt, si) => {
-        checkKeys(stmt, ["kind", "place", "rvalue", "span"], "E_MIR_STRUCTURE", `block ${bi} statement ${si}`);
-        if (stmt.kind !== "assign") fail("E_MIR_UNSUPPORTED", `stub verifier does not support statement kind ${stmt.kind}`);
-        checkPlace(stmt.place, fn.locals, "E_MIR_LOCAL", `block ${bi} statement ${si}.place`);
-        checkSpan(stmt.span, "E_MIR_STRUCTURE", `block ${bi} statement ${si}.span`);
-        const rvTy = checkRvalue(stmt.rvalue, fn.locals, fn.ret_ty, funcCount);
-        const placeTy = fn.locals[stmt.place.local].ty;
-        if (canon(rvTy) !== canon(placeTy)) {
-          fail("E_MIR_TYPE", `assignment ${bi}:${si} writes ${placeTy} from ${JSON.stringify(rvTy)}`);
+        const what = `block ${bi} statement ${si}`;
+        if (!isObj(stmt) || typeof stmt.kind !== "string") fail("E_MIR_STRUCTURE", `${what} malformed`);
+        const kind = stmt.kind;
+        if (kind === "assign") {
+          checkKeys(stmt, ["kind", "place", "rvalue", "span"], "E_MIR_STRUCTURE", what);
+          checkPlace(stmt.place, fn.locals, "E_MIR_LOCAL", `${what}.place`);
+          checkSpan(stmt.span, "E_MIR_STRUCTURE", `${what}.span`);
+          const rvTy = checkRvalue(stmt.rvalue, fn.locals, fn.ret_ty, funcCount);
+          const placeTy = fn.locals[stmt.place.local].ty;
+          if (canon(rvTy) !== canon(placeTy)) {
+            fail("E_MIR_TYPE", `assignment ${bi}:${si} writes ${placeTy} from ${JSON.stringify(rvTy)}`);
+          }
+        } else if (kind === "nop") {
+          checkKeys(stmt, ["kind", "span"], "E_MIR_STRUCTURE", what);
+          checkSpan(stmt.span, "E_MIR_STRUCTURE", `${what}.span`);
+        } else if (kind === "write_global") {
+          checkKeys(stmt, ["kind", "global", "value", "span"], "E_MIR_STRUCTURE", what);
+          if (!isInt(stmt.global)) fail("E_MIR_STRUCTURE", `${what}: global id must be a non-negative integer`);
+          checkOperand(stmt.value, fn.locals, "E_MIR_STRUCTURE", `${what}.value`);
+          checkSpan(stmt.span, "E_MIR_STRUCTURE", `${what}.span`);
+        } else if (kind === "drop") {
+          checkKeys(stmt, ["kind", "place", "span"], "E_MIR_STRUCTURE", what);
+          checkPlace(stmt.place, fn.locals, "E_MIR_LOCAL", `${what}.place`);
+          checkSpan(stmt.span, "E_MIR_STRUCTURE", `${what}.span`);
+        } else if (kind === "print") {
+          checkKeys(stmt, ["kind", "format", "value", "span"], "E_MIR_STRUCTURE", what);
+          if (!["str", "string", "bool", "signed", "unsigned", "f32", "f64"].includes(stmt.format)) {
+            fail("E_MIR_STRUCTURE", `${what}: unknown print format`);
+          }
+          checkOperand(stmt.value, fn.locals, "E_MIR_STRUCTURE", `${what}.value`);
+          checkSpan(stmt.span, "E_MIR_STRUCTURE", `${what}.span`);
+        } else if (kind === "assert") {
+          checkKeys(stmt, ["kind", "cond", "message", "span"], "E_MIR_STRUCTURE", what);
+          if (checkOperand(stmt.cond, fn.locals, "E_MIR_STRUCTURE", `${what}.cond`) !== "bool") {
+            fail("E_MIR_TYPE", `${what}: assert condition must be bool`);
+          }
+          if (typeof stmt.message !== "string") fail("E_MIR_STRUCTURE", `${what}: assert message must be a string`);
+          checkSpan(stmt.span, "E_MIR_STRUCTURE", `${what}.span`);
+        } else {
+          fail("E_MIR_STRUCTURE", `${what}: unknown statement kind ${kind}`);
         }
       });
       const term = block.terminator;
@@ -292,6 +324,7 @@ function evalFunction(fn) {
   const block = fn.blocks[fn.entry_block];
   const values = new Map();
   for (const stmt of block.statements) {
+    if (stmt.kind === "nop") continue;
     if (stmt.kind !== "assign" || stmt.place.projections.length !== 0) return null;
     const rv = stmt.rvalue;
     let value;
@@ -314,7 +347,10 @@ function evalFunction(fn) {
   const term = block.terminator;
   if (term.kind !== "return") return null;
   const value = evalOperand(term.value, values);
-  return value === null ? null : Number(value);
+  if (value === null) return null;
+  const max = 9007199254740991n;
+  if (value > max || value < -max) return null;
+  return Number(value);
 }
 
 function evalOperand(op, values) {

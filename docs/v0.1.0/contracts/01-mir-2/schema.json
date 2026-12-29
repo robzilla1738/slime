@@ -181,6 +181,49 @@
         "functions": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/function"}},
         "entry_points": {"type": "array", "items": {"type": "integer", "minimum": 0}}
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verified",
+        "module",
+        "entry",
+        "signature",
+        "value",
+        "instruction_count"
+      ],
+      "properties": {
+        "verified": {
+          "const": true
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "entry": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instruction_count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
     }
   }
 }

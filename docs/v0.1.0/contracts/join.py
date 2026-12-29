@@ -648,8 +648,12 @@ def test_conversion(meta, fixture, b_path):
         run_ok(cmd_for(b_path), data, d, f"{name} side B on converted wire"),
         f"{name} converted decode",
     )
+    schema = parse_json((d / "schema.json").read_bytes(), f"{name}/schema.json")
     if meta["encoding"] == "binary":
         check_envelope(decoded, meta, f"{name} converted decode")
+        validate_schema(decoded, schema)
+    else:
+        validate_result_schema(schema, decoded, f"{name} converted result")
     if conversion.get("expect_same_as_expected"):
         compare_equal(decoded, fixture["expected"], f"{name} converted result")
     if "expect" in conversion:

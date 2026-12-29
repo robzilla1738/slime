@@ -92,6 +92,65 @@
           }
         }
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trait_id",
+        "impl_id",
+        "method",
+        "self_type",
+        "signature",
+        "resolved_sig",
+        "coherent"
+      ],
+      "properties": {
+        "trait_id": {
+          "type": "string",
+          "pattern": "^trait:[0-9a-f]{64}$"
+        },
+        "impl_id": {
+          "type": "string",
+          "pattern": "^impl:[0-9a-f]{64}$"
+        },
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "self_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "params",
+            "ret"
+          ],
+          "properties": {
+            "params": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "ret": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "resolved_sig": {
+          "type": "string",
+          "minLength": 1
+        },
+        "coherent": {
+          "const": true
+        }
+      }
     }
   }
 }

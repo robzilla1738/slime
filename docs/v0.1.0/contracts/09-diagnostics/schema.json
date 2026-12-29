@@ -66,6 +66,45 @@
         "files": {"type": "array", "items": {"$ref": "#/$defs/file"}},
         "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}}
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "count",
+        "codes",
+        "errors",
+        "warnings",
+        "human"
+      ],
+      "properties": {
+        "valid": {
+          "const": true
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^E[0-9]{4}$"
+          }
+        },
+        "errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "human": {
+          "type": "string"
+        }
+      }
     }
   }
 }

@@ -57,6 +57,8 @@ def check_json_value(value, what):
     if value is None or isinstance(value, bool):
         return
     if isinstance(value, int):
+        if value < -9007199254740991 or value > 9007199254740991:
+            fail("E_RECORD_PAYLOAD", f"{what}: integer outside the exact JSON integer range")
         return
     if isinstance(value, float):
         fail("E_RECORD_PAYLOAD", f"{what}: floating-point values are not allowed in v2 payloads")

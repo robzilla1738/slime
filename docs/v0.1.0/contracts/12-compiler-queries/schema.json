@@ -94,6 +94,85 @@
         "queries": {"type": "array", "items": {"$ref": "#/$defs/query"}},
         "responses": {"type": "array", "items": {"$ref": "#/$defs/response"}}
       }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "query_count",
+        "latest_revision",
+        "latest_fingerprints",
+        "cache_hit_seqs",
+        "changed_bodies_at_latest",
+        "latest_affected_tests",
+        "latest_diagnostics"
+      ],
+      "properties": {
+        "valid": {
+          "const": true
+        },
+        "query_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "latest_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "latest_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "signature_hash",
+              "body_hash"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "signature_hash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "body_hash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "cache_hit_seqs": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "changed_bodies_at_latest": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "latest_affected_tests": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "latest_diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        }
+      }
     }
   }
 }
