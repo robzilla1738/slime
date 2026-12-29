@@ -399,7 +399,7 @@ int main(void) {
     let mut build_c = Command::new("clang");
     build_c.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"]);
     if cfg!(windows) {
-        build_c.arg("-D_CRT_SECURE_NO_WARNINGS");
+        build_c.args(["-D_CRT_SECURE_NO_WARNINGS", "-fms-runtime-lib=dll"]);
     }
     build_c
         .arg(format!("-I{}", tmp.path().display()))
@@ -479,7 +479,14 @@ int main(void) {
         max_gzip_kb: None,
         max_code_kb: Some(64.0),
     };
-    assert!(evaluate_budgets(&report, &budget).passed);
+    assert!(
+        evaluate_budgets(&report, &budget).passed,
+        "budget failed: kind={:?} raw_bytes={} code_bytes={} sections={:?}",
+        report.kind,
+        report.raw_bytes,
+        report.code_bytes,
+        report.sections
+    );
     let table = format_size_table(&report, &budget);
     assert!(table.contains("[PASS] binary_kb"));
     let json = format_size_json(&report, &budget);

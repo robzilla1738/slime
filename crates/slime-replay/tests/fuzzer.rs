@@ -585,8 +585,12 @@ fn asan_ubsan_native_memory_safety_run() {
     )
     .unwrap();
     let mut build_cmd = Command::new("clang");
+    build_cmd.args(["-O1", "-g"]);
+    // The Windows MSVC clang toolchain ships no linkable ASan/UBSan runtime;
+    // keep the same native stress harness uninstrumented there.
+    #[cfg(not(target_os = "windows"))]
+    build_cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
     build_cmd
-        .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
         .args(["-x", "ir"])
         .arg(&ll)
         .args(["-x", "c"])
