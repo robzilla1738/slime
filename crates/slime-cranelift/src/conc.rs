@@ -3,7 +3,7 @@
 //! deterministic binary chunk-tree `ParForReduce` (`slime-tasks::par_for_reduce`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -247,7 +247,6 @@ struct ScopeInner {
     live: usize,
     wait_gen: u64,
     waiters: Vec<TaskId>,
-    main_spawn_waiters: usize,
     joining: bool,
 }
 
@@ -313,7 +312,6 @@ pub(crate) struct JitSyncState {
     scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
     task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
     last_deadlock: Mutex<Option<String>>,
-    main_blocked: AtomicUsize,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
 }
@@ -333,7 +331,6 @@ impl JitSyncState {
             scopes: Mutex::new(HashMap::new()),
             task_waits: Mutex::new(HashMap::new()),
             last_deadlock: Mutex::new(None),
-            main_blocked: AtomicUsize::new(0),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
         }
@@ -1571,7 +1568,6 @@ pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
                 live: 0,
                 wait_gen: 0,
                 waiters: Vec::new(),
-                main_spawn_waiters: 0,
                 joining: false,
             }),
             cv: Condvar::new(),
@@ -1639,22 +1635,17 @@ fn snapshot_scopes(sync: &JitSyncState, current: &Arc<ScopeRuntime>) -> Vec<Arc<
 fn detect_task_deadlock(
     sync: &JitSyncState,
     current: &Arc<ScopeRuntime>,
-    caller: Option<TaskId>,
+    observed_gen: u64,
     extra: &str,
 ) -> Option<String> {
-    if caller.is_some() && sync.main_blocked.load(Ordering::Acquire) == 0 {
+    // Only the outer driver can know no more children will be admitted.
+    // A child may have finished while we inspected the pool. In that case
+    // retry admission before inferring anything from the remaining waiters.
+    if !sync.pool().all_nonterminal_tasks_parked_except(None) {
         return None;
     }
     let scopes = snapshot_scopes(sync, current);
-    for scope in &scopes {
-        let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.main_spawn_waiters > 0
-            && inner.limit.is_none_or(|limit| inner.live < limit)
-        {
-            return None;
-        }
-    }
-    if !sync.pool().all_nonterminal_tasks_parked_except(caller) {
+    if current.inner.lock().unwrap_or_else(|e| e.into_inner()).wait_gen != observed_gen {
         return None;
     }
     let mut lines = Vec::new();
@@ -1665,9 +1656,6 @@ fn detect_task_deadlock(
                 continue;
             }
             let tid = TaskId(child.tid.load(Ordering::Acquire));
-            if caller == Some(tid) {
-                continue;
-            }
             if !child.wait_slot.is_indefinite_parked() {
                 return None;
             }
@@ -1797,27 +1785,26 @@ fn finish_child(
 fn park_scope_tick(
     ctx: *mut JitContext,
     scope: &Arc<ScopeRuntime>,
-    pool: &TaskPool,
     fiber_tid: Option<TaskId>,
     label: &str,
-    observed_gen: Option<u64>,
+    observed_gen: u64,
 ) {
     match fiber_tid {
         Some(tid) => {
             {
                 let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.wait_gen != observed_gen {
+                    return;
+                }
                 inner.waiters.push(tid);
             }
-            let deadline = monotonic_now_ns().saturating_add(5_000_000);
-            let alarm = pool.wake_at(tid, deadline);
             let _ = with_host_mut(ctx, |host| host.yield_fiber_wait(label, false, false));
-            drop(alarm);
             let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.waiters.retain(|waiting| *waiting != tid);
         }
         None => {
             let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if observed_gen.is_none_or(|gen| inner.wait_gen == gen) {
+            if inner.wait_gen == observed_gen {
                 let _ = scope.cv.wait_timeout(inner, Duration::from_millis(5));
             }
         }
@@ -1874,11 +1861,6 @@ fn close_scope_and_finalize(
     fiber_tid: Option<TaskId>,
     extra_join: &str,
 ) -> i32 {
-    let main_waiter = fiber_tid.is_none();
-    if main_waiter {
-        sync.main_blocked.fetch_add(1, Ordering::AcqRel);
-    }
-    let pool = sync.pool();
     loop {
         let (live, wait_gen) = {
             let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1887,14 +1869,14 @@ fn close_scope_and_finalize(
         if live == 0 {
             break;
         }
-        if scope.failed.load(Ordering::Acquire) == 0 {
-            if let Some(report) = detect_task_deadlock(&sync, &scope, fiber_tid, extra_join) {
+        if fiber_tid.is_none() && scope.failed.load(Ordering::Acquire) == 0 {
+            if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, extra_join) {
                 abort_deadlock(&sync, &scope, &report);
                 continue;
             }
         }
         let label = format!("join of scope #{scope_id}");
-        park_scope_tick(ctx, &scope, pool, fiber_tid, &label, Some(wait_gen));
+        park_scope_tick(ctx, &scope, fiber_tid, &label, wait_gen);
     }
     let task_scope = {
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1902,9 +1884,6 @@ fn close_scope_and_finalize(
     };
     if let Some(mut task_scope) = task_scope {
         let _ = task_scope.join_all();
-    }
-    if main_waiter {
-        sync.main_blocked.fetch_sub(1, Ordering::AcqRel);
     }
     let removed = sync
         .scopes
@@ -1948,7 +1927,6 @@ pub(super) extern "C" fn rt_task_spawn(
     let Some(scope) = scope else {
         return TrapCode::StaleHandle as u32;
     };
-    let pool = sync.pool();
     let fiber_tid = with_host_mut(ctx, |host| host.parking_fiber().map(|f| f.task_id())).flatten();
     let task_func = FuncId(task_fid);
     let cleanup = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
@@ -2142,39 +2120,17 @@ pub(super) extern "C" fn rt_task_spawn(
             };
             return if write_raw_u64(out, tid.0) { 0 } else { TrapCode::Panic as u32 };
         }
-        let is_main_waiter = fiber_tid.is_none();
-        if is_main_waiter {
-            let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.main_spawn_waiters += 1;
-            sync.main_blocked.fetch_add(1, Ordering::AcqRel);
-        }
-        let extra = format!("caller waits for a task slot in scope #{scope_id}");
-        if let Some(report) = detect_task_deadlock(&sync, &scope, fiber_tid, &extra) {
-            if is_main_waiter {
-                let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.main_spawn_waiters = inner.main_spawn_waiters.saturating_sub(1);
-                sync.main_blocked.fetch_sub(1, Ordering::AcqRel);
+        if fiber_tid.is_none() {
+            let extra = format!("caller waits for a task slot in scope #{scope_id}");
+            if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, &extra) {
+                abort_deadlock(&sync, &scope, &report);
+                // Return a rejected admission so the parent frees the pending
+                // capture. The ordinary join drains children and reports it.
+                return if write_raw_u64(out, 0) { 0 } else { TrapCode::Panic as u32 };
             }
-            abort_deadlock(&sync, &scope, &report);
-            let _ = close_scope_and_finalize(
-                ctx,
-                hdr,
-                Arc::clone(&module),
-                Arc::clone(&sync),
-                Arc::clone(&scope),
-                scope_id,
-                fiber_tid,
-                &extra,
-            );
-            return TrapCode::Panic as u32;
         }
         let label = format!("task slot in scope #{scope_id}");
-        park_scope_tick(ctx, &scope, pool, fiber_tid, &label, Some(wait_gen));
-        if is_main_waiter {
-            let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.main_spawn_waiters = inner.main_spawn_waiters.saturating_sub(1);
-            sync.main_blocked.fetch_sub(1, Ordering::AcqRel);
-        }
+        park_scope_tick(ctx, &scope, fiber_tid, &label, wait_gen);
     }
 }
 

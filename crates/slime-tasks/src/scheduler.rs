@@ -707,9 +707,15 @@ impl TaskPool {
 
     /// True when every unfinished task other than `exclude` is parked and at least one is parked.
     pub fn all_nonterminal_tasks_parked_except(&self, exclude: Option<TaskId>) -> bool {
+        // Observe all shards at one instant. Otherwise a wake can transfer
+        // work from an unvisited shard into one already counted as parked.
+        // Take shard locks in index order and release them before inspecting
+        // any runtime wait metadata or acquiring a scope lock.
+        let snapshot: Vec<_> = self.shared.tasks.iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let mut parked = 0usize;
-        for shard in &self.shared.tasks {
-            let tasks = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for tasks in &snapshot {
             for (&id, entry) in tasks.iter() {
                 let excluded = exclude.is_some_and(|task| task.0 == id);
                 match entry.status {
