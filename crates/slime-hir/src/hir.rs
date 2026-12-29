@@ -1,6 +1,7 @@
 //! Resolved High-Level IR (HIR) data structures for Slime v0.1.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use slime_diagnostics::{DiagnosticBag, Span};
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp, Visibility};
@@ -753,6 +754,23 @@ pub struct TraitMethodCandidate {
 }
 
 impl HirModule {
+    /// Whether `id` belongs to an embedded standard-library module loaded into this module.
+    ///
+    /// Embedded `std/` modules reuse the importing file's [`slime_diagnostics::FileId`], so their
+    /// byte spans overlap the user's own source offsets. Navigation and editor queries must skip
+    /// those definitions and entries instead of treating them as user declarations.
+    pub fn is_std_def(&self, id: DefId) -> bool {
+        if self.fns.get(&id).is_some_and(|f| f.from_std) {
+            return true;
+        }
+        let Some(info) = self.def(id) else {
+            return false;
+        };
+        embedded_std_decl_keys()
+            .get(&(info.span.start, info.span.end))
+            .is_some_and(|names| names.iter().any(|name| name == &info.name))
+    }
+
     /// Whether an unqualified identifier resolves to a constant at this literal.
     pub fn constant_in_scope(&self, span: Span, name: &str) -> bool {
         self.constant_scopes.symbol(span, name)
@@ -770,6 +788,63 @@ impl HirModule {
     #[inline]
     pub fn local(&self, id: LocalId) -> Option<&LocalInfo> {
         self.locals.get(id.0 as usize)
+    }
+}
+
+/// Exact source keys of declarations in all embedded standard-library modules.
+fn embedded_std_decl_keys() -> &'static HashMap<(u32, u32), Vec<String>> {
+    static KEYS: OnceLock<HashMap<(u32, u32), Vec<String>>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = HashMap::new();
+        for module in slime_stdlib::ALL_MODULES {
+            let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), module.source);
+            collect_std_decl_keys(&parsed.module.items, &mut keys);
+        }
+        keys
+    })
+}
+
+fn collect_std_decl_keys(
+    items: &[slime_syntax::ast::Item],
+    keys: &mut HashMap<(u32, u32), Vec<String>>,
+) {
+    use slime_syntax::ast::ItemKind;
+    fn insert(keys: &mut HashMap<(u32, u32), Vec<String>>, span: Span, name: &str) {
+        let names = keys.entry((span.start, span.end)).or_default();
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
+        }
+    }
+    for item in items {
+        match &item.kind {
+            ItemKind::Fn(f) => insert(keys, item.span, &f.name.name),
+            ItemKind::Struct(s) => insert(keys, item.span, &s.name.name),
+            ItemKind::Enum(e) => {
+                insert(keys, item.span, &e.name.name);
+                for v in &e.variants {
+                    insert(keys, v.span, &v.name.name);
+                }
+            }
+            ItemKind::Trait(t) => {
+                insert(keys, item.span, &t.name.name);
+                collect_std_decl_keys(&t.items, keys);
+            }
+            ItemKind::Impl(imp) => collect_std_decl_keys(&imp.items, keys),
+            ItemKind::Capability(c) => {
+                insert(keys, item.span, &c.name.name);
+                collect_std_decl_keys(&c.items, keys);
+            }
+            ItemKind::TypeAlias(t) => insert(keys, item.span, &t.name.name),
+            ItemKind::Const(c) => insert(keys, item.span, &c.name.name),
+            ItemKind::Mod(m) => {
+                insert(keys, item.span, &m.name.name);
+                if let Some(body) = &m.body {
+                    collect_std_decl_keys(body, keys);
+                }
+            }
+            ItemKind::Extern(ext) => collect_std_decl_keys(&ext.items, keys),
+            ItemKind::Use(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+        }
     }
 }
 
