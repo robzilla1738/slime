@@ -137,3 +137,32 @@ fn indexed_field_view_cannot_outlive_backing_storage() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn a_trimmed_split_field_still_borrows_the_original_owner() {
+    let source = r#"
+pub fn main() {
+    let mut owner = String.from("prefix|  λé  |tail")
+    let saved = owner.as_str().split("|")[1usize].trim()
+    owner.push_str("0123456789abcdef0123456789abcdef")
+    println(saved)
+}
+"#;
+    let errors = compile_to_mir_for_target_with_edition(
+        "trimmed_field",
+        source,
+        BuildProfile::Dev,
+        PointerWidth::W64,
+        Edition::V05,
+    )
+    .expect_err("writing the borrowed string while its field is live must fail");
+    assert!(
+        errors.iter().any(|e| e.code.as_ref().map(|c| c.as_str()) == Some("E0404")),
+        "{errors:?}"
+    );
+    let after = source.replace("    println(saved)", "").replace(
+        "    owner.push_str",
+        "    println(saved)\n    owner.push_str",
+    );
+    compile(&after, PointerWidth::W64);
+}

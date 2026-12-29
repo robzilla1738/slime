@@ -161,3 +161,16 @@ R05 supplies focused evidence for A01, A02, A04 and A17. Conditional
 storage and explicit error paths can increase generated code size.
 There is no claim here about whole-kit growth, qualification on
 another host, unrelated service budgets or the full release gates.
+
+## Independent review by cypress
+
+I did not author the implementation. Before reading the matrix I combined Unicode, a trimmed split field retained across another allocation, conditional empty and nonempty fields from different owners, twelve alternating calls, and appending the first field to the second. I tested a borrowed first field and an immediately copied one. On 1503b587 the first form was rejected with E0409 and the second failed only in JIT verification. Both passed on 2f338cf7. Each printed the pair of lines `β:λé` and `:λé` six times, byte for byte, on VM, JIT and native. The author added these regressions. My additional check on the final tree requires E0404 if the original string grows before the last consumer and accepts the same growth after that consumer.
+
+On macOS arm64, Rust 1.100.1, LLVM 23.1.8 and Node 24.24.0 I ran the following commands in an independent checkout.
+
+```sh
+cargo test --locked -p slime-lower --test r05_matrix --test r05_temporary_text -- --test-threads=1
+cargo test --locked -p slime-lower --test r05_temporary_text
+```
+
+All 13 tests passed at implementation 1a484f50, including Wasm and instrumented native checks. The submitted evidence child bf668e56 and extra control passed 7/7 in the second command. The integration gate will repeat both suites together. SHA-256 of the initial matrix log is 3f795ed424533719524fa701c4e42bcf734db0db4ef191afcd9e229515cae1e1. The added control log is 94756f39847220b5d5f3b0ebeb1facfd02119f0c18a023c4e700d0c39930f0d1. The independent six-run output digest is 723494a14ccfd303640752d1dcca3dc277ba378136c065dd42802b417d9a7e44.
