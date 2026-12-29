@@ -113,16 +113,6 @@
     "tools/ci_result.mjs"
    ]
   },
-  "R03": {
-   "agent": "grove",
-   "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
-   "commit": "1e2b37d34a7030d742b5cb0cf7a798f2b430655c",
-   "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
-   "returned": "Stored-view loan is lost through a named MutView receiver. `slime check` accepts (0 errors, exit 0) this program: fn bad() { let mut s = String.from(\"alpha\"); let mut outer: Vec<Vec<str>> = Vec.new(); outer.push(Vec.new()); match outer.get_mut(0usize) { Some(row) => { row.push(s.as_str()) } None => {} } s.clear(); println(outer[0][0]) }. Running it on VM/JIT/native prints stale/corrupt text after s.clear(); s.push_str(\"omega omega omega omega omega omega omega omega\") (VM prints \"omega omeg\", JIT/native print garbage bytes). storage_place_path/record_stored_* attach the loan to local `row` (MutView<Vec<str>>) instead of following its view source back to `outer`, so the loan ends when `row` goes out of scope. Same false accept for nested Map get_mut().insert/or_insert; direct indexed receivers are correctly refused. R03 requires all stored-text mutations refused at their actual conflicts and source owners propagated through nested containers and entry APIs.",
-   "since": "2026-12-29T04:41:59Z",
-   "submitted": "2026-12-29T06:00:34Z",
-   "until": "2026-12-29T18:14:48Z"
-  },
   "R05": {
    "agent": "dawn",
    "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
@@ -254,6 +244,15 @@
    "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
    "since": "2026-12-29T05:22:13Z",
    "submitted": "2026-12-29T06:25:47Z"
+  },
+  "R03": {
+   "agent": "grove",
+   "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
+   "commit": "9de947f369ef99f1c94efc97a96bbc557e77072c",
+   "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
+   "returned": "Stored-view loan is lost through a named MutView receiver. `slime check` accepts (0 errors, exit 0) this program: fn bad() { let mut s = String.from(\"alpha\"); let mut outer: Vec<Vec<str>> = Vec.new(); outer.push(Vec.new()); match outer.get_mut(0usize) { Some(row) => { row.push(s.as_str()) } None => {} } s.clear(); println(outer[0][0]) }. Running it on VM/JIT/native prints stale/corrupt text after s.clear(); s.push_str(\"omega omega omega omega omega omega omega omega\") (VM prints \"omega omeg\", JIT/native print garbage bytes). storage_place_path/record_stored_* attach the loan to local `row` (MutView<Vec<str>>) instead of following its view source back to `outer`, so the loan ends when `row` goes out of scope. Same false accept for nested Map get_mut().insert/or_insert; direct indexed receivers are correctly refused. R03 requires all stored-text mutations refused at their actual conflicts and source owners propagated through nested containers and entry APIs.",
+   "since": "2026-12-29T04:41:59Z",
+   "submitted": "2026-12-29T06:36:20Z"
   },
   "R11": {
    "agent": "birch",
