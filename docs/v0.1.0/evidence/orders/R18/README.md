@@ -1,5 +1,28 @@
 # R18 verification in progress
 
+## Integration after R15 and R10
+
+At `5c2a3153`, R18 merged the accepted R15 integration commit
+`265c114e` and R10 integration commit `e6aa28da`. The shared LLVM
+driver resolution keeps the source HTTP library lookup and R15's
+packaged SDK guard. On that exact merge, nine guard/integrity unit tests,
+the repeated-data control, six large-project cases, nineteen editor
+identity cases, one single-file diagnostic case, and three highlighting
+cases passed. Strict workspace Clippy across all targets passed; its
+local log SHA-256 is
+`cf38489f6f6ee519067558b4a40db1e6860a4d1ac6996402040cd8b9840bf91d`.
+
+```sh
+python3 -B tools/tests/test_r18.py
+cargo test --offline --locked -p slime-cli --bin slime repeated_object_data
+cargo test --offline --locked -p slime-cli --test large_projects
+cargo test --offline --locked -p slime-db --test r18_check_once --test r18_highlight --test editor_identity
+cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+```
+
+Hosted Linux size and timing qualification for this merged source remains
+pending. The frozen `cdc18ee3` size guard remains in force.
+
 The original guard accepted missing Shop data and rejected exactly 113,022 bytes on a 98,280 byte baseline due to binary rounding. The control in a8f804c5 failed 22 assertions and lacked an everyday checker. On 3b4a952b all four tests pass, including the exact boundary and its one-byte negative control.
 
 The everyday gate validates the archived audit, R02 inventory, frozen manifest, runner, and source files before and after execution. It checks exact stdout and exit status for every previously passing ID on VM, JIT and native. A skipped repair round yields null. Programs 01 through 16 are reconstructions. Original owner-authored programs remain unavailable.
