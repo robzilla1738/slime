@@ -452,7 +452,7 @@ fn is_tls_err(e: HttpError) -> bool {{
     }}
 }}
 
-pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
+pub fn main() -> i32 uses {{ Net, Http, Tls, Clock, Console }} {{
     // URL validation checks.
     match parse_url("ftp://example.com/a") {{ Err(_) => {{}}, Ok(_) => {{ return 1i32 }} }}
     match parse_url("http://user:pass@127.0.0.1/a") {{ Err(_) => {{}}, Ok(_) => {{ return 2i32 }} }}
@@ -466,6 +466,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
         Err(_) => {{ return 5i32 }}
     }}
 
+    Console.eprintln("DBG plain start")
     // Plaintext GET, chunked GET, POST.
     let ok = match get("http://127.0.0.1:{port}/ok") {{ Ok(p) => p, Err(_) => {{ return 10i32 }} }}
     if ok.status != 200u32 || ok.body.as_str() != "{{{{\"ok\":true}}}}" {{
@@ -477,12 +478,15 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
         }}
     }}
 
+    Console.eprintln("DBG after ok")
     let ch = match get("http://127.0.0.1:{port}/chunked") {{ Ok(p) => p, Err(_) => {{ return 12i32 }} }}
     if ch.body.as_str() != "hello world" {{ return 13i32 }}
 
+    Console.eprintln("DBG after chunked")
     let po = match post("http://127.0.0.1:{port}/echo", "text/plain", "slime-post") {{ Ok(p) => p, Err(_) => {{ return 14i32 }} }}
     if po.status != 201u32 || po.body.as_str() != "slime-post" {{ return 15i32 }}
 
+    Console.eprintln("DBG after post")
     // CRLF / bare-LF / blank-line header smuggling rejected in client and Http.encode_response.
     let mut bad_opts = default_client_options()
     bad_opts.headers = String.from("X-A: 1\nEvil: injected")
@@ -524,6 +528,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     }}
 
     // Oversized body cut off.
+    Console.eprintln("DBG after headers")
     let mut lim_opts = default_client_options()
     lim_opts.max_body_bytes = 256u32
     match get_with("http://127.0.0.1:{port}/big", lim_opts) {{
@@ -532,6 +537,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     }}
 
     // Slow response times out cleanly.
+    Console.eprintln("DBG after lim")
     let mut to_opts = default_client_options()
     to_opts.read_timeout_ms = 150u64
     match get_with("http://127.0.0.1:{port}/slow", to_opts) {{
@@ -539,6 +545,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
         Ok(_) => {{ return 20i32 }}
     }}
 
+    Console.eprintln("DBG after slow")
     // Valid TLS (IPv4 and bracketed IPv6 literal!).
     let ca = "{ca}"
     let mut tls_opts = default_client_options()
@@ -563,11 +570,13 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     }}
     if tp.status != 200u32 || tp.body.as_str() != "tls-ok!" {{ return 22i32 }}
 
+    Console.eprintln("DBG after tls valid")
     let mut tls6_opts = default_client_options()
     tls6_opts.ca_pem_path = String.from(ca)
     let tp6 = match get_with("https://[::1]:{g6_port}/ok", tls6_opts) {{ Ok(p) => p, Err(_) => {{ return 23i32 }} }}
     if tp6.status != 200u32 || tp6.body.as_str() != "tls-ok!" {{ return 24i32 }}
 
+    Console.eprintln("DBG after tls6")
     // Wrong hostname and self-signed certs MUST be refused.
     let mut w_opts = default_client_options()
     w_opts.ca_pem_path = String.from(ca)
@@ -582,6 +591,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
         Ok(_) => {{ return 28i32 }}
     }}
 
+    Console.eprintln("DBG after wrong/self")
     // Slow HTTPS responses MUST return HttpError.Timeout near read_timeout_ms:
     // (a) connect_timeout_ms >> read_timeout_ms, (b) connect_timeout_ms == 0, (c) slow trickle.
     let mut tls_to1 = default_client_options()
@@ -595,6 +605,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     }}
     if Clock.now_ns() - t1_start > 1000000000u64 {{ return 42i32 }}
 
+    Console.eprintln("DBG after tls slow1")
     let mut tls_to2 = default_client_options()
     tls_to2.ca_pem_path = String.from(ca)
     tls_to2.connect_timeout_ms = 0u64
@@ -606,6 +617,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     }}
     if Clock.now_ns() - t2_start > 1000000000u64 {{ return 45i32 }}
 
+    Console.eprintln("DBG after tls slow2")
     let mut tls_to3 = default_client_options()
     tls_to3.ca_pem_path = String.from(ca)
     tls_to3.connect_timeout_ms = 3000u64
@@ -617,6 +629,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     }}
     if Clock.now_ns() - t3_start > 1000000000u64 {{ return 48i32 }}
 
+    Console.eprintln("DBG after tls slow3")
     // Anti-SSRF hostname pointing to loopback refused even when granted.
     match get("http://localhost:{port}/ok") {{
         Err(e) => match e {{ .Denied => {{}}, _ => {{ return 29i32 }} }}
