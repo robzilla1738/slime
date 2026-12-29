@@ -2,7 +2,6 @@
 from pathlib import Path
 import subprocess
 import sys
-import shutil
 import tarfile
 import tempfile
 import unittest
@@ -14,23 +13,24 @@ def lines(path):
 
 class CompilerSymbols(unittest.TestCase):
     def test_cargo_symbol_link(self):
-        if sys.platform != "darwin":
-            return
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             build = work / "build"
             build.mkdir()
             source = build / "fixture.rs"
             source.write_text("fn main() {}\n")
-            subprocess.run(["rustc", "-Cdebuginfo=line-tables-only", "-Csplit-debuginfo=packed",
-                            source, "-o", build / "slime"], check=True)
-            shutil.copy(build / "slime", work / "slime")
-            (work / "slime.dSYM").symlink_to("build/slime.dSYM")
+            flags = ["-Cdebuginfo=line-tables-only"]
+            if sys.platform == "darwin":
+                flags.append("-Csplit-debuginfo=packed")
+                (work / "slime.dSYM").symlink_to("build/slime.dSYM")
+            subprocess.run(["rustc", *flags, source, "-o", build / "slime"], check=True)
+            (work / "slime").symlink_to("build/slime")
             (work / "kit/bin").mkdir(parents=True)
             stage = Path(__file__).with_name("stage-compiler.sh")
             subprocess.run(["bash", stage, work / "slime", work / "kit", work / "out", "0"], check=True)
             with tarfile.open(work / "out/symbols/kit.tar.gz") as tar:
-                self.assertTrue(tar.getmember("kit/bin/slime.dSYM/Contents/Resources/DWARF/slime").isfile())
+                debug = "slime.dSYM/Contents/Resources/DWARF/slime" if sys.platform == "darwin" else "slime.debug"
+                self.assertTrue(tar.getmember("kit/bin/" + debug).isfile())
 
     def test_separate_symbols(self):
         with tempfile.TemporaryDirectory() as directory:
