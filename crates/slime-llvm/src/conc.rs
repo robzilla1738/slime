@@ -82,7 +82,7 @@ declare i32 @slime_cap_net_wait(i64, ptr, i64, ptr, ptr, ptr, ptr, ptr, i64, ptr
         r#"
 declare ptr @slime_task_pool_create_default()
 declare void @slime_task_pool_destroy(ptr)
-declare ptr @slime_task_scope_create(ptr)
+declare ptr @slime_task_scope_create_closed(ptr)
 declare void @slime_task_scope_set_limit(ptr, i64)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
@@ -850,7 +850,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  ret i64 %h");
             } else {
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create(ptr %pool)");
+                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create_closed(ptr %pool)");
                 let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
                 let _ = writeln!(out, "  ret i64 %h");
             }
@@ -943,7 +943,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %tp = getelementptr i8, ptr %sctx, i64 8");
                 let _ = writeln!(out, "  store i32 0, ptr %tp, align 4");
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create(ptr %pool)");
+                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create_closed(ptr %pool)");
                 for i in 0..tasks.len() {
                     let _ = writeln!(
                         out,
@@ -953,9 +953,11 @@ pub(super) fn emit_conc_intrinsic(
                 }
                 let _ = writeln!(out, "  %tt = alloca i64, align 8");
                 let _ = writeln!(out, "  %tm = alloca ptr, align 8");
-                let _ = writeln!(out, "  call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
+                let _ = writeln!(out, "  %joined = call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
                 let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %s)");
-                let _ = writeln!(out, "  %rc = load i32, ptr %tp, align 4");
+                let _ = writeln!(out, "  %child_rc = load i32, ptr %tp, align 4");
+                let _ = writeln!(out, "  %failed = icmp ne i32 %child_rc, 0");
+                let _ = writeln!(out, "  %rc = select i1 %failed, i32 %child_rc, i32 %joined");
                 let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
                 let _ = writeln!(out, "  br i1 %bad, label %unwind, label %done");
                 let _ = writeln!(out, "unwind:");

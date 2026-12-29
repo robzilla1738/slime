@@ -27,6 +27,7 @@
 #endif
 
 #include "slime_tasks.h"
+#include <stdio.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -176,7 +177,8 @@ uint64_t slime_monotonic_now_ns(void) {
 typedef enum st_task_status_t {
     ST_READY = 0,
     ST_RUNNING = 1,
-    ST_PARKED = 2
+    ST_PARKED = 2,
+    ST_WAIT_RUN = 3
 } st_task_status_t;
 
 typedef struct st_fiber_t st_fiber_t;
@@ -189,6 +191,7 @@ typedef struct st_task_entry_t {
     uint8_t wg_color;
     bool use_fiber;
     bool fiber_started;
+    bool permit_reserved;
     st_fiber_t *fiber;
     slime_lock_t *waiting_lock;
     slime_chan_t *waiting_chan;
@@ -240,6 +243,12 @@ struct slime_task_scope_t {
     slime_task_pool_t *pool;
     size_t remaining;
     size_t max_in_flight;
+    size_t max_running;
+    size_t running;
+    st_task_entry_t *permit_head;
+    st_task_entry_t *permit_tail;
+    bool closed_world;
+    bool deadlocked;
     bool cancelled;
     bool has_trap;
     slime_task_id_t trap_task;
@@ -270,6 +279,7 @@ struct slime_task_pool_t {
     uint64_t cancel_seq;
     size_t next_worker;
     size_t parked_count;
+    size_t retiring;
     size_t waiting_workers;
 
     st_task_entry_t *inline_slots[ST_INLINE_SLOTS];
@@ -332,6 +342,9 @@ struct st_fiber_t {
     slime_task_step_fn step;
     void *task_ctx;
     slime_task_poll_t result;
+    /* Non-null only while parked on a dependency internal to the pool.
+     * Timers, host events and socket waits can still make progress. */
+    const char *internal_wait;
     bool done;
 };
 
@@ -1052,6 +1065,34 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
     st_mutex_unlock(&pool->mu);
 }
 
+/* Only the external submitter of a closed group may conclude that admission
+ * is blocked. A nested fiber cannot know whether its parent will spawn more
+ * work. The pool mutex protects the transition to PARKED and all wakeups. */
+static bool closed_deadlock_locked(slime_task_scope_t *scope) {
+#if ST_HAS_FIBERS
+    slime_task_pool_t *pool = scope->pool;
+    if (!scope->closed_world || scope->cancelled || pool->retiring ||
+        !pool->slots_len || pool->parked_count != pool->slots_len) return false;
+    for (size_t i = 0; i < pool->slots_cap; ++i) {
+        for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
+            if (!e->scope->closed_world || e->frame.cancelled ||
+                !e->fiber || !e->fiber->internal_wait) return false;
+        }
+    }
+    fprintf(stderr, "task deadlock: no runnable child, timer or external wait\n");
+    for (size_t i = 0; i < pool->slots_cap; ++i) {
+        for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
+            fprintf(stderr, "task #%llu waits for %s\n",
+                    (unsigned long long)e->id, e->fiber->internal_wait);
+        }
+    }
+    return true;
+#else
+    (void)scope;
+    return false;
+#endif
+}
+
 static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **list) {
     slime_task_pool_t *pool = scope->pool;
 #if ST_HAS_FIBERS
@@ -1063,7 +1104,9 @@ static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **lis
             bool cancel_children = fib->frame->cancelled && !scope->cancelled;
             st_mutex_unlock(&pool->mu);
             if (cancel_children) cancel_scope_tasks(pool, scope);
+            fib->internal_wait = list == &scope->joiners ? "scope join" : "scope admission";
             st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+            fib->internal_wait = NULL;
             st_mutex_lock(&pool->mu);
         }
         return;
@@ -1071,6 +1114,13 @@ static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **lis
 #else
     (void)list;
 #endif
+    if (closed_deadlock_locked(scope)) {
+        scope->deadlocked = true;
+        st_mutex_unlock(&pool->mu);
+        cancel_scope_tasks(pool, scope);
+        st_mutex_lock(&pool->mu);
+        return;
+    }
     st_cond_wait(&pool->join_cv, &pool->mu);
 }
 
@@ -1089,6 +1139,44 @@ static bool pop_any(slime_task_pool_t *pool, size_t widx, slime_task_id_t *out) 
     return false;
 }
 
+/* Waiting for a permit is different from parking on an external event.
+ * Transfer the released permit to the oldest runnable child before waking
+ * it so a newly submitted child cannot claim it first. */
+static bool acquire_running_locked(st_task_entry_t *e) {
+    slime_task_scope_t *scope = e->scope;
+    if (!scope->max_running) return true;
+    if (e->permit_reserved) {
+        e->permit_reserved = false;
+        return true;
+    }
+    if (scope->running < scope->max_running) {
+        scope->running++;
+        return true;
+    }
+    e->status = ST_WAIT_RUN;
+    e->ready_next = NULL;
+    if (scope->permit_tail) scope->permit_tail->ready_next = e;
+    else scope->permit_head = e;
+    scope->permit_tail = e;
+    return false;
+}
+
+static void release_running_locked(slime_task_scope_t *scope) {
+    if (!scope->max_running) return;
+    st_task_entry_t *next = scope->permit_head;
+    if (!next) {
+        scope->running--;
+        return;
+    }
+    scope->permit_head = next->ready_next;
+    if (!scope->permit_head) scope->permit_tail = NULL;
+    next->ready_next = NULL;
+    next->status = ST_READY;
+    next->permit_reserved = true;
+    st_wakes_t wakes = {next, next};
+    publish_wakes_locked(&wakes, scope->pool);
+}
+
 static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t widx) {
     st_task_entry_t *e;
     slime_task_scope_t *scope;
@@ -1101,6 +1189,10 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
     if (!e || e->status != ST_READY) {
         st_mutex_unlock(&pool->mu);
         return false;
+    }
+    if (!acquire_running_locked(e)) {
+        st_mutex_unlock(&pool->mu);
+        return true;
     }
     e->status = ST_RUNNING;
     e->woken = 0;
@@ -1164,6 +1256,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 
     if (poll == SLIME_POLL_YIELDED) {
         st_mutex_lock(&pool->mu);
+        release_running_locked(scope);
         e->status = ST_READY;
         st_mutex_unlock(&pool->mu);
         queue_push(&pool->queues[widx], e);
@@ -1173,6 +1266,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
     } else if (poll == SLIME_POLL_PENDING) {
         bool requeue = false;
         st_mutex_lock(&pool->mu);
+        release_running_locked(scope);
         /* Deliver a cancellation racing this poll once. A resumed parent
          * can still need to park until cancelled children finish unwinding. */
         if ((!cancelled && e->frame.cancelled) || e->woken) {
@@ -1182,6 +1276,8 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         } else {
             e->status = ST_PARKED;
             pool->parked_count++;
+            if (scope->closed_world && pool->parked_count == pool->slots_len)
+                st_cond_broadcast(&pool->join_cv);
         }
         st_mutex_unlock(&pool->mu);
         if (requeue) {
@@ -1214,6 +1310,8 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         wl = e->waiting_lock;
         wc = e->waiting_chan;
         wg_remove_task_locked(pool, tid);
+        release_running_locked(scope);
+        pool->retiring++;
         task_retire_locked(pool, e);
         st_mutex_unlock(&pool->mu);
         /* Remove from sync wait queues before decrementing scope->remaining so join_all
@@ -1242,6 +1340,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         }
         task_free(e);
         st_mutex_lock(&pool->mu);
+        pool->retiring--;
         if (scope->remaining > 0) {
             scope->remaining--;
         }
@@ -1597,6 +1696,21 @@ slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool) {
     return s;
 }
 
+slime_task_scope_t *slime_task_scope_create_closed(slime_task_pool_t *pool) {
+    slime_task_scope_t *s = slime_task_scope_create(pool);
+    if (s) s->closed_world = true;
+    return s;
+}
+
+bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit) {
+    if (!scope) return false;
+    st_mutex_lock(&scope->pool->mu);
+    bool ok = scope->remaining == 0;
+    if (ok) scope->max_running = limit;
+    st_mutex_unlock(&scope->pool->mu);
+    return ok;
+}
+
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight) {
     if (!scope || !scope->pool) {
         return;
@@ -1767,6 +1881,7 @@ slime_scope_status_t slime_task_scope_join_all(
     }
     st_mutex_lock(&pool->mu);
     bool has_trap = scope->has_trap;
+    bool deadlocked = scope->deadlocked;
     if (has_trap) {
         if (out_trap_task) {
             *out_trap_task = scope->trap_task;
@@ -1776,7 +1891,8 @@ slime_scope_status_t slime_task_scope_join_all(
         }
     }
     st_mutex_unlock(&pool->mu);
-    return has_trap ? SLIME_SCOPE_TRAPPED : SLIME_SCOPE_OK;
+    if (has_trap) return SLIME_SCOPE_TRAPPED;
+    return deadlocked ? SLIME_SCOPE_DEADLOCK : SLIME_SCOPE_OK;
 }
 
 /* Bounded & zero-capacity rendezvous MPMC channel */
@@ -3348,7 +3464,9 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                     return -2;
                 }
                 st_mutex_unlock(&chan->mu);
+                fib->internal_wait = node.has_deadline ? NULL : "Chan.recv_wait";
                 st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+                fib->internal_wait = NULL;
                 st_mutex_lock(&chan->mu);
             }
         }
@@ -3522,7 +3640,9 @@ int slime_chan_send_wait_blocking(
                     return fail_rc;
                 }
                 st_mutex_unlock(&chan->mu);
+                fib->internal_wait = node.has_deadline ? NULL : "Chan.send_wait";
                 st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+                fib->internal_wait = NULL;
                 st_mutex_lock(&chan->mu);
             }
         }
@@ -3926,7 +4046,9 @@ slime_task_id_t slime_lock_acquire_blocking(slime_lock_t *lock) {
             st_lock_poll_t result = lock_poll(lock, fib->tid, ST_LOCK_FIBER);
             if (result == ST_LOCK_ACQUIRED) return fib->tid;
             if (result == ST_LOCK_FAILED) return 0;
+            fib->internal_wait = "Lock.acquire";
             st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+            fib->internal_wait = NULL;
         }
         /* Retirement removes this task from the FIFO before join returns. */
         return 0;
