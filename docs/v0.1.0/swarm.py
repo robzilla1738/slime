@@ -322,15 +322,6 @@ class Ledger:
     def __init__(self, repo, remote):
         self.repo, self.remote = repo, remote
 
-    def fetch(self, branch):
-        """The newest commit of a branch. Never touches a shared ref, so agents in one clone don't collide."""
-        ref = f"refs/swarm/{uuid.uuid4().hex}"
-        git(self.repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", self.remote, f"+refs/heads/{branch}:{ref}")
-        try:
-            return git(self.repo, "rev-parse", ref).stdout.strip()
-        finally:
-            git(self.repo, "update-ref", "-d", ref, ok=False)
-
     def heads(self):
         out = git(self.repo, "ls-remote", "--heads", self.remote).stdout
         return {line.split("\t")[1][len("refs/heads/"):]: line.split("\t")[0] for line in out.splitlines()}
@@ -402,8 +393,18 @@ def init(ledger, args):
         require(LEDGER in ledger.heads(), f"could not create the ledger: {sent.stderr.strip()[-400:]}")
 
 
+def newest(ledger, branch):
+    """The newest commit of a branch. Never touches a shared ref, so agents in one clone don't collide."""
+    ref = f"refs/swarm/{uuid.uuid4().hex}"
+    git(ledger.repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", ledger.remote, f"+refs/heads/{branch}:{ref}")
+    try:
+        return git(ledger.repo, "rev-parse", ref).stdout.strip()
+    finally:
+        git(ledger.repo, "update-ref", "-d", ref, ok=False)
+
+
 def merged(ledger, commit, branch):
-    head = ledger.fetch(branch)
+    head = newest(ledger, branch)
     known = git(ledger.repo, "cat-file", "-e", f"{commit}^{{commit}}", ok=False)
     return not known.returncode and not git(ledger.repo, "merge-base", "--is-ancestor", commit, head, ok=False).returncode
 
@@ -434,7 +435,7 @@ def check_work(ledger, jobs, name, record, commit, evidence, where):
     branch = record.get("branch") if isinstance(record, dict) else None
     pushed = ledger.heads().get(branch or work_branch(jobs[name]))
     require(pushed == commit, f"push {commit[:12]} to {branch or work_branch(jobs[name])} first")
-    base = ledger.fetch(where)
+    base = newest(ledger, where)
     require(git(repo, "merge-base", "--is-ancestor", commit, base, ok=False).returncode, f"{commit[:12]} has nothing new. It is already in {where}")
     clean_evidence(repo, name, commit, evidence)
     kinds = [line.split("\t") for line in git(repo, "diff", "--no-renames", "--name-status", f"{base}...{commit}").stdout.splitlines()]
