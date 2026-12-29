@@ -16,9 +16,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import freeze_lib
+import challenge_data
 import stage as stage_mod
 
 ROOT = freeze_lib.ROOT
+
+
+def leaks(cases: list[dict], public: set[str], staged: str) -> list[int]:
+    """A substring already disclosed in the public contract is not hidden-only."""
+    return [
+        index for index, case in enumerate(cases)
+        if (value := case.get("stdin", "")).strip()
+        and value in staged
+        and not any(value in field for field in public)
+    ]
 
 
 def main() -> int:
@@ -28,7 +39,9 @@ def main() -> int:
     for task in tasks:
         tid = task["id"]
         hidden = json.loads((ROOT / "hidden" / f"{tid}.json").read_text(encoding="utf-8"))
-        public_inputs = {str(c.get("stdin", "")) for c in task.get("public_cases", [])}
+        public_fields = {task["prompt"], *(str(value) for value in task["limits"].values())}
+        for case in task["public_cases"]:
+            public_fields.update((case["stdin"], case["expected_stdout"], case["name"] + "\n"))
         with tempfile.TemporaryDirectory(prefix=f"slime_exam_stage_{tid}_") as td:
             out = Path(td) / tid
             stage_mod.stage_one(tid, out)
@@ -42,11 +55,18 @@ def main() -> int:
                     failures.append(f"{tid}: forbidden staged file {name}")
             if (out / "TASK.md").read_bytes().decode("utf-8") != stage_mod.render_task(task):
                 failures.append(f"{tid}: staged TASK.md differs from public task metadata")
+            if (out / "slime.toml").read_bytes() != stage_mod.MANIFEST.encode():
+                failures.append(f"{tid}: unexpected package manifest")
+            if (out / "src/.keep").read_bytes() != stage_mod.PLACEHOLDER.encode():
+                failures.append(f"{tid}: unexpected placeholder contents")
             blob = "\n".join(
                 p.read_bytes().decode("utf-8", errors="replace") for p in out.rglob("*") if p.is_file()
             )
             if "hidden/" in blob or "reference/" in blob or "FREEZE" in blob:
                 failures.append(f"{tid}: staged workspace mentions hidden/reference/freeze")
+            private = hidden["cases"] + challenge_data.frozen()[tid]
+            if leaks(private, public_fields, blob):
+                failures.append(f"{tid}: hidden input in staged workspace")
     if failures:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)

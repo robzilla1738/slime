@@ -17,6 +17,11 @@ import freeze_lib
 
 EXAM_ROOT = freeze_lib.ROOT
 TASKS_DIR = EXAM_ROOT / "tasks"
+MANIFEST = (
+    '[package]\nname = "answer"\nversion = "0.1.0"\n'
+    'edition = "0.5"\nentry = "src/main.slime"\n'
+)
+PLACEHOLDER = "Write your Slime program here as src/main.slime.\n"
 
 
 def render_task(task: dict) -> str:
@@ -72,19 +77,9 @@ def stage_one(task_id: str, out_dir: Path) -> None:
     task = json.loads(task_path.read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "TASK.md").write_text(render_task(task), encoding="utf-8")
-    pkg_name = "answer"
-    (out_dir / "slime.toml").write_text(
-        "[package]\n"
-        f"name = \"{pkg_name}\"\n"
-        "version = \"0.1.0\"\n"
-        "edition = \"0.5\"\n"
-        "entry = \"src/main.slime\"\n",
-        encoding="utf-8",
-    )
+    (out_dir / "slime.toml").write_text(MANIFEST, encoding="utf-8")
     (out_dir / "src").mkdir(exist_ok=True)
-    (out_dir / "src" / ".keep").write_text(
-        "Write your Slime program here as src/main.slime.\n", encoding="utf-8"
-    )
+    (out_dir / "src" / ".keep").write_text(PLACEHOLDER, encoding="utf-8")
 
 
 def main() -> int:

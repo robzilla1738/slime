@@ -9,10 +9,14 @@ fn read_stdin() -> String uses { Stdio } {
     }
 }
 
+fn field(bytes: [u8]) -> String {
+    match str.from_utf8(bytes) { Ok(s) => s, Err(_) => String.new() }
+}
+
 fn parse_row(line: str) -> Vec<String> {
     let bytes = line.as_bytes()
     let mut fields: Vec<String> = Vec.new()
-    let mut cur = String.new()
+    let mut cur: Vec<u8> = Vec.new()
     let mut in_q = false
     let mut i = 0usize
     while i < bytes.len() {
@@ -20,27 +24,27 @@ fn parse_row(line: str) -> Vec<String> {
         if in_q {
             if b == 34u8 {
                 if i + 1usize < bytes.len() && bytes[i + 1usize] == 34u8 {
-                    let _ = cur.push_scalar(34u32)
+                    cur.push(34u8)
                     i += 2usize
                     continue
                 }
                 in_q = false
             } else {
-                let _ = cur.push_scalar(b.to_u32())
+                cur.push(b)
             }
         } else {
-            if b == 34u8 {
+            if b == 34u8 && cur.len() == 0usize {
                 in_q = true
             } else if b == 44u8 {
-                fields.push(String.from(cur.as_str()))
-                cur = String.new()
+                fields.push(field(cur.as_slice()))
+                cur = Vec.new()
             } else {
-                let _ = cur.push_scalar(b.to_u32())
+                cur.push(b)
             }
         }
         i += 1usize
     }
-    fields.push(String.from(cur.as_str()))
+    fields.push(field(cur.as_slice()))
     fields
 }
 

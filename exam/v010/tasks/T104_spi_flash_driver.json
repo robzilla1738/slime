@@ -28,7 +28,7 @@
     {
       "name": "public-2",
       "stdin": "WREN\nWRITE 8 1\nWRITE 2 3\n",
-      "expected_stdout": "ok\nerr\nok\nmem=0,0,3,0,0,0,0,0\n"
+      "expected_stdout": "ok\nerr\nerr\nmem=0,0,0,0,0,0,0,0\n"
     }
   ],
   "hidden_test_file": "hidden/T104.json"

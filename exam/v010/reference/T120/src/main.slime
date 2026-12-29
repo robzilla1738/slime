@@ -30,7 +30,7 @@ pub fn main() uses { Stdio } {
         let mut b = a + 1usize
         while b < n {
             let ii = order[b]; let jj = order[best]
-            if ts[ii] < ts[jj] { best = b }
+            if ts[ii] < ts[jj] || (ts[ii] == ts[jj] && ii < jj) { best = b }
             b += 1usize
         }
         if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }

@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import freeze_lib
+import challenge_data
 
 EXAM_ROOT = freeze_lib.ROOT
 TASKS_DIR = EXAM_ROOT / "tasks"
@@ -50,6 +51,8 @@ def sha256_file(path: Path) -> str:
 def run_cmd(cmd, *, cwd=None, stdin_bytes=b"", env=None, timeout=10.0, time_file=None):
     """Run a command, measuring wall time and optionally peak RSS with time(1)."""
     argv = list(cmd)
+    if env is None:
+        env = make_case_env({})
     if time_file is not None and shutil.which("/usr/bin/time"):
         if sys.platform == "darwin":
             argv = ["/usr/bin/time", "-l", "-o", str(time_file), "--"] + argv
@@ -90,12 +93,37 @@ def run_cmd(cmd, *, cwd=None, stdin_bytes=b"", env=None, timeout=10.0, time_file
                 peak_kib = int(m.group(1))
     return {
         "returncode": rc,
-        "stdout": out.decode("utf-8", errors="replace"),
+        "stdout": out.decode("utf-8", errors="surrogateescape"),
+        "stdout_bytes": len(out),
         "stderr": err.decode("utf-8", errors="replace"),
         "timed_out": timed_out,
         "elapsed_ms": elapsed_ms,
         "peak_rss_kib": peak_kib,
     }
+
+
+def run_interpreted(cmd: list[str], **options) -> dict:
+    """Separate a text program's stdout from its printed return value."""
+    result = run_cmd([*cmd, "--json"], **options)
+    if result["returncode"] != 0:
+        # commands.rs refuses JSON before execution when the MIR owns stdout.
+        # Only this exact preflight response authorizes the raw stream.
+        exclusive = "error: Stdio.write_bytes needs exclusive access to stdout. Remove --json"
+        if result["returncode"] == 1 and result["stdout"] == "" and result["stderr"].strip() == exclusive:
+            raw = run_cmd(cmd, **options)
+            raw["elapsed_ms"] = raw.get("elapsed_ms", 0) + result.get("elapsed_ms", 0)
+            return raw
+        return result
+    try:
+        output = json.loads(result["stdout"])["stdout"]
+        if not isinstance(output, str):
+            raise TypeError("expected string stdout")
+        result["stdout_bytes"] = len(output.encode("utf-8"))
+        result["stdout"] = output
+    except (ValueError, KeyError, TypeError) as exc:
+        result["returncode"] = -1
+        result["stderr"] = f"invalid slime run response: {exc}"
+    return result
 
 
 def make_case_env(case: dict) -> dict:
@@ -104,6 +132,7 @@ def make_case_env(case: dict) -> dict:
     if isinstance(extra, dict):
         for k, v in extra.items():
             env[str(k)] = str(v)
+    env.pop("SLIME_EXAM_PRIVATE", None)
     return env
 
 
@@ -167,7 +196,8 @@ def load_case_list(task_id: str, task: dict) -> list[dict]:
         raise RuntimeError(f"missing hidden cases for {task_id}")
     hidden_doc = json.loads(hidden_path.read_text(encoding="utf-8"))
     hidden = []
-    for idx, c in enumerate(hidden_doc.get("cases") or []):
+    cases = hidden_doc["cases"] + challenge_data.frozen()[task_id]
+    for idx, c in enumerate(cases):
         cc = dict(c)
         cc["name"] = cc.get("name") or f"hidden-{idx + 1}"
         cc["visibility"] = "hidden"
@@ -323,30 +353,22 @@ def score_task(task: dict, answer_dir: Path, slime: Path, backends: list[str], h
                         "--backend",
                         backend,
                         "--no-record",
-                        "--json",
                         *grants["flags"],
                     ]
-                    res = run_cmd(
+                    res = run_interpreted(
                         cmd,
                         cwd=cwd,
                         stdin_bytes=stdin_bytes,
                         env=env,
                         timeout=max(time_limit / 1000.0 + 3.0, 5.0),
                     )
-                    if res["returncode"] == 0 and not res["timed_out"]:
-                        try:
-                            doc = json.loads(res["stdout"].strip().splitlines()[-1])
-                            if isinstance(doc, dict) and isinstance(doc.get("stdout"), str):
-                                res["stdout"] = doc["stdout"]
-                        except Exception:
-                            pass
                 file_errors = check_expected_files(case, fs_root)
                 ok = (
                     not res["timed_out"]
                     and res["returncode"] == expected_exit
                     and res["stdout"] == expected_stdout
                     and res["elapsed_ms"] <= time_limit
-                    and (output_limit is None or len(res["stdout"].encode("utf-8")) <= int(output_limit))
+                    and (output_limit is None or res["stdout_bytes"] <= int(output_limit))
                     and not file_errors
                 )
                 mem_ok = True
@@ -360,7 +382,7 @@ def score_task(task: dict, answer_dir: Path, slime: Path, backends: list[str], h
                     "elapsed_ms": res["elapsed_ms"],
                     "peak_rss_kib": res["peak_rss_kib"],
                     "mem_ok": mem_ok,
-                    "stdout_bytes": len(res["stdout"].encode("utf-8")),
+                    "stdout_bytes": res["stdout_bytes"],
                     "stdout_match": res["stdout"] == expected_stdout,
                     "expected_exit": expected_exit,
                     "file_errors": file_errors,
@@ -429,25 +451,25 @@ def compiler_identity(slime: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slime", default="target/release/slime")
+    parser.add_argument("--compiler-commit", help="revision used to build the selected compiler")
     parser.add_argument("--answer-dir", default=str(EXAM_ROOT / "reference"))
     parser.add_argument("--only", default="", help="comma-separated task IDs")
     parser.add_argument("--backends", default="vm,jit,native")
     parser.add_argument("--out", default="")
-    parser.add_argument("--skip-freeze-verify", action="store_true")
     args = parser.parse_args()
 
-    if not args.skip_freeze_verify:
-        ok, errs = freeze_lib.verify(EXAM_ROOT)
-        if not ok:
-            for e in errs:
-                print(f"FREEZE FAIL: {e}", file=sys.stderr)
-            return 2
+    try:
+        initial_root = freeze_lib.verified_root()
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     slime = Path(args.slime).resolve()
     if not slime.is_file():
         print(f"slime binary not found: {slime}", file=sys.stderr)
         return 2
     answer_dir = Path(args.answer_dir).resolve()
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if not backends or len(backends) != len(set(backends)):
+        parser.error("select one or more distinct backends")
     for b in backends:
         if b not in BACKENDS:
             print(f"unknown backend {b}", file=sys.stderr)
@@ -457,7 +479,15 @@ def main() -> int:
     tasks = [json.loads(p.read_text(encoding="utf-8")) for p in task_files]
     if only:
         tasks = [t for t in tasks if str(t["id"]) in only]
+        if len(tasks) != len(only):
+            parser.error("unknown task ID")
     host_meta = compiler_identity(slime)
+    if args.compiler_commit:
+        host_meta["exam_commit"] = host_meta["git_commit"]
+        host_meta["git_commit"] = subprocess.check_output(
+            ["git", "-C", str(EXAM_ROOT), "rev-parse", "--verify", f"{args.compiler_commit}^{{commit}}"],
+            text=True,
+        ).strip()
     results = []
     t0 = time.monotonic()
     for task in tasks:
@@ -471,10 +501,7 @@ def main() -> int:
         elif not res.get("size_ok", True):
             detail = f"binary bytes {res.get('native_binary_bytes')} > {res['limits'].get('binary_bytes')}"
         elif not res["passed"] and res.get("cases"):
-            bad = [c["name"] for c in res["cases"] if not c["ok"]]
-            detail = "cases: " + ",".join(bad[:4])
-        if not res["check_ok"] and res.get("check"):
-            detail += ": " + (res["check"].get("stderr") or "")[:160].replace("\n", " ")
+            detail = f"{sum(not c['ok'] for c in res['cases'])} failing cases"
         print(f"[{status}] {tid} {task.get('slug', '')} {detail}")
         sys.stdout.flush()
     elapsed = round(time.monotonic() - t0, 2)
@@ -497,16 +524,17 @@ def main() -> int:
         slot["total"] += 1
         slot["passed"] += 1 if r["passed"] else 0
     summary["all_passed"] = summary["tasks_passed"] == summary["tasks_total"] and summary["tasks_total"] > 0
+    try:
+        if freeze_lib.verified_root() != initial_root:
+            parser.error("exam changed during grading")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     doc = {
         "schema": "slime-final-exam-score-v1",
         "generated_utc": utc_now(),
         "freeze": {
-            "verified": not args.skip_freeze_verify,
-            "root_sha256": (
-                json.loads((EXAM_ROOT / freeze_lib.MANIFEST_NAME).read_text(encoding="utf-8")).get("root_sha256")
-                if (EXAM_ROOT / freeze_lib.MANIFEST_NAME).is_file()
-                else None
-            ),
+            "verified": True,
+            "root_sha256": initial_root,
         },
         "build": host_meta,
         "answer_dir": (

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,6 +54,43 @@ def root_hash(digests: dict[str, str]) -> str:
     for rel in sorted(digests):
         h.update(f"{digests[rel]}  {rel}\n".encode("utf-8"))
     return h.hexdigest()
+
+
+def challenge_dir() -> Path:
+    value = os.environ.get("SLIME_EXAM_PRIVATE")
+    if not value:
+        raise ValueError("SLIME_EXAM_PRIVATE must point to the sealed grading bundle")
+    path = Path(value).resolve()
+    if not path.is_dir() or ROOT.parents[1] in (path, *path.parents):
+        raise ValueError("expected a grading bundle outside the public checkout")
+    return path
+
+
+def challenge_manifest(path: Path) -> dict:
+    files = tree_digests(path)
+    if "cases.json" not in files or "__init__.py" not in files:
+        raise ValueError("incomplete sealed grading bundle")
+    return {
+        "schema": "slime-exam-challenge-v1",
+        "file_count": len(files),
+        "root_sha256": root_hash(files),
+    }
+
+
+def verify_challenge() -> Path:
+    path = challenge_dir()
+    commitment = json.loads((ROOT / "CHALLENGE.json").read_text(encoding="utf-8"))
+    if challenge_manifest(path) != commitment:
+        raise ValueError("sealed grading bundle does not match CHALLENGE.json")
+    return path
+
+
+def verified_root() -> str:
+    ok, errors = verify()
+    if not ok:
+        raise ValueError("\n".join(errors))
+    verify_challenge()
+    return json.loads((ROOT / MANIFEST_NAME).read_text(encoding="utf-8"))["root_sha256"]
 
 
 def build_manifest(root: Path = ROOT, extra: dict | None = None) -> dict:

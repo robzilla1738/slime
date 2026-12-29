@@ -26,10 +26,10 @@ pub fn main() uses { Stdio } {
     while di <= 1i64 {
         let mut dj = -1i64
         while dj <= 1i64 {
-            if dj != 0i64 {
-                let ok_dir = if ch == 114u8 || ch == 82u8 { di == -1i64 }
-                    else if ch == 98u8 || ch == 66u8 { di == 1i64 }
-                    else { di != 0i64 }
+            if di != 0i64 && dj != 0i64 {
+                let ok_dir = if ch == 114u8 { dj == -1i64 }
+                    else if ch == 98u8 { dj == 1i64 }
+                    else { true }
                 if ok_dir {
                     let nx = x + di; let ny = y + dj
                     if nx >= 0i64 && nx < 8i64 && ny >= 0i64 && ny < 8i64 {

@@ -26,7 +26,10 @@ pub fn main() uses { Stdio } {
         match t.parse.<i64>() {
             Ok(d) => {
                 rem -= d
-                if rem <= 0i64 && empty < 0i64 { rem = 0i64; empty = tick.to_i64() }
+                if rem <= 0i64 {
+                    rem = 0i64
+                    if empty < 0i64 { empty = tick.to_i64() }
+                }
             },
             Err(_) => {},
         }

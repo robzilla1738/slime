@@ -32,6 +32,7 @@ pub fn main() uses { Stdio } {
         else if b.len() == 2usize { r = b[0]; s = b[1] }
         else { println("ERR"); return }
         if r >= 97u8 && r <= 122u8 { r -= 32u8 }
+        if s >= 97u8 && s <= 122u8 { s -= 32u8 }
         let v = rank_val(r)
         if v < 0i64 || (s != 83u8 && s != 72u8 && s != 68u8 && s != 67u8) { println("ERR"); return }
         rv.push(v); suits.push(s)

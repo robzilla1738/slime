@@ -13,14 +13,13 @@ pub fn main() uses { Stdio } {
     let input = read_stdin()
     let lines = input.lines()
     let etag = if lines.len() > 0usize { lines[0usize].trim() } else { "" }
-    let mut inm = if lines.len() > 1usize { lines[1usize].trim() } else { "" }
-    if inm.to_lowercase().starts_with("if-none-match:") {
-        inm = inm[15usize..inm.len()].trim()
-    }
+    let raw = if lines.len() > 1usize { lines[1usize].trim() } else { "" }
+    let inm = if raw.to_lowercase().starts_with("if-none-match:") {
+        raw[14usize..raw.len()].trim()
+    } else { raw }
     let mut match_found = false
-    if inm == "*" { match_found = true }
     for part in inm.split(",") {
-        if part.trim() == etag && etag.len() > 0usize { match_found = true }
+        if part.trim() == "*" || (part.trim() == etag && etag.len() > 0usize) { match_found = true }
     }
     if match_found { println("304") } else { println("200") }
 }

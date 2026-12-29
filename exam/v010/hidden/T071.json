@@ -5,7 +5,7 @@
     {
       "name": "hidden-1",
       "stdin": "b e7\n",
-      "expected_stdout": "f6 f8\n"
+      "expected_stdout": "d8 f8\n"
     },
     {
       "name": "hidden-2",

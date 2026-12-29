@@ -14,8 +14,14 @@ pub fn main() uses { Stdio } {
     let bytes = input.as_bytes()
     let mut sep = -1i64
     let mut i = 0usize
-    while i + 3usize < bytes.len() {
-        if bytes[i] == 13u8 && bytes[i + 1usize] == 10u8 && bytes[i + 2usize] == 13u8 && bytes[i + 3usize] == 10u8 {
+    let mut width = 4usize
+    while i + 1usize < bytes.len() {
+        if bytes[i] == 10u8 && bytes[i + 1usize] == 10u8 {
+            sep = i.to_i64()
+            width = 2usize
+            break
+        }
+        if i + 3usize < bytes.len() && bytes[i] == 13u8 && bytes[i + 1usize] == 10u8 && bytes[i + 2usize] == 13u8 && bytes[i + 3usize] == 10u8 {
             sep = i.to_i64()
             break
         }
@@ -26,7 +32,7 @@ pub fn main() uses { Stdio } {
     if sep >= 0i64 {
         let s = sep.to_usize()
         head = input[0usize..s]
-        body_len = input.len() - s - 4usize
+        body_len = input.len() - s - width
     }
     let lines = head.split("\n")
     if lines.len() == 0usize { println("bad request"); return }

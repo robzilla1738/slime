@@ -19,12 +19,11 @@ fn div_round(n: i64, d: i64) -> i64 {
 
 pub fn main() uses { Stdio } {
     let input = read_stdin()
-    let mut lines: Vec<String> = Vec.new()
-    for line in input.lines() {
-        if line.trim().len() > 0usize { lines.push(String.from(line.trim())) }
-    }
-    if lines.len() == 0usize { return }
-    let head = lines[0usize].split(",")
+    let lines = input.lines()
+    let mut start = 0usize
+    while start < lines.len() && lines[start].trim().len() == 0usize { start += 1usize }
+    if start == lines.len() { return }
+    let head = lines[start].split(",")
     let mut names: Vec<String> = Vec.new()
     for h in head { names.push(String.from(h.trim())) }
     let ncols = names.len()
@@ -38,8 +37,9 @@ pub fn main() uses { Stdio } {
         maxs.push(-9223372036854775807i64)
         cnts.push(0i64)
     }
-    let mut r = 1usize
+    let mut r = start + 1usize
     while r < lines.len() {
+        if lines[r].trim().len() == 0usize { r += 1usize; continue }
         let parts = lines[r].split(",")
         let mut c = 0usize
         while c < ncols && c < parts.len() {

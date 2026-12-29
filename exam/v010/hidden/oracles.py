@@ -1473,10 +1473,12 @@ def o_T071(case):
         return "ERR\n"
     x, y = ord(sq[0]) - 97, int(sq[1]) - 1
     moves = []
-    dirs = []
-    if piece in "rR": dirs = [(-1,-1),(-1,1)]
-    elif piece in "bB": dirs = [(1,-1),(1,1)]
-    else: dirs = [(-1,-1),(-1,1),(1,-1),(1,1)]
+    if piece == "r":
+        dirs = [(-1, -1), (1, -1)]
+    elif piece == "b":
+        dirs = [(-1, 1), (1, 1)]
+    else:
+        dirs = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
     for dx, dy in dirs:
         nx, ny = x + dx, y + dy
         if 0 <= nx < 8 and 0 <= ny < 8:
@@ -2206,11 +2208,14 @@ def o_T104(case):
         elif p[0] == "WRITE" and len(p) == 3:
             try:
                 a, v = int(p[1]), int(p[2])
-                if not wren or not (0 <= a < 8) or not (0 <= v <= 255):
+                enabled, wren = wren, False
+                if not enabled or not (0 <= a < 8) or not (0 <= v <= 255):
                     out.append("err")
                 else:
-                    mem[a] = v; wren = False; out.append("ok")
-            except Exception: out.append("err")
+                    mem[a] = v
+                    out.append("ok")
+            except ValueError:
+                out.append("err")
         elif p[0] == "READ" and len(p) == 2:
             try:
                 a = int(p[1])

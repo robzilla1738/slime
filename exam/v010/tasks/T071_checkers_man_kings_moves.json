@@ -23,12 +23,12 @@
     {
       "name": "public-1",
       "stdin": "r c3\n",
-      "expected_stdout": "b2 b4\n"
+      "expected_stdout": "b2 d2\n"
     },
     {
       "name": "public-2",
       "stdin": "R d4\n",
-      "expected_stdout": "c3 c5\n"
+      "expected_stdout": "c3 c5 e3 e5\n"
     }
   ],
   "hidden_test_file": "hidden/T071.json"

@@ -21,8 +21,10 @@ pub fn main() uses { Stdio } {
         else if op == "WRITE" && p.len() == 3usize {
             let a = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
             let v = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
-            if !wren || a < 0i64 || a >= 8i64 || v < 0i64 || v > 255i64 { println("err") }
-            else { mem[a.to_usize()] = v; wren = false; println("ok") }
+            let enabled = wren
+            wren = false
+            if !enabled || a < 0i64 || a >= 8i64 || v < 0i64 || v > 255i64 { println("err") }
+            else { mem[a.to_usize()] = v; println("ok") }
         } else if op == "READ" && p.len() == 2usize {
             let a = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
             if a < 0i64 || a >= 8i64 { println("err") } else { println(mem[a.to_usize()]) }

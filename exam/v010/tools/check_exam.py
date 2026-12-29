@@ -14,10 +14,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import freeze_lib
+import challenge_data
 
 ROOT = freeze_lib.ROOT
 CATEGORIES = ("tools", "servers", "games", "kernels", "device_drivers", "apps", "data_jobs", "models")
 REQUIRED_LIMITS = ("time_ms", "memory_mib", "binary_bytes", "source_bytes", "stdout_bytes")
+
+
+def mismatches(case: dict, answer: dict) -> list[str]:
+    defaults = {"stdout": "", "files": {}, "exit": 0}
+    return [
+        key for key, default in defaults.items()
+        if answer.get(key, default) != case.get("expected_" + key, default)
+    ]
 
 
 def main() -> int:
@@ -31,6 +40,10 @@ def main() -> int:
     if len(tasks) != 200:
         errors.append(f"expected 200 tasks, found {len(tasks)}")
     ids = [str(t.get("id")) for t in tasks]
+    fresh = challenge_data.frozen()
+    if set(fresh) != set(ids):
+        errors.append("independent corpus does not cover the exam")
+    generated = challenge_data.corpus()
     if len(set(ids)) != len(ids):
         errors.append("duplicate task ids")
     if ids != [f"T{i:03d}" for i in range(1, 201)]:
@@ -79,6 +92,15 @@ def main() -> int:
                 errors.append(f"{tid}: fewer than 3 hidden cases")
             hidden_inputs = {str(c.get("stdin", "")) for c in h.get("cases", [])}
             public_inputs = {str(c.get("stdin", "")) for c in t.get("public_cases", [])}
+            extra = fresh.get(tid, [])
+            inputs = {c["stdin"] for c in extra}
+            if len(inputs) != len(extra) or len(inputs) < 3 or inputs & (hidden_inputs | public_inputs):
+                errors.append(f"{tid}: need at least three distinct new inputs")
+            if extra != generated.get(tid):
+                errors.append(f"{tid}: frozen independent cases differ from their oracle")
+            for case in extra:
+                if len(case["expected_stdout"].encode()) > lim["stdout_bytes"]:
+                    errors.append(f"{tid}: independent output exceeds the task limit")
             # Hidden inputs may be empty too; require at least one distinct nonempty hidden input per task.
             if not any(x.strip() and x not in public_inputs for x in hidden_inputs):
                 errors.append(f"{tid}: hidden inputs are not distinct from public inputs")
@@ -120,8 +142,8 @@ def main() -> int:
                     })
                     if isinstance(got, str):
                         got = {"stdout": got}
-                    if got.get("stdout", "") != case.get("expected_stdout", ""):
-                        errors.append(f"{tid}: independent oracle mismatch on hidden case {case.get('name')}")
+                    for field in mismatches(case, got):
+                        errors.append(f"{tid}: original oracle mismatch on {case.get('name')} {field}")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"hidden/oracles.py failed to load/reproduce hidden outputs: {exc}")
     frozen = ROOT / freeze_lib.MANIFEST_NAME

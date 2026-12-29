@@ -15,8 +15,7 @@ pub fn main() uses { Stdio } {
     if lines.len() < 3usize { println("no route"); return }
     let method = String.from(lines[0usize].trim())
     let target = String.from(lines[1usize].trim())
-    let mut path = target.as_str()
-    match path.split_once("?") { Some((p, _)) => { path = p }, None => {} }
+    let path = match target.as_str().split_once("?") { Some((p, _)) => p, None => target.as_str() }
     let n = match lines[2usize].trim().parse.<usize>() { Ok(v) => v, Err(_) => { println("no route"); return } }
     let psegs = path.split("/")
     let mut ps: Vec<String> = Vec.new()

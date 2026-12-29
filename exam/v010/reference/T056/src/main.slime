@@ -19,7 +19,12 @@ pub fn main() uses { Stdio } {
         let line = rows[r].as_bytes()
         if line.len() != 7usize { println("invalid"); return }
         let mut c = 0usize
-        while c < 7usize { b.push(line[c]); c += 1usize }
+        while c < 7usize {
+            let cell = line[c]
+            if cell != 46u8 && cell != 82u8 && cell != 89u8 { println("invalid"); return }
+            b.push(cell)
+            c += 1usize
+        }
         r += 1usize
     }
     let mut pi = 0usize

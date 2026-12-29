@@ -13,9 +13,10 @@ unchanged) and of every outside benchmark.
 | Categories | 8 x 25: `tools`, `servers`, `games`, `kernels`, `device_drivers`, `apps`, `data_jobs`, `models` |
 | Common Rust program shapes | exactly 40 (`rust_shape: true`, 5 per category) |
 | Public cases per task | at least 2 (inputs with exact expected stdout and exit) |
-| Hidden cases per task | at least 3, in separate `hidden/Txxx.json` files |
+| Independent hidden cases | 608 in the separately held grading bundle, at least 3 per task |
+| Previously published regression cases | 650 in `hidden/Txxx.json` |
 | Reference answers | 200 Slime packages under `reference/Txxx/` |
-| Independent hidden-test oracles | `hidden/oracles.py` (Python 3, independent of the Slime answers) |
+| Independent hidden-test oracles | Python 3 generators held in the grading bundle |
 | Content hash freeze | `FREEZE.json` (SHA-256 per file plus `root_sha256`) |
 
 Each task is a self-contained Slime package contract (`slime.toml` with
@@ -44,8 +45,9 @@ oracle in `hidden/oracles.py`, not by running the Slime reference answer.
 ```
 exam/v010/
   tasks/Txxx_slug.json      public prompt, capabilities, limits, public cases
-  hidden/Txxx.json          hidden inputs and independently computed outputs
-  hidden/oracles.py         independent Python 3 oracle implementations
+  hidden/Txxx.json          original published regression examples
+  hidden/oracles.py         original regression oracles
+  CHALLENGE.json            SHA-256 commitment to the private grading bundle
   reference/Txxx/           200 Slime reference answer packages
   tools/stage.py            stage a public-only solver workspace for one task
   tools/score.py            enforce freeze and score answers on VM/JIT/native
@@ -63,7 +65,8 @@ exam/v010/
   freeze commit and a new root hash recorded in the order evidence.
 - **Hidden material stays out of implementation workspaces.** `stage.py` writes
   only `TASK.md`, `slime.toml` and `src/.keep`; `check_isolation.py` verifies
-  this for all 200 tasks. `score.py` reads `hidden/` only from this directory.
+  this for all 200 tasks. Keep the grader checkout, sealed cases, reader
+  answers and raw reports separate from all implementation workspaces.
 - **Scoring checks all legal engines.** VM, JIT and standalone native release
   are scored separately; an answer passes only when all three return exact
   expected stdout/exit and satisfy the time, memory, size and output limits.
@@ -76,8 +79,21 @@ exam/v010/
 
 ## Commands
 
+Anyone can verify the public tree and its commitment to the sealed cases
+with `python3 -B exam/v010/tools/verify_freeze.py`. Use `stage.py` from the
+grader checkout to export a public workspace. Provide the solver only that
+workspace and the language documentation.
+
+On the grading host set `SLIME_EXAM_PRIVATE` to the external bundle directory
+containing the frozen cases and their Python generators. Structural tests
+recompute the entire bundle. Scoring reads only the verified cases. Missing
+or changed bundles prevent scoring. Keep raw reports private. The grader
+verifies the public root and sealed commitment before and after the run.
+
 ```sh
 # Structural checks and hash verification
+python3 -B exam/v010/tools/test_challenge.py
+python3 -B exam/v010/tools/check_isolation.py
 python3 -B exam/v010/tools/check_exam.py
 python3 -B exam/v010/tools/verify_freeze.py
 
@@ -94,15 +110,30 @@ python3 -B exam/v010/tools/score.py \
 
 ## Provenance and open measurements
 
-Tasks, prompts, public cases, limits and reference answers were written by the
-H05 builder (`quill`) using only public Slime documentation/specification and
-the compiler's public CLI. Hidden expected outputs were computed independently
-in Python from the same task contracts, and hidden files are never staged into
-a solver workspace. Two things in H05's proof are deliberately not claimed as
-measured here: (1) hidden tests were authored by the same builder in separate
-independent Python oracles rather than by a second agent, and (2) the
-fresh-agent learnability score (A35's "at least 95% solved by fresh agents who
-have only the docs") requires fresh agents and is not measured by this single
-builder. The first honest score on this candidate is the reference-answer
-score recorded in `docs/v0.1.0/evidence/orders/H05/README.md`, linked to the
-exact compiler commit and binary hash.
+`quill` wrote the 200 questions, 400 public examples, 200 reference answers
+and 650 original regression cases. A second agent, `larch`, wrote the 608
+additional cases from the public contracts without consulting the reference
+answers or previous oracle implementations. Each new input differs from
+every prior input for that task. The scorer runs all three sets, totaling
+1,658 cases per backend. The checker recomputes the independent corpus
+and verifies stdout, exit status and filesystem expectations. The 650
+previously published examples remain regression checks. Only the 608
+independent cases count as hidden tests.
+
+Keep the first docs-only attempt and its original score together in the
+order evidence. This later candidate includes revised references and six corrected stdout
+expectations. Keys sort before adding the equals sign in T012 and T093.
+In T071 men advance by rank and kings can move in both directions.
+In T104 the validity check consumes the write-enable latch. All original
+inputs and limits remain in force. On VM and JIT the scorer uses the
+structured stdout field, which distinguishes silent programs from their
+printed return value. When the compiler detects `Stdio.write_bytes` and
+refuses structured output before execution, the scorer uses the raw stream
+and counts both the preflight and execution times. Native uses raw output.
+
+Fresh answer authors receive only the public stage and language documentation.
+Use `--compiler-commit` with the build revision when it differs from the exam
+checkout. Record the reference score and the docs-only score separately in
+`docs/v0.1.0/evidence/orders/H05/README.md`. A35 requires all 200 reference
+answers and at least 95% of the fresh answers to pass. The raised target is
+all 200 fresh answers.

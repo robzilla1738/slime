@@ -13,15 +13,15 @@ pub fn main() uses { Stdio } {
     let input = read_stdin()
     let toks = input.split_whitespace()
     let mut kv: Map<String, String> = Map.new()
-    let mut flags: Map<String, bool> = Map.new()
+    let mut fk: Vec<String> = Vec.new()
     for t in toks {
         match t.as_str().split_once("=") {
             Some((k, v)) => { if k.len() > 0usize { kv.insert(String.from(k), String.from(v)) } },
-            None => { flags.insert(String.from(t.as_str()), true) },
+            None => { fk.push(String.from(t.as_str())) },
         }
     }
     let mut kk = kv.keys(); kk.sort_by(|a, b| a.cmp(b.as_str()) < 0)
-    let mut fk = flags.keys(); fk.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    fk.sort_by(|a, b| a.cmp(b.as_str()) < 0)
     for k in kk {
         let v = match kv.get(k.as_str()) { Some(x) => x, None => "" }
         println("{k}={v}")
