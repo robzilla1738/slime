@@ -1,14 +1,56 @@
 //! Embedded `std.<module>` resolution and unresolved `use` diagnostics.
 
 use slime_diagnostics::{Diagnostic, FileId, SourceMap};
+use slime_stdlib::StdModule;
 use slime_syntax::ast::{ItemKind, UseItem, UseSuffix, UseTree};
 
 use crate::hir::HirModule;
 
+/// Reserved identity range for embedded standard-library modules. Keeping a
+/// stable identity lets diagnostics point into library source even when no
+/// package linker has registered a [`SourceMap`] entry for it first.
+const STD_FILE_ID_BASE: u32 = 0x4000_0000;
+
+fn std_module(name: &str) -> Option<(usize, &'static StdModule)> {
+    slime_stdlib::ALL_MODULES
+        .iter()
+        .enumerate()
+        .find(|(_, module)| module.name == name)
+}
+
+/// Stable [`FileId`] for an embedded standard-library module.
+fn std_file_id(index: usize) -> Option<FileId> {
+    let offset = u32::try_from(index).ok()?;
+    let id = STD_FILE_ID_BASE.checked_add(offset)?;
+    (index < slime_stdlib::ALL_MODULES.len()).then_some(FileId(id))
+}
+
+/// Registers every embedded module's source under its stable library identity.
+pub fn register_std_sources(sources: &mut SourceMap) {
+    for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
+        if let Some(file) = std_file_id(index) {
+            sources.add_file_with_id(file, module.path, module.source);
+        }
+    }
+}
+
+/// Records each referenced standard-library module's own language edition.
+pub fn attach_std_source_editions(hir: &mut HirModule) {
+    for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
+        let Some(file) = std_file_id(index) else {
+            continue;
+        };
+        if hir.defs.iter().any(|def| def.span.file == file) {
+            hir.source_editions.insert(file, module.edition);
+        }
+    }
+}
+
 /// Parses a bundled `std.<name>` module as a library unit with its `test` blocks removed.
 /// Returns `None` when `name` is not an embedded standard library module.
-pub fn resolve_std_module(name: &str, file: FileId) -> Option<slime_syntax::ParseResult> {
-    Some(parse_std_module(file, slime_stdlib::get_module(name)?.source))
+pub fn resolve_std_module(name: &str, _file: FileId) -> Option<slime_syntax::ParseResult> {
+    let (index, module) = std_module(name)?;
+    Some(parse_std_module(std_file_id(index)?, module))
 }
 
 /// Register the bundled source before parsing so all spans refer to its original bytes.
@@ -16,13 +58,14 @@ pub fn resolve_std_module_with_sources(
     name: &str,
     sources: &mut SourceMap,
 ) -> Option<slime_syntax::ParseResult> {
-    let source = slime_stdlib::get_module(name)?.source;
-    let file = sources.add_file(format!("std/{name}.slime"), source);
-    Some(parse_std_module(file, source))
+    let (index, module) = std_module(name)?;
+    let file = std_file_id(index)?;
+    sources.add_file_with_id(file, module.path, module.source)?;
+    Some(parse_std_module(file, module))
 }
 
-fn parse_std_module(file: FileId, source: &str) -> slime_syntax::ParseResult {
-    let mut parsed = slime_syntax::parse(file, source);
+fn parse_std_module(file: FileId, module: &StdModule) -> slime_syntax::ParseResult {
+    let mut parsed = slime_syntax::parse_with_edition(file, module.source, module.edition);
     parsed
         .module
         .items

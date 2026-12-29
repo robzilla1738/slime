@@ -1,0 +1,390 @@
+//! R06 regression checks: standard HTTP imports in both editions, library source
+//! identity in diagnostics, and byte-exact partial writes across retries.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn slime_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_slime")
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "slime_r06_{label}_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |t| t.as_nanos())
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn create_pkg(root: &Path, name: &str, edition: &str, extra: &str, body: &str) -> PathBuf {
+    let pkg = root.join(name);
+    fs::create_dir_all(pkg.join("src")).expect("create src");
+    fs::write(
+        pkg.join("slime.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n{extra}"
+        ),
+    )
+    .expect("write manifest");
+    fs::write(pkg.join("src/main.slime"), body).expect("write main");
+    pkg
+}
+
+fn run_check(target: &Path) -> (bool, String) {
+    let out = Command::new(slime_bin())
+        .arg("check")
+        .arg(target)
+        .output()
+        .expect("slime check");
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+#[test]
+fn both_editions_import_http_as_package_and_file() {
+    let root = temp_dir("editions");
+    let source = "use std.http.{default_client_options, HttpServerOptions}\npub fn main() {\n    let _opts = default_client_options()\n}\n";
+    for edition in ["0.4", "0.5"] {
+        // Package entry.
+        let pkg = create_pkg(&root, &format!("pkg_{}", edition.replace('.', "_")), edition, "", source);
+        let (ok, text) = run_check(&pkg);
+        assert!(ok, "edition {edition} package import failed:\n{text}");
+
+        // Package primary entry file takes the package path.
+        let (ok, text) = run_check(&pkg.join("src/main.slime"));
+        assert!(ok, "edition {edition} package file import failed:\n{text}");
+
+        // A non-primary file inside the same manifest exercises the standalone file path.
+        fs::write(pkg.join("src/lib.slime"), "pub fn lib_marker() -> i32 { 1i32 }\n")
+            .expect("write lib");
+        fs::write(
+            pkg.join("slime.toml"),
+            format!(
+                "[package]\nname = \"pkg_{}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n[lib]\npath = \"src/lib.slime\"\n",
+                edition.replace('.', "_")
+            ),
+        )
+        .expect("write manifest with lib");
+        let standalone = pkg.join("tools/entry.slime");
+        fs::create_dir_all(standalone.parent().expect("tools parent")).expect("create tools");
+        fs::write(&standalone, source).expect("write standalone entry");
+        let (ok, text) = run_check(&standalone);
+        assert!(ok, "edition {edition} standalone file import failed:\n{text}");
+    }
+
+    // Standalone file outside any manifest defaults to edition 0.5.
+    let solo = root.join("solo.slime");
+    fs::write(&solo, source).expect("write solo");
+    let (ok, text) = run_check(&solo);
+    assert!(ok, "default edition standalone import failed:\n{text}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_std_modules_import_in_both_editions() {
+    let root = temp_dir("all_public_std");
+    // Built-in implementation modules (option, result, vec, str, map, set) and
+    // a11y are tracked by L09/R14; every other standard module is a public import.
+    let modules = [
+        "assets", "audio", "cli", "collections", "color", "csv", "http", "io", "iter", "json",
+        "math", "physics2d", "rand", "render", "rpc", "serde", "sim", "sql", "store", "ui",
+        "utf8", "verify", "wire", "ws",
+    ];
+    for edition in ["0.4", "0.5"] {
+        for module in modules {
+            let name = format!("{module}_{}", edition.replace('.', "_"));
+            let body = format!("use std.{module}.*\npub fn mark() {{}}\n");
+            let pkg = create_pkg(&root, &name, edition, "", &body);
+            let (ok, text) = run_check(&pkg);
+            assert!(ok, "edition {edition} could not import std.{module}:\n{text}");
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shop_and_order_service_check() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for target in [
+        repo.join("apps/slime_shop"),
+        repo.join("apps/slime_shop/server/main.slime"),
+        repo.join("apps/order_service"),
+        repo.join("apps/order_service/slime_native/src/main.slime"),
+    ] {
+        let (ok, text) = run_check(&target);
+        assert!(ok, "{} failed to check:\n{text}", target.display());
+    }
+}
+
+#[test]
+fn standalone_http_diagnostics_resolve_to_library_source() {
+    let root = temp_dir("library_location");
+    let pkg = root.join("shop_like");
+    fs::create_dir_all(pkg.join("src")).expect("create src");
+    fs::create_dir_all(pkg.join("server")).expect("create server");
+    fs::write(
+        pkg.join("slime.toml"),
+        "[package]\nname = \"shop_like\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write manifest");
+    fs::write(pkg.join("src/lib.slime"), "pub fn lib_marker() -> i32 { 1i32 }\n")
+        .expect("write lib");
+    let entry = pkg.join("server/main.slime");
+    fs::write(
+        &entry,
+        "use std.http.{default_client_options}\npub fn main() {\n    let _opts = default_client_options()\n}\n",
+    )
+    .expect("write server");
+    let (ok, text) = run_check(&entry);
+    if !ok {
+        assert!(
+            text.contains("std/http.slime:"),
+            "library diagnostic must resolve to std/http.slime, not the importing file:\n{text}"
+        );
+    }
+    assert!(ok, "Shop-style standalone HTTP file must check cleanly:\n{text}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn std_module_spans_keep_library_identity() {
+    use slime_diagnostics::FileId;
+    let first = slime_hir::resolve_std_module("http", FileId(7)).expect("std.http");
+    let item = first.module.items.first().expect("http item");
+    assert_ne!(
+        item.span.file,
+        FileId(7),
+        "standard library spans must not be attributed to the importing file"
+    );
+    let second = slime_hir::resolve_std_module("http", FileId(99)).expect("std.http");
+    assert_eq!(
+        first.module.items.first().expect("item").span.file,
+        second.module.items.first().expect("item").span.file,
+        "standard library source identity must be stable across importers"
+    );
+}
+
+#[test]
+fn standard_library_diagnostic_spans_resolve_inside_library_source() {
+    use slime_diagnostics::SourceMap;
+    let mut sources = SourceMap::new();
+    let importing = sources.add_file(
+        "server/main.slime",
+        "use std.http.{default_client_options}\npub fn main() {}\n",
+    );
+    slime_hir::register_std_sources(&mut sources);
+    let parsed = slime_hir::resolve_std_module("http", importing).expect("std.http");
+    let last = parsed.module.items.last().expect("http item");
+    let (file, start, _) = sources
+        .locate(last.span)
+        .expect("standard-library span must resolve");
+    assert_eq!(file.name(), "std/http.slime");
+    assert!(start.line > 1 && start.line <= file.line_count());
+    assert!(
+        !file.line_text(start.line - 1).unwrap_or("").trim().is_empty(),
+        "diagnostic line must not fall on blank importing-file line 1024"
+    );
+}
+
+#[test]
+fn package_std_http_records_library_edition_independent_of_client() {
+    use slime_diagnostics::SourceMap;
+    use slime_pkg::{compile_package_with_sources, CompilePkgOptions};
+    use slime_syntax::Edition;
+    let root = temp_dir("library_edition");
+    for (edition, tag) in [("0.4", "edition 0.4"), ("0.5", "edition 0.5")] {
+        let pkg = root.join(format!("client_{}", edition.replace('.', "_")));
+        fs::create_dir_all(pkg.join("src")).expect("create src");
+        fs::write(
+            pkg.join("slime.toml"),
+            format!(
+                "[package]\nname = \"client_{}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n",
+                edition.replace('.', "_")
+            ),
+        )
+        .expect("write manifest");
+        fs::write(
+            pkg.join("src/lib.slime"),
+            "use std.http.{default_client_options}\npub fn make() {\n    let _opts = default_client_options()\n}\n",
+        )
+        .expect("write lib");
+        let mut sources = SourceMap::new();
+        let compiled = compile_package_with_sources(&pkg, &CompilePkgOptions::default(), &mut sources)
+            .unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        let file = compiled
+            .sources
+            .files()
+            .find(|f| f.name() == "std/http.slime")
+            .unwrap_or_else(|| panic!("{tag}: missing std/http.slime source"));
+        assert_eq!(
+            compiled.hir.source_editions.get(&file.id()).copied(),
+            Some(Edition::V05),
+            "{tag}: std.http must carry its own library edition"
+        );
+        let span = compiled
+            .hir
+            .fns
+            .values()
+            .find(|f| f.span.file == file.id())
+            .map(|f| f.span)
+            .unwrap_or_else(|| panic!("{tag}: no standard-library function span"));
+        let (located, start, _) = compiled
+            .sources
+            .locate(span)
+            .unwrap_or_else(|| panic!("{tag}: standard-library span has no source"));
+        assert_eq!(located.name(), "std/http.slime", "{tag}");
+        assert!(start.line > 0, "{tag}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn serde_keeps_library_edition_in_both_client_editions() {
+    use slime_diagnostics::SourceMap;
+    use slime_pkg::{compile_package_with_sources, CompilePkgOptions};
+    use slime_syntax::Edition;
+    let root = temp_dir("serde_edition");
+    for edition in ["0.4", "0.5"] {
+        let name = format!("serde_client_{}", edition.replace('.', "_"));
+        let pkg = root.join(&name);
+        fs::create_dir_all(pkg.join("src")).expect("create src");
+        fs::write(
+            pkg.join("slime.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n"),
+        )
+        .expect("write manifest");
+        fs::write(
+            pkg.join("src/lib.slime"),
+            "@copy\nstruct Row { id: i32 }\nuse std.serde.{json_encode_struct}\npub fn encode() -> String { json_encode_struct(Row { id: 1i32 }) }\n",
+        )
+        .expect("write lib");
+        let mut sources = SourceMap::new();
+        let compiled = compile_package_with_sources(&pkg, &CompilePkgOptions::default(), &mut sources)
+            .unwrap_or_else(|e| panic!("edition {edition}: {e:?}"));
+        let file = compiled
+            .sources
+            .files()
+            .find(|f| f.name() == "std/serde.slime")
+            .expect("std/serde.slime source");
+        assert_eq!(
+            compiled.hir.source_editions.get(&file.id()).copied(),
+            Some(Edition::V04),
+            "edition {edition}: std.serde keeps its literal-brace library edition"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn partial_writes_and_retries_preserve_response_bytes() {
+    let root = temp_dir("partial_write");
+    let tmp = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = tmp.local_addr().expect("probe address").port();
+    drop(tmp);
+    let src = format!(
+        r#"
+use std.http.{{serve, default_server_options, HttpHandler, HttpServerReq, HttpServerResp}}
+
+@copy
+struct PatternApp {{}}
+
+impl HttpHandler for PatternApp {{
+    fn handle(self, _req: HttpServerReq) -> HttpServerResp {{
+        let mut body: Vec<u8> = Vec.new()
+        let mut i = 0usize
+        while i < 131072usize {{
+            body.push(65u8)
+            body.push(66u8)
+            body.push(67u8)
+            body.push(68u8)
+            i = i + 1usize
+        }}
+        HttpServerResp {{ status: 200u32, content_type: String.from("application/octet-stream"), extra_headers: String.new(), body }}
+    }}
+}}
+
+pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
+    Process.install_shutdown_signals()
+    let mut opts = default_server_options()
+    opts.write_timeout_ms = 5000u64
+    opts.read_timeout_ms = 2000u64
+    match serve("127.0.0.1:{port}", opts, PatternApp {{}}) {{
+        Ok(_) => 0i32,
+        Err(_) => 1i32,
+    }}
+}}
+"#
+    );
+    let pkg = create_pkg(&root, "pattern_server", "0.5", "", &src);
+    let out_dir = root.join("out");
+    fs::create_dir_all(&out_dir).expect("create out");
+    let build = Command::new(slime_bin())
+        .args(["build", "--target", "native", "--release", "-o"])
+        .arg(&out_dir)
+        .arg(&pkg)
+        .output()
+        .expect("build pattern server");
+    assert!(
+        build.status.success(),
+        "server build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bin = out_dir.join("pattern_server");
+    let mut child = Command::new(&bin)
+        .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pattern server");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pattern server did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .write_all(b"GET /pattern HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write request");
+    // Pause before reading so the loopback send buffer fills and the server's
+    // non-blocking flush must return early and retry from its byte offset.
+    thread::sleep(Duration::from_millis(250));
+    let mut response = Vec::new();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set timeout");
+    stream.read_to_end(&mut response).expect("read full response");
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response head terminator");
+    let head = String::from_utf8_lossy(&response[..split]);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "bad head: {head}");
+    let body = &response[split + 4..];
+    assert_eq!(body.len(), 524_288, "response body truncated or duplicated");
+    for (idx, chunk) in body.chunks(4).enumerate() {
+        assert_eq!(chunk, b"ABCD", "body diverged at block {idx}");
+    }
+
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let status = child.wait().expect("wait server");
+    assert!(status.success(), "server exited abnormally: {status:?}");
+    let _ = fs::remove_dir_all(&root);
+}

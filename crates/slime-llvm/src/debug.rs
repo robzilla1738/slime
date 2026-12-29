@@ -22,7 +22,7 @@ fn escape(value: &str) -> String {
 
 pub(crate) struct DebugInfo<'a> {
     sources: &'a SourceMap,
-    files: Vec<usize>,
+    files: HashMap<FileId, usize>,
     nodes: Vec<String>,
     types: HashMap<Type, usize>,
     unit: usize,
@@ -37,7 +37,7 @@ impl<'a> DebugInfo<'a> {
     pub fn new(sources: &'a SourceMap, opts: &CodegenOptions) -> Result<Self, CodegenError> {
         let mut info = Self {
             sources,
-            files: Vec::new(),
+            files: HashMap::new(),
             nodes: Vec::new(),
             types: HashMap::new(),
             unit: 0,
@@ -47,6 +47,7 @@ impl<'a> DebugInfo<'a> {
             scopes: Vec::new(),
             locations: HashMap::new(),
         };
+        let mut first = None;
         for file in sources.files() {
             let path = Path::new(file.name());
             let full = path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -63,12 +64,10 @@ impl<'a> DebugInfo<'a> {
             let id = info.node(format!(
                 "!DIFile(filename: \"{name}\", directory: \"{dir}\")"
             ));
-            info.files.push(id);
+            first.get_or_insert(id);
+            info.files.insert(file.id(), id);
         }
-        let first = *info
-            .files
-            .first()
-            .ok_or_else(|| CodegenError::new("debug build needs source files"))?;
+        let first = first.ok_or_else(|| CodegenError::new("debug build needs source files"))?;
         info.unit = info.node(format!(
             "distinct !DICompileUnit(language: DW_LANG_C, file: !{first}, producer: \"Slime\", isOptimized: {}, runtimeVersion: 0, emissionKind: FullDebug)",
             info.optimized
@@ -129,7 +128,10 @@ impl<'a> DebugInfo<'a> {
             .sources
             .get(FileId(f.span.file))
             .ok_or_else(|| CodegenError::new(format!("missing debug source for {}", f.name)))?;
-        let file = self.files[f.span.file as usize];
+        let file = *self
+            .files
+            .get(&FileId(f.span.file))
+            .ok_or_else(|| CodegenError::new(format!("missing debug file for {}", f.name)))?;
         let line = source.line_col(f.span.start).line;
         let signature = std::iter::once(&f.ret_ty)
             .chain(f.param_locals().iter().map(|p| &p.ty))
@@ -196,7 +198,7 @@ impl<'a> DebugInfo<'a> {
         let scope = if span.file == self.function.file {
             self.scope(span)
         } else {
-            let file = self.files[span.file as usize];
+            let file = self.files[&FileId(span.file)];
             let parent = self.scopes[0].1;
             self.node(format!(
                 "distinct !DILexicalBlock(scope: !{parent}, file: !{file}, line: {}, column: {})",
@@ -215,7 +217,7 @@ impl<'a> DebugInfo<'a> {
         if !self.native {
             return;
         }
-        let file = self.files[f.span.file as usize];
+        let file = self.files[&FileId(f.span.file)];
         let source = self
             .sources
             .get(FileId(f.span.file))
