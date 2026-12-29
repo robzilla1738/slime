@@ -1,6 +1,12 @@
 {
  "accepted": {},
  "active": {
+  "R05": {
+   "agent": "dawn",
+   "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
+   "since": "2026-12-29T04:41:50Z",
+   "until": "2026-12-29T16:41:50Z"
+  },
   "R07": {
    "agent": "amber",
    "branch": "v0.1.0/work/R07-make-failed-sqlite-rows-disposable",
