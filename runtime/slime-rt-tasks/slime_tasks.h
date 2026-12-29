@@ -113,7 +113,10 @@ bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, vo
 
 /* Pool & structured scope (`threads == 0` selects deterministic single-thread mode). */
 slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx);
-/* Size the native spawn pool using the same available CPUs as par for. */
+/* Size the native spawn pool using the same available CPUs as par for.
+ * SLIME_TASK_WORKERS=<positive integer> overrides that count explicitly; 1
+ * still creates a real worker thread. Deterministic embedding remains the
+ * explicit threads == 0 create call. */
 slime_task_pool_t *slime_task_pool_create_default(void);
 /* Only the owner may destroy the pool after joining its scopes.
  * Calls from a worker in this pool are ignored. */
@@ -132,6 +135,12 @@ void slime_task_scope_destroy(slime_task_scope_t *scope);
  * deadline_ns expires, or task is cancelled. Keep fd open until all waits return.
  * Returns: 0 ready, -2 timed out/cancelled, -1 error, 1 caller is not on a fiber. */
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
+/* Park a fiber until any of `count` descriptors has readiness in `events`,
+ * `deadline_ns` expires, or the task is cancelled. Writes per-descriptor
+ * revents for the ready wait and returns: 0 ready, -2 timed out/cancelled,
+ * -1 error, 1 caller is not on a threaded fiber. */
+int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
+                        size_t count, uint64_t deadline_ns);
 slime_task_id_t slime_task_scope_spawn(
     slime_task_scope_t *scope,
     uint32_t frame_bytes,

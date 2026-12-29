@@ -55,6 +55,7 @@ typedef struct {
     slime_chan_t *chan;
     uint64_t deadline_ns;
     atomic_int *started;
+    atomic_int *finished;
     atomic_int *other_ran;
     uint32_t kind;
     uint64_t msg;
@@ -78,6 +79,7 @@ static slime_task_poll_t wait_step(slime_task_frame_t *frame, void *arg) {
         ctx->deadline_ns,
         &ctx->kind, &ctx->stream,
         ctx->ready, 4, &ctx->ready_count, &ctx->msg);
+    if (ctx->finished) atomic_fetch_add_explicit(ctx->finished, 1, memory_order_release);
     (void)frame;
     return SLIME_POLL_COMPLETED;
 }
@@ -252,6 +254,150 @@ static int test_channel_race(void) {
     return bad ? 1 : 0;
 }
 
+/* Two waiters sharing one reactor: the contended waiter still parks. */
+static int test_contended_waiters_park(void) {
+    slime_sockaddr_t bound_a = { {127, 0, 0, 1}, 0 };
+    slime_sockaddr_t bound_b = { {127, 0, 0, 1}, 0 };
+    uint64_t listener_a = 0, listener_b = 0;
+    slime_net_v1_t *net = NULL;
+    assert(slime_net_v1_create_loopback(16, &net) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_listen(net, bound_a, &listener_a, &bound_a) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_listen(net, bound_b, &listener_b, &bound_b) == SLIME_IO_OK);
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    assert(pool);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    atomic_int started_a = 0, started_b = 0, finished = 0;
+    wait_ctx_t wait_a = {
+        .net = net, .listener = listener_a, .deadline_ns = slime_monotonic_now_ns() + 300000000ULL,
+        .started = &started_a, .finished = &finished,
+    };
+    wait_ctx_t wait_b = {
+        .net = net, .listener = listener_b, .deadline_ns = slime_monotonic_now_ns() + 300000000ULL,
+        .started = &started_b, .finished = &finished,
+    };
+    assert(slime_task_scope_spawn_fiber(scope, 0, "wait-a", wait_step, &wait_a));
+    assert(slime_task_scope_spawn_fiber(scope, 0, "wait-b", wait_step, &wait_b));
+    for (int i = 0; i < 200 && (atomic_load_explicit(&started_b, memory_order_acquire) == 0); i++) sleep_ms(1);
+    sleep_ms(30);
+    uint64_t client_a = 0, client_b = 0;
+    uint64_t cdl = slime_monotonic_now_ns() + 1000000000ULL;
+    assert(slime_net_v1_tcp_connect(net, bound_a, cdl, &client_a) == SLIME_IO_OK);
+    int ok = 1;
+    for (int i = 0; i < 150 && atomic_load_explicit(&finished, memory_order_acquire) < 1; i++) sleep_ms(1);
+    if (atomic_load_explicit(&finished, memory_order_acquire) < 1) ok = 0;
+    assert(slime_net_v1_tcp_connect(net, bound_b, cdl, &client_b) == SLIME_IO_OK);
+    for (int i = 0; i < 150 && atomic_load_explicit(&finished, memory_order_acquire) < 2; i++) sleep_ms(1);
+    if (atomic_load_explicit(&finished, memory_order_acquire) < 2) ok = 0;
+    slime_scope_status_t st = slime_task_scope_join_all(scope, NULL, NULL, NULL);
+    ok = ok && st == SLIME_SCOPE_OK && wait_a.kind == SLIME_WAIT_VISITOR && wait_b.kind == SLIME_WAIT_VISITOR;
+    if (!ok) {
+        fprintf(stderr, "FAIL contended Net.waiters status=%d finished=%d kinds=%u,%u\n",
+                (int)st, atomic_load_explicit(&finished, memory_order_acquire),
+                (unsigned)wait_a.kind, (unsigned)wait_b.kind);
+    }
+    if (wait_a.stream) (void)slime_net_v1_tcp_close(net, wait_a.stream);
+    if (wait_b.stream) (void)slime_net_v1_tcp_close(net, wait_b.stream);
+    if (client_a) (void)slime_net_v1_tcp_close(net, client_a);
+    if (client_b) (void)slime_net_v1_tcp_close(net, client_b);
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+    assert(slime_net_v1_listener_close(net, listener_a) == SLIME_IO_OK);
+    assert(slime_net_v1_listener_close(net, listener_b) == SLIME_IO_OK);
+    slime_net_v1_destroy(net);
+    return ok ? 0 : 1;
+}
+
+/* Cancelling two contended waiters removes both multi-fd registrations. */
+static int test_cancel_contended_waiters(void) {
+    slime_sockaddr_t bound_a = { {127, 0, 0, 1}, 0 };
+    slime_sockaddr_t bound_b = { {127, 0, 0, 1}, 0 };
+    uint64_t listener_a = 0, listener_b = 0;
+    slime_net_v1_t *net = NULL;
+    assert(slime_net_v1_create_loopback(16, &net) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_listen(net, bound_a, &listener_a, &bound_a) == SLIME_IO_OK);
+    assert(slime_net_v1_tcp_listen(net, bound_b, &listener_b, &bound_b) == SLIME_IO_OK);
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    assert(pool);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    atomic_int started_a = 0, started_b = 0;
+    wait_ctx_t wait_a = { .net = net, .listener = listener_a, .deadline_ns = UINT64_MAX, .started = &started_a };
+    wait_ctx_t wait_b = { .net = net, .listener = listener_b, .deadline_ns = UINT64_MAX, .started = &started_b };
+    assert(slime_task_scope_spawn_fiber(scope, 0, "wait-a", wait_step, &wait_a));
+    assert(slime_task_scope_spawn_fiber(scope, 0, "wait-b", wait_step, &wait_b));
+    for (int i = 0; i < 200 && !atomic_load_explicit(&started_b, memory_order_acquire); i++) sleep_ms(1);
+    sleep_ms(20);
+    slime_task_scope_cancel_all(scope);
+    slime_scope_status_t st = slime_task_scope_join_all(scope, NULL, NULL, NULL);
+    int ok = st == SLIME_SCOPE_OK && wait_a.kind == SLIME_WAIT_TIME_UP && wait_b.kind == SLIME_WAIT_TIME_UP;
+    if (!ok) fprintf(stderr, "FAIL cancelled contended waiters status=%d kinds=%u,%u\n",
+                     (int)st, (unsigned)wait_a.kind, (unsigned)wait_b.kind);
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+    assert(slime_net_v1_listener_close(net, listener_a) == SLIME_IO_OK);
+    assert(slime_net_v1_listener_close(net, listener_b) == SLIME_IO_OK);
+    slime_net_v1_destroy(net);
+    return ok ? 0 : 1;
+}
+
+typedef struct {
+    slime_net_v1_t *net;
+    uint64_t listener;
+    slime_chan_t *chan;
+    uint64_t count;
+    uint64_t got;
+    int bad;
+} fiber_race_ctx_t;
+
+static slime_task_poll_t fiber_race_step(slime_task_frame_t *frame, void *arg) {
+    fiber_race_ctx_t *ctx = (fiber_race_ctx_t *)arg;
+    while (ctx->got < ctx->count) {
+        slime_wait_chan_t wc = make_wait_chan(ctx->chan);
+        uint32_t kind = 99u;
+        uint64_t msg = 0u, stream = 0u, ready[1] = {0};
+        size_t ready_count = 0;
+        uint64_t dl = slime_monotonic_now_ns() + 5000000000ULL;
+        slime_io_err_t rc = slime_net_v1_wait(
+            ctx->net, ctx->listener, NULL, 0, &wc, dl, &kind, &stream, ready, 1, &ready_count, &msg);
+        if (rc != SLIME_IO_OK) { ctx->bad = 1; break; }
+        if (kind == SLIME_WAIT_MESSAGE) {
+            ctx->got++;
+            if (msg != ctx->got) { ctx->bad = 1; break; }
+        } else if (kind != SLIME_WAIT_TIME_UP) {
+            ctx->bad = 1;
+            break;
+        }
+    }
+    (void)frame;
+    return SLIME_POLL_COMPLETED;
+}
+
+/* Fiber-parked Net.wait loops racing a sender thread. */
+static int test_channel_race_parked(void) {
+    uint64_t listener = 0;
+    slime_sockaddr_t bound;
+    slime_net_v1_t *net = make_loopback(&listener, &bound);
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    assert(pool);
+    slime_chan_t *ch = slime_chan_create(pool, 4, sizeof(uint64_t), "fiber-race");
+    assert(ch);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    fiber_race_ctx_t ctx = { net, listener, ch, 20000u, 0u, 0 };
+    assert(slime_task_scope_spawn_fiber(scope, 0, "wait-race", fiber_race_step, &ctx));
+    pthread_t sender;
+    assert(pthread_create(&sender, NULL, race_sender, ch) == 0);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    pthread_join(sender, NULL);
+    int ok = !ctx.bad && ctx.got == ctx.count;
+    if (!ok) fprintf(stderr, "FAIL parked channel race got=%llu bad=%d\n",
+                     (unsigned long long)ctx.got, ctx.bad);
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(ch);
+    slime_task_pool_destroy(pool);
+    assert(slime_net_v1_listener_close(net, listener) == SLIME_IO_OK);
+    slime_net_v1_destroy(net);
+    return ok ? 0 : 1;
+}
+
 static int g_fd = -1;
 static int g_wait_result = 99;
 static short g_wait_ready = 0;
@@ -298,10 +444,14 @@ static int test_one_worker_vs_deterministic(void) {
 int main(void) {
     alarm(30);
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
+    slime_net_v1_set_wait_many_hook(slime_task_wait_fds);
     if (test_wait_returns_worker() != 0) return 1;
     if (test_channel_message_wakes() != 0) return 1;
     if (test_cancel_wakes() != 0) return 1;
+    if (test_contended_waiters_park() != 0) return 1;
+    if (test_cancel_contended_waiters() != 0) return 1;
     if (test_channel_race() != 0) return 1;
+    if (test_channel_race_parked() != 0) return 1;
     if (test_one_worker_vs_deterministic() != 0) return 1;
     puts("PASS net wait tasks: one worker parks, channel wake, cancellation, race, modes");
     return 0;
