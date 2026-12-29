@@ -446,6 +446,33 @@ fn bit_list_f32() -> Vec<u32> {
 }
 
 #[test]
+fn r11_first_float_in_a_branch() {
+    let src = r#"
+fn layout(x: f64) {
+    println("[{x:6.2}]")
+}
+fn optional(early: bool) {
+    if early {
+        println(1.25f32)
+    }
+    println("{2.5f32:.1}")
+}
+@export
+pub fn main() {
+    layout(1.5f64)
+    layout(f64.from_bits(0x7ff8000000000000u64))
+    optional(false)
+    optional(true)
+}
+"#;
+    let expected = "[  1.50]\n[   NaN]\n2.5\n1.25\n2.5\n";
+    let native = compile_checked("r11_branch64", src, PointerWidth::W64);
+    assert_eq!(run_main_stdout(&native, PointerWidth::W64), expected);
+    let wasm = compile_checked("r11_branch32", src, PointerWidth::W32);
+    assert_eq!(run_wasm_stdout(&wasm), expected);
+}
+
+#[test]
 fn r11_contract_output_matches_on_all_printing_backends() {
     let f64_bits = bit_list_f64();
     let f32_bits = bit_list_f32();
