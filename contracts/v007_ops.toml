@@ -6275,7 +6275,7 @@ cap = "Net"
 signature = "Net.wait(listener: TcpListener, conns: Vec<TcpStream>, replies: Chan<T>, deadline_ns: u64) -> WaitEvent<T>"
 params = ["TcpListener", "Vec<TcpStream>", "Chan<T>", "U64"]
 returns = "WaitEvent<T>"
-example = "pub fn main() uses { Net, Chan, Clock } { if false { let (tx, rx) = Chan.bounded.<i32>(1usize); if let Ok(l) = Net.tcp_listen_addr(\"127.0.0.1:0\") { let cs: Vec<TcpStream> = Vec.new(); match Net.wait(l, cs, rx, Clock.now_ns()) { .Visitor(s) => { let _ = s.close() }, .Ready(_) => {}, .Message(_) => {}, .TimeUp => {} }; for s in cs { let _ = s.close() }; let _ = l.close() }; tx.close(); rx.close() } }"
+example = "pub fn main() uses { Net, Clock } { if false { let ch: Chan<i32> = Chan.bounded(1usize); match Net.tcp_listen_addr(\"127.0.0.1:0\") { Ok(l) => { let cs: Vec<TcpStream> = Vec.new(); match Net.wait(l, cs, ch, Clock.deadline_after_ns(0u64)) { WaitEvent.Visitor(s) => { let _ = s.close() }, WaitEvent.Ready(_) => {}, WaitEvent.Message(_) => {}, WaitEvent.TimeUp => {} }; for s in cs { let _ = s.close() }; let _ = l.close() }, Err(_) => {} }; ch.close() } }"
 targets = ["vm", "jit", "native"]
 doc = "Sleeps until a connection arrives, a tracked socket is ready, a channel message arrives, or deadline_ns expires."
 

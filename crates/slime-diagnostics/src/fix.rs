@@ -1400,6 +1400,9 @@ fn fix_e0314(span: Span, snippet: &str, msg: &str) -> Vec<Suggestion> {
 }
 
 fn fix_missing_cap(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<Suggestion> {
+    if msg.contains("no runtime provider") {
+        return Vec::new();
+    }
     let Some(cap) = extract_backtick_after(msg, "capability `") else {
         return Vec::new();
     };
@@ -2240,5 +2243,26 @@ mod tests {
             assert_eq!(clone_suggestion("m", sp, good, true)[0].replacement, format!("{good}.clone()"));
             assert_eq!(clone_suggestion("m", sp, good, false)[0].replacement, ".clone()");
         }
+    }
+
+    #[test]
+    fn unavailable_capability_does_not_suggest_adding_the_declared_effect() {
+        let src = "pub fn main() uses { Chan } {}\n";
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("cap.slime", src);
+        let span = Span::new(fid, 0, src.trim_end().len() as u32);
+        let mut diags = vec![
+            Diagnostic::error(
+                "no runtime provider for capability `Chan` is available on this target yet",
+            )
+            .with_code("E0315")
+            .with_primary(span, "unavailable capability `Chan`"),
+        ];
+        synthesize_suggestions(&mut diags, &sm, &FixContext::default());
+        assert!(
+            diags[0].suggestions.is_empty(),
+            "unexpected circular suggestion: {:?}",
+            diags[0].suggestions
+        );
     }
 }
