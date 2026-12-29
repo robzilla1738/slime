@@ -105,6 +105,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R14/README.md",
    "reviewer": "lilac"
   },
+  "R16": {
+   "at": "2026-12-29T11:46:29Z",
+   "author": "fern",
+   "commit": "93de8585159319cd3ec531e8016bdc7ceed383ed",
+   "evidence": "docs/v0.1.0/evidence/orders/R16/README.md",
+   "reviewer": "tamarind"
+  },
   "R17": {
    "at": "2026-12-29T06:41:16Z",
    "author": "jade",
@@ -332,20 +339,6 @@
     "crates/slime-hir/src/hir.rs",
     "crates/slime-hir/src/lower.rs",
     "crates/slime-lsp/tests/lsp_e2e.rs"
-   ]
-  },
-  "R16": {
-   "agent": "fern",
-   "branch": "v0.1.0/work/R16-explain-the-mac-connection-timeout",
-   "commit": "258a745ea53d8dadad8745d0b8e3b37f86653585",
-   "evidence": "docs/v0.1.0/evidence/orders/R16/README.md",
-   "since": "2026-12-29T05:21:57Z",
-   "submitted": "2026-12-29T06:21:43Z",
-   "writes": [
-    "bench/v010/README.md",
-    "bench/v010/loopback_control.py",
-    "bench/v010/paired-timeout-macos-arm64.json",
-    "bench/v010/parked_readers.py"
    ]
   }
  }
