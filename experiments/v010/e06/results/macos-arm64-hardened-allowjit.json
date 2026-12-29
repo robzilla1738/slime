@@ -1,0 +1,316 @@
+{
+  "binary": {
+    "build": "cc -O2 wrapper; see run.py compile_cmd_harness",
+    "driver_sha256": "a6cfa78dd72ff14eef9de0ed62d09f3b3f2689215af8dbe16db47dfc9dc5bd4f",
+    "edits_sha256": "4e06b1005b5cc12e1789a4ce21a6b6e48817add1fc5492153acc7c3de8113739",
+    "harness_sha256": "1c6ab69ed4fb470c508c09a43ece41df709a6ca8d7e66fc0d32d57b79b336014",
+    "harness_source_sha256": "2065dcebfb14467a0681cd04e212259806ac5f8ba4d6260acdf3b2cd7bcd2d21"
+  },
+  "compiler": {
+    "command": "cc",
+    "version": "Apple clang version 21.0.0 (clang-2100.4.1.1)"
+  },
+  "config": "macos-arm64-hardened-allowjit",
+  "documented_conditions": {
+    "entitlements": [
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.disable-library-validation (experiment harness only, to dlopen fresh comparison libraries)"
+    ],
+    "probes_binary_sha256": {
+      "hardened_allowjit_probe_sha256": "669e49ca3cfe557dcdb43874b91bc4b70a609d5a6af1334b65ab5a0e9fd4eb2c",
+      "hardened_allowjit_run_sha256": "1c6ab69ed4fb470c508c09a43ece41df709a6ca8d7e66fc0d32d57b79b336014",
+      "hardened_noent_sha256": "d72722405ed1f85d193f7a044c86920f508e5efc68955930aa0500e47e06df80"
+    },
+    "signing": "hardened runtime"
+  },
+  "edits": 1000,
+  "edits_seed": "0xe06",
+  "experiment": "E06",
+  "fresh_build": {
+    "edit_op_counts": {
+      "0": 346,
+      "1": 327,
+      "10": 315,
+      "11": 287,
+      "12": 295,
+      "2": 318,
+      "3": 297,
+      "4": 287,
+      "5": 322,
+      "6": 299,
+      "7": 331,
+      "8": 300,
+      "9": 324
+    },
+    "fresh_build_failures": 0,
+    "fresh_build_wall_ms": 47998.523,
+    "fresh_builds": 1000,
+    "fresh_compile": {
+      "max_ms": 600.8355,
+      "max_ns": 600835499.994,
+      "mean_ns": 190361728.638,
+      "min_ms": 86.1911,
+      "min_ns": 86191082.999,
+      "n": 1000,
+      "p50_ms": 177.8727,
+      "p50_ns": 177872667.002,
+      "p90_ns": 264582457.996,
+      "p95_ms": 302.9129,
+      "p95_ns": 302912917.003,
+      "p99_ms": 431.3888,
+      "p99_ns": 431388750.003,
+      "sum_ms": 190361.729
+    },
+    "jobs": 4
+  },
+  "host": {
+    "cpu_count": 10,
+    "cpu_model": "Apple M1 Pro",
+    "machine": "arm64",
+    "os_version": "macOS 27.3",
+    "python": "3.14.6",
+    "release": "27.3.0",
+    "system": "Darwin"
+  },
+  "probes": {
+    "hardened": {
+      "binary_hashes": {
+        "hardened_allowjit_probe_sha256": "669e49ca3cfe557dcdb43874b91bc4b70a609d5a6af1334b65ab5a0e9fd4eb2c",
+        "hardened_allowjit_run_sha256": "1c6ab69ed4fb470c508c09a43ece41df709a6ca8d7e66fc0d32d57b79b336014",
+        "hardened_noent_sha256": "d72722405ed1f85d193f7a044c86920f508e5efc68955930aa0500e47e06df80"
+      },
+      "hardened_allowjit": {
+        "probe_jit": {
+          "exit_code": 0,
+          "json": {
+            "alloc_err": 0,
+            "alloc_ok": true,
+            "initial_ok": true,
+            "initial_val": 7,
+            "method": "mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate",
+            "patch_err": 0,
+            "patched_ok": true,
+            "patched_val": 45,
+            "plain_err": 13,
+            "plain_rwx_ok": false,
+            "probe": "jit"
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"jit\",\"method\":\"mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate\",\"plain_rwx_ok\":false,\"plain_err\":13,\"alloc_ok\":true,\"alloc_err\":0,\"patch_err\":0,\"initial_ok\":true,\"initial_val\":7,\"patched_ok\":true,\"patched_val\":45}"
+        },
+        "probe_text": {
+          "exit_code": 0,
+          "json": {
+            "after": 2087528216623933828,
+            "api": "mprotect(RWX)",
+            "before": 2087528216623933828,
+            "err": 13,
+            "expected": 45,
+            "patch_ok": false,
+            "probe": "text",
+            "prot_ok": false
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":false,\"patch_ok\":false,\"err\":13,\"before\":2087528216623933828,\"after\":2087528216623933828,\"expected\":45}"
+        }
+      },
+      "hardened_noent": {
+        "probe_jit": {
+          "exit_code": 0,
+          "json": {
+            "alloc_err": 22,
+            "alloc_ok": false,
+            "initial_ok": false,
+            "initial_val": 0,
+            "method": "mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate",
+            "patch_err": 0,
+            "patched_ok": false,
+            "patched_val": 0,
+            "plain_err": 13,
+            "plain_rwx_ok": false,
+            "probe": "jit"
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"jit\",\"method\":\"mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate\",\"plain_rwx_ok\":false,\"plain_err\":13,\"alloc_ok\":false,\"alloc_err\":22,\"patch_err\":0,\"initial_ok\":false,\"initial_val\":0,\"patched_ok\":false,\"patched_val\":0}"
+        },
+        "probe_text": {
+          "exit_code": 0,
+          "json": {
+            "after": 2087528216623933828,
+            "api": "mprotect(RWX)",
+            "before": 2087528216623933828,
+            "err": 13,
+            "expected": 45,
+            "patch_ok": false,
+            "probe": "text",
+            "prot_ok": false
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":false,\"patch_ok\":false,\"err\":13,\"before\":2087528216623933828,\"after\":2087528216623933828,\"expected\":45}"
+        }
+      }
+    },
+    "probe_jit": {
+      "exit_code": 0,
+      "json": {
+        "alloc_err": 0,
+        "alloc_ok": true,
+        "initial_ok": true,
+        "initial_val": 7,
+        "method": "mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate",
+        "patch_err": 0,
+        "patched_ok": true,
+        "patched_val": 45,
+        "plain_err": 13,
+        "plain_rwx_ok": false,
+        "probe": "jit"
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"jit\",\"method\":\"mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate\",\"plain_rwx_ok\":false,\"plain_err\":13,\"alloc_ok\":true,\"alloc_err\":0,\"patch_err\":0,\"initial_ok\":true,\"initial_val\":7,\"patched_ok\":true,\"patched_val\":45}"
+    },
+    "probe_text": {
+      "exit_code": 0,
+      "json": {
+        "after": 2087528216623933828,
+        "api": "mprotect(RWX)",
+        "before": 2087528216623933828,
+        "err": 13,
+        "expected": 45,
+        "patch_ok": false,
+        "probe": "text",
+        "prot_ok": false
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":false,\"patch_ok\":false,\"err\":13,\"before\":2087528216623933828,\"after\":2087528216623933828,\"expected\":45}"
+    }
+  },
+  "run": {
+    "code_len_bytes": {
+      "max": 108,
+      "min": 8,
+      "p50": 44
+    },
+    "edits_compared": 1000,
+    "edits_with_mismatch": 0,
+    "exit_code": 0,
+    "fresh_oracle_mismatches": 0,
+    "patched_mismatches": 0,
+    "samples_csv": "results/macos-arm64-hardened-allowjit.samples.csv",
+    "samples_csv_sha256": "89c98382a233784cad6b7ad4f8415afbe6ef0ab3b9b8a8c7f103d096737418c3",
+    "stale_detected_edits": 1000,
+    "stale_mismatch_inputs_total": 7676,
+    "stderr": "",
+    "stdout_json": {
+      "edits": 1000,
+      "edits_with_mismatch": 0,
+      "fresh_oracle_mismatch_inputs": 0,
+      "lib_failures": 0,
+      "mode": "run",
+      "ok": true,
+      "patch_failures": 0,
+      "patched_mismatch_inputs": 0,
+      "slot_bytes": 512,
+      "stale_detected_edits": 1000,
+      "stale_mismatch_inputs_total": 7676
+    },
+    "test_inputs_per_edit": 8,
+    "timings": {
+      "call_ns": {
+        "max_ms": 0.0003,
+        "max_ns": 333.0,
+        "mean_ns": 34.563,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0,
+        "p50_ns": 41.0,
+        "p90_ns": 42.0,
+        "p95_ms": 0.0001,
+        "p95_ns": 83.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 167.0,
+        "sum_ms": 0.035
+      },
+      "codegen_ns": {
+        "max_ms": 0.0004,
+        "max_ns": 417.0,
+        "mean_ns": 52.864,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0,
+        "p50_ns": 42.0,
+        "p90_ns": 84.0,
+        "p95_ms": 0.0001,
+        "p95_ns": 84.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 209.0,
+        "sum_ms": 0.053
+      },
+      "fresh_call_ns": {
+        "max_ms": 0.0003,
+        "max_ns": 250.0,
+        "mean_ns": 43.323,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0,
+        "p50_ns": 42.0,
+        "p90_ns": 42.0,
+        "p95_ms": 0.0001,
+        "p95_ns": 84.0,
+        "p99_ms": 0.0002,
+        "p99_ns": 167.0,
+        "sum_ms": 0.043
+      },
+      "fresh_load_ns": {
+        "max_ms": 51.354,
+        "max_ns": 51354000.0,
+        "mean_ns": 343579.945,
+        "min_ms": 0.1435,
+        "min_ns": 143500.0,
+        "n": 1000,
+        "p50_ms": 0.1558,
+        "p50_ns": 155792.0,
+        "p90_ns": 206792.0,
+        "p95_ms": 0.4123,
+        "p95_ns": 412291.0,
+        "p99_ms": 1.6233,
+        "p99_ns": 1623333.0,
+        "sum_ms": 343.58
+      },
+      "live_ns": {
+        "max_ms": 0.0016,
+        "max_ns": 1583.0,
+        "mean_ns": 390.021,
+        "min_ms": 0.0003,
+        "min_ns": 250.0,
+        "n": 1000,
+        "p50_ms": 0.0004,
+        "p50_ns": 375.0,
+        "p90_ns": 500.0,
+        "p95_ms": 0.0007,
+        "p95_ns": 666.0,
+        "p99_ms": 0.001,
+        "p99_ns": 1042.0,
+        "sum_ms": 0.39
+      },
+      "patch_ns": {
+        "max_ms": 0.001,
+        "max_ns": 1042.0,
+        "mean_ns": 302.594,
+        "min_ms": 0.0002,
+        "min_ns": 208.0,
+        "n": 1000,
+        "p50_ms": 0.0003,
+        "p50_ns": 291.0,
+        "p90_ns": 375.0,
+        "p95_ms": 0.0005,
+        "p95_ns": 500.0,
+        "p99_ms": 0.0008,
+        "p99_ns": 750.0,
+        "sum_ms": 0.303
+      }
+    }
+  }
+}
