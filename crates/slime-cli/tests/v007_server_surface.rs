@@ -70,14 +70,12 @@ fn stripped_gzip_bytes(bin: &Path, dir: &Path) -> (u64, u64) {
         "strip failed: {}",
         String::from_utf8_lossy(&st.stderr)
     );
-    let raw_sz = fs::metadata(&stripped).expect("stat stripped").len();
-    let gz = Command::new("gzip")
-        .args(["-9", "-c"])
-        .arg(&stripped)
-        .output()
-        .expect("gzip");
-    assert!(gz.status.success(), "gzip failed");
-    (raw_sz, gz.stdout.len() as u64)
+    let bytes = fs::read(&stripped).expect("read stripped");
+    let raw_sz = bytes.len() as u64;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+    enc.write_all(&bytes).expect("gzip write");
+    let gz = enc.finish().expect("gzip finish");
+    (raw_sz, gz.len() as u64)
 }
 
 #[cfg(target_os = "macos")]
