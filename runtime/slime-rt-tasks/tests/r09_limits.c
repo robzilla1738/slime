@@ -44,7 +44,31 @@ static slime_task_poll_t send_value(slime_task_frame_t *frame, void *arg) {
     return SLIME_POLL_COMPLETED;
 }
 
+static void discard(void *arg) {
+    probe_t *p = arg;
+    atomic_fetch_add(&p->finished, 1);
+}
+
+static void check_discard(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create_closed(pool);
+    probe_t probe = {0};
+    assert(slime_task_scope_spawn_fiber_guarded(scope, 0, "start", work, &probe, discard));
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(probe.finished == 1);
+    slime_task_scope_destroy(scope);
+    scope = slime_task_scope_create_closed(pool);
+    assert(slime_task_scope_spawn_fiber_guarded(scope, 0, "cancel", work, &probe, discard));
+    slime_task_scope_cancel_all(scope);
+    assert(!slime_task_scope_spawn_fiber_guarded(scope, 0, "reject", work, &probe, discard));
+    (void)slime_task_scope_join_all(scope, NULL, NULL, NULL);
+    assert(probe.finished == 2);
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+}
+
 int main(void) {
+    check_discard();
     alarm(10);
     slime_task_pool_t *pool = slime_task_pool_create(4, NULL, NULL);
     assert(pool);

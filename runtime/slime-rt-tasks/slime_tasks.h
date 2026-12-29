@@ -162,6 +162,15 @@ slime_task_id_t slime_task_scope_spawn_fiber(
     const char *call_site,
     slime_task_step_fn step,
     void *task_ctx);
+/* Once admitted, exactly one of step or discard takes ownership of task_ctx.
+ * Rejection returns zero and leaves ownership with the submitter. */
+slime_task_id_t slime_task_scope_spawn_fiber_guarded(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx,
+    void (*discard)(void *));
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
 /* In deterministic mode SLIME_SCOPE_ERR can mean pending external input.
  * Resume or cancel those tasks and join again before destroying their scope. */

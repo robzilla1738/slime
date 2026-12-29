@@ -4259,12 +4259,13 @@ fn compile_intrinsic_stub(
             let st = call_helper(&mut fb, jit, Helper::TaskScopeSetLimit, &[ctx_ptr, sid, lim, running])?;
             emit_stub_check_status(&mut fb, st);
         }
-        MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
             let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let c_arg = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
             let tf_v = fb.ins().iconst(types::I32, i64::from(task_fn.0));
             let cf_v = fb.ins().iconst(types::I32, on_cancel.map_or(-1, |c| i64::from(c.0)));
-            let st = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, c_arg, ret_ptr])?;
+            let discard_v = fb.ins().iconst(types::I32, discard.map_or(-1, |c| i64::from(c.0)));
+            let st = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, discard_v, c_arg, ret_ptr])?;
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::TaskScopeJoin => {
@@ -4284,7 +4285,8 @@ fn compile_intrinsic_stub(
             for (i, &tf) in tasks.iter().enumerate() {
                 let tf_v = fb.ins().iconst(types::I32, i64::from(tf.0));
                 let cf_v = fb.ins().iconst(types::I32, on_cancel.get(i).map_or(-1, |c| i64::from(c.0)));
-                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, c_arg, tid_ptr])?;
+                let no_discard = fb.ins().iconst(types::I32, -1);
+                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, no_discard, c_arg, tid_ptr])?;
                 emit_stub_check_status(&mut fb, spst);
             }
             let jst = call_helper(&mut fb, jit, Helper::TaskScopeJoin, &[ctx_ptr, sid, ret_ptr])?;

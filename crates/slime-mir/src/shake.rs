@@ -188,9 +188,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         visit_op(&Operand::FuncRef(fid));
                     }
                 }
-                MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+                MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                     visit_op(&Operand::FuncRef(*task_fn));
-                    if let Some(c) = on_cancel {
+                    for c in on_cancel.iter().chain(discard) {
                         visit_op(&Operand::FuncRef(*c));
                     }
                 }
@@ -803,8 +803,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     tasks: tasks.iter().map(|id| func_map[id]).collect(),
                     on_cancel: on_cancel.iter().map(|id| func_map[id]).collect(),
                 },
-                MirIntrinsic::TaskSpawn { task_fn, on_cancel } => MirIntrinsic::TaskSpawn {
+                MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => MirIntrinsic::TaskSpawn {
                     task_fn: func_map[task_fn],
+                    discard: discard.map(|c| func_map[&c]),
                     on_cancel: on_cancel.map(|c| func_map[&c]),
                 },
                 MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => MirIntrinsic::ParForReduce {

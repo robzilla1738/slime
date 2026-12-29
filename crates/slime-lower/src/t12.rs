@@ -1130,6 +1130,26 @@ impl<'a> MirLowerCtx<'a> {
         Operand::Const(ConstValue::Unit)
     }
 
+    fn release_task_capture(&mut self, bc: &mut BodyCtx, e: &PackedEnv, ctx_ml: LocalId, span: MirSpan) {
+        let sh_ty = Type::Struct(e.sh_sid);
+        let sh_drop = bc.new_temp(sh_ty, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(sh_drop),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Struct(e.sh_sid),
+                operands: vec![Operand::copy_local(ctx_ml)],
+            },
+            span,
+        });
+        let _ = self.call_stub(
+            bc,
+            e.drop_fid,
+            vec![Operand::Move(Place::local(sh_drop))],
+            Type::Unit,
+            span,
+        );
+    }
+
     pub(super) fn lower_dynamic_spawn(
         &mut self,
         bc: &mut BodyCtx,
@@ -1179,23 +1199,7 @@ impl<'a> MirLowerCtx<'a> {
             let _ = self.unpack_env(&mut tbc, e, ctx_ml, span);
             // Release the per-iteration env wrapper cell immediately after unpacking
             // so peak memory stays O(max_in_flight) across large loops.
-            let sh_ty = Type::Struct(e.sh_sid);
-            let sh_drop = tbc.new_temp(sh_ty, span);
-            tbc.emit(Statement::Assign {
-                place: Place::local(sh_drop),
-                rvalue: Rvalue::Aggregate {
-                    kind: AggregateKind::Struct(e.sh_sid),
-                    operands: vec![Operand::copy_local(ctx_ml)],
-                },
-                span,
-            });
-            let _ = self.call_stub(
-                &mut tbc,
-                e.drop_fid,
-                vec![Operand::Move(Place::local(sh_drop))],
-                Type::Unit,
-                span,
-            );
+            self.release_task_capture(&mut tbc, e, ctx_ml, span);
         }
         let _ = self.lower_expr(&mut tbc, body);
         if !tbc.terminated {
@@ -1205,6 +1209,21 @@ impl<'a> MirLowerCtx<'a> {
             });
         }
         let task_fid = self.module.add_function(tbc.func);
+        // An admitted child owns the wrapper even if cancellation wins
+        // before the worker can unpack it. Never run the body just to free it.
+        let discard = env.as_ref().map(|e| {
+            let mut f = Function::new(format!("__task_discard_{}", task_fid.0), Type::Unit, span);
+            let ctx = f.add_param("ctx", Type::U64, false, span);
+            let entry = f.add_block();
+            f.entry_block = entry;
+            let mut cleanup = BodyCtx::empty(f, entry);
+            self.release_task_capture(&mut cleanup, e, ctx, span);
+            cleanup.func.block_mut(cleanup.cur_block).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::Unit),
+                span,
+            });
+            self.module.add_function(cleanup.func)
+        });
         let spawn_stub = {
             let mut sf = Function::new(format!("__conc_tspawn_{}", self.synth_counter), Type::U64, span);
             self.synth_counter += 1;
@@ -1214,6 +1233,7 @@ impl<'a> MirLowerCtx<'a> {
             sf.intrinsic = Some(MirIntrinsic::TaskSpawn {
                 task_fn: task_fid,
                 on_cancel: None,
+                discard,
             });
             self.module.add_function(sf)
         };

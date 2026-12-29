@@ -227,12 +227,31 @@ impl TaskWaitSlot {
     }
 }
 
+#[derive(Default)]
+struct ChildResult {
+    stdout: String,
+    allocs: u64,
+    frees: u64,
+    drops: u64,
+}
+
+impl ChildResult {
+    fn add(&mut self, child: &JitHostState) {
+        self.stdout.push_str(&child.stdout);
+        self.allocs += child.alloc_count;
+        self.frees += child.free_count;
+        self.drops += child.drop_count;
+    }
+}
+
 struct ScopeChild {
+    discard: Option<FuncId>,
+    started: AtomicBool,
     cleanup: Option<FuncId>,
     ctx_arg: u64,
     inputs: Option<Arc<ScopedInputs>>,
     caps: crate::trampoline::ScopedCapsSlot,
-    out_slot: Mutex<String>,
+    result: Mutex<ChildResult>,
     wait_slot: Arc<TaskWaitSlot>,
     tid: AtomicU64,
     finished: AtomicBool,
@@ -1819,24 +1838,35 @@ fn finalize_scope(
     items: Vec<Arc<ScopeChild>>,
     failed: i32,
 ) -> i32 {
-    let mut captured = String::new();
+    let mut totals = ChildResult::default();
     for item in &items {
-        let chunk = item.out_slot.lock().unwrap_or_else(|e| e.into_inner());
-        captured.push_str(&chunk);
+        let child = item.result.lock().unwrap_or_else(|e| e.into_inner());
+        totals.stdout.push_str(&child.stdout);
+        totals.allocs += child.allocs;
+        totals.frees += child.frees;
+        totals.drops += child.drops;
     }
-    if failed != 0 {
-        for item in items.iter().rev() {
-            let Some(cf) = item.cleanup else { continue };
+    for item in items.iter().rev() {
+        let cleanup = if item.started.load(Ordering::Acquire) {
+            if failed == 0 { continue; }
+            item.cleanup
+        } else {
+            item.discard
+        };
+        if let Some(cf) = cleanup {
             let mut ret = [0u8; 4];
             let mut child = spawn_child_host(Arc::clone(module), Arc::clone(sync), item.caps.share());
             child.inherit_inputs(item.inputs.clone());
             let _ = call_dispatch_with_child(hdr, &mut child, cf.0, &[item.ctx_arg], &mut ret);
-            captured.push_str(&child.stdout);
+            totals.add(&child);
         }
     }
-    if !captured.is_empty() {
-        let _ = with_host_mut(ctx, |host| host.stdout.push_str(&captured));
-    }
+    let _ = with_host_mut(ctx, |host| {
+        host.stdout.push_str(&totals.stdout);
+        host.alloc_count += totals.allocs;
+        host.free_count += totals.frees;
+        host.drop_count += totals.drops;
+    });
     if failed != 0 {
         let deadlock = sync.last_deadlock.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(report) = deadlock {
@@ -1906,6 +1936,7 @@ pub(super) extern "C" fn rt_task_spawn(
     scope_id: u64,
     task_fid: u32,
     cancel_fid: i32,
+    discard_fid: i32,
     ctx_arg: u64,
     out: *mut u8,
 ) -> u32 {
@@ -1970,7 +2001,9 @@ pub(super) extern "C" fn rt_task_spawn(
                     next_handle,
                 })),
                 caps: caps.share(),
-                out_slot: Mutex::new(String::new()),
+                result: Mutex::default(),
+                discard: (discard_fid >= 0).then_some(FuncId(discard_fid as u32)),
+                started: AtomicBool::new(false),
                 wait_slot,
                 tid: AtomicU64::new(0),
                 finished: AtomicBool::new(false),
@@ -2037,6 +2070,7 @@ pub(super) extern "C" fn rt_task_spawn(
                             host.inherit_inputs(inputs_f.clone());
                             host.scope_failure = Some(Arc::clone(&fail_f));
                             host.fiber = Some(handle);
+                            child_f.started.store(true, Ordering::Release);
                             let st = call_dispatch_with_child(
                                 hdr,
                                 &mut host,
@@ -2044,13 +2078,7 @@ pub(super) extern "C" fn rt_task_spawn(
                                 &[ctx_arg],
                                 &mut ret,
                             );
-                            if !host.stdout.is_empty() {
-                                child_f
-                                    .out_slot
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push_str(&host.stdout);
-                            }
+                            child_f.result.lock().unwrap_or_else(|e| e.into_inner()).add(&host);
                             let rc = if st != 0 { st as i32 } else { i32::from_ne_bytes(ret) };
                             if rc != 0 {
                                 let _ = fail_f.compare_exchange(

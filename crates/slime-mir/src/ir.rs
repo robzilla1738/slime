@@ -627,6 +627,8 @@ pub enum MirIntrinsic {
     TaskSpawn {
         task_fn: FuncId,
         on_cancel: Option<FuncId>,
+        /// Release the transferred context only if the task never started.
+        discard: Option<FuncId>,
     },
     /// T12b: Join all tasks in a dynamic scope, running `on_cancel` LIFO on trap (`(scope: u64) -> i32`).
     TaskScopeJoin,
