@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::ir::{Function, MirIntrinsic, Module, Operand, Rvalue, Statement, Terminator};
+use crate::ir::{ConstValue, Function, MirIntrinsic, Module, Operand, Rvalue, Statement, Terminator};
 use crate::span::{MirDiagnostic, Span};
-use crate::types::FuncId;
+use crate::types::{FuncId, TableId};
 
 #[derive(Clone, Debug)]
 struct DirectAllocSite {
@@ -10,7 +10,17 @@ struct DirectAllocSite {
     span: Span,
 }
 
-fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
+/// Only a dense buffer with a proven zero capacity has an inline descriptor
+/// and no heap storage. Generational tables also allocate slot metadata.
+pub fn table_new_may_allocate(module: &Module, table_id: TableId, capacity: &Operand) -> bool {
+    let empty_buffer = matches!(capacity, Operand::Const(ConstValue::U32(0)))
+        && module.tables.get(table_id.index())
+            .and_then(|table| module.table_types.get(table.elem_type.index()))
+            .is_some_and(|ty| ty.buffer.is_some());
+    !empty_buffer
+}
+
+fn direct_alloc_sites(module: &Module, func: &Function) -> Vec<DirectAllocSite> {
     let mut sites = Vec::new();
     for block in &func.blocks {
         for stmt in &block.stmts {
@@ -24,10 +34,10 @@ fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
                     span: *span,
                 }),
                 Statement::Assign {
-                    rvalue: Rvalue::TableNew { .. },
+                    rvalue: Rvalue::TableNew { table_id, capacity },
                     span,
                     ..
-                } => sites.push(DirectAllocSite {
+                } if table_new_may_allocate(module, *table_id, capacity) => sites.push(DirectAllocSite {
                     kind: "TableNew",
                     span: *span,
                 }),
@@ -107,9 +117,9 @@ pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
         Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
             direct.extend(tasks.iter().chain(on_cancel).map(|&id| (id, func.span)));
         }
-        Some(MirIntrinsic::TaskSpawn { task_fn, on_cancel }) => {
+        Some(MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard }) => {
             direct.push((*task_fn, func.span));
-            direct.extend(on_cancel.iter().map(|&id| (id, func.span)));
+            direct.extend(on_cancel.iter().chain(discard).map(|&id| (id, func.span)));
         }
         Some(MirIntrinsic::ParForReduce {
             map_leaf, merge, ..
@@ -203,7 +213,7 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             kind: "IndirectCall",
             span,
         });
-        for site in direct_alloc_sites(f)
+        for site in direct_alloc_sites(module, f)
             .into_iter()
             .chain(intr_site)
             .chain(unknown)

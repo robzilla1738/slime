@@ -2831,7 +2831,9 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(_) | TokenKind::Take | TokenKind::Test => {
-                let name = Self::contextual_ident_name(self.cur_kind()).unwrap().to_owned();
+                let name = Self::contextual_ident_name(self.cur_kind())
+                    .expect("identifier, take and test tokens all have contextual names")
+                    .to_owned();
                 if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_comptime_for_expr();
                 }
@@ -3845,20 +3847,31 @@ impl<'a> Parser<'a> {
 
     fn parse_tasks_expr(&mut self) -> Expr {
         let kw = self.bump().span;
-        let mut limit_expr: Option<Expr> = None;
-        if self.eat(&TokenKind::LParen).is_some() {
-            match self.cur_kind().clone() {
-                TokenKind::Ident(s) if s == "max" => {
-                    let _ = self.bump();
-                    let _ = self.expect(&TokenKind::Colon, " after `max` in `tasks(max: N) { ... }`");
+        let mut limits = Vec::new();
+        if self.check(&TokenKind::LParen) {
+            limits = self.parse_call_args();
+            if limits.is_empty() {
+                self.error_msg("E0101", "expected a named task limit", kw);
+            }
+            let mut max = false;
+            let mut running = false;
+            for arg in &limits {
+                let seen = match arg.label.as_ref().map(|label| label.name.as_str()) {
+                    Some("max") => &mut max,
+                    Some("running") => &mut running,
+                    _ => {
+                        self.error_msg("E0101", "expected `max:` or `running:`", arg.span);
+                        continue;
+                    }
+                };
+                if *seen {
+                    self.error_msg("E0101", "duplicate task limit", arg.span);
                 }
-                _ => {
-                    self.error_expected("`max: <limit>` in `tasks(max: N) { ... }`");
+                *seen = true;
+                if arg.mode != ArgMode::Normal {
+                    self.error_msg("E0101", "task limits take integer values", arg.span);
                 }
             }
-            let lim = self.parse_expr(true);
-            let _ = self.expect(&TokenKind::RParen, " after `tasks(max: N)`");
-            limit_expr = Some(lim);
         }
         let block = self.parse_block();
         let span = kw.merge(block.span);
@@ -3869,14 +3882,8 @@ impl<'a> Parser<'a> {
             Expr { kind: ExprKind::Block(block), span },
             span,
         );
-        if let (Some(lim), ExprKind::Call { args, .. }) = (limit_expr, &mut call.kind) {
-            let lim_span = lim.span;
-            args.push(CallArg {
-                label: Some(Ident::new("max", lim_span)),
-                mode: ArgMode::Normal,
-                value: lim,
-                span: lim_span,
-            });
+        if let ExprKind::Call { args, .. } = &mut call.kind {
+            args.extend(limits);
         }
         call
     }
