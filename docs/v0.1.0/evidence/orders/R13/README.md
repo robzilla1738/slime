@@ -1,5 +1,70 @@
 # R13 · Repair editor identity after a move
 
+## Second return, preserving module trust across recovery
+
+Cypress ran a second seed (`4815162342`) against `86fea2be` and found
+a difference on `apps/slimegrep/native.slime` step 2. The callback
+regression with an invalid field was already green. It is included
+from `8927fef467ef95cecb3d030821d0e1ca5bd2d9b4`.
+
+| Failure | Cause | Fix | Regression |
+| --- | --- | --- | --- |
+| An edit dropped all 18 E0221 messages, leaving just three E0211 messages | The module comparison and incremental configuration hash omitted trust, allowing reuse of the last valid trusted snapshot after invalid intermediate generations | `dfbe9f8b` | `66da33a0` verifies all 18 diagnostics and exact ordered JSON and index equality, including recovery |
+
+The failing script rotates the first line `@!trusted` to the end,
+swaps two function blocks, then removes the annotation and `send`
+together. A smaller first experiment (`e31cfe3b`) started with a
+missing name. That control passed because the initial snapshot already
+had errors. Replaying the actual valid-to-invalid transition reproduces
+the failure. The untrusted version of every extern now has the same
+diagnostics as a clean check. No foreign code is invoked.
+
+The first fix `dfbe9f8b` restored the exact original 18 messages.
+The final test generation also removed trust from the restored source.
+That produced 20 E0221 messages in a clean check, including the two calls
+inside `send`. `3101de18` asserts both counts separately and compares
+the full responses for every generation.
+
+The HIR edit path compares the complete validated attribute set.
+The configuration and declaration hashes include all validated
+attribute values, including budget operators. Source positions are
+kept out of the fingerprints.
+
+Reproduce the control on `66da33a0` and the following trials on
+`3101de180bf0663cdc30bead69a786dfc9c34d6d`, with the same host,
+toolchain and 959-file corpus as below.
+
+```sh
+cargo test --locked --offline --release -p slime-db --test editor_identity moving_module_trust
+cargo test --locked --offline --release -p slime-db --test r13_repo_attack -- --nocapture
+R13_ATTACK_EDITS=100000 R13_ATTACK_SEED=4815162342 \
+    cargo test --locked --offline --release -p slime-db --test r13_repo_attack -- --nocapture
+cargo test --locked --offline --release -p slime-db \
+    --test editor_identity --test db_suite --lib --no-fail-fast
+```
+
+Both sequences ran in parallel with no subset filters. All 100,000 edits
+passed in 57.04 s with seed `0x123456789abcdef0` and 58.53 s with
+`0x11f018be6` (decimal `4815162342`). The 17 editor cases including
+10,000 mixed edits passed in 12.71 s. The database tests passed 10/10
+and 39/39. No ignored or filtered cases in these full test binaries.
+LSP and lint measurements below belong to the previous revision.
+
+SHA-256 fingerprints of the local controls and trials follow.
+
+```text
+b7e6cb26d5db4d30fa60d56195da7138c8a9490dfe2faf737c0ce61831fc398d  reviewer-100k.log
+f7d54c3ef0630a7a609d2fc8ab8f4b5d926fe5fea4bb0b97e3618a996cae7b0b  trust-before.log
+7b8a1a908a2faaebca56432f2d38634921bbe2b8400367d6b8e847d90001401f  trust-before2.log
+3aa159b008ef90a0b525a2adb11c6b8e75a80a7a607627db5c61c1a6ff371802  trust-before3.log
+93cbed27e70063c49fd9311017f21362a9323b7243c25c8c36c6058699d59305  trust-build.log
+1c1bac291339270f4f4b616f74a33232febd86cc4f2c53132f8cc33ba44a742f  trust-after.log
+43e26cbc280ff11a8fd11f538ee6faeb0445991ad154f5aeb377d59cd27539c4  trust-after2.log
+6cd0796a913bb645c1e10835320fc57621846cb1ff53a8d4fdca74cc611d9785  trust-seed1.log
+0577663eb2da8ac77dfb5ace3f47137acb3123b7111632f7f08ff346b54e7389  trust-seed2.log
+fc0505ffe3d9cba2b794b70bf5d2b1de106f9991bd4484b62f5f8b30fcf57b3c  trust-edits.log
+```
+
 ## Review return after integration
 
 Elmwood resumed the previous submission `59bfab3d` and included cypress's
