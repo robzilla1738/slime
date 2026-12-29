@@ -3,7 +3,7 @@
 - Author: `nix`
 - Branch: `v0.1.0/work/R14-resolve-conflicting-language-and-codegen`
 - Base: `v0.1.0/integration` at `be386d0b9dade3ce6c16d885163c08ee14a66008`
-- Final code commit: `76e9a2be` (after merging `v0.1.0/integration` at `c2c3718c` in `4cb25c31`); the evidence commit follows
+- Final code commit: `3ac8b28a` (after merging `v0.1.0/integration` at `f9400fcb` in `749ca4ce`); the evidence commit follows
 - Host: macOS 27.3 ARM64, Apple M1 Pro
 - Tools: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo 1.99.1 (5f94df478 2026-08-27)`, Homebrew `clang 23.1.8`, `lld/ld64.lld/ld.lld 23.1.8`, `node v25.6.1`, `python 3.14.6`
 - `bash tools/check_env.sh --verify`: passed (native and wasm32 LLVM smoke checks).
@@ -50,7 +50,7 @@ independent codegen proof tests before any existing assertion was changed.
 | Test | Cause | Fixing commit |
 | --- | --- | --- |
 | `crates/slime-cli/tests/builtins_table_verify.rs::every_builtin_example_runs_on_every_claimed_target` (Net.wait) | Contract example listed `Chan` as an effect, treated a channel as a tuple, and used `if let Ok(l)` with a linear result wildcard. | `b8d2006c` |
-| `crates/slime-cli/tests/city_diagnostics.rs::contextual_hints_are_consistent` | Expected `vec3.length()` to be rejected; the contract defines `.length()` as an alias of `.len()`. | `d0969b30` |
+| `crates/slime-cli/tests/city_diagnostics.rs::contextual_hints_are_consistent` | Expected `vec3.length()` to be rejected; the contract defines `.length()` as an alias of `.len()`. After R17 landed, the two hint fixtures also needed valid `main` functions so `slime build` reaches their contextual hints instead of stopping at missing-main enforcement. | `d0969b30`, `3ac8b28a` |
 | `crates/slime-llvm/tests/t18_asin_acos_parity.rs::t18_asin_acos_four_backend_bit_exact_and_fast_math_and_zero_bytes` | Expected nonexistent `@llvm.asin`/`@llvm.acos` fast-math intrinsics; lowering now links the CR helper with `fast` call flags. | `d0969b30` |
 | `crates/slime-lower/tests/print_parity.rs::unused_print_emits_zero_helpers_or_imports` | Treated trap-reporting `@write` as a print helper; trap reporting is separate from unused print. | `d0969b30` |
 | `crates/slime-cli/src/fix.rs::fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent` | Compiling fixture interpolated undefined `world` under standalone Edition 0.5. | `76e9a2be` |
@@ -59,6 +59,20 @@ Additional regression proof: `crates/slime-cli/tests/r14_contracts.rs` and
 `crates/slime-diagnostics/src/fix.rs::fix::tests::unavailable_capability_does_not_suggest_adding_the_declared_effect`
 cover the circular E0315 advice ("add `Chan`/`Input` to `uses` on `main`" when
 that effect was already declared) fixed in `b8d2006c`.
+
+## Merge reconciliation after reviewer return
+
+Reviewer `lilac` merged R14 cleanly with `f9400fcb` (R17 missing-main
+enforcement) and returned it because `city_diagnostics::contextual_hints_are_consistent`
+failed 3/3 at `city_diagnostics.rs:105`: `slime build case.slime` rejected the
+two no-main hint fixtures (`static U...` and `fn f(x: f32)...`) before emitting
+their contextual hints. I merged `origin/v0.1.0/integration` at `f9400fcb`
+into the work branch (`749ca4ce`) and added valid `main` functions to those two
+fixtures (`3ac8b28a`) so check, test and build all still prove the same
+original hint assertions. No other fixture in R14's changed tests lacked `main`
+where a command required an executable; the remaining fixtures either have
+`main` or use checker-only unit paths. All final verification below was rerun
+on the merged tree.
 
 ## Before and after results
 
@@ -96,46 +110,36 @@ All commands ran with `CARGO_BUILD_JOBS=2`, `SLIME_ENFORCE_TIMING=0` and LLVM 23
 first on `PATH`.
 
 - `cargo clippy --locked -p slime-diagnostics --all-targets -- -D warnings`: passed.
-- `cargo test --locked -p slime-diagnostics`: 16 passed, 0 failed.
+- `cargo test --locked -p slime-diagnostics`: 17 passed, 0 failed.
 - `cargo test --locked -p slime-cli --test fix_cli`: 4 passed.
 - `cargo test --locked -p slime-cli --test ticket27_net_wait`: 2 passed.
 - `cargo test --locked -p slime-cli --test contracts_v007_sync`: 4 passed.
-- `cargo test --locked -p slime-cli --test builtins_table_verify`: 1 passed
-  (422.85 s).
-- Three rounds each of:
+- `cargo test --locked -p slime-cli --bin slime` (merged tree): 61 passed,
+  0 failed in 8.88 s.
+- Three final merged-tree rounds each of:
+  - `cargo test --locked -p slime-cli --bin slime fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent`
+  - `cargo test --locked -p slime-cli --test city_diagnostics`
   - `cargo test --locked -p slime-llvm --test t18_asin_acos_parity`
   - `cargo test --locked -p slime-lower --test print_parity`
-  - `cargo test --locked -p slime-cli --test city_diagnostics`
   - `cargo test --locked -p slime-cli --test r14_contracts -- --test-threads=1`
-- `cargo test --locked -p slime-cli --bin slime` (final tree): 61 passed, 0 failed
-  in 18.92 s.
-- Three final-tree rounds each of the five named failing tests plus the new
-  contract suite:
-  - `fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent`: passed each round
-  - `city_diagnostics::contextual_hints_are_consistent`: passed each round
-  - `t18_asin_acos_parity`: 2 passed each round
-  - `print_parity`: 4 passed each round
-  - `r14_contracts`: 6 passed each round
+  All rounds passed: fix 1, city 3, t18 2, print 4, r14_contracts 6 each.
 - `builtins_table_verify::every_builtin_example_runs_on_every_claimed_target`
-  on the final tree: built once with
+  on the merged tree: built once with
   `cargo test --locked -p slime-cli --test builtins_table_verify --no-run`,
   then three independent concurrent runs of the compiled test binary passed
-  (471.58 s, 477.39 s, 476.52 s; separate PIDs and temp directories). The same
-  test passed once via `cargo test` earlier (422.85 s).
+  (293.15 s, 290.91 s, 293.28 s; separate PIDs and temp directories).
 
 Large logs kept outside Git (SHA-256):
-- Final 3-round named-test run log: `8d96eb336d391dd1ebf61ef8b6aaff483c90d1ca10633a8b72ba508f68af2cc5`
-- Final support suite log (`slime-diagnostics` 17 passed, `contracts_v007_sync`
-  4 passed, strict diagnostics Clippy passed):
-  `f66f425e53ad2d2269603f022c921affd4c17194ea00ebd580d6417404028bbe`
-- Builtins final runs:
-  `832fbdd4ab1afbd8ff0f7d48fc497d678707629f96f5a54377a1068c8337315e`,
-  `c08a58de009a6e7742281237bdf4762cb11f7aecbbf0872e97f3393f7cc0cd5e`,
-  `a675f238099c4506a934ec6ef4ffd60268d1c0bf359fca5aa8ba7550c9eddd21`
-- Final `slime-cli` binary unit-test log:
-  `a7d6bc44ef3f9ae825d305675de260469245342296e60620ad7ef27fa3b6b002`
-- Post-merge `fix_cli` (4) and `ticket27_net_wait` (2) log:
-  `359598a3580a98d2f33ef82c2bc2792e98a5a7b4ec1855be071458a9d54007e3`
+- Final merged 3-round named-test run log:
+  `5ba7f3e251b72d705cb142f63a7f15ce02a1c2663850df9f10f8b48fff2b533a`
+- Final merged support suite log (`fix_cli` 4, `ticket27_net_wait` 2,
+  `contracts_v007_sync` 4, `slime-diagnostics` 17, `slime-cli` bin 61, strict
+  diagnostics Clippy passed):
+  `7529ecee9c3e219f6292b6abe5e4ed26da4f451061e2e504915a18a22aaaffbe`
+- Merged builtins final runs:
+  `2bb64e2138a258d626c0f7c5a312475b41823d5526b047653c947fd439aedcfa`,
+  `61d5af1aeff71299f84b3873197661d55c451150af2c667010f8798cc37845eb`,
+  `ec540c7920b0abe8c534b973d915d93f5939d2ee3caa0f6b5870efdb039ebce8`
 - Environment verification log:
   `47d962d3f662fd0d4d71b9ba57dd0ee07ea080032a7294052d10ac4d178f08c6`
 
