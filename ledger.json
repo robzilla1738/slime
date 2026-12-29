@@ -188,31 +188,6 @@
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
   },
-  "R13": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
-   "since": "2026-12-29T12:19:27Z",
-   "until": "2026-12-30T00:31:54Z",
-   "writes": [
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-db/src/codelens.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/fix_ctx.rs",
-    "crates/slime-db/src/hash.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/index/relative.rs",
-    "crates/slime-db/src/index/relocate.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-db/tests/db_suite.rs",
-    "crates/slime-db/tests/editor_identity.rs",
-    "crates/slime-db/tests/r13_repo_attack.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-lower/src/collections.rs",
-    "crates/slime-lsp/tests/lsp_e2e.rs",
-    "tools/ci.sh"
-   ]
-  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
@@ -288,6 +263,33 @@
     "crates/slime-mir/src/move_states.rs",
     "crates/slime-mir/src/ownership.rs",
     "crates/slime-mir/tests/passes.rs"
+   ]
+  },
+  "R13": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
+   "commit": "86fea2be55822dc8d400b734d0308f6a1561e139",
+   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
+   "since": "2026-12-29T12:19:27Z",
+   "submitted": "2026-12-29T12:39:45Z",
+   "writes": [
+    "crates/slime-check/src/checker.rs",
+    "crates/slime-db/src/codelens.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/src/fix_ctx.rs",
+    "crates/slime-db/src/hash.rs",
+    "crates/slime-db/src/index.rs",
+    "crates/slime-db/src/index/relative.rs",
+    "crates/slime-db/src/index/relocate.rs",
+    "crates/slime-db/src/patch.rs",
+    "crates/slime-db/tests/db_suite.rs",
+    "crates/slime-db/tests/editor_identity.rs",
+    "crates/slime-db/tests/r13_repo_attack.rs",
+    "crates/slime-hir/src/hir.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-lower/src/collections.rs",
+    "crates/slime-lsp/tests/lsp_e2e.rs",
+    "tools/ci.sh"
    ]
   }
  }
