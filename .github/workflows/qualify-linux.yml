@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TESTED_COMMIT }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -197,7 +197,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TESTED_COMMIT }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -255,7 +255,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TESTED_COMMIT }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -266,23 +266,27 @@ jobs:
       - name: Verify the pinned candidate
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - uses: actions/download-artifact@v4
+        if: always()
         continue-on-error: true
         with:
           name: qual-evidence-${{ github.sha }}-${{ github.run_attempt }}
           path: target
       - uses: actions/download-artifact@v4
+        if: always()
         continue-on-error: true
         with:
           pattern: controls-shard-*-${{ github.sha }}-${{ github.run_attempt }}
           path: target/control-shards
           merge-multiple: false
       - uses: actions/download-artifact@v4
+        if: always()
         continue-on-error: true
         with:
           pattern: ci-job-*
           path: target/ci-results/download
           merge-multiple: true
       - name: Gate Linux qualification on every exact-commit job result
+        if: always()
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |

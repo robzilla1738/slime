@@ -74,7 +74,8 @@ test('manual Linux qualification pins the candidate and does not publish a relea
   const qualify = read('.github/workflows/qualify-linux.yml');
   matches(qualify, /workflow_dispatch:/);
   matches(qualify, /candidate:/);
-  matches(qualify, /ref: \$\{\{ env\.TESTED_COMMIT \}\}/);
+  matches(qualify, /ref: \$\{\{ github\.sha \}\}/);
+  matches(qualify, /if: always\(\)[\s\S]*ci_result\.mjs gate/);
   matches(qualify, /check-commit --expected "\$TESTED_COMMIT"/);
   matches(qualify, /ci_result\.mjs record --job/);
   matches(qualify, /ci-job-qualify/);
