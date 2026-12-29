@@ -2236,7 +2236,7 @@ This is part of the order, on top of what is above. Where two limits differ, the
 
 *Attack it with:* Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.
 
-*Finished when:* This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
+*Finished when:* A changed function is replaced in the running program in under 40 ms at 95,000 lines, measured from the checked change, with zero differences from a clean build in 100,000 edits. V05 brings the check itself under 10 ms, and Q08 proves the whole 50 ms from save to running.
 
 **Tests that run only what changed.** Cache each result by the code and data it used. Because effects are known, a skipped test is provably unaffected. Add random tests with shrinking, coverage, planted faults that check the tests, and snapshots.
 
@@ -2400,11 +2400,11 @@ Deliver DAP stepping, breakpoints, optimized value visibility, task wait chains,
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Change one function, run it at once.** A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.
+**Change one function, run it at once.** Breakpoints, stepping and values keep working after one function was replaced in place.
 
-*Attack it with:* Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.
+*Attack it with:* Random edits while the program is stopped at a breakpoint, compared with a fresh build.
 
-*Finished when:* This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits.
+*Finished when:* Every session continues with the right line, value and call chain after each edit. Q08 proves the 50 ms.
 
 **A debugger that shows real values.** Show lists, maps, enums, ids and tasks as Slime values in every debugger, call functions safely, and break inside kernels through the CPU copy. Optimised builds keep enough to show each variable or say where it went.
 
@@ -3654,7 +3654,7 @@ Compare a checked private edit, public API change, ownership repair, deployment 
 
 This is part of the order, on top of what is above. Where two limits differ, the stricter one wins.
 
-**Change one function, run it at once.** A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.
+**Change one function, run it at once.** B04 builds the direct machine code writer and V05 the fast check. Measure both together here, from the file save to the changed function running.
 
 *Attack it with:* Random edits, comparing the patched program with a fresh build.
 

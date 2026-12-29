@@ -3258,7 +3258,7 @@
      "title": "Change one function, run it at once",
      "design": "A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.",
      "tests": "Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.",
-     "finish": "This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
+     "finish": "A changed function is replaced in the running program in under 40 ms at 95,000 lines, measured from the checked change, with zero differences from a clean build in 100,000 edits. V05 brings the check itself under 10 ms, and Q08 proves the whole 50 ms from save to running."
     },
     {
      "from": "draft T08",
@@ -5576,9 +5576,9 @@
     {
      "from": "draft V06",
      "title": "Change one function, run it at once",
-     "design": "A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.",
-     "tests": "Every part of this that the order can already run: Random edits, comparing the patched program with a fresh build.",
-     "finish": "This order's part works and leaves nothing that would keep Q08 from the full bar, which is measured once, in Q08: An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
+     "design": "Breakpoints, stepping and values keep working after one function was replaced in place.",
+     "tests": "Random edits while the program is stopped at a breakpoint, compared with a fresh build.",
+     "finish": "Every session continues with the right line, value and call chain after each edit. Q08 proves the 50 ms."
     },
     {
      "from": "draft T04",
@@ -8511,7 +8511,7 @@
     {
      "from": "draft V06",
      "title": "Change one function, run it at once",
-     "design": "A direct machine code writer for development builds that skips LLVM and the linker, and rewrites only the changed function in place. Release still uses LLVM.",
+     "design": "B04 builds the direct machine code writer and V05 the fast check. Measure both together here, from the file save to the changed function running.",
      "tests": "Random edits, comparing the patched program with a fresh build.",
      "finish": "An edit in a 95,000 line program is running within 50 ms, with zero differences in 100,000 edits."
     }
