@@ -597,3 +597,42 @@ pub fn exercise(first: u32) -> u32 {
         0,
     );
 }
+
+#[test]
+fn wrapped_cluster_and_leading_hole_preserve_copy_row_writeback() {
+    check_drops(
+        "wrapped",
+        r#"
+// Folding each key gives 48. Its mixed hash starts at bucket 62 of 64.
+fn key(i: u32) -> u64 { (i.to_u64() * 4294967297u64) ^ 48u64 }
+
+pub fn exercise(stop: u32) -> u32 {
+    let mut rows: Map<u64, u32> = Map.with_capacity(32usize)
+    for i in 0u32..15u32 { rows.insert(key(i), i) }
+    for i in [0u32, 7u32, 13u32] { assert rows.remove(key(i)) == Some(i) }
+    assert rows.swap_remove(key(2u32)) == Some(2u32)
+    rows.insert(key(17u32), 17u32)
+    let order = [1u32,14u32,3u32,4u32,5u32,6u32,8u32,9u32,10u32,11u32,12u32,17u32]
+    let mut visited = 0usize
+    for k, mut v in rows {
+        assert k == key(order[visited]) && v == order[visited]
+        visited += 1usize
+        v += 100u32
+        if k == key(4u32) { continue }
+        if k == key(8u32) && stop == 1u32 { break }
+        v += 100u32
+    }
+    for i in 0usize..order.len() {
+        let id = order[i]
+        let delta = if i >= visited { 0u32 }
+            else if id == 4u32 || (id == 8u32 && stop == 1u32) { 100u32 }
+            else { 200u32 }
+        assert rows.get(key(id)) == Some(id + delta)
+    }
+    if stop == 1u32 { return visited.to_u32() }
+    visited.to_u32() - 3u32
+}
+"#,
+        2,
+    );
+}
