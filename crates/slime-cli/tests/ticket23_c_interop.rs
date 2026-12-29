@@ -349,7 +349,6 @@ pub fn main() -> i32 {
         r#"extern "c" {
     fn write_s8_buf(buf: MutPtr<u8>, n: i32)
 }
-#[cfg(unix)]
 fn make_v() -> Vec<u8> {
     let mut v: Vec<u8> = Vec.new()
     v.push(0u8)
