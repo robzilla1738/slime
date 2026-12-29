@@ -27,6 +27,10 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn create_pkg(root: &Path, name: &str, edition: &str, extra: &str, body: &str) -> PathBuf {
+    create_pkg_at(root, name, edition, extra, "src/main.slime", body)
+}
+
+fn create_pkg_at(root: &Path, name: &str, edition: &str, extra: &str, entry: &str, body: &str) -> PathBuf {
     let pkg = root.join(name);
     fs::create_dir_all(pkg.join("src")).expect("create src");
     fs::write(
@@ -36,7 +40,7 @@ fn create_pkg(root: &Path, name: &str, edition: &str, extra: &str, body: &str) -
         ),
     )
     .expect("write manifest");
-    fs::write(pkg.join("src/main.slime"), body).expect("write main");
+    fs::write(pkg.join(entry), body).expect("write entry");
     pkg
 }
 
@@ -94,21 +98,90 @@ fn both_editions_import_http_as_package_and_file() {
 #[test]
 fn public_std_modules_import_in_both_editions() {
     let root = temp_dir("all_public_std");
-    // Built-in implementation modules (option, result, vec, str, map, set) and
-    // a11y are tracked by L09/R14; every other standard module is a public import.
-    let modules = [
-        "assets", "audio", "cli", "collections", "color", "csv", "http", "io", "iter", "json",
-        "math", "physics2d", "rand", "render", "rpc", "serde", "sim", "sql", "store", "ui",
-        "utf8", "verify", "wire", "ws",
-    ];
-    for edition in ["0.4", "0.5"] {
-        for module in modules {
-            let name = format!("{module}_{}", edition.replace('.', "_"));
-            let body = format!("use std.{module}.*\npub fn mark() {{}}\n");
-            let pkg = create_pkg(&root, &name, edition, "", &body);
-            let (ok, text) = run_check(&pkg);
-            assert!(ok, "edition {edition} could not import std.{module}:\n{text}");
+    // Cover each shipped module independently, including built-in impls.
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let mut modules = Vec::new();
+    for entry in fs::read_dir(std_dir).expect("standard library") {
+        let path = entry.expect("module entry").path();
+        if path.extension().is_some_and(|ext| ext == "slime") {
+            let module = path.file_stem().and_then(|name| name.to_str()).expect("UTF-8 module name");
+            modules.push(module.to_owned());
         }
+    }
+    modules.sort();
+    assert!(modules.len() >= 31);
+    let mut failures = Vec::new();
+    for edition in ["0.4", "0.5"] {
+        for module in &modules {
+            for (kind, manifest, entry, main) in [
+                ("bin", "", "src/main.slime", "pub fn main() { mark() }\n"),
+                ("lib", "[lib]\npath = \"src/lib.slime\"\n", "src/lib.slime", ""),
+            ] {
+                let name = format!("{kind}_{module}_{}", edition.replace('.', "_"));
+                let body = format!("use std.{module}.*\npub fn mark() {{}}\n{main}");
+                let pkg = create_pkg_at(&root, &name, edition, manifest, entry, &body);
+                let (ok, text) = run_check(&pkg);
+                if !ok {
+                    failures.push(format!("{edition} {kind} could not import std.{module}:\n{text}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn standard_import_does_not_supply_an_executable_entry() {
+    let root = temp_dir("no_main");
+    for edition in ["0.4", "0.5"] {
+        let pkg = create_pkg(&root, "missing_main", edition, "", "use std.assets.*\npub fn mark() {}\n");
+        let (ok, text) = run_check(&pkg);
+        assert!(!ok && text.contains("E0201"), "{text}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn linked_builtin_methods_work_without_privileging_the_importer() {
+    let root = temp_dir("provenance");
+    for edition in ["0.4", "0.5"] {
+        let pkg = create_pkg(&root, "uses_vec", edition, "", r#"use std.vec.*
+pub fn main() {
+    let mut xs: Vec<i32> = Vec.new()
+    xs.push(1i32)
+    xs.reverse()
+}
+"#);
+        let (ok, text) = run_check(&pkg);
+        assert!(ok, "{edition} {text}");
+
+        let fake = create_pkg(&root, "pretender", edition, "", r#"use std.vec.*
+impl<T> Vec<T> { pub fn sneaky(self) {} }
+pub fn main() {}
+"#);
+        let (ok, text) = run_check(&fake);
+        assert!(!ok && text.contains("E0316") && text.contains("src/main.slime"), "{text}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_strings_can_stay_on_the_stack_but_real_growth_is_rejected() {
+    let root = temp_dir("allocation");
+    for (label, body, allocation) in [
+        ("nonempty", "String.from(\"x\")", true),
+        ("reserved", "String.with_capacity(4usize)", true),
+        ("dynamic", "String.with_capacity(n)", true),
+        ("growing", "{ let mut s = String.with_capacity(0usize)\n s.push_str(\"x\")\n s }", true),
+        ("default", "String.new()", true),
+        ("empty", "String.with_capacity(0usize)", false),
+    ] {
+        let src = format!("@no_alloc\nfn make(n: usize) -> String {{ {body} }}\npub fn main() {{ let _s = make(0usize) }}\n");
+        let pkg = create_pkg(&root, label, "0.5", "", &src);
+        let (ok, text) = run_check(&pkg);
+        assert_eq!(ok, !allocation, "{label}: {text}");
+        assert_eq!(text.contains("E_ALLOC_IN_NO_ALLOC"), allocation, "{label}: {text}");
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -442,6 +515,67 @@ pub fn main() -> i32 {
                 Some("0"),
                 "edition {edition} {backend}: {stdout}"
             );
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_buffer_agrees_with_codegen_and_grows_on_first_write() {
+    let root = temp_dir("empty_buffer");
+    let path = root.join("empty.slime");
+    fs::write(&path, r#"@no_alloc
+pub fn empty() -> String { String.with_capacity(0usize) }
+pub fn main() -> i32 {
+    let mut s = empty()
+    assert s.len() == 0usize
+    assert s.as_str() == ""
+    s.push_str("abc")
+    assert s.as_str() == "abc"
+    0i32
+}
+"#).expect("write input");
+    for backend in ["vm", "jit", "native"] {
+        let out = Command::new(slime_bin())
+            .arg("run").arg(&path).args(["--backend", backend, "--no-record"])
+            .output().expect("execute");
+        assert!(out.status.success(), "{backend}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out = Command::new(slime_bin())
+        .args(["explain", "codegen"]).arg(&path)
+        .args(["--fn", "empty", "--target", "native", "--opt", "speed", "--json"])
+        .output().expect("inspect codegen");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = String::from_utf8(out.stdout).expect("utf8");
+    for field in ["\"no_alloc_verified\":true", "\"mir_heap_allocs\":[]", "\"alloc_chains\":[]"] {
+        assert!(report.contains(field), "missing {field} in {report}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn editor_and_package_keep_explicit_and_implicit_library_editions() {
+    use slime_diagnostics::FileId;
+    use slime_pkg::{compile_package_with_sources, CompilePkgOptions, TargetKind};
+    use slime_syntax::Edition;
+
+    let root = temp_dir("source_editions");
+    for (name, edition) in [("0.4", Edition::V04), ("0.5", Edition::V05)] {
+        let mut db = slime_db::SlimeDb::new();
+        for prefix in ["", "// relocated\n"] {
+            let src = format!("{prefix}use std.http.{{default_client_options}}\npub fn main() {{\n    let _opts = default_client_options()\n    let mut xs: Vec<i32> = Vec.new()\n    xs.reverse()\n}}\n");
+            let file = db.set_file_with_edition("main.slime", &src, TargetKind::Native, edition).file;
+            let pkg = create_pkg(&root, "both", name, "", &src);
+            let mut sources = slime_diagnostics::SourceMap::new();
+            let package = compile_package_with_sources(&pkg, &CompilePkgOptions::default(), &mut sources)
+                .expect("compile package");
+            for (module, expected) in [("http", Edition::V05), ("vec", Edition::V04)] {
+                let id = slime_hir::resolve_std_module(module, FileId(0)).expect("standard module").module.span.file;
+                for (path, hir) in [("editor", db.hir(file).expect("editor HIR")), ("package", &package.hir)] {
+                    assert!(hir.defs.iter().any(|def| def.span.file == id), "missing {module} in {path}");
+                    assert_eq!(hir.source_editions.get(&id), Some(&expected), "{path} {name} std.{module}");
+                }
+            }
         }
     }
     let _ = fs::remove_dir_all(&root);
