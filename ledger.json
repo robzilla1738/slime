@@ -128,6 +128,12 @@
   }
  },
  "active": {
+  "H07": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
+   "since": "2026-12-29T12:25:10Z",
+   "until": "2026-12-30T00:25:10Z"
+  },
   "R04": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
