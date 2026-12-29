@@ -122,6 +122,33 @@ def arrays():
     }
 
 
+def slices():
+    """The Slice examples borrow an array before observing or mutating it."""
+    def read(values, *steps):
+        return [*buffer("owner", values), ("items", "(view owner)"), *steps]
+
+    def write(values, *steps):
+        return [*buffer("owner", values), ("mut items", "(mview owner)"), *steps]
+
+    return {
+        "as_slice": read([1, 2], length(2)), "as_mut_slice": write([1, 2], length(2)),
+        "len": read([1, 2, 3], length(3)), "is_empty": read([1, 2], "(assert (lt 0 (len items)))"),
+        "get": read([4, 5], eq("(get items 1)", 5)),
+        "fill": write([0, 0], "(set! items 0 7)", "(set! items 1 7)", eq("(get items 1)", 7)),
+        "copy_from": write([0, 0], *buffer("source", [3, 4]), "(set! items 0 (get source 0))",
+                           "(set! items 1 (get source 1))", eq("(get items 1)", 4)),
+        "sort_by": write([3, 1, 2], ("minimum", "(if (lt (get items 0) (get items 1)) (get items 0) (get items 1))"),
+                         ("first", "(if (lt (get items 2) minimum) (get items 2) minimum)"),
+                         "(set! items 0 first)", eq("(get items 0)", 1)),
+        "iter": read([1, 2, 3], eq(total(f"(get items {i})" for i in range(3)), 6)),
+        "split_at": read([1, 2], "(assert (le 1 (len items)))"),
+        "split_at_mut": write([1, 2], ("pivot", 1), "(assert (le pivot (len items)))",
+                              eq("pivot", 1), eq("(sub (len items) pivot)", 1)),
+        "swap": write([1, 2], ("first", "(get items 0)"), ("second", "(get items 1)"),
+                      "(set! items 0 second)", "(set! items 1 first)", *matches("items", [2, 1])),
+    }
+
+
 def storage():
     return {
         "new": vector([], length(0)), "is_empty": vector([], length(0)), "len": vector([1], length(1)),
@@ -179,7 +206,7 @@ def cases():
     return {
         "Vec": vectors(), "Map": maps(), "Set": sets(),
         "MapEntry": {"or_insert": lookup(2, 7), "or_insert_with": lookup(2, 7)},
-        "Array": arrays(), "Slice": arrays(), "columns": columns, "table": tables(columns),
+        "Array": arrays(), "Slice": slices(), "columns": columns, "table": tables(columns),
         "Iter": iterators(), "Range": {
             "step_by": [eq(total(range(0, 6, 2)), 6)],
             "rev": [eq(list(reversed(range(4)))[-1], 0)],

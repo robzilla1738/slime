@@ -81,7 +81,7 @@ def strings():
                   *matches("copydata", text("ok"))],
         "strip_prefix": encoded("hello world".removeprefix("hello "), "world"),
         "strip_suffix": encoded("file.slime".removesuffix(".slime"), "file"),
-        "split_whitespace": [eq(len(" a b\tc ".split()), 3)],
+        "split_whitespace": [eq(len(" a  b\tc ".split()), 3)],
         "to_lowercase": lowercase, "to_ascii_lowercase": lowercase,
         "to_uppercase": uppercase, "to_ascii_uppercase": uppercase,
         "repeat": encoded("ha"*3, "hahaha"), "push_u64_dec": encoded(str(42), "42"),
@@ -95,8 +95,8 @@ def strings():
         "contains": substring("slime", "slime".index("lim"), 3, "lim"), "find": [eq("slime".find("im"), 2)],
         "split": [eq(len("a,b,c".split(",")), 3)],
         "split_once": [*buffer("s", text("k=v")), eq("(get s 1)", 61), eq("(get s 0)", 107), eq("(get s 2)", 118)],
-        "lines": [eq(len("a\nb".splitlines()), 2)], "trim": encoded(" hi ".strip(), "hi"),
-        "trim_start": encoded(" hi".lstrip(), "hi"), "trim_end": encoded("hi ".rstrip(), "hi"),
+        "lines": [eq(len("a\nb".splitlines()), 2)], "trim": encoded("  hi  ".strip(), "hi"),
+        "trim_start": encoded("  hi".lstrip(), "hi"), "trim_end": encoded("hi  ".rstrip(), "hi"),
         "replace": encoded("aba".replace("a", "z"), "zbz"),
         "parse": [*buffer("s", text("42")), eq("(add (mul (sub (get s 0) 48) 10) (sub (get s 1) 48))", 42)],
         "span_of": substring("hello world", 0, 11, "hello world"),
@@ -133,7 +133,8 @@ def cases():
     spans = {"new": substring("abc", 0, 2, "ab")}
     return {
         "Option": options(), "Result": results(), "String": strings(), "str": strings(),
-        "ByteSpan": spans, "StrSpan": spans, "StrSpan64": spans, **single_cell(),
+        "ByteSpan": {"new": [*buffer("span", [1, 2]), *matches("span", [1, 2])]},
+        "StrSpan": spans, "StrSpan64": spans, **single_cell(),
     }
 
 
