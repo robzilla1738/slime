@@ -5,7 +5,13 @@ data="${1:?expected share/slime directory}"
 shopt -s nullglob
 for dir in runtime/slime-rt-{c,native,io,tasks,record,checkpoint,store,app,tls}; do
   mkdir -p "$data/$dir"
-  cp "$dir"/*.{h,c,hpp,m} "$data/$dir/"
+  # Standalone C test drivers each provide their own main. The installed
+  # compiler consumes the library sources and headers alongside them.
+  sources=()
+  for source in "$dir"/*.{h,c,hpp,m}; do
+    [[ "$source" == */test_*.c ]] || sources+=("$source")
+  done
+  cp "${sources[@]}" "$data/$dir/"
 done
 
 # The installed native app builder also compiles the SDL window adapter.

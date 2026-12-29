@@ -9,6 +9,7 @@ name=$(basename "$archive" .tar.gz)
 root="$work/$name"
 tar xzf "$archive" -C "$work"
 slime="$root/bin/slime"
+python3 -B "$repo/tools/dist/test_kit_runtime.py" "$root/share/slime/runtime"
 git -C "$repo" archive HEAD examples | tar xf - -C "$work"
 if [[ -f "$root/revision" ]]; then
   diff -r "$work/examples" "$root/share/slime/examples"
