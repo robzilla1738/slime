@@ -209,8 +209,8 @@ def ensure_oleans(lean_bin: str, out_dir: str):
         ("CoreSlime.lean", core_olean),
         ("Eval.lean", eval_olean),
     ]:
-        if os.path.exists(olean):
-            continue
+        # Proof directories are reusable across source and toolchain changes.
+        # Both modules must be checked in dependency order on every run.
         cp = subprocess.run(
             [lean_bin, "-o", olean, os.path.join(lean_dir, src)],
             capture_output=True,

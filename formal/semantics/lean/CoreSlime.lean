@@ -455,4 +455,12 @@ theorem spawn_single_value (x : Int) :
       | none => .error TrapKind.overflow := by
   simp [spawnScopeResult]
 
+-- H04 verify_forall. Equal 32-bit residues have the same signed decoding.
+def wrappingAddBits (a b : Int) : Int := (a + b) % (2 ^ 32)
+
+theorem wrapping_add_commutes (a b : Int) :
+    wrappingAddBits a b = wrappingAddBits b a := by
+  unfold wrappingAddBits
+  rw [Int.add_comm a b]
+
 end CoreSlime

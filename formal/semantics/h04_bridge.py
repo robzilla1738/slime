@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import sys
 import tomllib
@@ -140,7 +140,7 @@ def load_h04_table(path: str):
     return rows, info
 
 
-def h04_mapping(rows, info, map_path: str, core_rows: list[dict]):
+def h04_mapping(rows, info, map_path: str, core_rows: list[dict], source_root=None):
     core_ids = {r["id"] for r in core_rows}
     core_tags = {t for r in core_rows for t in r.get("generator_tags", [])}
     with open(map_path, encoding="utf-8") as source:
@@ -179,13 +179,26 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict]):
     mapped_feature = 0
     mapped_library = 0
     seen_ids = set()
+    checked_features = []
+    if source_root is not None:
+        from h04_features import check_row
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             continue
         rid = row["id"]
         seen_ids.add(rid)
-        targets = mapping.get(rid)
-        if targets:
+        covered = bool(mapping.get(rid))
+        if source_root is not None and row.get("kind") == "feature":
+            covered = False
+            if rid not in info["malformed_rows"]:
+                try:
+                    check_row(row, source_root)
+                except (ValueError, OSError) as exc:
+                    map_errors.append(f"{rid}: {exc}")
+                else:
+                    checked_features.append(rid)
+                    covered = True
+        if covered:
             mapped += 1
             if row.get("kind") == "feature":
                 mapped_feature += 1
@@ -220,6 +233,7 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict]):
         "unmapped_feature_rows": len(unmapped_feature),
         "unmapped_library_rows": len(unmapped_library),
         "mapped_feature_rows": mapped_feature,
+        "checked_feature_sources": checked_features,
         "mapped_library_rows": mapped_library,
         "unmapped_feature_sample": unmapped_feature[:12],
         "unmapped_library_sample": unmapped_library[:6],
@@ -236,13 +250,17 @@ def main(argv=None):
     parser.add_argument("--features", default=os.path.join(HERE, "features.json"))
     parser.add_argument("--map", default=os.path.join(HERE, "h04_map.json"))
     parser.add_argument("--table", default=os.path.join(ROOT, "conformance", "table.toml"))
+    parser.add_argument("--root", type=Path, help="H04 checkout containing the conformance cases")
     parser.add_argument("--json-out")
     parser.add_argument("--strict", action="store_true", help="exit nonzero unless H04 mapping is complete")
     args = parser.parse_args(argv)
     data, errors = validate_features(args.features)
     rows = data.get("rows", [])
     h04_rows, h04_info = load_h04_table(args.table)
-    h04 = h04_mapping(h04_rows, h04_info, args.map, rows)
+    root = args.root
+    if root is None and Path(args.table).resolve() == Path(ROOT, "conformance", "table.toml"):
+        root = Path(ROOT)
+    h04 = h04_mapping(h04_rows, h04_info, args.map, rows, root)
     fixture_ok = not errors
     table_valid = (not h04["present"]) or (
         h04.get("parse_error") is None and not h04.get("malformed_rows")
@@ -263,7 +281,7 @@ def main(argv=None):
             f"({h04['unmapped_feature_rows']} features, {h04['unmapped_library_rows']} library rows)"
         )
     if h04.get("map_errors"):
-        blocking.append("h04_map.json errors")
+        blocking.append("H04 mapping or source validation errors")
     if h04.get("stale_map_keys"):
         blocking.append(f"{len(h04['stale_map_keys'])} stale h04_map.json keys absent from H04 table")
     report = {
