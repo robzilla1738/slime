@@ -6483,25 +6483,7 @@ impl<'a> MirLowerCtx<'a> {
             .iter().take(args.len()).map(|p| p.ty.clone()).collect();
         let mut values = self.lower_function_arguments(bc, &params, args, span);
         // Keep callback capture slots distinct from explicit argument slots.
-        for cap in captures {
-            let cap_ty = self.operand_ty(&bc.func, &cap);
-            if matches!(cap_ty, Type::Ref { mutable: true, .. }) {
-                if let Operand::Copy(p) | Operand::Move(p) = cap {
-                    let re = bc.new_temp(cap_ty, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(re),
-                        rvalue: Rvalue::Borrow {
-                            mutable: true,
-                            place: p.deref(),
-                        },
-                        span,
-                    });
-                    values.push(Operand::Move(Place::local(re)));
-                    continue;
-                }
-            }
-            values.push(cap);
-        }
+        values.extend(self.reborrow_callback_extras(bc, captures, span));
         self.emit_direct_call(bc, fid, values, span)
     }
 
@@ -6948,6 +6930,9 @@ impl<'a> MirLowerCtx<'a> {
                     bc.emit(stmt);
                 }
                 if let Some((function, values)) = self.resolve_callback(bc, &a.value) {
+                    // Forwarding a callback temporarily lends its mutable captures.
+                    // The next invocation still needs the caller's original loans.
+                    let values = self.reborrow_callback_extras(bc, values, span);
                     let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
                     callbacks.push(callbacks::Callback { index: i, function, captures });
                     let values = values.into_iter()
