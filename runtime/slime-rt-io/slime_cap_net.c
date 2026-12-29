@@ -31,6 +31,8 @@ extern void slime_runtime_record_net_close(uint64_t handle);
 
 #ifdef SLIME_HAS_TASKS
 extern int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
+extern int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
+                               size_t count, uint64_t deadline_ns);
 #endif
 
 static slime_net_v1_t *s_net = NULL;
@@ -39,6 +41,7 @@ static pthread_once_t s_net_once = PTHREAD_ONCE_INIT;
 static void init_net(void) {
 #ifdef SLIME_HAS_TASKS
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
+    slime_net_v1_set_wait_many_hook(slime_task_wait_fds);
 #endif
     const char *grant = getenv("SLIME_GRANT_NET");
     if (grant && grant[0] != '\0' && slime_net_v1_create_with_grant(grant, 4096u, &s_net) == SLIME_IO_OK) {

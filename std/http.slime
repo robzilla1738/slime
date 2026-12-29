@@ -1780,28 +1780,33 @@ pub fn serve<H: HttpHandler>(
             WaitEvent.TimeUp => {}
         }
         let now = Clock.now_ns()
-        let mut ti = conn_slots.len()
-        while ti > 0usize {
-            ti = ti - 1usize
-            let ts = conn_slots[ti]
-            let t_dl = deadlines[ts]
-            if t_dl > 0u64 && now >= t_dl {
-                if out_bufs[ts].len() == 0usize && started[ts] {
-                    write_err_nonblock(mut conns[ti], opts.timeout_status)
+        // next_dl is no later than every live connection deadline. If it has
+        // not arrived yet, no connection can have expired, so idle servers
+        // avoid another full scan per wakeup.
+        if now >= next_dl {
+            let mut ti = conn_slots.len()
+            while ti > 0usize {
+                ti = ti - 1usize
+                let ts = conn_slots[ti]
+                let t_dl = deadlines[ts]
+                if t_dl > 0u64 && now >= t_dl {
+                    if out_bufs[ts].len() == 0usize && started[ts] {
+                        write_err_nonblock(mut conns[ti], opts.timeout_status)
+                    }
+                    close_http_slot(
+                        ti,
+                        mut conns,
+                        mut conn_slots,
+                        mut slot_to_conn,
+                        mut free_slots,
+                        mut bufs,
+                        mut out_bufs,
+                        mut out_offs,
+                        mut out_close,
+                        mut started,
+                        mut deadlines,
+                    )
                 }
-                close_http_slot(
-                    ti,
-                    mut conns,
-                    mut conn_slots,
-                    mut slot_to_conn,
-                    mut free_slots,
-                    mut bufs,
-                    mut out_bufs,
-                    mut out_offs,
-                    mut out_close,
-                    mut started,
-                    mut deadlines,
-                )
             }
         }
     }
