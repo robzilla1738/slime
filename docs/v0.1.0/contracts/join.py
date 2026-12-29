@@ -600,13 +600,16 @@ def test_conversion(meta, fixture, b_path):
             f"{name} converter {version}->{conv['to']}",
         )
         version = conv["to"]
+    if meta["encoding"] == "json":
+        converted_obj = parse_json(data, f"{name} converted wire")
+        if data != canon_bytes(converted_obj):
+            raise JoinError(f"{name}: converter {version} output is not canonical JSON")
+        check_envelope(converted_obj, meta, f"{name} converted wire")
     decoded = parse_json(
         run_ok(cmd_for(b_path), data, d, f"{name} side B on converted wire"),
         f"{name} converted decode",
     )
-    if meta["encoding"] == "json":
-        check_envelope(decoded, meta, f"{name} converted wire")
-    else:
+    if meta["encoding"] == "binary":
         check_envelope(decoded, meta, f"{name} converted decode")
     if conversion.get("expect_same_as_expected"):
         compare_equal(decoded, fixture["expected"], f"{name} converted result")

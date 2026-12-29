@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/02-effect-rows/schema.json",
+  "title": "slime.effects v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.effects"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/scope"}
+  },
+  "$defs": {
+    "atom": {
+      "type": "object", "additionalProperties": false,
+      "required": ["namespace", "name", "args"],
+      "properties": {
+        "namespace": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "args": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "row": {
+      "type": "object", "additionalProperties": false,
+      "required": ["effects", "open"],
+      "properties": {
+        "effects": {"type": "array", "items": {"$ref": "#/$defs/atom"}},
+        "open": {"type": "boolean"}
+      }
+    },
+    "provider": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "kind", "target", "handles", "deterministic"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["host", "pure", "simulated"]},
+        "target": {"enum": ["native", "web", "wasm", "vm", "replay"]},
+        "handles": {"type": "array", "items": {"$ref": "#/$defs/atom"}},
+        "deterministic": {"type": "boolean"}
+      }
+    },
+    "scope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["target", "entry", "row", "providers"],
+      "properties": {
+        "target": {"enum": ["native", "web", "wasm", "vm", "replay"]},
+        "entry": {"type": "string", "minLength": 1},
+        "row": {"$ref": "#/$defs/row"},
+        "providers": {"type": "array", "items": {"$ref": "#/$defs/provider"}}
+      }
+    }
+  }
+}

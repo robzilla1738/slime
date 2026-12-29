@@ -1,0 +1,53 @@
+{
+  "input": {
+    "contract": "slime.record",
+    "encoding": "binary",
+    "version": 2,
+    "payload": {
+      "run": {"id": "run-001", "fidelity": "exact", "profile": "vm"},
+      "events": [
+        {"seq": 1, "tick": 0, "task": 1, "kind": "CapCall", "payload": {"cap": "fs.read", "path": "cfg.toml"}},
+        {"seq": 2, "tick": 1, "task": 1, "kind": "ChanSend", "payload": {"resource": 7, "ticket": 1}},
+        {"seq": 3, "tick": 2, "task": 2, "kind": "ChanRecv", "payload": {"resource": 7, "ticket": 1}},
+        {"seq": 4, "tick": 3, "task": 2, "kind": "CapCall", "payload": {"cap": "fs.close", "ok": true}}
+      ]
+    }
+  },
+  "expected": {
+    "contract": "slime.record",
+    "encoding": "binary",
+    "version": 2,
+    "payload": {
+      "run": {"id": "run-001", "fidelity": "exact", "profile": "vm"},
+      "events": [
+        {"seq": 1, "tick": 0, "task": 1, "kind": "CapCall", "payload": {"cap": "fs.read", "path": "cfg.toml"}},
+        {"seq": 2, "tick": 1, "task": 1, "kind": "ChanSend", "payload": {"resource": 7, "ticket": 1}},
+        {"seq": 3, "tick": 2, "task": 2, "kind": "ChanRecv", "payload": {"resource": 7, "ticket": 1}},
+        {"seq": 4, "tick": 3, "task": 2, "kind": "CapCall", "payload": {"cap": "fs.close", "ok": true}}
+      ]
+    }
+  },
+  "negative_wire": [],
+  "negative_input": [
+    {
+      "name": "gap_in_sequence",
+      "patch": [{"path": ["payload", "events", 1, "seq"], "value": 5}],
+      "expect_error": "E_RECORD_SEQUENCE"
+    },
+    {
+      "name": "unknown_kind",
+      "patch": [{"path": ["payload", "events", 0, "kind"], "value": "Bogus"}],
+      "expect_error": "E_RECORD_KIND"
+    },
+    {
+      "name": "empty_run_id",
+      "patch": [{"path": ["payload", "run", "id"], "value": ""}],
+      "expect_error": "E_RECORD_STRUCTURE"
+    }
+  ],
+  "conversion": {
+    "fixture": "fixture.v1.hex",
+    "expect_same_as_expected": true,
+    "bytes_equal_side_a": true
+  }
+}

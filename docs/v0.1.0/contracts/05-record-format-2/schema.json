@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/05-record-format-2/schema.json",
+  "title": "slime.record v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.record"},
+    "encoding": {"const": "binary"},
+    "version": {"const": 2},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "run": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "fidelity", "profile"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "fidelity": {"enum": ["exact", "local_fast_math", "boundary_tainted"]},
+        "profile": {"type": "string", "minLength": 1}
+      }
+    },
+    "event": {
+      "type": "object", "additionalProperties": false,
+      "required": ["seq", "tick", "task", "kind", "payload"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1},
+        "tick": {"type": "integer", "minimum": 0},
+        "task": {"type": "integer", "minimum": 1},
+        "kind": {
+          "enum": [
+            "CapCall", "FsMetaRef", "Cancel", "RequestStart", "TxPrestate",
+            "TxCommitIntent", "TxOutcome", "ResponseSent", "ClientDisconnect",
+            "RecordGap", "HandleOpen", "HandleClose", "ChanSend", "ChanRecv",
+            "LockAcquire", "LockRelease", "AtomicLoad", "AtomicStore", "ChanClose",
+            "ChanTrySend", "ChanWait", "ChanWake", "ChanTimeout", "ChanCancel",
+            "TaskPark", "TaskResume"
+          ]
+        },
+        "payload": {"type": "object"}
+      }
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["run", "events"],
+      "properties": {
+        "run": {"$ref": "#/$defs/run"},
+        "events": {"type": "array", "items": {"$ref": "#/$defs/event"}}
+      }
+    }
+  }
+}
