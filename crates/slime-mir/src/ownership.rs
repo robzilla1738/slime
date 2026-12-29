@@ -501,17 +501,23 @@ fn operand_places(op: &Operand, out: &mut Vec<Place>) {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct LocalBitSet {
     words: Vec<u64>,
+    // Most blocks have only a handful of live locals. Record which words
+    // contain any so a CFG edge need not visit every word in the function.
+    occupied: Vec<u64>,
 }
 
 impl LocalBitSet {
     fn with_len(bits: usize) -> Self {
+        let words = bits.div_ceil(64);
         Self {
-            words: vec![0; bits.div_ceil(64)],
+            words: vec![0; words],
+            occupied: vec![0; words.div_ceil(64)],
         }
     }
 
     fn clear(&mut self) {
         self.words.fill(0);
+        self.occupied.fill(0);
     }
 
     fn contains(&self, bit: usize) -> bool {
@@ -521,25 +527,38 @@ impl LocalBitSet {
     }
 
     fn insert(&mut self, bit: usize) -> bool {
-        let word = &mut self.words[bit / 64];
+        let index = bit / 64;
+        let word = &mut self.words[index];
         let mask = 1u64 << (bit % 64);
         let was_unset = (*word & mask) == 0;
         *word |= mask;
+        self.occupied[index / 64] |= 1 << (index % 64);
         was_unset
     }
 
     fn remove(&mut self, bit: usize) {
-        if let Some(word) = self.words.get_mut(bit / 64) {
+        let index = bit / 64;
+        if let Some(word) = self.words.get_mut(index) {
             *word &= !(1u64 << (bit % 64));
+            if *word == 0 {
+                self.occupied[index / 64] &= !(1 << (index % 64));
+            }
         }
     }
 
     fn union_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            let next = *dst | src;
-            changed |= next != *dst;
-            *dst = next;
+        for (group, &mask) in other.occupied.iter().enumerate() {
+            self.occupied[group] |= mask;
+            let mut bits = mask;
+            while bits != 0 {
+                let index = group * 64 + bits.trailing_zeros() as usize;
+                let dst = &mut self.words[index];
+                let next = *dst | other.words[index];
+                changed |= next != *dst;
+                *dst = next;
+                bits &= bits - 1;
+            }
         }
         changed
     }

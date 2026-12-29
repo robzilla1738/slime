@@ -1,4 +1,4 @@
-//! Compact bitplane snapshots grouped into shared chunks of 1,024 locals.
+//! Compact bitplane snapshots grouped into shared chunks of 512 locals.
 //! Simple states (`Uninit`, `Init`, `Moved`, `MaybeMoved`) join 64 at a time
 //! in four bitwise operations; `PartialMoved` path sets allocate only when used.
 use super::{MoveState, StaticProj};
@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 const WORD_BITS: usize = 64;
-const GROUP_WORDS: usize = 16;
+// Each write to a shared snapshot detaches one group. Keep that copy at
+// four 64-byte cache lines on 64-bit hosts even when there are many locals.
+const GROUP_WORDS: usize = 8;
 const GROUP_LOCALS: usize = WORD_BITS * GROUP_WORDS;
 
 type Group = Rc<[MoveWord]>;
