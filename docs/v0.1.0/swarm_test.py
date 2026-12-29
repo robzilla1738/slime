@@ -17,6 +17,9 @@ sys.dont_write_bytecode = True
 import swarm  # noqa: E402
 
 
+FULL = "# Evidence\n\n```sh\ncargo test\n```\n\n" + "Before: fails. After: passes. " * 20 + "\n"
+
+
 def sh(*args, cwd=None, ok=True):
     run = subprocess.run([str(a) for a in args], cwd=cwd, capture_output=True, text=True)
     if ok and run.returncode:
@@ -45,6 +48,11 @@ def main():
         sh("git", "-C", repo, "config", "user.name", "test")
         sh("git", "-C", repo, "config", "user.email", "test@example.com")
         sh("git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "seed")
+        seeded = repo / "docs/v0.1.0/plan.json"
+        seeded.parent.mkdir(parents=True)
+        seeded.write_text((HERE / "plan.json").read_text())
+        sh("git", "-C", repo, "add", seeded)
+        sh("git", "-C", repo, "commit", "-q", "-m", "the plan")
         sh("git", "-C", repo, "remote", "add", "origin", hub)
         head = sh("git", "-C", repo, "rev-parse", "HEAD").stdout.strip()
         ledger = swarm.Ledger(repo, "origin")
@@ -91,17 +99,25 @@ def main():
                 if target.is_dir() or not target.suffix:
                     target = target / "made_by_test.txt"
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text((target.read_text() if target.exists() else "") + "line\n")
+                line = FULL if path == proof else "line\n"
+                target.write_text((target.read_text() if target.exists() else "") + line)
                 g("add", target)
             g("commit", "-q", "-m", "work")
             g("push", "-q", "origin", work)
             return g("rev-parse", "HEAD").stdout.strip()
 
-        def merge(work, base):
+        def merge(work, base, more=()):
+            """Merge a work branch. The reviewer's own extra files go into the same merge."""
             g = lambda *a: sh("git", "-C", repo, *a)
             g("fetch", "-q", "origin")
             g("switch", "-q", "--detach", f"origin/{base}")
             g("merge", "-q", "--no-ff", "-m", "merge", work)
+            for path in more:
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text("reviewer\n")
+                g("add", path)
+            if more:
+                g("commit", "-q", "--amend", "--no-edit")
             g("push", "-q", "origin", f"HEAD:refs/heads/{base}")
             return g("rev-parse", "HEAD").stdout.strip()
 
@@ -126,16 +142,36 @@ def main():
         accept(commit=second, ok=False)                          # not merged
         accept(commit=head, ok=False)                            # merged, but not this work
         tool(repo, "return", name, "--reviewer", "judge", "--reason", "one case missing")
+        assert f"{name} is already yours" in tool(repo, "claim", "next", "--agent", agent)  # finish what you hold first
+        weak = json.loads((repo / "docs/v0.1.0/plan.json").read_text())
+        weak["orders"][0]["proof"] = "Looks fine."
+        kept = (repo / "docs/v0.1.0/plan.json").read_text()
+        tool(repo, "renew", name, "--agent", agent, "--writes", "docs/v0.1.0/plan.json")
+        (repo / "docs/v0.1.0/plan.json").write_text(json.dumps(weak, indent=1) + "\n")
+        sh("git", "-C", repo, "commit", "-qam", "weaker plan")
+        sh("git", "-C", repo, "push", "-q", "origin", work)
+        told = submit(sh("git", "-C", repo, "rev-parse", "HEAD").stdout.strip(), ok=False)
+        assert "the plan got weaker" in told, told
+        (repo / "docs/v0.1.0/plan.json").write_text(kept)
+        sh("git", "-C", repo, "commit", "-qam", "plan restored")
         third = write(work, base, [inside, "crates/x/tests/new_case.rs"])
         submit(second, ok=False)                                 # not the newest pushed commit
         submit(third)
-        landed = merge(work, base)
+        landed = merge(work, base, ["crates/x/tests/reviewer_case.rs"])
         accept("--missed", "x", commit=landed, ok=False)         # needs a second reviewer
         accept("--missed", "x", "--second", "judge", commit=landed, ok=False)
         accept("--missed", "10 ms wanted, 14 ms reached", "--second", "birch", commit=landed)
         tool(repo, "close", name, "--reviewer", "judge", "--evidence", proof, ok=False)
         tool(repo, "close", name, "--reviewer", "judge", "--evidence", proof, "--decision", "test")
         tool(repo, "reopen", name, "--reason", "test")
+        tool(repo, "claim", name, "--agent", agent)
+        fourth = write(work, base, [inside, proof])
+        submit(fourth)
+        sly = merge(work, base, ["README.md"])
+        assert "changes more than the submitted work: README.md" in accept(commit=sly, ok=False)
+        tool(repo, "return", name, "--reviewer", "judge", "--reason", "test")
+        tool(repo, "release", name, "--agent", agent, "--reason", "test")
+        print("a weaker plan, a second order and a reviewer's own changes are held back")
         print("unpushed, undocumented, unclaimed, unmerged, own and lone reviews and owner decisions are all held back")
 
         # The whole plan can be walked to its end, and open checks hold the decision.

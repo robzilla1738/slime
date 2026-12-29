@@ -2,7 +2,7 @@
 
 This file is for every agent that works in this repository. Slime v0.1.0 is built by many agents at once, so these rules keep the work safe and moving.
 
-**Start here:** [the start page](docs/v0.1.0/START-HERE.md), then [the roadmap](docs/v0.1.0/ROADMAP.md). Work is handed out by `docs/v0.1.0/swarm.py`. Never pick work by hand.
+**Start here:** [the start page](docs/v0.1.0/START-HERE.md). The coordinator also reads [the roadmap](docs/v0.1.0/ROADMAP.md). If you build one order, its brief and the scorecard rows it names are enough. Work is handed out by `docs/v0.1.0/swarm.py`. Never pick work by hand.
 
 ## No nerfs
 
@@ -34,31 +34,33 @@ This is the project owner's first rule. It has no exceptions.
 | `v0.1.0/work/ID-name` | One order. `swarm.py claim` prints the exact name and its base |
 | `v0.1.0/ledger` | Who is doing what. Only `swarm.py` writes it |
 
-`swarm.py init` creates the shared branches once. Use your own clone or worktree for each order, with its own `target` folder.
+`swarm.py init` creates the shared branches once. Use your own clone or worktree for each order, with its own `target` folder. The default branch is `main` and doesn't hold this plan, so clone with `git clone -b v0.1.0/integration https://github.com/robzilla1738/slime`.
+
+**Disk and processor.** Set `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=0`. One full test build then takes about 6 GB instead of 33 GB. Keep 15 GB free for each builder and delete your own `target` folder once the order is submitted. A full disk shows up as `ld terminated with signal 7`, not as a disk error. Run about one builder for every four processor cores.
 
 ## One order, start to finish
 
-1. **Claim.** `python3 docs/v0.1.0/swarm.py claim next --agent YOUR-NAME`. Keep one fixed name. If you will change files outside the listed ones, name them all with `--writes`. The tool refuses work that would overlap. Found out later that you need another file? `swarm.py renew ID --agent YOUR-NAME --writes PATH` adds it when nobody else holds it.
+1. **Claim.** `python3 docs/v0.1.0/swarm.py claim next --agent YOUR-NAME`. Keep one fixed name. `claim next` first gives back an order you already hold. If you will change files outside the listed ones, name them all with `--writes`. The tool refuses work that would overlap. Found out later that you need another file? `swarm.py renew ID --agent YOUR-NAME --writes PATH` adds it when nobody else holds it.
 2. **Read** the brief in `docs/v0.1.0/work/ID.md`, the scorecard rows it names and the code it points to.
 3. **Prove the problem first.** Commit a failing test or an independent expected answer, and a control that passes.
 4. **Build it** on the work branch. Fix the cause. Stay inside the files you claimed. `submit` checks this. New test files are fine anywhere, and so are a few lines in shared lists such as `Cargo.toml`, `Cargo.lock`, `lib.rs` and `mod.rs`.
 5. **Check it.** Run the commands below that touch your change, then the whole gate. Renew the claim during long work.
 6. **Write the evidence** in `docs/v0.1.0/evidence/orders/ID/README.md`: commit, machine, tool versions, exact commands, results before and after, cost in time and size, and what is still not true. Keep big logs out of Git and record their hash.
 7. **Open a pull request** to the base branch the tool printed, using the template. Never to `main`.
-8. **Submit.** Push first. `swarm.py submit ID --agent YOUR-NAME --commit HEAD --evidence docs/v0.1.0/evidence/orders/ID/README.md`. It refuses work without a new pushed commit and an evidence file in it. Then take the next order.
+8. **Submit.** Push first. `swarm.py submit ID --agent YOUR-NAME --commit HEAD --evidence docs/v0.1.0/evidence/orders/ID/README.md`. It refuses work without a new pushed commit, work without real evidence and any change that makes the plan or its rules weaker. Then take the next order.
 
 ## Review
 
 - The reviewer didn't write any of it and says so with a different name.
-- Rerun the proof from a clean clone. Read the change for lost behavior, hidden copies, silent fallback and weakened checks. Try to break it with at least one case the author didn't have, written before you read their tests. Keep that case to yourself until you decide, then add it to the suite.
-- Return it with a reason, or merge it into the base branch with a normal merge, never a squash, and then `accept` it with the merged commit.
+- Rerun the proof from a clean clone. Read the change for lost behavior, hidden copies, silent fallback and weakened checks. Try to break it with at least one case the author didn't have, written before you read their tests. Keep that case to yourself until you decide, then add it to the suite as a new test file.
+- Return it with a reason, or merge it into the base branch with a normal merge, never a squash, and then `accept` it with the merge commit itself. The merge may hold the submitted work and your new test files, nothing else. If it conflicts or needs a fix, return it. The author merges the base branch into the work branch and submits again.
 - One change merges at a time. Update it from its base, wait for the checks on the merged result, then land it. Order H01 replaces this by hand queue with a real one.
 - When a repair lands on integration, merge integration into next. When R19 is accepted, merge next into integration, run the whole gate and continue there.
 - When something accepted turns out to be wrong, use `reopen`. It takes back everything that was built on it too.
 
 ## Build and test
 
-You need Rust stable (1.98 or newer, although `Cargo.toml` still names 1.80), LLVM, Clang and LLD 23, Node 24, Python 3.11 or newer and the platform C compiler. Put LLVM first on `PATH`. The SDL and accessibility libraries are needed for desktop work only.
+You need Rust stable (1.98 or newer, although `Cargo.toml` still names 1.80), LLVM, Clang and LLD 23, Node 24, Python 3.11 or newer, Git 2.38 or newer and the platform C compiler. Put LLVM first on `PATH`. The SDL and accessibility libraries are needed for desktop work only.
 
 ```sh
 tools/check_env.sh --verify
@@ -73,7 +75,10 @@ bash tools/ci.sh
 ```
 
 - `tools/ci.sh` is the full gate. Timing checks need a quiet machine, so run them alone.
-- **The base starts red.** At `cdc18ee3` the known failures are listed in [the audit](docs/v0.1.0/evidence/0.0.10/README.md). A repair turns its own failures green and adds none. After R19, red means stop.
+- **The base starts red.** At `cdc18ee3` the known failures are listed in [the audit](docs/v0.1.0/evidence/0.0.10/README.md) and, for Linux, in [this list](docs/v0.1.0/evidence/0.0.10/linux-workspace.md). Strict Clippy fails there too, and R18 repairs it. Compare your run with the base by name. A repair turns its own failures green and adds none. After R19, red means stop.
+- **Mac and Windows proof.** The hosted Mac and Windows jobs in `ci.yml` count when the proof needs only a build or a test run. Link the run in the evidence. If the proof needs a real keyboard, screen, device or a quiet machine, say that it's open.
+- **Size and speed.** The guard in CI still allows 15%, so the stricter rule above is yours to check. Until R19, build the compiler at `cdc18ee3` on the same machine, compare sizes and times by hand and put both numbers in the evidence.
+- `check_env.sh --verify` accepts an older LLVM and Node than this page asks for. Look at the versions it prints.
 - Compare every engine a change can reach: VM, JIT, native, Wasm and GPU. Two engines agreeing isn't proof, because they can share a mistake.
 - Write examples only in Slime that runs today. Mark new syntax as **proposed** until its order is accepted.
 - Installing anything that isn't in the lock files needs the project owner's yes.

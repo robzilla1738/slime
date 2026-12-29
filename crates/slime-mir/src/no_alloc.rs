@@ -117,9 +117,9 @@ pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
         Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
             direct.extend(tasks.iter().chain(on_cancel).map(|&id| (id, func.span)));
         }
-        Some(MirIntrinsic::TaskSpawn { task_fn, on_cancel }) => {
+        Some(MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard }) => {
             direct.push((*task_fn, func.span));
-            direct.extend(on_cancel.iter().map(|&id| (id, func.span)));
+            direct.extend(on_cancel.iter().chain(discard).map(|&id| (id, func.span)));
         }
         Some(MirIntrinsic::ParForReduce {
             map_leaf, merge, ..

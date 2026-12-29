@@ -82,11 +82,13 @@ declare i32 @slime_cap_net_wait(i64, ptr, i64, ptr, ptr, ptr, ptr, ptr, i64, ptr
         r#"
 declare ptr @slime_task_pool_create_default()
 declare void @slime_task_pool_destroy(ptr)
-declare ptr @slime_task_scope_create(ptr)
+declare ptr @slime_task_scope_create_closed(ptr)
 declare void @slime_task_scope_set_limit(ptr, i64)
+declare i1 @slime_task_scope_set_running_limit(ptr, i64)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
+declare i64 @slime_task_scope_spawn_fiber_guarded(ptr, i32, ptr, ptr, ptr, ptr)
 declare void @slime_task_scope_cancel_all(ptr)
 declare i32 @slime_task_scope_join_all(ptr, ptr, ptr, ptr)
 declare i1 @slime_frame_register_on_cancel(ptr, i32, ptr, ptr, ptr)
@@ -138,7 +140,7 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
     for f in &m.functions {
         let Some(intr) = &f.intrinsic else { continue };
         match intr {
-            MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+            MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 if !is_wasm {
                     let _ = writeln!(
                         out,
@@ -162,6 +164,14 @@ pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
                     let _ = writeln!(out, "ok:");
                     let _ = writeln!(out, "  ret i32 2");
                     let _ = writeln!(out, "}}");
+                    if let Some(df) = discard {
+                        let name = &m.functions[df.index()].name;
+                        let _ = writeln!(out, "define internal void @__slime_discard_{}(ptr %ctx) nounwind #0 {{", f.id.0);
+                        let _ = writeln!(out, "  %arg = ptrtoint ptr %ctx to i64");
+                        let _ = writeln!(out, "  call void @{name}(i64 %arg)");
+                        let _ = writeln!(out, "  ret void");
+                        let _ = writeln!(out, "}}");
+                    }
                     if let Some(cf) = on_cancel {
                         let cf_name = &m.functions[cf.index()].name;
                         let _ = writeln!(
@@ -850,7 +860,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  ret i64 %h");
             } else {
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create(ptr %pool)");
+                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create_closed(ptr %pool)");
                 let _ = writeln!(out, "  %h = ptrtoint ptr %s to i64");
                 let _ = writeln!(out, "  ret i64 %h");
             }
@@ -864,17 +874,26 @@ pub(super) fn emit_conc_intrinsic(
             let _ = writeln!(out, "ok:");
             if !is_wasm {
                 let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  br i1 %p2, label %running, label %live");
+                let _ = writeln!(out, "running:");
+                let _ = writeln!(out, "  %set = call i1 @slime_task_scope_set_running_limit(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  br i1 %set, label %done, label %trap");
+                let _ = writeln!(out, "live:");
                 let _ = writeln!(out, "  call void @slime_task_scope_set_limit(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
             }
             let _ = writeln!(out, "  ret void");
         }
-        MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
             if is_wasm {
                 let tf_name = &m.functions[task_fn.index()].name;
                 let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %prev = load i32, ptr %s, align 4");
                 let _ = writeln!(out, "  %skip = icmp ne i32 %prev, 0");
-                let _ = writeln!(out, "  br i1 %skip, label %done, label %run");
+                let _ = writeln!(out, "  br i1 %skip, label %reject, label %run");
+                let _ = writeln!(out, "reject:");
+                let _ = writeln!(out, "  ret i64 0");
                 let _ = writeln!(out, "run:");
                 let _ = writeln!(out, "  %rc = call i32 @{tf_name}(i64 %p1)");
                 let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
@@ -891,9 +910,10 @@ pub(super) fn emit_conc_intrinsic(
             } else {
                 let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %cp = inttoptr i64 %p1 to ptr");
+                let guard = discard.map_or_else(|| "null".to_string(), |_| format!("@__slime_discard_{}", f.id.0));
                 let _ = writeln!(
                     out,
-                    "  %tid = call i64 @slime_task_scope_spawn_fiber(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp)",
+                    "  %tid = call i64 @slime_task_scope_spawn_fiber_guarded(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp, ptr {guard})",
                     f.id.0
                 );
                 let _ = writeln!(out, "  ret i64 %tid");
@@ -943,7 +963,7 @@ pub(super) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %tp = getelementptr i8, ptr %sctx, i64 8");
                 let _ = writeln!(out, "  store i32 0, ptr %tp, align 4");
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
-                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create(ptr %pool)");
+                let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create_closed(ptr %pool)");
                 for i in 0..tasks.len() {
                     let _ = writeln!(
                         out,
@@ -953,9 +973,11 @@ pub(super) fn emit_conc_intrinsic(
                 }
                 let _ = writeln!(out, "  %tt = alloca i64, align 8");
                 let _ = writeln!(out, "  %tm = alloca ptr, align 8");
-                let _ = writeln!(out, "  call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
+                let _ = writeln!(out, "  %joined = call i32 @slime_task_scope_join_all(ptr %s, ptr %tt, ptr %tm, ptr null)");
                 let _ = writeln!(out, "  call void @slime_task_scope_destroy(ptr %s)");
-                let _ = writeln!(out, "  %rc = load i32, ptr %tp, align 4");
+                let _ = writeln!(out, "  %child_rc = load i32, ptr %tp, align 4");
+                let _ = writeln!(out, "  %failed = icmp ne i32 %child_rc, 0");
+                let _ = writeln!(out, "  %rc = select i1 %failed, i32 %child_rc, i32 %joined");
                 let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
                 let _ = writeln!(out, "  br i1 %bad, label %unwind, label %done");
                 let _ = writeln!(out, "unwind:");
