@@ -1,0 +1,12 @@
+fn put2(mut v: Vec<str>, a: str, b: str) {
+    v.insert(0usize, a)
+    v.insert(1usize, b)
+}
+fn main() {
+    let mut a = String.from(String.from("alpha beta alpha beta alpha beta"))
+    let mut b = String.from("second owner text")
+    let mut v: Vec<str> = Vec.new()
+    put2(mut v, a.as_str(), b.as_str())
+    a.clear()
+    println(v[0])
+}
