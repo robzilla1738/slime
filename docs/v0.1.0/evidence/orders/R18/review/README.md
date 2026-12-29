@@ -82,3 +82,51 @@ KeyZ, Tab and Left to reach MIR as 14, 3 and 6 respectively.
 ```sh
 cargo test --locked -p slime-lower --test r18_input_lowering
 ```
+
+### Independent rerun of key lowering and editor recursion
+
+At `d1fecdbb344b88203f205e7fdb9cbdb53515d394` the runtime arguments
+were 14, 3 and 6. All four key tests passed. The edited serde fixture
+still overflowed a regular debug worker with signal 6. A single green
+run at the earlier revision had missed this variation.
+
+At `b2ad6a8725ceb73453a41349a80da9dd08d1f3a6` all 11 tests below
+passed. I reviewed the ten extracted expression arms, including
+the shorthand operand and the order of aggregate evaluation. I also
+ran both serde tests twice more in separate processes. All three
+invocations passed the edit comparison and checked 12 independently
+initialized databases apiece. The debug test binary SHA-256 was
+`a2ea437a66c4c97411d0dd8a932a2da0072c1bcc4031ff700521df44ca850db4`.
+The seven Python tests and the independent guard and exam controls
+above passed at the same revision.
+
+```sh
+cargo test --locked -p slime-lower --test r18_input_lowering \
+  --test r18_alder --test r18_short_circuit -p slime-db --test r18_highlight \
+  -p slime-check --test r18_input_context --no-fail-fast -- --test-threads=1
+cargo test --locked -p slime-db --test r18_highlight serde -- --test-threads=1
+```
+
+### Independent frozen exam runs
+
+I ran both modes on the same debug CLI at
+`9e177f6ecc539c6473a599fcf398d5c1b7f1140d` identified by the Shop
+digest above. Both first passes had the same 30 passing IDs across
+all three engines. These comprise 11 of 16 reconstructed tasks and
+19 of 24 new tasks. The original 16 are unavailable. Skipping repairs
+left both repair fields null. Measuring them added only `03_dates`,
+giving 31 of 40 after one fix.
+
+| Mode | JSON SHA-256 |
+| --- | --- |
+| Skipped repairs | `49214ad3ea68d3acffa27f275e9b0f497510993b648dcd8139decf83d7cdd714` |
+| Measured repairs | `f1101a11c7768aa8c18d99872de1fb609c9eab4ade761e4432b45652680ecd8b` |
+
+```sh
+python3 -B tools/ci_everyday.py --slime target/debug/slime --skip-fix
+python3 -B tools/ci_everyday.py --slime target/debug/slime
+```
+
+This review confirms the focused repairs. R18 still requires a clean
+controlled timing campaign and full workspace lint results on the
+candidate submitted for acceptance.
