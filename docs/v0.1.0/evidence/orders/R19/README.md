@@ -116,6 +116,11 @@ repository source-guard assumptions, and missing native Windows SDL support.
 The atomic header and platform flag repairs are in this R19 branch; the
 channel liveness and remaining test portability repairs are tracked as
 separate R19 work. A cancelled probe cannot qualify or excuse a case.
+After the `-fPIC` repair, native library archiving still calls `ar` from
+`crates/slime-cli/src/native_output.rs` on Windows. The Windows CI tool setup
+installs LLVM's `llvm-ar`; whether an `ar` alias is present and handles COFF
+archives correctly remains **unproven**. The new Windows SDL and CLAP native
+paths also have no hosted execution result yet.
 
 At the recorded snapshot, the Mac full diagnostic on `bb127579` passed the
 unfiltered 100,000-edit R13 attack and 1,094 other cases. It exposed the raw
