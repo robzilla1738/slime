@@ -1,5 +1,6 @@
 """Executable H04 feature translations must be bound to the reviewed Slime source."""
 
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core_ast import parse
 from core_interp import interpret
+from h04_bridge import h04_mapping, load_h04_table
 from h04_features import bindings, project, validate
 from lean_bridge import ensure_oleans
 
@@ -38,6 +40,23 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(interpret(parse(item.source))["value"], 0)
         with self.assertRaises(ValueError):
             project(row, self.source.replace(b"continue", b"break"))
+
+    def test_shortened_inventory_cannot_look_complete(self):
+        sample = Path(__file__).with_name("h04_table_sample.toml").read_text(encoding="utf-8")
+        one = sample.rsplit("[[rows]]", 1)[0].replace("ownership_move_copy", "lex_identifiers_keywords")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "conformance/cases/sample.slime"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(self.source)
+            table = root / "table.toml"
+            table.write_text(one, encoding="utf-8")
+            mapping = root / "map.json"
+            mapping.write_text(json.dumps({"schema": "core-slime-h04-map-v1", "mappings": {}}))
+            rows, info = load_h04_table(table)
+            result = h04_mapping(rows, info, mapping, [], root)
+            self.assertEqual(len(result["checked_feature_sources"]), 1)
+            self.assertFalse(result["complete"])
 
     def test_mutated_witness_must_trip_assertion(self):
         source = project("feature.lex_identifiers_keywords", self.source).source
