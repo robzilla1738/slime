@@ -3,6 +3,8 @@
 //! accessibility (`app.find("Save").click()`) and Orca navigate it directly.
 
 use std.ui.{
+    ConfirmChoice,
+    ConfirmState,
     ContextMenuState,
     KeyModifiers,
     MenuDef,
@@ -27,6 +29,18 @@ pub const ID_EDITOR_SCROLL: u32 = 21u32
 pub const ID_STATUS_LABEL: u32 = 30u32
 pub const ID_CONTEXT_MENU: u32 = 40u32
 pub const ID_DIALOG: u32 = 50u32
+pub const ID_CONFIRM_DIALOG: u32 = 60u32
+pub const ID_CONFIRM_SAVE_BTN: u32 = 61u32
+pub const ID_CONFIRM_DISCARD_BTN: u32 = 62u32
+pub const ID_CONFIRM_CANCEL_BTN: u32 = 63u32
+
+@copy
+pub enum PendingAction {
+    None,
+    New,
+    Open,
+    Close,
+}
 
 pub const MENU_FILE_NEW: u32 = 101u32
 pub const MENU_FILE_OPEN: u32 = 102u32
@@ -53,6 +67,14 @@ pub struct NotesApp {
     pub pending_save: bool,
     pub pending_open: bool,
     pub saved_text: String,
+    pub confirm: ConfirmState,
+    pub confirm_choice: ConfirmChoice,
+    pub pending_action: PendingAction,
+    pub after_save: PendingAction,
+    pub close_approved: bool,
+    pub has_pending_open: bool,
+    pub pending_open_name: String,
+    pub pending_open_text: String,
 }
 
 impl NotesApp {
@@ -71,7 +93,198 @@ impl NotesApp {
             pending_save: false,
             pending_open: false,
             saved_text: String.new(),
+            confirm: ConfirmState.closed(),
+            confirm_choice: ConfirmChoice.None,
+            pending_action: PendingAction.None,
+            after_save: PendingAction.None,
+            close_approved: false,
+            has_pending_open: false,
+            pending_open_name: String.new(),
+            pending_open_text: String.new(),
         }
+    }
+
+    pub fn clear_pending_open(mut self) {
+        self.has_pending_open = false
+        self.pending_open_name = String.new()
+        self.pending_open_text = String.new()
+    }
+
+    pub fn apply_pending_open(mut self) {
+        if !self.has_pending_open {
+            return
+        }
+        let name = self.pending_open_name.clone()
+        let text = self.pending_open_text.clone()
+        self.clear_pending_open()
+        self.load_file(name.as_str(), text.as_str())
+    }
+
+    pub fn offer_open(mut self, display_name: str, content: str) {
+        if self.dirty {
+            self.has_pending_open = true
+            self.pending_open_name = String.from(display_name)
+            self.pending_open_text = String.from(content)
+            self.pending_action = PendingAction.Open
+            self.confirm.ask(
+                "Unsaved changes",
+                "Save changes before opening this note?",
+                "Save",
+                "Discard",
+                "Cancel",
+            )
+            self.status = String.from("Unsaved changes")
+        } else {
+            self.load_file(display_name, content)
+        }
+    }
+
+    pub fn new_document(mut self) {
+        self.editor.set_text("")
+        self.filename = String.from("Untitled.txt")
+        self.saved_text = String.new()
+        self.dirty = false
+        self.pending_open = false
+        self.pending_save = false
+        self.confirm.close()
+        self.pending_action = PendingAction.None
+        self.after_save = PendingAction.None
+        self.clear_pending_open()
+        self.status = String.from("New note")
+    }
+
+    pub fn request_new(mut self) {
+        if self.confirm.open {
+            return
+        }
+        if self.dirty {
+            self.pending_action = PendingAction.New
+            self.confirm.ask(
+                "Unsaved changes",
+                "Save changes before starting a new note?",
+                "Save",
+                "Discard",
+                "Cancel",
+            )
+            self.status = String.from("Unsaved changes")
+        } else {
+            self.new_document()
+        }
+    }
+
+    pub fn request_open(mut self, mut frame: UiFrame) {
+        if self.confirm.open {
+            return
+        }
+        self.pending_action = PendingAction.None
+        self.pending_open = true
+        frame.request_open_file("Open note", "*.txt")
+    }
+
+    pub fn request_save(mut self, mut frame: UiFrame) {
+        if self.confirm.open {
+            return
+        }
+        self.pending_save = true
+        frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+    }
+
+    pub fn request_close(mut self) -> bool {
+        if self.close_approved {
+            return true
+        }
+        if self.confirm.open {
+            return false
+        }
+        if self.dirty {
+            self.pending_action = PendingAction.Close
+            self.confirm.ask(
+                "Unsaved changes",
+                "Save changes before closing Notes?",
+                "Save",
+                "Discard",
+                "Cancel",
+            )
+            self.status = String.from("Unsaved changes")
+            return false
+        }
+        true
+    }
+
+    pub fn choose_confirm(mut self, choice: ConfirmChoice) {
+        if self.confirm.open {
+            self.confirm_choice = choice
+        }
+    }
+
+    pub fn resolve_confirm(mut self, choice: ConfirmChoice, mut frame: UiFrame) {
+        match choice {
+            ConfirmChoice.Cancel => {
+                self.pending_action = PendingAction.None
+                self.confirm.close()
+                self.clear_pending_open()
+                self.status = String.from("Cancelled")
+            },
+            ConfirmChoice.Secondary => {
+                self.confirm.close()
+                let act = self.pending_action
+                self.pending_action = PendingAction.None
+                match act {
+                    PendingAction.New => self.new_document(),
+                    PendingAction.Open => {
+                        self.apply_pending_open()
+                        self.status = String.from("Opened")
+                    },
+                    PendingAction.Close => {
+                        self.close_approved = true
+                        self.status = String.from("Closed")
+                    },
+                    PendingAction.None => {},
+                }
+            },
+            ConfirmChoice.Primary => {
+                self.confirm.close()
+                let act = self.pending_action
+                self.pending_action = PendingAction.None
+                self.after_save = act
+                self.pending_save = true
+                frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+                self.status = String.from("Saving")
+            },
+            ConfirmChoice.None => {},
+        }
+    }
+
+    pub fn note_saved(mut self, display_name: str) {
+        let _ = self.complete_save(display_name)
+        let act = self.after_save
+        self.after_save = PendingAction.None
+        match act {
+            PendingAction.New => self.new_document(),
+            PendingAction.Open => {
+                self.apply_pending_open()
+            },
+            PendingAction.Close => {
+                self.close_approved = true
+                self.status = String.from("Saved")
+            },
+            PendingAction.None => {},
+        }
+    }
+
+    pub fn note_save_failed(mut self, message: str) {
+        self.pending_save = false
+        self.after_save = PendingAction.None
+        self.clear_pending_open()
+        self.status = String.from("Save failed")
+        self.dialog.show("Save failed", message)
+    }
+
+    pub fn cancel_save(mut self) {
+        self.pending_save = false
+        self.after_save = PendingAction.None
+        self.clear_pending_open()
+        self.status = String.from("Save cancelled")
     }
 
     pub fn current_theme(self) -> UiTheme {
@@ -116,16 +329,11 @@ impl NotesApp {
     pub fn apply_menu_action(mut self, action_id: u32, mut frame: UiFrame) {
         if action_id == MENU_FILE_NEW {
             frame.focused_id = ID_NOTE_EDITOR
-            self.editor.set_text("")
-            self.filename = String.from("Untitled.txt")
-            self.dirty = false
-            self.status = String.from("New note")
+            self.request_new()
         } else if action_id == MENU_FILE_OPEN {
-            self.pending_open = true
-            frame.request_open_file("Open note", "*.txt")
+            self.request_open(mut frame)
         } else if action_id == MENU_FILE_SAVE {
-            self.pending_save = true
-            frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+            self.request_save(mut frame)
         } else if action_id == MENU_EDIT_UNDO {
             if self.editor.undo() {
                 self.dirty = true
@@ -167,6 +375,8 @@ impl NotesApp {
         self.saved_text = String.from(content)
         self.dirty = false
         self.pending_open = false
+        self.confirm.close()
+        self.clear_pending_open()
         self.status = String.from("Opened")
     }
 
@@ -176,6 +386,7 @@ impl NotesApp {
         self.saved_text = out.clone()
         self.dirty = false
         self.pending_save = false
+        self.confirm.close()
         self.status = String.from("Saved")
         out
     }
@@ -185,6 +396,20 @@ impl NotesApp {
         frame.begin_frame()
         let bg = frame.theme.bg
         frame.clear(bg)
+
+        let modal = self.confirm.open
+        let saved_key = frame.key
+        let saved_mods = frame.mods
+        let saved_text_input = frame.text_input.clone()
+        let saved_pointer_pressed = frame.pointer_pressed
+        let saved_right_pressed = frame.right_pressed
+        if modal {
+            frame.key = UiKey.None
+            frame.mods = KeyModifiers.none()
+            frame.text_input = String.new()
+            frame.pointer_pressed = false
+            frame.right_pressed = false
+        }
 
         let menu_h = if frame.native_menu_bar { 0.0 } else { 26.0 }
         let menus = self.build_menus()
@@ -203,13 +428,11 @@ impl NotesApp {
         if !frame.key_consumed && frame.mods.command() {
             match frame.key {
                 UiKey.KeyO => {
-                    self.pending_open = true
-                    frame.request_open_file("Open note", "*.txt")
+                    self.request_open(mut frame)
                     frame.key_consumed = true
                 },
                 UiKey.KeyS => {
-                    self.pending_save = true
-                    frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+                    self.request_save(mut frame)
                     frame.key_consumed = true
                 },
                 _ => {},
@@ -219,12 +442,10 @@ impl NotesApp {
         let bar_y = menu_h + 8.0
         let bar_h = 30.0
         if frame.button(ID_OPEN_BTN, "Open", Rect { x: 12.0, y: bar_y, w: 80.0, h: bar_h }, "Open") {
-            self.pending_open = true
-            frame.request_open_file("Open note", "*.txt")
+            self.request_open(mut frame)
         }
         if frame.button(ID_SAVE_BTN, "Save", Rect { x: 100.0, y: bar_y, w: 80.0, h: bar_h }, "Save") {
-            self.pending_save = true
-            frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+            self.request_save(mut frame)
         }
         let mut dark = self.dark_mode
         if frame.checkbox(ID_THEME_CHK, "Dark mode", Rect { x: 196.0, y: bar_y + 2.0, w: 120.0, h: 26.0 }, mut dark) {
@@ -289,6 +510,29 @@ impl NotesApp {
         }
 
         let _ = frame.message_box(ID_DIALOG, Rect { x: 0.0, y: 0.0, w: width, h: height }, mut self.dialog, "OK")
+
+        if modal {
+            frame.key = saved_key
+            frame.mods = saved_mods
+            frame.text_input = saved_text_input
+            frame.pointer_pressed = saved_pointer_pressed
+            frame.right_pressed = saved_right_pressed
+        }
+        let dialog_choice = frame.confirm_dialog(
+            ID_CONFIRM_DIALOG,
+            Rect { x: 0.0, y: 0.0, w: width, h: height },
+            mut self.confirm,
+        )
+        let forced_choice = self.confirm_choice
+        self.confirm_choice = ConfirmChoice.None
+        let choice = match forced_choice {
+            ConfirmChoice.None => dialog_choice,
+            _ => forced_choice,
+        }
+        match choice {
+            ConfirmChoice.None => {},
+            _ => self.resolve_confirm(choice, mut frame),
+        }
         frame.finish_frame()
     }
 }
@@ -324,4 +568,122 @@ test "notes handles menus, context menu, theme toggle, arabic rtl, japanese ime,
     frame.native_menu_bar = true
     app.render(mut frame, 800.0, 600.0)
     assert frame.nodes.len() > 0usize
+}
+
+test "notes asks before discarding unsaved work and keeps dirty state until save succeeds" {
+    let mut app = NotesApp.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    app.load_file("diary.txt", "draft")
+    app.editor.insert_text("!")
+    app.dirty = true
+
+    app.request_new()
+    assert app.confirm.open
+    let wants_new = match app.pending_action { PendingAction.New => true, _ => false }
+    assert wants_new
+    frame.key = UiKey.Escape
+    app.render(mut frame, 800.0, 600.0)
+    frame.key = UiKey.None
+    assert !app.confirm.open
+    assert app.editor.text.as_str() == "draft!"
+    assert app.dirty
+
+    app.request_open(mut frame)
+    assert app.pending_open
+    assert !app.confirm.open
+    app.offer_open("other.txt", "picked")
+    assert app.confirm.open
+    app.choose_confirm(ConfirmChoice.Secondary)
+    app.render(mut frame, 800.0, 600.0)
+    assert !app.confirm.open
+    assert app.editor.text.as_str() == "picked"
+    assert app.filename.as_str() == "other.txt"
+    assert !app.dirty
+
+    app.load_file("diary.txt", "draft")
+    app.editor.insert_text("!")
+    app.dirty = true
+    app.request_new()
+    app.choose_confirm(ConfirmChoice.Primary)
+    app.render(mut frame, 800.0, 600.0)
+    assert !app.confirm.open
+    assert app.pending_save
+    let saves_before_new = match app.after_save { PendingAction.New => true, _ => false }
+    assert saves_before_new
+    assert app.dirty
+    app.note_saved("diary.txt")
+    assert !app.dirty
+    assert app.editor.text.as_str() == ""
+    assert app.filename.as_str() == "Untitled.txt"
+
+    app.load_file("diary.txt", "draft")
+    app.editor.insert_text("!")
+    app.dirty = true
+    app.offer_open("next.txt", "next body")
+    assert app.confirm.open
+    app.choose_confirm(ConfirmChoice.Primary)
+    app.render(mut frame, 800.0, 600.0)
+    assert !app.confirm.open
+    assert app.pending_save
+    let saves_before_open = match app.after_save { PendingAction.Open => true, _ => false }
+    assert saves_before_open
+    app.note_saved("diary.txt")
+    assert !app.dirty
+    assert app.filename.as_str() == "next.txt"
+    assert app.editor.text.as_str() == "next body"
+
+    app.load_file("diary.txt", "draft")
+    app.editor.insert_text("!")
+    app.dirty = true
+    app.note_save_failed("Could not finish saving file.")
+    assert app.dirty
+    assert app.filename.as_str() == "diary.txt"
+    assert app.editor.text.as_str() == "draft!"
+    assert app.dialog.open
+
+    app.dialog.close()
+    app.render(mut frame, 800.0, 600.0)
+    let mut found_status = false
+    let mut node_i = 0usize
+    while node_i < frame.nodes.len() {
+        if frame.nodes[node_i].id == ID_STATUS_LABEL {
+            found_status = frame.nodes[node_i].value.as_str().starts_with("diary.txt")
+        }
+        node_i = node_i + 1usize
+    }
+    assert found_status
+
+    app.request_close()
+    assert app.confirm.open
+    let wants_close = match app.pending_action { PendingAction.Close => true, _ => false }
+    assert wants_close
+    app.resolve_confirm(ConfirmChoice.Cancel, mut frame)
+    assert !app.close_approved
+    assert app.dirty
+}
+
+test "notes pastes 4095 4096 4097 byte text ending in a multibyte scalar" {
+    let mut app = NotesApp.new()
+    let mut k = 0usize
+    while k < 3usize {
+        let n = if k == 0usize { 4095usize } else if k == 1usize { 4096usize } else { 4097usize }
+        let mut src = "a".repeat(n - 3usize)
+        src.push_str("東")
+        app.editor.set_text("")
+        app.editor.paste(src.as_str())
+        assert app.editor.text.len() == n
+        assert app.editor.text.as_str() == src.as_str()
+        k = k + 1usize
+    }
+    k = 0usize
+    while k < 3usize {
+        let n = if k == 0usize { 4095usize } else if k == 1usize { 4096usize } else { 4097usize }
+        let mut src = "a".repeat(n - 4usize)
+        src.push_str("🚀")
+        app.editor.set_text("")
+        app.editor.paste(src.as_str())
+        assert app.editor.text.len() == n
+        assert app.editor.text.as_str() == src.as_str()
+        k = k + 1usize
+    }
 }

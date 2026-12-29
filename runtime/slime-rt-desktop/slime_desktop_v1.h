@@ -48,6 +48,8 @@ extern "C" {
 
 #define SLIME_DESKTOP_TEXT_MAX 128u
 #define SLIME_DESKTOP_RECORD_MAGIC 0x444D4C53u /* "SLMD" little-endian */
+/* Supported clipboard text size in UTF-8 bytes (excluding the NUL terminator). */
+#define SLIME_DESKTOP_CLIPBOARD_MAX (64u * 1024u * 1024u)
 
 typedef struct slime_desktop_v1 slime_desktop_v1_t;
 
@@ -255,7 +257,13 @@ slime_io_err_t slime_desktop_begin_frame(
     uint64_t *out_dt_ns);
 slime_io_err_t slime_desktop_end_frame(slime_desktop_v1_t *ctx, uint64_t win);
 
-/* --- Clipboard --- */
+/* --- Clipboard ---
+ * Source text must be complete, valid UTF-8 and at most SLIME_DESKTOP_CLIPBOARD_MAX
+ * bytes. On SLIME_IO_ERR_LIMIT_EXCEEDED for a short output buffer, *out_len is
+ * the required text byte length (excluding NUL); the destination is untouched
+ * until the call succeeds with at least *out_len + 1 bytes. Text above the
+ * supported limit or invalid UTF-8 returns SLIME_IO_ERR_LIMIT_EXCEEDED or
+ * SLIME_IO_ERR_INVALID_INPUT without a partial write. */
 slime_io_err_t slime_desktop_clipboard_get(
     slime_desktop_v1_t *ctx,
     uint64_t win,
@@ -301,6 +309,25 @@ slime_io_err_t slime_desktop_file_write(
     size_t len,
     size_t *out_written);
 slime_io_err_t slime_desktop_file_close(slime_desktop_v1_t *ctx, uint64_t file_handle);
+/* Full display basename of a granted file, valid until the handle closes. */
+slime_io_err_t slime_desktop_file_display_name(
+    const slime_desktop_v1_t *ctx,
+    uint64_t file_handle,
+    const char **out_name,
+    size_t *out_len);
+
+#if defined(SLIME_DESKTOP_TEST_HOOKS)
+/* Test-only direct path grant (production builds expose only picker grants). */
+slime_io_err_t slime_desktop_test_grant_path(
+    slime_desktop_v1_t *ctx,
+    uint64_t win,
+    int is_save,
+    const char *path,
+    uint64_t *out_file,
+    char *name_buf,
+    size_t name_cap,
+    size_t *out_name_len);
+#endif
 
 /* --- Stage B: GPU + software 2D drawing & shaped text (HiDPI-scaled) --- */
 slime_io_err_t slime_desktop_clear(slime_desktop_v1_t *ctx, uint64_t win, slime_rgba_t color);
