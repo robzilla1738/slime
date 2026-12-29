@@ -322,3 +322,56 @@ LSP cases. Strict lint flagged an unwrap in syntax. The streaming WebAssembly
 build failed its lock check and the native X11 ladder failed. These remain
 visible outside the 201 focused checks. This work changes compiler analysis
 only. No final release size or timing qualification is claimed.
+
+## Independent re-review by alder
+
+I did not write the repair. I reviewed `78c6ce89896e0b9876459578b29ca1fd8101edf0`
+in a separate checkout on macOS 27.3.1 arm64, Rust 1.100.1, clang/LLD
+23.1.8. The first review had found two legal disjoint collections rejected.
+All three original pairs pass after the fix. My new independent pair holds
+`g.a[i].words.first_mut()` across a clear of either `g.a` or `g.b`. The
+pre-repair compiler at `056f2164` refused both. The resubmission accepts
+only the sibling, retaining the storage obligation across a dynamic index.
+A second check builds a scalar-only function with one conditional raw
+allocation and asserts that the verifier emits one drop, only on the
+initialized edge. Both new checks passed against the release libraries.
+
+I reran the focused commands above with `--release`. The 176 checker and
+MIR cases passed, including the unchanged scaling test, as did 16 lowering
+cases including both supplied sorts, generated variants, the repository
+benchmark (1.57 s), and the four-backend ASan/UBSan controls.
+The additional independent cases can be replayed with these commands.
+
+```sh
+cargo test --locked --release -p slime-lower --test r04_disjoint_collections
+cargo test --locked --release -p slime-mir --test r04_edge_alloc
+```
+
+### Shared-host scaling observations
+
+Five more single-thread invocations of the unchanged release
+`ownership_check_scales_near_linearly` test passed 3/5. Both misses are
+retained below. To distinguish the patch from the base, I also compiled
+the same `93de8585:crates/slime-mir/tests/passes.rs` with `rustc -O --test
+--edition=2021` against the locked release `slime_mir` libraries from
+`056f2164` (MIR identical to `93de8585`) and `78c6ce89`. I ran 20 pairs
+with the same test filter and `--test-threads=1`, alternating candidate
+first and base first. The shared system's one-minute load average was 16.
+Every ratio above 5 is listed in run order for that group.
+
+| Group | Within 5× | Misses, 400 blocks → 1,600 blocks |
+|---|---|---|
+| Additional release runs | 3/5 | 289.542 µs → 1.4995 ms (5.18×), 307.167 µs → 1.578833 ms (5.14×) |
+| Paired base | 17/20 | 305.75 µs → 1.691292 ms (5.53×), 321.292 µs → 1.654958 ms (5.15×), 303.875 µs → 1.546458 ms (5.09×) |
+| Paired resubmission | 18/20 | 297.666 µs → 1.564625 ms (5.26×), 289.833 µs → 1.460542 ms (5.04×) |
+
+The variance occurs on both builds. These runs do not qualify performance.
+R18 retains the controlled comparison and the 5× threshold.
+
+| Re-review log | SHA-256 |
+|---|---|
+| Extra release repetitions | 72a438e223b6f4b1759099c2fdbd1ea05a9bea99096e69a02dd084f0b4f66d5e |
+| Twenty pairs | 6a54533b8d80a3318fcc89cd0f47e48a9cda7cb8fdd72c65694f8efec074fdab |
+| MIR and checker | 5b95ea95b8ba04a503739473588fb0b7168436423aea2406a7b0f37e210cd317 |
+| Lowering | 8a701dbc6928ba4f1efe3913b547ce5a0a6b14adb9ab55f9e452dfe50172b259 |
+| Collections parity | d73a8b472657971a4ed818db3f8088bf235830750b4f9b9908006b9dbb76d4e9 |

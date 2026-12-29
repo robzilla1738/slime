@@ -78,3 +78,20 @@ fn work(mut table: Table, pos: usize) {
         "first",
     );
 }
+
+#[test]
+fn moving_the_outer_collection_conflicts_across_an_index() {
+    check_pair(
+        r#"
+struct Cell { words: Vec<String> }
+struct Grid { a: Vec<Cell>, b: Vec<Cell> }
+fn use_first(mut g: Grid, i: usize) {
+    let chosen = g.a[i].words.first_mut()
+    g.FIELD.clear()
+    let _ = chosen
+}
+"#,
+        "b",
+        "a",
+    );
+}
