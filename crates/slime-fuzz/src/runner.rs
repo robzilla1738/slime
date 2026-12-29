@@ -783,7 +783,33 @@ pub struct CampaignSummary {
     pub elapsed_ms: f64,
 }
 
-/// Checks a batch of programs and aggregates observations per engine.
+fn save_reproducer(
+    config: &RunnerConfig,
+    program: &Program,
+    failure: &ProgramVerdict,
+) -> Result<String, String> {
+    let mut scratch = config.clone();
+    scratch.work_dir = fresh_dir(&config.work_dir, "reduction")?;
+    let result = crate::shrink::shrink_failure(&scratch, program, failure);
+    if !result.reproduced {
+        return Err("did not reproduce".to_owned());
+    }
+    let name = format!("program_{}_{}.shrunk", program.id, program.seed);
+    write_file(
+        &config.work_dir.join(format!("{name}.slime")),
+        &result.program.source,
+    )?;
+    write_file(
+        &config.work_dir.join(format!("{name}.expected")),
+        &format!("{:?}\n", result.program.oracle),
+    )?;
+    Ok(format!(
+        "{name}.slime ({} sections removed)",
+        result.removed
+    ))
+}
+
+/// Check each program, minimizing failures in isolated scratch space.
 pub fn run_campaign(config: &RunnerConfig, programs: &[Program]) -> CampaignSummary {
     let start = Instant::now();
     let mut summary = CampaignSummary::default();
@@ -793,7 +819,11 @@ pub fn run_campaign(config: &RunnerConfig, programs: &[Program]) -> CampaignSumm
         if verdict.is_pass() {
             summary.passed += 1;
         } else if let Verdict::Fail(detail) = &verdict.verdict {
-            summary.failures.push((program.id, detail.clone()));
+            let reduction = save_reproducer(config, program, &verdict)
+                .unwrap_or_else(|error| format!("could not minimize: {error}"));
+            summary
+                .failures
+                .push((program.id, format!("{detail}\n{reduction}")));
         }
         for observation in &verdict.observations {
             let entry = summary

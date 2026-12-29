@@ -1,7 +1,7 @@
 //! Automatic shrinking for failing generated programs.
 
 use crate::model::{Program, Section};
-use crate::runner::{check_program, ProgramVerdict, RunnerConfig, Verdict};
+use crate::runner::{check_program, ProgramVerdict, RunnerConfig};
 
 /// Result of shrinking a program.
 #[derive(Clone, Debug)]
@@ -85,40 +85,27 @@ pub fn shrink_failure(
     program: &Program,
     original: &ProgramVerdict,
 ) -> ShrinkResult {
-    let original_failure = match &original.verdict {
-        Verdict::Fail(detail) => detail.clone(),
-        Verdict::Pass => {
-            return ShrinkResult {
-                program: program.clone(),
-                removed: 0,
-                attempts: 0,
-                reproduced: false,
-            }
-        }
+    let failure = original.observations.iter().find(|o| !o.passed);
+    let Some(failure) = failure else {
+        return ShrinkResult {
+            program: program.clone(),
+            removed: 0,
+            attempts: 0,
+            reproduced: false,
+        };
     };
-    let _ = original_failure;
-    // Freeze the first failing engine so reduction cannot swap failure causes.
-    let failing_engine = original
-        .observations
-        .iter()
-        .find(|o| !o.passed)
-        .map(|o| o.engine);
     let mut reduced_config = config.clone();
-    if let Some(engine) = failing_engine {
-        reduced_config.engines = vec![engine];
-    }
+    reduced_config.engines = vec![failure.engine];
+    let class = failure.detail.split(':').next();
     shrink_sections(program, |candidate| {
-        let verdict = check_program(&reduced_config, candidate);
-        match &verdict.verdict {
-            Verdict::Pass => false,
-            Verdict::Fail(_) => match failing_engine {
-                None => true,
-                Some(engine) => verdict
-                    .observations
-                    .iter()
-                    .any(|o| o.engine == engine && !o.passed),
-            },
+        if candidate.mode != program.mode {
+            return false;
         }
+        let verdict = check_program(&reduced_config, candidate);
+        verdict
+            .observations
+            .iter()
+            .any(|o| !o.passed && o.engine == failure.engine && o.detail.split(':').next() == class)
     })
 }
 
