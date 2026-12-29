@@ -1,9 +1,9 @@
 # R15 evidence: Restore reproducible kits and locked builds
 
-See [private replay and kit verification](replay.md) for the latest
-return and [earlier measurements](resume.md) for the two hosts,
-symbol archives and remaining limitations. No publication
-or release.
+See [the R06 integration checks](combined.md) for the latest revision,
+[private replay](replay.md) for the original measurement failure and
+[earlier measurements](resume.md) for previous revisions. No release
+or publication occurred.
 
 ## Previous measurements
 
