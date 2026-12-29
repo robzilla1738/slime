@@ -304,7 +304,8 @@ fn check_drops(name: &str, source: &str, count: u64) {
             Ok(Value::U32(expected))
         );
         assert_eq!(
-            jit.call_by_name("exercise", args).unwrap(),
+            jit.call_by_name("exercise", args)
+                .expect("call drop fixture"),
             Value::U32(expected)
         );
         assert_eq!(
@@ -316,20 +317,21 @@ fn check_drops(name: &str, source: &str, count: u64) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/d01")
         .join(format!("drops-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("create drop probe output directory");
     for (target, width) in [
         (Target::Native, PointerWidth::W64),
         (Target::Wasm32, PointerWidth::W32),
     ] {
-        let mut m = compile_to_mir_for_target(name, source, BuildProfile::Release, width).unwrap();
-        verify_all(&mut m).unwrap();
+        let mut m = compile_to_mir_for_target(name, source, BuildProfile::Release, width)
+            .expect("lower drop fixture");
+        verify_all(&mut m).expect("verify drop fixture MIR");
         let options = CodegenOptions {
             target,
             opt_level: OptLevel::O3,
             wasm_exports: vec!["probe".into()],
             ..Default::default()
         };
-        let emitted = emit_module(&m, &options).unwrap();
+        let emitted = emit_module(&m, &options).expect("emit drop fixture IR");
         // Count non-null releases, retaining the actual allocator and every free.
         // The fixtures preallocate every buffer to exclude growth releases.
         let mut ir = emitted
@@ -365,12 +367,16 @@ define i32 @probe(i32 %early) {
         );
         let output = if target == Target::Native {
             let driver = "#include <stdio.h>\nextern int probe(int); int main(void){printf(\"%d \",probe(1));printf(\"%d\",probe(0));}";
-            let bin = compile_native(&ir, &dir.join("probe"), &options, Some(driver)).unwrap();
-            Command::new(bin.path).output().unwrap()
+            let bin = compile_native(&ir, &dir.join("probe"), &options, Some(driver))
+                .expect("compile native drop probe");
+            Command::new(bin.path)
+                .output()
+                .expect("run native drop probe")
         } else {
-            let bin = compile_wasm(&ir, &dir.join("probe.wasm"), &options).unwrap();
+            let bin = compile_wasm(&ir, &dir.join("probe.wasm"), &options)
+                .expect("compile Wasm drop probe");
             Command::new("node").arg("-e").arg("const {probe}=new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;console.log(probe(1),probe(0))")
-                .arg(bin.path).output().unwrap()
+                .arg(bin.path).output().expect("run Wasm drop probe")
         };
         assert!(
             output.status.success(),
@@ -442,7 +448,11 @@ pub fn run() -> u32 {
     let mut vm = Vm::new(&module);
     assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(42)));
     let mut jit = LiveSession::new(module, JitOptions::default()).expect("jit");
-    assert_eq!(jit.call_by_name("run", vec![]).unwrap(), Value::U32(42));
+    assert_eq!(
+        jit.call_by_name("run", vec![])
+            .expect("run JIT text-key fixture"),
+        Value::U32(42)
+    );
 }
 
 #[test]
@@ -513,7 +523,8 @@ pub fn run() -> u64 {
     );
     let mut jit = LiveSession::new(module, JitOptions::default()).expect("jit");
     assert_eq!(
-        jit.call_by_name("run", vec![]).unwrap(),
+        jit.call_by_name("run", vec![])
+            .expect("run JIT transaction fixture"),
         Value::U64(fingerprint)
     );
 }
@@ -660,8 +671,13 @@ pub fn run() {
         let id = helper.def_id;
         // The package linker mangles symbols before constructing HIR.
         let package_symbol = format!("__pkg_std.{module}__{function}");
-        hir.fns.get_mut(&id).unwrap().name = package_symbol;
-        assert_eq!(hir.embedded_fn(module, function).unwrap().def_id, id);
+        hir.fns.get_mut(&id).expect("find original helper").name = package_symbol;
+        assert_eq!(
+            hir.embedded_fn(module, function)
+                .expect("resolve linked standard helper")
+                .def_id,
+            id
+        );
         hir.fns.remove(&id);
         assert!(hir.embedded_fn(module, function).is_none());
     }
