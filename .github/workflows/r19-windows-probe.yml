@@ -1,0 +1,59 @@
+name: R19 Windows targeted probe
+on:
+  push:
+    branches: ['v0.1.0/r19-windows-probe']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install LLVM
+        run: |
+          choco install -y llvm
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+      - name: Tool availability
+        run: |
+          Get-Command clang,llvm-ar,llvm-lib,cc,cl -ErrorAction SilentlyContinue | Select-Object Name,Source | Format-Table -AutoSize
+      - name: Channel wait test
+        timeout-minutes: 12
+        run: cargo test --locked -p slime-cli --test contracts_v007_sync chan_v007_wait_progress_and_non_scalar_payloads -- --nocapture --test-threads=1
+      - name: CLI parity tests
+        if: always()
+        run: |
+          cargo test --locked -p slime-cli --test cli_e2e run_json_separates_stdout_and_result_across_all_backends -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $global:FAILED = $true }
+          cargo test --locked -p slime-cli --test cli_e2e native_run_keeps_the_selected_private_entry_alongside_tests -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $global:FAILED = $true }
+          cargo test --locked -p slime-cli --test cli_e2e binary_budgets_apply_to_build_size_diff_and_ledger -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $global:FAILED = $true }
+          cargo test --locked -p slime-cli --test cli_e2e cost_queries_agree_with_the_open_editor_buffer -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $global:FAILED = $true }
+      - name: Audio and large project tests
+        if: always()
+        run: |
+          cargo test --locked -p slime-cli --test audio_cartridges_e2e dsp_cartridge_builds_and_verifies_web_worklet_and_clap -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $global:FAILED = $true }
+          cargo test --locked -p slime-cli --test large_projects binary_stdio_preserves_all_bytes_across_short_reads_and_eof -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $global:FAILED = $true }
+      - name: Native handles tests
+        if: always()
+        run: cargo test --locked -p slime-cli --test native_handles -- --nocapture
+      - name: Strict clippy
+        if: always()
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
