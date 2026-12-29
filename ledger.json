@@ -281,7 +281,7 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
    "since": "2026-12-29T13:18:17Z",
-   "until": "2026-12-30T01:18:17Z",
+   "until": "2026-12-30T01:19:09Z",
    "writes": [
     ".github/workflows/r18-performance.yml",
     "Cargo.lock",
@@ -298,6 +298,7 @@
     "crates/slime-lower/src/iter.rs",
     "crates/slime-lower/src/patterns.rs",
     "crates/slime-syntax/src/fmt_spec.rs",
+    "tools/ci.sh",
     "tools/ci_everyday.py",
     "tools/ci_perf_guard.py",
     "tools/tests/test_r18.py"
