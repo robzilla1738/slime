@@ -234,7 +234,8 @@
       "fixtures": [
         "effects",
         "mixed",
-        "uses_declared_clock"
+        "uses_declared_clock",
+        "uses_probe_provider"
       ],
       "generator_tags": [
         "effects",
@@ -487,7 +488,8 @@
         "R8"
       ],
       "fixtures": [
-        "reject/missing_effect"
+        "reject/missing_effect",
+        "reject/uses_transitive_declared"
       ],
       "generator_tags": [
         "reject",
@@ -598,7 +600,9 @@
         "R8"
       ],
       "fixtures": [
-        "reject/uses_underdeclared"
+        "reject/uses_underdeclared",
+        "reject/uses_empty_declared",
+        "reject/uses_empty_probe"
       ],
       "generator_tags": [
         "reject",

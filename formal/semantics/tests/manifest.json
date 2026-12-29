@@ -1,5 +1,10 @@
 {
   "hand": {
+    "uses_probe_provider": {
+      "status": "ok",
+      "value": 10,
+      "tags": ["effects", "clock"]
+    },
     "arith": {
       "status": "ok",
       "value": 30,
@@ -221,6 +226,21 @@
     }
   },
   "reject": {
+    "uses_transitive_declared": {
+      "core_codes": ["C0301"],
+      "slime_codes": ["E0315"],
+      "tags": ["effects"]
+    },
+    "uses_empty_declared": {
+      "core_codes": ["C0302"],
+      "slime_codes": ["E0315"],
+      "tags": ["effects"]
+    },
+    "uses_empty_probe": {
+      "core_codes": ["C0302"],
+      "slime_codes": ["E0315"],
+      "tags": ["effects"]
+    },
     "move_use": {
       "core_codes": [
         "C0201"
