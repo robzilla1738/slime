@@ -474,6 +474,27 @@ pub fn main() {
 }
 
 #[test]
+fn r11_owned_strings_use_shortest_unless_precision_is_explicit() {
+    let src = r#"
+@export
+pub fn main() {
+    let wide = 1.5f64
+    let narrow = 2.5f32
+    println(wide.to_string().as_str())
+    println(narrow.to_string().as_str())
+    println("{wide:.2}")
+    println("{narrow:.2}")
+}
+"#;
+    // 3/2 and 5/2 are exact in both bases. Each needs just one fractional digit.
+    let expected = "1.5\n2.5\n1.50\n2.50\n";
+    let native = compile_checked("r11_owned64", src, PointerWidth::W64);
+    assert_eq!(run_main_stdout(&native, PointerWidth::W64), expected);
+    let wasm = compile_checked("r11_owned32", src, PointerWidth::W32);
+    assert_eq!(run_wasm_stdout(&wasm), expected);
+}
+
+#[test]
 fn r11_fmt_into_writes_the_callers_array() {
     let src = r#"
 @no_alloc
