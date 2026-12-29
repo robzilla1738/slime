@@ -107,6 +107,17 @@ pub struct BinTarget {
     pub path: PathBuf,
 }
 
+/// Role of a package entry or target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// Native executable or app entry: needs `main` or app exports.
+    Executable,
+    /// Reusable library entry: no `main` required.
+    Library,
+    /// Test target entry: no `main` required.
+    Test,
+}
+
 /// `[[test]]` target entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TestTarget {
@@ -454,7 +465,38 @@ impl Manifest {
                 return Some(p);
             }
         }
+        if let Some(test) = self.tests.first() {
+            let p = pkg_root.join(&test.path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
         None
+    }
+
+    /// Classifies a resolved entry path as an executable, library, or test contract.
+    pub fn entry_kind(&self, entry: &Path) -> EntryKind {
+        if self.bins.iter().any(|b| entry.ends_with(&b.path)) {
+            return EntryKind::Executable;
+        }
+        if self.lib.as_ref().is_some_and(|lib| entry.ends_with(&lib.path)) {
+            return EntryKind::Library;
+        }
+        if self.bins.is_empty()
+            && self.lib.is_none()
+            && self.tests.iter().any(|t| entry.ends_with(&t.path))
+        {
+            return EntryKind::Test;
+        }
+        match entry.file_name().and_then(|name| name.to_str()) {
+            Some("lib.slime") if self.bins.is_empty() => EntryKind::Library,
+            Some("main.slime") => EntryKind::Executable,
+            _ if self.bins.is_empty() && self.lib.is_some() => EntryKind::Library,
+            _ if self.bins.is_empty() && self.lib.is_none() && !self.tests.is_empty() => {
+                EntryKind::Test
+            }
+            _ => EntryKind::Executable,
+        }
     }
 }
 
