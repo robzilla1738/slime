@@ -81,6 +81,36 @@ pub struct FaultSummary {
 }
 
 impl FaultSummary {
+    /// Keep misses visible per compiler pass, even when the aggregate passes.
+    pub fn qualify(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for pass in [
+            "syntax",
+            "hir",
+            "checker",
+            "diagnostics",
+            "lower",
+            "mir",
+            "vm",
+            "llvm",
+            "cranelift",
+            "gpu",
+        ] {
+            let rows = self.rows.iter().filter(|r| r.fault.pass == pass);
+            let total = rows.clone().count();
+            let caught = rows.filter(|r| r.caught).count();
+            println!("{pass}: {caught}/{total}");
+            if total < 200 || 100 * caught < 95 * total {
+                errors.push(format!("{pass} {caught}/{total}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("insufficient coverage for {}", errors.join(", ")))
+        }
+    }
+
     /// Percentage of planted faults caught.
     pub fn percent(&self) -> f64 {
         if self.total == 0 {
@@ -374,14 +404,20 @@ impl Matrix {
                 Err(err) => err,
             }
         } else {
-            let program=match probe {
-                "operators"=>&self.operators,
-                "builtin"=>&self.types,
-                "literal"=>&self.literals,
-                code if code.starts_with('E')=>corpus.iter().find(|p| matches!(&p.oracle,
-                    Oracle::Reject{diagnostics,..} if diagnostics.iter().any(|d| d.code==code)
-                )).ok_or_else(|| format!("missing refusal probe for {code}"))?,
-                other=>return Err(format!("unknown probe {other}")),
+            let program = match probe {
+                "operators" => &self.operators,
+                "builtin" => &self.types,
+                "literal" => &self.literals,
+                code if code.starts_with('E') => corpus
+                    .iter()
+                    .find(|p| match &p.oracle {
+                        Oracle::Reject { diagnostics, .. } => {
+                            diagnostics.iter().any(|d| d.code == code)
+                        }
+                        _ => false,
+                    })
+                    .ok_or_else(|| format!("missing refusal probe for {code}"))?,
+                other => return Err(format!("unknown probe {other}")),
             };
             verdict_detail(&check_program(&config, program))
         };
@@ -435,9 +471,8 @@ pub fn run_fault_campaign(cfg: &FaultCampaignConfig) -> Result<FaultSummary, Str
             "fresh directory failed:",
             "read shader:",
             "mkdir ",
-            "write ",
         ] {
-            if row.detail.contains(error) {
+            if row.detail.starts_with(error) || row.detail.contains(&format!(": {error}")) {
                 return Err(format!(
                     "infrastructure error for {}: {}",
                     fault.id, row.detail

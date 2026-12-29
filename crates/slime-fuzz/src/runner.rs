@@ -62,6 +62,9 @@ impl Engine {
                 out.push(engine);
             }
         }
+        if out.is_empty() {
+            return Err("expected at least one engine".into());
+        }
         Ok(out)
     }
 }
@@ -405,6 +408,9 @@ fn check_positive(
             detail: result.err().unwrap_or_default(),
         });
     }
+    if observations.is_empty() {
+        return fail_verdict(program, "engines", "no applicable engine");
+    }
     let failures: Vec<String> = observations
         .iter()
         .filter(|o| !o.passed)
@@ -740,6 +746,9 @@ fn check_trap(
             ms,
             detail: result.err().unwrap_or_default(),
         });
+    }
+    if observations.is_empty() {
+        return fail_verdict(program, "engines", "no applicable engine");
     }
     let failures: Vec<String> = observations
         .iter()

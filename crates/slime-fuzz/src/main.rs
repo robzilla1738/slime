@@ -17,7 +17,7 @@ use slime_fuzz::shrink::shrink_failure;
 fn usage() -> &'static str {
     "usage: slime-fuzz <generate|check|features|extras|shrink|faults> [options]\n\
      \n\
-     generate --seed N [--count K] [--mode positive|reject|trap] --out DIR\n\
+     generate --seed N [--count K] [--mode positive|ownership|reject|trap] --out DIR\n\
      check --slime PATH --dir DIR [--engines vm,jit,native,wasm,gpu-oracle] [--count K]\n\
      features [--count K] [--seed N] [--table conformance/table.toml]\n\
      extras --slime PATH --dir DIR [--only KEY] [--timeout S]\n\
@@ -57,26 +57,41 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn sample_count(args: &[String]) -> Result<usize, String> {
+    let count = parse_flag(args, "--count")
+        .unwrap_or_else(|| "1".into())
+        .parse::<usize>()
+        .map_err(|_| "invalid --count")?;
+    if count == 0 {
+        return Err("expected at least one sample".into());
+    }
+    Ok(count)
+}
+
+fn sample(mode: &str, seed: u64, i: usize) -> Result<slime_fuzz::model::Program, String> {
+    let id = seed.wrapping_add(i as u64);
+    let sample_seed = seed.wrapping_add(i as u64 * 7919);
+    match mode {
+        "positive" => generate_positive(sample_seed, id),
+        "ownership" => slime_fuzz::generate::generate_ownership_refusal(sample_seed, id, i),
+        "reject" => generate_reject(sample_seed, id, i),
+        "trap" => generate_trap(sample_seed, id),
+        other => Err(format!("unknown mode `{other}`")),
+    }
+}
+
 fn cmd_generate(args: &[String]) -> Result<(), String> {
     let seed: u64 = parse_flag(args, "--seed")
         .ok_or("missing --seed")?
         .parse()
         .map_err(|_| "invalid --seed")?;
-    let count: usize = parse_flag(args, "--count")
-        .unwrap_or_else(|| "1".into())
-        .parse()
-        .map_err(|_| "invalid --count")?;
+    let count = sample_count(args)?;
     let mode = parse_flag(args, "--mode").unwrap_or_else(|| "positive".into());
     let out = PathBuf::from(parse_flag(args, "--out").ok_or("missing --out")?);
     fs::create_dir_all(&out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
     for i in 0..count {
-        let id = seed.wrapping_add(i as u64);
-        let program = match mode.as_str() {
-            "positive" => generate_positive(seed.wrapping_add(i as u64 * 7919), id)?,
-            "reject" => generate_reject(seed.wrapping_add(i as u64 * 7919), id, i)?,
-            "trap" => generate_trap(seed.wrapping_add(i as u64 * 7919), id)?,
-            other => return Err(format!("unknown mode `{other}`")),
-        };
+        let program = sample(&mode, seed, i)?;
+        let id = program.id;
         let path = out.join(format!("{mode}_{id}.slime"));
         fs::write(&path, &program.source).map_err(|e| format!("write {}: {e}", path.display()))?;
         match &program.oracle {
@@ -118,10 +133,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "1".into())
         .parse()
         .map_err(|_| "invalid --seed")?;
-    let count: usize = parse_flag(args, "--count")
-        .unwrap_or_else(|| "1".into())
-        .parse()
-        .map_err(|_| "invalid --count")?;
+    let count = sample_count(args)?;
     let mode = parse_flag(args, "--mode").unwrap_or_else(|| "positive".into());
     let engines = match parse_flag(args, "--engines") {
         Some(list) => Engine::parse_list(&list)?,
@@ -146,13 +158,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     };
     let mut programs = Vec::new();
     for i in 0..count {
-        let id = seed.wrapping_add(i as u64);
-        let program = match mode.as_str() {
-            "positive" => generate_positive(seed.wrapping_add(i as u64 * 7919), id)?,
-            "reject" => generate_reject(seed.wrapping_add(i as u64 * 7919), id, i)?,
-            "trap" => generate_trap(seed.wrapping_add(i as u64 * 7919), id)?,
-            other => return Err(format!("unknown mode `{other}`")),
-        };
+        let program = sample(&mode, seed, i)?;
         programs.push(program);
     }
     let summary = run_campaign(&config, &programs);
@@ -181,10 +187,7 @@ fn cmd_features(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "1".into())
         .parse()
         .map_err(|_| "invalid --seed")?;
-    let count: usize = parse_flag(args, "--count")
-        .unwrap_or_else(|| "1".into())
-        .parse()
-        .map_err(|_| "invalid --count")?;
+    let count = sample_count(args)?;
     let extras = extra_programs();
     let mut positive_sources: Vec<String> = Vec::new();
     let mut reject_results: Vec<(String, Vec<slime_fuzz::model::ExpectedDiagnostic>)> = Vec::new();
@@ -294,6 +297,9 @@ fn cmd_extras(args: &[String]) -> Result<(), String> {
             failures.push(format!("{}: {detail}", extra.key));
         }
     }
+    if checked == 0 {
+        return Err("no matching extra program".into());
+    }
     println!(
         "extras total={checked} passed={passed} failed={}",
         failures.len()
@@ -351,6 +357,9 @@ fn cmd_shrink(args: &[String]) -> Result<(), String> {
         result.attempts,
         result.program.source.len()
     );
+    if !result.reproduced {
+        return Err("failure did not reproduce".into());
+    }
     fs::write(file.with_extension("shrunk.slime"), &result.program.source)
         .map_err(|e| format!("write shrunk: {e}"))?;
     Ok(())
@@ -401,5 +410,12 @@ fn cmd_faults(args: &[String]) -> Result<(), String> {
     if let Some(tsv) = parse_flag(args, "--tsv") {
         fs::write(&tsv, render_tsv(&summary)).map_err(|e| format!("write tsv {tsv}: {e}"))?;
     }
-    Ok(())
+    if config.only.is_some() {
+        return if summary.caught == 1 {
+            Ok(())
+        } else {
+            Err("selected fault was missed".into())
+        };
+    }
+    summary.qualify()
 }

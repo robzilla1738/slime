@@ -2581,7 +2581,17 @@ pub fn reject_template_count() -> usize {
     REJECT_TEMPLATES.len()
 }
 
-/// Builds a program with one planted ownership error and its expected diagnostic.
+/// Choose exactly one ownership error. The broader refusal corpus also
+/// contains GPU, type, allocation and capability controls.
+pub fn generate_ownership_refusal(seed:u64,id:u64,kind:usize)->Result<Program,String> {
+    let indices:Vec<_>=REJECT_TEMPLATES.iter().enumerate().filter_map(|(index,template)| {
+        template.diagnostics.iter().all(|(code,_)| code.starts_with("E04") || *code=="E_LINEAR_UNCONSUMED").then_some(index)
+    }).collect();
+    if indices.is_empty(){return Err("missing ownership templates".into())}
+    generate_reject(seed,id,indices[kind%indices.len()])
+}
+
+/// Builds a program with one planted error and its expected diagnostic.
 pub fn generate_reject(seed: u64, id: u64, kind: usize) -> Result<Program, String> {
     let template = &REJECT_TEMPLATES[kind % REJECT_TEMPLATES.len()];
     let mut expected = Vec::new();
