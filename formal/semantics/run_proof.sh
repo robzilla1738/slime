@@ -9,7 +9,7 @@
 #   H03_BACKEND_CASES (default 1000)     generated programs in backend batches
 #   H03_BATCH_SIZE (default 1000)        programs per backend module
 #   H03_TRAP_PER_KIND (default 2)        trap programs per trap kind per backend
-#   H03_REJECT_SAMPLES (default 190)     generated rejected programs via Slime check
+#   H03_REJECT_SAMPLES (default 10000)   generated rejected programs via Slime check
 #   H03_LEAN_GENERATED (default 1000)    generated programs run in Lean evaluator
 #   H03_REJECT_CORE (default 10000)      generated reject programs via Core checker
 #   H03_UNIQUE_COUNT (default 1100000)   rendered-AST uniqueness audit
@@ -33,7 +33,7 @@ WORKERS="${H03_WORKERS:-4}"
 BACKEND_CASES="${H03_BACKEND_CASES:-1000}"
 BATCH_SIZE="${H03_BATCH_SIZE:-1000}"
 TRAP_PER_KIND="${H03_TRAP_PER_KIND:-2}"
-REJECT_SAMPLES="${H03_REJECT_SAMPLES:-190}"
+REJECT_SAMPLES="${H03_REJECT_SAMPLES:-10000}"
 LEAN_GENERATED="${H03_LEAN_GENERATED:-1000}"
 REJECT_CORE="${H03_REJECT_CORE:-10000}"
 UNIQUE_COUNT="${H03_UNIQUE_COUNT:-1100000}"
