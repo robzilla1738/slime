@@ -603,3 +603,32 @@ fn a_removed_string_qualifier_is_not_a_valid_set_key() {
         assert_eq!(warm.verified_mir(id).is_some(), text == valid);
     }
 }
+
+#[test]
+fn moving_a_callback_out_of_an_error_and_back_preserves_navigation() {
+    let header = "@copy pub struct Row { pub n: u32 }\n";
+    let callback = BLOCKS[4];
+    let mut db = SlimeDb::new();
+    let prefix = "// 🍃\r\nfn before(row: u32) -> u32 { let rows = row\n rows }\r\n";
+    let broken = callback.replace("row.n", "row.m");
+    for (before, body, after, valid) in [
+        (prefix, callback, "", true),
+        ("", broken.as_str(), prefix, false),
+        ("", callback, prefix, true),
+        (prefix, broken.as_str(), "", false),
+        (prefix, callback, "", true),
+    ] {
+        let text = format!("{header}{before}{body}{after}");
+        let id = db.set_file(PATH, &text).file;
+        let mut fresh = SlimeDb::new();
+        let fresh_id = fresh.set_file(PATH, &text).file;
+        assert_eq!(fresh.diagnostics(fresh_id).is_empty(), valid);
+        assert_eq!(db.diagnostics(id), fresh.diagnostics(fresh_id));
+        compare_queries(&db, &fresh, id, &text);
+        compare_index(&db, &fresh, id, &text);
+        if valid {
+            assert_eq!(compare_result(&db, id), Some(1));
+            assert_eq!(compare_result(&fresh, fresh_id), Some(1));
+        }
+    }
+}
