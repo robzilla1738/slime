@@ -121,6 +121,18 @@
   }
  },
  "active": {
+  "R06": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
+   "since": "2026-12-29T12:13:52Z",
+   "until": "2026-12-30T00:13:52Z",
+   "writes": [
+    "crates/slime-cli/tests/r06_http_imports.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-mir/src/no_alloc.rs",
+    "crates/slime-pkg/src/linked_source.rs"
+   ]
+  },
   "R08": {
    "agent": "alder",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
