@@ -2162,6 +2162,45 @@ fn good() {
     s.clear()
 }"#,
         ),
+        (
+            "labeled_method_named_binding_last_use",
+            r#"
+struct K { tag: i32 }
+impl K {
+    fn pick(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let k = K { tag: 0 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    let row = k.pick(outer: mut outer, tag: 1)
+    row[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_method_default_before_borrow_last_use",
+            r#"
+struct K { tag: i32 }
+impl K {
+    fn pick_default(self, tag: i32 = 7, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let k = K { tag: 0 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    k.pick_default(outer: mut outer)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
     ];
     for (label, body) in cases {
         let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
@@ -2946,6 +2985,45 @@ fn bad() {
     pick_map(span: 2, tag: 1, outer: mut outer)[0usize] = s.as_str()
     s.clear()
     println(outer[1][0])
+}"#,
+        ),
+        (
+            "labeled_method_named_binding",
+            r#"
+struct K { tag: i32 }
+impl K {
+    fn pick(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let k = K { tag: 0 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    let row = k.pick(outer: mut outer, tag: 1)
+    row[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_method_default_before_borrow",
+            r#"
+struct K { tag: i32 }
+impl K {
+    fn pick_default(self, tag: i32 = 7, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let k = K { tag: 0 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    k.pick_default(outer: mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
 }"#,
         ),
     ];
