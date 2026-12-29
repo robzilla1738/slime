@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T025",
+  "slug": "cli_args_summary",
+  "title": "CLI argument classifier",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one command-line token per line from standard input (no shell quoting). Classify tokens left to right: a line equal to `--` sets the terminator flag and makes every following line positional; a `--key=value` token with non-empty key is a key/value option (later values overwrite earlier ones); any other token starting with `--` is a flag (duplicates count once); a token starting with a single `-` and longer than one byte is a short option (each occurrence increments the short count); every other token is positional. Print a summary line `kvs=<n> flags=<n> short=<n> pos=<n> term=<yes|no>`, then sorted `kv key=value` lines, then sorted `flag name` lines, then `pos value` lines in input order.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "--host=localhost\n--port=8080\n--verbose\n-v\ninput.txt\n",
+      "expected_stdout": "kvs=2 flags=1 short=1 pos=1 term=no\nkv host=localhost\nkv port=8080\nflag verbose\npos input.txt\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "--x=1\n--\n--not-a-flag\n",
+      "expected_stdout": "kvs=1 flags=0 short=0 pos=1 term=yes\nkv x=1\npos --not-a-flag\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T025.json"
+}

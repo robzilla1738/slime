@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T198",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "-1 -2 -3\n",
+      "expected_stdout": "argmax=0 max=-1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "0 0 1 0\n",
+      "expected_stdout": "argmax=2 max=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "x y\n",
+      "expected_stdout": "ERR\n"
+    }
+  ]
+}

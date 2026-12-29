@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T109",
+  "slug": "ssd1306_display_buffer",
+  "title": "SSD1306 8x8 display buffer",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate an 8x8 monochrome display framebuffer initialized all off. Read commands: `SET <x> <y> <0|1>` sets pixel (0<=x<8, 0<=y<8) and prints `ok`, or `err` if invalid/out of range; `CLEAR` turns all pixels off and prints `ok`; other lines print `err`. Finally print `display=` on its own line, then 8 rows of 8 characters using `#` for on and `.` for off from y=0 to y=7.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "SET 0 0 1\nSET 7 7 1\n",
+      "expected_stdout": "ok\nok\ndisplay=\n#.......\n........\n........\n........\n........\n........\n........\n.......#\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "SET 8 0 1\nCLEAR\n",
+      "expected_stdout": "err\nok\ndisplay=\n........\n........\n........\n........\n........\n........\n........\n........\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T109.json"
+}

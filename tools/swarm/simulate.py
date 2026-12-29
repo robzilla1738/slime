@@ -601,9 +601,21 @@ def _update_tree(work: Path, tree_sha: str | None, parts: list[str], blob_sha: s
     return _write_git_object(work, "tree", body)
 
 
+def sim_evidence(order: str) -> str:
+    """Evidence in the shape swarm.py submit asks for: commands in a block, before and after."""
+    return (
+        f"# {order}\n\nSimulated evidence for {order}. No real work stands behind this page.\n\n"
+        "Commit: written by the simulation. Machine: the one that runs it. Tools: Git and Python.\n\n"
+        "```sh\npython3 tools/sim_gate.py\n```\n\n"
+        "- Before: the order had no evidence page, and the gate had nothing to read for it.\n"
+        "- After: the gate reads this page and passes, unless the simulation plants a defect in it.\n"
+        "- Cost: one commit with one file. Still not true: nothing here shows a working feature.\n"
+    )
+
+
 def create_sim_commit(work: Path, tmp: Path, order: str, parent: str, defect: bool) -> str:
     path = EVIDENCE_TEMPLATE.format(order=order)
-    content = f"# {order}\n\nSimulated evidence for {order}.\n"
+    content = sim_evidence(order)
     if defect:
         content += "\nSIM-DEFECT\n"
     kind, parent_body = _read_git_object(work, parent)

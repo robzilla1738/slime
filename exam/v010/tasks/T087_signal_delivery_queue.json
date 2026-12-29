@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T087",
+  "slug": "signal_delivery_queue",
+  "title": "Blocked signal delivery",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate POSIX-style signal blocking from standard input commands: `RAISE <sig>` adds one pending occurrence of signal number sig; `BLOCK <sig>` adds it to the blocked set; `UNBLOCK <sig>` removes it from the blocked set and, if at least one occurrence of that signal is pending, immediately delivers one occurrence and prints `deliver <sig>`. Other lines are ignored. At the end print `pending=<total pending occurrences across all signals>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "BLOCK 2\nRAISE 2\nRAISE 2\nUNBLOCK 2\n",
+      "expected_stdout": "deliver 2\npending=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "RAISE 9\nUNBLOCK 9\n",
+      "expected_stdout": "deliver 9\npending=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T087.json"
+}

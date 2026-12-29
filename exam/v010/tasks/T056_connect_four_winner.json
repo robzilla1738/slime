@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T056",
+  "slug": "connect_four_winner",
+  "title": "Connect Four winner detector",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read exactly six lines of seven characters from standard input using `R` (red), `Y` (yellow), and `.` (empty). Print `R` or `Y` if that color has any horizontal, vertical, or diagonal line of four, else `draw` if the board is full, else `none`. If the dimensions or characters are invalid print `invalid`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": ".......\n.......\n.......\n.......\n.......\nRRRR...\n",
+      "expected_stdout": "R\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": ".......\n.......\n.......\n.......\n.......\n.......\n",
+      "expected_stdout": "none\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T056.json"
+}

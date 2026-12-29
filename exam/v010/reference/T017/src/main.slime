@@ -1,0 +1,72 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut rows: Vec<Vec<String>> = Vec.new()
+    let mut ncols = 0usize
+    for raw in input.lines() {
+        if raw.len() == 0usize { continue }
+        let parts = raw.split(",")
+        let mut row: Vec<String> = Vec.new()
+        for p in parts { row.push(String.from(p)) }
+        if row.len() > ncols { ncols = row.len() }
+        rows.push(row)
+    }
+    if rows.len() == 0usize { return }
+    let mut idx = 0usize
+    while idx < rows.len() {
+        while rows[idx].len() < ncols { rows[idx].push(String.new()) }
+        idx += 1usize
+    }
+    let mut widths: Vec<usize> = Vec.new()
+    let mut c = 0usize
+    while c < ncols {
+        let mut w = 0usize
+        let mut r = 0usize
+        while r < rows.len() {
+            if rows[r][c].len() > w { w = rows[r][c].len() }
+            r += 1usize
+        }
+        widths.push(w)
+        c += 1usize
+    }
+    let mut r = 0usize
+    while r < rows.len() {
+        let mut line = String.new()
+        line.push_str("| ")
+        c = 0usize
+        while c < ncols {
+            if c > 0usize { line.push_str(" | ") }
+            line.push_str(rows[r][c].as_str())
+            let pad = widths[c] - rows[r][c].len()
+            let mut k = 0usize
+            while k < pad { line.push_str(" "); k += 1usize }
+            c += 1usize
+        }
+        line.push_str(" |")
+        println(line)
+        if r == 0usize {
+            let mut sep = String.new()
+            sep.push_str("| ")
+            c = 0usize
+            while c < ncols {
+                if c > 0usize { sep.push_str(" | ") }
+                let mut k = 0usize
+                while k < widths[c] { sep.push_str("-"); k += 1usize }
+                c += 1usize
+            }
+            sep.push_str(" |")
+            println(sep)
+        }
+        r += 1usize
+    }
+}

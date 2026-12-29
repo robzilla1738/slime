@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T146",
+  "slug": "workout_log_app",
+  "title": "Workout volume log",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read workout lines from standard input: `EXERCISE <name> <sets> <reps> <weight>` with integer sets, reps and weight; ignore malformed lines. Accumulate volume `sets*reps*weight` per exercise. Print `<name>=<volume>` for each exercise sorted by name, then `total=<sum of volumes>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "EXERCISE squat 3 5 100\nEXERCISE bench 3 8 60\nEXERCISE squat 2 5 100\n",
+      "expected_stdout": "bench=1440\nsquat=2500\ntotal=3940\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "bad line\n",
+      "expected_stdout": "total=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T146.json"
+}

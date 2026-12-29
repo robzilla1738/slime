@@ -1,0 +1,77 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut names: Vec<String> = Vec.new()
+    let mut days: Vec<Vec<i64>> = Vec.new()
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        let op = p[0usize].as_str()
+        if op == "HABIT" && p.len() == 2usize {
+            let h = p[1usize].as_str()
+            let mut found = false
+            let mut i = 0usize
+            while i < names.len() { if names[i].as_str() == h { found = true }; i += 1usize }
+            if !found { names.push(String.from(h)); days.push(Vec.<i64>.new()) }
+            println("ok")
+        } else if op == "MARK" && p.len() == 3usize {
+            let h = p[1usize].as_str()
+            let day = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("err"); continue } }
+            let mut idx = -1i64
+            let mut i = 0usize
+            while i < names.len() { if names[i].as_str() == h { idx = i.to_i64(); break }; i += 1usize }
+            if idx < 0i64 { println("err"); continue }
+            let ii = idx.to_usize()
+            let mut exists = false
+            let mut j = 0usize
+            while j < days[ii].len() { if days[ii][j] == day { exists = true }; j += 1usize }
+            if !exists { days[ii].push(day) }
+            println("ok")
+        } else if op == "REPORT" {
+            let mut order: Vec<usize> = Vec.new()
+            let mut i = 0usize
+            while i < names.len() { order.push(i); i += 1usize }
+            let mut a = 0usize
+            while a < order.len() {
+                let mut best = a
+                let mut b = a + 1usize
+                while b < order.len() {
+                    if names[order[b]].cmp(names[order[best]].as_str()) < 0 { best = b }
+                    b += 1usize
+                }
+                if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }
+                a += 1usize
+            }
+            i = 0usize
+            while i < order.len() {
+                let k = order[i]
+                let hm = days[k].len()
+                let mut sorted: Vec<i64> = Vec.new()
+                let mut j = 0usize
+                while j < days[k].len() { sorted.push(days[k][j]); j += 1usize }
+                sorted.sort_by(|a, b| a < b)
+                let mut best_streak = 0i64; let mut cur = 0i64; let mut prev = -999999i64
+                j = 0usize
+                while j < sorted.len() {
+                    let d = sorted[j]
+                    if d == prev + 1i64 { cur += 1i64 } else { cur = 1i64 }
+                    if cur > best_streak { best_streak = cur }
+                    prev = d
+                    j += 1usize
+                }
+                println("{names[k].as_str()} days={hm} streak={best_streak}")
+                i += 1usize
+            }
+        } else { println("err") }
+    }
+}

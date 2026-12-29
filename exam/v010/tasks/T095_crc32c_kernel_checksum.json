@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T095",
+  "slug": "crc32c_kernel_checksum",
+  "title": "CRC32C block checksum",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read all bytes from standard input and compute CRC32C (Castagnoli reflected polynomial 0x82F63B78, initial value 0xFFFFFFFF, final XOR 0xFFFFFFFF). Print the result as exactly 8 lowercase hexadecimal digits followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "123456789\n",
+      "expected_stdout": "a8dab577\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "hello\n",
+      "expected_stdout": "353dd8be\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T095.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T143",
+  "slug": "markdown_todo_extract",
+  "title": "Markdown task list extractor",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read Markdown lines from standard input. Recognize task list items whose trimmed line starts with `- [ ] ` (open) or `- [x] ` / `- [X] ` (done). Print `open=<open count> done=<done count>`, then print the text after `- [ ] ` for each open item in input order, one per line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "- [ ] write\n- [x] read\n- [ ] test\n",
+      "expected_stdout": "open=2 done=1\nwrite\ntest\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "no tasks\n",
+      "expected_stdout": "open=0 done=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T143.json"
+}

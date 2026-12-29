@@ -889,9 +889,9 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
                     }
                 }
             }
-            crate::ir::MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+            crate::ir::MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 if module.functions.get(task_fn.index()).is_none()
-                    || on_cancel.is_some_and(|c| module.functions.get(c.index()).is_none())
+                    || on_cancel.iter().chain(discard).any(|c| module.functions.get(c.index()).is_none())
                 {
                     diags.push(err(
                         "E_BAD_FUNC_ID",

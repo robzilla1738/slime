@@ -901,3 +901,257 @@ fn ownership_check_scales_near_linearly_4x_size_within_5x_time() {
         "expected 1600-block ownership check ({t_1600:?}) <= 5x 400-block ({t_400:?}), got {ratio:.2}x"
     );
 }
+
+#[test]
+fn shared_reborrows_through_exclusive_reference_authorize_sibling_arguments() {
+    let span = sp(0, 100);
+    let shared = Type::Ref { mutable: false, inner: Box::new(Type::U32) };
+    let exclusive = Type::Ref { mutable: true, inner: Box::new(Type::U32) };
+    let mut m = Module::new("reborrow_call");
+    let mut cmp = Function::new("cmp", Type::Bool, span);
+    let _p0 = cmp.add_param("a", shared.clone(), false, span);
+    let _p1 = cmp.add_param("b", shared.clone(), false, span);
+    let cb = cmp.add_block();
+    cmp.block_mut(cb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Bool(true)),
+        span,
+    });
+    let cmp_id = m.add_function(cmp);
+
+    let mut f = Function::new("compare_through_exclusive", Type::Bool, span);
+    let owner = f.add_param("owner", Type::U32, true, span);
+    let reference = f.add_local("r", exclusive, false, span);
+    let lhs = f.add_local("lhs", shared.clone(), false, span);
+    let rhs = f.add_local("rhs", shared, false, span);
+    let result = f.add_local("result", Type::Bool, false, span);
+    let entry = f.add_block();
+    let next = f.add_block();
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(reference),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(owner) },
+        span,
+    });
+    for target in [lhs, rhs] {
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(target),
+            rvalue: Rvalue::Borrow { mutable: false, place: Place::local(reference).deref() },
+            span,
+        });
+    }
+    f.block_mut(entry).set_term(Terminator::Call {
+        callee: Operand::FuncRef(cmp_id),
+        args: vec![Operand::copy_local(lhs), Operand::copy_local(rhs)],
+        dst: Some(Place::local(result)),
+        next,
+        span,
+    });
+    f.block_mut(next).set_term(Terminator::Return {
+        value: Operand::copy_local(result),
+        span,
+    });
+    m.add_function(f);
+
+    verify_all(&mut m).expect("shared reborrows through the same exclusive borrow are authorized");
+}
+
+#[test]
+fn independent_mutable_reborrows_and_owner_writes_still_conflict() {
+    let span = sp(0, 100);
+    let shared = Type::Ref { mutable: false, inner: Box::new(Type::U32) };
+    let exclusive = Type::Ref { mutable: true, inner: Box::new(Type::U32) };
+
+    let mut overlap = Function::new("overlap", Type::U32, span);
+    let owner = overlap.add_param("owner", Type::U32, true, span);
+    let reference = overlap.add_local("r", exclusive.clone(), false, span);
+    let first = overlap.add_local("first", Type::Ref { mutable: true, inner: Box::new(Type::U32) }, false, span);
+    let second = overlap.add_local("second", Type::Ref { mutable: true, inner: Box::new(Type::U32) }, false, span);
+    let result = overlap.add_local("result", Type::U32, false, span);
+    let entry = overlap.add_block();
+    overlap.block_mut(entry).push(Statement::Assign {
+        place: Place::local(reference),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(owner) },
+        span,
+    });
+    for target in [first, second] {
+        overlap.block_mut(entry).push(Statement::Assign {
+            place: Place::local(target),
+            rvalue: Rvalue::Borrow { mutable: true, place: Place::local(reference).deref() },
+            span,
+        });
+    }
+    overlap.block_mut(entry).push(Statement::Assign {
+        place: Place::local(result),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::Copy(Place::local(first).deref()),
+            rhs: Operand::Copy(Place::local(second).deref()),
+        },
+        span,
+    });
+    overlap.block_mut(entry).set_term(Terminator::Return {
+        value: Operand::copy_local(result),
+        span,
+    });
+    let mut m = Module::new("overlap");
+    m.add_function(overlap);
+    let errs = verify_all(&mut m).expect_err("two live mutable reborrows overlap");
+    assert!(errs.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs:?}");
+
+    let mut write = Function::new("write_owner", Type::U32, span);
+    let owner = write.add_param("owner", Type::U32, true, span);
+    let reference = write.add_local("r", exclusive, false, span);
+    let view = write.add_local("view", shared, false, span);
+    let result = write.add_local("result", Type::U32, false, span);
+    let entry = write.add_block();
+    write.block_mut(entry).push(Statement::Assign {
+        place: Place::local(reference),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(owner) },
+        span,
+    });
+    write.block_mut(entry).push(Statement::Assign {
+        place: Place::local(view),
+        rvalue: Rvalue::Borrow { mutable: false, place: Place::local(reference).deref() },
+        span,
+    });
+    write.block_mut(entry).push(Statement::Assign {
+        place: Place::local(owner),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(9))),
+        span,
+    });
+    write.block_mut(entry).push(Statement::Assign {
+        place: Place::local(result),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(view).deref())),
+        span,
+    });
+    write.block_mut(entry).set_term(Terminator::Return {
+        value: Operand::copy_local(result),
+        span,
+    });
+    let mut m = Module::new("write_owner");
+    m.add_function(write);
+    let errs = verify_all(&mut m).expect_err("owner write overlaps live shared reborrow");
+    assert!(errs.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs:?}");
+}
+
+#[test]
+fn table_get_mut_inherits_root_origin_through_a_borrowed_reference() {
+    let span = sp(0, 100);
+    let mut m = Module::new("get_mut_root");
+    let etid = m.add_table_type("items", Type::U32);
+    let tid = m.add_table("items", etid);
+
+    let mut f = Function::new("move_root_while_row_live", Type::U32, span);
+    let root = f.add_param("root", Type::Table(etid), true, span);
+    let handle = f.add_param("handle", Type::Handle(tid), false, span);
+    let reference = f.add_local(
+        "r",
+        Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) },
+        false,
+        span,
+    );
+    let row = f.add_local(
+        "row",
+        Type::Ref { mutable: true, inner: Box::new(Type::U32) },
+        false,
+        span,
+    );
+    let moved = f.add_local("moved", Type::Table(etid), false, span);
+    let result = f.add_local("result", Type::U32, false, span);
+    let entry = f.add_block();
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(reference),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(root) },
+        span,
+    });
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(row),
+        rvalue: Rvalue::TableGetMut {
+            table: Place::local(reference).deref(),
+            handle: Operand::copy_local(handle),
+        },
+        span,
+    });
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(moved),
+        rvalue: Rvalue::Use(Operand::Move(Place::local(root))),
+        span,
+    });
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(result),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(row).deref())),
+        span,
+    });
+    f.block_mut(entry).set_term(Terminator::Return {
+        value: Operand::copy_local(result),
+        span,
+    });
+    m.add_function(f);
+
+    let errs = verify_all(&mut m).expect_err("moving the root table invalidates the live row");
+    assert!(errs.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs:?}");
+}
+
+#[test]
+fn shared_call_result_does_not_inherit_exclusive_access_from_its_argument() {
+    let span = sp(0, 100);
+    let shared_u32 = Type::Ref { mutable: false, inner: Box::new(Type::U32) };
+    let exclusive_u32 = Type::Ref { mutable: true, inner: Box::new(Type::U32) };
+    let mut m = Module::new("call_result_reborrow");
+
+    let mut helper = Function::new("shared_from_exclusive", shared_u32.clone(), span);
+    helper.return_loan_shared_mask = 1;
+    let helper_ref = helper.add_param("r", exclusive_u32.clone(), false, span);
+    let helper_view = helper.add_local("view", shared_u32.clone(), false, span);
+    let helper_entry = helper.add_block();
+    helper.block_mut(helper_entry).push(Statement::Assign {
+        place: Place::local(helper_view),
+        rvalue: Rvalue::Borrow { mutable: false, place: Place::local(helper_ref).deref() },
+        span,
+    });
+    helper.block_mut(helper_entry).set_term(Terminator::Return {
+        value: Operand::copy_local(helper_view),
+        span,
+    });
+    let helper_id = m.add_function(helper);
+
+    let mut f = Function::new("read_owner_after_shared_result", Type::U32, span);
+    let owner = f.add_param("owner", Type::U32, true, span);
+    let reference = f.add_local("r", exclusive_u32, false, span);
+    let shared = f.add_local("shared", shared_u32, false, span);
+    let result = f.add_local("result", Type::U32, false, span);
+    let entry = f.add_block();
+    let next = f.add_block();
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(reference),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(owner) },
+        span,
+    });
+    f.block_mut(entry).set_term(Terminator::Call {
+        callee: Operand::FuncRef(helper_id),
+        args: vec![Operand::Move(Place::local(reference))],
+        dst: Some(Place::local(shared)),
+        next,
+        span,
+    });
+    f.block_mut(next).push(Statement::Assign {
+        place: Place::local(result),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(owner))),
+        span,
+    });
+    f.block_mut(next).push(Statement::Assign {
+        place: Place::local(result),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::copy_local(result),
+            rhs: Operand::Copy(Place::local(shared).deref()),
+        },
+        span,
+    });
+    f.block_mut(next).set_term(Terminator::Return {
+        value: Operand::copy_local(result),
+        span,
+    });
+    m.add_function(f);
+
+    verify_all(&mut m).expect("a shared call result only grants shared access to its source");
+}

@@ -1,0 +1,35 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let p = input.trim().split_whitespace()
+    if p.len() != 3usize { println("ERR"); return }
+    let va = match p[0usize].as_str().parse.<u32>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let pb = match p[1usize].as_str().parse.<u32>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if pb == 0u32 || pb >= va || va > 63u32 || pb > 32u32 { println("ERR"); return }
+    let hexs = p[2usize].as_str().as_bytes()
+    let mut addr = 0u64
+    let mut i = 0usize
+    while i < hexs.len() {
+        let b = hexs[i]
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+            else { println("ERR"); return }
+        addr = addr * 16u64 + d
+        i += 1usize
+    }
+    let lowmask = (1u64 << pb) - 1u64
+    let offset = addr & lowmask
+    let pfn = (addr >> pb) & ((1u64 << (va - pb)) - 1u64)
+    println("pfn={pfn} offset={offset}")
+}

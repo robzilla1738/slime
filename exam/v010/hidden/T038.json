@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T038",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "3\na 4\nb 4\nc 1\n",
+      "expected_stdout": "job a worker=0 start=0 end=4\njob b worker=1 start=0 end=4\njob c worker=2 start=0 end=1\nmakespan=4\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "2\n",
+      "expected_stdout": "makespan=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "0\na 5\n",
+      "expected_stdout": "makespan=0\n"
+    }
+  ]
+}

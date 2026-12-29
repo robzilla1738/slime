@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T175",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "a,b\n1,2\n3,4\n",
+      "expected_stdout": "a count=2 empty=0 min=1 max=3\nb count=2 empty=0 min=2 max=4\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "a,b\n1\n",
+      "expected_stdout": "a count=0 empty=0 min=0 max=0\nb count=0 empty=0 min=0 max=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "a\n\n",
+      "expected_stdout": "ERR\n"
+    }
+  ]
+}

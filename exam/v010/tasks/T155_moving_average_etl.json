@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T155",
+  "slug": "moving_average_etl",
+  "title": "Moving-average ETL",
+  "category": "data_jobs",
+  "rust_shape": true,
+  "rust_shape_note": "Rust slice.windows() rolling aggregation",
+  "prompt": "Read from standard input: line 1 is positive integer window size W; each later non-empty line is one integer value (ignore non-integer lines). For each complete window of the last W values in order, compute the sum divided by W truncating toward zero and print it on its own line. If there are fewer than W values print nothing. Print `ERR` for missing/non-positive W.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3\n1\n2\n3\n4\n",
+      "expected_stdout": "2\n3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2\n5\n7\n",
+      "expected_stdout": "6\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T155.json"
+}

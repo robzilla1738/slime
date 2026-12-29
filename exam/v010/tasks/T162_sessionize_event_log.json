@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T162",
+  "slug": "sessionize_event_log",
+  "title": "Sessionize user event log",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read `<user> <tick>` lines from standard input with integer tick (ignore malformed lines). Sort each user's ticks ascending. A new session starts at the first event and whenever a gap from the previous event exceeds 5 ticks. For each user sorted by name print `<user> events=<n> sessions=<count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a 1\na 2\na 10\nb 5\n",
+      "expected_stdout": "a events=3 sessions=2\nb events=1 sessions=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "u 0\nu 5\nu 6\n",
+      "expected_stdout": "u events=3 sessions=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T162.json"
+}

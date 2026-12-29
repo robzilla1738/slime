@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T060",
+  "slug": "hangman_transcript",
+  "title": "Hangman game transcript evaluator",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: a secret word of lowercase ASCII letters, and a guess string of lowercase letters applied left to right. Repeated guesses are ignored. Each wrong new guess adds one mistake; the sixth mistake loses the game immediately. The revealed pattern shows each secret letter that has been guessed and `_` for others. Print `playing wrong=<n> pattern=<p>` if the game is still unfinished, `won wrong=<n> pattern=<p>` if every letter is revealed before six mistakes, or `lost wrong=6 pattern=<p>` at the sixth mistake. Print `ERR` if the secret word is empty.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "slime\nsl\n",
+      "expected_stdout": "playing wrong=0 pattern=sl___\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "abc\nxy\n",
+      "expected_stdout": "playing wrong=2 pattern=___\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T060.json"
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T148",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "a:\nb: x\n",
+      "expected_stdout": "a messages=1 chars=0\nb messages=1 chars=1\nusers=2\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "u:   spaces  \n",
+      "expected_stdout": "u messages=1 chars=6\nusers=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "",
+      "expected_stdout": "users=0\n"
+    }
+  ]
+}

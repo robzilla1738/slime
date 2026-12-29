@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T077",
+  "slug": "buddy_allocator",
+  "title": "Power-of-two buddy allocator",
+  "category": "kernels",
+  "rust_shape": true,
+  "rust_shape_note": "kernel memory allocator with split and buddy coalescing",
+  "prompt": "Simulate a buddy allocator over one 64-unit region starting free. Read commands from standard input: `ALLOC size` rounds size up to the next power of two (failing above 64 or for non-positive sizes), takes the lowest-address free block large enough, splits it down to size, returns `ok id=<n> start=<addr> size=<size>` with ids starting at 1, or prints `fail`. `FREE id` returns that allocation's block, coalesces buddy pairs where possible, and prints `freed` (or `err` for unknown id). Unknown commands print `err`. Finally print `free_blocks=<number of free blocks>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ALLOC 8\nALLOC 8\nFREE 1\nALLOC 16\n",
+      "expected_stdout": "ok id=1 start=0 size=8\nok id=2 start=8 size=8\nfreed\nok id=3 start=16 size=16\nfree_blocks=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "ALLOC 65\nALLOC 0\n",
+      "expected_stdout": "fail\nerr\nfree_blocks=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T077.json"
+}

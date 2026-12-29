@@ -25,6 +25,11 @@ fn std_file_id(index: usize) -> Option<FileId> {
     (index < slime_stdlib::ALL_MODULES.len()).then_some(FileId(id))
 }
 
+pub(crate) fn embedded_file_id(name: &str) -> Option<FileId> {
+    let (index, _) = std_module(name)?;
+    std_file_id(index)
+}
+
 /// Registers every embedded module's source under its stable library identity.
 pub fn register_std_sources(sources: &mut SourceMap) {
     for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
@@ -36,11 +41,12 @@ pub fn register_std_sources(sources: &mut SourceMap) {
 
 /// Records each referenced standard-library module's own language edition.
 pub fn attach_std_source_editions(hir: &mut HirModule) {
-    for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
-        let Some(file) = std_file_id(index) else {
-            continue;
-        };
-        if hir.defs.iter().any(|def| def.span.file == file) {
+    // Walk definitions once, including methods loaded implicitly by the HIR.
+    for def in &hir.defs {
+        let file = def.span.file;
+        if let Some(module) = file.0.checked_sub(STD_FILE_ID_BASE)
+            .and_then(|index| slime_stdlib::ALL_MODULES.get(index as usize))
+        {
             hir.source_editions.insert(file, module.edition);
         }
     }

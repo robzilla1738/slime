@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T061",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\n",
+      "expected_stdout": "wins=0 losses=0 draws=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "X Y\nR S\n",
+      "expected_stdout": "wins=1 losses=0 draws=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "S P\nP S\nR R\n",
+      "expected_stdout": "wins=1 losses=1 draws=1\n"
+    }
+  ]
+}

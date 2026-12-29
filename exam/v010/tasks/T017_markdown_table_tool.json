@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T017",
+  "slug": "markdown_table_tool",
+  "title": "CSV to Markdown table",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read simple comma-separated rows from standard input (no quoted fields, no blank lines). The first row is the header and later rows are data. Pad short rows with empty cells to the widest row. Print a GitHub-flavored Markdown table: every row is `| ` + cells padded on the right with spaces to the column width + ` |` (cells separated by ` | `), and after the header row print a separator row with each column cell made of that many `-` characters. The separator row uses the same `| ` ... ` |` framing. Print one line per row.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "name,qty\npen,3\nnotebook,12\n",
+      "expected_stdout": "| name     | qty |\n| -------- | --- |\n| pen      | 3   |\n| notebook | 12  |\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a,b\nx,yy\n",
+      "expected_stdout": "| a | b  |\n| - | -- |\n| x | yy |\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T017.json"
+}

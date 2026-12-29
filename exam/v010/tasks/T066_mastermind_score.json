@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T066",
+  "slug": "mastermind_score",
+  "title": "Mastermind peg scorer",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: a 4-digit secret and a 4-digit guess. Both must be exactly four ASCII digits; otherwise print `ERR`. Print `black=<exact matches in the same position> white=<correct digits in wrong positions>` using standard Mastermind duplicate handling (for each digit, the smaller of its secret and guess counts contributes to total color matches, then subtract black). End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1234\n1234\n",
+      "expected_stdout": "black=4 white=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1122\n2211\n",
+      "expected_stdout": "black=0 white=4\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T066.json"
+}

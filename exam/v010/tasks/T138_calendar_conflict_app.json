@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T138",
+  "slug": "calendar_conflict_app",
+  "title": "Calendar event conflict checker",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read events from standard input, each non-empty line `<start> <end> <name>` with integer half-open interval [start,end) and single-word name. Two events conflict when their half-open intervals overlap (`a.start < b.end && b.start < a.end`). Print one `conflict <name1> <name2>` line per distinct conflicting pair, with names sorted lexicographically in each pair, and all conflict lines sorted lexicographically, deduplicating repeated pairs. Finally print `events=<valid event count> conflicts=<number of distinct conflict lines>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "9 10 standup\n10 11 review\n",
+      "expected_stdout": "events=2 conflicts=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 5 a\n3 6 b\n5 7 c\n",
+      "expected_stdout": "conflict a b\nconflict b c\nevents=3 conflicts=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T138.json"
+}

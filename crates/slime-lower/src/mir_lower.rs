@@ -25,6 +25,8 @@ mod generic_structs;
 mod ranges;
 #[path = "numeric.rs"]
 mod numeric;
+#[path = "temporary.rs"]
+mod temporary;
 #[path = "slices.rs"]
 mod slices;
 #[path = "collections.rs"]
@@ -2584,7 +2586,7 @@ impl<'a> MirLowerCtx<'a> {
             if bc.terminated {
                 break;
             }
-            self.lower_stmt(bc, stmt);
+            self.lower_scoped_stmt(bc, stmt);
         }
         if bc.terminated {
             bc.owned_scopes.pop();
@@ -3038,7 +3040,17 @@ impl<'a> MirLowerCtx<'a> {
                             self.bind_pattern_mir(bc, Place::local(ml), &ty, inner, span);
                         }
                     }
-                    HirPatternKind::Wildcard => {}
+                    HirPatternKind::Wildcard => {
+                        // An anonymous binding owns the initializer until scope
+                        // exit just like a named let. Reuse its result slot.
+                        if let Operand::Move(place) = init_op {
+                            let result = &mut bc.func.locals[place.local.index()];
+                            if place.projections.is_empty() && result.is_temporary && self.module.type_needs_drop(&result.ty) {
+                                result.name = "_".to_owned();
+                                result.is_temporary = false;
+                            }
+                        }
+                    }
                     // The checker already proved every plain let irrefutable.
                     _ => {
                         let tmp = bc.new_temp(init_ty.clone(), span);
@@ -4452,15 +4464,9 @@ impl<'a> MirLowerCtx<'a> {
                     return self.read_place_op(&bc.func, place);
                 }
                 let b_op = self.lower_expr(bc, base);
-                let b_ty = self.operand_ty(&bc.func, &b_op);
                 let i_op = self.lower_expr(bc, index);
                 let i_ty = self.operand_ty(&bc.func, &i_op);
-                let b_tmp = bc.new_temp(b_ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(b_tmp),
-                    rvalue: Rvalue::Use(b_op),
-                    span,
-                });
+                let owner = self.materialize_temporary(bc, base, b_op, span);
                 let i_tmp = bc.new_temp(i_ty, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(i_tmp),
@@ -4468,9 +4474,12 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 let storage = if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
-                    self.buffer_view(bc, Place::local(b_tmp), false, span)
-                } else { b_tmp };
-                self.read_place_op(&bc.func, Place::local(storage).index(i_tmp))
+                    Place::local(self.buffer_view(bc, owner, false, span))
+                } else { owner };
+                if self.place_ty(&bc.func, &storage).is_slice() {
+                    slices::check_temporary_index(bc, &storage, i_tmp, span);
+                }
+                self.read_place_op(&bc.func, storage.index(i_tmp))
             }
             HirExprKind::Block(b) => self
                 .lower_block(bc, b)
@@ -6006,7 +6015,7 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::FnTasks => {
                         if let Some(a0) = args.first() {
                             if let HirExprKind::Block(b) = &a0.value.kind {
-                                return self.lower_tasks_scope(bc, b, args.get(1).map(|a| &a.value), span);
+                                return self.lower_tasks_scope(bc, b, &args[1..], span);
                             }
                         }
                         Operand::Const(ConstValue::Unit)

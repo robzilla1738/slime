@@ -135,15 +135,9 @@ pub fn relower_module(
     if first == 0 {
         let mut attr_diags = DiagnosticBag::new();
         let mod_attrs = validate_attrs(&module.attrs, true, &mut attr_diags);
-        if !attr_diags.is_empty()
-            || mod_attrs.is_no_alloc != hir.attrs.is_no_alloc
-            || mod_attrs.budgets.len() != hir.attrs.budgets.len()
-            || mod_attrs
-                .budgets
-                .iter()
-                .zip(&hir.attrs.budgets)
-                .any(|(a, b)| a.metric != b.metric || a.limit.to_bits() != b.limit.to_bits())
-        {
+        // A header edit can change the meaning of every declaration, including
+        // externs whose source is untouched when @!trusted is removed.
+        if !attr_diags.is_empty() || mod_attrs != hir.attrs {
             return Err(RelowerFallback);
         }
     }
@@ -404,6 +398,7 @@ pub fn relower_module(
                         attrs,
                         span: item.span,
                         hash: hash_item(item),
+                        from_std: false,
                     });
                     new_fn_ids.push(new_id);
                 }
@@ -459,6 +454,7 @@ pub fn relower_module(
                         attrs,
                         span: item.span,
                         hash: hash_item(item),
+                        from_std: false,
                     });
                     new_test_ids.push(new_id);
                 }
@@ -1012,7 +1008,9 @@ fn lower_scoped_module_inner(
     ctx.register_top_level(module);
     ctx.resolve_pending_std_uses(module, width);
     ctx.lower_all(module);
-    ctx.finish(module.edition)
+    let mut hir = ctx.finish(module.edition);
+    crate::std_imports::attach_std_source_editions(&mut hir);
+    hir
 }
 
 struct LowerCtx<'a> {
@@ -1141,6 +1139,7 @@ impl<'a> LowerCtx<'a> {
             attrs,
             span,
             hash,
+            from_std: self.is_std_item(span),
         });
         id
     }
@@ -1383,6 +1382,12 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    // A package combines application and embedded items in a single module.
+    // Only the linker can mark an individual file as embedded.
+    fn is_std_item(&self, span: Span) -> bool {
+        self.is_std_source || self.names.is_std_file(span.file)
+    }
+
     fn register_std_binding(&mut self, name: &str, def_id: DefId, span: Span) {
         match self.symbols.get(name).copied() {
             Some(prev) if prev == def_id => {}
@@ -1407,7 +1412,6 @@ impl<'a> LowerCtx<'a> {
     fn load_std_module_into(
         &mut self,
         mod_name: &str,
-        file: slime_diagnostics::FileId,
         span: Span,
         width: PointerWidth,
         missing_diag: bool,
@@ -1418,7 +1422,7 @@ impl<'a> LowerCtx<'a> {
             return cached.clone();
         }
         let empty_scopes = crate::ModuleScopes::default();
-        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, file) else {
+        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, span.file) else {
             if missing_diag {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -1552,7 +1556,6 @@ impl<'a> LowerCtx<'a> {
             };
             let Some(exports) = self.load_std_module_into(
                 &mod_name,
-                span.file,
                 span,
                 width,
                 true,
@@ -1602,9 +1605,15 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
+                // Explicit package imports are already part of the combined AST.
+                // Loading their implicit methods again would define each twice.
+                if crate::std_imports::embedded_file_id(mod_name)
+                    .is_some_and(|id| self.names.is_std_file(id))
+                {
+                    continue;
+                }
                 let _ = self.load_std_module_into(
                     mod_name,
-                    file,
                     Span::new(file, 0, 0),
                     width,
                     false,
@@ -1701,7 +1710,7 @@ impl<'a> LowerCtx<'a> {
                         _ => (None, None, None),
                     };
                     if let (Some(_), Some(bname)) = (builtin_target, builtin_name.as_deref()) {
-                        if !self.is_std_source {
+                        if !self.is_std_item(imp.target.span) {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "cannot define inherent `impl` on built-in type `{bname}`"
@@ -1740,7 +1749,7 @@ impl<'a> LowerCtx<'a> {
                                 ii.span,
                                 hash_item(ii),
                             );
-                            if let Some(sym) = builtin_target.filter(|_| self.is_std_source) {
+                            if let Some(sym) = builtin_target.filter(|_| self.is_std_item(imp.target.span)) {
                                 if let Some(prev_mid) = self
                                     .builtin_inherent_methods
                                     .insert((sym, f.name.name.clone()), mid)
@@ -1994,7 +2003,7 @@ impl<'a> LowerCtx<'a> {
                         HirTypeKind::Named {
                             res: Resolution::Builtin(sym),
                             ..
-                        } if imp.trait_ref.is_none() && self.is_std_source => (None, Some(*sym)),
+                        } if imp.trait_ref.is_none() && self.is_std_item(imp.target.span) => (None, Some(*sym)),
                         _ => (None, None),
                     };
                     let target_def = declared.map(|id| self.constructor_def(id));
@@ -2432,7 +2441,7 @@ impl<'a> LowerCtx<'a> {
             needs,
             owner,
             builtin_owner,
-            from_std: self.is_std_source || self.names.is_std_file(span.file),
+            from_std: self.is_std_item(span),
             trait_id,
             body,
             span,

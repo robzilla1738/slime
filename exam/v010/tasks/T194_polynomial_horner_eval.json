@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T194",
+  "slug": "polynomial_horner_eval",
+  "title": "Polynomial evaluation by Horner's method",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: line 1 is non-empty space-separated integer coefficients from highest degree to constant term; line 2 is integer x. Evaluate with Horner's rule `v = v*x + c` from the first coefficient to the last and print the exact integer result. Print `ERR` if malformed or no coefficients.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 2 3\n2\n",
+      "expected_stdout": "11\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 -1 0 5\n3\n",
+      "expected_stdout": "50\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T194.json"
+}

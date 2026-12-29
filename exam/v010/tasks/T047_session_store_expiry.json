@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T047",
+  "slug": "session_store_expiry",
+  "title": "Session store with expiry",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read session commands from standard input. `SET key value [expire_tick]` stores a value (default expiry 0 = never) and prints `ok`. `GET key` prints the value or `miss`. `DEL key` deletes and prints `deleted` or `miss`. `EXPIRE tick` removes every entry whose expiry is positive and `<= tick`, then prints `count=<remaining entries>`. Later SET overwrites value and expiry. Ignore blank/unknown commands. One output line per valid command.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "SET a 1\nGET a\nSET b 2 5\nEXPIRE 5\nGET b\n",
+      "expected_stdout": "ok\n1\nok\ncount=1\nmiss\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "DEL x\n",
+      "expected_stdout": "miss\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T047.json"
+}

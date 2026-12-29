@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T098",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "16 12 0\n",
+      "expected_stdout": "pfn=0 offset=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "8 8 1\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "20 12 000abc\n",
+      "expected_stdout": "pfn=0 offset=2748\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "16 0 1\n",
+      "expected_stdout": "ERR\n"
+    }
+  ]
+}

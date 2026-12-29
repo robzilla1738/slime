@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T117",
+  "slug": "sd_card_command_parser",
+  "title": "SD card command parser",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<CMDn> <arg>` from standard input. Command names are case-insensitive. Known commands: CMD0 -> `GO_IDLE_STATE`, CMD8 -> `SEND_IF_COND`, CMD17 -> `READ_SINGLE_BLOCK`, CMD24 -> `WRITE_BLOCK`, CMD55 -> `APP_CMD`, CMD58 -> `READ_OCR`. For a known command print `cmd=<name> arg=<arg>`; for unknown/malformed commands print `unknown`. Ignore lines that do not have exactly two tokens.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "CMD17 0x1000\ncmd24 0x2000\n",
+      "expected_stdout": "cmd=READ_SINGLE_BLOCK arg=0x1000\ncmd=WRITE_BLOCK arg=0x2000\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "CMD0 0\nCMD99 1\n",
+      "expected_stdout": "cmd=GO_IDLE_STATE arg=0\nunknown\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T117.json"
+}

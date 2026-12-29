@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T093",
+  "slug": "boot_args_parser",
+  "title": "Kernel boot argument parser",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read whitespace-separated kernel boot arguments from standard input. A token containing `=` splits at the first `=` into key and value (ignore empty key; later duplicates overwrite); any other token is a bare flag. Print key/value pairs sorted by key as `key=value`, then bare flags sorted by name one per line. Ignore empty input.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "console=ttyS0 root=/dev/sda1 quiet\n",
+      "expected_stdout": "console=ttyS0\nroot=/dev/sda1\nquiet\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a=1 a=2 flag x=\n",
+      "expected_stdout": "a=2\nx=\nflag\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T093.json"
+}

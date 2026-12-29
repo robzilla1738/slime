@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T128",
+  "slug": "expense_tracker_cli",
+  "title": "Expense tracker CLI",
+  "category": "apps",
+  "rust_shape": true,
+  "rust_shape_note": "clap-style accounting CLI with category totals",
+  "prompt": "Read commands from standard input: `ADD <amount> <category>` adds an integer amount (may be negative) to that category and prints `ok`, or `err` for non-integer amount/wrong tokens; `REPORT` prints `<category> <total>` for categories sorted by name, then `total=<sum>`; `TOP` prints `top=<category> <total>` choosing the greatest total breaking ties by lexicographically smallest category, or `none` if no categories; any other non-empty line prints `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ADD 10 food\nADD 20 travel\nADD 5 food\nREPORT\n",
+      "expected_stdout": "ok\nok\nok\nfood 15\ntravel 20\ntotal=35\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "TOP\nADD 5 b\nADD 5 a\nTOP\n",
+      "expected_stdout": "none\nok\nok\ntop=a 5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T128.json"
+}

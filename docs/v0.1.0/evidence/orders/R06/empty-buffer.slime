@@ -1,0 +1,14 @@
+@no_alloc
+pub fn empty() -> String { String.with_capacity(0usize) }
+@export("probe")
+pub fn probe(append: i32) -> i32 {
+    let mut s = empty()
+    assert s.len() == 0usize
+    assert s.as_str() == ""
+    if append != 0i32 {
+        s.push_str("abc")
+        assert s.as_str() == "abc"
+        return 3i32
+    }
+    0i32
+}

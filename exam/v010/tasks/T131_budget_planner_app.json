@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T131",
+  "slug": "budget_planner_app",
+  "title": "Personal budget planner",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input: `INCOME <amount>` adds to income and prints `ok` (or `err` for non-integer); `EXPENSE <category> <amount>` adds to that category and prints `ok` (or `err`); `REPORT` prints `<category>=<sum>` for each category sorted by name, then `income=<total> expense=<total expense> balance=<income-expense>`; other lines print `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "INCOME 1000\nEXPENSE food 200\nREPORT\n",
+      "expected_stdout": "ok\nok\nfood=200\nincome=1000 expense=200 balance=800\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "EXPENSE x bad\n",
+      "expected_stdout": "err\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T131.json"
+}

@@ -2,7 +2,89 @@
 
 [Order brief](../../../work/R06.md) · [Scorecard](../../../SCORECARD.md)
 
-## Result
+## Reopened after the executable entry check
+
+The old test created an executable without a main function. R17 correctly
+diagnosed that package. The replacement in `30e08f03` checks 31 standard
+modules in both editions, each in an executable with an entry point and
+a library, plus a separate missing-entry rejection. This exposed real
+failures in linked builtin methods and the allocation contract of the
+accessibility constructors. Three of four initial checks failed. A client
+still cannot define its own inherent methods on builtin types.
+
+The standard file containing each item now supplies its identity and edition
+to lowering, including implicit imports in editor queries. Test `2cd2255c`
+failed before `e15c7945`. The explicit zero-capacity representation in
+`1b1e35ed` and `62c37477` keeps empty accessibility values allocation-free.
+MIR verification, allocation reporting and native emission agree on empty
+storage. A real growth can still violate `@no_alloc`. The first write
+allocates storage normally. Test `a05703a4` exposed the previous disagreement.
+
+### Reproduction at 24ec03379357207eccbd651a8a96a0cf603dc86d
+
+Apple M5 Max, macOS 27.3.1 arm64, Rust/Cargo 1.100.1, LLVM/Clang/LLD
+23.1.8, Node 24.24.0, Python 3.15.3. The debug CLI SHA-256 was
+`10c864462bcb85b528bf95f1125f6ed60b53b238dd1dfdd7a637434ece355ace`.
+
+```sh
+export CARGO_BUILD_JOBS=2 SLIME_ENFORCE_TIMING=0
+cargo test --locked -p slime-cli --test r06_http_imports -- --test-threads=2
+cargo test --locked -p slime-cli --test fix_http_run_and_empty_replies --test ticket21_http --test main_result_return -- --test-threads=1
+for input in docs/v0.1.0/evidence/0.0.10/http apps/slime_shop apps/slime_shop/server/main.slime apps/order_service apps/order_service/slime_native/src/main.slime; do
+  target/debug/slime check "$input"
+done
+target/debug/slime build apps/slime_shop/server/main.slime --target native --release --out target/resume/shop
+target/debug/slime build docs/v0.1.0/evidence/orders/R06/empty-buffer.slime --target web --release --lib --out target/resume/web2
+node docs/v0.1.0/evidence/orders/R06/empty-buffer.mjs target/resume/web2
+cargo test --locked -p slime-stdlib -p slime-hir -p slime-pkg -p slime-db --no-fail-fast
+```
+
+All 16 focused tests passed in 13.45 s, including partial writes and retries
+in both editions. The three Mac suites passed 3 + 5 + 2 tests, taking
+33.92, 18.95 and 19.51 s respectively. The existing opt-in internet test
+was outside those ten. All five source checks passed. Shop built eight
+units with zero reuse and a 390,200-byte Mach-O. The generated WebAssembly
+binding passed 10,000 alternating empty and first-write calls. The linked
+suites failed only on the debug worker stack in `r13_repo_attack`, reproduced
+with the editor's keyword chain in R18.
+
+| Local record | SHA-256 |
+| --- | --- |
+| Original failures | `3f89d184aeeaff90fb361f786d5634dc56eefe02870d11f0c883a5040ab15c74` |
+| Editor regression | `40354f6508ef2aacfcd77a584b4816db9f1b7d5fb875aa539df68f61b03f6e4a` |
+| Allocation regression | `402af380e45847d07353dcdebc896ee530ffee48b95ac72e4da6ed031d7dfa65` |
+| Focused tests | `2fb0c9f3096c4841b4075d9c6902052e8b7f32c4a4c3312c59e7555218b9c138` |
+| Mac suites | `0909767d03a92f8daee02e688113b2814a264cfddfae534a9a514547fbff9cba` |
+| Shop executable | `8360779e297090797c2c9c2918da45ef95cb2f8e00a61b45bbf7ee6d76f8d312` |
+| Linked suites | `809cc4a6567b23443d86ed217e9f525ec4f2d9713fe711eb61b5910e36e668cb` |
+
+## Whole gate
+
+The release editor campaign in `bash tools/ci.sh` passed 10,000 mixed edits
+and 100,000 edits across 962 files. The complete command stayed red.
+Workspace tests reported three failing targets. The builtin Input
+shorthands and the debug editor stack are tracked in R18. The third,
+specializations, reached the same stale JSON lock as the streaming JSON
+gate. That lock was stale before this change, and std.a11y changes its
+new digest. R15 owns its regeneration. Combined rehearsal 3946bc4e
+regenerated the content hash starting b252c7d5 and passed the offline
+locked check and streaming JSON tests. Strict workspace lint stopped in
+the parser. The final worktree check also flagged my concurrent edit to
+this evidence file. Its before/after diff lists only this README.
+The combined tree at 3946bc4e passed strict Clippy with all
+targets. The Linux X11 ladder requires xvfb-run, unavailable on this Mac.
+
+`cargo clippy --locked -p slime-cli --test r06_http_imports --no-deps -- -D warnings`
+passed separately. The [independent rerun](independent-review.md) adds
+a repeated edition change and separate C and WebAssembly consumers.
+
+| Local record | SHA-256 |
+| --- | --- |
+| Full suite | 701bc653fcf7d33b3f66381c77a3b06bc581d224c91bd3394f408befe576e4ac |
+| Focused Clippy | 695abe2effaeafaf46c0b8a60978e98341a86dea9d97b8fbae9813215c8dba20 |
+| Combined workspace Clippy | 5ab1b259dc2c1a8b08bd4da60de159124d3447a79e7082a34d607721605a3905 |
+
+## Original handoff before reopening
 
 - **Status:** submitted for independent review
 - **Work branch:** `v0.1.0/work/R06-restore-http-packages-and-accurate-diagn`

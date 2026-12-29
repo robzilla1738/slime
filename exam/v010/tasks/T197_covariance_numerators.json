@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T197",
+  "slug": "covariance_numerators",
+  "title": "Covariance numerator calculation",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is positive integer N; next N lines are integer pairs `x y`. Compute `sxx_n = N*sum(x^2) - (sum x)^2` and `sxy_n = N*sum(x*y) - (sum x)*(sum y)` and print `sxx_n=<v> sxy_n=<v>`. Print `ERR` if malformed or missing points.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3\n1 2\n2 4\n3 6\n",
+      "expected_stdout": "sxx_n=6 sxy_n=12\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2\n1 1\n2 3\n",
+      "expected_stdout": "sxx_n=1 sxy_n=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T197.json"
+}

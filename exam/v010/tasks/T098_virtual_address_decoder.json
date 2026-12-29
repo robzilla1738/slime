@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T098",
+  "slug": "virtual_address_decoder",
+  "title": "Virtual address bit decoder",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line with three whitespace tokens: total virtual address bits VA (1..63), page-offset bits PB (1 <= PB < VA, PB <= 32), and a hexadecimal virtual address (optional 0x prefix not used; hex digits either case). Print `pfn=<page frame number> offset=<page offset>` where offset is the low PB bits and pfn is the next VA-PB bits masked to VA bits. Print `ERR` for malformed input or invalid bit widths.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "16 12 1a2b\n",
+      "expected_stdout": "pfn=1 offset=2603\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "32 12 deadbeef\n",
+      "expected_stdout": "pfn=912091 offset=3823\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T098.json"
+}

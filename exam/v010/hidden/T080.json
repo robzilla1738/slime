@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T080",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "7f454c46",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "00010203",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "7f454c46030101000000000000000000 02003e00",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "7f454c46020201000000000000000000 0002003e",
+      "expected_stdout": "class=64 endian=big type=2 machine=62\n"
+    }
+  ]
+}

@@ -555,11 +555,10 @@ pub(crate) fn update_def_fingerprints_in_place(
             }
         };
 
-    let prev_proj_snapshot = if !hir.structs.is_empty() || !hir.enums.is_empty() {
-        Some(fp.projections.clone())
-    } else {
-        None
-    };
+    // Rebuild the projection map from the current declarations. Appending
+    // to the old map hides removed field and variant keys from the diff,
+    // leaving users of those keys with stale checked bodies.
+    let prev_proj_snapshot = std::mem::take(&mut fp.projections);
     for s in hir.structs.values() {
         let mut h = Hasher::new();
         h.write_str("struct");
@@ -676,8 +675,8 @@ pub(crate) fn update_def_fingerprints_in_place(
         let (sig_hash, body_hash) = hash_test(hir, t);
         record_def(fp, key, DefFingerprint { sig_hash, body_hash });
     }
-    if let Some(old_projs) = prev_proj_snapshot {
-        let mut oit = old_projs.iter().peekable();
+    if !prev_proj_snapshot.is_empty() || !fp.projections.is_empty() {
+        let mut oit = prev_proj_snapshot.iter().peekable();
         for (k, v) in &fp.projections {
             while let Some((rk, rv)) = oit.next_if(|(ok, _)| *ok < k) {
                 changed_projections.insert(rk.clone());
@@ -1512,13 +1511,22 @@ fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
 
 fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     h.write_bool(attrs.is_copy);
+    h.write_bool(attrs.max_steps.is_some());
+    if let Some(steps) = attrs.max_steps {
+        h.write_u64(steps);
+    }
     h.write_bool(attrs.is_linear);
     h.write_bool(attrs.is_world);
     h.write_bool(attrs.is_step);
     h.write_bool(attrs.is_render);
     h.write_bool(attrs.is_params);
     h.write_bool(attrs.is_no_alloc);
+    h.write_bool(attrs.is_fast_math);
+    h.write_bool(attrs.is_on_cancel);
+    h.write_bool(attrs.is_trusted);
     h.write_bool(attrs.is_uniform);
+    h.write_bool(attrs.is_cpu_gpu);
+    h.write_bool(attrs.is_flat_interpolate);
     h.write_u64(match attrs.gpu_stage {
         None => 0,
         Some(slime_hir::GpuStage::Vertex) => 1,
@@ -1569,6 +1577,7 @@ fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     h.write_u64(attrs.budgets.len() as u64);
     for b in &attrs.budgets {
         h.write_str(&b.metric);
+        h.write_u64(b.op as u64);
         h.write_u64(b.limit.to_bits());
     }
     h.write_u64(attrs.derives.len() as u64);

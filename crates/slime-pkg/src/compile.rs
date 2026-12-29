@@ -497,7 +497,8 @@ fn check_graph(
     // allocating inference tables and MIR for the same package graph.
     drop(linked.module);
     drop(linked.scopes);
-    hir.source_editions = linked.source_editions;
+    // Implicit standard methods can come from files outside the package graph.
+    hir.source_editions.extend(linked.source_editions);
     hir.source_roots = linked.source_roots;
     names::present(graph, hir.diagnostics.as_mut_slice());
     if hir.diagnostics.has_errors() {

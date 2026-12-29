@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T145",
+  "slug": "shopping_receipt_app",
+  "title": "Shopping receipt calculator",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is an integer tax percentage (may be 0); each later line is `<item> <quantity> <unit_price>` with integer quantity and unit price. Sum `subtotal` over valid three-token lines with integer quantity/price; ignore malformed lines. Compute `tax = round_half_away_from_zero(subtotal * tax_pct / 100)` using integer arithmetic and print `subtotal=<subtotal> tax=<tax> total=<subtotal+tax>`. Print `ERR` if the tax line is missing or not an integer.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "8\napple 3 50\nbread 2 100\n",
+      "expected_stdout": "subtotal=350 tax=28 total=378\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0\nitem 1 99\n",
+      "expected_stdout": "subtotal=99 tax=0 total=99\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T145.json"
+}

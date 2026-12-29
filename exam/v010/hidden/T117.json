@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T117",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "cmd58 0x40\n",
+      "expected_stdout": "cmd=READ_OCR arg=0x40\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "CMD17\n",
+      "expected_stdout": ""
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "CMD8 0x1aa\n",
+      "expected_stdout": "cmd=SEND_IF_COND arg=0x1aa\n"
+    }
+  ]
+}

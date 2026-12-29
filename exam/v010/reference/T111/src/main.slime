@@ -1,0 +1,41 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { println("ERR"); return }
+    let mut now = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let mut i = 1usize
+    while i < lines.len() {
+        let p = lines[i].split_whitespace()
+        i += 1usize
+        if p.len() == 0usize { continue }
+        let op = p[0usize].as_str()
+        if op == "SET" && p.len() == 2usize {
+            now = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => now }
+        } else if op == "TICK" && p.len() == 2usize {
+            let d = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+            now += d
+        } else if op == "READ" {
+            let mut t = now % 86400i64
+            if t < 0i64 { t += 86400i64 }
+            let h = t / 3600i64; let m = (t % 3600i64) / 60i64; let s = t % 60i64
+            let mut line = String.new()
+            if h < 10i64 { line.push_str("0") }; line.push_str(h.to_string().as_str())
+            line.push_str(":")
+            if m < 10i64 { line.push_str("0") }; line.push_str(m.to_string().as_str())
+            line.push_str(":")
+            if s < 10i64 { line.push_str("0") }; line.push_str(s.to_string().as_str())
+            println(line)
+        } else { println("err") }
+    }
+}

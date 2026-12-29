@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T106",
+  "slug": "adc_average_filter",
+  "title": "ADC sample averaging filter",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read whitespace-separated integer ADC samples from standard input (ignore non-integer tokens). If there are no valid samples print `count=0`. Otherwise print `count=<n> sum=<sum> min=<min> max=<max> avg=<integer average truncating toward zero>` on one line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10 20 30 40\n",
+      "expected_stdout": "count=4 sum=100 min=10 max=40 avg=25\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5 bad 7\n",
+      "expected_stdout": "count=2 sum=12 min=5 max=7 avg=6\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T106.json"
+}

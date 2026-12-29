@@ -287,6 +287,22 @@ impl<'m> VmImage<'m> {
     }
 }
 
+struct PendingChild {
+    function: FuncId,
+    on_cancel: Option<FuncId>,
+    discard: Option<FuncId>,
+    context: u64,
+}
+
+#[derive(Default)]
+struct VmTaskScope {
+    ready: VecDeque<PendingChild>,
+    limit: Option<usize>,
+    failed: i32,
+    admitted: u64,
+    cleanups: Vec<(FuncId, u64)>,
+}
+
 /// Deterministic MIR Reference Oracle interpreter.
 pub struct Vm<'m> {
     pub module: &'m Module,
@@ -322,7 +338,7 @@ pub struct Vm<'m> {
     task_schedule: Option<crate::TaskSchedule>,
     task_id: u32,
     last_task_id: u32,
-    task_scopes: HashMap<u64, (Vec<(FuncId, Option<FuncId>, u64)>, Option<usize>, i32)>,
+    task_scopes: HashMap<u64, VmTaskScope>,
     next_sync_id: u64,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
     last_trap: Option<VmTrapDetail>,
@@ -559,6 +575,45 @@ impl<'m> Vm<'m> {
                 Err(VmError::Runtime("nested projection ref write unsupported in intrinsic".into()))
             }
         })
+    }
+
+    /// Dispatch one admitted child. A successful return makes one slot
+    /// available, even if other children are still waiting for their turn.
+    fn run_ready_child(
+        &mut self,
+        scope: &mut VmTaskScope,
+        span: Span,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<(), VmError> {
+        let index = match &mut self.task_schedule {
+            Some(schedule) if scope.ready.len() > 1 => schedule.select(scope.ready.len())?,
+            _ => 0,
+        };
+        let child = scope.ready.remove(index).expect("admitted child");
+        if let Some(cleanup) = child.on_cancel {
+            scope.cleanups.push((cleanup, child.context));
+        }
+        let item = (child.function, None, child.context);
+        let result = self.run_vm_task_items(&[item], span, caps, tracer);
+        if let Ok(Value::I32(0)) = result {
+            return Ok(());
+        }
+        // A child that never ran still owns its capture wrapper. Started
+        // children have already released it and only need their cancel hooks.
+        for pending in scope.ready.drain(..).rev() {
+            if let Some(discard) = pending.discard {
+                let _ = self.run_nested_call(discard, vec![Value::U64(pending.context)], span, caps, tracer);
+            }
+        }
+        for (cleanup, context) in scope.cleanups.drain(..).rev() {
+            let _ = self.run_nested_call(cleanup, vec![Value::U64(context)], span, caps, tracer);
+        }
+        let Value::I32(rc) = result? else {
+            return Err(VmError::Runtime("invalid child status".into()));
+        };
+        scope.failed = rc;
+        Ok(())
     }
 
     fn run_vm_task_items(
@@ -1376,7 +1431,7 @@ impl<'m> Vm<'m> {
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
                 self.alloc_count += 1;
-                self.task_scopes.insert(id, (Vec::new(), None, 0));
+                self.task_scopes.insert(id, VmTaskScope::default());
                 Ok(Value::U64(id))
             }
             MirIntrinsic::TaskScopeSetLimit => {
@@ -1388,51 +1443,47 @@ impl<'m> Vm<'m> {
                 let Some(entry) = self.task_scopes.get_mut(&sid) else {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
                 };
-                entry.1 = Some(lim as usize);
+                // The serial VM runs at most one child at a time. A running
+                // permit never changes the number of admitted children.
+                match args.get(2) {
+                    Some(Value::Bool(false)) => entry.limit = Some(lim as usize),
+                    Some(Value::Bool(true)) => {}
+                    _ => return Err(VmError::Runtime("TaskScopeSetLimit expects a running flag".into())),
+                }
                 Ok(Value::Unit)
             }
-            MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {
+            MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 let sid = arg_u64(&args, 0, "TaskSpawn")?;
                 let ctx_arg = arg_u64(&args, 1, "TaskSpawn")?;
-                let flush = {
-                    let Some((list, limit, failed)) = self.task_scopes.get_mut(&sid) else {
-                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
-                    };
-                    if *failed != 0 {
-                        return Ok(Value::U64(0));
-                    }
-                    let tid = list.len() as u64 + 1;
-                    list.push((task_fn, on_cancel, ctx_arg));
-                    limit.filter(|&lim| list.len() >= lim).map(|_| std::mem::take(list)).map(|batch| (tid, batch))
+                let Some(mut scope) = self.task_scopes.remove(&sid) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
                 };
-                if let Some((tid, batch)) = flush {
-                    let rc = self.run_vm_task_items(&batch, span, caps, tracer)?;
-                    let rc_i32 = match rc {
-                        Value::I32(v) => v,
-                        _ => 0,
-                    };
-                    if rc_i32 != 0 {
-                        if let Some(entry) = self.task_scopes.get_mut(&sid) {
-                            entry.2 = rc_i32;
-                        }
-                    }
-                    Ok(Value::U64(tid))
-                } else {
-                    let tid = self.task_scopes.get(&sid).map_or(0, |e| e.0.len() as u64);
-                    Ok(Value::U64(tid))
+                if scope.limit.is_some_and(|limit| scope.ready.len() >= limit) {
+                    self.run_ready_child(&mut scope, span, caps, tracer)?;
                 }
+                let tid = if scope.failed == 0 {
+                    scope.admitted += 1;
+                    scope.ready.push_back(PendingChild {
+                        function: task_fn, on_cancel, discard, context: ctx_arg,
+                    });
+                    scope.admitted
+                } else {
+                    // Rejected: generated parent code still owns the context.
+                    0
+                };
+                self.task_scopes.insert(sid, scope);
+                Ok(Value::U64(tid))
             }
             MirIntrinsic::TaskScopeJoin => {
                 let sid = arg_u64(&args, 0, "TaskScopeJoin")?;
-                let Some((items, _, failed)) = self.task_scopes.remove(&sid) else {
+                let Some(mut scope) = self.task_scopes.remove(&sid) else {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope double-join", span));
                 };
                 self.free_count += 1;
-                if failed != 0 {
-                    Ok(Value::I32(failed))
-                } else {
-                    self.run_vm_task_items(&items, span, caps, tracer)
+                while !scope.ready.is_empty() {
+                    self.run_ready_child(&mut scope, span, caps, tracer)?;
                 }
+                Ok(Value::I32(scope.failed))
             }
             MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
                 let _threads = arg_u64(&args, 0, "ParForReduce")?;

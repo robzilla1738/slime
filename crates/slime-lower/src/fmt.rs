@@ -855,11 +855,10 @@ impl MirLowerCtx<'_> {
                     return Operand::Const(ConstValue::Unit);
                 }
                 Ty::Str => {
-                    let val = self.lower_expr(bc, &arg.value);
-                    let op = self.freeze_call_operand(bc, val, span);
+                    let place = self.materialize_place(bc, &arg.value, false, span);
                     bc.emit(Statement::Print {
                         format: slime_mir::PrintFormat::Str,
-                        value: Some(op),
+                        value: Some(Operand::Copy(place)),
                         newline,
                         span,
                     });

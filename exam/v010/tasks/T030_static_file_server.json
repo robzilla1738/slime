@@ -1,0 +1,44 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T030",
+  "slug": "static_file_server",
+  "title": "Static file request handler",
+  "category": "servers",
+  "rust_shape": true,
+  "rust_shape_note": "tower-http ServeDir style static file resolution",
+  "prompt": "Read one request path line from standard input. The current granted filesystem directory contains the site files. Reject any path containing a `..` segment with `403`. Map `/` to `index.html`; otherwise strip the leading `/`. If the file is absent print `404`. If present, print `200`, then `Content-Type: <type>`, then `Content-Length: <byte length>`, then an empty line, then the file text followed by one newline. Content types: `.html`/`.htm` -> `text/html`, `.css` -> `text/css`, `.js` -> `application/javascript`, `.txt` -> `text/plain`, anything else -> `application/octet-stream`.",
+  "capabilities": [
+    "Stdio",
+    "Fs"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "index",
+      "stdin": "/\n",
+      "files": {
+        "index.html": "<h1>hi</h1>",
+        "style.css": "body{}"
+      },
+      "expected_stdout": "200\nContent-Type: text/html\nContent-Length: 11\n\n<h1>hi</h1>\n"
+    },
+    {
+      "name": "css",
+      "stdin": "/style.css\n",
+      "files": {
+        "index.html": "<h1>hi</h1>",
+        "style.css": "body{}"
+      },
+      "expected_stdout": "200\nContent-Type: text/css\nContent-Length: 6\n\nbody{}\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T030.json"
+}
