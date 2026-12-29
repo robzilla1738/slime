@@ -1,0 +1,31 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let p = input.split_whitespace()
+    if p.len() != 4usize { println("ERR"); return }
+    let mut m: Vec<f64> = Vec.new()
+    for t in p { match t.as_str().parse.<i64>() { Ok(v) => m.push(v.to_f64()), Err(_) => { println("ERR"); return } } }
+    let mut x = 1.0f64; let mut y = 0.0f64
+    let mut it = 0usize
+    while it < 3usize {
+        let nx = m[0usize] * x + m[1usize] * y
+        let ny = m[2usize] * x + m[3usize] * y
+        let ax = if nx < 0.0f64 { -nx } else { nx }
+        let ay = if ny < 0.0f64 { -ny } else { ny }
+        let mx = if ax > ay { ax } else { ay }
+        if mx == 0.0f64 { println("ERR"); return }
+        x = nx / mx; y = ny / mx
+        it += 1usize
+    }
+    println("v=({x:.4},{y:.4})")
+}

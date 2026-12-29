@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T027",
+  "slug": "http_router_match",
+  "title": "Path-parameter router",
+  "category": "servers",
+  "rust_shape": true,
+  "rust_shape_note": "axum/actix style route table with :param captures",
+  "prompt": "Read from standard input: line 1 is the request method, line 2 is the request target, line 3 is an integer route count N, and the next N lines are routes `METHOD PATTERN HANDLER`. Ignore any query string after `?` in the target. A route matches when methods are equal and path segments (split on `/`, ignoring empty segments) have the same count; a pattern segment beginning with `:` matches any one segment and captures it under its name. Check routes in input order and use the first match. On a match print `route <HANDLER>` then one `param <name>=<segment>` line for each captured parameter in segment order; otherwise print `no route`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "GET\n/api/users/42\n2\nGET /api/users/:id users.show\nPOST /api/orders orders.create\n",
+      "expected_stdout": "route users.show\nparam id=42\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "POST\n/orders\n1\nGET /orders list\n",
+      "expected_stdout": "no route\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T027.json"
+}

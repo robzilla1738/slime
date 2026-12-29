@@ -1,0 +1,30 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut seen: Map<String, bool> = Map.new()
+    let mut uniq: Vec<String> = Vec.new()
+    let mut total = 0i64
+    for line in input.lines() {
+        if line.len() == 0usize { continue }
+        total += 1i64
+        if seen.get(line) == None {
+            seen.insert(String.from(line), true)
+            uniq.push(String.from(line))
+        }
+    }
+    for u in uniq {
+        println(u)
+    }
+    let n = seen.len()
+    println("unique={n} total={total}")
+}

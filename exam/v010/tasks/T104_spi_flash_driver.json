@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T104",
+  "slug": "spi_flash_driver",
+  "title": "SPI NOR flash command driver",
+  "category": "device_drivers",
+  "rust_shape": true,
+  "rust_shape_note": "embedded SPI flash write-enable/read/erase driver",
+  "prompt": "Simulate an 8-byte SPI NOR flash initialized to zeros with a write-enable latch initially false. Commands: `WREN` sets the latch and prints `ok`; `WRITE <addr> <value>` requires the latch set (it is cleared after any write attempt that reaches the validity check), 0<=addr<8, 0<=value<=255, else prints `err`; a valid write stores the value and prints `ok`; `READ <addr>` prints the value or `err` if out of range; `ERASE` zeroes all 8 bytes and prints `ok`; anything else prints `err`. Finally print `mem=<8 comma-separated decimal byte values>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "WRITE 0 5\nWREN\nWRITE 0 5\nREAD 0\n",
+      "expected_stdout": "err\nok\nok\n5\nmem=5,0,0,0,0,0,0,0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "WREN\nWRITE 8 1\nWRITE 2 3\n",
+      "expected_stdout": "ok\nerr\nok\nmem=0,0,3,0,0,0,0,0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T104.json"
+}

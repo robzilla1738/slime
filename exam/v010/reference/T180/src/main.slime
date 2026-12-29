@@ -1,0 +1,25 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let p = input.split_whitespace()
+    if p.len() != 6usize { println("ERR"); return }
+    let mut v: Vec<f64> = Vec.new()
+    for t in p {
+        match t.as_str().parse.<i64>() { Ok(x) => v.push(x.to_f64()), Err(_) => { println("ERR"); return } }
+    }
+    let det = v[0usize] * v[3usize] - v[1usize] * v[2usize]
+    if det == 0.0f64 { println("no_solution"); return }
+    let x = (v[4usize] * v[3usize] - v[1usize] * v[5usize]) / det
+    let y = (v[0usize] * v[5usize] - v[4usize] * v[2usize]) / det
+    println("x={x:.2} y={y:.2}")
+}

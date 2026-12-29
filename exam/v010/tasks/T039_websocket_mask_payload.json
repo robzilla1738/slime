@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T039",
+  "slug": "websocket_mask_payload",
+  "title": "WebSocket client payload masker",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: a 4-byte masking key written as 8 hexadecimal digits, and an ASCII payload (may be empty). Apply the RFC 6455 client masking operation: XOR payload byte `i` with key byte `i % 4` (keys given in network order). Print the masked payload bytes as lowercase hexadecimal with no spaces, followed by one newline. If the key line is not exactly 8 valid hex digits, print `ERR`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "37fa213d\nHello\n",
+      "expected_stdout": "7f9f4d5158\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "00000000\nabc\n",
+      "expected_stdout": "616263\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T039.json"
+}

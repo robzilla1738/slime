@@ -1,0 +1,63 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut kvs: Map<String, String> = Map.new()
+    let mut flags: Map<String, bool> = Map.new()
+    let mut pos: Vec<String> = Vec.new()
+    let mut shorts = 0i64
+    let mut saw_term = false
+    let mut term = false
+    for line in input.lines() {
+        if term {
+            pos.push(String.from(line))
+            continue
+        }
+        if line == "--" {
+            saw_term = true
+            term = true
+            continue
+        }
+        if line.starts_with("--") && line.len() > 2usize {
+            let rest = line[2usize..line.len()]
+            match rest.split_once("=") {
+                Some((k, v)) => {
+                    if k.len() > 0usize { kvs.insert(String.from(k), String.from(v)) }
+                },
+                None => { flags.insert(String.from(rest), true) },
+            }
+        } else if line.starts_with("-") && line.len() > 1usize {
+            shorts += 1i64
+        } else {
+            pos.push(String.from(line))
+        }
+    }
+    let mut fkeys = flags.keys()
+    fkeys.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    let mut kkeys = kvs.keys()
+    kkeys.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    let nk = kkeys.len()
+    let nf = fkeys.len()
+    let np = pos.len()
+    let ts = if saw_term { "yes" } else { "no" }
+    println("kvs={nk} flags={nf} short={shorts} pos={np} term={ts}")
+    for k in kkeys {
+        let v = match kvs.get(k.as_str()) { Some(x) => x, None => "" }
+        println("kv {k}={v}")
+    }
+    for f in fkeys {
+        println("flag {f}")
+    }
+    for p in pos {
+        println("pos {p}")
+    }
+}

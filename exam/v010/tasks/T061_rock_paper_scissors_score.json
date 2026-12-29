@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T061",
+  "slug": "rock_paper_scissors_score",
+  "title": "Rock-paper-scissors scorecard",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines from standard input, each with two space-separated moves for player A and player B using `R`, `P`, `S`. Ignore lines that are blank or do not have exactly two valid moves. Count A's wins, losses and draws under standard rock-paper-scissors rules. Print `wins=<w> losses=<l> draws=<d>` followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "R S\nP R\nS S\n",
+      "expected_stdout": "wins=2 losses=0 draws=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "R P\n",
+      "expected_stdout": "wins=0 losses=1 draws=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T061.json"
+}

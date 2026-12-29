@@ -1,0 +1,61 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+const HEX: str = "0123456789abcdef"
+
+fn hex2(b: u8) -> u8 { HEX[(b >> 4u32).to_usize()..(b >> 4u32).to_usize() + 1usize].as_bytes()[0u32] }
+fn hex2l(b: u8) -> u8 { HEX[(b & 15u8).to_usize()..(b & 15u8).to_usize() + 1usize].as_bytes()[0u32] }
+
+fn hex8(v: usize) -> String {
+    let mut s = String.new()
+    let mut shift = 28i32
+    while shift >= 0i32 {
+        let nib = ((v >> shift.to_u32()) & 15usize).to_usize()
+        let _ = s.push_scalar(HEX[nib..nib + 1usize].as_bytes()[0u32].to_u32())
+        shift -= 4i32
+    }
+    s
+}
+
+pub fn main() uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    let mut off = 0usize
+    while off < bytes.len() {
+        let mut line = hex8(off)
+        line.push_str(": ")
+        let mut j = 0usize
+        while j < 16usize {
+            if off + j < bytes.len() {
+                let b = bytes[off + j]
+                let _ = line.push_scalar(hex2(b).to_u32())
+                let _ = line.push_scalar(hex2l(b).to_u32())
+                let _ = line.push_scalar(32u32)
+            } else {
+                line.push_str("   ")
+            }
+            j += 1usize
+        }
+        line.push_str(" |")
+        let mut k = 0usize
+        while k < 16usize && off + k < bytes.len() {
+            let b = bytes[off + k]
+            let ch = if b >= 32u8 && b <= 126u8 { b } else { 46u8 }
+            let _ = line.push_scalar(ch.to_u32())
+            k += 1usize
+        }
+        line.push_str("|")
+        println(line)
+        off += 16usize
+    }
+}

@@ -1,0 +1,37 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T050",
+  "slug": "loopback_tcp_echo_selftest",
+  "title": "Loopback TCP echo server self-test",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line from standard input (trim trailing newline) as the payload. Inside the same program, create a loopback TCP listener on an ephemeral port (`Net.tcp_listen(SockAddr.loopback(0))`), connect a client to it, accept the server connection, write the payload bytes from the client, read them on the server (up to 256 bytes), and print `echo=<received text>`. Close all handles. Use the documented capability operations and a deadline. Output one line followed by a newline; on any operation failure print `<op>_err` and exit non-zero.",
+  "capabilities": [
+    "Stdio",
+    "Net",
+    "Clock"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ping\n",
+      "expected_stdout": "echo=ping\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "slime loopback\n",
+      "expected_stdout": "echo=slime loopback\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T050.json"
+}

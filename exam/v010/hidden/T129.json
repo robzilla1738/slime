@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T129",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "Q a|A\nA a\n",
+      "expected_stdout": "ok\ncorrect\nscore=1/1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "Q x|y\nQ p|q\nA y\nSCORE\n",
+      "expected_stdout": "ok\nok\ncorrect\nscore=1/1\nscore=1/1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "A x\n",
+      "expected_stdout": "err\nscore=0/0\n"
+    }
+  ]
+}

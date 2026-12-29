@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T073",
+  "slug": "go_stone_liberty_proxy",
+  "title": "Board stone liberty counter",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read five lines of five characters from standard input using `.` empty, `B` black, `W` white. Count white stones (`W`) that have no orthogonally adjacent `.` cell (a simplified liberty check; ignore connected groups and captures). Print `captured=<count>` followed by one newline, or `ERR` if the board is not exactly 5x5 lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "WWB..\nB....\n.....\n.....\n.....\n",
+      "expected_stdout": "captured=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "WW...\nW.W..\n.....\n.....\n.....\n",
+      "expected_stdout": "captured=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T073.json"
+}

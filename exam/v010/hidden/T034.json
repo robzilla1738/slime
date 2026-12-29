@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T034",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "PUT /a HTTP/1.1\ncontent-length: 0\n\n",
+      "expected_stdout": "complete\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "GET / HTTP/1.1\r\n\r\n",
+      "expected_stdout": "bad request\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "POST / HTTP/1.1\r\n\r\nx",
+      "expected_stdout": "missing\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+      "expected_stdout": "invalid\n"
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn valid_name(n: str) -> bool {
+    let b = n.as_bytes()
+    if b.len() == 0usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i += 1usize
+    }
+    true
+}
+pub fn main() uses { Stdio, Fs } {
+    let input = read_stdin()
+    for raw in input.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize { continue }
+        let p = line.split(" ")
+        let cmd = p[0usize]
+        if cmd == "NEW" && p.len() >= 2usize {
+            let name = p[1usize]
+            if !valid_name(name) { println("err"); continue }
+            match Fs.exists(name) {
+                Ok(true) => println("err"),
+                Ok(false) => match Fs.write_atomic(name, "".as_bytes()) { Ok(_) => println("ok"), Err(_) => println("err") },
+                Err(_) => println("err"),
+            }
+        } else if cmd == "APPEND" && p.len() >= 2usize {
+            let name = p[1usize]
+            if !valid_name(name) { println("err"); continue }
+            let prefix = 7usize + name.len() + 1usize
+            let add = if prefix <= line.len() { line[prefix..line.len()] } else { "" }
+            let mut old = String.new()
+            match Fs.read_bytes(name) {
+                Ok(b) => { old = match str.from_utf8(b.as_slice()) { Ok(s) => s, Err(_) => String.new() } },
+                Err(_) => {},
+            }
+            old.push_str(add)
+            old.push_str("\n")
+            match Fs.write_atomic(name, old.as_bytes()) { Ok(_) => println("ok"), Err(_) => println("err") }
+        } else if cmd == "READ" && p.len() >= 2usize {
+            let name = p[1usize]
+            if !valid_name(name) { println("missing"); continue }
+            match Fs.read_bytes(name) {
+                Ok(b) => {
+                    let content = match str.from_utf8(b.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+                    println("content:")
+                    for l in content.lines() { println(l) }
+                },
+                Err(_) => println("missing"),
+            }
+        } else if cmd == "LIST" {
+            match Fs.read_dir(".") {
+                Ok(entries) => {
+                    let mut names: Vec<String> = Vec.new()
+                    for e in entries { names.push(String.from(e.as_str())) }
+                    names.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+                    let mut s = String.new()
+                    s.push_str("files=")
+                    let mut i = 0usize
+                    while i < names.len() {
+                        if i > 0usize { s.push_str(",") }
+                        s.push_str(names[i].as_str())
+                        i += 1usize
+                    }
+                    println(s)
+                },
+                Err(_) => println("files="),
+            }
+        } else if cmd == "DELETE" && p.len() >= 2usize {
+            let name = p[1usize]
+            if !valid_name(name) { println("missing"); continue }
+            match Fs.exists(name) {
+                Ok(true) => match Fs.remove(name) { Ok(_) => println("deleted"), Err(_) => println("err") },
+                _ => println("missing"),
+            }
+        } else { println("err") }
+    }
+}

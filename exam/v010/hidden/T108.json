@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T108",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "X 10\nY 4\nZ 7\n",
+      "expected_stdout": "X count=1 sum=10 min=10 max=10\nY count=1 sum=4 min=4 max=4\nZ count=1 sum=7 min=7 max=7\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "bad\nX nope\n",
+      "expected_stdout": "X count=0 sum=0 min=0 max=0\nY count=0 sum=0 min=0 max=0\nZ count=0 sum=0 min=0 max=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "",
+      "expected_stdout": "X count=0 sum=0 min=0 max=0\nY count=0 sum=0 min=0 max=0\nZ count=0 sum=0 min=0 max=0\n"
+    }
+  ]
+}

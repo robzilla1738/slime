@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T103",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1 1\n2 1\n3 1\n4 0\n5 0\n6 0\n",
+      "expected_stdout": "change tick=3 level=1\nchange tick=6 level=0\nstate=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1 1\n2 1\n",
+      "expected_stdout": "state=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "1 2\n2 1\n3 1\n4 1\n",
+      "expected_stdout": "change tick=4 level=1\nstate=1\n"
+    }
+  ]
+}

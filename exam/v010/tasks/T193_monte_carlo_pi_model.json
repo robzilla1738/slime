@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T193",
+  "slug": "monte_carlo_pi_model",
+  "title": "Deterministic Monte Carlo pi estimate",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: unsigned 32-bit seed and positive sample count N. Use xorshift32 (`x ^= x<<13; x ^= x>>17; x ^= x<<5` on wrapping u32, replacing seed 0 with 1831565813). For each of N trials draw two successive xorshift u32 outputs, map each sample `v % 1000` to [0,999], and count trials with `x*x + y*y <= 1000000`. Print `hits=<count> estimate_ppm=<hits*4*1000000/N using integer division>`. Print `ERR` for malformed input/N<=0.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "42 1000\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 10\n",
+      "expected_stdout": "ERR\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T193.json"
+}

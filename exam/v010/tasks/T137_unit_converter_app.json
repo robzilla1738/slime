@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T137",
+  "slug": "unit_converter_app",
+  "title": "Unit conversion calculator",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<integer value> <from> <to>` from standard input. Supported exact integer conversions (truncating integer division): `km`->`mi`: v*621/1000; `mi`->`km`: v*1609/1000; `c`->`f`: v*9/5+32; `f`->`c`: (v-32)*5/9; `kg`->`lb`: v*2205/1000; `lb`->`kg`: v*4536/10000. Print each result on its own line, `err` for unsupported pairs or non-integer values, and ignore non-three-token lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10 km mi\n100 c f\n",
+      "expected_stdout": "6\n212\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "32 f c\n5 kg lb\n",
+      "expected_stdout": "0\n11\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T137.json"
+}

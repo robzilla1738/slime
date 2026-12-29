@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T082",
+  "slug": "page_table_translation",
+  "title": "Virtual page table translation",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read page-table commands from standard input, one per line: `MAP <vpn> <ppn>` installs or replaces a mapping and prints `ok`; `UNMAP <vpn>` removes a mapping and prints `ok`, or `fault` if absent; `ACCESS <vpn>` prints `ppn=<value>` or `fault`; any other non-empty line prints `err`. VPN and PPN are decimal integers. Finally print `mappings=<number of installed mappings>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "MAP 1 100\nACCESS 1\nUNMAP 1\nACCESS 1\n",
+      "expected_stdout": "ok\nppn=100\nok\nfault\nmappings=0\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "ACCESS 5\n",
+      "expected_stdout": "fault\nmappings=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T082.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T020",
+  "slug": "top_k_words",
+  "title": "Top-k word ranking",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: the first line is an integer K, and all remaining lines form a text. Extract words as maximal ASCII alphanumeric runs, lowercased. Print up to K distinct words ordered by descending count, breaking ties by ascending word bytes, one per line as `<word> <count>`. Then print `distinct=<number of distinct words>` on its own line. If K is zero or negative, print only the `distinct=` line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\nthe cat the hat the\n",
+      "expected_stdout": "the 3\ncat 1\ndistinct=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5\na b a c\n",
+      "expected_stdout": "a 2\nb 1\nc 1\ndistinct=3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T020.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T010",
+  "slug": "caesar_cipher_cli",
+  "title": "Caesar cipher filter",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: an integer shift (may be negative or larger than 26), then a single line of ASCII text. Rotate ASCII `a-z` and `A-Z` forward by the shift modulo 26, preserving case; leave every other byte unchanged. Print the transformed line followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3\nabc XYZ!\n",
+      "expected_stdout": "def ABC!\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "-1\nbca\n",
+      "expected_stdout": "abz\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T010.json"
+}

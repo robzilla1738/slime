@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T092",
+  "slug": "interrupt_vector_dispatch",
+  "title": "Interrupt vector priority order",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is an integer count N; the next N lines are `<irq> <priority> <handler>` where irq and priority are integers. Sort the handlers by ascending priority number, breaking ties by ascending irq number, and print `<irq> <handler>` for each on its own line. Finally print `count=<number of valid handler lines>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\n5 1 timer\n3 0 uart\n",
+      "expected_stdout": "3 uart\n5 timer\ncount=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\n1 2 c\n2 2 a\n3 1 b\n",
+      "expected_stdout": "3 b\n1 c\n2 a\ncount=3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T092.json"
+}

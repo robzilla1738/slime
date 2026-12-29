@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T184",
+  "slug": "markov_transition_model",
+  "title": "Markov next-state predictor",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read state transition observations `<from> <to>` from standard input (ignore malformed lines). For each distinct from-state sorted by name, choose the most frequent to-state, breaking count ties by lexicographically smallest to-state, and print `<from>-><to> count=<count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a b\na c\na b\nb c\n",
+      "expected_stdout": "a->b count=2\nb->c count=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x y\n",
+      "expected_stdout": "x->y count=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T184.json"
+}

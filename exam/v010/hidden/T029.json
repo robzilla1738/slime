@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T029",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1 add -5 8\n2 echo x\n",
+      "expected_stdout": "{\"id\":1,\"result\":3}\n{\"id\":2,\"result\":\"x\"}\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1 unknown\n",
+      "expected_stdout": "{\"id\":1,\"error\":\"method not found\"}\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "10 add 20 22\n11 echo slime\n12 bad\n",
+      "expected_stdout": "{\"id\":10,\"result\":42}\n{\"id\":11,\"result\":\"slime\"}\n{\"id\":12,\"error\":\"method not found\"}\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "",
+      "expected_stdout": ""
+    }
+  ]
+}

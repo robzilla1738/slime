@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T144",
+  "slug": "pomodoro_timer_log",
+  "title": "Pomodoro session log",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input: `START <minutes>` begins a session with integer minutes and prints `ok` (or `err` invalid/non-integer); `END` ends an active session, adds its minutes to the total, increments the session count, prints `ok`, or prints `err` if no session is active; `REPORT` prints `sessions=<count> total=<minutes>`; other lines print `err`. Finally print `sessions=<count> total=<minutes>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "START 25\nEND\nREPORT\n",
+      "expected_stdout": "ok\nok\nsessions=1 total=25\nsessions=1 total=25\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "END\nSTART x\n",
+      "expected_stdout": "err\nerr\nsessions=0 total=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T144.json"
+}

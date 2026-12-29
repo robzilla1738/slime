@@ -1,0 +1,42 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let toks = input.split_whitespace()
+    let mut xs: Vec<i64> = Vec.new()
+    for t in toks { match t.as_str().parse.<i64>() { Ok(v) => xs.push(v), Err(_) => {} } }
+    let n = xs.len()
+    if n == 0usize { println("count=0"); return }
+    let mut s = 0i64
+    let mut i = 0usize
+    while i < n { s += xs[i]; i += 1usize }
+    let mean = s / n.to_i64()
+    xs.sort_by(|a, b| a < b)
+    let median = if n % 2usize == 1usize { xs[n / 2usize] } else { (xs[n / 2usize - 1usize] + xs[n / 2usize]) / 2i64 }
+    let mut uniq: Vec<i64> = Vec.new(); let mut uc: Vec<i64> = Vec.new()
+    i = 0usize
+    while i < n {
+        let v = xs[i]
+        if uniq.len() > 0usize && uniq[uniq.len() - 1usize] == v { uc[uc.len() - 1usize] += 1i64 }
+        else { uniq.push(v); uc.push(1i64) }
+        i += 1usize
+    }
+    let mut best = 0usize
+    let mut j = 1usize
+    while j < uniq.len() {
+        if uc[j] > uc[best] || (uc[j] == uc[best] && uniq[j] < uniq[best]) { best = j }
+        j += 1usize
+    }
+    let mode = uniq[best]
+    let distinct = uniq.len()
+    println("count={n} sum={s} mean={mean} median={median} mode={mode} distinct={distinct}")
+}

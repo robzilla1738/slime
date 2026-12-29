@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T097",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "FORK 0\nFORK 0\nPS\n",
+      "expected_stdout": "pid=1 ppid=0\npid=2 ppid=0\nps=1,2\nlive=2\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "PS\n",
+      "expected_stdout": "ps=\nlive=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "FORK 0\nFORK 1\nEXIT 1\nFORK 1\n",
+      "expected_stdout": "pid=1 ppid=0\npid=2 ppid=1\nok\nerr\nlive=1\n"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T195",
+  "slug": "trapezoid_integral_model",
+  "title": "Trapezoid rule for x squared",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read three whitespace-separated integers `a b n` from standard input (n positive) for integral of f(x)=x^2 from a to b. Use n intervals with sample points `x_i = a + (b-a)*i/n` using integer division, and trapezoid sum `num = f(a)+f(b) + 2*sum_{i=1}^{n-1} f(x_i)`, denominator `2*n`, width `(b-a)`. Compute `integral_scaled = round_half_away_from_zero(num * (b-a) * 1000 / (2*n))` as integer thousandths and print `integral=<sign><whole>.<zero-padded 3 digits>`. Print `ERR` for malformed input or n<=0.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "0 2 2\n",
+      "expected_stdout": "integral=3.000\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0 1 1\n",
+      "expected_stdout": "integral=0.500\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T195.json"
+}

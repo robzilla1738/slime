@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T003",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\"\",\"x\"\n,\n\"a,b,c\"\n",
+      "expected_stdout": "row 1: 2 fields: |x\nrow 2: 2 fields: |\nrow 3: 1 fields: a,b,c\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "one\n\"tail\"\n\"unterminated,still\n",
+      "expected_stdout": "row 1: 1 fields: one\nrow 2: 1 fields: tail\nrow 3: 1 fields: unterminated,still\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "\"a\"\"b\",c\n",
+      "expected_stdout": "row 1: 2 fields: a\"b|c\n"
+    }
+  ]
+}

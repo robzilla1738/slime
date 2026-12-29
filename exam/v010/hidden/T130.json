@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T130",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "ADD a 1\nADD a 2\nGET a\n",
+      "expected_stdout": "ok\nok\n2\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "LIST\n",
+      "expected_stdout": "list=\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "GET x\n",
+      "expected_stdout": "missing\n"
+    }
+  ]
+}

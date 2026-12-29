@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T046",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "ACQUIRE x\nRELEASE x\nCLOSE x\n",
+      "expected_stdout": "err\nerr\nerr\nopen=0 busy=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "OPEN a\nOPEN a\nACQUIRE a\nRELEASE a\nRELEASE a\n",
+      "expected_stdout": "ok\nerr\nok\nok\nerr\nopen=1 busy=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "bad line\n",
+      "expected_stdout": "open=0 busy=0\n"
+    }
+  ]
+}

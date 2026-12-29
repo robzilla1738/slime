@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T031",
+  "slug": "query_string_parser",
+  "title": "URL query string parser",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one URL query string line from standard input and trim surrounding whitespace (may be empty, without leading `?`). Split on `&`; split each pair on the first `=` (missing `=` means empty value). Percent-decode valid `%HH` hex escapes into bytes and decode `+` as a space; an invalid `%` escape is kept literally. Later duplicate keys overwrite earlier values. Print surviving pairs sorted by key as `key=value`, then `count=<number of distinct keys>`. Ignore empty pairs.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a=1&b=hello+world&c=%2Fpath\n",
+      "expected_stdout": "a=1\nb=hello world\nc=/path\ncount=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x=1&x=2&y=\n",
+      "expected_stdout": "x=2\ny=\ncount=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T031.json"
+}

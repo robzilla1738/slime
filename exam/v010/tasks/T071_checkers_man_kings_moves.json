@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T071",
+  "slug": "checkers_man_kings_moves",
+  "title": "Checkers one-move generator",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line with a checkers piece letter (`r`/`R` for red, `b`/`B` for black; uppercase is a king, lowercase a man) and a square like `c3`. On an otherwise empty 8x8 board, red men move toward decreasing ranks and black men toward increasing ranks; kings move one step along any diagonal. List every legal one-step diagonal destination in ascending lexicographic order (file letter then rank digit), space-separated on one line, or `none` if there are no moves. Print `ERR` for malformed input.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "r c3\n",
+      "expected_stdout": "b2 b4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "R d4\n",
+      "expected_stdout": "c3 c5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T071.json"
+}

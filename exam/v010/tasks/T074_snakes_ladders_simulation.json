@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T074",
+  "slug": "snakes_ladders_simulation",
+  "title": "Snakes-and-ladders roll simulator",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line of space-separated die rolls (each integer 1..6) from standard input. A token starts at square 0 on a 20-square board. For each roll move forward that many squares, clamped at square 20. Ladders jump forward: 3 -> 11 and 8 -> 15. Snakes slide back: 14 -> 5 and 17 -> 7. Apply a jump immediately after landing on its square (only one jump per roll). Print `pos=<final square>` followed by one newline, or `ERR` for empty/invalid rolls.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "6 6 3\n",
+      "expected_stdout": "pos=15\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "4 4 6\n",
+      "expected_stdout": "pos=20\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T074.json"
+}

@@ -1,0 +1,43 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut answers: Vec<String> = Vec.new()
+    let mut idx = 0usize
+    let mut score = 0i64
+    let mut total = 0i64
+    for raw in input.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize { continue }
+        if line.starts_with("Q ") {
+            let body = line[2usize..line.len()]
+            match body.split_once("|") {
+                Some((_q, a)) => { answers.push(String.from(a.trim())); println("ok") },
+                None => println("err"),
+            }
+        } else if line.starts_with("A ") {
+            let ans = line[2usize..line.len()].trim()
+            if idx >= answers.len() { println("err") }
+            else {
+                total += 1i64
+                let want = answers[idx].as_str()
+                if ans.to_lowercase().as_str() == want.to_lowercase().as_str() {
+                    score += 1i64; println("correct")
+                } else { println("wrong {want}") }
+                idx += 1usize
+            }
+        } else if line == "SCORE" {
+            println("score={score}/{total}")
+        } else { println("err") }
+    }
+    println("score={score}/{total}")
+}

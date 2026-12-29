@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T187",
+  "slug": "dft_magnitude_calc",
+  "title": "Small DFT magnitude calculation",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is N (must be 2 or 4); line 2 is N space-separated integers x[0..N-1]. For each k=0..N-1 compute the DFT component `re = sum_t x[t]*cos(2*pi*k*t/N)`, `im = sum_t -x[t]*sin(2*pi*k*t/N)`, magnitude `sqrt(re^2+im^2)` and print `k=<k> mag=<:.2>` formatted to two decimals. Print `ERR` for malformed input or unsupported N.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\n1 3\n",
+      "expected_stdout": "k=0 mag=4.00\nk=1 mag=2.00\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "4\n1 0 0 1\n",
+      "expected_stdout": "k=0 mag=2.00\nk=1 mag=1.41\nk=2 mag=0.00\nk=3 mag=1.41\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T187.json"
+}

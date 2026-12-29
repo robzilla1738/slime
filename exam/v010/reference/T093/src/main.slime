@@ -1,0 +1,30 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let toks = input.split_whitespace()
+    let mut kv: Map<String, String> = Map.new()
+    let mut flags: Map<String, bool> = Map.new()
+    for t in toks {
+        match t.as_str().split_once("=") {
+            Some((k, v)) => { if k.len() > 0usize { kv.insert(String.from(k), String.from(v)) } },
+            None => { flags.insert(String.from(t.as_str()), true) },
+        }
+    }
+    let mut kk = kv.keys(); kk.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    let mut fk = flags.keys(); fk.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    for k in kk {
+        let v = match kv.get(k.as_str()) { Some(x) => x, None => "" }
+        println("{k}={v}")
+    }
+    for f in fk { println(f) }
+}

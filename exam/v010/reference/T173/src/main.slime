@@ -1,0 +1,40 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut a: Vec<i64> = Vec.new(); let mut b: Vec<i64> = Vec.new(); let mut c: Vec<i64> = Vec.new(); let mut raw: Vec<String> = Vec.new()
+    for line in input.lines() {
+        let p = line.trim().split_whitespace()
+        if p.len() != 3usize { continue }
+        let x = match p[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        let y = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        let z = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        a.push(x); b.push(y); c.push(z); raw.push(String.from(line.trim()))
+    }
+    let n = a.len()
+    let mut order: Vec<usize> = Vec.new(); let mut i = 0usize
+    while i < n { order.push(i); i += 1usize }
+    let mut x = 0usize
+    while x < n {
+        let mut best = x; let mut y = x + 1usize
+        while y < n {
+            let ii = order[y]; let jj = order[best]
+            let less = a[ii] < a[jj] || (a[ii] == a[jj] && (b[ii] > b[jj] || (b[ii] == b[jj] && c[ii] < c[jj])))
+            if less { best = y }
+            y += 1usize
+        }
+        if best != x { let tmp = order[x]; order[x] = order[best]; order[best] = tmp }
+        x += 1usize
+    }
+    i = 0usize
+    while i < n { println(raw[order[i]].as_str()); i += 1usize }
+}

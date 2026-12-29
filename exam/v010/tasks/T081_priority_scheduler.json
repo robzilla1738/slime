@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T081",
+  "slug": "priority_scheduler",
+  "title": "Priority job scheduler",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read non-empty lines `<id> <priority> <burst>` from standard input. All jobs are available at time 0; schedule them non-preemptively in ascending priority number (smaller number runs first), breaking ties by ascending id bytes. Print `<id> end=<cumulative finish time>` in execution order, then `total=<sum of bursts>` on its own line. Ignore malformed lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a 2 5\nb 1 3\nc 2 2\n",
+      "expected_stdout": "b end=3\na end=8\nc end=10\ntotal=10\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "low 10 1\nhigh 0 4\n",
+      "expected_stdout": "high end=4\nlow end=5\ntotal=5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T081.json"
+}

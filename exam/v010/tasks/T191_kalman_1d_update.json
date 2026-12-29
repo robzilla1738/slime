@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T191",
+  "slug": "kalman_1d_update",
+  "title": "1D Kalman filter update",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is four integer values `x p q r` (initial estimate, initial covariance, process noise, measurement noise); each later non-empty line is an integer measurement z. For each measurement: predict `p = p + q`; gain `k = p/(p+r)`; update `x = x + k*(z-x)`; then `p = (1-k)*p`. Print `x=<:.4> p=<:.4>` formatted to four decimal places after all measurements. Print `ERR` if malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "0 1 1 1\n10\n20\n",
+      "expected_stdout": "x=15.0000 p=0.6250\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5 2 0 2\n7\n",
+      "expected_stdout": "x=6.0000 p=1.0000\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T191.json"
+}

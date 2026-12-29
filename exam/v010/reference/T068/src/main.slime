@@ -1,0 +1,43 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 5usize { println("ERR"); return }
+    let mut g: Vec<u8> = Vec.new()
+    let mut total = 0i64
+    let mut r = 0usize
+    while r < 5usize {
+        let row = lines[r].as_bytes()
+        if row.len() != 5usize { println("ERR"); return }
+        let mut c = 0usize
+        while c < 5usize { g.push(row[c]); if row[c] == 35u8 { total += 1i64 }; c += 1usize }
+        r += 1usize
+    }
+    let shots = if lines.len() > 5usize { lines[5usize].split_whitespace() } else { Vec.<String>.new() }
+    let mut cell_hit: [bool; 25] = [false; 25]
+    let mut misses = 0i64
+    for sh in shots {
+        let b = sh.as_str().as_bytes()
+        if b.len() != 2usize || b[0] < 48u8 || b[0] > 52u8 || b[1] < 48u8 || b[1] > 52u8 { continue }
+        let rr = (b[0] - 48u8).to_usize()
+        let cc = (b[1] - 48u8).to_usize()
+        let idx = rr * 5usize + cc
+        if g[idx] == 35u8 { cell_hit[idx] = true } else { misses += 1i64 }
+    }
+    let mut hits = 0i64
+    let mut i = 0usize
+    while i < 25usize { if cell_hit[i] { hits += 1i64 }; i += 1usize }
+    let sunk = total > 0i64 && hits == total
+    let s = if sunk { "yes" } else { "no" }
+    println("hits={hits} misses={misses} sunk={s}")
+}

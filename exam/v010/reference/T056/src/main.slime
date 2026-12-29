@@ -1,0 +1,62 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let rows = input.lines()
+    if rows.len() != 6usize { println("invalid"); return }
+    let mut b: Vec<u8> = Vec.new()
+    let mut r = 0usize
+    while r < 6usize {
+        let line = rows[r].as_bytes()
+        if line.len() != 7usize { println("invalid"); return }
+        let mut c = 0usize
+        while c < 7usize { b.push(line[c]); c += 1usize }
+        r += 1usize
+    }
+    let mut pi = 0usize
+    while pi < 2usize {
+        let p = if pi == 0usize { 82u8 } else { 89u8 }
+        r = 0usize
+        while r < 6usize {
+            let mut c = 0usize
+            while c < 7usize {
+                let mut dirs = 0usize
+                while dirs < 4usize {
+                    let di = if dirs == 0usize { 0i64 } else { 1i64 }
+                    let dj = if dirs == 0usize || dirs == 1usize { 1i64 } else if dirs == 2usize { 0i64 } else { -1i64 }
+                    let mut ok = true
+                    let mut k = 0i64
+                    while k < 4i64 {
+                        let ni = r.to_i64() + di * k
+                        let nj = c.to_i64() + dj * k
+                        if ni < 0i64 || ni >= 6i64 || nj < 0i64 || nj >= 7i64 || b[ni.to_usize() * 7usize + nj.to_usize()] != p {
+                            ok = false; break
+                        }
+                        k += 1i64
+                    }
+                    if ok {
+                        if p == 82u8 { println("R") } else { println("Y") }
+                        return
+                    }
+                    dirs += 1usize
+                }
+                c += 1usize
+            }
+            r += 1usize
+        }
+        pi += 1usize
+    }
+    let mut full = true
+    let mut i = 0usize
+    while i < 42usize { if b[i] == 46u8 { full = false }; i += 1usize }
+    if full { println("draw") } else { println("none") }
+}

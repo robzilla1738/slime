@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T055",
+  "slug": "chess_move_validator",
+  "title": "Chess piece move validator",
+  "category": "games",
+  "rust_shape": true,
+  "rust_shape_note": "chess engine board legality helper on an empty board",
+  "prompt": "Read one line with three tokens: a piece letter (`K`, `Q`, `R`, `B`, `N`, `P` for white or lowercase for black), a source square like `b1`, and a destination square like `c3`. Coordinates are files `a`-`h` and ranks `1`-`8`. On an otherwise empty board, print `valid` if the piece can move from source to destination by its standard chess movement rule (knight L, bishop diagonal, rook orthogonal, queen either, king one king step, white pawn one rank forward, black pawn one rank backward; no castling, en passant or promotion), otherwise print `invalid`. Include one trailing newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "N b1 c3\n",
+      "expected_stdout": "valid\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "R a1 a3\n",
+      "expected_stdout": "valid\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T055.json"
+}

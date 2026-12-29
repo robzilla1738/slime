@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T144",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "START 10\nSTART 15\nEND\nEND\n",
+      "expected_stdout": "ok\nok\nok\nerr\nsessions=1 total=15\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "START 0\nEND\nREPORT\n",
+      "expected_stdout": "ok\nok\nsessions=1 total=0\nsessions=1 total=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "REPORT\n",
+      "expected_stdout": "sessions=0 total=0\nsessions=0 total=0\n"
+    }
+  ]
+}

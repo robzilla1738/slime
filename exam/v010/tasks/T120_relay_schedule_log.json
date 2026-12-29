@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T120",
+  "slug": "relay_schedule_log",
+  "title": "Relay on/off schedule accounting",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read relay commands `ON <tick>` and `OFF <tick>` from standard input (ignore other lines); sort events by tick, preserving input order for equal ticks. The relay starts off. Turning ON while already on or OFF while already off has no effect. When an ON..OFF interval closes print `interval=<start>..<end>`; if still on at end print `open=<start>`. Finally print `total_on=<sum of closed interval lengths>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ON 5\nOFF 9\nON 12\nOFF 15\n",
+      "expected_stdout": "interval=5..9\ninterval=12..15\ntotal_on=7\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "ON 3\nON 4\nOFF 7\n",
+      "expected_stdout": "interval=3..7\ntotal_on=4\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T120.json"
+}

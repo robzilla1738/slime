@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T121",
+  "slug": "battery_fuel_gauge",
+  "title": "Battery fuel gauge drain model",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is initial battery capacity (non-negative integer units); each later line is one drain amount in integer units (ignore blank/non-integer lines). Subtract drains in order; remaining capacity saturates at 0 and the first drain line (1-based among lines after the capacity line) that makes remaining <= 0 is recorded as the empty tick. Print `remaining=<clamped remaining> empty_at=<line-number or never>`. Print `ERR` for missing/negative/invalid capacity.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10\n3\n4\n5\n",
+      "expected_stdout": "remaining=0 empty_at=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5\n2\n1\n",
+      "expected_stdout": "remaining=2 empty_at=never\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T121.json"
+}

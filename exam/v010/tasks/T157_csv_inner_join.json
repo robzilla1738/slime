@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T157",
+  "slug": "csv_inner_join",
+  "title": "CSV inner join",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two CSV tables separated by a line equal to `---` (left then right). Each table has a header line and at least one data row; join key is the last column of the left header and the first column of the right header. Print the combined header (all left columns followed by right columns except the join key), then for each left row in order, every matching right row joined on equal key values (trimmed), comma-separated in order. Print `ERR` if the separator or valid headers are missing.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "id,name\n1,Ada\n2,Bob\n---\nid,city\n2,Paris\n1,Rome\n",
+      "expected_stdout": "id,name,city\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "k,a\nx,1\n---\nk,b\ny,2\n",
+      "expected_stdout": "k,a,b\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T157.json"
+}

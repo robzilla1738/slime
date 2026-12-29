@@ -1,0 +1,24 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let n = match input.trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if n < 0i64 { println("ERR"); return }
+    if n == 0i64 { println("0"); return }
+    let mut x = n
+    loop {
+        let y = (x + n / x) / 2i64
+        if y >= x { break }
+        x = y
+    }
+    println(x)
+}

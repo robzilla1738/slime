@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T009",
+  "slug": "run_length_codec",
+  "title": "Run-length encoder and decoder",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input. The first line is `E` (encode) or `D` (decode); the second line is an ASCII payload (may be empty). Encoding replaces each maximal run of one byte with that byte followed by its run length in decimal (`aaabb` -> `a3b2`). Decoding expands each `<byte><decimal count>` pair; every count must be positive and present. Invalid mode or malformed decode input prints exactly `ERR`. Otherwise print the result followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "E\naaabbc\n",
+      "expected_stdout": "a3b2c1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "D\na3b2c1\n",
+      "expected_stdout": "aaabbc\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T009.json"
+}

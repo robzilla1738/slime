@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T004",
+  "slug": "json_minify_cli",
+  "title": "JSON minifier",
+  "category": "tools",
+  "rust_shape": true,
+  "rust_shape_note": "serde_json Value parse and compact serialization CLI",
+  "prompt": "Read valid ASCII JSON from standard input. Remove every ASCII space, tab, carriage return and line feed that appears outside a double-quoted JSON string, while preserving every other byte exactly (including escapes and escaped quotes inside strings). Print the minified JSON followed by one newline. Do not reorder object keys or renormalize numbers.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "{ \"a\" : 1, \"b\" : [ true, null ] }\n",
+      "expected_stdout": "{\"a\":1,\"b\":[true,null]}\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "{\"msg\":\"hello  world\",\"n\":42}\n",
+      "expected_stdout": "{\"msg\":\"hello  world\",\"n\":42}\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T004.json"
+}

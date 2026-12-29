@@ -1,0 +1,38 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let seed = match lines[0usize].trim().parse.<u32>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let n = match lines[1usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if n <= 0i64 { println("ERR"); return }
+    let mut s = seed
+    if s == 0u32 { s = 1831565813u32 }
+    let mut hits = 0i64
+    let mut i = 0i64
+    while i < n {
+        // xorshift32 twice
+        s = s ^ (s << 13u32)
+        s = s ^ (s >> 17u32)
+        s = s ^ (s << 5u32)
+        let x = (s % 1000u32).to_i64()
+        s = s ^ (s << 13u32)
+        s = s ^ (s >> 17u32)
+        s = s ^ (s << 5u32)
+        let y = (s % 1000u32).to_i64()
+        if x * x + y * y <= 1000000i64 { hits += 1i64 }
+        i += 1i64
+    }
+    let ppm = hits * 4i64 * 1000000i64 / n
+    println("hits={hits} estimate_ppm={ppm}")
+}

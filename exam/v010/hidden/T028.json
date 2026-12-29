@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T028",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "10 0\nr 10\nr 1\n",
+      "expected_stdout": "allow\ndeny\ntokens=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1 5\nt 10\nr 1\nr 1\n",
+      "expected_stdout": "allow\ndeny\ntokens=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "4 3\nt 1\nr 6\nr 2\n",
+      "expected_stdout": "deny\nallow\ntokens=2\n"
+    }
+  ]
+}

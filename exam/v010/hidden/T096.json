@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T096",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "3\nonly\n",
+      "expected_stdout": "only\ndropped=0 lines=1\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1\na\n",
+      "expected_stdout": "a\ndropped=0 lines=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "2\na\nb\n",
+      "expected_stdout": "a\nb\ndropped=0 lines=2\n"
+    }
+  ]
+}

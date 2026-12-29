@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T080",
+  "slug": "elf_header_parser",
+  "title": "ELF32/64 header decoder",
+  "category": "kernels",
+  "rust_shape": true,
+  "rust_shape_note": "ELF loader / header parsing utility",
+  "prompt": "Read one hexadecimal string (spaces ignored) representing at least the first 20 bytes of an ELF file, most significant byte first per byte. If it is too short, not valid hex, lacks the `7f 45 4c 46` magic, or has an unknown class (byte 4 must be 1=32-bit or 2=64-bit) or data encoding (byte 5 must be 1=little-endian or 2=big-endian), print `invalid`. Otherwise decode the 16-bit unsigned `type` field at bytes 16-17 and `machine` field at bytes 18-19 in the declared endianness and print `class=<32|64> endian=<little|big> type=<n> machine=<n>` followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "7f454c46020101000000000000000000 02003e00",
+      "expected_stdout": "class=64 endian=little type=2 machine=62\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "7f454c46010101000000000000000000 02000300",
+      "expected_stdout": "class=32 endian=little type=2 machine=3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T080.json"
+}

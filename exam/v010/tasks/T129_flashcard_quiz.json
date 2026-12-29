@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T129",
+  "slug": "flashcard_quiz",
+  "title": "Flashcard quiz session",
+  "category": "apps",
+  "rust_shape": true,
+  "rust_shape_note": "interactive flashcard/study CLI session",
+  "prompt": "Read commands from standard input: `Q <question>|<answer>` adds a flashcard and prints `ok`, or `err` if there is no `|`; `A <response>` answers the next card in order (case-insensitive after trimming): if correct print `correct`, otherwise print `wrong <expected answer>`; answering past the deck prints `err`; `SCORE` prints `score=<correct>/<answered>`; other lines print `err`. Finally print `score=<correct>/<answered>` on its own line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "Q 2+2|4\nA 4\nA 5\nSCORE\n",
+      "expected_stdout": "ok\ncorrect\nerr\nscore=1/1\nscore=1/1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "Q bad\nA x\n",
+      "expected_stdout": "err\nerr\nscore=0/0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T129.json"
+}

@@ -1,0 +1,38 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T127",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "APPEND n.md first\nAPPEND n.md second\nREAD n.md\n",
+      "expected_stdout": "ok\nok\ncontent:\nfirst\nsecond\n",
+      "expected_files": {
+        "n.md": "first\nsecond\n"
+      }
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "APPEND ../x y\nNEW a/b\n",
+      "expected_stdout": "err\nerr\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "READ n.txt\nDELETE n.txt\nLIST\n",
+      "files": {
+        "n.txt": "old\n"
+      },
+      "expected_stdout": "content:\nold\ndeleted\nfiles=\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "NEW keep\nAPPEND keep z\n",
+      "files": {
+        "keep": "exists"
+      },
+      "expected_stdout": "err\nok\n",
+      "expected_files": {
+        "keep": "existsz\n"
+      }
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T076",
+  "slug": "round_robin_scheduler",
+  "title": "Round-robin CPU scheduler",
+  "category": "kernels",
+  "rust_shape": true,
+  "rust_shape_note": "OS scheduler loop / ready queue simulation",
+  "prompt": "Read from standard input: line 1 is a positive time quantum Q; each later non-empty line is `<id> <arrival> <burst>` with integer arrival time and positive burst length. Simulate a single-CPU round-robin scheduler: jobs become ready when `arrival <= current_time` (equal arrivals sorted by ascending id bytes); the CPU runs the ready queue FIFO for at most Q units, requeueing unfinished jobs at the tail after new arrivals at that time. When no job is ready, advance time to the next arrival. For each completed job print `<id> end=<finish_time>` at completion, then print `makespan=<final time>`. Print `ERR` for missing/invalid Q.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\na 0 4\nb 1 3\n",
+      "expected_stdout": "a end=6\nb end=7\nmakespan=7\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\np1 0 2\np2 0 5\n",
+      "expected_stdout": "p1 end=2\np2 end=7\nmakespan=7\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T076.json"
+}

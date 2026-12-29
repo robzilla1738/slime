@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T003",
+  "slug": "csv_quoted_field_parser",
+  "title": "RFC 4180 CSV field parser",
+  "category": "tools",
+  "rust_shape": true,
+  "rust_shape_note": "csv crate record parsing with quoted fields and doubled quotes",
+  "prompt": "Read UTF-8 text from standard input, one CSV record per line (embedded newlines are not used). Parse each line as RFC 4180 fields: fields are separated by commas; a field beginning with a double quote may contain commas, and two consecutive double quotes inside a quoted field represent one literal double quote. Unquoted fields are taken verbatim. For each input line, numbered from 1, print `row <n>: <count> fields: <field1>|<field2>|...` where fields are joined by a single `|` character. Every input line produces a line of output, including lines that are empty (one empty field).",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a,\"b,c\",d\n\"he said \"\"hi\"\"\",2,\n",
+      "expected_stdout": "row 1: 3 fields: a|b,c|d\nrow 2: 3 fields: he said \"hi\"|2|\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "plain,fields\n",
+      "expected_stdout": "row 1: 2 fields: plain|fields\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T003.json"
+}

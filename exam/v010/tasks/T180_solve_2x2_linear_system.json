@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T180",
+  "slug": "solve_2x2_linear_system",
+  "title": "2x2 linear system solver",
+  "category": "models",
+  "rust_shape": true,
+  "rust_shape_note": "Rust numerical linear solver over small dense system",
+  "prompt": "Read six whitespace-separated integers `a b c d e f` from standard input for the system `a*x + b*y = e`, `c*x + d*y = f`. If there are not six integer tokens print `ERR`. If determinant `a*d - b*c` is zero print `no_solution`. Otherwise print `x=<:.2> y=<:.2>` formatted to exactly two decimal places.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 0 0 1 2 3\n",
+      "expected_stdout": "x=2.00 y=3.00\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 1 1 -1 10 2\n",
+      "expected_stdout": "x=4.00 y=2.00\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T180.json"
+}

@@ -1,0 +1,64 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 5usize { println("ERR"); return }
+    let mut board: [i64; 25] = [0i64; 25]
+    let mut i = 0usize
+    while i < 5usize {
+        let p = lines[i].split_whitespace()
+        if p.len() != 5usize { println("ERR"); return }
+        let mut j = 0usize
+        while j < 5usize {
+            board[i * 5usize + j] = match p[j].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    let mut called: Vec<i64> = Vec.new()
+    if lines.len() > 5usize {
+        let p = lines[5usize].split_whitespace()
+        for x in p { match x.as_str().parse.<i64>() { Ok(v) => called.push(v), Err(_) => {} } }
+    }
+    let mut marked: [bool; 25] = [false; 25]
+    let mut count = 0i64
+    i = 0usize
+    while i < 25usize {
+        let mut k = 0usize
+        while k < called.len() { if called[k] == board[i] { marked[i] = true; count += 1i64; break }; k += 1usize }
+        i += 1usize
+    }
+    let mut bingo = false
+    i = 0usize
+    while i < 5usize {
+        let mut row_ok = true; let mut col_ok = true
+        let mut j = 0usize
+        while j < 5usize {
+            if !marked[i * 5usize + j] { row_ok = false }
+            if !marked[j * 5usize + i] { col_ok = false }
+            j += 1usize
+        }
+        if row_ok || col_ok { bingo = true }
+        i += 1usize
+    }
+    let mut d1 = true; let mut d2 = true
+    i = 0usize
+    while i < 5usize {
+        if !marked[i * 5usize + i] { d1 = false }
+        if !marked[i * 5usize + 4usize - i] { d2 = false }
+        i += 1usize
+    }
+    if d1 || d2 { bingo = true }
+    let b = if bingo { "yes" } else { "no" }
+    println("bingo={b} marked={count}")
+}
