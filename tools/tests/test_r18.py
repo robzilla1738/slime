@@ -39,6 +39,14 @@ class Performance(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("baseline is required", run.stderr)
 
+    def test_empty_multi_unit_cache_is_not_a_savings(self):
+        ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
+        for name in ("dispatch", "shop", "order_service"):
+            other = copy.deepcopy(ref)
+            other["targets"][name]["cache_bytes"] = 0
+            self.assertTrue(perf.compare_against_baseline(other, ref, 15, 25))
+            self.assertTrue(perf.compare_against_baseline(other, other, 15, 25))
+
     def test_shop_threshold(self):
         ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
         new = copy.deepcopy(ref)
