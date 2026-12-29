@@ -110,6 +110,15 @@ Known failures are owned by R03–R17; all green is the exit condition of R19.
   mismatched dependency hashes, a job with no recorded steps or step-count
   mismatch, or any unexpected/unnamed skipped test. The single result file is
   attached as artifact `ci-result-<commit>`.
+- The CI job minimums in `baseline.json` use the passing plus failing test
+  counts from run `52469990622` on each host. Self-checks require the 23
+  tests after the second review. Linux requires the 23 explicit top-level
+  work and standalone checks in `tools/ci.sh`. The log can also contain
+  nested summaries. Both macOS jobs require the workspace and Wasm steps.
+  The comparison and installer jobs run commands without test summaries,
+  so they require successful recorded steps. The GitHub dependency results
+  must cover all jobs, including matrix parents. Only offline replays may
+  omit the dependency context.
 - `.github/workflows/qualify-linux.yml` provides manual Linux qualification
   through `workflow_dispatch` with a required `candidate` SHA. It checks out
   and verifies that exact commit, records every qualify/control/finalize job

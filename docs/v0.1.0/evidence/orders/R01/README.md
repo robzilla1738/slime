@@ -1,7 +1,7 @@
 # R01 · Freeze the candidate and wire CI (review return round)
 
-- **Author:** `hale`
-- **Status:** resubmitted for independent review after reviewer `moss` returned the first submission
+- **Authors** — `hale`, then `cypress`
+- **Status** — revised after the second independent return by `moss`
 - **Base branch:** `v0.1.0/integration` at `be386d0b9dade3ce6c16d885163c08ee14a66008`
 - **Work branch:** `v0.1.0/work/R01-freeze-the-candidate-and-wire-ci`
 - **Draft PR:** https://github.com/robzilla1738/slime/pull/9
@@ -24,13 +24,38 @@
 | `47a1cb80a02fe3a66f260801c5d8417ee2504f8d` | Fix gate activity enforcement, indented gate-summary parsing, run cancellation, dependent-job recording, mingw C++ package and baseline/evidence inaccuracies |
 | `a7985b99630861b04803fdcf2d7d8a7b9ddb6462` | Second attack control: temporary deliberately broken test for the full run proof |
 | `fe48884189ece2de48c5e9c89988f14def7b565c` | Revert of the temporary broken test plus corrected baseline/evidence docs |
-| this evidence-only HEAD | Adds exact run IDs/results and external-limit evidence; code/test tree is identical to `fe48884189ece2de48c5e9c89988f14def7b565c` except this file |
+| `c583c735` | Adds exact run IDs/results and external-limit evidence; code/test tree is identical to `fe48884189ece2de48c5e9c89988f14def7b565c` except this file |
 
 The submitted tree changes only `.github/workflows/ci.yml`,
 `.github/workflows/qualify-linux.yml`, `tools/ci.sh`, `tools/ci_result.mjs`,
 `tools/tests/ci_result.test.mjs`, `tools/tests/ci_wiring.test.mjs`,
 `docs/v0.1.0/baseline.json`, `docs/v0.1.0/BASELINE.md` and this evidence file.
 The temporary attack file is absent.
+
+## Second review return, December 29
+
+After merging integration `93de8585` into the work branch (`7ce1db94`),
+I replayed the 12 job files from run 52469990622. With failed counts
+credited as passes and steps marked successful in a **synthetic control**
+the gate returned 0. It still returned 0 after I set the Linux test and
+gate counts to zero and cleared its skips. The single `ci-suite` step
+still exited 0. An invalid `NEEDS_JSON` also allowed promotion.
+
+- `8366b9ba` adds three regression tests. On Node 26.15.1 the original
+  20 passed and all three new tests failed.
+- `eb9898f6` checks per-job minimums, verifies the two macOS steps,
+  checks GitHub matrix parents and rejects missing or malformed job
+  results while writing a red report. It also fixes the default output
+  path when the caller omits `--out`.
+- On macOS 27.3.1 arm64, `node --test --test-reporter=tap tools/tests/*.test.mjs`
+  passed 23/23 in 2.19 s under Node 24.24.0. The TAP log SHA-256 was
+  `4325cf0f7bbc0c1398817ee9fd42e14b79c01230c0997ba753b2884e3d40bac1`.
+  Node 26.15.1 also passed 23/23. These changes affect CI only and ship
+  no runtime code.
+- With the four synthetic self-check totals updated from 20 to 23, the
+  normalized control returned 0. Emptying Linux alone returned 1. Its
+  report named both missed minimums. The committed test reproduces this
+  independently of artifact expiry, including the command-only controls.
 
 ## Reviewer findings fixed in this round
 
@@ -40,7 +65,7 @@ The temporary attack file is absent.
      Verified by run `52460827858`: `Desktop packaging` **success**,
      `Windows clean-machine install, launch, and uninstall` **success**.
    - CI concurrency now uses `group: ci-${{ github.workflow }}-${{ github.sha }}`
-     and `cancel-in-progress: false`. No commit's run is cancelled mid-flight.
+     and `cancel-in-progress: false`. New commits no longer cancel earlier runs.
    - Dependent jobs (`wasm-determinism`, `windows-installer-verify`) use
      `if: always()`, tolerate missing downloaded artifacts with
      `continue-on-error: true`, and still record/upload their own result. The
@@ -122,43 +147,36 @@ gate also fails on inconsistent step totals and failed steps; the result file
 lists every job, counts, red reasons, missing/stale jobs and every skipped test
 by name.
 
-### Real runs and the external GitHub macOS limit
+### Completed GitHub runs
 
-- **Attack commit `a7985b99630861b04803fdcf2d7d8a7b9ddb6462`**, run
-  https://github.com/robzilla1738/slime/actions/runs/52460827858
-  (`pull_request`, wired to the fixed workflow with no cancellation):
-  - Completed: `Cross-compile` success, `Windows x86-64 MSVC` success,
-    `Desktop packaging` success (mingw fix verified),
-    `Windows clean-machine install...` success (wrapped artifact check step
-    passed), `Linux x86-64` failure with real counts `tests_passed: 1399`,
-    `tests_failed: 22`, `tests_ignored: 11`, `gates_passed: 20`,
-    `gates_failed: 5`, and all 11 expected skips named; `CI self-check (linux)`
-    and `CI self-check (windows)` **failure** naming
-    `deliberately broken system probe` (one failed test, one red step).
-  - Queued at capture (honest external limit): the four macOS jobs
-    (`CI self-check (macos-arm64)`, `CI self-check (macos-intel)`,
-    `macOS ARM64`, `macOS Intel`) and the dependent `wasm-determinism`/
-    `promotion` jobs wait on GitHub's shared macOS runner capacity. At capture
-    time (2026-12-29 06:38 UTC) only **5** macOS jobs were running across the
-    repository while **27** queued CI runs had macOS jobs; this run is not
-    cancelled (concurrency is per commit with `cancel-in-progress: false`) and
-    remains queued. This is a GitHub Actions account/runner concurrency limit,
-    not a workflow failure; `gh run watch 52460827858` follows it to the
-    completed exact-commit result file.
-- **Revert commit `fe48884189ece2de48c5e9c89988f14def7b565c`**, run
-  https://github.com/robzilla1738/slime/actions/runs/52466223584
-  (`pull_request`, fixed non-cancelling workflow; this evidence commit has the
-  identical code/test tree and differs only in this README):
-  - Completed at capture (07:06 UTC): `CI self-check (linux)` **success**,
-    `CI self-check (windows)` **success**, `Cross-compile` success,
-    `Desktop packaging` success, `Windows x86-64 MSVC` success,
-    `Windows clean-machine install...` in progress, and `Linux x86-64` failure
-    matching the known starting baseline. Job artifacts uploaded:
-    `ci-job-desktop-package`, `ci-job-linux`, `ci-job-ci-self-check-windows`,
-    `ci-job-ci-self-check-linux`, `ci-job-cross-targets`,
-    `ci-job-windows-msvc`.
-  - Queued at capture: the four macOS jobs wait on the shared GitHub macOS
-    runner capacity described below; this run is not cancelled.
+I downloaded the final `ci-result-<commit>/ci-result.json` artifact for each
+run. All three correctly blocked promotion. Each row has zero stale results.
+
+| Run and commit | Passed | Red | Missing | Self-check result |
+| --- | ---: | ---: | --- | --- |
+| [Injected failure](https://github.com/robzilla1738/slime/actions/runs/52460827858) `a7985b99` | 4 | 7 | `macos-arm64` | All four platforms named the deliberately broken system probe, each with 20 passes and one failure |
+| [Probe reverted](https://github.com/robzilla1738/slime/actions/runs/52466223584) `fe488841` | 7 | 4 | `ci-self-check-macos-arm64` | Linux, Intel macOS and Windows passed 20/20 |
+| [Complete result](https://github.com/robzilla1738/slime/actions/runs/52469990622) `c583c735` | 8 | 4 | None | All four passed 20/20, including Apple silicon |
+
+GitHub cancelled [the first missing job](https://github.com/robzilla1738/slime/actions/runs/52460827858/job/162289053521)
+and [the second](https://github.com/robzilla1738/slime/actions/runs/52466223584/job/162306774413)
+when hosted runners failed to acquire them. The third run supplies the
+Apple silicon revert control. `git diff --name-only fe488841 c583c735`
+shows only this README. In `ci-result-c583c735a2890044e2ef05175b2a1c6a0b03c96f`
+all 12 jobs reported on that revision. Linux and both macOS jobs failed
+tests. [Wasm comparison](https://github.com/robzilla1738/slime/actions/runs/52469990622/job/162454395905)
+failed to open `wasm-linux/preview.log` because the failed Linux job did
+not supply the artifact. The report lists 4,180 passes, 69 failures, 31
+expected skips by name and zero unexpected skips.
+
+The three result files had these SHA-256 hashes in table order.
+
+```text
+9cfe6bedc8175f8198978292fbfb97101c88665bee658ac2ea0b2f90c1fc0658
+3ef98b092a3ace5162aa50b793d68c6a5a0e1980c273fb29635a0d1a2fb27512
+5e9f048c50620c8c06a209354e638da71569127479a38e6c2d45c44a5239f99e
+```
+
 - Local macOS ARM64 control on the same trees: the attack tree failed
   `node --test tools/tests/*.test.mjs` (21 tests, 1 failed: deliberately broken
   system probe; log SHA-256
@@ -216,20 +234,6 @@ With pre-existing tracked edits and an untracked sentinel, `bash tools/ci.sh
 - **Base is intentionally red:** 12 reduced-check failures (of 19 checks), 21
   workspace test failures and 3 strict-clippy errors remain; R03–R17 own them,
   all green is the exit condition of R19.
-- **GitHub macOS runner capacity is an external limit.** At capture time
-  (06:38 UTC) only **5** macOS jobs were running across the repository while
-  **27** queued CI runs had macOS jobs; 19 of the 20 concurrent job slots were
-  occupied. Attack run `52460827858` had 7/12 jobs completed and its macOS
-  Intel job started at 06:50 UTC (past conda-forge LLVM 23 setup and clippy,
-  in `Build and check the candidate used by integration tests`) while its
-  other three macOS jobs remained queued. Revert run `52466223584` had 6/12
-  jobs completed with identical non-macOS job artifacts and its macOS jobs
-  queued. Both runs remain queued/not cancelled; full exact-commit
-  `ci-result-*.json` artifacts are attached when GitHub assigns those macOS
-  runners (`gh run watch 52460827858`, `gh run watch 52466223584`). The
-  workflow fixes remove the prior skipped/missing-job and cancellation
-  failure modes; all non-macOS jobs and both local macOS controls above are
-  proven now.
 - **macOS Intel toolchain:** uses conda-forge LLVM/Clang/LLD 23.1.7 because
   Homebrew no longer ships x86_64 macOS LLVM 23 bottles; ARM64 keeps Homebrew
   23.1.8. ARM64-only retire microbench scripts explicitly log not-applicable
@@ -249,5 +253,6 @@ python3 -c 'import yaml; [yaml.safe_load(open(f)) for f in [".github/workflows/c
 bash -n tools/ci.sh
 node --check tools/ci_result.mjs
 bash tools/ci.sh --runtime-only   # on a dirty worktree; verify preservation
-gh run watch 52460827858          # attack run; result artifact ci-result-a7985b99...
+gh run download 52469990622 --pattern 'ci-job-*' --dir target/r01/jobs
+node tools/ci_result.mjs gate --dir target/r01/jobs --baseline docs/v0.1.0/baseline.json --commit c583c735a2890044e2ef05175b2a1c6a0b03c96f --run-id 52469990622 --run-attempt 1 --out target/r01/replay.json
 ```
