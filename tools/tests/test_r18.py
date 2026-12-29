@@ -55,6 +55,23 @@ class Performance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing native units"):
                 perf.cache_ledger(cache)
 
+    def test_qualification_requires_tighter_release_limits(self):
+        ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
+        ref["compiler_bytes"] = 10000
+        ref["targets"]["shop"].update(binary_bytes=10000, check_ms=10, release_build_ms=100)
+        row = copy.deepcopy(ref)
+        row["compiler_bytes"] = 10100
+        row["targets"]["shop"].update(binary_bytes=10100, check_ms=10.2, release_build_ms=102)
+        self.assertEqual(perf.compare_release(row, ref), [])
+        row["compiler_bytes"] += 1
+        row["targets"]["shop"].update(binary_bytes=10101, check_ms=10.21, release_build_ms=102.01)
+        self.assertEqual(perf.compare_against_baseline(row, ref, 15, 25), [])
+        errors = perf.compare_release(row, ref)
+        self.assertEqual({error.split(":")[0] for error in errors},
+                         {"compiler_bytes", "shop.binary_bytes", "shop.check_ms", "shop.release_build_ms"})
+        del row["targets"]["hello"]
+        self.assertTrue(perf.compare_release(row, ref))
+
     def test_shop_threshold(self):
         ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
         new = copy.deepcopy(ref)
