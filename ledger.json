@@ -222,18 +222,6 @@
     "crates/slime-llvm/tests",
     "crates/slime-lower/tests/print_parity.rs"
    ]
-  },
-  "R16": {
-   "agent": "fern",
-   "branch": "v0.1.0/work/R16-explain-the-mac-connection-timeout",
-   "since": "2026-12-29T05:21:57Z",
-   "until": "2026-12-29T17:33:54Z",
-   "writes": [
-    "bench/v010/README.md",
-    "bench/v010/loopback_control.py",
-    "bench/v010/paired-timeout-macos-arm64.json",
-    "bench/v010/parked_readers.py"
-   ]
   }
  },
  "held": {},
@@ -338,6 +326,20 @@
     "tools/dist/package-kit.sh",
     "tools/dist/package_toolchain.sh",
     "tools/dist/stage-runtime.sh"
+   ]
+  },
+  "R16": {
+   "agent": "fern",
+   "branch": "v0.1.0/work/R16-explain-the-mac-connection-timeout",
+   "commit": "258a745ea53d8dadad8745d0b8e3b37f86653585",
+   "evidence": "docs/v0.1.0/evidence/orders/R16/README.md",
+   "since": "2026-12-29T05:21:57Z",
+   "submitted": "2026-12-29T06:21:43Z",
+   "writes": [
+    "bench/v010/README.md",
+    "bench/v010/loopback_control.py",
+    "bench/v010/paired-timeout-macos-arm64.json",
+    "bench/v010/parked_readers.py"
    ]
   },
   "R17": {
