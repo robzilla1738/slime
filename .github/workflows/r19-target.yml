@@ -2,6 +2,10 @@ name: R19 targeted debug
 on:
   push:
     branches: ['v0.1.0/r19-debug']
+    paths:
+      - 'crates/slime-cli/tests/ticket21_http.rs'
+      - 'runtime/slime-rt-tls/slime_tls.c'
+      - '.github/workflows/r19-target.yml'
 permissions:
   contents: read
 jobs:

@@ -11,16 +11,15 @@ jobs:
     steps:
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Build and run timeout probe
-        shell: cmd
+        shell: pwsh
         run: |
-          cat > probe.c <<'C'
+          @'
           #include <winsock2.h>
           #include <ws2tcpip.h>
           #include <stdio.h>
           #include <stdlib.h>
-          #ifdef _MSC_VER
+          #include <string.h>
           #pragma comment(lib, "ws2_32.lib")
-          #endif
           static DWORD WINAPI srv(LPVOID p) {
               SOCKET l = *(SOCKET*)p;
               SOCKET c = accept(l, NULL, NULL);
@@ -44,21 +43,21 @@ jobs:
                   SOCKET c = kind == 0 ? socket(AF_INET, SOCK_STREAM, 0)
                       : WSASocketA(AF_INET, SOCK_STREAM, 0, NULL, 0, 0);
                   connect(c, (struct sockaddr*)&a, sizeof(a));
-                  char name[32]; sprintf(name, "kind%d", kind);
                   u_long nb = 0;
                   ioctlsocket(c, FIONBIO, &nb);
                   DWORD ms = 200;
-                  setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+                  int rc = setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
                   DWORD t0 = GetTickCount();
                   char b[4];
                   int n = recv(c, b, 4, 0);
                   DWORD dt = GetTickCount() - t0;
-                  printf("%s recv n=%d wsa=%d dt=%lu\n", name, n, WSAGetLastError(), (unsigned long)dt);
+                  printf("kind%d setsockopt rc=%d recv n=%d wsa=%d dt=%lu\n", kind, rc, n, WSAGetLastError(), (unsigned long)dt);
+                  fflush(stdout);
                   closesocket(c);
-                  return 0;
               }
               return 0;
           }
-          C
+          '@ | Set-Content probe.c
           cl /nologo /O2 probe.c /Fe:probe.exe
-          probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\probe.exe
