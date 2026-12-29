@@ -81,6 +81,23 @@
    "since": "2026-12-29T05:22:13Z",
    "until": "2026-12-29T17:22:13Z"
   },
+  "Q01": {
+   "agent": "sage",
+   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
+   "commit": "a2f0bd151eebbdee427538df6a33b05c18a17678",
+   "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
+   "returned": "custody exam contract and frozen rules are not enforced: (1) bind_exam accepts a 200-task manifest whose schema is \"not-slime-exam\" (README requires \"slime-exam-1\") and writes a binding; (2) score_exam_attempt accepts an attempt with correct outputs but no per-task time/memory/size measurements (accepted=true, 200/200), and still accepts over-limit measurements (time_ms=999999, memory_bytes=999999999, max_size_bytes=999999 for every task), contradicting the frozen exam pass_rule that all frozen limits must hold and missing limits fail closed; (3) timeout_policy says each workload uses its registered timeout but no workload in register.json defines a timeout. Repro: synthetic 200-task manifest with wrong schema + hidden_answers.json in a temp private dir; custody.bind_exam binds it, then custody.score_exam_attempt with outputs only or outputs plus over-limit measurements both return accepted=true 200/200.",
+   "since": "2026-12-29T05:14:04Z",
+   "submitted": "2026-12-29T05:24:42Z",
+   "until": "2026-12-29T17:30:44Z",
+   "writes": [
+    "bench/evaluation",
+    "bench/v008/agents",
+    "bench/v008/manifest.toml",
+    "bench/v008/peers",
+    "docs/v0.0.8-roadmap.md"
+   ]
+  },
   "R01": {
    "agent": "hale",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
@@ -246,21 +263,6 @@
     "apps/dispatch/replay",
     "bench/v008/oracle",
     "packages/dispatch_score"
-   ]
-  },
-  "Q01": {
-   "agent": "sage",
-   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
-   "commit": "a2f0bd151eebbdee427538df6a33b05c18a17678",
-   "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
-   "since": "2026-12-29T05:14:04Z",
-   "submitted": "2026-12-29T05:24:42Z",
-   "writes": [
-    "bench/evaluation",
-    "bench/v008/agents",
-    "bench/v008/manifest.toml",
-    "bench/v008/peers",
-    "docs/v0.0.8-roadmap.md"
    ]
   },
   "R02": {
