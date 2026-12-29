@@ -30,7 +30,9 @@ All files are under `experiments/v010/e08/`:
   Metal GPU paths:
   - **scalar**: one thread, non-vectorized object.
   - **simd**: one thread, vectorized object (4× f32 NEON; `check_asm.py`
-    records per-kernel vector instruction counts).
+    records per-kernel vector instruction counts). In this build the compiler
+    vectorized 21 of 30 kernels; the 9 stencil kernels stayed scalar code with
+    zero vector FP instructions (see `results/asm_vector.csv`).
   - **cores**: persistent 10-thread pool (main + 9 workers, matching
     `_SC_NPROCESSORS_ONLN` on the host) calling the SIMD-compiled kernel on
     disjoint output chunks. Kernel dispatch uses pthread mutex/condvar wakeups.
@@ -44,6 +46,9 @@ All files are under `experiments/v010/e08/`:
   records vector instruction counts per SIMD kernel.
 - `score.py` — pre-registered rule fit and held-out scoring, fallback trial
   analysis, and A11 burst ratios.
+- `analyze_extra.py` — post-hoc analysis of the saved raw trials (fallback
+  selection regret, fixed-choice regrets, minimum-statistic sensitivity, host
+  noise, exploratory rules trained only on the training split).
 - `protocol.json` — fixed before the full run: split, features, fit method,
   scoring and burst definitions.
 - `run_experiment.sh` — builds, runs passing/failing controls, setup timing,

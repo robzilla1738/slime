@@ -1,0 +1,1 @@
+asm check scalar_vec_fp_total=0 simd_vec_fp_total=373 simd_vectorized_kernels=21/30

@@ -91,7 +91,7 @@ def main():
             "simd_vec_fp": vfp,
             "simd_vec_any": vany,
             "simd_insns": vins,
-            "simd_vectorized": int(vfp > 0 or vany > 0),
+            "simd_vectorized": int(vfp > 0),
         })
     with open(out_csv, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
