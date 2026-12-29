@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T002",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "x,y,z\n1,2,3\n3,2,1\n2,2,2\n",
+      "expected_stdout": "x sum=6 min=1 max=3 mean=2.00\ny sum=6 min=2 max=2 mean=2.00\nz sum=6 min=1 max=3 mean=2.00\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "n\n-1\n-2\n",
+      "expected_stdout": "n sum=-3 min=-2 max=-1 mean=-1.50\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "q\n5\n5\n5\n5\n",
+      "expected_stdout": "q sum=20 min=5 max=5 mean=5.00\n"
+    }
+  ]
+}

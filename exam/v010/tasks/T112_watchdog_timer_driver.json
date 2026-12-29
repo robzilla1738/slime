@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T112",
+  "slug": "watchdog_timer_driver",
+  "title": "Hardware watchdog timer",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is positive watchdog timeout T in ticks; each later line is `TICK <n>` or `KICK`. Start at tick 0 with last kick at 0. TICK advances time by n and if `time - last_kick >= T` prints `reset tick=<time>` and stops processing further lines. KICK sets last kick to current time and prints `kicked`. Other lines print `err`. If no reset happened by end of input print `alive tick=<time>`. Print `ERR` for missing/non-positive timeout.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "5\nTICK 3\nKICK\nTICK 4\nTICK 1\n",
+      "expected_stdout": "kicked\nreset tick=8\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2\nTICK 2\nTICK 5\n",
+      "expected_stdout": "reset tick=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T112.json"
+}

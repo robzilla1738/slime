@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T142",
+  "slug": "poll_counter_app",
+  "title": "Poll vote counter",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input: `VOTE <option>` increments that option's count and prints `ok`; `RESULT` prints `<option>=<count>` for each option sorted by name, then `total=<total votes>`; other lines print `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "VOTE a\nVOTE b\nVOTE a\nRESULT\n",
+      "expected_stdout": "ok\nok\nok\na=2\nb=1\ntotal=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "RESULT\n",
+      "expected_stdout": "total=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T142.json"
+}

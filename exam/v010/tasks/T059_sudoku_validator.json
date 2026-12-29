@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T059",
+  "slug": "sudoku_validator",
+  "title": "Sudoku row, column and box validator",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read exactly nine lines of nine ASCII digits from standard input. Validate that every row, every column, and every 3x3 box contains the digits 1 through 9 exactly once. Stop at the first failure in this order: check all rows 0..8, then columns 0..8, then boxes in row-major order (box indices 0..2 by 0..2). Print `valid` if all pass; otherwise print `row=<r>`, `col=<c>`, or `box=<br>,<bc>` for the first failing unit. Print `invalid` if the input is not nine lines of nine ASCII characters.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "123456789\n456789123\n789123456\n214365897\n365897214\n897214365\n531642978\n642978531\n978531642\n",
+      "expected_stdout": "valid\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "123456789\n123456789\n123456789\n123456789\n123456789\n123456789\n123456789\n123456789\n123456789\n",
+      "expected_stdout": "col=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T059.json"
+}

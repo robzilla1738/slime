@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T158",
+  "slug": "pivot_regional_sales",
+  "title": "Regional sales pivot",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read CSV lines `<region>,<product>,<qty>` from standard input (ignore malformed lines or non-integer qty). Sum qty for each (product, region). For each product sorted by name, print `<product> ` followed by space-separated `region=sum` entries sorted by region name. Products with no valid rows are absent.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "east,pen,2\nwest,pen,3\neast,book,1\n",
+      "expected_stdout": "book east=1\npen east=2 west=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a,x,5\n",
+      "expected_stdout": "x a=5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T158.json"
+}

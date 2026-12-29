@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T186",
+  "slug": "power_iteration_model",
+  "title": "Power iteration on a 2x2 matrix",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read four whitespace-separated integers `a b c d` from standard input forming a 2x2 matrix [[a,b],[c,d]]. Start with vector (x,y)=(1,0); repeat 3 times: compute (nx,ny)=(a*x+b*y, c*x+d*y), let m=max(|nx|,|ny|), if m is zero print `ERR`, else set (x,y)=(nx/m, ny/m). Print `v=(<x:.4>,<y:.4>)` with four decimal places each. Print `ERR` for malformed input.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2 0 0 1\n",
+      "expected_stdout": "v=(1.0000,0.0000)\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 1 0 1\n",
+      "expected_stdout": "v=(1.0000,0.0000)\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T186.json"
+}

@@ -1,0 +1,65 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("unreachable"); return }
+    let dims = lines[0usize].trim().split_whitespace()
+    if dims.len() < 2usize { println("unreachable"); return }
+    let r = match dims[0usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    let c = match dims[1usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => 0usize }
+    if lines.len() < 1usize + r || r == 0usize || c == 0usize { println("unreachable"); return }
+    let mut g: Vec<u8> = Vec.new()
+    let mut sr = -1i64; let mut sc = -1i64; let mut er = -1i64; let mut ec = -1i64
+    let mut i = 0usize
+    while i < r {
+        let row = lines[1usize + i].as_bytes()
+        let mut j = 0usize
+        while j < c {
+            let b = if j < row.len() { row[j] } else { 35u8 }
+            if b == 83u8 { sr = i.to_i64(); sc = j.to_i64() }
+            else if b == 69u8 { er = i.to_i64(); ec = j.to_i64() }
+            g.push(b)
+            j += 1usize
+        }
+        i += 1usize
+    }
+    if sr < 0i64 || er < 0i64 { println("unreachable"); return }
+    let mut dist: Vec<i64> = Vec.new()
+    let mut k = 0usize
+    while k < r * c { dist.push(-1i64); k += 1usize }
+    let mut qr: Vec<usize> = Vec.new(); let mut qc: Vec<usize> = Vec.new()
+    qr.push(sr.to_usize()); qc.push(sc.to_usize())
+    dist[sr.to_usize() * c + sc.to_usize()] = 0i64
+    let mut head = 0usize
+    while head < qr.len() {
+        let cr = qr[head]; let cc = qc[head]
+        head += 1usize
+        let mut dir = 0usize
+        while dir < 4usize {
+            let dr = if dir == 0usize { 1i64 } else if dir == 1usize { -1i64 } else { 0i64 }
+            let dc = if dir == 2usize { 1i64 } else if dir == 3usize { -1i64 } else { 0i64 }
+            let nr = cr.to_i64() + dr; let nc = cc.to_i64() + dc
+            if nr >= 0i64 && nr < r.to_i64() && nc >= 0i64 && nc < c.to_i64() {
+                let ni = nr.to_usize(); let nj = nc.to_usize()
+                let idx = ni * c + nj
+                if g[idx] != 35u8 && dist[idx] < 0i64 {
+                    dist[idx] = dist[cr * c + cc] + 1i64
+                    qr.push(ni); qc.push(nj)
+                }
+            }
+            dir += 1usize
+        }
+    }
+    let d = dist[er.to_usize() * c + ec.to_usize()]
+    if d < 0i64 { println("unreachable") } else { println("steps={d}") }
+}

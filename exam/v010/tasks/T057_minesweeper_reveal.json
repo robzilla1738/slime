@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T057",
+  "slug": "minesweeper_reveal",
+  "title": "Minesweeper square reveal",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `R C`; the next R lines are a minefield with `*` for mines and `.` for safe squares; the last line is `r c` (zero-based row and column to reveal). Print `boom` if the revealed square is a mine, otherwise print `adjacent=<number of mines in the 8 neighboring cells>`. Print `ERR` for malformed input or out-of-bounds coordinates. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3 3\n*..\n...\n...\n1 1\n",
+      "expected_stdout": "adjacent=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2 2\n*.\n..\n0 0\n",
+      "expected_stdout": "boom\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T057.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T090",
+  "slug": "inode_directory_tree",
+  "title": "Inode directory tree operations",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate an inode namespace from standard input commands. Paths are absolute strings starting with `/`; treat them as flat names (no implicit parent creation). `MKDIR <path>` and `CREATE <path>` add the path if it is not already present and starts with `/`, printing `ok`, otherwise `err`. `LIST <dir>` prints `list=` followed by comma-separated names of direct children of `<dir>` (entries starting with `<dir>/` with no further slash), sorted by byte order; missing/empty directory prints `list=`. Unknown or malformed commands print `err`. Finally print `entries=<total paths>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "MKDIR /a\nCREATE /a/f\nCREATE /a/g\nLIST /a\n",
+      "expected_stdout": "ok\nok\nok\nlist=f,g\nentries=3\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "CREATE rel\nCREATE /x\nCREATE /x\n",
+      "expected_stdout": "err\nok\nerr\nentries=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T090.json"
+}

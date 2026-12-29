@@ -1,0 +1,28 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut ks: Vec<String> = Vec.new(); let mut vs: Vec<i64> = Vec.new()
+    for raw in input.lines() {
+        let p = raw.split(",")
+        if p.len() != 2usize { continue }
+        let v = match p[1usize].trim().parse.<i64>() { Ok(x) => x, Err(_) => continue }
+        let k = p[0usize].trim()
+        if ks.len() > 0usize && ks[ks.len() - 1usize].as_str() == k { vs[vs.len() - 1usize] += v }
+        else { ks.push(String.from(k)); vs.push(v) }
+    }
+    let mut i = 0usize
+    while i < ks.len() {
+        println("{ks[i].as_str()}:{vs[i]}")
+        i += 1usize
+    }
+}

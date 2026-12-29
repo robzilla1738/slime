@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T024",
+  "slug": "find_replace_filter",
+  "title": "Literal find-and-replace filter",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read three lines from standard input: `old`, `new`, and `text`. Replace every non-overlapping left-to-right occurrence of `old` in `text` with `new`. If `old` is empty, leave `text` unchanged. All three lines are single ASCII lines. Print the result followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "cat\ndog\nthe cat sat on the cat\n",
+      "expected_stdout": "the dog sat on the dog\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "aa\nb\naaaa\n",
+      "expected_stdout": "bb\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T024.json"
+}

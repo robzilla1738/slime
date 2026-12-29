@@ -1,0 +1,33 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut phase = 0i64; let mut steps = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        if p[0usize].as_str() == "STEP" && p.len() == 2usize {
+            let d = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+            if d != 1i64 && d != -1i64 { println("err") }
+            else {
+                phase += d
+                if phase < 0i64 { phase += 4i64 }
+                if phase >= 4i64 { phase -= 4i64 }
+                steps += 1i64
+                println("phase={phase}")
+            }
+        } else if p[0usize].as_str() == "RESET" {
+            phase = 0i64; steps = 0i64; println("ok")
+        } else { println("err") }
+    }
+    println("phase={phase} steps={steps}")
+}

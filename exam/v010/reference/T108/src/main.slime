@@ -1,0 +1,39 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut xs: Vec<i64> = Vec.new(); let mut ys: Vec<i64> = Vec.new(); let mut zs: Vec<i64> = Vec.new()
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() != 2usize { continue }
+        let ax = p[0usize].as_str()
+        let val = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        if ax == "X" { xs.push(val) } else if ax == "Y" { ys.push(val) } else if ax == "Z" { zs.push(val) }
+    }
+    print_axis("X", xs)
+    print_axis("Y", ys)
+    print_axis("Z", zs)
+    0
+}
+fn print_axis(name: str, v: Vec<i64>) {
+    let n = v.len()
+    if n == 0usize { println("{name} count=0 sum=0 min=0 max=0"); return }
+    let mut s = 0i64; let mut mn = v[0usize]; let mut mx = v[0usize]
+    let mut i = 0usize
+    while i < n {
+        s += v[i]
+        if v[i] < mn { mn = v[i] }
+        if v[i] > mx { mx = v[i] }
+        i += 1usize
+    }
+    println("{name} count={n} sum={s} min={mn} max={mx}")
+}

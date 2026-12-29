@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T188",
+  "slug": "convolution_1d_kernel",
+  "title": "1D valid convolution",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `N M`; line 2 is N space-separated integers signal; line 3 is M space-separated integers kernel. If malformed, N<M, or M<=0 print `ERR`. Otherwise compute valid convolution output length N-M+1 where out[i] = sum_{j=0..M-1} signal[i+j]*kernel[j], and print all outputs space-separated on one line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "5 3\n1 2 3 4 5\n1 1 1\n",
+      "expected_stdout": "6 9 12\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "4 2\n2 4 6 8\n1 -1\n",
+      "expected_stdout": "-2 -2 -2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T188.json"
+}

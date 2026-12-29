@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T113",
+  "slug": "dma_descriptor_ring",
+  "title": "DMA descriptor ring driver",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate a DMA descriptor ring with capacity C from input line 1 (non-negative integer). Later lines: `SUBMIT <len>` with non-negative integer length queues a descriptor (ID starts at 1) and prints `desc id=<id> len=<len>`, prints `full` when the ring holds C entries, or `err` for invalid length; `CONSUME` removes the oldest descriptor and prints `done id=<id> len=<len>`, or `empty`; other lines print `err`. Finally print `pending=<queued count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\nSUBMIT 16\nSUBMIT 32\nSUBMIT 8\nCONSUME\n",
+      "expected_stdout": "desc id=1 len=16\ndesc id=2 len=32\nfull\ndone id=1 len=16\npending=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0\nCONSUME\n",
+      "expected_stdout": "empty\npending=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T113.json"
+}

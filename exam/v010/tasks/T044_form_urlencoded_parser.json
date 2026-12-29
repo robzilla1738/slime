@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T044",
+  "slug": "form_urlencoded_parser",
+  "title": "Form URL-encoded body parser",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one percent-encoded form body line from standard input and trim surrounding whitespace. Split on `&`; split each pair at the first `=` (missing `=` means empty value). Decode `%HH` and `+` (space) in both names and values. Later duplicate names overwrite earlier values. Ignore empty pairs. Print surviving pairs sorted by name as `name=value`, one per line (print nothing when there are no valid pairs).",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "name=Jane+Doe&city=New%20York\n",
+      "expected_stdout": "city=New York\nname=Jane Doe\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a=1&b=2\n",
+      "expected_stdout": "a=1\nb=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T044.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T183",
+  "slug": "naive_bayes_classifier",
+  "title": "Multinomial naive Bayes classifier",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is space-separated query words; line 2 is a line equal to `---`; each later line is `<label> <word> <word> ...` training document (ignore lines with fewer than two tokens). Score each label as `documents_in_class * product over query words of (count(word in class) + 1)` using exact integer arithmetic. Predict the label with highest score, breaking ties by lexicographically smallest label. Print `class=<label>`. Print `ERR` if separator is missing or there are no training documents.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "buy book\n---\nspam buy cheap\nspam cheap offer\nham buy book now\n",
+      "expected_stdout": "class=ham\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "hello\n---\na hello\nb world\n",
+      "expected_stdout": "class=a\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T183.json"
+}

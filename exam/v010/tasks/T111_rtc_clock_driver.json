@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T111",
+  "slug": "rtc_clock_driver",
+  "title": "RTC wall-clock register",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is the initial clock in seconds since midnight (signed integer; may exceed one day or be negative); each later line is `SET <seconds>`, `TICK <seconds>`, or `READ`. SET replaces the counter; TICK adds to it; READ prints the time-of-day for counter modulo 86400 normalized into 0..86399 as `HH:MM:SS` with zero-padded fields. Other lines print `err`. Print `ERR` if the first line is not an integer.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "0\nREAD\nTICK 3661\nREAD\n",
+      "expected_stdout": "00:00:00\n01:01:01\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "86399\nTICK 1\nREAD\n",
+      "expected_stdout": "00:00:00\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T111.json"
+}

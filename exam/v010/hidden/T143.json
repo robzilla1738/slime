@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T143",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "- [X] done\n- [ ] next\n",
+      "expected_stdout": "open=1 done=1\nnext\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "- [ ] only\n",
+      "expected_stdout": "open=1 done=0\nonly\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "",
+      "expected_stdout": "open=0 done=0\n"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T134",
+  "slug": "bookmark_manager_app",
+  "title": "Tagged bookmark manager",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input: `ADD <url> <tag>` appends a URL to a tag and prints `ok`; `GET <tag>` prints `urls=` followed by that tag's URLs in insertion order, comma-separated (empty after `=` if unknown); `LIST` prints `tags=` followed by all tag names sorted and comma-separated; other lines print `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ADD http://a x\nADD http://b y\nADD http://c x\nGET x\nLIST\n",
+      "expected_stdout": "ok\nok\nok\nurls=http://a,http://c\ntags=x,y\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "GET none\n",
+      "expected_stdout": "urls=\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T134.json"
+}

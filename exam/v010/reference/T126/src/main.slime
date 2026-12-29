@@ -1,0 +1,50 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut texts: Vec<String> = Vec.new()
+    let mut dones: Vec<bool> = Vec.new()
+    for raw in input.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize { continue }
+        let p = line.split(" ")
+        let cmd = p[0usize]
+        if cmd == "ADD" && p.len() >= 2usize {
+            // rest after "ADD "
+            let text = line[4usize..line.len()]
+            texts.push(String.from(text)); dones.push(false); println("ok")
+        } else if cmd == "DONE" && p.len() == 2usize {
+            let idx = match p[1usize].parse.<i64>() { Ok(v) => v - 1i64, Err(_) => -1i64 }
+            if idx >= 0i64 && idx < texts.len().to_i64() { dones[idx.to_usize()] = true; println("ok") }
+            else { println("err") }
+        } else if cmd == "REMOVE" && p.len() == 2usize {
+            let idx = match p[1usize].parse.<i64>() { Ok(v) => v - 1i64, Err(_) => -1i64 }
+            if idx >= 0i64 && idx < texts.len().to_i64() {
+                let i = idx.to_usize()
+                let _ = texts.remove(i); let _ = dones.remove(i); println("ok")
+            } else { println("err") }
+        } else if cmd == "LIST" {
+            let mut i = 0usize
+            let mut done = 0i64
+            while i < texts.len() {
+                let mark = if dones[i] { "x" } else { "_" }
+                let n = i + 1usize
+                let tx = texts[i].as_str()
+                println("{n} {mark} {tx}")
+                if dones[i] { done += 1i64 }
+                i += 1usize
+            }
+            let total = texts.len()
+            println("total={total} done={done}")
+        } else { println("err") }
+    }
+}

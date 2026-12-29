@@ -1,0 +1,45 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { println("ERR"); return }
+    let d = lines[0usize].trim().split_whitespace()
+    if d.len() != 2usize { println("ERR"); return }
+    let r = match d[0usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let c = match d[1usize].as_str().parse.<usize>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if lines.len() < 1usize + r { println("ERR"); return }
+    let mut g: Vec<i64> = Vec.new()
+    let mut i = 0usize
+    while i < r {
+        let p = lines[1usize + i].split_whitespace()
+        if p.len() != c { println("ERR"); return }
+        let mut j = 0usize
+        while j < c {
+            match p[j].as_str().parse.<i64>() { Ok(v) => g.push(v), Err(_) => { println("ERR"); return } }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    let mut j = 0usize
+    while j < c {
+        let mut line = String.new()
+        i = 0usize
+        while i < r {
+            if i > 0usize { line.push_str(" ") }
+            line.push_str(g[i * c + j].to_string().as_str())
+            i += 1usize
+        }
+        println(line)
+        j += 1usize
+    }
+}

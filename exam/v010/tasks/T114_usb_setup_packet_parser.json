@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T114",
+  "slug": "usb_setup_packet_parser",
+  "title": "USB control setup packet parser",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one hexadecimal string (spaces ignored) representing at least an 8-byte USB setup packet in transmission order. If it is not valid hex or has fewer than 8 bytes print `ERR`. Otherwise decode: byte 0 `bmRequestType` as a decimal integer, byte 1 `bRequest` decimal, bytes 2-3 little-endian `wValue`, bytes 4-5 little-endian `wIndex`, bytes 6-7 little-endian `wLength`. Print `type=<byte0> req=<byte1> value=<wValue> index=<wIndex> length=<wLength>` using decimal integers, followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "8006000100001200",
+      "expected_stdout": "type=128 req=6 value=256 index=0 length=18\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "21 09 00 02 00 00 08 00",
+      "expected_stdout": "type=33 req=9 value=512 index=0 length=8\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T114.json"
+}

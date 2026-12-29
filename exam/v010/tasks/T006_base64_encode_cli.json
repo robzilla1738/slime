@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T006",
+  "slug": "base64_encode_cli",
+  "title": "Base64 encoder",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read all bytes from standard input as UTF-8 text. Encode those exact bytes with standard Base64 (RFC 4648 alphabet `A-Za-z0-9+/`, `=` padding). Print the encoded text followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "hello\n",
+      "expected_stdout": "aGVsbG8K\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "Slime exam\n",
+      "expected_stdout": "U2xpbWUgZXhhbQo=\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T006.json"
+}

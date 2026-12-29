@@ -1,0 +1,33 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let p = lines[0usize].trim().split_whitespace()
+    if p.len() != 2usize { println("ERR"); return }
+    let mut h = match p[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let mut t = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if h < 0i64 || t < 0i64 || h + t <= 0i64 { println("ERR"); return }
+    let obs = lines[1usize].trim().as_bytes()
+    let mut i = 0usize
+    while i < obs.len() {
+        let c = obs[i]
+        if c == 72u8 { h += 1i64 }
+        else if c == 84u8 { t += 1i64 }
+        else if c == 32u8 { }
+        else { println("ERR"); return }
+        i += 1usize
+    }
+    let ppm = h * 1000000i64 / (h + t)
+    println("heads={h} tails={t} posterior_ppm={ppm}")
+}

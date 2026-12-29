@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T198",
+  "slug": "argmax_logits_model",
+  "title": "Argmax over model logits",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read whitespace-separated integers (logits) from standard input, ignoring non-integer tokens. Print `argmax=<index> max=<value>` choosing the largest value, breaking ties by smallest index. Print `ERR` if there are no valid integers.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 5 3 5\n",
+      "expected_stdout": "argmax=1 max=5\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "9\n",
+      "expected_stdout": "argmax=0 max=9\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T198.json"
+}

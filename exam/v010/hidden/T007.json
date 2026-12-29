@@ -1,0 +1,31 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T007",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\n",
+      "expected_stdout": "\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "YWJj\n",
+      "expected_stdout": "abc\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "YWJ\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "////\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "hidden-5",
+      "stdin": "SGVsbG8h\n",
+      "expected_stdout": "Hello!\n"
+    }
+  ]
+}

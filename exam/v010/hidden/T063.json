@@ -1,0 +1,31 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T063",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "7C 7D 7H 2S 2D\n",
+      "expected_stdout": "full_house\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "AC AD AH AS 2C\n",
+      "expected_stdout": "four_of_kind\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "2C 4C 6C 8C 10C\n",
+      "expected_stdout": "flush\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "AH KD 7S 4C 2H\n",
+      "expected_stdout": "high_card\n"
+    },
+    {
+      "name": "hidden-5",
+      "stdin": "AS KS QS JS 9S\n",
+      "expected_stdout": "flush\n"
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut lines: Vec<String> = Vec.new()
+    for raw in input.lines() { if raw.trim().len() > 0usize { lines.push(String.from(raw.trim())) } }
+    if lines.len() < 2usize { println("ERR"); return }
+    let head = lines[0usize].split(",")
+    let nc = head.len()
+    let mut sums: Vec<i64> = Vec.new(); let mut cnts: Vec<i64> = Vec.new(); let mut mp: Vec<i64> = Vec.new()
+    let mut i = 0usize
+    while i < nc { sums.push(0i64); cnts.push(0i64); mp.push(0i64); i += 1usize }
+    let mut rows: Vec<Vec<String>> = Vec.new()
+    i = 1usize
+    while i < lines.len() {
+        let p = lines[i].split(",")
+        i += 1usize
+        if p.len() != nc { continue }
+        let mut row: Vec<String> = Vec.new()
+        let mut j = 0usize
+        while j < nc {
+            let t = p[j].trim()
+            row.push(String.from(t))
+            if t.len() > 0usize {
+                match t.parse.<i64>() { Ok(v) => { sums[j] += v; cnts[j] += 1i64 }, Err(_) => {} }
+            }
+            j += 1usize
+        }
+        rows.push(row)
+    }
+    i = 0usize
+    while i < nc {
+        let m = if cnts[i] > 0i64 { sums[i] / cnts[i] } else { 0i64 }
+        mp[i] = m
+        // print header value
+        if i > 0usize { print(",") }
+        print("{head[i].trim()}")
+        i += 1usize
+    }
+    println("")
+    i = 0usize
+    while i < rows.len() {
+        let mut j = 0usize
+        while j < nc {
+            if j > 0usize { print(",") }
+            if rows[i][j].len() == 0usize { print("{mp[j]}") } else { print("{rows[i][j].as_str()}") }
+            j += 1usize
+        }
+        println("")
+        i += 1usize
+    }
+}

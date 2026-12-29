@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T131",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "INCOME 500\nINCOME 100\nEXPENSE rent 300\nREPORT\n",
+      "expected_stdout": "ok\nok\nok\nrent=300\nincome=600 expense=300 balance=300\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "REPORT\n",
+      "expected_stdout": "income=0 expense=0 balance=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "BAD\n",
+      "expected_stdout": "err\n"
+    }
+  ]
+}

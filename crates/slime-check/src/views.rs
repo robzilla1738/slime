@@ -3720,7 +3720,7 @@ impl<'a> LoanAnalyzer<'a> {
                 }
                 *live = loop_live;
             }
-            HirExprKind::For { iter, body, .. } => {
+            HirExprKind::For { binders, iter, body, .. } => {
                 let mut loop_live = live.clone();
                 loop {
                     let prev = loop_live.clone();
@@ -3732,6 +3732,15 @@ impl<'a> LoanAnalyzer<'a> {
                 }
                 if emit {
                     self.walk_block(body, &mut loop_live, true);
+                }
+                // The iterable holds its loan throughout the loop. Item bindings
+                // come into existence only after the iterable is evaluated.
+                let mut bound = HashSet::new();
+                for (_, pattern) in binders {
+                    collect_pat_locals(pattern, &mut bound);
+                }
+                for local in bound {
+                    self.kill_live(&mut loop_live, local, &[]);
                 }
                 *live = loop_live;
                 self.walk_expr(iter, live, emit);

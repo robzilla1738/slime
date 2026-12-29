@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T001",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "Alpha, beta... ALPHA! beta? gamma42 7\n",
+      "expected_stdout": "7 1\nalpha 2\nbeta 2\ngamma42 1\ntotal 6\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "  \n\t\n",
+      "expected_stdout": "total 0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "a\nb\na\nb\na\n",
+      "expected_stdout": "a 3\nb 2\ntotal 5\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "Mixed-Case_95 words95 95\n",
+      "expected_stdout": "95 2\ncase 1\nmixed 1\nwords95 1\ntotal 5\n"
+    }
+  ]
+}

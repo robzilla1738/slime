@@ -1,0 +1,26 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T036",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "\n",
+      "expected_stdout": "total=0 errors=0 median=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "GET / 200 3\nGET / 200 1\nGET / 200 2\nPOST / 201 10\n",
+      "expected_stdout": "total=4 errors=0 median=2\nstatus 200:3\nstatus 201:1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "bad line\n",
+      "expected_stdout": "total=0 errors=0 median=0\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "GET / 503 99\nGET / 503 1\nGET / 200 50\n",
+      "expected_stdout": "total=3 errors=2 median=50\nstatus 200:1\nstatus 503:2\n"
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut book: Map<String, String> = Map.new()
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        let op = p[0usize].as_str()
+        if op == "ADD" && p.len() == 3usize {
+            book.insert(String.from(p[1usize].as_str()), String.from(p[2usize].as_str()))
+            println("ok")
+        } else if op == "GET" && p.len() == 2usize {
+            match book.get(p[1usize].as_str()) { Some(v) => println(v), None => println("missing") }
+        } else if op == "DEL" && p.len() == 2usize {
+            match book.remove(p[1usize].as_str()) { Some(_) => println("deleted"), None => println("missing") }
+        } else if op == "LIST" {
+            let mut ks = book.keys(); ks.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+            let mut s = String.new(); s.push_str("list=")
+            let mut i = 0usize
+            while i < ks.len() {
+                if i > 0usize { s.push_str(",") }
+                let v = match book.get(ks[i].as_str()) { Some(x) => x, None => "" }
+                s.push_str(ks[i].as_str()); s.push_str(":"); s.push_str(v)
+                i += 1usize
+            }
+            println(s)
+        } else { println("err") }
+    }
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T185",
+  "slug": "gradient_descent_step",
+  "title": "Linear regression gradient step",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is positive integer N; next N lines are integer points `x y`. Starting from weights w=0, b=0 and prediction `w*x+b`, compute averaged mean-squared-error gradients `gw = (2/N) * sum((pred-y)*x)`, `gb = (2/N) * sum(pred-y)` and apply one gradient descent step with learning rate 0.1: `w_new = w - 0.1*gw`, `b_new = b - 0.1*gb`. Print `w=<:.4> b=<:.4>` formatted to four decimal places. Print `ERR` if malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "3\n1 2\n2 4\n3 6\n",
+      "expected_stdout": "w=1.8667 b=0.8000\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2\n0 1\n1 3\n",
+      "expected_stdout": "w=0.3000 b=0.4000\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T185.json"
+}

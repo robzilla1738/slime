@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T169",
+  "slug": "word_ngram_counts",
+  "title": "Word n-gram frequency counter",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: integer N (positive), then one line of text. Lowercase ASCII letters, remove commas and periods, split on whitespace into words, and count every contiguous word sequence of length N (overlapping). Print `<n-gram words joined by single spaces> <count>` for each distinct n-gram sorted by the n-gram string, or nothing if fewer than N words exist. Print `ERR` if missing/non-positive N.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\nThe cat, the dog. The cat\n",
+      "expected_stdout": "cat the 1\ndog the 1\nthe cat 2\nthe dog 1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1\nA b a\n",
+      "expected_stdout": "a 2\nb 1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T169.json"
+}

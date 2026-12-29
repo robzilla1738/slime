@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T165",
+  "slug": "time_bucket_rollup",
+  "title": "Time-bucket key rollup",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is positive integer bucket width W; each later line is `<timestamp> <key> <value>` with integer timestamp and value. Bucket start = floor(timestamp / W) * W. Sum values by (bucket, key). For each non-empty bucket in ascending order print `bucket <start>` followed by space-separated `key=sum` entries for that bucket sorted by key. Print `ERR` for missing/non-positive W.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "10\n1 a 2\n12 a 3\n15 b 4\n",
+      "expected_stdout": "bucket 0 a=2\nbucket 10 a=3 b=4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5\n0 x 1\n",
+      "expected_stdout": "bucket 0 x=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T165.json"
+}

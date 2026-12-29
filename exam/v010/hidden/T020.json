@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T020",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "10\nbeta alpha beta alpha gamma\n",
+      "expected_stdout": "alpha 2\nbeta 2\ngamma 1\ndistinct=3\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "0\none two\n",
+      "expected_stdout": "distinct=2\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "1\nx y y z z z\n",
+      "expected_stdout": "z 3\ndistinct=3\n"
+    }
+  ]
+}

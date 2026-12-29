@@ -1,0 +1,36 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T055",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "B c1 f4\n",
+      "expected_stdout": "valid\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "Q d4 d5\n",
+      "expected_stdout": "valid\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "P e2 e4\n",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-4",
+      "stdin": "p e7 e6\n",
+      "expected_stdout": "valid\n"
+    },
+    {
+      "name": "hidden-5",
+      "stdin": "N a1 c3\n",
+      "expected_stdout": "invalid\n"
+    },
+    {
+      "name": "hidden-6",
+      "stdin": "Z a1 b2\n",
+      "expected_stdout": "invalid\n"
+    }
+  ]
+}

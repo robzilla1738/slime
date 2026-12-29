@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T018",
+  "slug": "dedupe_lines_tool",
+  "title": "First-occurrence dedupe",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read UTF-8 lines from standard input, ignoring empty lines. Preserve the first occurrence of each distinct line and discard later duplicates. Print each surviving line in first-occurrence order, then print `unique=<distinct count> total=<non-empty input line count>` followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "alpha\nbeta\nalpha\ngamma\nbeta\n",
+      "expected_stdout": "alpha\nbeta\ngamma\nunique=3 total=5\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "one\n",
+      "expected_stdout": "one\nunique=1 total=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T018.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T062",
+  "slug": "blackjack_hand_value",
+  "title": "Blackjack hand value",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line of space-separated card tokens from standard input. Tokens `2`..`9` are face value, `10`, `J`, `Q`, `K` count 10 (case-insensitive), and `A` counts 1 or 11; choose the highest total not exceeding 21. If the best total exceeds 21 print `bust`; otherwise print the total. Print `ERR` for empty or invalid input. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "A 10\n",
+      "expected_stdout": "21\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "A A 9\n",
+      "expected_stdout": "21\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T062.json"
+}

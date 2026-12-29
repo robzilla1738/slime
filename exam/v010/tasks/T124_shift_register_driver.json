@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T124",
+  "slug": "shift_register_driver",
+  "title": "8-bit shift register driver",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate an 8-bit shift register initialized to 0. Read commands from standard input: `SET <bit> <0|1>` for bit 0..7 prints `ok` on success or `err` if out of range/invalid; `SHIFT LEFT` shifts left discarding bit 7 and sets bit 0 to 0, printing `reg=<new>`; `SHIFT RIGHT` shifts right discarding bit 0 and sets bit 7 to 0, printing `reg=<new>`; `READ` prints `reg=<current>`; other lines print `err`. Finally print `reg=<current>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "SET 0 1\nSET 7 1\nSHIFT RIGHT\nREAD\n",
+      "expected_stdout": "ok\nok\nreg=64\nreg=64\nreg=64\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "SHIFT LEFT\nSET 8 1\n",
+      "expected_stdout": "reg=0\nerr\nreg=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T124.json"
+}

@@ -1,0 +1,48 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut ids: Vec<String> = Vec.new()
+    let mut due: Vec<i64> = Vec.new()
+    let mut now = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() == 0usize { continue }
+        if p[0usize].as_str() == "SET" && p.len() == 3usize {
+            let d = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+            ids.push(String.from(p[1usize].as_str())); due.push(now + d)
+            println("ok")
+        } else if p[0usize].as_str() == "TICK" && p.len() == 2usize {
+            let d = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+            now += d
+            loop {
+                let mut bi = -1i64
+                let mut bd = 0i64
+                let mut i = 0usize
+                while i < due.len() {
+                    if due[i] <= now {
+                        if bi < 0i64 || due[i] < bd || (due[i] == bd && ids[i].cmp(ids[bi.to_usize()].as_str()) < 0) {
+                            bi = i.to_i64(); bd = due[i]
+                        }
+                    }
+                    i += 1usize
+                }
+                if bi < 0i64 { break }
+                let idx = bi.to_usize()
+                println("fire {ids[idx].as_str()}")
+                let _ = ids.remove(idx); let _ = due.remove(idx)
+            }
+        }
+    }
+    let n = due.len()
+    println("now={now} pending={n}")
+}

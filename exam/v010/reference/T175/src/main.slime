@@ -1,0 +1,50 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut lines: Vec<String> = Vec.new()
+    for raw in input.lines() { if raw.trim().len() > 0usize { lines.push(String.from(raw.trim())) } }
+    if lines.len() < 2usize { println("ERR"); return }
+    let head = lines[0usize].split(",")
+    let nc = head.len()
+    let mut cnts: Vec<i64> = Vec.new(); let mut empties: Vec<i64> = Vec.new(); let mut mins: Vec<i64> = Vec.new(); let mut maxs: Vec<i64> = Vec.new(); let mut has: Vec<bool> = Vec.new()
+    let mut i = 0usize
+    while i < nc { cnts.push(0i64); empties.push(0i64); mins.push(0i64); maxs.push(0i64); has.push(false); i += 1usize }
+    i = 1usize
+    while i < lines.len() {
+        let p = lines[i].split(",")
+        i += 1usize
+        if p.len() != nc { continue }
+        let mut j = 0usize
+        while j < nc {
+            cnts[j] += 1i64
+            let t = p[j].trim()
+            if t.len() == 0usize { empties[j] += 1i64 }
+            else {
+                match t.parse.<i64>() {
+                    Ok(v) => {
+                        if !has[j] { mins[j] = v; maxs[j] = v; has[j] = true }
+                        else { if v < mins[j] { mins[j] = v }; if v > maxs[j] { maxs[j] = v } }
+                    },
+                    Err(_) => {},
+                }
+            }
+            j += 1usize
+        }
+    }
+    i = 0usize
+    while i < nc {
+        let h = head[i].trim()
+        println("{h} count={cnts[i]} empty={empties[i]} min={mins[i]} max={maxs[i]}")
+        i += 1usize
+    }
+}

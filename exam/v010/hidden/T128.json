@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T128",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "ADD x food\n",
+      "expected_stdout": "err\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "ADD -3 misc\nREPORT\n",
+      "expected_stdout": "ok\nmisc -3\ntotal=-3\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "TOP\n",
+      "expected_stdout": "none\n"
+    }
+  ]
+}

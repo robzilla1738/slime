@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T164",
+  "slug": "null_impute_csv",
+  "title": "Impute missing CSV numbers",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read CSV from standard input: first non-empty line is header columns; later non-empty lines with the same field count are data rows (skip rows with different field count). For each column compute the truncated integer mean of valid integer values (0 if none). Print the trimmed header, then each data row with empty/whitespace-only cells replaced by that column's mean and non-empty cells trimmed. Print `ERR` if there are fewer than two non-empty lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a,b\n1,\n,4\n",
+      "expected_stdout": "a,b\n1,4\n1,4\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x,y\n2,3\n",
+      "expected_stdout": "x,y\n2,3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T164.json"
+}

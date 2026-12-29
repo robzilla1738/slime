@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T089",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "0\nP x\nP y\nV\nV\nV\n",
+      "expected_stdout": "wait\nwait\ngo x\ngo y\nok\npermits=1 waiting=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1\nP a\nP a\n",
+      "expected_stdout": "go\nwait\npermits=0 waiting=1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "3\n",
+      "expected_stdout": "permits=3 waiting=0\n"
+    }
+  ]
+}

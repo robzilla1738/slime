@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T156",
+  "slug": "csv_top_k_rows",
+  "title": "CSV top-k rows by score",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is CSV header; line 2 is `<column> <k>` (column name and integer k). Following lines are CSV rows with the same field count as the header. Keep rows whose target column parses as integer; print the header (comma-separated trimmed names) then up to k rows ordered by descending score, breaking ties by ascending first-column value, printing each original row verbatim (trimmed). Print `ERR` if malformed or column missing.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "id,score\nscore 2\na,10\nb,30\nc,20\n",
+      "expected_stdout": "id,score\nb,30\nc,20\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "k,v\nv 1\nx,5\n",
+      "expected_stdout": "k,v\nx,5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T156.json"
+}

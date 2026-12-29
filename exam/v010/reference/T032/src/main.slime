@@ -1,0 +1,46 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn valid_name(s: str) -> bool {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i += 1usize
+    }
+    true
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut parts: Vec<String> = Vec.new()
+    for raw in input.lines() {
+        let line = raw.trim()
+        match line.split_once("=") {
+            Some((k, v)) => {
+                let kt = k.trim()
+                if valid_name(kt) { parts.push("{kt}={v.trim()}") }
+            },
+            None => {},
+        }
+    }
+    let mut out = String.new()
+    out.push_str("Cookie:")
+    let mut i = 0usize
+    while i < parts.len() {
+        if i == 0usize { out.push_str(" ") } else { out.push_str("; ") }
+        out.push_str(parts[i].as_str())
+        i += 1usize
+    }
+    println(out)
+}

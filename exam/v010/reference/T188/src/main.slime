@@ -1,0 +1,38 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 3usize { println("ERR"); return }
+    let d = lines[0usize].trim().split_whitespace()
+    if d.len() != 2usize { println("ERR"); return }
+    let n = match d[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let m = match d[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    let ap = lines[1usize].trim().split_whitespace()
+    let kp = lines[2usize].trim().split_whitespace()
+    if ap.len().to_i64() != n || kp.len().to_i64() != m || m <= 0i64 || n < m { println("ERR"); return }
+    let mut a: Vec<i64> = Vec.new(); let mut k: Vec<i64> = Vec.new()
+    for t in ap { match t.as_str().parse.<i64>() { Ok(v) => a.push(v), Err(_) => { println("ERR"); return } } }
+    for t in kp { match t.as_str().parse.<i64>() { Ok(v) => k.push(v), Err(_) => { println("ERR"); return } } }
+    let outn = (n - m + 1i64).to_usize()
+    let mi = m.to_usize()
+    let mut i = 0usize
+    while i < outn {
+        let mut s = 0i64
+        let mut j = 0usize
+        while j < mi { s += a[i + j] * k[j]; j += 1usize }
+        if i > 0usize { print(" ") }
+        print("{s}")
+        i += 1usize
+    }
+    println("")
+}

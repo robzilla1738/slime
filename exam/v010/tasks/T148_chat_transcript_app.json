@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T148",
+  "slug": "chat_transcript_app",
+  "title": "Chat transcript statistics",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read chat lines formatted `<user>: <message>` from standard input. Ignore lines without `:` or with an empty trimmed user. For each distinct user count messages and total message characters (trimmed message byte length, excluding the colon separator and surrounding whitespace). Print `<user> messages=<n> chars=<n>` per user sorted by name, then `users=<count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "alice: hello\nbob: hi there\nalice: ok\n",
+      "expected_stdout": "alice messages=2 chars=7\nbob messages=1 chars=8\nusers=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "no colon\n",
+      "expected_stdout": "users=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T148.json"
+}

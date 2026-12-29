@@ -1,0 +1,32 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut state = 0i64
+    let mut cand = -1i64
+    let mut cnt = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() != 2usize { continue }
+        let t = match p[0usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        let lvl = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        if lvl != 0i64 && lvl != 1i64 { continue }
+        if lvl == state { cand = -1i64; cnt = 0i64 }
+        else if cand == lvl { cnt += 1i64 } else { cand = lvl; cnt = 1i64 }
+        if lvl != state && cnt >= 3i64 {
+            state = lvl
+            println("change tick={t} level={state}")
+            cand = -1i64; cnt = 0i64
+        }
+    }
+    println("state={state}")
+}

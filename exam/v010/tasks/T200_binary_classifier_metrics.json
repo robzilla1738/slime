@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T200",
+  "slug": "binary_classifier_metrics",
+  "title": "Binary classifier metrics report",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read lines `<prediction> <label>` from standard input where both are 0 or 1; ignore malformed lines or values outside {0,1}. Count tp (1,1), tn (0,0), fp (1,0), fn (0,1). Print `tp=<n> tn=<n> fp=<n> fn=<n> accuracy_ppm=<correct*1000000/total> precision_ppm=<tp*1000000/(tp+fp) or 0> recall_ppm=<tp*1000000/(tp+fn) or 0>` using integer division truncating toward zero.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 1\n0 0\n1 0\n0 1\n",
+      "expected_stdout": "tp=1 tn=1 fp=1 fn=1 accuracy_ppm=500000 precision_ppm=500000 recall_ppm=500000\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "1 1\n1 1\n",
+      "expected_stdout": "tp=2 tn=0 fp=0 fn=0 accuracy_ppm=1000000 precision_ppm=1000000 recall_ppm=1000000\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T200.json"
+}

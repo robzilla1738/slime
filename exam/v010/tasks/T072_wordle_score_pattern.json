@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T072",
+  "slug": "wordle_score_pattern",
+  "title": "Wordle feedback pattern",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: a 5-letter secret and a 5-letter guess (ASCII letters, case-insensitive). Compute the Wordle pattern: `G` for a letter in the correct position; otherwise `Y` if the guessed letter occurs in the secret and an unmatched copy remains (process greens first, then non-green guesses left to right, consuming one remaining secret occurrence per yellow); otherwise `.`. Print the 5-character pattern followed by one newline, or `ERR` if inputs are not 5 ASCII letters.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "crane\ncrate\n",
+      "expected_stdout": "GGG.G\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "apple\npaper\n",
+      "expected_stdout": "YYGY.\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T072.json"
+}
