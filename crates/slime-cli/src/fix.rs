@@ -179,6 +179,7 @@ fn check_pkg_file(
 ) -> (SourceMap, Vec<Diagnostic>) {
     let mut sources = SourceMap::new();
     let fid = sources.add_file(label, source);
+    slime_hir::register_std_sources(&mut sources);
     let rep = db.update_overlay(path, source);
     let mut diags = db.diagnostics(rep.file);
     diags.extend(db.cross_pkg_diagnostics_for_file(rep.file));
@@ -242,6 +243,7 @@ fn append_mir_diagnostics(
 pub(crate) fn check_source_full(file_name: &str, source: &str) -> (SourceMap, Vec<Diagnostic>) {
     let mut sources = SourceMap::new();
     let fid = sources.add_file(file_name, source);
+    slime_hir::register_std_sources(&mut sources);
     let mut db = SlimeDb::new();
     let edition = match slime_pkg::Manifest::source_edition(Path::new(file_name)) {
         Ok(edition) => edition,
