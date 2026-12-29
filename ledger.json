@@ -69,12 +69,6 @@
    "since": "2026-12-29T05:46:42Z",
    "until": "2026-12-29T17:46:42Z"
   },
-  "E08": {
-   "agent": "yarrow",
-   "branch": "v0.1.0/work/E08-can-a-program-pick-its-fastest-chip-by-i",
-   "since": "2026-12-29T05:46:36Z",
-   "until": "2026-12-29T17:46:36Z"
-  },
   "H03": {
    "agent": "zinnia",
    "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
@@ -300,6 +294,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
    "since": "2026-12-29T05:14:11Z",
    "submitted": "2026-12-29T06:07:46Z"
+  },
+  "E08": {
+   "agent": "yarrow",
+   "branch": "v0.1.0/work/E08-can-a-program-pick-its-fastest-chip-by-i",
+   "commit": "4128efecd5dd078f8b7e94f0b41ad1194f5a6bb8",
+   "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
+   "since": "2026-12-29T05:46:36Z",
+   "submitted": "2026-12-29T06:12:58Z"
   },
   "H01": {
    "agent": "kestrel",
