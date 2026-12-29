@@ -221,12 +221,18 @@
     "tools/dist/package_toolchain.sh",
     "tools/dist/stage-runtime.sh"
    ]
-  },
+  }
+ },
+ "held": {},
+ "provisional": {},
+ "review": {
   "R17": {
    "agent": "jade",
    "branch": "v0.1.0/work/R17-eliminate-silent-language-errors",
+   "commit": "bf3497f0cec02fb3e0736389bb92fa40cf6e9290",
+   "evidence": "docs/v0.1.0/evidence/orders/R17/README.md",
    "since": "2026-12-29T04:44:49Z",
-   "until": "2026-12-29T17:03:29Z",
+   "submitted": "2026-12-29T05:20:57Z",
    "writes": [
     "crates/slime-cli/src/entry_contract.rs",
     "crates/slime-cli/src/main.rs",
@@ -236,8 +242,5 @@
     "crates/slime-syntax/src"
    ]
   }
- },
- "held": {},
- "provisional": {},
- "review": {}
+ }
 }
