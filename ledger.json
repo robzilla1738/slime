@@ -1,5 +1,12 @@
 {
  "accepted": {
+  "E06": {
+   "at": "2026-12-29T06:02:31Z",
+   "author": "juniper",
+   "commit": "e4be9eb978dfaeea442b5866f49fc7cd406d0b00",
+   "evidence": "docs/v0.1.0/evidence/orders/E06/README.md",
+   "reviewer": "noble"
+  },
   "E07": {
    "at": "2026-12-29T05:45:14Z",
    "author": "clover",
@@ -275,18 +282,6 @@
   }
  },
  "review": {
-  "E06": {
-   "agent": "juniper",
-   "branch": "v0.1.0/work/E06-can-running-code-be-patched-in-place-on",
-   "commit": "2a7c1bfd238c81203134cd5db2517f1f6daef831",
-   "evidence": "docs/v0.1.0/evidence/orders/E06/README.md",
-   "since": "2026-12-29T05:24:08Z",
-   "submitted": "2026-12-29T05:47:53Z",
-   "writes": [
-    ".github/workflows/e06-windows.yml",
-    "experiments/v010/e06"
-   ]
-  },
   "E09": {
    "agent": "ivy",
    "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
