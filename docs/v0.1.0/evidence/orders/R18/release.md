@@ -113,3 +113,31 @@ and three Linux native tests passed.
 | Linux unused symbol regression | 59fbacf56433fcd2e281b33ce408fa442e56add92a76b508ef2a2e962087638a |
 | Linux isolated flag comparison | 7efd2b3bab5d16b6e1d171e6d2a40bbe3f82c8443bb42672b906950f0472db8d |
 | Linux driver | 3257fa91b6ae2576145149589b30c26217c6efa140cf8242d65aaebfa5edf034 |
+
+## Compiler size
+
+I built fac72ae37bb5a2c48bc6b4090a937499827e98bf twice with the same
+vendored sources in the Linux VM. Both builds retain symbols and unwind
+support. One code generation unit per crate lets optimization see the
+whole crate and reduces duplicated machine code.
+
+```sh
+export CARGO_BUILD_JOBS=3
+cargo build --offline --locked --release -p slime-cli --bin slime
+stat -c %s target/release/slime
+sha256sum target/release/slime
+cargo build --offline --locked --release -p slime-cli --bin slime --config profile.release.codegen-units=1
+stat -c %s target/release/slime
+sha256sum target/release/slime
+```
+
+| Configuration | Bytes | Build wall time | Compiler SHA-256 |
+| --- | ---: | ---: | --- |
+| Default | 41,603,480 | 391 s | b7092a7450c3055db5ea2b797c5c6c94fd16cc0f7bcb378b99d0cb7626115df4 |
+| One unit per crate | 34,640,808 | 371 s | 8f0f650cb0abfac0b2b4de8952676b7e889097619369c64f92593eba4d3450b4 |
+
+The inherited 1% ceiling is 41,129,535 B. These build times were under
+load on the translated host, so no build speed comparison is implied.
+The local log SHA-256 values were
+`8d7e4cd881e5edd543f573e352ab2e99833eaededa6c0c20b7070876d7709f63`
+and `d2b16693fd4ef838232f4eb3cec5a94c2de1d18c484b3af9b11a662f2679dcba`.
