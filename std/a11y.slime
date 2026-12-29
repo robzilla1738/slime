@@ -250,13 +250,13 @@ impl A11yHandle {
     @no_alloc
     pub fn click(self) -> Result<A11yAction, A11yError> {
         if self.disabled { return Err(A11yError.Disabled) }
-        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Click, value: String.new() })
+        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Click, value: String.with_capacity(0usize) })
     }
 
     @no_alloc
     pub fn focus(self) -> Result<A11yAction, A11yError> {
         if self.disabled { return Err(A11yError.Disabled) }
-        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Focus, value: String.new() })
+        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Focus, value: String.with_capacity(0usize) })
     }
 
     pub fn set_value(self, value: str) -> Result<A11yAction, A11yError> {
@@ -280,7 +280,7 @@ impl A11yHandle {
         if self.disabled { return Err(A11yError.Disabled) }
         let ok = match self.role { A11yRole.Checkbox => true, _ => false }
         if !ok { return Err(A11yError.UnsupportedAction) }
-        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Toggle, value: String.new() })
+        Ok(A11yAction { node_id: self.node_id, kind: A11yActionKind.Toggle, value: String.with_capacity(0usize) })
     }
 }
 

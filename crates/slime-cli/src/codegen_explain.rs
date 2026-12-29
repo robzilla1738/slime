@@ -17,7 +17,7 @@ use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions, GpuAddressSpa
 use slime_interop::ExportModule;
 use slime_llvm::{emit_module, resolve_target_cpu, CodegenOptions, OptLevel, Target, TargetCpu};
 use slime_lower::{compile_to_mir_for_target_with_edition, verify_mir, BuildProfile};
-use slime_mir::no_alloc::allocation_paths;
+use slime_mir::no_alloc::{allocation_paths, table_new_may_allocate};
 use slime_mir::{
     BinOp, CastKind, Function, Module as MirModule, Operand, Place, Projection, Rvalue, Span,
     Statement, Terminator, TrapCode, UnOp,
@@ -602,7 +602,7 @@ fn inspect_mir_function(
             let line = span_line(sources, stmt.span()).map(|(_, l)| l);
             note_span(stmt.span());
             instructions.push(format_stmt(mir, stmt));
-            collect_stmt_traps_and_allocs(bb.id.0, line, stmt, &mut traps, &mut allocs);
+            collect_stmt_traps_and_allocs(mir, bb.id.0, line, stmt, &mut traps, &mut allocs);
         }
 
         let term_line = span_line(sources, bb.terminator.span()).map(|(_, l)| l);
@@ -624,6 +624,7 @@ fn inspect_mir_function(
 }
 
 fn collect_stmt_traps_and_allocs(
+    mir: &MirModule,
     block_id: u32,
     line: Option<u32>,
     stmt: &Statement,
@@ -692,7 +693,8 @@ fn collect_stmt_traps_and_allocs(
                     push_trap("OutOfBounds", "Subslice");
                 }
                 Rvalue::Alloc { .. } => push_alloc("Alloc"),
-                Rvalue::TableNew { .. } => push_alloc("TableNew"),
+                Rvalue::TableNew { table_id, capacity }
+                    if table_new_may_allocate(mir, *table_id, capacity) => push_alloc("TableNew"),
                 Rvalue::TableInsert { .. } => push_alloc("TableInsert"),
                 Rvalue::ColumnsNew { .. } => push_alloc("ColumnsNew"),
                 Rvalue::ColumnsIntoTable { .. } => push_alloc("ColumnsIntoTable"),

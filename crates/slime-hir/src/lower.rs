@@ -1383,6 +1383,12 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    // A package combines application and embedded items in a single module.
+    // Only the linker can mark an individual file as embedded.
+    fn is_std_item(&self, span: Span) -> bool {
+        self.is_std_source || self.names.is_std_file(span.file)
+    }
+
     fn register_std_binding(&mut self, name: &str, def_id: DefId, span: Span) {
         match self.symbols.get(name).copied() {
             Some(prev) if prev == def_id => {}
@@ -1602,6 +1608,13 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
+                // Explicit package imports are already part of the combined AST.
+                // Loading their implicit methods again would define each twice.
+                if crate::std_imports::embedded_file_id(mod_name)
+                    .is_some_and(|id| self.names.is_std_file(id))
+                {
+                    continue;
+                }
                 let _ = self.load_std_module_into(
                     mod_name,
                     file,
@@ -1701,7 +1714,7 @@ impl<'a> LowerCtx<'a> {
                         _ => (None, None, None),
                     };
                     if let (Some(_), Some(bname)) = (builtin_target, builtin_name.as_deref()) {
-                        if !self.is_std_source {
+                        if !self.is_std_item(imp.target.span) {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "cannot define inherent `impl` on built-in type `{bname}`"
@@ -1740,7 +1753,7 @@ impl<'a> LowerCtx<'a> {
                                 ii.span,
                                 hash_item(ii),
                             );
-                            if let Some(sym) = builtin_target.filter(|_| self.is_std_source) {
+                            if let Some(sym) = builtin_target.filter(|_| self.is_std_item(imp.target.span)) {
                                 if let Some(prev_mid) = self
                                     .builtin_inherent_methods
                                     .insert((sym, f.name.name.clone()), mid)
@@ -1994,7 +2007,7 @@ impl<'a> LowerCtx<'a> {
                         HirTypeKind::Named {
                             res: Resolution::Builtin(sym),
                             ..
-                        } if imp.trait_ref.is_none() && self.is_std_source => (None, Some(*sym)),
+                        } if imp.trait_ref.is_none() && self.is_std_item(imp.target.span) => (None, Some(*sym)),
                         _ => (None, None),
                     };
                     let target_def = declared.map(|id| self.constructor_def(id));
@@ -2432,7 +2445,7 @@ impl<'a> LowerCtx<'a> {
             needs,
             owner,
             builtin_owner,
-            from_std: self.is_std_source || self.names.is_std_file(span.file),
+            from_std: self.is_std_item(span),
             trait_id,
             body,
             span,

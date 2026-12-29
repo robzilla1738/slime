@@ -25,6 +25,11 @@ fn std_file_id(index: usize) -> Option<FileId> {
     (index < slime_stdlib::ALL_MODULES.len()).then_some(FileId(id))
 }
 
+pub(crate) fn embedded_file_id(name: &str) -> Option<FileId> {
+    let (index, _) = std_module(name)?;
+    std_file_id(index)
+}
+
 /// Registers every embedded module's source under its stable library identity.
 pub fn register_std_sources(sources: &mut SourceMap) {
     for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
