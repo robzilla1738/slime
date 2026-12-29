@@ -2419,3 +2419,37 @@ fn dedup_completions(items: Vec<CompletionItem>) -> Vec<CompletionItem> {
     }
     out
 }
+
+#[cfg(test)]
+mod storage_tests {
+    use crate::SlimeDb;
+    use std::sync::Arc;
+
+    #[test]
+    fn moving_a_declaration_reuses_its_relative_navigation() {
+        let mut db = SlimeDb::new();
+        let name = "move.slime";
+        let f = "fn twice(n: u32) -> u32 { n + n }\n";
+        let g = "fn other(x: u32) -> u32 { twice(x) }\n";
+        let id = db.set_file(name, &format!("{g}{f}")).file;
+        assert!(db.diagnostics(id).is_empty());
+        let before = db.file_index(id).unwrap();
+        let n = f.rfind('n').unwrap() as u32;
+        let absolute = g.len() as u32 + n;
+        assert_eq!(before.hover_at(absolute).unwrap().label, "n");
+        let original = before.navigation.declaration_at(absolute).unwrap().rows.clone();
+        assert!(original.hovers.iter().any(|h| h.span.start == n));
+        assert!(original.occurrences.iter().any(|o| o.span.start == n));
+        assert!(!original.scopes.is_empty());
+        for text in [format!("{f}{g}"), format!("// 🍃\n{f}{g}"), format!("{g}{f}")] {
+            db.set_file(name, &text);
+            let now = db.file_index(id).unwrap();
+            let offset = text.find(f).unwrap() as u32 + n;
+            let current = now.navigation.declaration_at(offset).unwrap();
+            assert!(Arc::ptr_eq(&original, &current.rows));
+            assert_eq!(now.hover_at(offset).unwrap().span.start, offset);
+            assert_eq!(now.definition_at(offset).unwrap().span.start,
+                       text.find("n: u32").unwrap() as u32);
+        }
+    }
+}
