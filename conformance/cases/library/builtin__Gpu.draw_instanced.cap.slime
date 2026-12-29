@@ -1,1 +1,11 @@
-pub fn main() uses { Gpu } { }
+@gpu(vertex)
+fn vert(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4 {
+    vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+@gpu(fragment)
+fn frag() -> @location(0) vec4 {
+    vec4(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+pub fn main() uses { Gpu } {
+    Gpu.draw_instanced(vert, frag, 1u32, [0u8; 4])
+}

@@ -1,1 +1,50 @@
-pub fn main() uses { Tls, Net } { if false { match Tls.client_ctx("", true, 771u32, "") { Ok(ctx) => { match Net.tcp_connect(SockAddr.loopback(1u32), 0u64) { Ok(s) => { match ctx.connect(s, "localhost", 100u32) { Ok(ts) => { let _ = ts.version(); let _ = ts.close() }, Err(_) => {} } }, Err(_) => {} }; let _ = ctx.free() }, Err(_) => {} } } }
+fn preflight() -> bool uses { Tls } {
+    match Tls.client_ctx("cert.pem", false, 0x0304u32, "http/1.1") {
+        Ok(c) => { let _ = c.free(); true },
+        Err(_) => false,
+    }
+}
+pub fn main() uses { Net, Tls } {
+    assert preflight()
+    let port = AtomicU64.new(0u64)
+    let ok = AtomicU64.new(0u64)
+    let dl = 18446744073709551615u64
+    tasks {
+        spawn {
+            let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(v) => v, Err(_) => { return } }
+            let addr = match listener.local_addr() { Ok(v) => v, Err(_) => { let _ = listener.close(); return } }
+            let _ = port.store(addr.port().to_u64())
+            let pair = match listener.accept(dl) { Ok(v) => v, Err(_) => { let _ = listener.close(); return } }
+            let (tcp, _peer) = pair
+            let ctx = match Tls.server_ctx("cert.pem", "key.pem", 0x0304u32, "http/1.1") { Ok(v) => v, Err(_) => { let _ = tcp.close(); let _ = listener.close(); return } }
+            match ctx.accept(tcp, 5000u32) {
+                Ok(ts) => {
+                    let mut ts = ts
+
+                    if ts.version() == 0x0304u32 { let _ = ok.store(1u64) }
+                    let _ = ts.close()
+                }
+                Err(_) => (),
+            }
+            let _ = ctx.free()
+            let _ = listener.close()
+        }
+        spawn {
+            while port.load() == 0u64 {}
+            let addr = SockAddr.loopback(port.load().to_u32())
+            let tcp = match Net.tcp_connect(addr, dl) { Ok(v) => v, Err(_) => { return } }
+            let ctx = match Tls.client_ctx("cert.pem", false, 0x0304u32, "http/1.1") { Ok(v) => v, Err(_) => { let _ = tcp.close(); return } }
+            match ctx.connect(tcp, "localhost", 5000u32) {
+                Ok(ts) => {
+                    let mut ts = ts
+
+                    while ok.load() == 0u64 {}
+                    let _ = ts.close()
+                }
+                Err(_) => (),
+            }
+            let _ = ctx.free()
+        }
+    }
+    assert ok.load() == 1u64
+}

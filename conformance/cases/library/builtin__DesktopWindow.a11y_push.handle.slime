@@ -1,1 +1,10 @@
-pub fn main() uses { Desktop } { if false { match Desktop.open("App", 640u32, 480u32) { Ok(mut w) => { w.a11y_push(1u64, 0u64, 3u32, 0u32, "Save", "", 0.0, 0.0, 80.0, 30.0, -1, -1); let _ = w.close() }, Err(_) => {} } } }
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    w.a11y_begin()
+    w.a11y_push(1u64, 0u64, 3u32, 0u32, "Save", "", 0.0f32, 0.0f32, 80.0f32, 30.0f32, -1i32, -1i32)
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

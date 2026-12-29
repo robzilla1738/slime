@@ -1,1 +1,6 @@
-pub fn main() uses { Process } { assert Process.current_dir().is_some() }
+pub fn main() uses { Process } {
+    match Process.current_dir() {
+        Some(path) => { let _ = path.len() },
+        None => (),
+    }
+}

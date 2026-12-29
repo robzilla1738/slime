@@ -1,1 +1,6 @@
-pub fn main() uses { Ws } { if false { let _ = Ws.verify_client_upgrade("".as_bytes(), "", 1024u32) } }
+pub fn main() uses { Ws } {
+    match Ws.verify_client_upgrade("".as_bytes(), "dGhlIHNhbXBsZSBub25jZQ==", 1024u32) {
+        Ok(v) => { let _ = v },
+        Err(_) => (),
+    }
+}

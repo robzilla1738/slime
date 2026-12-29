@@ -1,1 +1,15 @@
-pub fn main() uses { Net, Chan, Clock } { if false { let (tx, rx) = Chan.bounded.<i32>(1usize); if let Ok(l) = Net.tcp_listen_addr("127.0.0.1:0") { let cs: Vec<TcpStream> = Vec.new(); match Net.wait(l, cs, rx, Clock.now_ns()) { .Visitor(s) => { let _ = s.close() }, .Ready(_) => {}, .Message(_) => {}, .TimeUp => {} }; for s in cs { let _ = s.close() }; let _ = l.close() }; tx.close(); rx.close() } }
+pub fn main() uses { Net, Clock } {
+    let listener = match Net.tcp_listen_addr("127.0.0.1:0") { Ok(v) => v, Err(_) => { assert false; return } }
+    let mut conns: Vec<TcpStream> = Vec.new()
+    let replies: Chan<u64> = Chan.bounded(1usize)
+    let dl = Clock.deadline_after_ns(0u64)
+    match Net.wait(listener, conns, replies, dl) {
+        .Visitor(s) => { let _ = s.close() },
+        .Ready(_) => (),
+        .Message(_) => (),
+        .TimeUp => (),
+    }
+    for s in conns { let _ = s.close() }
+    replies.close()
+    let _ = listener.close()
+}

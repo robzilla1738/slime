@@ -1,1 +1,10 @@
-pub fn main() uses { Desktop } { if false { match Desktop.open("App", 640u32, 480u32) { Ok(w) => { let _ = w.text_width("hi", 14.0, 0u32); let _ = w.close() }, Err(_) => {} } } }
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    let width = w.text_width("hi", 14.0f32, 0u32)
+    assert width > 0.0f32
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

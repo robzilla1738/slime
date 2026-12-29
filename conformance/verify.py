@@ -76,6 +76,269 @@ def load_contract() -> dict:
     return tomllib.loads(CONTRACT_PATH.read_text())
 
 
+def strip_comments_and_strings(src: str) -> str:
+    """Blank comments and string/char literals while preserving offsets/newlines."""
+    out = list(src)
+    n = len(src)
+    i = 0
+    def blank(a: int, b: int, placeholder: bool = False) -> None:
+        for k in range(a, min(b, n)):
+            if src[k] not in "\r\n":
+                out[k] = " "
+        if placeholder and a < n:
+            out[a] = "0"
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            j = src.find("\n", i)
+            if j < 0:
+                j = n
+            blank(i, j)
+            i = j
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif src.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+            continue
+        if c == "r" and i + 1 < n and src[i + 1] == "#":
+            m = re.match(r'r(#+)"', src[i:])
+            if m:
+                hashes = m.group(1)
+                end = src.find('"' + hashes, i + len(m.group(0)))
+                j = n if end < 0 else end + 1 + len(hashes)
+                blank(i, j, placeholder=True)
+                i = j
+                continue
+        if c == "r" and i + 1 < n and src[i + 1] == '"':
+            j = i + 2
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            blank(i, j, placeholder=True)
+            i = j
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            blank(i, j, placeholder=True)
+            i = j
+            continue
+        if c == "'":
+            j = i + 1
+            if j < n and src[j] == "\\":
+                j += 2
+                while j < n and src[j] not in ("'", "\n"):
+                    j += 1
+                if j < n and src[j] == "'":
+                    j += 1
+            elif j < n:
+                j += 1
+                if j < n and src[j] == "'":
+                    j += 1
+            blank(i, j, placeholder=True)
+            i = j
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _matching(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def function_bodies(clean: str) -> list[tuple[str, str]]:
+    """Return (name, body) for fn declarations in comment/string-free code."""
+    bodies: list[tuple[str, str]] = []
+    for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*", clean):
+        j = m.end()
+        if j < len(clean) and clean[j] == "<":
+            end = clean.find(">", j)
+            if end < 0:
+                continue
+            j = end + 1
+        while j < len(clean) and clean[j].isspace():
+            j += 1
+        if j >= len(clean) or clean[j] != "(":
+            continue
+        close = _matching(clean, j, "(", ")")
+        if close < 0:
+            continue
+        k = close + 1
+        body_start = -1
+        while k < len(clean):
+            if clean.startswith("uses", k) and (k == 0 or not (clean[k - 1].isalnum() or clean[k - 1] == "_")):
+                b = clean.find("{", k)
+                if b < 0:
+                    break
+                end = _matching(clean, b, "{", "}")
+                if end < 0:
+                    break
+                k = end + 1
+                continue
+            if clean[k] == "{":
+                body_start = k
+                break
+            if clean[k] == ";":
+                break
+            k += 1
+        if body_start < 0:
+            continue
+        end = _matching(clean, body_start, "{", "}")
+        if end < 0:
+            continue
+        bodies.append((m.group(1), clean[body_start + 1:end]))
+    return bodies
+
+
+def reachable_bodies(bodies: list[tuple[str, str]]) -> str:
+    by_name: dict[str, list[str]] = {}
+    for name, body in bodies:
+        by_name.setdefault(name, []).append(body)
+    if "main" not in by_name:
+        return ""
+    seen: set[str] = set()
+    queue = ["main"]
+    chunks: list[str] = []
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for body in by_name.get(name, []):
+            chunks.append(body)
+            for call in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.\s*<[^>{}()]*>\s*)?\(", body):
+                if call.group(1) in by_name and call.group(1) not in seen:
+                    queue.append(call.group(1))
+    return "\n".join(chunks)
+
+
+def call_arities(reachable: str, method: str) -> list[int]:
+    """Return top-level argument counts for every call matching method."""
+    pat = re.compile(r"\b" + re.escape(method) + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\(")
+    out: list[int] = []
+    for m in pat.finditer(reachable):
+        open_idx = m.end() - 1
+        close_idx = _matching(reachable, open_idx, "(", ")")
+        if close_idx < 0:
+            continue
+        inner = reachable[open_idx + 1:close_idx]
+        if not inner.strip():
+            out.append(0)
+            continue
+        depth = 0
+        parts = []
+        start = 0
+        for i, ch in enumerate(inner):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(inner[start:i])
+                start = i + 1
+        parts.append(inner[start:])
+        if parts and not parts[-1].strip():
+            parts = parts[:-1]
+        out.append(len(parts))
+    return out
+
+
+def _contract_ops() -> dict[int, dict]:
+    return {int(op["id"]): op for op in load_contract().get("ops", [])}
+
+
+def _contract_builtins() -> dict[str, dict]:
+    return {library_key({"kind": "builtin", **b}): b for b in expanded_builtins(load_contract())}
+
+
+def source_issues(row: dict, source: str) -> list[str]:
+    """Static guards against stub cells and operations tested by another name."""
+    issues: list[str] = []
+    clean = strip_comments_and_strings(source)
+    if re.search(r"\b(?:if|while)\s*(?:\(\s*)?(?:!\s*)?(?:false|true\s*==\s*false)\b", clean):
+        issues.append("dead branch (`if false`/`while false`) is not allowed in a conformance cell")
+    bodies = function_bodies(clean)
+    main_bodies = [body for name, body in bodies if name == "main"]
+    if main_bodies and not re.search(r"[A-Za-z0-9_]", main_bodies[0]):
+        issues.append("empty main entry does not execute any operation")
+    if row.get("kind") != "library":
+        return issues
+    if not main_bodies:
+        issues.append("library cell program has no reachable `main` entry")
+        return issues
+    reachable = reachable_bodies(bodies)
+    if not reachable.strip():
+        issues.append("empty reachable code does not execute the operation")
+        return issues
+    key = row.get("contract_key", "")
+    if key.startswith("op."):
+        try:
+            op = _contract_ops()[int(key[3:])]
+        except Exception:
+            return issues + [f"unknown contract op key {key}"]
+        method = op["method"]
+        if method in ("spawn", "join_all", "cancel_all"):
+            token = r"\bspawn\s*\{" if method == "spawn" else r"\btasks\s*\{"
+            if not re.search(token, reachable):
+                issues.append(f"reachable code does not invoke scope operation `{method}`")
+            return issues
+        arities = call_arities(reachable, method)
+        if not arities:
+            issues.append(f"reachable code does not invoke contract operation `{method}`")
+        else:
+            expected = len(op.get("args") or [])
+            if expected not in arities:
+                issues.append(
+                    f"contract operation `{method}` expects {expected} argument(s), found call arities {sorted(set(arities))}"
+                )
+        return issues
+    # Built-in operation: expansion receiver/method/kind key.
+    method = None
+    if key.startswith("builtin."):
+        parts = key.split(".")
+        if len(parts) >= 3:
+            method = parts[-2]
+    if method is None:
+        return issues + [f"unknown library contract key {key}"]
+    if method in ("None", "Some", "Ok", "Err"):
+        if not re.search(r"\b" + re.escape(method) + r"\b", reachable):
+            issues.append(f"reachable code does not invoke built-in operation `{method}`")
+        return issues
+    if not call_arities(reachable, method):
+        issues.append(f"reachable code does not invoke built-in operation `{method}`")
+    return issues
+
+
 def library_key(entry: dict) -> str:
     if entry.get("kind") == "op":
         return f"op.{entry['id']}"
@@ -123,6 +386,7 @@ def validate(check_docs: bool = True) -> list[str]:
         cells = row.get("cells", {})
         if set(cells) != set(BACKENDS):
             errors.append(f"{rid}: cells must have exactly {list(BACKENDS)}")
+        checked_programs: set[str] = set()
         for backend, cell in cells.items():
             if set(cell) != {"program", "status"}:
                 errors.append(f"{rid}.{backend}: cell allows only program and status")
@@ -134,6 +398,11 @@ def validate(check_docs: bool = True) -> list[str]:
                 errors.append(f"{rid}.{backend}: program must be under conformance/cases/")
             if not (ROOT / program).is_file():
                 errors.append(f"{rid}.{backend}: missing program {program}")
+            elif program not in checked_programs:
+                checked_programs.add(program)
+                src = (ROOT / program).read_text()
+                for issue in source_issues(row, src):
+                    errors.append(f"{rid} [{program}]: {issue}")
     missing_rules = sorted(set(rules) - covered)
     if missing_rules:
         errors.append(
@@ -294,7 +563,8 @@ def find_code(text: str) -> str | None:
 
 def run_cmd(args: list[str], cwd: Path, env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(
-        args, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout
+        args, cwd=cwd, env=env, text=True, capture_output=True,
+        stdin=subprocess.DEVNULL, timeout=timeout
     )
 
 
@@ -304,6 +574,11 @@ def observe(slime: str, program: str, backend: str, work: Path) -> tuple[str, st
     env = os.environ.copy()
     env["SLIME_DESKTOP_HEADLESS"] = "1"
     env.pop("SLIME_ENFORCE_TIMING", None)
+    fixtures = ROOT / "conformance" / "cases" / "fixtures"
+    if fixtures.is_dir():
+        for item in fixtures.iterdir():
+            if item.is_file():
+                shutil.copy2(item, work / item.name)
     check = run_cmd([slime, "check", src], ROOT, env, 60)
     if check.returncode != 0:
         code = find_code(check.stderr + "\n" + check.stdout)
@@ -312,13 +587,7 @@ def observe(slime: str, program: str, backend: str, work: Path) -> tuple[str, st
         return f"refused:{code}", "check", f"check:{code}"
 
     if backend in ("vm", "jit"):
-        fs_dir = work / "fs"
-        fs_dir.mkdir(exist_ok=True)
-        args = [
-            slime, "run", src, "--backend", backend, "--no-record",
-            "--grant-fs", str(fs_dir), "--grant-db", ":memory:",
-            "--grant-net", "loopback",
-        ]
+        args = [slime, "run", src, "--backend", backend, "--no-record", "--io-mode", "memory"]
         proc = run_cmd(args, work, env, 120)
         if proc.returncode == 0:
             return "works", "works", ""
@@ -533,14 +802,17 @@ def main() -> int:
                 "owner": prev.get("owner", "V01"),
                 "reason": prev.get("reason", failure["reason"]),
             })
-        # Preserve manually recorded gaps for unselected cells and any extra gaps.
+        # Preserve manual gaps (owners/reasons) only while the observed status still matches.
         for gap in table.get("gaps", []):
             key = (gap["row"], gap["backend"])
-            if key not in {(n["row"], n["backend"]) for n in new_gaps}:
-                row = next((r for r in table["rows"] if r["id"] == gap["row"]), None)
-                if row and gap["backend"] in row["cells"] and row["cells"][gap["backend"]]["status"].startswith("refused:"):
-                    if key in existing:
-                        new_gaps.append(gap)
+            if key in {(n["row"], n["backend"]) for n in new_gaps}:
+                continue
+            row = next((r for r in table["rows"] if r["id"] == gap["row"]), None)
+            if not row or gap["backend"] not in row["cells"]:
+                continue
+            cell_status = row["cells"][gap["backend"]]["status"]
+            if cell_status.startswith("refused:") and cell_status == gap.get("observed"):
+                new_gaps.append(gap)
         table["gaps"] = new_gaps
         write_table(table)
         (HERE / "TABLE.md").write_text(render_docs(table, rules))

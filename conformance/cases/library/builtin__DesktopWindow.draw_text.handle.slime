@@ -1,1 +1,9 @@
-pub fn main() uses { Desktop } { if false { match Desktop.open("App", 640u32, 480u32) { Ok(mut w) => { let _ = w.draw_text("hi", 0.0, 0.0, 14.0, 0u32, 0u32); let _ = w.close() }, Err(_) => {} } } }
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match w.draw_text("hi", 0.0f32, 0.0f32, 14.0f32, 0u32, 0u32) { Ok(_) => true, Err(_) => false }
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

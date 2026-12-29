@@ -1,6 +1,6 @@
 # Slime conformance table. One row per language feature and library
 # operation; one column per backend. Each cell names a runnable program
-# and is marked only works or refused:E<code>.
+# and is marked only works or refused:<error code>.
 # Regenerate docs with: python3 conformance/verify.py --write-docs
 schema = "slime-conformance-table/1"
 backends = ["vm", "jit", "native", "wasm"]
@@ -3109,16 +3109,16 @@ spec = ["04#1"]
 description = "Desktop capability operation, contract id 713."
 [rows.cells.vm]
 program = "conformance/cases/op/713_desktop_window_clear.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.jit]
 program = "conformance/cases/op/713_desktop_window_clear.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.native]
 program = "conformance/cases/op/713_desktop_window_clear.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.wasm]
 program = "conformance/cases/op/713_desktop_window_clear.slime"
-status = "refused:TRAP_14"
+status = "refused:E0310"
 
 [[rows]]
 id = "library.op.714"
@@ -3277,16 +3277,16 @@ spec = ["04#1"]
 description = "Desktop capability operation, contract id 721."
 [rows.cells.vm]
 program = "conformance/cases/op/721_desktop_window_measure_text.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.jit]
 program = "conformance/cases/op/721_desktop_window_measure_text.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.native]
 program = "conformance/cases/op/721_desktop_window_measure_text.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.wasm]
 program = "conformance/cases/op/721_desktop_window_measure_text.slime"
-status = "refused:TRAP_14"
+status = "refused:E0310"
 
 [[rows]]
 id = "library.op.722"
@@ -3298,16 +3298,16 @@ spec = ["04#1"]
 description = "Desktop capability operation, contract id 722."
 [rows.cells.vm]
 program = "conformance/cases/op/722_desktop_window_a11y_commit.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.jit]
 program = "conformance/cases/op/722_desktop_window_a11y_commit.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.native]
 program = "conformance/cases/op/722_desktop_window_a11y_commit.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.wasm]
 program = "conformance/cases/op/722_desktop_window_a11y_commit.slime"
-status = "refused:TRAP_14"
+status = "refused:E0310"
 
 [[rows]]
 id = "library.op.723"
@@ -3319,16 +3319,16 @@ spec = ["04#1"]
 description = "Desktop capability operation, contract id 723."
 [rows.cells.vm]
 program = "conformance/cases/op/723_desktop_window_menu_set.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.jit]
 program = "conformance/cases/op/723_desktop_window_menu_set.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.native]
 program = "conformance/cases/op/723_desktop_window_menu_set.slime"
-status = "works"
+status = "refused:E0310"
 [rows.cells.wasm]
 program = "conformance/cases/op/723_desktop_window_menu_set.slime"
-status = "refused:TRAP_14"
+status = "refused:E0310"
 
 [[rows]]
 id = "library.op.724"
@@ -19204,7 +19204,7 @@ program = "conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Net.tcp_connect_host.cap"
@@ -19225,7 +19225,7 @@ program = "conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Net.wait.cap"
@@ -19237,16 +19237,16 @@ spec = ["04#1"]
 description = "Sleeps until a connection arrives, a tracked socket is ready, a channel message arrives, or deadline_ns expires."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Net.wait.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Net.wait.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Net.wait.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Net.wait.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Db.canon_json.cap"
@@ -19477,7 +19477,7 @@ program = "conformance/cases/library/builtin__Process.stdin_readline.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Process.stdin_readline.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Process.exit.cap"
@@ -19489,10 +19489,10 @@ spec = ["04#runtime-grants"]
 description = "Terminates the process with exit code."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.exit.cap.slime"
-status = "works"
+status = "refused:TRAP_5"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Process.exit.cap.slime"
-status = "works"
+status = "refused:TRAP_5"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Process.exit.cap.slime"
 status = "works"
@@ -19846,16 +19846,16 @@ spec = ["05#3"]
 description = "Validates a client upgrade request and builds a 101 response."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Ws.server_upgrade.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Ws.server_upgrade.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Ws.server_upgrade.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Ws.server_upgrade.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Ws.verify_client_upgrade.cap"
@@ -19867,16 +19867,16 @@ spec = ["05#3"]
 description = "Validates a server 101 upgrade response."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Ws.encode_frame.cap"
@@ -20119,16 +20119,16 @@ spec = ["05#3"]
 description = "Creates a TLS server context handle."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Tls.server_ctx.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Tls.server_ctx.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Tls.server_ctx.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Tls.server_ctx.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Tls.client_ctx.cap"
@@ -20140,16 +20140,16 @@ spec = ["05#3"]
 description = "Creates a TLS client context handle."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Tls.client_ctx.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Tls.client_ctx.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Tls.client_ctx.cap.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Tls.client_ctx.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsServerCtx.rotate.handle"
@@ -20161,16 +20161,16 @@ spec = ["05#3"]
 description = "Atomically rotates server certificate and key."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsServerCtx.epoch.handle"
@@ -20182,16 +20182,16 @@ spec = ["05#3"]
 description = "Returns the certificate rotation epoch."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsServerCtx.accept.handle"
@@ -20203,16 +20203,16 @@ spec = ["05#3"]
 description = "Performs a server TLS handshake over a TcpStream."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsServerCtx.free.handle"
@@ -20224,16 +20224,16 @@ spec = ["05#3"]
 description = "Frees the TLS server context."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsServerCtx.free.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsServerCtx.free.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsServerCtx.free.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsServerCtx.free.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsClientCtx.connect.handle"
@@ -20245,16 +20245,16 @@ spec = ["05#3"]
 description = "Performs a client TLS handshake with SNI and hostname verification."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsClientCtx.free.handle"
@@ -20266,16 +20266,16 @@ spec = ["05#3"]
 description = "Frees the TLS client context."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsClientCtx.free.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsClientCtx.free.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsClientCtx.free.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsClientCtx.free.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.read.handle"
@@ -20287,16 +20287,16 @@ spec = ["05#3"]
 description = "Reads decrypted bytes from a TLS stream."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.read.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.read.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.read.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.read.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.write.handle"
@@ -20308,16 +20308,16 @@ spec = ["05#3"]
 description = "Writes encrypted bytes to a TLS stream."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.write.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.write.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.write.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.write.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.set_timeout.handle"
@@ -20329,16 +20329,16 @@ spec = ["05#3"]
 description = "Sets per-operation socket read and write timeouts (in milliseconds; 0 clears) on the underlying TLS socket."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.shutdown.handle"
@@ -20350,16 +20350,16 @@ spec = ["05#3"]
 description = "Sends TLS close_notify."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.shutdown.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.shutdown.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.shutdown.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.shutdown.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.close.handle"
@@ -20371,16 +20371,16 @@ spec = ["05#3"]
 description = "Closes and frees the TLS stream."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.close.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.close.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.close.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.close.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.version.handle"
@@ -20392,16 +20392,16 @@ spec = ["05#3"]
 description = "Returns the negotiated TLS protocol version code."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.version.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.version.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.version.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.version.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.TlsStream.alpn.handle"
@@ -20413,16 +20413,16 @@ spec = ["05#3"]
 description = "Returns the negotiated ALPN protocol string."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.alpn.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__TlsStream.alpn.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__TlsStream.alpn.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__TlsStream.alpn.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.close.handle"
@@ -20443,7 +20443,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.close.handle.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.close.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.next_event.handle"
@@ -20464,7 +20464,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.next_event.handle.sl
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.next_event.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.event_u32.handle"
@@ -20485,7 +20485,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.event_u32.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.event_u32.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.event_f32.handle"
@@ -20506,7 +20506,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.event_f32.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.event_f32.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.event_text.handle"
@@ -20527,7 +20527,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.event_text.handle.sl
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.event_text.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.get_size.handle"
@@ -20548,7 +20548,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.get_size.handle.slim
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.get_size.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.begin_frame.handle"
@@ -20569,7 +20569,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.s
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.end_frame.handle"
@@ -20590,7 +20590,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.end_frame.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.end_frame.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.clipboard_get.handle"
@@ -20611,7 +20611,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.clipboard_set.handle"
@@ -20632,7 +20632,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.open_file_dialog.handle"
@@ -20653,7 +20653,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.open_file_dialog.han
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.open_file_dialog.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.save_file_dialog.handle"
@@ -20674,7 +20674,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.save_file_dialog.han
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.save_file_dialog.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.clear_color.handle"
@@ -20695,7 +20695,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.clear_color.handle.s
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.clear_color.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.fill_rect.handle"
@@ -20716,7 +20716,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.stroke_rect.handle"
@@ -20737,7 +20737,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.s
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.draw_line.handle"
@@ -20758,7 +20758,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.draw_line.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.draw_line.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.fill_circle.handle"
@@ -20779,7 +20779,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.s
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.push_clip.handle"
@@ -20800,7 +20800,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.push_clip.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.push_clip.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.pop_clip.handle"
@@ -20821,7 +20821,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slim
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.draw_text.handle"
@@ -20842,7 +20842,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.draw_text.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.draw_text.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.text_width.handle"
@@ -20863,7 +20863,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.text_width.handle.sl
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.text_width.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.text_input_start.handle"
@@ -20884,7 +20884,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.text_input_start.han
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.text_input_start.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.text_input_stop.handle"
@@ -20905,7 +20905,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.text_input_stop.hand
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.text_input_stop.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.a11y_begin.handle"
@@ -20926,7 +20926,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.sl
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.a11y_push.handle"
@@ -20947,7 +20947,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.a11y_commit.handle"
@@ -20968,7 +20968,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.s
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.menu_begin.handle"
@@ -20989,7 +20989,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.sl
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.menu_push.handle"
@@ -21010,7 +21010,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.menu_push.handle.sli
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.menu_push.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.DesktopWindow.menu_commit.handle"
@@ -21031,7 +21031,7 @@ program = "conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.s
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Gpu.draw_instanced.cap"
@@ -21043,16 +21043,16 @@ spec = ["03#1", "03#2"]
 description = "Queues an instanced render pass draw."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Gpu.dispatch.cap"
@@ -21064,16 +21064,16 @@ spec = ["03#1", "03#2"]
 description = "Dispatches a @gpu(compute) kernel."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Gpu.dispatch.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Gpu.dispatch.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Gpu.dispatch.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Gpu.dispatch.cap.slime"
-status = "works"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Gpu.workgroup_barrier.cap"
@@ -21085,16 +21085,16 @@ spec = ["03#1", "03#2"]
 description = "Synchronizes workgroup threads inside @gpu(compute)."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 
 [[rows]]
 id = "library.builtin.Gpu.storage_barrier.cap"
@@ -21106,16 +21106,16 @@ spec = ["03#1", "03#2"]
 description = "Orders storage buffer writes inside @gpu(compute)."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime"
-status = "works"
+status = "refused:E0331"
 
 [[rows]]
 id = "library.builtin.Input.pressed.cap"
@@ -21875,48 +21875,6 @@ status = "works"
 
 # Cells where check passes but build or execution fails, with an owner.
 [[gaps]]
-row = "library.op.708"
-backend = "native"
-observed = "refused:TRAP_6"
-owner = "X02"
-reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
-
-[[gaps]]
-row = "library.op.709"
-backend = "native"
-observed = "refused:TRAP_6"
-owner = "X02"
-reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
-
-[[gaps]]
-row = "library.op.710"
-backend = "native"
-observed = "refused:TRAP_6"
-owner = "X02"
-reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
-
-[[gaps]]
-row = "library.op.711"
-backend = "native"
-observed = "refused:TRAP_6"
-owner = "X02"
-reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
-
-[[gaps]]
-row = "library.op.712"
-backend = "native"
-observed = "refused:TRAP_6"
-owner = "X02"
-reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
-
-[[gaps]]
-row = "library.builtin.builtin.dbg.free"
-backend = "wasm"
-observed = "refused:E_RELEASE_DEV_CAP"
-owner = "V01"
-reason = "check passes in dev profile; release web build rejects dbg with E_RELEASE_DEV_CAP"
-
-[[gaps]]
 row = "feature.verify_std_verify"
 backend = "wasm"
 observed = "refused:E0611"
@@ -21957,3 +21915,45 @@ backend = "wasm"
 observed = "refused:E0426"
 owner = "V01"
 reason = "check passed; build failed"
+
+[[gaps]]
+row = "library.op.708"
+backend = "native"
+observed = "refused:TRAP_6"
+owner = "X02"
+reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
+
+[[gaps]]
+row = "library.op.709"
+backend = "native"
+observed = "refused:TRAP_6"
+owner = "X02"
+reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
+
+[[gaps]]
+row = "library.op.710"
+backend = "native"
+observed = "refused:TRAP_6"
+owner = "X02"
+reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
+
+[[gaps]]
+row = "library.op.711"
+backend = "native"
+observed = "refused:TRAP_6"
+owner = "X02"
+reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
+
+[[gaps]]
+row = "library.op.712"
+backend = "native"
+observed = "refused:TRAP_6"
+owner = "X02"
+reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
+
+[[gaps]]
+row = "library.builtin.builtin.dbg.free"
+backend = "wasm"
+observed = "refused:E_RELEASE_DEV_CAP"
+owner = "V01"
+reason = "check passes in dev profile; release web build rejects dbg with E_RELEASE_DEV_CAP"

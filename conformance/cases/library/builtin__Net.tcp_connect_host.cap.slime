@@ -1,1 +1,11 @@
-pub fn main() uses { Net } { if false { match Net.tcp_connect_host("example.com", 443u32, 0u64) { Ok(s) => { let _ = s.close() }, Err(_) => {} } } }
+pub fn main() uses { Net, Clock } {
+    let dl = Clock.deadline_after_ns(5000000000u64)
+    let listener = match Net.tcp_listen_addr("127.0.0.1:0") { Ok(v) => v, Err(_) => { assert false; return } }
+    let addr = match listener.local_addr() { Ok(v) => v, Err(_) => { let _ = listener.close(); assert false; return } }
+    let client = match Net.tcp_connect_host("127.0.0.1", addr.port(), dl) { Ok(v) => v, Err(_) => { let _ = listener.close(); assert false; return } }
+    let pair = match listener.accept(dl) { Ok(v) => v, Err(_) => { let _ = client.close(); let _ = listener.close(); assert false; return } }
+    let (server, _peer) = pair
+    assert match client.close() { Ok(_) => true, Err(_) => false }
+    assert match server.close() { Ok(_) => true, Err(_) => false }
+    assert match listener.close() { Ok(_) => true, Err(_) => false }
+}

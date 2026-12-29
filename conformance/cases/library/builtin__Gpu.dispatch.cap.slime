@@ -1,1 +1,6 @@
-pub fn main() uses { Gpu } { }
+@gpu(compute)
+@workgroup_size(1)
+fn kernel(@builtin(global_invocation_id) gid: vec3u) {}
+pub fn main() uses { Gpu } {
+    Gpu.dispatch(kernel, [1u32, 1u32, 1u32])
+}

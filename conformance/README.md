@@ -50,14 +50,30 @@ The verifier:
    built-in has exactly one row) and gap owners;
 2. runs each cell with `slime check` first;
 3. then runs the program on the named backend:
-   - `vm` and `jit`: `slime run --backend vm|jit --no-record --io-mode memory`,
+   - `vm` and `jit`: `slime run --backend vm|jit --no-record --io-mode memory`
+     with `SLIME_DESKTOP_HEADLESS=1`,
    - `native`: `slime run --backend native --no-record` with a temporary
      `--grant-fs` root, `--grant-db :memory:`, `--grant-net loopback` and
      `SLIME_DESKTOP_HEADLESS=1`,
    - `wasm`: `slime build --target web --release` then
      `node conformance/wasm_runner.mjs <module>.wasm main`;
+   Every invocation runs in a temporary directory seeded with the fixture files
+   in `cases/fixtures/` (the test certificate and key used by TLS cells);
 4. compares the observed result with the cell's declared status and exits
    nonzero on any disagreement.
+
+Validation also applies static source guards to every cell program:
+
+- no `if false` or `while false` dead branch may hide the operation;
+- a library cell must have a non-empty `main` and must reachably invoke the
+  exact operation named by its contract entry (`contract_key`); for capability
+  and handle operations (`op.*`) the call must also match the contract argument
+  count;
+- calling a different method (`text_width` instead of the contract's
+  `measure_text`) or an unreachable helper does not satisfy the guard.
+
+`conformance/test_verify.py` contains failing and passing controls for these
+guards (`python3 conformance/test_verify.py`).
 
 `--row PATTERN` and `--kind feature|library` narrow a run for development.
 `--validate-only` checks the table without running a compiler.

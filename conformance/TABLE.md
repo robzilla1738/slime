@@ -6,7 +6,7 @@ Do not edit by hand. Each cell names a runnable program under
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
 - Rows: 1048 (70 features, 978 library operations)
-- Cells: 4192 (3966 works, 226 refused)
+- Cells: 4192 (3856 works, 336 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 77
 - Recorded gaps: 12
@@ -2114,10 +2114,10 @@ Contract: `contracts/v007_ops.toml#ops[713]`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/op/713_desktop_window_clear.slime` |
-| jit | `works` | `conformance/cases/op/713_desktop_window_clear.slime` |
-| native | `works` | `conformance/cases/op/713_desktop_window_clear.slime` |
-| wasm | `refused:TRAP_14` | `conformance/cases/op/713_desktop_window_clear.slime` |
+| vm | `refused:E0310` | `conformance/cases/op/713_desktop_window_clear.slime` |
+| jit | `refused:E0310` | `conformance/cases/op/713_desktop_window_clear.slime` |
+| native | `refused:E0310` | `conformance/cases/op/713_desktop_window_clear.slime` |
+| wasm | `refused:E0310` | `conformance/cases/op/713_desktop_window_clear.slime` |
 
 ### `library.op.714` — Window.fill_rect(mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) -> Result<(), DesktopError>
 
@@ -2226,10 +2226,10 @@ Contract: `contracts/v007_ops.toml#ops[721]`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
-| jit | `works` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
-| native | `works` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
-| wasm | `refused:TRAP_14` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
+| vm | `refused:E0310` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
+| jit | `refused:E0310` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
+| native | `refused:E0310` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
+| wasm | `refused:E0310` | `conformance/cases/op/721_desktop_window_measure_text.slime` |
 
 ### `library.op.722` — Window.a11y_commit(mut self, nodes: [A11yNode], focus_id: u64) -> Result<(), DesktopError>
 
@@ -2240,10 +2240,10 @@ Contract: `contracts/v007_ops.toml#ops[722]`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
-| jit | `works` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
-| native | `works` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
-| wasm | `refused:TRAP_14` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
+| vm | `refused:E0310` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
+| jit | `refused:E0310` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
+| native | `refused:E0310` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
+| wasm | `refused:E0310` | `conformance/cases/op/722_desktop_window_a11y_commit.slime` |
 
 ### `library.op.723` — Window.menu_set(mut self, items: [MenuItem]) -> Result<(), DesktopError>
 
@@ -2254,10 +2254,10 @@ Contract: `contracts/v007_ops.toml#ops[723]`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
-| jit | `works` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
-| native | `works` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
-| wasm | `refused:TRAP_14` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
+| vm | `refused:E0310` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
+| jit | `refused:E0310` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
+| native | `refused:E0310` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
+| wasm | `refused:E0310` | `conformance/cases/op/723_desktop_window_menu_set.slime` |
 
 ### `library.op.724` — Window.text_input_start(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), DesktopError>
 
@@ -12841,7 +12841,7 @@ Contract: `contracts/v007_ops.toml#builtins.Net.tcp_listen_addr.cap`.
 | vm | `works` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
 | jit | `works` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime` |
 
 ### `library.builtin.Net.tcp_connect_host.cap` — Net.tcp_connect_host(host: str, port: u32, deadline_ns: u64) -> Result<TcpStream, IoError>
 
@@ -12855,7 +12855,7 @@ Contract: `contracts/v007_ops.toml#builtins.Net.tcp_connect_host.cap`.
 | vm | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
 | jit | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
 
 ### `library.builtin.Net.wait.cap` — Net.wait(listener: TcpListener, conns: Vec<TcpStream>, replies: Chan<T>, deadline_ns: u64) -> WaitEvent<T>
 
@@ -12866,10 +12866,10 @@ Contract: `contracts/v007_ops.toml#builtins.Net.wait.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0315` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
-| jit | `refused:E0315` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
-| native | `refused:E0315` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
-| wasm | `refused:E0315` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.wait.cap.slime` |
 
 ### `library.builtin.Db.canon_json.cap` — Db.canon_json(json: str) -> Result<String, DbError>
 
@@ -13023,7 +13023,7 @@ Contract: `contracts/v007_ops.toml#builtins.Process.stdin_readline.cap`.
 | vm | `works` | `conformance/cases/library/builtin__Process.stdin_readline.cap.slime` |
 | jit | `works` | `conformance/cases/library/builtin__Process.stdin_readline.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.stdin_readline.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Process.stdin_readline.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.stdin_readline.cap.slime` |
 
 ### `library.builtin.Process.exit.cap` — Process.exit(code: i32)
 
@@ -13034,8 +13034,8 @@ Contract: `contracts/v007_ops.toml#builtins.Process.exit.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Process.exit.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Process.exit.cap.slime` |
+| vm | `refused:TRAP_5` | `conformance/cases/library/builtin__Process.exit.cap.slime` |
+| jit | `refused:TRAP_5` | `conformance/cases/library/builtin__Process.exit.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.exit.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.exit.cap.slime` |
 
@@ -13272,10 +13272,10 @@ Contract: `contracts/v007_ops.toml#builtins.Ws.server_upgrade.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Ws.server_upgrade.cap.slime` |
 
 ### `library.builtin.Ws.verify_client_upgrade.cap` — Ws.verify_client_upgrade(raw: [u8], key: str, max_header_bytes: u32) -> Result<u64, i32>
 
@@ -13286,10 +13286,10 @@ Contract: `contracts/v007_ops.toml#builtins.Ws.verify_client_upgrade.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Ws.verify_client_upgrade.cap.slime` |
 
 ### `library.builtin.Ws.encode_frame.cap` — Ws.encode_frame(fin: bool, opcode: u32, payload: [u8], mask: bool, mask_key: u32) -> Result<Vec<u8>, i32>
 
@@ -13454,10 +13454,10 @@ Contract: `contracts/v007_ops.toml#builtins.Tls.server_ctx.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Tls.server_ctx.cap.slime` |
 
 ### `library.builtin.Tls.client_ctx.cap` — Tls.client_ctx(ca_path: str, verify: bool, min_version: u32, alpn: str) -> Result<TlsClientCtx, i32>
 
@@ -13468,10 +13468,10 @@ Contract: `contracts/v007_ops.toml#builtins.Tls.client_ctx.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Tls.client_ctx.cap.slime` |
 
 ### `library.builtin.TlsServerCtx.rotate.handle` — TlsServerCtx.rotate(mut self, cert_path: str, key_path: str) -> Result<(), i32>
 
@@ -13482,10 +13482,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsServerCtx.rotate.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.rotate.handle.slime` |
 
 ### `library.builtin.TlsServerCtx.epoch.handle` — TlsServerCtx.epoch(self) -> u64
 
@@ -13496,10 +13496,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsServerCtx.epoch.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.epoch.handle.slime` |
 
 ### `library.builtin.TlsServerCtx.accept.handle` — TlsServerCtx.accept(self, take stream: TcpStream, timeout_ms: u32) -> Result<TlsStream, i32>
 
@@ -13510,10 +13510,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsServerCtx.accept.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.accept.handle.slime` |
 
 ### `library.builtin.TlsServerCtx.free.handle` — TlsServerCtx.free(take self) -> Result<(), i32>
 
@@ -13524,10 +13524,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsServerCtx.free.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsServerCtx.free.handle.slime` |
 
 ### `library.builtin.TlsClientCtx.connect.handle` — TlsClientCtx.connect(self, take stream: TcpStream, host: str, timeout_ms: u32) -> Result<TlsStream, i32>
 
@@ -13538,10 +13538,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsClientCtx.connect.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsClientCtx.connect.handle.slime` |
 
 ### `library.builtin.TlsClientCtx.free.handle` — TlsClientCtx.free(take self) -> Result<(), i32>
 
@@ -13552,10 +13552,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsClientCtx.free.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsClientCtx.free.handle.slime` |
 
 ### `library.builtin.TlsStream.read.handle` — TlsStream.read(mut self, mut buf: [u8]) -> Result<usize, i32>
 
@@ -13566,10 +13566,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.read.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.read.handle.slime` |
 
 ### `library.builtin.TlsStream.write.handle` — TlsStream.write(mut self, data: [u8]) -> Result<usize, i32>
 
@@ -13580,10 +13580,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.write.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.write.handle.slime` |
 
 ### `library.builtin.TlsStream.set_timeout.handle` — TlsStream.set_timeout(mut self, read_ms: u32, write_ms: u32) -> Result<(), i32>
 
@@ -13594,10 +13594,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.set_timeout.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.set_timeout.handle.slime` |
 
 ### `library.builtin.TlsStream.shutdown.handle` — TlsStream.shutdown(mut self) -> Result<(), i32>
 
@@ -13608,10 +13608,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.shutdown.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.shutdown.handle.slime` |
 
 ### `library.builtin.TlsStream.close.handle` — TlsStream.close(take self) -> Result<(), i32>
 
@@ -13622,10 +13622,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.close.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.close.handle.slime` |
 
 ### `library.builtin.TlsStream.version.handle` — TlsStream.version(self) -> u32
 
@@ -13636,10 +13636,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.version.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.version.handle.slime` |
 
 ### `library.builtin.TlsStream.alpn.handle` — TlsStream.alpn(self) -> String
 
@@ -13650,10 +13650,10 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.alpn.handle`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
-| jit | `works` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
 
 ### `library.builtin.DesktopWindow.close.handle` — DesktopWindow.close(take self) -> Result<(), IoError>
 
@@ -13667,7 +13667,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.close.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.close.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.close.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.close.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.close.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.close.handle.slime` |
 
 ### `library.builtin.DesktopWindow.next_event.handle` — DesktopWindow.next_event(mut self, timeout_ms: i32) -> Result<u32, IoError>
 
@@ -13681,7 +13681,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.next_event.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.next_event.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.next_event.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.next_event.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.next_event.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.next_event.handle.slime` |
 
 ### `library.builtin.DesktopWindow.event_u32.handle` — DesktopWindow.event_u32(self, field: u32) -> u32
 
@@ -13695,7 +13695,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.event_u32.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.event_u32.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.event_u32.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.event_u32.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.event_u32.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.event_u32.handle.slime` |
 
 ### `library.builtin.DesktopWindow.event_f32.handle` — DesktopWindow.event_f32(self, field: u32) -> f32
 
@@ -13709,7 +13709,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.event_f32.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.event_f32.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.event_f32.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.event_f32.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.event_f32.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.event_f32.handle.slime` |
 
 ### `library.builtin.DesktopWindow.event_text.handle` — DesktopWindow.event_text(self) -> String
 
@@ -13723,7 +13723,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.event_text.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.event_text.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.event_text.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.event_text.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.event_text.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.event_text.handle.slime` |
 
 ### `library.builtin.DesktopWindow.get_size.handle` — DesktopWindow.get_size(self) -> Result<u64, IoError>
 
@@ -13737,7 +13737,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.get_size.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.get_size.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.get_size.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.get_size.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.get_size.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.get_size.handle.slime` |
 
 ### `library.builtin.DesktopWindow.begin_frame.handle` — DesktopWindow.begin_frame(mut self) -> Result<u64, IoError>
 
@@ -13751,7 +13751,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.begin_frame.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.begin_frame.handle.slime` |
 
 ### `library.builtin.DesktopWindow.end_frame.handle` — DesktopWindow.end_frame(mut self) -> Result<(), IoError>
 
@@ -13765,7 +13765,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.end_frame.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.end_frame.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.end_frame.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.end_frame.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.end_frame.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.end_frame.handle.slime` |
 
 ### `library.builtin.DesktopWindow.clipboard_get.handle` — DesktopWindow.clipboard_get(self) -> Result<String, IoError>
 
@@ -13779,7 +13779,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.clipboard_get.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.clipboard_get.handle.slime` |
 
 ### `library.builtin.DesktopWindow.clipboard_set.handle` — DesktopWindow.clipboard_set(mut self, text: str) -> Result<(), IoError>
 
@@ -13793,7 +13793,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.clipboard_set.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle.slime` |
 
 ### `library.builtin.DesktopWindow.open_file_dialog.handle` — DesktopWindow.open_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, IoError>
 
@@ -13807,7 +13807,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.open_file_dialog.handl
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.open_file_dialog.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.open_file_dialog.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.open_file_dialog.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.open_file_dialog.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.open_file_dialog.handle.slime` |
 
 ### `library.builtin.DesktopWindow.save_file_dialog.handle` — DesktopWindow.save_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, IoError>
 
@@ -13821,7 +13821,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.save_file_dialog.handl
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.save_file_dialog.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.save_file_dialog.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.save_file_dialog.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.save_file_dialog.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.save_file_dialog.handle.slime` |
 
 ### `library.builtin.DesktopWindow.clear_color.handle` — DesktopWindow.clear_color(mut self, color: u32) -> Result<(), IoError>
 
@@ -13835,7 +13835,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.clear_color.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.clear_color.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.clear_color.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.clear_color.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.clear_color.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.clear_color.handle.slime` |
 
 ### `library.builtin.DesktopWindow.fill_rect.handle` — DesktopWindow.fill_rect(mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) -> Result<(), IoError>
 
@@ -13849,7 +13849,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.fill_rect.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.fill_rect.handle.slime` |
 
 ### `library.builtin.DesktopWindow.stroke_rect.handle` — DesktopWindow.stroke_rect(mut self, x: f32, y: f32, w: f32, h: f32, thickness: f32, radius: f32, color: u32) -> Result<(), IoError>
 
@@ -13863,7 +13863,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.stroke_rect.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.stroke_rect.handle.slime` |
 
 ### `library.builtin.DesktopWindow.draw_line.handle` — DesktopWindow.draw_line(mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32) -> Result<(), IoError>
 
@@ -13877,7 +13877,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.draw_line.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_line.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_line.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_line.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_line.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.draw_line.handle.slime` |
 
 ### `library.builtin.DesktopWindow.fill_circle.handle` — DesktopWindow.fill_circle(mut self, cx: f32, cy: f32, radius: f32, color: u32) -> Result<(), IoError>
 
@@ -13891,7 +13891,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.fill_circle.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.fill_circle.handle.slime` |
 
 ### `library.builtin.DesktopWindow.push_clip.handle` — DesktopWindow.push_clip(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), IoError>
 
@@ -13905,7 +13905,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.push_clip.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.push_clip.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.push_clip.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.push_clip.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.push_clip.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.push_clip.handle.slime` |
 
 ### `library.builtin.DesktopWindow.pop_clip.handle` — DesktopWindow.pop_clip(mut self) -> Result<(), IoError>
 
@@ -13919,7 +13919,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.pop_clip.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.pop_clip.handle.slime` |
 
 ### `library.builtin.DesktopWindow.draw_text.handle` — DesktopWindow.draw_text(mut self, text: str, x: f32, y: f32, font_px: f32, color: u32, flags: u32) -> Result<(), IoError>
 
@@ -13933,7 +13933,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.draw_text.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_text.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_text.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_text.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.draw_text.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.draw_text.handle.slime` |
 
 ### `library.builtin.DesktopWindow.text_width.handle` — DesktopWindow.text_width(self, text: str, font_px: f32, flags: u32) -> f32
 
@@ -13947,7 +13947,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.text_width.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.text_width.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.text_width.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.text_width.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.text_width.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.text_width.handle.slime` |
 
 ### `library.builtin.DesktopWindow.text_input_start.handle` — DesktopWindow.text_input_start(mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(), IoError>
 
@@ -13961,7 +13961,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.text_input_start.handl
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_start.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_start.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_start.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_start.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.text_input_start.handle.slime` |
 
 ### `library.builtin.DesktopWindow.text_input_stop.handle` — DesktopWindow.text_input_stop(mut self) -> Result<(), IoError>
 
@@ -13975,7 +13975,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.text_input_stop.handle
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_stop.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_stop.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_stop.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.text_input_stop.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.text_input_stop.handle.slime` |
 
 ### `library.builtin.DesktopWindow.a11y_begin.handle` — DesktopWindow.a11y_begin(mut self)
 
@@ -13989,7 +13989,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.a11y_begin.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.a11y_begin.handle.slime` |
 
 ### `library.builtin.DesktopWindow.a11y_push.handle` — DesktopWindow.a11y_push(mut self, id: u64, parent_id: u64, role: u32, flags: u32, name: str, value: str, x: f32, y: f32, w: f32, h: f32, sel_start: i32, sel_end: i32)
 
@@ -14003,7 +14003,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.a11y_push.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.a11y_push.handle.slime` |
 
 ### `library.builtin.DesktopWindow.a11y_commit.handle` — DesktopWindow.a11y_commit(mut self, focus_id: u64) -> Result<(), IoError>
 
@@ -14017,7 +14017,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.a11y_commit.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.a11y_commit.handle.slime` |
 
 ### `library.builtin.DesktopWindow.menu_begin.handle` — DesktopWindow.menu_begin(mut self)
 
@@ -14031,7 +14031,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.menu_begin.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.menu_begin.handle.slime` |
 
 ### `library.builtin.DesktopWindow.menu_push.handle` — DesktopWindow.menu_push(mut self, id: u64, parent_id: u64, label: str, shortcut: str, flags: u32)
 
@@ -14045,7 +14045,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.menu_push.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_push.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_push.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_push.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_push.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.menu_push.handle.slime` |
 
 ### `library.builtin.DesktopWindow.menu_commit.handle` — DesktopWindow.menu_commit(mut self) -> Result<(), IoError>
 
@@ -14059,7 +14059,7 @@ Contract: `contracts/v007_ops.toml#builtins.DesktopWindow.menu_commit.handle`.
 | vm | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.slime` |
 | jit | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__DesktopWindow.menu_commit.handle.slime` |
 
 ### `library.builtin.Gpu.draw_instanced.cap` — Gpu.draw_instanced(vert, frag, instances, uniforms)
 
@@ -14070,10 +14070,10 @@ Contract: `contracts/v007_ops.toml#builtins.Gpu.draw_instanced.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
-| native | `works` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.draw_instanced.cap.slime` |
 
 ### `library.builtin.Gpu.dispatch.cap` — Gpu.dispatch(kernel, grid, args...)
 
@@ -14084,10 +14084,10 @@ Contract: `contracts/v007_ops.toml#builtins.Gpu.dispatch.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
-| native | `works` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Gpu.dispatch.cap.slime` |
 
 ### `library.builtin.Gpu.workgroup_barrier.cap` — Gpu.workgroup_barrier()
 
@@ -14098,10 +14098,10 @@ Contract: `contracts/v007_ops.toml#builtins.Gpu.workgroup_barrier.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
-| native | `works` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
+| vm | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
+| jit | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
+| native | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
+| wasm | `refused:E0331` | `conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime` |
 
 ### `library.builtin.Gpu.storage_barrier.cap` — Gpu.storage_barrier()
 
@@ -14112,10 +14112,10 @@ Contract: `contracts/v007_ops.toml#builtins.Gpu.storage_barrier.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `works` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
-| jit | `works` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
-| native | `works` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
-| wasm | `works` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
+| vm | `refused:E0331` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
+| jit | `refused:E0331` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
+| native | `refused:E0331` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
+| wasm | `refused:E0331` | `conformance/cases/library/builtin__Gpu.storage_barrier.cap.slime` |
 
 ### `library.builtin.Input.pressed.cap` — Input.pressed(key) -> bool
 
@@ -14627,15 +14627,15 @@ Cells where `slime check` passes but building or running the program fails.
 
 | Row | Backend | Observed | Owner | Reason |
 | --- | --- | --- | --- | --- |
-| `library.op.708` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
-| `library.op.709` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
-| `library.op.710` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
-| `library.op.711` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
-| `library.op.712` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
-| `library.builtin.builtin.dbg.free` | wasm | `refused:E_RELEASE_DEV_CAP` | V01 | check passes in dev profile; release web build rejects dbg with E_RELEASE_DEV_CAP |
 | `feature.verify_std_verify` | wasm | `refused:E0611` | V01 | check passed; build failed |
 | `feature.tooling_extern_c` | jit | `refused:E_JIT_SHARED_LIBRARY` | V01 | check passed; build failed |
 | `library.op.408` | vm | `refused:E0426` | V01 | check passed; run failed |
 | `library.op.408` | wasm | `refused:E0426` | V01 | check passed; build failed |
 | `library.op.409` | vm | `refused:E0426` | V01 | check passed; run failed |
 | `library.op.409` | wasm | `refused:E0426` | V01 | check passed; build failed |
+| `library.op.708` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
+| `library.op.709` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
+| `library.op.710` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
+| `library.op.711` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
+| `library.op.712` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
+| `library.builtin.builtin.dbg.free` | wasm | `refused:E_RELEASE_DEV_CAP` | V01 | check passes in dev profile; release web build rejects dbg with E_RELEASE_DEV_CAP |
