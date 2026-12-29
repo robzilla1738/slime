@@ -33,12 +33,6 @@
    "since": "2026-12-29T05:24:08Z",
    "until": "2026-12-29T17:24:08Z"
   },
-  "E07": {
-   "agent": "clover",
-   "branch": "v0.1.0/work/E07-can-ten-thousand-futures-run-in-one-go",
-   "since": "2026-12-29T05:22:05Z",
-   "until": "2026-12-29T17:22:05Z"
-  },
   "E09": {
    "agent": "ivy",
    "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
@@ -257,6 +251,14 @@
  "held": {},
  "provisional": {},
  "review": {
+  "E07": {
+   "agent": "clover",
+   "branch": "v0.1.0/work/E07-can-ten-thousand-futures-run-in-one-go",
+   "commit": "b95f75e2828fadb6b65bcf97ae4ec6e195b282ac",
+   "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
+   "since": "2026-12-29T05:22:05Z",
+   "submitted": "2026-12-29T05:34:23Z"
+  },
   "Q01": {
    "agent": "sage",
    "branch": "v0.1.0/work/Q01-register-independent-evaluation",
