@@ -76,6 +76,8 @@ fn default_deny_and_single_host_grant_parity_across_all_three_backends() {
         while !stop_srv.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(30) {
             match listener.accept() {
                 Ok((mut st, _)) => {
+                    // Windows accepted sockets can inherit the listener's nonblocking mode.
+                    let _ = st.set_nonblocking(false);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(100)));
                     let mut buf = [0u8; 32];
                     let mut total = 0usize;
@@ -215,6 +217,7 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
         while !gstop_t.load(Ordering::Relaxed) {
             match guard_srv.accept() {
                 Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(100)));
                     let mut buf = [0u8; 32];
                     if let Ok(n) = st.read(&mut buf) {
