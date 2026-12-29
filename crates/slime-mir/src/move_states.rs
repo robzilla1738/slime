@@ -1,4 +1,4 @@
-//! Compact bitplane snapshots grouped into shared chunks of 1,024 locals.
+//! Compact bitplane snapshots grouped into shared chunks of 512 locals.
 //! Simple states (`Uninit`, `Init`, `Moved`, `MaybeMoved`) join 64 at a time
 //! in four bitwise operations; `PartialMoved` path sets allocate only when used.
 use super::{MoveState, StaticProj};
@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 const WORD_BITS: usize = 64;
-const GROUP_WORDS: usize = 16;
+// Each write to a shared snapshot detaches one group. Keep that copy at
+// four 64-byte cache lines on 64-bit hosts even when there are many locals.
+const GROUP_WORDS: usize = 8;
 const GROUP_LOCALS: usize = WORD_BITS * GROUP_WORDS;
 
 type Group = Rc<[MoveWord]>;
@@ -48,7 +50,8 @@ struct MoveWord {
     p0: u64,
     p1: u64,
     partial: u64,
-    extra: Option<Box<BTreeMap<u8, BTreeSet<Vec<StaticProj>>>>>,
+    // Mutating a different local detaches the group, but not its partial paths.
+    extra: Option<Rc<BTreeMap<u8, BTreeSet<Vec<StaticProj>>>>>,
 }
 
 impl MoveWord {
@@ -110,7 +113,7 @@ impl MoveWord {
         if b1 { self.p1 |= mask; } else { self.p1 &= !mask; }
         if bp { self.partial |= mask; } else { self.partial &= !mask; }
         if let Some(new_paths) = paths {
-            self.extra.get_or_insert_with(Box::default).insert(bit, new_paths);
+            Rc::make_mut(self.extra.get_or_insert_with(Rc::default)).insert(bit, new_paths);
         } else if was_partial_moved {
             self.remove_extra(bit);
         }
@@ -119,11 +122,18 @@ impl MoveWord {
 
     fn remove_extra(&mut self, bit: u8) {
         if let Some(map) = self.extra.as_mut() {
-            map.remove(&bit);
-            if map.is_empty() {
+            if map.len() == 1 {
                 self.extra = None;
+            } else {
+                Rc::make_mut(map).remove(&bit);
             }
         }
+    }
+
+    fn partial_paths_mut(&mut self, bit: u8) -> &mut BTreeSet<Vec<StaticProj>> {
+        self.extra.as_mut()
+            .and_then(|map| Rc::make_mut(map).get_mut(&bit))
+            .expect("PartialMoved bit must have an entry in extra")
     }
 
     fn matches_simple(&self, bit: u8, b0: bool, b1: bool) -> bool {
@@ -331,9 +341,7 @@ impl MoveStates {
                     return;
                 }
                 let word = &mut Rc::make_mut(&mut self.0[gi])[wi];
-                if let Some(set) = word.extra.as_mut().and_then(|map| map.get_mut(&bit)) {
-                    set.insert(path);
-                }
+                word.partial_paths_mut(bit).insert(path);
             }
             _ => {}
         }
@@ -351,13 +359,9 @@ impl MoveStates {
             return;
         }
         let word = &mut Rc::make_mut(&mut self.0[gi])[wi];
-        let become_init = if let Some(set) = word.extra.as_mut().and_then(|map| map.get_mut(&bit)) {
-            set.retain(|moved| !moved.starts_with(written));
-            set.is_empty()
-        } else {
-            false
-        };
-        if become_init {
+        let paths = word.partial_paths_mut(bit);
+        paths.retain(|moved| !moved.starts_with(written));
+        if paths.is_empty() {
             word.set(bit, MoveState::Init);
         }
     }
@@ -521,6 +525,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unrelated_moves_share_partial_paths_until_a_write() {
+        let mut original = MoveStates::entry(2, 2);
+        original.add_partial_move(0, vec![StaticProj::Field(0)]);
+        let mut branch = original.clone();
+        branch.set_moved(1);
+        assert!(std::ptr::eq(
+            original.0[0][0].extra.as_deref().expect("partial move"),
+            branch.0[0][0].extra.as_deref().expect("partial move"),
+        ));
+        branch.restore_partial_move(0, &[StaticProj::Field(0)]);
+        assert_eq!(branch.get(0).to_owned(), MoveState::Init);
+        assert_eq!(original.get(0).to_owned(), states()[5]);
     }
 
     #[test]
