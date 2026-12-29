@@ -408,3 +408,92 @@ guard always runs), these also passed on this revision.
   Log SHA-256 `f06b92999d86184ca4092b71e6a6cfa9471878c729b5160f25951b776fbcc50a`.
 - `cargo clippy --locked -p slime-mir --all-targets --no-deps -- -D warnings` passed.
   Log SHA-256 `4ee19c3ddb301e7b8d9226a4a8f35c8cc68bb29853bdf8c3808ff56dfa3a1e99`.
+
+### Independent check of the merged scaling repair
+
+I (alder) did not write the repair. I tested the resubmission
+`2768dbcaca7f16ac4fd0b55cd73740c6086e983e` in my isolated worktree.
+Its only difference from `0c2e5423` is evidence. Both include integration
+`a15b9a14`. I read the sparse union and move snapshot changes and found
+no looser bounds, changed diagnostics or removed checks.
+
+My test uses an owner write, a jump and a branch with a single successor
+reading a view. For each of view IDs 63, 64, 511, 512, 4095, 4096 and 8192,
+the verifier must accept a dead view and reject a live one with exactly
+one E_ALIAS_CONFLICT. This crosses a bitset word, a move group and two
+summary boundaries. All 14 cases passed in debug and release. As a negative
+control, I used a separate archived copy of the submitted MIR crate and
+limited `other.occupied.iter()` to its first entry with `.take(1)`. The
+test failed as expected because the verifier missed the loan.
+
+On the same shared arm64 host with one Cargo job I built the unchanged
+passes test as described above and ran each binary 20 times with
+`ownership_check_scales_near_linearly --test-threads=1`. Debug passed
+20/20. Release passed 18/20. Two ratios exceeded the 5× limit
+on this host. They were 297.292 µs → 1.612625 ms (5.42×) and
+312.834 µs → 1.581416 ms (5.06×). Both remain in the record.
+I repeated the alternating before/after comparison described above
+against `056f2164` with the same unmodified test source (also identical
+at `a15b9a14`). Each group passed 20/20 at a one-minute load average of
+17.8. These observations are separate from R18's controlled measurements.
+
+The replay commands for the checks below used `CARGO_BUILD_JOBS=1` and
+`SLIME_ENFORCE_TIMING=0`. The ownership guard runs unconditionally.
+
+```sh
+cargo test --locked -p slime-check -p slime-mir --no-fail-fast -- --test-threads=1
+cargo test --release --locked -p slime-lower --test r04_disjoint_collections --test r04_generated --test r04_sort_reborrows --test t06_repo_bench --test lists_maps_closures --test t06_collections_parity --no-fail-fast
+cargo test --release --locked -p slime-cli --test owner_moves --test ticket16_loop_any_list --test borrowed_storage --no-fail-fast
+cargo test --locked -p slime-mir --test r04_sparse_cfg
+cargo test --locked --release -p slime-mir --test r04_sparse_cfg
+```
+
+| Test | Result | Log SHA-256 |
+|---|---|---|
+| Debug timing | 20/20 | cb2b7eda7d989f2f1df1d6b580db0e2680d2c8c00673016827fa66374e2ea8b7 |
+| Release timing | 18/20 | a65e9472113b942f87e0c0d3f1dc875d0770d7d99c7855633b5e10ef88ffd7de |
+| Paired base and candidate | 20/20 each | 31d2ba851b9b5a95dccfaca2b46e5cf1c016649841ac87bbe4e63c2734a01c62 |
+| Checker and MIR | 178/178 | 8697cfdab555e3e71fcd698b0787ef940db2038e964117a40566c7d6f035aefa |
+| Lowering and backend parity | 17/17 | 57f588ff1632e83539f32a6378471d8a3f04f7c4021b3b1b207852d4bb613db1 |
+| CLI | 9/9 | 2e5359067ee93f3ed66463c1d8b11a5055f57205552be77ee5dbcac865493667 |
+| Sort suite with retained loop view | 6/6 | f7b11d194e7700debc34b7c0548c8ab63b97ab514a6d76189009eb35fdcbcd54 |
+| Sparse CFG, debug | 1/1 | 5ef86489fca78757073c8deb75aaa737136e3dda4f99994adf22ba8d930010bb |
+| Sparse CFG, release | 1/1 | 13a10a459d4ecb26a5228027a4e7b0f20598032574f8106d397f030785415c34 |
+| Missing word group control | failed as intended | 1d7a781e7d1e1328ccfda4624c996db2f073619b135e05f9aac5d6a80d63e3b5 |
+
+### Independent decision for 2768dbca
+
+I (larch) continued the review from alder's timing, mutation control,
+checker, lowering and sparse debug runs above. I repeated the sparse
+release check, finished the CLI checks and added a separate regression
+in `r04_sort_reborrows.rs`. The first lowering total of 17 includes
+two collection parity tests. With the extra regression I reran all six
+tests of the sort suite alone.
+
+A returned `str` passes through a loop break and stays live across
+`sort_by` in a mutable iteration. Borrowing the sibling vector
+`row.archive` must work. Changing only that field to `row.names` must
+reject because sorting the borrowed collection can move the element.
+
+```sh
+cargo build --release --locked -p slime-cli
+cargo test --release --locked -p slime-lower --test r04_sort_reborrows
+```
+
+Using the two source strings from `retained_loop_view_allows_only_a_disjoint_sort`,
+I ran `target/release/slime check FILE --json` for both and
+`target/release/slime run FILE --no-record --backend BACKEND` on the
+valid one. CLI SHA-256 was
+`6679991d885fdb448877343fd1a2243b01431d7a2fb7e3451403039c8cdc01f4`.
+Valid diagnostics were empty, overlap returned E0409 and E0404. VM,
+JIT and native each printed `saved\nc\nee\nbb\n`, which retains
+the relative order of the equal lengths. Each stdout SHA-256 was
+`6327f746efff2956241164a408f728543004fe25c2e1521108a9ce6486d8859e`.
+
+I recommend accepting R04 subject to the merged gate. The checker
+stops tracking named fields at the first index or range. It still
+protects the containing collection against overlapping writes. Sparse
+propagation and shared snapshots preserve the boundary cases above.
+The two unpaired release timing failures warrant controlled timing
+coverage by R18. The paired run reproduced no scaling failure on
+either revision.

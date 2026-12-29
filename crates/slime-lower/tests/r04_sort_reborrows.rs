@@ -376,3 +376,38 @@ fn choose(a: str, b: str, flag: bool) -> str from a {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn retained_loop_view_allows_only_a_disjoint_sort() {
+    let source = r#"struct Team { names: Vec<String>, archive: Vec<String> }
+
+fn pick(a: str) -> str {
+    let text = loop { break a }
+    text
+}
+
+pub fn main() {
+    let mut teams: Vec<Team> = Vec.new()
+    teams.push(Team {
+        names: ["ee".to_string(), "c".to_string(), "bb".to_string()],
+        archive: ["saved".to_string()]
+    })
+    for mut row in teams {
+        let retained = pick(row.archive[0].as_str())
+        row.names.sort_by(|x, y| x.len() < y.len())
+        println(retained)
+    }
+    println(teams[0].names[0])
+    println(teams[0].names[1])
+    println(teams[0].names[2])
+}
+"#;
+    let _ = compile(source);
+
+    let overlap = source.replace("row.archive[0]", "row.names[0]");
+    let errors = slime_lower::compile_source(&overlap).expect_err("sorted vector still borrowed");
+    assert!(
+        errors.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0409")),
+        "{errors:#?}"
+    );
+}
