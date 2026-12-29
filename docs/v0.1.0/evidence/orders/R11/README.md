@@ -1,6 +1,84 @@
-# R11 evidence: portable number display
+# R11 portable number display
 
-**Status:** implementation and focused checks complete; independent review requested.
+## Review follow-up
+
+The initial submission missed an uninitialized buffer in conditional code
+and lacked the complete campaign. The fixes below build on integration
+`93de8585` via `68f7c4d9`. The earlier measurements are preserved separately.
+
+| Failure reproduced | Repair | Independent check |
+| --- | --- | --- |
+| At `a21f0675`, the first float layout in a function gave `E_USE_UNINIT`. Skipping an early print also broke a later print. The original contract test still passed. | `8bcab1ba` stores one scratch local per function and initializes it in the entry block. | `r11_first_float_in_a_branch` compares finite and NaN layouts, with both outcomes of a conditional first print. |
+| At `2daadc75`, formatting `1.5` into a caller's array returned length 3 but left all sentinel bytes intact. | `b150dec9` routes the writes and resulting string view through the original storage place. | `r11_fmt_into_writes_the_callers_array` expects bytes 49, 46, 53 and the unchanged fourth byte. The [C++ consumer](campaign.cpp) also reads the buffer through the generated public header. |
+| At `2daadc75`, width six printed `000Inf`, `-00Inf` and `000NaN`. | `bc5f7d41` separates the sign and magnitude once, suppresses the NaN sign and reserves numeric padding for finite magnitudes. | `r11_nonfinite_layout_does_not_pad_with_digits` expects space padding while the original contract checks zero padding for signed finite values. |
+| A zero-argument user function called `__slime_float_fmt_f64` caused `E_TYPE_MISMATCH` on `println(1.5f64)`. | `b5e13d06` assigns dotted compiler-only names and keeps all formatter functions private. | `7708c16f` calls two user functions sharing the old names as well as the actual formatter. |
+
+The `1e20f64` test was corrected in the initial change. Independently,
+`10^20 = 5^20 × 2^20` and `5^20` needs only 47 bits. The integer is exact
+in binary64. Its fixed-precision output at one decimal place must end in
+`.0` and cannot be infinity.
+
+### Native exhaustive check
+
+[campaign.slime](campaign.slime) exposes two `@no_alloc fmt_into` functions.
+[campaign.cpp](campaign.cpp) compares every byte to C++ `std::to_chars`
+in scientific mode, translating its shortest digits to the Slime notation
+thresholds. It parses the actual Slime bytes with `std::from_chars` and
+checks bit identity including signed zeros. The canonical `NaN` policy
+discards sign and payload, so every NaN must instead produce exactly
+`NaN` and parse to a NaN. No hash substitutes for this comparison.
+
+The 64 disjoint shards take indices modulo 64. Each visits 67,108,864
+binary32 patterns, 15,625,000 SplitMix64 outputs and 256 binary64 edge
+patterns. The edge set tests both signs of every encoded exponent with
+fraction 0, 1, the high bit and all ones.
+
+```sh
+set -eu
+d=docs/v0.1.0/evidence/orders/R11
+cargo build --release --locked -p slime-cli
+target/release/slime build "$d/campaign.slime" --release --lib --target native --emit-llvm --out target/r11-fixed-native
+clang++ -O3 -std=c++20 -Wall -Wextra -Werror -Itarget/r11-fixed-native "$d/campaign.cpp" target/r11-fixed-native/libcampaign.o -o target/r11-fixed-native/campaign
+mkdir -p target/r11-shards
+seq 0 63 | xargs -P 4 -n 1 sh -c 'nice -n 12 target/r11-fixed-native/campaign "$1" 64 > "target/r11-shards/$1.log" 2>&1 || exit 255' run
+for i in $(seq 0 63); do
+    grep -Fx "PASS shard=$i/64 f32=67108864 f64=15625000 edges=256" "target/r11-shards/$i.log"
+done
+LC_ALL=C shasum -a 256 target/r11-shards/*.log | LC_ALL=C sort | shasum -a 256
+```
+
+### Seeded million per width and backend
+
+`a0e9d913` splits the VM stream into 4,096-pattern chunks to stay within the
+interpreter step budget. Multiplying the starting index by the SplitMix
+increment selects the same contiguous stream as the compiled engines.
+The expected hashes come from independently formatted and parsed Rust
+results. Only the native campaign above checks all printed bytes directly.
+
+```sh
+SLIME_R11_PATTERNS=1000000 SLIME_R11_VM_PATTERNS=1000000 SLIME_R11_VM_WORKERS=4 \
+  cargo test --locked --release -p slime-lower --test r11_number_display r11_seeded_patterns -- --nocapture
+```
+
+### Generated programs
+
+The H07 generator at `2a5c3263` lives on a separate work branch. The
+[adapter](h07.rs) adds a float formatting section to each full program,
+with independent Rust output for both widths, fixed precision, zero padding
+and shortest notation. The section affects stdout, the exported Wasm probe
+and the generated test suite. The GPU oracle checks shader behavior and the
+host runs the formatter. The GPU itself has no printing backend.
+
+```sh
+mkdir -p target/r11-h07
+git archive 2a5c3263626687d55c5f23a222feb89e85eb6475 crates/slime-fuzz | tar -x -C target/r11-h07
+rustc -O --edition=2021 --crate-name slime_fuzz --crate-type lib target/r11-h07/crates/slime-fuzz/src/lib.rs -o target/r11-h07/libslime_fuzz.rlib
+rustc -O --edition=2021 --extern slime_fuzz=target/r11-h07/libslime_fuzz.rlib docs/v0.1.0/evidence/orders/R11/h07.rs -o target/r11-h07/display
+target/r11-h07/display
+```
+
+## Original submission at `d356fea0`
+
 **Implementation commit:** `4c91138c66f8af2e1a11ac535c2bd4ef30b56620` on `v0.1.0/work/R11-make-number-display-portable` (base `be386d0b`, `v0.1.0/integration`). This evidence file is added in the following commit on the same branch.
 **Host:** macOS ARM64 (Darwin), Rust 1.99.1, LLVM/Clang/LLD 23.1.8, Node 25.6.1, Python 3.14.6.
 `tools/check_env.sh --verify` passed all required checks (native and wasm smoke links).
@@ -60,7 +138,7 @@ change the same assertions pass across VM, JIT, native and wasm.
 
 ## After: exact commands and results
 
-Run from the worktree root after `. /Users/robert/Code/slime/.swarm/env.sh`:
+The original run used the worktree root with LLVM and LLD first on PATH.
 
 1. `tools/check_env.sh --verify` -> all required tools present; native and wasm IR
    smoke checks pass.
@@ -124,7 +202,7 @@ through the Rust parser:
   native/wasm code size was checked by successful O3 compilation; no guarded
   binary size or timing regression is claimed from these tests alone.
 
-## Still not true / open
+## Limits of the original submission
 
 - All 4,294,967,296 `f32` bit patterns and a billion random `f64` values were not
   exhaustively run here. The seeded campaign above covers the sampled patterns and
@@ -138,5 +216,5 @@ through the Rust parser:
 - Only macOS ARM64 was run; Linux x86-64, Windows, physical GPU, and browser-host
   runs remain for R19/owners. Node executes the freestanding wasm32 artifact.
 - `bash tools/ci.sh` was not run in full: the base is red on known failures (R14
-  strict clippy, unused-print fixture, etc.) andied; focused checks above cover the
+  strict clippy, unused-print fixture, etc.). Focused checks above cover the
   affected crates and CLI test. Full gate remains for R19.
