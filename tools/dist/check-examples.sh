@@ -20,6 +20,23 @@ chmod +x guard/cargo
 export HOME="$work/home" PATH="$work/guard:$PATH" SLIME="$slime"
 unset SLIME_CACHE_DIR XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
 
+# A compiler separated from its resources must not silently load its
+# build checkout, even when verification runs on that same host.
+mkdir -p damaged/bin
+cp "$slime" damaged/bin/slime
+"$slime" new valid --template dispatch
+if damaged/bin/slime new missing --template dispatch >missing.log 2>&1; then
+  echo "compiler used templates outside the extracted kit" >&2
+  exit 1
+fi
+grep -F "missing Dispatch resource" missing.log
+test ! -e missing
+if damaged/bin/slime build valid/apps/dispatch/server --offline --release --out missing-build >missing-http.log 2>&1; then
+  echo "compiler used HTTP support outside the extracted kit" >&2
+  exit 1
+fi
+grep -F "installed Slime HTTP library is missing" missing-http.log
+
 for example in examples/*.slime examples/*/slime.toml; do
   project=${example%/slime.toml}
   echo "Offline example $project"
