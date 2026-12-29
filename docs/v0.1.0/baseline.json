@@ -741,6 +741,12 @@
       "dispatch_input": "candidate (exact commit SHA, must equal checked-out ref)",
       "publishes_release": false,
       "result_artifact": "linux-qualification-result-<commit>"
-    }
+    },
+    "concurrency": "cancel-in-progress: false; group ci-${{ github.workflow }}-${{ github.sha }}; every commit keeps a complete result",
+    "dependent_jobs": [
+      "wasm-determinism",
+      "windows-installer-verify"
+    ],
+    "dependent_jobs_note": "Both use if: always(), tolerate missing downloaded artifacts, and still record and upload their own red/green result."
   }
 }

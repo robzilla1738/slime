@@ -94,7 +94,10 @@ Known failures are owned by R03–R17; all green is the exit condition of R19.
   `release/**` (plus existing branches, pull requests and manual dispatch), on
   Linux `ubuntu-24.04`, macOS ARM64 `macos-latest`, macOS Intel
   `macos-15-intel` and Windows `windows-latest`. Pushes to integration/release
-  lines run the full campaign and are never cancelled by a later push.
+  lines run the full campaign. Every commit gets its own concurrency group
+  with `cancel-in-progress: false`, so no run is cancelled mid-flight and every
+  job reports on the exact commit. Jobs with dependencies run with
+  `if: always()` and record their own red result if a prerequisite failed.
 - Every job checks out `TESTED_COMMIT` (the PR head on pull requests, otherwise
   the pushed commit), verifies the checked-out commit, records its result with
   `tools/ci_result.mjs record` and uploads `ci-job-<id>`. A job result names
@@ -104,8 +107,9 @@ Known failures are owned by R03–R17; all green is the exit condition of R19.
   job, downloads all job results, and writes one `ci-result` JSON and Markdown
   summary. It fails on any failed, skipped, cancelled or missing job, any
   failed test/gate, missing counts, stale commit or stale run identifier,
-  mismatched dependency hashes, or any unexpected/unnamed skipped test. The
-  single result file is attached as artifact `ci-result-<commit>`.
+  mismatched dependency hashes, a job with no recorded steps or step-count
+  mismatch, or any unexpected/unnamed skipped test. The single result file is
+  attached as artifact `ci-result-<commit>`.
 - `.github/workflows/qualify-linux.yml` provides manual Linux qualification
   through `workflow_dispatch` with a required `candidate` SHA. It checks out
   and verifies that exact commit, records every qualify/control/finalize job
