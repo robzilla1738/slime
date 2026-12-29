@@ -24,7 +24,7 @@ def git(repo, *args, input_text=None):
 
 def init_repo(root):
     repo = Path(root)
-    repo.mkdir(parents=True)
+    repo.mkdir(parents=True, exist_ok=True)
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "robzilla1738")
     git(repo, "config", "user.email", "135086771+robzilla1738@users.noreply.github.com")
@@ -71,6 +71,9 @@ class RedProof(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_repo(tmp)
             (repo / "lib.rs").write_text("pub mod a;\npub mod z;\n")
+            (repo / "a.rs").write_text("")
+            (repo / "z.rs").write_text("")
+            (repo / "m.rs").write_text("")
             writer = SharedFileWriter()
             changed = writer.apply(
                 repo,
