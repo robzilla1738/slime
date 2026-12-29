@@ -28,8 +28,7 @@ fn archived_example_projects_check_offline_with_intended_locks() {
         let locked = fields.get(2).is_some_and(|field| *field == "locked");
         let has_lock = root.join(project).join("slime.lock").is_file();
         assert_eq!(
-            locked,
-            has_lock,
+            locked, has_lock,
             "{project} lists locked={locked} but slime.lock present={has_lock}"
         );
         let mut command = Command::new(env!("CARGO_BIN_EXE_slime"));
