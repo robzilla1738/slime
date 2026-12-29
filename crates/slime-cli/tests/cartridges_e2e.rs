@@ -768,20 +768,33 @@ try {
         }
     });
 
+    let mut browser = Command::new(chrome_bin);
+    // Chrome's account services need the real home on macOS, while each test
+    // keeps its browser state inside the fixture directory.
+    if cfg!(target_os = "macos") {
+        browser.env_remove("HOME");
+    }
     let dom = run_ok(
-        Command::new(chrome_bin).args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--virtual-time-budget=5000",
-            "--dump-dom",
-            &format!("http://127.0.0.1:{port}/"),
-        ]),
+        browser
+            .args([
+                "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--virtual-time-budget=5000",
+                "--dump-dom",
+            ])
+            .arg(format!(
+                "--user-data-dir={}",
+                web_dir.join("chrome-profile").display()
+            ))
+            .arg(format!("http://127.0.0.1:{port}/")),
         "headless Chrome memory.grow test",
     );
     drop(handle);
     assert!(
-        dom.contains("CHROME_OK:"),
+        dom.contains("<pre id=\"out\">CHROME_OK:"),
         "headless Chrome memory.grow failed:\n{dom}"
     );
 }
