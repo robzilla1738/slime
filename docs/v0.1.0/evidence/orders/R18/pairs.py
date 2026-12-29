@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import copy
+from decimal import Decimal
 import json
 import os
 import re
@@ -16,11 +17,17 @@ import ci_perf_guard as guard
 SCALE = "ownership_check_scales_near_linearly_4x_size_within_5x_time"
 
 
+def median_ms(values) -> float:
+    # Trial timings are rounded to hundredths of a millisecond. Preserve
+    # their exact decimal midpoint at an inclusive percentage boundary.
+    return float(statistics.median(Decimal(str(value)) for value in values))
+
+
 def paired_reference(frozen: dict, audit: list[dict]) -> dict:
     reference = copy.deepcopy(frozen)
     for name in guard.TARGETS:
         for key in ("check_ms", "release_build_ms"):
-            reference["targets"][name][key] = statistics.median(
+            reference["targets"][name][key] = median_ms(
                 sample["targets"][name][key] for sample in audit
             )
     return reference
@@ -86,7 +93,7 @@ def main() -> None:
         "compiler_bytes": max(sample["compiler_bytes"] for sample in samples),
         "targets": {
             name: {
-                key: (statistics.median if key.endswith("_ms") else max)(
+                key: (median_ms if key.endswith("_ms") else max)(
                     sample["targets"][name][key] for sample in samples
                 )
                 for key in guard.METRICS

@@ -23,6 +23,21 @@ cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 Hosted Linux size and timing qualification for this merged source remains
 pending. The frozen `cdc18ee3` size guard remains in force.
 
+The independent review then found a false red at an exact paired timing
+boundary. Ten alternating audit samples at 16.24/16.26 ms have a 16.25 ms
+median; candidate samples at 16.55/16.60 ms have a 16.575 ms median, exactly
+the inclusive 2% limit. Binary float averaging produced
+`16.575000000000003` and failed. The trial samples are recorded to two
+decimal places, so the paired comparison now takes the median in decimal
+arithmetic before converting the result for the existing guard. The
+reviewer's new controls show the boundary passing, the next half-hundredth
+failing, and the frozen reference still failing independently when it should.
+
+```sh
+python3 -B tools/tests/test_r18_paired_boundary.py
+python3 -B tools/tests/test_r18.py
+```
+
 The original guard accepted missing Shop data and rejected exactly 113,022 bytes on a 98,280 byte baseline due to binary rounding. The control in a8f804c5 failed 22 assertions and lacked an everyday checker. On 3b4a952b all four tests pass, including the exact boundary and its one-byte negative control.
 
 The everyday gate validates the archived audit, R02 inventory, frozen manifest, runner, and source files before and after execution. It checks exact stdout and exit status for every previously passing ID on VM, JIT and native. A skipped repair round yields null. Programs 01 through 16 are reconstructions. Original owner-authored programs remain unavailable.
