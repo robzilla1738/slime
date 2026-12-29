@@ -551,3 +551,31 @@ pub fn main() -> i32 {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn editor_and_package_keep_explicit_and_implicit_library_editions() {
+    use slime_diagnostics::FileId;
+    use slime_pkg::{compile_package_with_sources, CompilePkgOptions, TargetKind};
+    use slime_syntax::Edition;
+
+    let root = temp_dir("source_editions");
+    for (name, edition) in [("0.4", Edition::V04), ("0.5", Edition::V05)] {
+        let mut db = slime_db::SlimeDb::new();
+        for prefix in ["", "// relocated\n"] {
+            let src = format!("{prefix}use std.http.{{default_client_options}}\npub fn main() {{\n    let _opts = default_client_options()\n    let mut xs: Vec<i32> = Vec.new()\n    xs.reverse()\n}}\n");
+            let file = db.set_file_with_edition("main.slime", &src, TargetKind::Native, edition).file;
+            let pkg = create_pkg(&root, "both", name, "", &src);
+            let mut sources = slime_diagnostics::SourceMap::new();
+            let package = compile_package_with_sources(&pkg, &CompilePkgOptions::default(), &mut sources)
+                .expect("compile package");
+            for (module, expected) in [("http", Edition::V05), ("vec", Edition::V04)] {
+                let id = slime_hir::resolve_std_module(module, FileId(0)).expect("standard module").module.span.file;
+                for (path, hir) in [("editor", db.hir(file).expect("editor HIR")), ("package", &package.hir)] {
+                    assert!(hir.defs.iter().any(|def| def.span.file == id), "missing {module} in {path}");
+                    assert_eq!(hir.source_editions.get(&id), Some(&expected), "{path} {name} std.{module}");
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
