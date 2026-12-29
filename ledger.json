@@ -187,6 +187,29 @@
     "runtime/slime-rt-tasks/slime_tasks.c",
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
+  },
+  "R15": {
+   "agent": "pine",
+   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
+   "commit": "1722cc65e26850338ea0ce978aa11355805229e3",
+   "evidence": "docs/v0.1.0/evidence/orders/R15/README.md",
+   "returned": "Merge interaction: merging 1722cc65 into current base f9400fcb leaves packages/stream_parser/slime.lock stale. std/http.slime and std/ui.slime changed on base after R15 branched (R06/R12), so the std package content hash is now 90d6818e4385ca65f476a8417b7f6268ddf0d1c557a47cfb0b6a1e236d5ca6ae, not the committed 11b7002dd0e21ea7889859c29ac4ebbe4749acb79364f19f6cebc790714765f4. Repro on merged result: cargo test --locked -p slime-cli --test reproducible_locks fails 1 archived project, packages/stream_parser E0221 package json content hash mismatch (3/3 runs); cargo test --locked -p slime-cli --test specializations fails the same E0221 on node build packages/stream_parser --locked. Regenerate the stale lock against current base, rerun 3x proof, update evidence and kit builds, then resubmit.",
+   "since": "2026-12-29T05:03:48Z",
+   "submitted": "2026-12-29T06:16:26Z",
+   "until": "2026-12-29T18:56:51Z",
+   "writes": [
+    "apps/life_of_jesus",
+    "crates/slime-llvm/src/driver.rs",
+    "packages/stream_parser/slime.lock",
+    "tools/dist/README.md",
+    "tools/dist/build-compiler.sh",
+    "tools/dist/linux-kit.toml",
+    "tools/dist/macos-kit.toml",
+    "tools/dist/pack_archive.py",
+    "tools/dist/package-kit.sh",
+    "tools/dist/package_toolchain.sh",
+    "tools/dist/stage-runtime.sh"
+   ]
   }
  },
  "held": {},
@@ -309,27 +332,6 @@
     "crates/slime-diagnostics/src/fix.rs",
     "crates/slime-llvm/tests",
     "crates/slime-lower/tests/print_parity.rs"
-   ]
-  },
-  "R15": {
-   "agent": "pine",
-   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
-   "commit": "1722cc65e26850338ea0ce978aa11355805229e3",
-   "evidence": "docs/v0.1.0/evidence/orders/R15/README.md",
-   "since": "2026-12-29T05:03:48Z",
-   "submitted": "2026-12-29T06:16:26Z",
-   "writes": [
-    "apps/life_of_jesus",
-    "crates/slime-llvm/src/driver.rs",
-    "packages/stream_parser/slime.lock",
-    "tools/dist/README.md",
-    "tools/dist/build-compiler.sh",
-    "tools/dist/linux-kit.toml",
-    "tools/dist/macos-kit.toml",
-    "tools/dist/pack_archive.py",
-    "tools/dist/package-kit.sh",
-    "tools/dist/package_toolchain.sh",
-    "tools/dist/stage-runtime.sh"
    ]
   },
   "R16": {
