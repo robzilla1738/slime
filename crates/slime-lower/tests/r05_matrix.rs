@@ -20,6 +20,19 @@ const CASES: &[(&str, &str)] = &[
     (r#"String.from("a\r\n猫é\n").lines()[1usize]"#, "text"),
     (r#"String.from("a猫éb").as_str()[1usize..6usize]"#, "text"),
     (r#"String.from("猫é").bytes()"#, "bytes_ok"),
+    (r#"String.from("猫é").as_str().as_bytes()"#, "bytes_ok"),
+    (
+        r#"String.from("a猫éb").slice(StrSpan.new(1u32, 5u32))"#,
+        "text",
+    ),
+    (
+        r#"String.from("a猫éb").slice(StrSpan64.new(1u64, 5u64))"#,
+        "text",
+    ),
+    (
+        r#"String.from("a猫éb").bytes().slice(ByteSpan.new(1u32, 5u32))"#,
+        "bytes_ok",
+    ),
     (r#"String.from("|猫é").split_once("|")"#, "pair"),
 ];
 
