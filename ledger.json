@@ -218,41 +218,7 @@
    "reviewer": "dune"
   }
  },
- "active": {
-  "D01": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/D01-fix-sorting-and-removal-that-slow-to-a-c",
-   "since": "2026-12-29T15:50:20Z",
-   "until": "2026-12-30T05:12:46Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-diagnostics/build.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-hir/src/lib.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-hir/src/std_imports.rs",
-    "crates/slime-lower/src/collections.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/src/sort.rs",
-    "crates/slime-lower/tests/d01_collections.rs",
-    "crates/slime-lower/tests/d01_forwarding.rs",
-    "crates/slime-stdlib/tests/module_editions.rs",
-    "crates/slime-stdlib/tests/stdlib_check.rs",
-    "docs/v0.1.0/evidence/orders/D01",
-    "packages/stream_parser/slime.lock",
-    "std/collections.slime",
-    "std/map.slime",
-    "std/set.slime",
-    "std/vec.slime",
-    "tools/tests/d01_growth.py",
-    "tools/tests/d01_growth.slime",
-    "tools/tests/d01_index.py",
-    "tools/tests/d01_inventory.py",
-    "tools/tests/d01_rust.rs"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "E01": {
@@ -298,5 +264,41 @@
    "second": "r18_second_review"
   }
  },
- "review": {}
+ "review": {
+  "D01": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/D01-fix-sorting-and-removal-that-slow-to-a-c",
+   "commit": "e0979618a4b92230fb746105ceb3bf1c7e7cbfde",
+   "evidence": "docs/v0.1.0/evidence/orders/D01/README.md",
+   "since": "2026-12-29T15:50:20Z",
+   "submitted": "2026-12-29T17:28:48Z",
+   "writes": [
+    "contracts/v007_ops.toml",
+    "crates/slime-db/src/patch.rs",
+    "crates/slime-diagnostics/build.rs",
+    "crates/slime-hir/src/hir.rs",
+    "crates/slime-hir/src/lib.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-hir/src/std_imports.rs",
+    "crates/slime-lower/src/collections.rs",
+    "crates/slime-lower/src/mir_lower.rs",
+    "crates/slime-lower/src/sort.rs",
+    "crates/slime-lower/tests/d01_collections.rs",
+    "crates/slime-lower/tests/d01_forwarding.rs",
+    "crates/slime-stdlib/tests/module_editions.rs",
+    "crates/slime-stdlib/tests/stdlib_check.rs",
+    "docs/v0.1.0/evidence/orders/D01",
+    "packages/stream_parser/slime.lock",
+    "std/collections.slime",
+    "std/map.slime",
+    "std/set.slime",
+    "std/vec.slime",
+    "tools/tests/d01_growth.py",
+    "tools/tests/d01_growth.slime",
+    "tools/tests/d01_index.py",
+    "tools/tests/d01_inventory.py",
+    "tools/tests/d01_rust.rs"
+   ]
+  }
+ }
 }
