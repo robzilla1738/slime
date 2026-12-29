@@ -210,6 +210,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
    "open": "the original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately",
    "reviewer": "garnet"
+  },
+  "R12": {
+   "at": "2026-12-29T06:29:59Z",
+   "author": "ginkgo",
+   "commit": "9be68db53b57075a79b90e094dede2bb6c084940",
+   "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
+   "open": "a Mac with a keyboard and a second input language for the last paste and typing check",
+   "reviewer": "thyme"
   }
  },
  "review": {
@@ -278,20 +286,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
    "since": "2026-12-29T05:22:13Z",
    "submitted": "2026-12-29T06:25:47Z"
-  },
-  "R12": {
-   "agent": "ginkgo",
-   "branch": "v0.1.0/work/R12-make-text-editing-lossless",
-   "commit": "3734ddc5e0b95d7c9c9744a7406085740722822f",
-   "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
-   "since": "2026-12-29T05:24:16Z",
-   "submitted": "2026-12-29T06:02:12Z",
-   "writes": [
-    "apps/notes/slime.lock",
-    "apps/notes/src",
-    "runtime/slime-rt-desktop",
-    "std/ui.slime"
-   ]
   },
   "R14": {
    "agent": "nix",
