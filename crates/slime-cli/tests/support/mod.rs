@@ -22,19 +22,18 @@ pub fn isolate_process_group(command: &mut Command) {
 pub fn request_graceful_shutdown(child: &Child) {
     #[cfg(windows)]
     {
-        extern "system" {
-            fn GenerateConsoleCtrlEvent(
-                dw_ctrl_event: u32,
-                dw_process_group_id: u32,
-            ) -> i32;
-        }
+        // Avoid `unsafe` because the workspace forbids it even in tests.
+        // Python is already a required CI prerequisite for CLI integration
+        // tests and can invoke the Win32 API through ctypes.
         const CTRL_BREAK_EVENT: u32 = 1;
-        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
-        assert!(
-            ok != 0,
-            "GenerateConsoleCtrlEvent failed: {}",
-            std::io::Error::last_os_error()
+        let script = format!(
+            "import ctypes, sys; ok = ctypes.windll.kernel32.GenerateConsoleCtrlEvent({CTRL_BREAK_EVENT}, int(sys.argv[1])); sys.exit(0 if ok else 1)"
         );
+        let status = Command::new("python3")
+            .args(["-c", &script, &child.id().to_string()])
+            .status()
+            .expect("invoke GenerateConsoleCtrlEvent via python3");
+        assert!(status.success(), "GenerateConsoleCtrlEvent failed: {status:?}");
     }
     #[cfg(not(windows))]
     {

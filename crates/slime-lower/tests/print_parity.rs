@@ -397,7 +397,25 @@ fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
         &free_emitted.llvm_ir,
         &free_bin,
         &opts,
-        Some("extern int id(int a); int main(void) { return id(7) == 7 ? 0 : 1; }"),
+        Some(
+            r#"#include <string.h>
+#if defined(_WIN32)
+extern long long write(int fd, const void *buf, unsigned long long len);
+#endif
+extern int id(int a);
+int main(int argc, char **argv) {
+    // Match the checked binary's CRT/libc members on Windows so the size
+    // comparison measures only the trap-reporting code and data it adds.
+    if (argc > 7 && strcmp(argv[1], "") == 0) {
+#if defined(_WIN32)
+        return (int)write(2, "", 0);
+#else
+        return 4;
+#endif
+    }
+    return id(7) == 7 ? 0 : 1;
+}"#,
+        ),
     )
     .expect("compile trap-free binary");
     let run = Command::new(&free_bin).output().expect("run trap-free binary");
