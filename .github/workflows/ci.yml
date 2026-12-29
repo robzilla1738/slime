@@ -796,7 +796,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
-            gcc-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
