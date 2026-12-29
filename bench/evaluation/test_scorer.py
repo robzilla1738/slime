@@ -34,8 +34,8 @@ def make_claim(register):
             workload_id = family_info["workloads"][0]
             workload = register["workloads"][workload_id]
             base = 1_000_000 + block * 1_000 + family_index * 100
-            # Slime is consistently about 20% faster with small deterministic noise.
-            slime_ns = base * (78 + ((block + family_index) % 5)) // 100
+            # Slime is consistently more than 20% faster with small deterministic noise.
+            slime_ns = base * (74 + ((block + family_index) % 5)) // 100
             rust_ns = base
             for variant, elapsed in (("slime", slime_ns), ("rust", rust_ns)):
                 sequence += 1
@@ -194,6 +194,24 @@ def test_dropped_failure_invalidates_claim():
     assert result["valid"] is False
     assert result["claim_upheld"] is False
     assert "DROPPED_FAILURE" in errors_codes(result), result
+
+    timeout_claim = make_claim(register)
+    timeout_claim["attempts"][0]["status"] = "timeout"
+    timeout_claim["attempts"][0].pop("elapsed_ns")
+    result = scorer.score_claim(timeout_claim, register, ROOT)
+    assert result["valid"] is False and result["claim_upheld"] is False
+    assert "DROPPED_FAILURE" in errors_codes(result), result
+
+
+def test_missing_data_invalidates_claim():
+    register = scorer.verify_register(ROOT)
+    claim = make_claim(register)
+    # Drop one whole block for one family.
+    claim["attempts"] = [a for a in claim["attempts"]
+                         if not (a["block"] == 7 and a["family"] == "graph")]
+    result = scorer.score_claim(claim, register, ROOT)
+    assert result["valid"] is False and result["claim_upheld"] is False
+    assert "MISSING_DATA" in errors_codes(result), result
 
 
 def test_changed_workload_invalidates_claim():

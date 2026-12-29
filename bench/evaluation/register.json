@@ -1,0 +1,732 @@
+{
+  "schema": 1,
+  "register_id": "slime-v0.1.0-evaluation-1",
+  "frozen": true,
+  "scope": "Slime v0.1.0 independent evaluation register: hosts, peer commits, flags, input distributions, workload weights, budgets, statistics, holdouts, timeout/missing-data policy and final exam.",
+  "reference_artifacts": {
+    "bench/v008/manifest.toml": "b75116408d62910cbedf2d5bad9741ac79bedcd1643a2c35ac1142aab08933f2",
+    "bench/v008/peers/README.md": "9a1507b1e5a17d24ede444a6f0f52a4155738a61606ce620a66c446db3ab20c1",
+    "bench/v008/peers/dispatch.py": "0c450f5139933a882ce7e1d6d0d178ead5ed38894c42c1f99d37e2dd63680a63",
+    "bench/v008/peers/dispatch.rs": "d6eeb5e580ac1b966786b9b3ce5141762468854cb7c96e3369400c617d104d57",
+    "bench/v008/peers/driver.c": "3120b0c800f71483d7bd5eb7ce0e7264a57fde5ee78ed5367df7b659b3903783",
+    "bench/v008/peers/controls.py": "e90dcf8ebc5872fc12e2e52b14a2622e9540ac5198b889f1ee8c566cdc600954",
+    "bench/v008/agents/README.md": "a4c1e7ad5929795443c1ed75b9033bbadcb6070ea2d31bac25539f4dac97461d",
+    "bench/v008/agents/trial.py": "0492bfaa5507a6d324844296d7de72f2fe64dcbdae6612761a89d20a9db1cd1c",
+    "bench/v008/agents/test_trial.py": "88496119ba1393c5273c0d1ed4dc8bc56b8c55146e9b55ad132e7384f99aedc4",
+    "docs/v0.0.8-roadmap.md": "47ef01e1dc943c62a26638219eef52a11e218929c4fe4c5ebe3a91d5cba82442",
+    "bench/v03/contracts/manifest.json": "198fb52b582848b612fb567ec2453f0972a188d22906b4e4ad6978bfd683c474",
+    "bench/v03/protocol.json": "5fdd67250c6cb6950cdc5fe9e5c76c340aab792d3b3b839f895b30cf223ed568",
+    "bench/v010/macos-arm64.json": "02931175c8c0dc973fab1b54adf83b093e2754fd33bd7adc7f0b705870aa1170",
+    "bench/v010/README.md": "e6195ee7f4688be7560112ff1417f907b2a106c4629a33c267caa1c0bf10f128",
+    "bench/v009/everyday/manifest.json": "f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088",
+    "bench/v03/contracts/w10_dsp.json": "4823e228bb93d730c2a346ba26d08c23584810ed71020b02b35b8de4c52b04ff",
+    "bench/v03/contracts/w1_stream_log.json": "4a87d812aef38ca48a264adad3a6bfd792c6b811d952bbc8be2c398d872530aa",
+    "bench/v03/contracts/w2_stable_filter.json": "1d6a132b80a09e52dd2165dfcd71cfebe61442d917d477e5cf73a15c58bb7bcb",
+    "bench/v03/contracts/w3_particles.json": "aa8cd4117de26a8efb69dec971ee07b07bfcbe5a7e653e2938e5b061bfe207c3",
+    "bench/v03/contracts/w4_order_policy.json": "9c20784a3039a8807e38c3e4ae21dd16e4a71eed1fddf732d61d31c9d664f508",
+    "bench/v03/contracts/w5_service.json": "bff9b425107b65989bc5fa949f59dd1759a23e3d6818ef6e7bf006d518e3dfaa",
+    "bench/v03/contracts/w6_graph_pq.json": "597e784aec401723b0a13c3c299b10f52852f5493554a9081606e730e18e2066",
+    "bench/v03/contracts/w7_edit.json": "fda64ede09e7cd98a216622dacb57d89f78488c40eec3eb30784a0a98be05263",
+    "bench/v03/contracts/w8_embed.json": "ab2ca07ef3f1d8593e4af33d134550f6fd7c61f95ce96d0c391eb6bf57a3c305",
+    "bench/v03/contracts/w9_lens.json": "c7bff66fdfe270774f81548cf5c073ded5f7512c350fab1c28d345a5e8e80432"
+  },
+  "comparison_references": {
+    "start_snapshot": {
+      "commit": "cdc18ee3c36aed33e01f7665327025b71faa9d04",
+      "role": "reference snapshot named by the v0.1.0 plan"
+    },
+    "v008_baseline": {
+      "commit": "6346d06ea879b2c658ed53d3e499438ebda2d901",
+      "manifest": "bench/v008/manifest.toml",
+      "manifest_sha256": "b75116408d62910cbedf2d5bad9741ac79bedcd1643a2c35ac1142aab08933f2",
+      "role": "prior engineering baseline; old workload IDs preserved"
+    },
+    "v03_contracts": {
+      "protocol_id": "v0.3-kernels-5",
+      "manifest": "bench/v03/contracts/manifest.json",
+      "manifest_sha256": "198fb52b582848b612fb567ec2453f0972a188d22906b4e4ad6978bfd683c474",
+      "protocol": "bench/v03/protocol.json",
+      "protocol_sha256": "5fdd67250c6cb6950cdc5fe9e5c76c340aab792d3b3b839f895b30cf223ed568"
+    },
+    "v010_historical": {
+      "raw_samples": "bench/v010/macos-arm64.json",
+      "raw_samples_sha256": "02931175c8c0dc973fab1b54adf83b093e2754fd33bd7adc7f0b705870aa1170",
+      "recorded_result": "bench/v010/README.md",
+      "recorded_result_sha256": "e6195ee7f4688be7560112ff1417f907b2a106c4629a33c267caa1c0bf10f128",
+      "history_claim": "bench/evaluation/history/v010-macos-arm64.claim.json"
+    },
+    "v009_everyday": {
+      "manifest": "bench/v009/everyday/manifest.json",
+      "manifest_sha256": "f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088",
+      "role": "frozen everyday reference; originals and reconstructions scored separately"
+    }
+  },
+  "hosts": {
+    "macos-arm64-primary": {
+      "platform": "darwin",
+      "arch": "arm64",
+      "cpu_model": "Apple M5 Max",
+      "logical_cpus": 18,
+      "os_version": "27.3.1",
+      "memory_bytes": 137438953472,
+      "power": "AC",
+      "quiet": {
+        "exclusive": true,
+        "max_load_avg_per_cpu": 0.5,
+        "thermal": "nominal",
+        "throttled": false
+      },
+      "toolchain_versions": {
+        "rustc": "1.100.1",
+        "clang": "23.1.8",
+        "python": "3.15.3",
+        "slime_build_rust": "1.99.1",
+        "llvm": "23.1.8",
+        "node": "24"
+      },
+      "flags": {
+        "slime": [
+          "--release",
+          "--target-cpu",
+          "apple-m1"
+        ],
+        "rust": [
+          "--crate-type=staticlib",
+          "-C",
+          "opt-level=3",
+          "-C",
+          "overflow-checks=on",
+          "-C",
+          "target-cpu=apple-m1"
+        ],
+        "clang": [
+          "-std=c11",
+          "-O2",
+          "-ffp-contract=off",
+          "-mcpu=apple-m1",
+          "-Wall",
+          "-Wextra",
+          "-Werror"
+        ],
+        "blood": [
+          "build",
+          "--release",
+          "--opt",
+          "3",
+          "--emit",
+          "staticlib"
+        ],
+        "slime_build": [
+          "cargo",
+          "build",
+          "--locked",
+          "--release",
+          "-p",
+          "slime-cli"
+        ],
+        "timing_env": {
+          "SLIME_ENFORCE_TIMING": "1",
+          "SLIME_PERF_OVERRIDE": "unset"
+        }
+      }
+    },
+    "linux-x86_64-primary": {
+      "platform": "linux",
+      "arch": "x86_64",
+      "cpu_model": "AMD EPYC 9135",
+      "logical_cpus": 8,
+      "os_version": "Ubuntu 24.04.4",
+      "kernel": "6.8.0-117-generic",
+      "memory_bytes": 16374768640,
+      "power": "AC",
+      "quiet": {
+        "exclusive": true,
+        "max_load_avg_per_cpu": 0.5,
+        "thermal": "nominal",
+        "throttled": false
+      },
+      "toolchain_versions": {
+        "rustc": "1.100.1",
+        "clang": "23.1.8",
+        "python": "3.12.3",
+        "slime_build_rust": "1.99.1",
+        "llvm": "23.1.8",
+        "node": "24"
+      },
+      "flags": {
+        "slime": [
+          "--release",
+          "--target-cpu",
+          "x86-64-v3"
+        ],
+        "rust": [
+          "--crate-type=staticlib",
+          "-C",
+          "opt-level=3",
+          "-C",
+          "overflow-checks=on",
+          "-C",
+          "target-cpu=x86-64-v3"
+        ],
+        "clang": [
+          "-std=c11",
+          "-O2",
+          "-ffp-contract=off",
+          "-march=x86-64-v3",
+          "-Wall",
+          "-Wextra",
+          "-Werror"
+        ],
+        "blood": [
+          "build",
+          "--release",
+          "--opt",
+          "3",
+          "--emit",
+          "staticlib"
+        ],
+        "slime_build": [
+          "cargo",
+          "build",
+          "--locked",
+          "--release",
+          "-p",
+          "slime-cli"
+        ],
+        "timing_env": {
+          "SLIME_ENFORCE_TIMING": "1",
+          "SLIME_PERF_OVERRIDE": "unset"
+        }
+      }
+    }
+  },
+  "peers": {
+    "rust": {
+      "repository": "https://github.com/rust-lang/rust",
+      "version": "1.100.1 (20ddd0171 2026-11-25)",
+      "commit": "20ddd0171",
+      "flags": [
+        "--edition=2021",
+        "-C",
+        "opt-level=3",
+        "-C",
+        "overflow-checks=on",
+        "-C",
+        "target-cpu=apple-m1 or x86-64-v3"
+      ],
+      "availability": "primary peer on macOS ARM64 and Linux x86-64"
+    },
+    "blood": {
+      "repository": "https://github.com/anomalyco/blood",
+      "version": "0.0.22",
+      "tag": "v0.0.22",
+      "commit": "0d07ddcf89721ce27cff19f8a346029fc0f28937",
+      "binary_sha256": "ebe937efe9b4639d2767c8978a81a69ca41f9a3b7ffab14624a953df24d551c4",
+      "flags": [
+        "build",
+        "--release",
+        "--opt",
+        "3",
+        "--emit",
+        "staticlib"
+      ],
+      "availability": "pinned release; missing Linux W5/W7/W8/W9 measurements are blocked, never passed"
+    }
+  },
+  "families": {
+    "parsing": {
+      "weight": 1,
+      "workloads": [
+        "W4_order_policy"
+      ]
+    },
+    "streaming_text": {
+      "weight": 1,
+      "workloads": [
+        "W1_stream_log"
+      ]
+    },
+    "filtering": {
+      "weight": 1,
+      "workloads": [
+        "W2_stable_filter"
+      ]
+    },
+    "particles": {
+      "weight": 1,
+      "workloads": [
+        "W3_particles"
+      ]
+    },
+    "graph": {
+      "weight": 1,
+      "workloads": [
+        "W6_graph_pq"
+      ]
+    },
+    "dsp": {
+      "weight": 1,
+      "workloads": [
+        "W10_dsp"
+      ]
+    },
+    "service": {
+      "weight": 1,
+      "workloads": [
+        "W5_service"
+      ]
+    }
+  },
+  "workloads": {
+    "W4_order_policy": {
+      "family": "parsing",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w4_order_policy.json",
+      "contract_workload_id": "W4",
+      "input_sha256": "9c20784a3039a8807e38c3e4ae21dd16e4a71eed1fddf732d61d31c9d664f508",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w4_order_policy.json (workload W4)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w4_order_policy.json",
+        "contract_sha256": "9c20784a3039a8807e38c3e4ae21dd16e4a71eed1fddf732d61d31c9d664f508"
+      },
+      "measurement_boundary": "complete parse and decision through output checksum, including input decoding",
+      "min_blocks": 30
+    },
+    "W1_stream_log": {
+      "family": "streaming_text",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w1_stream_log.json",
+      "contract_workload_id": "W1",
+      "input_sha256": "4a87d812aef38ca48a264adad3a6bfd792c6b811d952bbc8be2c398d872530aa",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w1_stream_log.json (workload W1)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w1_stream_log.json",
+        "contract_sha256": "4a87d812aef38ca48a264adad3a6bfd792c6b811d952bbc8be2c398d872530aa"
+      },
+      "measurement_boundary": "stream and filter complete 1 GiB JSONL log through output digest",
+      "min_blocks": 30
+    },
+    "W2_stable_filter": {
+      "family": "filtering",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w2_stable_filter.json",
+      "contract_workload_id": "W2",
+      "input_sha256": "1d6a132b80a09e52dd2165dfcd71cfebe61442d917d477e5cf73a15c58bb7bcb",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w2_stable_filter.json (workload W2)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w2_stable_filter.json",
+        "contract_sha256": "1d6a132b80a09e52dd2165dfcd71cfebe61442d917d477e5cf73a15c58bb7bcb"
+      },
+      "measurement_boundary": "predicate and in-place compaction through output checksum",
+      "min_blocks": 30
+    },
+    "W3_particles": {
+      "family": "particles",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w3_particles.json",
+      "contract_workload_id": "W3",
+      "input_sha256": "aa8cd4117de26a8efb69dec971ee07b07bfcbe5a7e653e2938e5b061bfe207c3",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w3_particles.json (workload W3)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w3_particles.json",
+        "contract_sha256": "aa8cd4117de26a8efb69dec971ee07b07bfcbe5a7e653e2938e5b061bfe207c3"
+      },
+      "measurement_boundary": "combined update and checksum over 100,000 particles for 40 ticks",
+      "min_blocks": 30
+    },
+    "W6_graph_pq": {
+      "family": "graph",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w6_graph_pq.json",
+      "contract_workload_id": "W6",
+      "input_sha256": "597e784aec401723b0a13c3c299b10f52852f5493554a9081606e730e18e2066",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w6_graph_pq.json (workload W6)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w6_graph_pq.json",
+        "contract_sha256": "597e784aec401723b0a13c3c299b10f52852f5493554a9081606e730e18e2066"
+      },
+      "measurement_boundary": "build and traverse all five graph families through checksum",
+      "min_blocks": 30
+    },
+    "W10_dsp": {
+      "family": "dsp",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w10_dsp.json",
+      "contract_workload_id": "W10",
+      "input_sha256": "4823e228bb93d730c2a346ba26d08c23584810ed71020b02b35b8de4c52b04ff",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w10_dsp.json (workload W10)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w10_dsp.json",
+        "contract_sha256": "4823e228bb93d730c2a346ba26d08c23584810ed71020b02b35b8de4c52b04ff"
+      },
+      "measurement_boundary": "real-time 48 kHz callback kernel through exact sample checksum",
+      "min_blocks": 30
+    },
+    "W5_service": {
+      "family": "service",
+      "weight": 1,
+      "contract": "bench/v03/contracts/w5_service.json",
+      "contract_workload_id": "W5",
+      "input_sha256": "bff9b425107b65989bc5fa949f59dd1759a23e3d6818ef6e7bf006d518e3dfaa",
+      "input_distribution": {
+        "generator": "frozen contract bench/v03/contracts/w5_service.json (workload W5)",
+        "seed_policy": "reviewer_draw",
+        "contract": "bench/v03/contracts/w5_service.json",
+        "contract_sha256": "bff9b425107b65989bc5fa949f59dd1759a23e3d6818ef6e7bf006d518e3dfaa"
+      },
+      "measurement_boundary": "fresh writes, reads and retries over 30-second steady runs with SQLite reopen verification",
+      "min_blocks": 30
+    }
+  },
+  "scorecard_rows": {
+    "A01": {
+      "required": "Zero known unresolved defects, wrong results, unexpected traps, data loss, hangs, leaks, incorrect diagnostics or flaky required checks. Account for every historical failure and skip.",
+      "inherited_references": [
+        "AGENTS.md: No nerfs",
+        "SCORECARD.md: A01",
+        "docs/v0.0.8-roadmap.md: Measurement discipline and no silent losses"
+      ],
+      "resolved_limits": {
+        "unresolved_defects_max": 0,
+        "guarded_slowdown_max_pct": 2,
+        "guarded_binary_growth_max_pct": 1
+      }
+    },
+    "A03": {
+      "required": "100,000 unique accepted programs and 10,000 intended rejections plus every historical case, all legal engines, zero unresolved differences.",
+      "inherited_references": [
+        "SCORECARD.md: A03",
+        "SCORECARD.md: What counts as evidence"
+      ],
+      "resolved_limits": {
+        "accepted_programs_min": 100000,
+        "intended_rejections_min": 10000,
+        "historical_cases_min": 1167,
+        "unresolved_differences_max": 0
+      }
+    },
+    "A04": {
+      "required": "142/142 inherited operations and 40/40 sealed valid everyday tasks on the first unedited run across VM, JIT and native.",
+      "inherited_references": [
+        "SCORECARD.md: A04",
+        "Earlier commitment 15 and 26"
+      ],
+      "resolved_limits": {
+        "inherited_operations_min": 142,
+        "sealed_tasks_min": 40,
+        "first_attempt_passed_min": 40
+      }
+    },
+    "A07": {
+      "required": "For each 1, 4, 16 and 32-client load on one and four cores match Rust goodput, CPU per success <=1.20x Rust and p99 <=100 ms; at 100 idle clients <0.5% of one core; zero incorrect responses; SQLite FULL durability.",
+      "inherited_references": [
+        "SCORECARD.md: A07",
+        "docs/v0.0.8-roadmap.md: Preserve W5 and measurement discipline"
+      ],
+      "resolved_limits": {
+        "cpu_per_success_ratio_max": 1.2,
+        "p99_max_ms": 100,
+        "idle_cpu_max_pct": 0.5,
+        "incorrect_responses_max": 0,
+        "comparative_blocks_min": 30
+      }
+    },
+    "A10": {
+      "required": "Keep the 100,003-point workload; on each named real GPU 1,000 measured exact queries, p99 <=16.67 ms, <=64 B readback; CPU-only zero GPU transfers.",
+      "inherited_references": [
+        "SCORECARD.md: A10",
+        "bench/v008/manifest.toml"
+      ],
+      "resolved_limits": {
+        "input_points_min": 100003,
+        "measured_queries_min": 1000,
+        "steady_p99_ms": 16.67,
+        "result_readback_bytes": 64,
+        "cpu_only_gpu_transfers_max": 0
+      }
+    },
+    "A17": {
+      "required": "Compiler feedback p95 budgets at 100k lines: comment save <=20 ms, private diagnostics <=30, signature with 10-50 callers <=150, private edit through tests <=250, fresh CLI with warm daemon <=100; resident <=2 GiB with growth <10% over 10,000 edits; ownership fixture <=0.5 s and scaling <=5x for 4x input.",
+      "inherited_references": [
+        "SCORECARD.md: A17",
+        "SCORECARD.md: What counts as evidence"
+      ],
+      "resolved_limits": {
+        "comment_save_p95_ms": 20,
+        "private_diagnostics_p95_ms": 30,
+        "signature_10_50_p95_ms": 150,
+        "private_edit_tests_p95_ms": 250,
+        "fresh_cli_warm_daemon_p95_ms": 100,
+        "resident_max_gib": 2,
+        "resident_growth_max_pct": 10,
+        "ownership_fixture_max_s": 0.5,
+        "scaling_max_ratio": 5
+      }
+    },
+    "A18": {
+      "required": "W7 native consumer p95 <=2 s, Studio first correct frame <=150 ms, eligible application change through verified CI <=90 s after runner readiness; clean rebuild equals incremental result.",
+      "inherited_references": [
+        "SCORECARD.md: A18",
+        "SCORECARD.md: What counts as evidence"
+      ],
+      "resolved_limits": {
+        "w7_native_p95_ms": 2000,
+        "studio_first_frame_p95_ms": 150,
+        "change_to_verified_ci_p95_s": 90
+      }
+    },
+    "A19": {
+      "required": "Per peer and primary host, upper 95% time ratio bound <=1.15 on equally weighted seven-family geometric mean and <=1.50 in each family; require measured advantage >=20% with interval excluding parity on two whole-application metrics without protected regression.",
+      "inherited_references": [
+        "SCORECARD.md: A19",
+        "SCORECARD.md: What counts as evidence",
+        "AGENTS.md: No nerfs"
+      ],
+      "resolved_limits": {
+        "geo_mean_upper95_max": 1.15,
+        "family_upper95_max": 1.5,
+        "advantage_pct_min": 20,
+        "paired_blocks_min": 30
+      }
+    },
+    "A20": {
+      "required": "60 hidden tasks x 2 independent providers x 5 repeats x 2 arms; no false acceptance and no reduction in independently accepted repair rate; publish raw outcomes and costs; cost approval precedes paid trials.",
+      "inherited_references": [
+        "SCORECARD.md: A20",
+        "bench/v008/agents/README.md"
+      ],
+      "resolved_limits": {
+        "hidden_tasks": 60,
+        "providers_min": 2,
+        "repeats_min": 5,
+        "arms_min": 2,
+        "false_acceptances_max": 0
+      }
+    },
+    "A21": {
+      "required": "All required target profiles verified on physical equipment; two independent clean installs; working reversible Rust module replacement, Blood port, five external consumers and at least 50 packages with consumer tests.",
+      "inherited_references": [
+        "SCORECARD.md: A21",
+        "SCORECARD.md: Required platform evidence"
+      ],
+      "resolved_limits": {
+        "independent_clean_installs_min": 2,
+        "external_consumers_min": 5,
+        "packages_min": 50
+      }
+    },
+    "A22": {
+      "required": "A durable run for 7,200 s after warmup exercises 429, 503 and disconnect handling, recovery and 20,000 receipts sampled throughout; independently reconcile totals; zero leaks and <10% retained RSS growth.",
+      "inherited_references": [
+        "SCORECARD.md: A22",
+        "docs/v0.0.8-roadmap.md: Endure"
+      ],
+      "resolved_limits": {
+        "duration_s": 7200,
+        "receipts_min": 20000,
+        "retained_rss_growth_max_pct": 10
+      }
+    },
+    "A23": {
+      "required": "At least 20 first-time developers across Rust, Blood, scripting and early-career backgrounds; >=90% independently complete creation, edit, test, diagnostic repair and packaging from public docs.",
+      "inherited_references": [
+        "SCORECARD.md: A23",
+        "SCORECARD.md: Required platform evidence"
+      ],
+      "resolved_limits": {
+        "first_time_developers_min": 20,
+        "success_pct_min": 90
+      }
+    },
+    "A25": {
+      "required": "Against each peer separately, win >=20% on a registered runtime or resource outcome and >=20% on a verified developer workflow on two different complete products; intervals exclude parity; protected results and seven-family floor hold.",
+      "inherited_references": [
+        "SCORECARD.md: A25",
+        "SCORECARD.md: What counts as evidence"
+      ],
+      "resolved_limits": {
+        "win_pct_min": 20,
+        "distinct_products_min": 2
+      }
+    },
+    "A26": {
+      "required": "One independent team diagnoses an incident, upgrades a dependency, migrates a public API and rolls back on every reference application using published tooling.",
+      "inherited_references": [
+        "SCORECARD.md: A26"
+      ],
+      "resolved_limits": {
+        "independent_teams_min": 1
+      }
+    },
+    "A33": {
+      "required": "On 60 kernels with overflow checks on in both languages none more than 2% behind and at least 20 ahead by 10% or more; none more than 5% behind Rust default settings.",
+      "inherited_references": [
+        "SCORECARD.md: A33",
+        "AGENTS.md: No nerfs"
+      ],
+      "resolved_limits": {
+        "kernels_min": 60,
+        "max_behind_pct": 2,
+        "ahead_kernels_min": 20,
+        "ahead_pct_min": 10,
+        "max_behind_rust_default_pct": 5
+      }
+    },
+    "A35": {
+      "required": "Slime own final exam: 200 of 200 by reference answers and at least 95% solved by fresh agents with only the docs; rules fixed before first answer scored and exam hash joins the register when H05 freezes it.",
+      "inherited_references": [
+        "SCORECARD.md: A35",
+        "docs/v0.1.0/work/H05.md"
+      ],
+      "resolved_limits": {
+        "tasks_min": 200,
+        "reference_score_min": 200,
+        "fresh_agents_solved_pct_min": 95
+      }
+    }
+  },
+  "statistical_analysis": {
+    "paired_blocks_min": 30,
+    "bootstrap_resamples": 10000,
+    "bootstrap_seed": 1426816858783747,
+    "confidence": 0.95,
+    "alpha": 0.05,
+    "ratio_rule": "elapsed_slime divided by elapsed_peer for equal useful output; invert for throughput",
+    "balanced_order": "balanced AB/BA alternation for two variants and complete permutation cycles for three or more",
+    "family_aggregation": "geometric mean of paired block ratios within each family, then equal-weight geometric mean across the seven family log ratios",
+    "block_resampling": "resample entire randomized paired blocks with replacement",
+    "multiple_test": "Holm-Bonferroni step-down at family-wise alpha 0.05",
+    "material_win_pct_min": 20,
+    "faster_claim_upper95_lt": 1.0,
+    "p99_min_observations": 1000,
+    "interactive_min_observations": 100,
+    "cold_starts_min": 100,
+    "warm_operations_min": 1000,
+    "w5": {
+      "warmup_s": 5,
+      "run_s": 30,
+      "runs_per_load": 5,
+      "comparative_blocks": 30,
+      "loads": [
+        1,
+        4,
+        16,
+        32
+      ],
+      "idle_cpu_max_pct": 0.5,
+      "p99_max_ms": 100,
+      "cpu_per_success_ratio_max": 1.2,
+      "required_successes_at_each_load": "goodput point estimate at least equal to Rust and zero incorrect responses",
+      "durability": "SQLite FULL with independent reopen verification"
+    },
+    "endurance": {
+      "warmup": true,
+      "duration_s": 7200,
+      "receipts_min": 20000,
+      "retained_rss_growth_max_pct": 10,
+      "faults": [
+        "429",
+        "503",
+        "disconnect"
+      ]
+    },
+    "regression_guard": {
+      "investigate_above_pct": 5,
+      "guarded_slowdown_max_pct": 2,
+      "guarded_binary_growth_max_pct": 1
+    }
+  },
+  "missing_data_policy": {
+    "imputation_allowed": false,
+    "missing_invalidates_claim": true,
+    "policy": "Every scheduled attempt is recorded. A missing observation, unpairable block, missing family or unverified failure invalidates the affected claim; no silent exclusion, no imputation and no extrapolation.",
+    "failed_or_timeout_attempts": "retained in the raw record and counted against completeness; they can never be silently dropped or counted as successes"
+  },
+  "timeout_policy": {
+    "timeouts_count_as_failures": true,
+    "exclude_timeouts_allowed": false,
+    "policy": "Each workload uses its registered timeout. A timed-out attempt stays in the raw record as a failure, cannot be counted as success and invalidates a paired comparison claim until the policy marks the affected result blocked."
+  },
+  "holdout_custody": {
+    "policy": "Hidden holdouts, reviewer draws and hidden exam tests stay outside every implementation workspace and repository checkout. Authors of measured changes never access them. Only commitments and tree hashes enter the register.",
+    "leak_response": "Any exposure invalidates affected claims, requires a fresh registration and fresh baselines.",
+    "holds": [
+      {
+        "id": "v03-reviewer-draw",
+        "kind": "benchmark-input-seeds",
+        "custodian": "independent reviewer",
+        "status": "sealed",
+        "commitment_sha256": "35b72202c13eddc426dab4cac89830cbf835e8e8e6d216524807cd4aa10c32d3",
+        "storage": "outside every implementation workspace and repository checkout",
+        "implementation_authors_access": false
+      },
+      {
+        "id": "r02-failure-corpus-holdout",
+        "kind": "private-failure-corpus",
+        "owner_order": "R02",
+        "custodian": "independent evaluator",
+        "status": "awaiting_r02_binding",
+        "binding_file": "bench/evaluation/bindings/r02-failure-holdout.json",
+        "storage": "outside every implementation workspace and repository checkout",
+        "implementation_authors_access": false
+      },
+      {
+        "id": "exam-v010-hidden-tests",
+        "kind": "final-exam-hidden-tests",
+        "owner_order": "H05",
+        "custodian": "independent-reviewer",
+        "status": "awaiting_h05_freeze",
+        "binding_file": "bench/evaluation/bindings/exam-v010.json",
+        "storage": "outside every implementation workspace and repository checkout",
+        "implementation_authors_access": false
+      }
+    ]
+  },
+  "exam_registration": {
+    "owner_order": "H05",
+    "exam_path": "exam/v010/manifest.json",
+    "status": "rules_frozen_waiting_for_H05_binding",
+    "rules_frozen_before_scoring": true,
+    "hidden_tests_custodian": "independent-reviewer",
+    "binding_file": "bench/evaluation/bindings/exam-v010.json",
+    "rules": {
+      "hidden_tests_owner": "independent reviewer custody; hidden tests and expected answers live only outside every implementation workspace and repository checkout",
+      "task_count": 200,
+      "scoring": {
+        "answer_rule": "byte-exact comparison of each task output with the hidden expected answer",
+        "pass_rule": "a task passes only when output matches its hidden expected answer and all frozen time, memory and size limits hold",
+        "partial_credit": false
+      },
+      "limits": {
+        "policy": "only limits frozen in the H05 exam manifest count; missing or changed limits fail closed",
+        "per_task_required_keys": [
+          "time_ms",
+          "memory_bytes",
+          "max_size_bytes"
+        ]
+      },
+      "thresholds": {
+        "reference_score_required": 200,
+        "fresh_agents_solved_pct_min": 95
+      },
+      "rules_frozen_before_scoring": true,
+      "first_score_policy": "refuse scoring until the H05 exam manifest hash joins the register; the binding is immutable; planted wrong answers fail"
+    },
+    "rules_sha256": "a0cb0a9cfd7bc19456bcb80cbc9bcab8ab083d5213d7d6da40593951e6315dcd",
+    "exam_manifest_sha256": null
+  },
+  "review": {
+    "implementation_authors": [
+      "sage"
+    ],
+    "assigned_reviewer": "independent-reviewer",
+    "independence_required": true,
+    "policy": "Every claim, exam binding and score names a reviewer who is not an implementation author; self-review is rejected by the scorer and by swarm.py accept."
+  }
+}

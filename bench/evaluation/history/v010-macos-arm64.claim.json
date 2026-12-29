@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "claim_type": "historical_recompute",
+  "claim_id": "v010-parked-readers-macos-arm64",
+  "register_id": "slime-v0.1.0-evaluation-1",
+  "register_sha256": "760a4f2e058aeca9eb9d43e81b8a3083f85402dc810a9d19520e50234be86a7e",
+  "source": {
+    "raw_samples": "bench/v010/macos-arm64.json",
+    "raw_samples_sha256": "02931175c8c0dc973fab1b54adf83b093e2754fd33bd7adc7f0b705870aa1170",
+    "recorded_result": "bench/v010/README.md",
+    "recorded_result_sha256": "e6195ee7f4688be7560112ff1417f907b2a106c4629a33c267caa1c0bf10f128",
+    "section": "primary"
+  },
+  "host": {
+    "host_id": "macos-arm64-primary",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu_model": "Apple M5 Max",
+    "logical_cpus": 18,
+    "os_version": "27.3.1"
+  },
+  "workload": {
+    "id": "v010-parked-readers",
+    "source_sha256": "02931175c8c0dc973fab1b54adf83b093e2754fd33bd7adc7f0b705870aa1170"
+  },
+  "recomputation": {
+    "method": "median of raw per-pair values in each matched group",
+    "tolerance": 0.001
+  },
+  "groups": [
+    {
+      "name": "256-baseline",
+      "match": {
+        "readers": 256,
+        "build": "baseline"
+      },
+      "expected": {
+        "pairs": 4,
+        "park_ms": 56.453,
+        "probe_ms": 0.688,
+        "drain_ms": 5.03,
+        "parked_rss_kib": 6848,
+        "drained_rss_kib": 6864
+      }
+    },
+    {
+      "name": "256-candidate",
+      "match": {
+        "readers": 256,
+        "build": "candidate"
+      },
+      "expected": {
+        "pairs": 4,
+        "park_ms": 56.839,
+        "probe_ms": 0.69,
+        "drain_ms": 4.754,
+        "parked_rss_kib": 7112,
+        "drained_rss_kib": 3312
+      }
+    },
+    {
+      "name": "4095-baseline",
+      "match": {
+        "readers": 4095,
+        "build": "baseline"
+      },
+      "expected": {
+        "pairs": 3,
+        "park_ms": 7180.567,
+        "probe_ms": 2.48,
+        "drain_ms": 295.643,
+        "parked_rss_kib": 70736,
+        "drained_rss_kib": 70752
+      }
+    },
+    {
+      "name": "4095-candidate",
+      "match": {
+        "readers": 4095,
+        "build": "candidate"
+      },
+      "expected": {
+        "pairs": 3,
+        "park_ms": 3661.634,
+        "probe_ms": 0.733,
+        "drain_ms": 94.194,
+        "parked_rss_kib": 71408,
+        "drained_rss_kib": 6176
+      }
+    }
+  ]
+}
