@@ -23,7 +23,7 @@ def refusals():
         "refusal_borrow_parent": Witness(
             program(*buffer("product", text("tea")), ("label", "(view product)"),
                     "(clear! product)", tail="(len label)"),
-            "A live field loan forbids replacing the containing storage.", "C0202", "E0409"),
+            "A live field loan forbids replacing the containing storage.", "C0202", "E0404"),
         "refusal_private_effect": Witness(
             program(helpers="""(fn frame () -> Int (clock))
                         (fn sample () -> Int (call frame))
