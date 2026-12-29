@@ -163,6 +163,26 @@
     "std/str.slime"
    ]
   },
+  "R13": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
+   "since": "2026-12-29T12:19:27Z",
+   "until": "2026-12-30T00:19:27Z",
+   "writes": [
+    "crates/slime-db/src/codelens.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/src/fix_ctx.rs",
+    "crates/slime-db/src/index.rs",
+    "crates/slime-db/src/index/relative.rs",
+    "crates/slime-db/src/index/relocate.rs",
+    "crates/slime-db/src/patch.rs",
+    "crates/slime-db/tests/db_suite.rs",
+    "crates/slime-db/tests/editor_identity.rs",
+    "crates/slime-db/tests/r13_repo_attack.rs",
+    "crates/slime-hir/src/hir.rs",
+    "crates/slime-lsp/tests/lsp_e2e.rs"
+   ]
+  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
