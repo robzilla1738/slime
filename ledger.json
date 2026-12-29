@@ -223,10 +223,11 @@
    "agent": "elmwood",
    "branch": "v0.1.0/work/D01-fix-sorting-and-removal-that-slow-to-a-c",
    "since": "2026-12-29T15:50:20Z",
-   "until": "2026-12-30T05:01:28Z",
+   "until": "2026-12-30T05:07:53Z",
    "writes": [
     "contracts/v007_ops.toml",
     "crates/slime-hir/src/lib.rs",
+    "crates/slime-hir/src/lower.rs",
     "crates/slime-hir/src/std_imports.rs",
     "crates/slime-lower/src/collections.rs",
     "crates/slime-lower/src/mir_lower.rs",
