@@ -1,0 +1,53 @@
+name: Offline Linux kits
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/offline-kits.yml'
+      - 'tools/dist/**'
+      - 'bench/v007/linux_x86_64/Dockerfile'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the pinned qualification environment and cache locked dependencies
+        run: |
+          set -euo pipefail
+          docker build -t slime-qualification bench/v007/linux_x86_64
+          mkdir "$RUNNER_TEMP/cargo"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work:ro" \
+            -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo -e HOME=/tmp \
+            slime-qualification bash -ec '
+              cargo fetch --locked
+              cargo fetch --locked --manifest-path crates/slime-net/ffi/Cargo.toml
+            '
+      - name: Verify the merged revision without network access
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo -e HOME=/tmp \
+            slime-qualification bash -euo pipefail -c '
+              python3 -B tools/dist/test_stage_compiler.py
+              for run in 1 2 3; do
+                cargo test --offline --locked -p slime-cli --test reproducible_locks --test specializations
+              done
+              bash tools/dist/package-kit.sh | tee target/offline-kit.log
+              python3 -B bench/v06/w8/check-kit.py "$(tail -1 target/offline-kit.log)"
+              SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify-compute
+              for kit in dist/slime-*.tar.gz dist/toolchain/slime-*.tar.gz; do
+                (cd "$(dirname "$kit")" && sha256sum -c "$(basename "$kit").sha256")
+                (cd "$(dirname "$kit")/symbols" && sha256sum -c "$(basename "$kit").sha256")
+                bash tools/dist/check-examples.sh "$kit"
+              done
+            '
