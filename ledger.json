@@ -164,6 +164,16 @@
    "since": "2026-12-29T12:39:03Z",
    "until": "2026-12-30T00:39:03Z"
   },
+  "R05": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
+   "since": "2026-12-29T12:46:12Z",
+   "until": "2026-12-30T00:46:12Z",
+   "writes": [
+    "crates/slime-lower/src/text.rs",
+    "crates/slime-lower/tests/r05_temporary_text.rs"
+   ]
+  },
   "R09": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R09-admit-the-next-jit-child-immediately",
