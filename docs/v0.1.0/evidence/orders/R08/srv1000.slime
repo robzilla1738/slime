@@ -1,0 +1,27 @@
+use std.http.{serve, default_server_options, HttpHandler, HttpServerReq, HttpServerResp}
+
+@copy
+struct OkApp {}
+impl HttpHandler for OkApp {
+    fn handle(self, req: HttpServerReq) -> HttpServerResp {
+        let mut body: Vec<u8> = Vec.new()
+        let src = req.path.as_bytes()
+        let mut i = 0usize
+        while i < src.len() { body.push(src[i]); i = i + 1usize }
+        HttpServerResp { status: 200u32, content_type: String.from("text/plain"), extra_headers: String.new(), body }
+    }
+}
+
+pub fn main() -> i32 uses { Net, Http, Clock, Process } {
+    Process.install_shutdown_signals()
+    let mut opts = default_server_options()
+    opts.max_connections = 1200u32
+    opts.read_timeout_ms = 60000u64
+    opts.idle_timeout_ms = 60000u64
+    opts.max_header_bytes = 4096u32
+    opts.max_body_bytes = 4096u32
+    match serve("127.0.0.1:18123", opts, OkApp {}) {
+        Ok(_) => 0i32,
+        Err(_) => 1i32,
+    }
+}
