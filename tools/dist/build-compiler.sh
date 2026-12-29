@@ -14,6 +14,9 @@ done
 export CARGO_ENCODED_RUSTFLAGS
 # The compiler also links native sources from the Cargo registry.
 export CFLAGS="${CFLAGS:-} -fdebug-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+# Cargo tracks option_env! in both the CLI and LLVM driver. A missing
+# resource must never make a distributed binary consult this checkout.
+export SLIME_PACKAGED=1
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 if [[ "$platform" == macos-* ]]; then
   export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
