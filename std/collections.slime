@@ -455,10 +455,10 @@ fn sift_max<T: Ord>(mut items: [T], start: usize, n: usize) {
     items[root] = value
 }
 
-/// Ascending in-place heapsort. O(n log n) worst case, O(1) extra space.
-/// Equal keys may reorder. All old positions must be considered stale.
+// The smaller partition is handled recursively. A streak of poor pivots
+// switches to this bounded fallback on just the remaining subrange.
 @no_alloc
-pub fn sort_unstable<T: Ord>(mut items: [T]) {
+fn heap_sort<T: Ord>(mut items: [T]) {
     let mut n = items.len()
     let mut i = n / 2usize
     while i > 0usize {
@@ -469,6 +469,312 @@ pub fn sort_unstable<T: Ord>(mut items: [T]) {
         n -= 1usize
         items.swap(0usize, n)
         sift_max(mut items, 0usize, n)
+    }
+}
+
+@no_alloc
+fn median_index<T: Ord>(a: [T], i: usize, j: usize, k: usize) -> usize {
+    if a[i] < a[j] {
+        if a[j] < a[k] { j } else if a[i] < a[k] { k } else { i }
+    } else {
+        if a[i] < a[k] { i } else if a[j] < a[k] { k } else { j }
+    }
+}
+
+@no_alloc
+fn choose_pivot<T: Ord>(a: [T], lo: usize, hi: usize) -> usize {
+    let n = hi - lo
+    let mid = lo + n / 2usize
+    if n < 128usize { return median_index(a, lo, mid, hi - 1usize) }
+    let s = n / 8usize
+    let left = median_index(a, lo, lo + s, lo + s + s)
+    let center = median_index(a, mid - s, mid, mid + s)
+    let right = median_index(a, hi - s - s - 1usize, hi - s - 1usize, hi - 1usize)
+    median_index(a, left, center, right)
+}
+
+@no_alloc
+fn partition<T: Ord>(mut a: [T], pivot: T) -> usize {
+    let hi = a.len()
+    // Keep the first unsorted item in a register. At each step the
+    // hole moves one position ahead, independent of the comparison.
+    let mut split = 1usize
+    let first = a[split]
+    for i in 2usize..hi {
+        let x = a[i]
+        a[i - 1usize] = a[split]
+        a[split] = x
+        if x < pivot { split += 1usize }
+    }
+    a[hi - 1usize] = a[split]
+    a[split] = first
+    if !(first < pivot) { split -= 1usize }
+    a.swap(0usize, split)
+    split
+}
+
+@no_alloc
+fn pattern_sort<T: Ord>(mut a: [T], start: usize, end: usize, budget: usize) {
+    let mut lo = start
+    let mut hi = end
+    let mut chances = budget
+    while hi - lo > 16usize {
+        if chances == 0usize {
+            heap_sort(mut a[lo..hi])
+            return
+        }
+        let p = choose_pivot(a, lo, hi)
+        let pivot = a[p]
+        a.swap(lo, p)
+        // The preceding pivot bounds the right partition from below. If
+        // equal, take out all its duplicates in one pass.
+        if lo > 0usize && !(a[lo - 1usize] < pivot) {
+            let mut less_equal = lo + 1usize
+            for i in lo + 1usize..hi {
+                if !(pivot < a[i]) {
+                    a.swap(i, less_equal)
+                    less_equal += 1usize
+                }
+            }
+            lo = less_equal
+            continue
+        }
+
+        let split = partition(mut a[lo..hi], pivot) + lo
+        let left = split - lo
+        let right = hi - split - 1usize
+        let threshold = (hi - lo) / 8usize
+        if left < threshold || right < threshold {
+            chances -= 1usize
+            // Perturb the next pivot sample without crossing the partition.
+            let begin = if left > right { lo } else { split + 1usize }
+            let size = if left > right { left } else { right }
+            a.swap(begin, begin + size / 4usize)
+            a.swap(begin + size / 2usize, begin + size - 3usize)
+            a.swap(begin + size - 1usize, begin + 2usize)
+        }
+        if left < right {
+            pattern_sort(mut a, lo, split, chances)
+            lo = split + 1usize
+        } else {
+            pattern_sort(mut a, split + 1usize, hi, chances)
+            hi = split
+        }
+    }
+    if hi - lo < 2usize { return }
+    // Every earlier partition boundary separates two ordered ranges.
+    // A short leaf may extend a sorting network across that boundary:
+    // adjacent rows on the left are <= this leaf, those on the right >=.
+    // A network never moves a value across the boundary except equal keys.
+    // The complete slice stays in bounds even at the last partial leaf.
+    if hi - lo <= 8usize && a.len() >= 8usize {
+        let lo = if a.len() - lo < 8usize { a.len() - 8usize } else { lo }
+        let mut v0 = a[lo]
+        let mut v1 = a[lo + 1usize]
+        let mut v2 = a[lo + 2usize]
+        let mut v3 = a[lo + 3usize]
+        let mut v4 = a[lo + 4usize]
+        let mut v5 = a[lo + 5usize]
+        let mut v6 = a[lo + 6usize]
+        let mut v7 = a[lo + 7usize]
+        if v1 < v0 { swap(mut v0, mut v1) }
+        if v3 < v2 { swap(mut v2, mut v3) }
+        if v2 < v0 { swap(mut v0, mut v2) }
+        if v3 < v1 { swap(mut v1, mut v3) }
+        if v2 < v1 { swap(mut v1, mut v2) }
+        if v5 < v4 { swap(mut v4, mut v5) }
+        if v7 < v6 { swap(mut v6, mut v7) }
+        if v6 < v4 { swap(mut v4, mut v6) }
+        if v7 < v5 { swap(mut v5, mut v7) }
+        if v6 < v5 { swap(mut v5, mut v6) }
+        if v4 < v0 { swap(mut v0, mut v4) }
+        if v6 < v2 { swap(mut v2, mut v6) }
+        if v4 < v2 { swap(mut v2, mut v4) }
+        if v5 < v1 { swap(mut v1, mut v5) }
+        if v7 < v3 { swap(mut v3, mut v7) }
+        if v5 < v3 { swap(mut v3, mut v5) }
+        if v2 < v1 { swap(mut v1, mut v2) }
+        if v4 < v3 { swap(mut v3, mut v4) }
+        if v6 < v5 { swap(mut v5, mut v6) }
+        a[lo] = v0
+        a[lo + 1usize] = v1
+        a[lo + 2usize] = v2
+        a[lo + 3usize] = v3
+        a[lo + 4usize] = v4
+        a[lo + 5usize] = v5
+        a[lo + 6usize] = v6
+        a[lo + 7usize] = v7
+        return
+    }
+    if hi - lo <= 16usize && a.len() >= 16usize {
+        let lo = if a.len() - lo < 16usize { a.len() - 16usize } else { lo }
+        let mut v0 = a[lo]
+        let mut v1 = a[lo + 1usize]
+        let mut v2 = a[lo + 2usize]
+        let mut v3 = a[lo + 3usize]
+        let mut v4 = a[lo + 4usize]
+        let mut v5 = a[lo + 5usize]
+        let mut v6 = a[lo + 6usize]
+        let mut v7 = a[lo + 7usize]
+        let mut v8 = a[lo + 8usize]
+        let mut v9 = a[lo + 9usize]
+        let mut v10 = a[lo + 10usize]
+        let mut v11 = a[lo + 11usize]
+        let mut v12 = a[lo + 12usize]
+        let mut v13 = a[lo + 13usize]
+        let mut v14 = a[lo + 14usize]
+        let mut v15 = a[lo + 15usize]
+        if v1 < v0 { swap(mut v0, mut v1) }
+        if v3 < v2 { swap(mut v2, mut v3) }
+        if v2 < v0 { swap(mut v0, mut v2) }
+        if v3 < v1 { swap(mut v1, mut v3) }
+        if v2 < v1 { swap(mut v1, mut v2) }
+        if v5 < v4 { swap(mut v4, mut v5) }
+        if v7 < v6 { swap(mut v6, mut v7) }
+        if v6 < v4 { swap(mut v4, mut v6) }
+        if v7 < v5 { swap(mut v5, mut v7) }
+        if v6 < v5 { swap(mut v5, mut v6) }
+        if v4 < v0 { swap(mut v0, mut v4) }
+        if v6 < v2 { swap(mut v2, mut v6) }
+        if v4 < v2 { swap(mut v2, mut v4) }
+        if v5 < v1 { swap(mut v1, mut v5) }
+        if v7 < v3 { swap(mut v3, mut v7) }
+        if v5 < v3 { swap(mut v3, mut v5) }
+        if v2 < v1 { swap(mut v1, mut v2) }
+        if v4 < v3 { swap(mut v3, mut v4) }
+        if v6 < v5 { swap(mut v5, mut v6) }
+        if v9 < v8 { swap(mut v8, mut v9) }
+        if v11 < v10 { swap(mut v10, mut v11) }
+        if v10 < v8 { swap(mut v8, mut v10) }
+        if v11 < v9 { swap(mut v9, mut v11) }
+        if v10 < v9 { swap(mut v9, mut v10) }
+        if v13 < v12 { swap(mut v12, mut v13) }
+        if v15 < v14 { swap(mut v14, mut v15) }
+        if v14 < v12 { swap(mut v12, mut v14) }
+        if v15 < v13 { swap(mut v13, mut v15) }
+        if v14 < v13 { swap(mut v13, mut v14) }
+        if v12 < v8 { swap(mut v8, mut v12) }
+        if v14 < v10 { swap(mut v10, mut v14) }
+        if v12 < v10 { swap(mut v10, mut v12) }
+        if v13 < v9 { swap(mut v9, mut v13) }
+        if v15 < v11 { swap(mut v11, mut v15) }
+        if v13 < v11 { swap(mut v11, mut v13) }
+        if v10 < v9 { swap(mut v9, mut v10) }
+        if v12 < v11 { swap(mut v11, mut v12) }
+        if v14 < v13 { swap(mut v13, mut v14) }
+        if v8 < v0 { swap(mut v0, mut v8) }
+        if v12 < v4 { swap(mut v4, mut v12) }
+        if v8 < v4 { swap(mut v4, mut v8) }
+        if v10 < v2 { swap(mut v2, mut v10) }
+        if v14 < v6 { swap(mut v6, mut v14) }
+        if v10 < v6 { swap(mut v6, mut v10) }
+        if v4 < v2 { swap(mut v2, mut v4) }
+        if v8 < v6 { swap(mut v6, mut v8) }
+        if v12 < v10 { swap(mut v10, mut v12) }
+        if v9 < v1 { swap(mut v1, mut v9) }
+        if v13 < v5 { swap(mut v5, mut v13) }
+        if v9 < v5 { swap(mut v5, mut v9) }
+        if v11 < v3 { swap(mut v3, mut v11) }
+        if v15 < v7 { swap(mut v7, mut v15) }
+        if v11 < v7 { swap(mut v7, mut v11) }
+        if v5 < v3 { swap(mut v3, mut v5) }
+        if v9 < v7 { swap(mut v7, mut v9) }
+        if v13 < v11 { swap(mut v11, mut v13) }
+        if v2 < v1 { swap(mut v1, mut v2) }
+        if v4 < v3 { swap(mut v3, mut v4) }
+        if v6 < v5 { swap(mut v5, mut v6) }
+        if v8 < v7 { swap(mut v7, mut v8) }
+        if v10 < v9 { swap(mut v9, mut v10) }
+        if v12 < v11 { swap(mut v11, mut v12) }
+        if v14 < v13 { swap(mut v13, mut v14) }
+        a[lo] = v0
+        a[lo + 1usize] = v1
+        a[lo + 2usize] = v2
+        a[lo + 3usize] = v3
+        a[lo + 4usize] = v4
+        a[lo + 5usize] = v5
+        a[lo + 6usize] = v6
+        a[lo + 7usize] = v7
+        a[lo + 8usize] = v8
+        a[lo + 9usize] = v9
+        a[lo + 10usize] = v10
+        a[lo + 11usize] = v11
+        a[lo + 12usize] = v12
+        a[lo + 13usize] = v13
+        a[lo + 14usize] = v14
+        a[lo + 15usize] = v15
+        return
+    }
+    for i in lo + 1usize..hi {
+        let item = a[i]
+        let mut j = i
+        while j > lo && item < a[j - 1usize] {
+            a[j] = a[j - 1usize]
+            j -= 1usize
+        }
+        a[j] = item
+    }
+}
+
+/// Ascending pattern-defeating quicksort. Equal keys may reorder. The
+/// heap fallback bounds worst-case time at O(n log n), with O(log n) stack.
+@no_alloc
+pub fn sort_unstable<T: Ord>(mut items: [T]) {
+    let n = items.len()
+    if n < 2usize { return }
+    let reverse = items[1usize] < items[0usize]
+    let mut scan = 2usize
+    while scan < n && (items[scan] < items[scan - 1usize]) == reverse {
+        scan += 1usize
+    }
+    if scan == n {
+        if reverse {
+            for i in 0usize..n / 2usize { items.swap(i, n - i - 1usize) }
+        }
+        return
+    }
+    let mut budget = 0usize
+    let mut count = n
+    while count > 1usize {
+        count /= 2usize
+        budget += 1usize
+    }
+    pattern_sort(mut items, 0usize, n, budget)
+}
+
+/// Stable O(n log n) sort for Copy rows, with one O(n) scratch buffer.
+/// On ties the left run wins, preserving the order of equivalent values.
+pub fn sort_buffered_by<T: Copy>(mut items: [T], less: fn(T, T) -> bool) {
+    let n = items.len()
+    if n < 2usize { return }
+    let mut left: Vec<T> = Vec.with_capacity(n)
+    let mut width = 1usize
+    while width < n {
+        let mut start = 0usize
+        while n - start > width {
+            let middle = start + width
+            let end = if n - middle > width { middle + width } else { n }
+            if less(items[middle], items[middle - 1usize]) {
+                left.clear()
+                for i in start..middle { left.push(items[i]) }
+                let mut src = 0usize
+                let mut out = start
+                let mut right = middle
+                while src < width {
+                    if right < end && less(items[right], left[src]) {
+                        items[out] = items[right]
+                        right += 1usize
+                    } else {
+                        items[out] = left[src]
+                        src += 1usize
+                    }
+                    out += 1usize
+                }
+            }
+            start = end
+        }
+        if width >= n - width { return }
+        width *= 2usize
     }
 }
 
@@ -547,4 +853,37 @@ test "empty, single-element, and duplicate-key bounds for sort and binary search
     assert binary_search(dups, 2) == Some(2usize)
     assert lower_bound(dups, 3) == 5usize
     assert binary_search(dups, 4) == None
+}
+
+test "pattern sort handles partial leaves, repeated pivots and descending runs" {
+    for n in 0usize..80usize {
+        let mut v: Vec<i32> = Vec.new()
+        for i in 0usize..n { v.push(((n - i) % 7usize).to_i32() - 3) }
+        sort_unstable(mut v.as_mut_slice())
+        let mut j = 0usize
+        for key in 0usize..7usize {
+            for i in 1usize..n + 1usize {
+                if i % 7usize == key {
+                    assert v[j] == key.to_i32() - 3
+                    j += 1usize
+                }
+            }
+        }
+        assert n == j
+    }
+    let mut descending = [8,7,6,5,4,3,2,1,0,-1,-2,-3,-4,-5,-6,-7,-8]
+    sort_unstable(mut descending)
+    for i in 0usize..17usize { assert descending[i] == i.to_i32() - 8 }
+}
+
+test "buffered stable sort preserves payloads and a captured comparator" {
+    let mut values = [41, 23, 27, 14, 12, 24, 42]
+    let mut comparisons = 0u32
+    sort_buffered_by(mut values, |a,b| {
+        comparisons += 1u32
+        a / 10 < b / 10
+    })
+    assert comparisons > 0u32
+    let expected = [14,12,23,27,24,41,42]
+    for i in 0usize..values.len() { assert values[i] == expected[i] }
 }
