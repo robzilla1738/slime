@@ -369,6 +369,69 @@ fn added_block_function_matches_fresh_hir_and_navigation() {
 }
 
 #[test]
+fn user_declaration_copied_at_std_module_offsets_is_still_indexed() {
+    let std_color = include_str!("../../../std/color.slime");
+    let prefix_end = std_color.find("\n@copy\npub struct Hsva").unwrap();
+    let prefix = &std_color[..prefix_end];
+    let source = format!(
+        "{prefix}use std.color.{{palette_neon}}\nfn main() {{ let c = palette_neon(0u32)\n let _ = c.r }}\n"
+    );
+    let mut db = SlimeDb::new();
+    let id = db.set_file("copied_color.slime", &source).file;
+    let mut clean = SlimeDb::new();
+    let cold = clean.set_file("copied_color.slime", &source);
+    assert_eq!(db.diagnostics_json(id), clean.diagnostics_json(cold.file));
+    compare_index(&db, &clean, id, &source);
+    let symbols = db.document_symbols(id);
+    assert!(
+        symbols.iter().any(|s| s.name == "Rgba"),
+        "user Rgba declaration disappeared: {symbols:?}"
+    );
+    assert!(
+        db.file_index(id).unwrap().symbols.iter().any(|s| s.name == "Rgba"),
+        "user Rgba is missing from the file index"
+    );
+    let rgba = source.find("pub struct Rgba").unwrap() as u32 + "pub struct ".len() as u32;
+    assert!(db.hover(id, rgba).is_some(), "user Rgba hover missing");
+    assert!(db.goto_definition(id, rgba).is_some(), "user Rgba definition missing");
+    assert!(!db.references(id, rgba).is_empty(), "user Rgba references missing");
+    let field = source.rfind("c.r").unwrap() as u32 + 2;
+    assert!(db.hover(id, field).is_some(), "c.r field hover missing");
+}
+
+#[test]
+fn moving_function_with_nested_block_fn_keeps_tail_navigation() {
+    let before = "fn outer(i: u32) -> u32 { let mut v = i\n fn probe_a(x: u32) -> u32 { x + 1u32 }\n probe_a(v) }\nfn other() -> u32 { 4u32 }\n";
+    let after = "fn other() -> u32 { 4u32 }\nfn outer(i: u32) -> u32 { let mut v = i\n fn probe_a(x: u32) -> u32 { x + 1u32 }\n probe_a(v) }\n";
+    let mut warm = SlimeDb::new();
+    let id = warm.set_file("nested_move.slime", before).file;
+    let report = warm.set_file("nested_move.slime", after);
+    let mut clean = SlimeDb::new();
+    let cold = clean.set_file("nested_move.slime", after);
+    assert_eq!(warm.diagnostics_json(id), clean.diagnostics_json(cold.file));
+    compare_index(&warm, &clean, id, after);
+    compare_queries(&warm, &clean, id, after);
+    assert_eq!(
+        warm.verified_mir(id).map(|m| &m.functions),
+        clean.verified_mir(cold.file).map(|m| &m.functions)
+    );
+    let hovers = &warm.file_index(id).unwrap().hovers;
+    assert!(
+        hovers
+            .iter()
+            .any(|h| h.span.start == 108 && h.span.end == 118 && h.label == "expr"),
+        "tail expr hover missing: {hovers:?}"
+    );
+    assert!(
+        hovers
+            .iter()
+            .any(|h| h.span.start == 116 && h.span.end == 117 && h.label == "v"),
+        "tail local hover missing: {hovers:?}"
+    );
+    let _ = report;
+}
+
+#[test]
 fn moved_generated_callback_queries_match_fresh_and_keep_table_completion() {
     let prefix = "@copy pub struct Row { pub n: u32 }\n";
     let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\n\
