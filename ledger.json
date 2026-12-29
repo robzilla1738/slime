@@ -64,6 +64,12 @@
    "since": "2026-12-29T05:24:23Z",
    "until": "2026-12-29T17:24:23Z"
   },
+  "H03": {
+   "agent": "zinnia",
+   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
+   "since": "2026-12-29T05:46:25Z",
+   "until": "2026-12-29T17:46:25Z"
+  },
   "H04": {
    "agent": "dahlia",
    "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
