@@ -119,6 +119,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
    "reviewer": "larch"
   },
+  "R05": {
+   "at": "2026-12-29T13:31:55Z",
+   "author": "alder",
+   "commit": "596724a6b48fee413a15c378e534686dee169eff",
+   "evidence": "docs/v0.1.0/evidence/orders/R05/README.md",
+   "reviewer": "cypress"
+  },
   "R07": {
    "at": "2026-12-29T05:13:14Z",
    "author": "amber",
@@ -342,27 +349,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "R05": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
-   "commit": "bf668e56726d03a6046b51726967b64bf9868212",
-   "evidence": "docs/v0.1.0/evidence/orders/R05/README.md",
-   "since": "2026-12-29T13:17:48Z",
-   "submitted": "2026-12-29T13:26:29Z",
-   "writes": [
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-check/src/views.rs",
-    "crates/slime-lower/src/fmt.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/src/slices.rs",
-    "crates/slime-lower/src/temporary.rs",
-    "crates/slime-lower/src/text.rs",
-    "crates/slime-lower/tests/r05_matrix.rs",
-    "crates/slime-lower/tests/r05_temporary_text.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/src/temporary.rs"
-   ]
-  }
- }
+ "review": {}
 }
