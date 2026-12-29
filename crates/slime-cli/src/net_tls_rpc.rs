@@ -29,6 +29,10 @@ const NET_TLS_RPC_MAIN_C: &str = r#"
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

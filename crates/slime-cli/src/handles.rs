@@ -130,8 +130,16 @@ pub fn bind(
         let mut wrapper = Function::new(name, ret, span);
         // The result address is explicit even for single-field records,
         // where the platform ABI could otherwise return a register.
-        let output = indirect_result
-            .then(|| wrapper.add_param("out", pointer(func.ret_ty.clone()), true, span));
+        // A bare pointer to a slice/str would be classified by the native ABI as a
+        // by-value descriptor reference; the one-field tuple keeps the explicit
+        // out-address in a register pointer on every target (including MSVC x64).
+        let output_is_slice = indirect_result && func.ret_ty.is_slice();
+        let output_ty = if output_is_slice {
+            pointer(Type::Tuple(vec![func.ret_ty.clone()]))
+        } else {
+            pointer(func.ret_ty.clone())
+        };
+        let output = indirect_result.then(|| wrapper.add_param("out", output_ty, true, span));
         wrapper.is_pub = true;
         wrapper.needs = func.needs.clone();
         let mut args = Vec::new();
@@ -187,7 +195,10 @@ pub fn bind(
             callee: Operand::FuncRef(func.id),
             args,
             dst: output
-                .map(|id| Place::local(id).deref())
+                .map(|id| {
+                    let deref = Place::local(id).deref();
+                    if output_is_slice { deref.field(0) } else { deref }
+                })
                 .or_else(|| result.map(Place::local)),
             next,
             span,
