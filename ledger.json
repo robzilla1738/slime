@@ -245,7 +245,7 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
    "since": "2026-12-29T13:48:27Z",
-   "until": "2026-12-30T01:59:42Z",
+   "until": "2026-12-30T02:00:20Z",
    "writes": [
     ".github/workflows/r18-performance.yml",
     "Cargo.lock",
@@ -269,6 +269,7 @@
     "crates/slime-io/tests/ticket20_net_security.rs",
     "crates/slime-lower/src/collections.rs",
     "crates/slime-lower/src/iter.rs",
+    "crates/slime-lower/src/mir_lower.rs",
     "crates/slime-lower/src/patterns.rs",
     "crates/slime-lower/tests/r18_short_circuit.rs",
     "crates/slime-mir/src/ownership.rs",
