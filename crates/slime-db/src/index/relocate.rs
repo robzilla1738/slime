@@ -328,16 +328,14 @@ fn apply_shifts(
             || owner_of(&owners, local_base).is_some_and(|index| {
                 shifts[index].map_local(local_base) == Some(LocalId(shift.new_locals.start))
             }));
-        if !d.relative || d.span != shift.old || d.span.len() != shift.new.len()
+        if !d.relative || d.span() != shift.old || d.rebase(shift.new).is_none()
             || !valid_locals || d.remap_targets(remapped_defs, new).is_none()
         {
             failed.insert(shift.new_id);
             return false;
         }
         d.id = shift.new_id;
-        d.span = shift.new;
         d.locals = shift.new_locals.clone();
-        d.projected.take();
         true
     });
     let shifts: Vec<Shift> = shifts
@@ -480,7 +478,7 @@ pub(super) fn restore_same_bindings(
     }
     remove_sorted_spans(&mut index.symbols, &sorted_spans, |s| s.span);
     let declarations = &mut index.navigation.declarations;
-    remove_sorted_spans(declarations, &sorted_spans, |d| d.span);
+    remove_sorted_spans(declarations, &sorted_spans, |d| d.span());
     if byte_delta != 0 {
         let start = index.symbols.partition_point(|s| s.span.start < old_range.end);
         for symbol in &mut index.symbols[start..] {
@@ -504,15 +502,17 @@ pub(super) fn restore_same_bindings(
         }
         declaration.projected.take();
         if let Some(f) = new.fns.get(&declaration.id) {
-            if f.span.len() != declaration.span.len() || f.local_ids.len() != declaration.locals.len() {
+            if f.local_ids.len() != declaration.locals.len() {
                 return None;
             }
-            declaration.span = f.span;
+            declaration.rebase(f.span)?;
             declaration.locals = f.local_ids.clone();
-        } else if declaration.span.start >= old_range.end {
-            if !checked_shift_span(&mut declaration.span, byte_delta) {
+        } else if declaration.base >= old_range.end {
+            let mut shifted = declaration.span();
+            if !checked_shift_span(&mut shifted, byte_delta) {
                 return None;
             }
+            declaration.rebase(shifted)?;
             if !declaration.locals.is_empty() {
                 declaration.locals = checked_shift(declaration.locals.start, local_delta)?
                     ..checked_shift(declaration.locals.end, local_delta)?;

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use slime_diagnostics::Span;
+use slime_diagnostics::{FileId, Span};
 use slime_hir::{DefId, HirModule, LocalId};
 
 use super::{
@@ -54,7 +54,9 @@ impl NavigationRows {
 #[derive(Clone, Debug)]
 pub(super) struct Declaration {
     pub id: DefId,
-    pub span: Span,
+    pub base: u32,
+    width: u32,
+    file: FileId,
     pub locals: Range<u32>,
     pub rows: Arc<NavigationRows>,
     // Occurrences address stable slots, so renumbering definitions never
@@ -65,19 +67,33 @@ pub(super) struct Declaration {
 }
 
 impl Declaration {
+    pub fn span(&self) -> Span {
+        Span {
+            file: self.file,
+            start: self.base,
+            end: self
+                .base
+                .checked_add(self.width)
+                .expect("checked declaration base"),
+        }
+    }
+
+    pub fn rebase(&mut self, destination: Span) -> Option<()> {
+        if self.file != destination.file
+            || destination.start.checked_add(self.width)? != destination.end
+        {
+            return None;
+        }
+        self.base = destination.start;
+        self.projected.take();
+        Some(())
+    }
+
     fn project(&self, definitions: &[Span], output: &mut NavigationRows) {
         let position = |mut span: Span| {
             if self.relative {
-                span.start = self
-                    .span
-                    .start
-                    .checked_add(span.start)
-                    .expect("validated start");
-                span.end = self
-                    .span
-                    .start
-                    .checked_add(span.end)
-                    .expect("validated end");
+                span.start = self.base.checked_add(span.start).expect("validated start");
+                span.end = self.base.checked_add(span.end).expect("validated end");
             }
             span
         };
@@ -152,6 +168,7 @@ pub(super) struct Navigation {
     pub declarations: Vec<Declaration>,
     definitions: Vec<Span>,
     max_end: Vec<u32>,
+    has_unowned: bool,
     all: OnceLock<NavigationRows>,
 }
 
@@ -211,7 +228,9 @@ impl Navigation {
         }
         self.declarations.push(Declaration {
             id,
-            span,
+            base: span.start,
+            width: span.len(),
+            file: span.file,
             locals,
             rows: Arc::new(rows),
             targets,
@@ -225,11 +244,13 @@ impl Navigation {
         self.definitions.clear();
         self.definitions.extend(hir.defs.iter().map(|d| d.span));
         self.declarations
-            .sort_by_key(|d| (d.span.start, std::cmp::Reverse(d.span.end)));
+            .sort_by_key(|d| (d.base, std::cmp::Reverse(d.span().end)));
         self.max_end.clear();
+        self.has_unowned = false;
         let mut end = 0;
         for declaration in &self.declarations {
-            end = end.max(declaration.span.end);
+            self.has_unowned |= !declaration.relative;
+            end = end.max(declaration.span().end);
             self.max_end.push(end);
         }
     }
@@ -247,14 +268,12 @@ impl Navigation {
     }
 
     fn containing(&self, offset: u32) -> impl Iterator<Item = &Declaration> {
-        let upper = self
-            .declarations
-            .partition_point(|d| d.span.start <= offset);
+        let upper = self.declarations.partition_point(|d| d.base <= offset);
         (0..upper)
             .rev()
             .take_while(move |&i| self.max_end[i] > offset)
             .map(|i| &self.declarations[i])
-            .filter(move |d| offset < d.span.end)
+            .filter(move |d| offset < d.span().end)
     }
 
     #[cfg(test)]
@@ -263,7 +282,11 @@ impl Navigation {
     }
 
     pub fn at(&self, offset: u32) -> impl Iterator<Item = &NavigationRows> {
-        self.containing(offset)
-            .map(|d| d.projected(&self.definitions))
+        // Out-of-owner synthetic ranges need the complete coordinate index.
+        self.has_unowned.then(|| self.all()).into_iter().chain(
+            self.containing(offset)
+                .filter(|_| !self.has_unowned)
+                .map(|d| d.projected(&self.definitions)),
+        )
     }
 }

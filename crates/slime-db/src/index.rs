@@ -2400,7 +2400,7 @@ mod storage_tests {
         let name = "move.slime";
         let f = "fn twice(n: u32) -> u32 { n + n }\n";
         let g = "fn other(x: u32) -> u32 { twice(x) }\n";
-        let id = db.set_file(name, &format!("{g}{f}")).file;
+        let id = db.set_file(name, format!("{g}{f}")).file;
         assert!(db.diagnostics(id).is_empty());
         let before = db.file_index(id).unwrap();
         let n = f.rfind('n').unwrap() as u32;
@@ -2415,6 +2415,7 @@ mod storage_tests {
             let now = db.file_index(id).unwrap();
             let offset = text.find(f).unwrap() as u32 + n;
             let current = now.navigation.declaration_at(offset).unwrap();
+            assert_eq!(current.base, offset - n);
             assert!(Arc::ptr_eq(&original, &current.rows), "{text} {report:?}");
             assert_eq!(now.hover_at(offset).unwrap().span.start, offset);
             assert_eq!(now.definition_at(offset).unwrap().span.start,
