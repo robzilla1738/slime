@@ -60,16 +60,6 @@
    "since": "2026-12-29T05:46:42Z",
    "until": "2026-12-29T17:46:42Z"
   },
-  "E06": {
-   "agent": "juniper",
-   "branch": "v0.1.0/work/E06-can-running-code-be-patched-in-place-on",
-   "since": "2026-12-29T05:24:08Z",
-   "until": "2026-12-29T17:36:50Z",
-   "writes": [
-    ".github/workflows/e06-windows.yml",
-    "experiments/v010/e06"
-   ]
-  },
   "E08": {
    "agent": "yarrow",
    "branch": "v0.1.0/work/E08-can-a-program-pick-its-fastest-chip-by-i",
@@ -282,6 +272,18 @@
  "held": {},
  "provisional": {},
  "review": {
+  "E06": {
+   "agent": "juniper",
+   "branch": "v0.1.0/work/E06-can-running-code-be-patched-in-place-on",
+   "commit": "2a7c1bfd238c81203134cd5db2517f1f6daef831",
+   "evidence": "docs/v0.1.0/evidence/orders/E06/README.md",
+   "since": "2026-12-29T05:24:08Z",
+   "submitted": "2026-12-29T05:47:53Z",
+   "writes": [
+    ".github/workflows/e06-windows.yml",
+    "experiments/v010/e06"
+   ]
+  },
   "H01": {
    "agent": "kestrel",
    "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
