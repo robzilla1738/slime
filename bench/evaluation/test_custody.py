@@ -275,6 +275,69 @@ def test_exam_missing_and_over_limit_measurements_fail_closed():
         ], result
 
 
+def test_exam_only_documented_measurement_shape_is_accepted():
+    register = scorer.verify_register(ROOT)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        workspace = tmp / "workspace"
+        workspace.mkdir()
+        manifest_path, hidden, tasks = make_synthetic_exam(tmp)
+        binding_path = tmp / "exam-binding.json"
+        custody.bind_exam(register, ROOT, manifest_path, hidden, [ROOT, workspace],
+                          custodian="independent-reviewer",
+                          out_binding_path=binding_path,
+                          frozen_at="2026-12-29T00:00:00Z")
+        correct_outputs = {task["id"]: f"answer {task['id']}\n" for task in tasks}
+        measurements = valid_measurements(tasks)
+
+        # Documented positive control remains 200/200.
+        good = {"attempt_id": "documented-good", "outputs": correct_outputs,
+                "measurements": measurements}
+        result = custody.score_exam_attempt(
+            binding_path, register, ROOT, manifest_path, hidden,
+            [ROOT, workspace], good)
+        assert result["accepted"] is True and result["score"] == 200, result
+
+        # Nested limits is not a measurement and must fail closed.
+        nested_limits = {
+            task_id: {"limits": {"time_ms": 1, "memory_bytes": 1, "max_size_bytes": 1}}
+            for task_id in correct_outputs
+        }
+        nested = {"attempt_id": "nested-limits", "outputs": correct_outputs,
+                  "measurements": nested_limits}
+        result = custody.score_exam_attempt(
+            binding_path, register, ROOT, manifest_path, hidden,
+            [ROOT, workspace], nested)
+        assert result["accepted"] is False and result["score"] == 0, result
+        assert {f["reason"] for f in result["failed_tasks"]} == {"missing_measurement"}
+
+        # Missing or empty top-level fields cannot fall back to nested limits.
+        for index, record in enumerate([
+            {"time_ms": 1, "limits": {"time_ms": 1, "memory_bytes": 1, "max_size_bytes": 1}},
+            {"time_ms": "", "memory_bytes": None, "max_size_bytes": None,
+             "limits": {"time_ms": 1, "memory_bytes": 1, "max_size_bytes": 1}},
+            {"limits": {"time_ms": 1, "memory_bytes": 1, "max_size_bytes": 1},
+             "time_ms": None, "memory_bytes": None, "max_size_bytes": None},
+        ]):
+            partial = {"attempt_id": f"partial-{index}", "outputs": correct_outputs,
+                       "measurements": {task_id: record for task_id in correct_outputs}}
+            result = custody.score_exam_attempt(
+                binding_path, register, ROOT, manifest_path, hidden,
+                [ROOT, workspace], partial)
+            assert result["accepted"] is False and result["score"] == 0, result
+            assert {f["reason"] for f in result["failed_tasks"]} == {"missing_measurement"}
+
+        # Undocumented containers are not accepted.
+        for container in ("metrics", "tasks", "results", "task_measurements"):
+            alias = {"attempt_id": f"alias-{container}", "outputs": correct_outputs,
+                     container: measurements}
+            result = custody.score_exam_attempt(
+                binding_path, register, ROOT, manifest_path, hidden,
+                [ROOT, workspace], alias)
+            assert result["accepted"] is False and result["score"] == 0, result
+            assert {f["reason"] for f in result["failed_tasks"]} == {"missing_measurement"}
+
+
 def require_raises(error_type, code, fn):
     try:
         fn()
