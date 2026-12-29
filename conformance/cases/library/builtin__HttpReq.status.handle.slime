@@ -1,1 +1,8 @@
-pub fn main() uses { Http } { match Http.parse_response("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.status() == 201u32; let _ = r.free() }, Err(_) => { assert false } } }
+pub fn main() uses { Http } {
+    let r = match Http.parse_response("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
+    assert r.status() == 201u32
+    assert match r.free() { Ok(_) => true, Err(_) => false }
+}

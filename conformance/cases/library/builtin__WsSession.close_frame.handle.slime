@@ -1,1 +1,8 @@
-pub fn main() uses { Ws } { match Ws.session_open(0u32, 64u32) { Ok(s) => { assert s.close_frame(1000u32).is_ok(); let _ = s.close() }, Err(_) => { assert false } } }
+pub fn main() uses { Ws } {
+    let s = match Ws.session_open(0u32, 64u32) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
+    assert match s.close_frame(1000u32) { Ok(_) => true, Err(_) => false }
+    assert match s.close() { Ok(_) => true, Err(_) => false }
+}

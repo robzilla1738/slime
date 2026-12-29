@@ -1,1 +1,9 @@
-pub fn main() uses { Db } { match Db.open(":memory:", 0u64) { Ok(c) => { let _ = c.last_error_detail(); let _ = c.close() }, Err(_) => {} } }
+pub fn main() uses { Db } {
+    let c = match Db.open(":memory:", 0u64) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
+    let detail = c.last_error_detail()
+    let _ = detail.len()
+    assert match c.close() { Ok(_) => true, Err(_) => false }
+}

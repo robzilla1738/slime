@@ -73,6 +73,145 @@ class ConformanceGuards(unittest.TestCase):
         issues = verify.source_issues(row, src)
         self.assertTrue(any("argument" in i for i in issues), issues)
 
+
+    def test_negated_true_dead_branch_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    if !true { assert s.split(",").len() == 3usize }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("false" in i or "gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_constant_false_comparison_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    if 1i32 == 2i32 { assert s.split(",").len() == 3usize }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("false" in i or "gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_local_function_shadow_is_rejected(self):
+        row = row_for("library.op.721")
+        src = (
+            "fn measure_text(a: i32, b: f32, c: u32) -> i32 { 1i32 }\n"
+            "pub fn main() { assert measure_text(1i32, 2.0f32, 3u32) == 1i32 }\n"
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("shadow" in i for i in issues), issues)
+
+    def test_builtin_shadow_and_bare_call_are_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'fn split(a: str, b: str) -> i32 { 1i32 }\n'
+            'pub fn main() { assert split("a,b,c", ",") == 1i32 }\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("shadow" in i or "method call" in i or "does not invoke" in i for i in issues), issues)
+
+    def test_dynamic_if_gate_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    if s.len() > 0usize { assert s.split(",").len() == 3usize }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_dynamic_match_gate_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    match s.len() > 0usize {\n'
+            '        true => { assert s.split(",").len() == 3usize },\n'
+            '        false => ()\n'
+            '    }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_if_let_gate_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    if let Some(_x) = Some(1i32) { assert s.split(",").len() == 3usize }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_constant_match_scrutinee_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    match 1i32 {\n'
+            '        1i32 => { assert s.split(",").len() == 3usize },\n'
+            '        _ => ()\n'
+            '    }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("constant match" in i for i in issues), issues)
+
+    def test_gated_helper_call_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'fn helper() -> bool {\n'
+            '    let s = "a,b,c"\n'
+            '    s.split(",").len() == 3usize\n'
+            '}\n'
+            'pub fn main() {\n'
+            '    if 2usize > 1usize { assert helper() }\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_operation_after_early_return_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'pub fn main() {\n'
+            '    let s = "a,b,c"\n'
+            '    return\n'
+            '    assert s.split(",").len() == 3usize\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_helper_after_early_return_is_rejected(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'fn helper() -> bool { "a,b,c".split(",").len() == 3usize }\n'
+            'pub fn main() {\n'
+            '    return;\n'
+            '    assert helper()\n'
+            '}\n'
+        )
+        issues = verify.source_issues(row, src)
+        self.assertTrue(any("gated" in i or "unconditionally" in i for i in issues), issues)
+
+    def test_operation_as_return_operand_passes(self):
+        row = row_for("library.builtin.String.split.method")
+        src = (
+            'fn helper() -> usize {\n'
+            '    return "a,b,c".split(",").len()\n'
+            '}\n'
+            'pub fn main() { assert helper() == 3usize }\n'
+        )
+        self.assertEqual(verify.source_issues(row, src), [])
+
     def test_exact_contract_signature_passes_source_check(self):
         row = row_for("library.op.721")
         src = (

@@ -1,1 +1,7 @@
-pub fn main() uses { Http } { match Http.parse_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.free().is_ok() }, Err(_) => { assert false } } }
+pub fn main() uses { Http } {
+    let r = match Http.parse_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes(), 16u32, 1024u32, 1024u32) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
+    assert match r.free() { Ok(_) => true, Err(_) => false }
+}

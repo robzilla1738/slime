@@ -1,9 +1,8 @@
 pub fn main() uses { Tls } {
-    match Tls.server_ctx("cert.pem", "key.pem", 0x0304u32, "http/1.1") {
-        Ok(mut c) => {
-            assert match c.rotate("cert.pem", "key.pem") { Ok(_) => true, Err(_) => false }
-            assert match c.free() { Ok(_) => true, Err(_) => false }
-        },
-        Err(_) => { assert false },
+    let mut c = match Tls.server_ctx("cert.pem", "key.pem", 0x0304u32, "http/1.1") {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
     }
+    assert match c.rotate("cert.pem", "key.pem") { Ok(_) => true, Err(_) => false }
+    assert match c.free() { Ok(_) => true, Err(_) => false }
 }

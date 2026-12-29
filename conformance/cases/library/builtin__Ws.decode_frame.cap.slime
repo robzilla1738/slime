@@ -1,1 +1,12 @@
-pub fn main() uses { Ws } { match Ws.encode_frame(true, 1u32, "hi".as_bytes(), false, 0u32) { Ok(bytes) => { match Ws.decode_frame(bytes.as_slice(), false, 64u32) { Ok(f) => { assert f.fin(); let _ = f.free() }, Err(_) => { assert false } } }, Err(_) => { assert false } } }
+pub fn main() uses { Ws } {
+    let bytes = match Ws.encode_frame(true, 1u32, "hi".as_bytes(), false, 0u32) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
+    let f = match Ws.decode_frame(bytes.as_slice(), false, 64u32) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
+    assert f.fin()
+    assert match f.free() { Ok(_) => true, Err(_) => false }
+}

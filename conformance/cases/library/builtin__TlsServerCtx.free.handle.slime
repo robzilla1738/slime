@@ -1,6 +1,7 @@
 pub fn main() uses { Tls } {
-    match Tls.server_ctx("cert.pem", "key.pem", 0x0304u32, "http/1.1") {
-        Ok(c) => { assert match c.free() { Ok(_) => true, Err(_) => false } },
-        Err(_) => { assert false },
+    let c = match Tls.server_ctx("cert.pem", "key.pem", 0x0304u32, "http/1.1") {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
     }
+    assert match c.free() { Ok(_) => true, Err(_) => false }
 }

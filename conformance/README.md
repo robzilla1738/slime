@@ -66,16 +66,28 @@ The verifier:
 
 Validation also applies static source guards to every cell program:
 
-- no `if false` or `while false` dead branch may hide the operation;
+- no constant-false branch (`if false`, `if !true`, `if 1i32 == 2i32`,
+  `while ...`) or constant `match` scrutinee may hide the operation;
 - a library cell must have a non-empty `main` and must reachably invoke the
-  exact operation named by its contract entry (`contract_key`); for capability
-  and handle operations (`op.*`) the call must also match the contract argument
-  count;
-- calling a different method (`text_width` instead of the contract's
-  `measure_text`) or an unreachable helper does not satisfy the guard.
+  exact operation named by its contract entry (`contract_key`); capability and
+  handle operations (`op.*`) must also match the contract argument count;
+- the invocation must run unconditionally on the reachable path: an operation
+  inside an `if`/`if let`/`else`/`while`/`for`/`match` block is rejected unless
+  another occurrence runs outside conditional control flow; moving it into a
+  helper called from a conditional branch is still gated;
+- a local function with the operation's name is rejected as a shadow, and
+  method operations must be called with the method-call form, not a bare local
+  function (`text_width` cannot substitute for the contract's `measure_text`).
 
-`conformance/test_verify.py` contains failing and passing controls for these
-guards (`python3 conformance/test_verify.py`).
+`conformance/test_verify.py` contains 16 passing/failing controls for these
+guards (`python3 conformance/test_verify.py`). `conformance/test_mutations.py`
+mutates real cell programs (an `assert false` after a real FsMeta/Process.arg
+operation, dead branch, conditional gate, local shadow) and requires the
+verifier to reject each mutation:
+
+```sh
+python3 conformance/test_mutations.py --slime target/release/slime
+```
 
 `--row PATTERN` and `--kind feature|library` narrow a run for development.
 `--validate-only` checks the table without running a compiler.
@@ -107,6 +119,7 @@ did.
 | `cases/fixtures/` | Test certificate/key copied into each cell work directory |
 | `wasm_runner.mjs` | Node runner for one exported Wasm entry |
 | `test_verify.py` | Failing/passing controls for the static guards |
+| `test_mutations.py` | Real-cell mutation controls against the verifier |
 | `TABLE.md`, `SPEC_RULES.md` | Generated documentation; do not edit by hand |
 
 ## Adding or changing an entry

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -72,6 +73,7 @@ def load_table() -> dict:
     return tomllib.loads(TABLE_PATH.read_text())
 
 
+@lru_cache(maxsize=1)
 def load_contract() -> dict:
     return tomllib.loads(CONTRACT_PATH.read_text())
 
@@ -242,104 +244,380 @@ def reachable_bodies(bodies: list[tuple[str, str]]) -> str:
     return "\n".join(chunks)
 
 
+def _argument_count(text: str, open_idx: int) -> int:
+    close_idx = _matching(text, open_idx, "(", ")")
+    if close_idx < 0:
+        return -1
+    inner = text[open_idx + 1:close_idx]
+    if not inner.strip():
+        return 0
+    depth = 0
+    parts = []
+    start = 0
+    for i, ch in enumerate(inner):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(inner[start:i])
+            start = i + 1
+    parts.append(inner[start:])
+    if parts and not parts[-1].strip():
+        parts = parts[:-1]
+    return len(parts)
+
+
 def call_arities(reachable: str, method: str) -> list[int]:
     """Return top-level argument counts for every call matching method."""
     pat = re.compile(r"\b" + re.escape(method) + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\(")
-    out: list[int] = []
-    for m in pat.finditer(reachable):
-        open_idx = m.end() - 1
-        close_idx = _matching(reachable, open_idx, "(", ")")
-        if close_idx < 0:
-            continue
-        inner = reachable[open_idx + 1:close_idx]
-        if not inner.strip():
-            out.append(0)
-            continue
+    return [_argument_count(reachable, m.end() - 1) for m in pat.finditer(reachable)
+            if _argument_count(reachable, m.end() - 1) >= 0]
+
+
+# --- constant-expression folding for dead branches and constant matches -------
+
+_CONST_TOKEN = re.compile(
+    r"\s*(?:"
+    r"(?P<num>0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"(?:i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64)?"
+    r"|(?P<boolean>true|false)"
+    r"|(?P<op>&&|\|\||==|!=|<=|>=|<<|>>|[!()\+\-*/%<>&|])"
+    r")"
+)
+
+
+def _const_tokens(expr: str):
+    tokens = []
+    pos = 0
+    while pos < len(expr):
+        if expr[pos:].strip() == "":
+            break
+        m = _CONST_TOKEN.match(expr, pos)
+        if not m:
+            return None
+        if m.end() == pos:
+            return None
+        if m.group("num") is not None:
+            raw = m.group("num")
+            # suffix begins after the numeric match; token regex consumed it if present
+            full = m.group(0).strip()
+            suffix = full[len(raw):]
+            if suffix in ("f32", "f64") or "." in raw or "e" in raw.lower():
+                tokens.append(("val", float(raw.replace("_", ""))))
+            else:
+                cleaned = raw.replace("_", "")
+                if cleaned.lower().startswith("0x"):
+                    tokens.append(("val", int(cleaned, 16)))
+                elif cleaned.lower().startswith("0o"):
+                    tokens.append(("val", int(cleaned, 8)))
+                elif cleaned.lower().startswith("0b"):
+                    tokens.append(("val", int(cleaned, 2)))
+                else:
+                    tokens.append(("val", int(cleaned, 10)))
+        elif m.group("boolean") is not None:
+            tokens.append(("val", m.group("boolean") == "true"))
+        else:
+            tokens.append(("op", m.group("op")))
+        pos = m.end()
+    return tokens
+
+
+class _ConstParser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.i = 0
+
+    def peek(self):
+        return self.tokens[self.i] if self.i < len(self.tokens) else (None, None)
+
+    def take(self, kind=None, value=None):
+        t = self.peek()
+        if t[0] is None or (kind is not None and t[0] != kind) or (value is not None and t[1] != value):
+            raise ValueError()
+        self.i += 1
+        return t
+
+    def parse_or(self):
+        left = self.parse_and()
+        while self.peek() == ("op", "||"):
+            self.i += 1
+            right = self.parse_and()
+            if not isinstance(left, bool) or not isinstance(right, bool):
+                raise ValueError()
+            left = left or right
+        return left
+
+    def parse_and(self):
+        left = self.parse_eq()
+        while self.peek() == ("op", "&&"):
+            self.i += 1
+            right = self.parse_eq()
+            if not isinstance(left, bool) or not isinstance(right, bool):
+                raise ValueError()
+            left = left and right
+        return left
+
+    def parse_eq(self):
+        left = self.parse_rel()
+        while self.peek()[0] == "op" and self.peek()[1] in ("==", "!="):
+            op = self.take("op")[1]
+            right = self.parse_rel()
+            if isinstance(left, bool) or isinstance(right, bool):
+                if not (isinstance(left, bool) and isinstance(right, bool)):
+                    raise ValueError()
+            elif not (isinstance(left, (int, float)) and isinstance(right, (int, float))):
+                raise ValueError()
+            left = (left == right) if op == "==" else (left != right)
+        return left
+
+    def parse_rel(self):
+        left = self.parse_add()
+        while self.peek()[0] == "op" and self.peek()[1] in ("<", "<=", ">", ">="):
+            op = self.take("op")[1]
+            right = self.parse_add()
+            if isinstance(left, bool) or isinstance(right, bool):
+                raise ValueError()
+            if not (isinstance(left, (int, float)) and isinstance(right, (int, float))):
+                raise ValueError()
+            left = {
+                "<": left < right, "<=": left <= right,
+                ">": left > right, ">=": left >= right,
+            }[op]
+        return left
+
+    def parse_add(self):
+        left = self.parse_mul()
+        while self.peek()[0] == "op" and self.peek()[1] in ("+", "-"):
+            op = self.take("op")[1]
+            right = self.parse_mul()
+            if isinstance(left, bool) or isinstance(right, bool):
+                raise ValueError()
+            if not (isinstance(left, (int, float)) and isinstance(right, (int, float))):
+                raise ValueError()
+            left = left + right if op == "+" else left - right
+        return left
+
+    def parse_mul(self):
+        left = self.parse_unary()
+        while self.peek()[0] == "op" and self.peek()[1] in ("*", "/", "%"):
+            op = self.take("op")[1]
+            right = self.parse_unary()
+            if isinstance(left, bool) or isinstance(right, bool):
+                raise ValueError()
+            if not (isinstance(left, (int, float)) and isinstance(right, (int, float))):
+                raise ValueError()
+            if op == "*":
+                left = left * right
+            elif right == 0:
+                raise ValueError()
+            elif op == "/":
+                left = left / right if isinstance(left, float) or isinstance(right, float) else int(left / right)
+            else:
+                if not (isinstance(left, int) and isinstance(right, int)):
+                    raise ValueError()
+                left = left % right
+        return left
+
+    def parse_unary(self):
+        if self.peek() == ("op", "!"):
+            self.i += 1
+            v = self.parse_unary()
+            if not isinstance(v, bool):
+                raise ValueError()
+            return not v
+        if self.peek() == ("op", "-"):
+            self.i += 1
+            v = self.parse_unary()
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError()
+            return -v
+        if self.peek() == ("op", "+"):
+            self.i += 1
+            v = self.parse_unary()
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError()
+            return v
+        if self.peek() == ("op", "("):
+            self.i += 1
+            v = self.parse_or()
+            self.take("op", ")")
+            return v
+        kind, value = self.peek()
+        if kind == "val":
+            self.i += 1
+            return value
+        raise ValueError()
+
+
+def constant_bool(expr: str):
+    """Return True/False for a constant boolean expression, else None."""
+    tokens = _const_tokens(expr.strip())
+    if not tokens:
+        return None
+    try:
+        parser = _ConstParser(tokens)
+        value = parser.parse_or()
+        if parser.i != len(tokens):
+            return None
+        return value if isinstance(value, bool) else None
+    except ValueError:
+        return None
+
+
+def constant_scalar(expr: str):
+    tokens = _const_tokens(expr.strip())
+    if not tokens:
+        return None
+    try:
+        parser = _ConstParser(tokens)
+        value = parser.parse_or()
+        if parser.i != len(tokens):
+            return None
+        if isinstance(value, (bool, int, float)):
+            return value
+        return None
+    except ValueError:
+        return None
+
+
+def branch_headers(clean: str):
+    """Yield (keyword, start, header_text) for if/while conditions."""
+    n = len(clean)
+    for m in re.finditer(r"\b(if|while)\b", clean):
+        k = m.end()
         depth = 0
-        parts = []
-        start = 0
-        for i, ch in enumerate(inner):
-            if ch in "([{":
+        header_end = None
+        while k < n:
+            ch = clean[k]
+            if ch in "([":
                 depth += 1
-            elif ch in ")]}":
-                depth -= 1
-            elif ch == "," and depth == 0:
-                parts.append(inner[start:i])
-                start = i + 1
-        parts.append(inner[start:])
-        if parts and not parts[-1].strip():
-            parts = parts[:-1]
-        out.append(len(parts))
-    return out
+            elif ch in ")]":
+                depth = max(0, depth - 1)
+            elif ch == "{" and depth == 0:
+                header_end = k
+                break
+            elif ch == ";" and depth == 0:
+                header_end = k
+                break
+            if ch == "}" and depth == 0:
+                break
+            k += 1
+        if header_end is not None:
+            yield m.group(1), m.start(), clean[m.end():header_end].strip()
 
 
-def _contract_ops() -> dict[int, dict]:
-    return {int(op["id"]): op for op in load_contract().get("ops", [])}
+def match_headers(clean: str):
+    n = len(clean)
+    for m in re.finditer(r"\bmatch\b", clean):
+        k = m.end()
+        depth = 0
+        header_end = None
+        while k < n:
+            ch = clean[k]
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth = max(0, depth - 1)
+            elif ch == "{" and depth == 0:
+                header_end = k
+                break
+            elif ch in ";" and depth == 0:
+                break
+            if ch == "}" and depth == 0:
+                break
+            k += 1
+        if header_end is not None:
+            yield m.start(), clean[m.end():header_end].strip()
 
 
-def _contract_builtins() -> dict[str, dict]:
-    return {library_key({"kind": "builtin", **b}): b for b in expanded_builtins(load_contract())}
+def control_block_ranges(text: str):
+    """Return (kind, start, body_open, body_close) for conditional blocks."""
+    n = len(text)
+    ranges = []
+    for m in re.finditer(r"\b(if|while|for|match|else)\b", text):
+        kw = m.group(1)
+        k = m.end()
+        depth = 0
+        body = None
+        while k < n:
+            ch = text[k]
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth = max(0, depth - 1)
+            elif ch == "{" and depth == 0:
+                body = k
+                break
+            elif ch in ";}":
+                break
+            k += 1
+        if body is None:
+            continue
+        end = _matching(text, body, "{", "}")
+        if end > 0:
+            ranges.append((kw, body, end))
+    return ranges
 
 
-def source_issues(row: dict, source: str) -> list[str]:
-    """Static guards against stub cells and operations tested by another name."""
-    issues: list[str] = []
-    clean = strip_comments_and_strings(source)
-    if re.search(r"\b(?:if|while)\s*(?:\(\s*)?(?:!\s*)?(?:false|true\s*==\s*false)\b", clean):
-        issues.append("dead branch (`if false`/`while false`) is not allowed in a conformance cell")
-    bodies = function_bodies(clean)
-    main_bodies = [body for name, body in bodies if name == "main"]
-    if main_bodies and not re.search(r"[A-Za-z0-9_]", main_bodies[0]):
-        issues.append("empty main entry does not execute any operation")
-    if row.get("kind") != "library":
-        return issues
-    if not main_bodies:
-        issues.append("library cell program has no reachable `main` entry")
-        return issues
-    reachable = reachable_bodies(bodies)
-    if not reachable.strip():
-        issues.append("empty reachable code does not execute the operation")
-        return issues
+def expected_operation(row: dict):
+    """Return (method, kind, regex_or_none) for the operation a library row tests."""
     key = row.get("contract_key", "")
     if key.startswith("op."):
         try:
             op = _contract_ops()[int(key[3:])]
         except Exception:
-            return issues + [f"unknown contract op key {key}"]
-        method = op["method"]
-        if method in ("spawn", "join_all", "cancel_all"):
-            token = r"\bspawn\s*\{" if method == "spawn" else r"\btasks\s*\{"
-            if not re.search(token, reachable):
-                issues.append(f"reachable code does not invoke scope operation `{method}`")
-            return issues
-        arities = call_arities(reachable, method)
-        if not arities:
-            issues.append(f"reachable code does not invoke contract operation `{method}`")
-        else:
-            expected = len(op.get("args") or [])
-            if expected not in arities:
-                issues.append(
-                    f"contract operation `{method}` expects {expected} argument(s), found call arities {sorted(set(arities))}"
-                )
-        return issues
-    # Built-in operation: expansion receiver/method/kind key.
-    method = None
+            return None, "op", None
+        return op["method"], "op", None  # scope/paren regex built below
     if key.startswith("builtin."):
-        parts = key.split(".")
-        if len(parts) >= 3:
-            method = parts[-2]
-    if method is None:
-        return issues + [f"unknown library contract key {key}"]
-    if method in ("None", "Some", "Ok", "Err"):
-        if not re.search(r"\b" + re.escape(method) + r"\b", reachable):
-            issues.append(f"reachable code does not invoke built-in operation `{method}`")
-        return issues
-    if not call_arities(reachable, method):
-        issues.append(f"reachable code does not invoke built-in operation `{method}`")
-    return issues
+        b = _contract_builtins().get(key)
+        if not b:
+            parts = key.split(".")
+            method = parts[-2] if len(parts) >= 3 else None
+            return method, "unknown", None
+        return b["method"], b["kind"], None
+    return None, "unknown", None
+
+
+def _is_gated(pos: int, ranges: list[tuple[str, int, int]]) -> bool:
+    return any(body < pos < end for _, body, end in ranges)
+
+
+def first_top_level_exit(body: str) -> int:
+    """Position of the first `return`/`break`/`continue` at body nesting depth 0.
+
+    Code after an unconditional early exit never runs, so an operation placed
+    there must not count as executed.
+    """
+    depth = 0
+    for m in re.finditer(r"[{}]|\b(?:return|break|continue)\b", body):
+        tok = m.group(0)
+        if tok == "{":
+            depth += 1
+        elif tok == "}":
+            depth -= 1
+        elif depth == 0:
+            # The exit's own operand (`return x.op()`) still runs: dead code
+            # starts at the end of the exit statement.
+            nest = 0
+            for k in range(m.end(), len(body)):
+                ch = body[k]
+                if ch in "([{":
+                    nest += 1
+                elif ch in ")]}":
+                    nest -= 1
+                    if nest < 0:
+                        return k
+                elif ch in ";\n" and nest == 0:
+                    return k
+            return len(body)
+    return -1
+
 
 
 def library_key(entry: dict) -> str:
+    if entry.get("contract_key"):
+        return entry["contract_key"]
     if entry.get("kind") == "op":
         return f"op.{entry['id']}"
     return f"builtin.{entry['receiver']}.{entry['method']}.{entry['kind']}"
@@ -359,6 +637,157 @@ def expanded_builtins(contract: dict) -> list[dict]:
             out.append(entry)
     return out
 
+
+@lru_cache(maxsize=1)
+def _contract_ops() -> dict[int, dict]:
+    return {int(op["id"]): op for op in load_contract().get("ops", [])}
+
+
+@lru_cache(maxsize=1)
+def _contract_builtins() -> dict[str, dict]:
+    return {library_key({"kind": "builtin", **b}): b for b in expanded_builtins(load_contract())}
+
+
+def reachable_pattern_matches(bodies: list[tuple[str, str]], pattern: re.Pattern):
+    """Return (body_text, match, gated) for reachable occurrences of pattern.
+
+    Calls made inside an if/while/for/match/else block propagate gated=True to
+    callees, so moving the operation into a helper does not hide a gate.
+    """
+    by_name: dict[str, list[str]] = {}
+    for name, body in bodies:
+        by_name.setdefault(name, []).append(body)
+    if "main" not in by_name:
+        return []
+    seen: set[tuple[str, bool]] = set()
+    stack: list[tuple[str, bool]] = [("main", False)]
+    out = []
+    call_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.\s*<[^>{}()]*>\s*)?\(")
+    while stack:
+        name, incoming_gated = stack.pop()
+        if (name, incoming_gated) in seen:
+            continue
+        seen.add((name, incoming_gated))
+        for body in by_name.get(name, []):
+            ranges = control_block_ranges(body)
+            exit_at = first_top_level_exit(body)
+
+            def dead(pos: int) -> bool:
+                return exit_at >= 0 and pos > exit_at
+
+            for m in pattern.finditer(body):
+                out.append((body, m, incoming_gated or _is_gated(m.start(), ranges) or dead(m.start())))
+            for cm in call_re.finditer(body):
+                callee = cm.group(1)
+                if callee in by_name:
+                    callee_gated = incoming_gated or _is_gated(cm.start(), ranges) or dead(cm.start())
+                    if (callee, callee_gated) not in seen:
+                        stack.append((callee, callee_gated))
+    return out
+
+
+def source_issues(row: dict, source: str) -> list[str]:
+    """Static guards against stub cells, gated calls and shadowed names."""
+    issues: list[str] = []
+    clean = strip_comments_and_strings(source)
+    for kw, _pos, header in branch_headers(clean):
+        if constant_bool(header) is False:
+            issues.append(f"constant-false {kw} condition `{header}` creates a dead branch")
+    for _pos, header in match_headers(clean):
+        if constant_scalar(header) is not None:
+            issues.append(f"constant match scrutinee `{header}` creates a dead match arm")
+    bodies = function_bodies(clean)
+    main_bodies = [body for name, body in bodies if name == "main"]
+    if main_bodies and not re.search(r"[A-Za-z0-9_]", main_bodies[0]):
+        issues.append("empty main entry does not execute any operation")
+    if row.get("kind") != "library":
+        return issues
+    if not main_bodies:
+        issues.append("library cell program has no reachable `main` entry")
+        return issues
+    reachable = reachable_bodies(bodies)
+    if not reachable.strip():
+        issues.append("empty reachable code does not execute the operation")
+        return issues
+    defined_names = {name for name, _ in bodies}
+    key = row.get("contract_key", "")
+    method, kind, _ = expected_operation(row)
+    if method is None:
+        return issues + [f"unknown library contract key {key}"]
+    if method in defined_names:
+        issues.append(f"local function `{method}` shadows the contract operation")
+        return issues
+    if key.startswith("op."):
+        try:
+            op = _contract_ops()[int(key[3:])]
+        except Exception:
+            return issues + [f"unknown contract op key {key}"]
+        if method in ("spawn", "join_all", "cancel_all"):
+            token = r"\bspawn\s*\{" if method == "spawn" else r"\btasks\s*\{"
+            if not re.search(token, reachable):
+                issues.append(f"reachable code does not invoke scope operation `{method}`")
+            return issues
+        expected_arity = len(op.get("args") or [])
+        pattern = re.compile(
+            r"\.\s*(?:<[^>{}()]*>\s*\.\s*)?"
+            + re.escape(method)
+            + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\("
+        )
+        matches = reachable_pattern_matches(bodies, pattern)
+        if not matches:
+            issues.append(
+                f"reachable code does not invoke contract operation `{method}` as a method call"
+            )
+            return issues
+        arities = []
+        for body, m, _gated in matches:
+            arity = _argument_count(body, m.end() - 1)
+            if arity >= 0:
+                arities.append(arity)
+        if expected_arity not in arities:
+            issues.append(
+                f"contract operation `{method}` expects {expected_arity} argument(s), "
+                f"found call arities {sorted(set(arities))}"
+            )
+        if not any(not gated for _body, _m, gated in matches):
+            issues.append(
+                f"tested operation `{method}` is gated behind conditional control flow; "
+                "it must run unconditionally"
+            )
+        return issues
+    # Expanded built-in operation.
+    b = _contract_builtins().get(key)
+    if b is None:
+        return issues + [f"unknown library contract key {key}"]
+    if method == "None":
+        pattern = re.compile(r"\bNone\b")
+    elif method in ("Some", "Ok", "Err"):
+        pattern = re.compile(r"(?:\.\s*)?\b" + re.escape(method) + r"\s*\(")
+    elif kind == "free":
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9_.])"
+            + re.escape(method)
+            + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\("
+        )
+    else:
+        pattern = re.compile(
+            r"\.\s*(?:<[^>{}()]*>\s*\.\s*)?"
+            + re.escape(method)
+            + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\("
+        )
+    matches = reachable_pattern_matches(bodies, pattern)
+    if not matches:
+        issues.append(
+            f"reachable code does not invoke built-in operation `{method}`"
+            + ("" if kind == "free" or method in ("None", "Some", "Ok", "Err") else " as a method call")
+        )
+        return issues
+    if not any(not gated for _body, _m, gated in matches):
+        issues.append(
+            f"tested operation `{method}` is gated behind conditional control flow; "
+            "it must run unconditionally"
+        )
+    return issues
 
 def validate(check_docs: bool = True) -> list[str]:
     """Return validation errors (empty means valid)."""

@@ -1,1 +1,13 @@
-pub fn main() uses { Fs } { if let Ok(m) = Fs.stat("a") { let _ = m.mtime_ns() } }
+fn run() -> bool uses { Fs } {
+    let f = match Fs.open("meta_fixture.txt", 15u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match f.write("abc".as_bytes()) { Ok(n) => n == 3usize, Err(_) => false }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    let m = match Fs.stat("meta_fixture.txt") { Ok(v) => v, Err(_) => { return false } }
+    let t1 = m.mtime_ns()
+    let t2 = m.mtime_ns()
+    assert t1 == t2
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}
