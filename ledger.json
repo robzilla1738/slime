@@ -230,29 +230,6 @@
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
   },
-  "R15": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
-   "since": "2026-12-29T11:54:44Z",
-   "until": "2026-12-30T00:28:01Z",
-   "writes": [
-    ".github/workflows/offline-kits.yml",
-    "apps/life_of_jesus",
-    "crates/slime-cli/src/commands.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "packages/stream_parser/slime.lock",
-    "tools/dist/README.md",
-    "tools/dist/build-compiler.sh",
-    "tools/dist/check-examples.sh",
-    "tools/dist/check-kits.sh",
-    "tools/dist/macos-kit.toml",
-    "tools/dist/pack_archive.py",
-    "tools/dist/package-kit.sh",
-    "tools/dist/package_toolchain.sh",
-    "tools/dist/stage-compiler.sh",
-    "tools/dist/test_stage_compiler.py"
-   ]
-  },
   "R18": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
@@ -330,6 +307,31 @@
     "crates/slime-lower/src/collections.rs",
     "crates/slime-lsp/tests/lsp_e2e.rs",
     "tools/ci.sh"
+   ]
+  },
+  "R15": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
+   "commit": "c0081b4dd378d7093924e799e8b3c3425977cf76",
+   "evidence": "docs/v0.1.0/evidence/orders/R15/README.md",
+   "since": "2026-12-29T11:54:44Z",
+   "submitted": "2026-12-29T13:04:58Z",
+   "writes": [
+    ".github/workflows/offline-kits.yml",
+    "apps/life_of_jesus",
+    "crates/slime-cli/src/commands.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "packages/stream_parser/slime.lock",
+    "tools/dist/README.md",
+    "tools/dist/build-compiler.sh",
+    "tools/dist/check-examples.sh",
+    "tools/dist/check-kits.sh",
+    "tools/dist/macos-kit.toml",
+    "tools/dist/pack_archive.py",
+    "tools/dist/package-kit.sh",
+    "tools/dist/package_toolchain.sh",
+    "tools/dist/stage-compiler.sh",
+    "tools/dist/test_stage_compiler.py"
    ]
   }
  }
