@@ -67,6 +67,42 @@ The local repetitions invoked Cargo's built test executable directly.
 | Repeated static cancellation | 13447262a17fa641bd95d1b57c5761eebc0e91d344be6d7c0d470a0f2582104a |
 | Syntax, tasks and JIT | 4d4e5d8999963b64b4c33c688a78c52e9744c8655b2c783795bdce9bfbd602a4 |
 
+### Cost and merged rehearsal
+
+The six generated native graph programs at c5268c09 were 108,616 through
+110,360 bytes. At 7c77adec the 20 single-worker CLI cases took 40.53 s
+and the 47 lowering cases took 15.49 s. The 104 syntax, tasks and JIT
+cases after bb135d84 took 30.78 s. These are sums of harness run times,
+excluding compilation. All measurements used a shared M5 Max, macOS
+27.3.1 arm64. These timings cannot qualify the performance guard.
+
+Rehearsal tree `756b47065120b0c9df2954e15fc12aa121b5fb2f` included the
+reviewed R05, R06 and R09 changes plus R15 at 7ac1f6dd and R18 at 5df6b4ba.
+Strict workspace Clippy passed with all targets and warnings denied.
+All 41 tests below passed in the same checkout with two build jobs.
+
+```sh
+cargo clippy --locked --workspace --all-targets -- -D warnings
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-cli --test r06_http_imports --test r09_task_admission --test r09_task_graphs -p slime-lower --test r05_matrix --test r18_short_circuit -p slime-db --test r06_edition_roundtrip --test r18_highlight --no-fail-fast -- --test-threads=2
+```
+
+## Whole gate
+
+At 60788ec79d43c8e19d823d506ee22c0ab3b0fb98 the release editor suite in
+`bash tools/ci.sh` passed all 100,000 edits across 961 files. The broader
+run stayed red. The workspace failures were Input key resolution and the
+debug stack (R18), the old package entry fixture (R06), and the stale JSON
+lock (R15). The same lock blocked streaming JSON. Strict Clippy stopped at
+the eight-argument HIR importer, corrected on R06. The Linux X11 ladder
+requires xvfb-run. The final worktree comparison saw the edit to this
+report while CI was running. No test inputs changed in that diff.
+
+| Local record | SHA-256 |
+| --- | --- |
+| Full suite | 763399e13a8136f80c6d1c1bc075dcf832d2d6606447027cec1e5ada41193a68 |
+| Combined Clippy | 542e1d4a8f6aa8a2eaa4a77e6a1d7b45160f943455ad96cd0b53e5c47c149f9a |
+| Combined tests | e4f8d9444a6d56caf192e9619cc8918ce3ebae34d8211cb119373f9c7d2b2db0 |
+
 ## Original handoff
 
 
