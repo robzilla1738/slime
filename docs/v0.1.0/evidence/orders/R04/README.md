@@ -375,3 +375,36 @@ R18 retains the controlled comparison and the 5× threshold.
 | MIR and checker | 5b95ea95b8ba04a503739473588fb0b7168436423aea2406a7b0f37e210cd317 |
 | Lowering | 8a701dbc6928ba4f1efe3913b547ce5a0a6b14adb9ab55f9e452dfe50172b259 |
 | Collections parity | d73a8b472657971a4ed818db3f8088bf235830750b4f9b9908006b9dbb76d4e9 |
+
+### Merged scaling failure and sparse live sets
+
+Queue entry e9 on top of a15b9a14 measured 9.079 ms versus 1.744 ms
+(5.20×). The gate correctly refused the merge. Failure record SHA-256
+`92f149cb2171347577d41f88dc4c8184e8def38451fda2ce6cce588a1db572ec`.
+In 15 individual debug processes on dd3cdd6c, three missed (5.10,
+5.14, 5.07). Halving the snapshot group alone left two misses (5.03,
+5.12). The second cost was merging every local word for every CFG
+successor, including words with no live locals.
+
+At 0c2e5423addf766be7f2091c21d91af5c681f17f, detached groups cover at
+most 512 locals. A summary bit per 64 locals directs unions to populated
+words. This costs one additional vector per local bitset, with one u64
+per 4,096 locals rounded up. The new 8,193-local regression crosses two
+summary boundaries, clears and repopulates a set and checks every bit.
+The existing scaling test and 5× bound are unchanged.
+
+On the same ARM64 host with two Cargo jobs, build the passes test with
+`cargo test --locked -p slime-mir --test passes --no-run` and repeat
+with `--release`. Run each displayed binary 15 times with the argument
+`ownership_check_scales`. Debug and release each passed 15/15. Concurrent
+builds were active. The controlled performance campaign remains with R18.
+
+With `SLIME_ENFORCE_TIMING=0` for the regular suites (the above ownership
+guard always runs), these also passed on this revision.
+
+- `cargo test --locked -p slime-mir -p slime-check -- --test-threads=1` passed 178.
+  Log SHA-256 `c14f5b459e8d8c649917d102d3644f7a603dc7012fda8812a3938775f131313e`.
+- `cargo test --locked -p slime-lower --test r04_disjoint_collections --test r04_sort_reborrows --test r04_generated --test t06_repo_bench --test lists_maps_closures` passed 15.
+  Log SHA-256 `f06b92999d86184ca4092b71e6a6cfa9471878c729b5160f25951b776fbcc50a`.
+- `cargo clippy --locked -p slime-mir --all-targets --no-deps -- -D warnings` passed.
+  Log SHA-256 `4ee19c3ddb301e7b8d9226a4a8f35c8cc68bb29853bdf8c3808ff56dfa3a1e99`.
