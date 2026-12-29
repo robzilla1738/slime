@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 HTTP/1.1 capability bridge wrapping `slime_http_v1_*` (`libslime_net_ffi.a`).
  * Uses generational logical handle IDs (never raw pointers) and copies parsed spans

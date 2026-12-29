@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Opt-in C11 runtime SLMRUN02 recorder bridge.
  * Staged and compiled ONLY when `slime build --record` / `--record-runtime` is set

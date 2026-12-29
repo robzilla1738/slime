@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 grant-enforced TCP Net capability bridge matching `contracts/v007_ops.toml`
  * plus IPv6/hostname extensions (`tcp_listen_addr`, `tcp_connect_host`).

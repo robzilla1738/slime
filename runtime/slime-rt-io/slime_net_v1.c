@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Versioned v0.0.7 C11 grant-enforced TCP Net ABI (`slime_net_v1_*`).
  *
