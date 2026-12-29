@@ -220,6 +220,8 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut s, _)) => {
+                    // Windows accepted sockets can inherit the listener's nonblocking mode.
+                    s.set_nonblocking(false).ok();
                     s.set_read_timeout(Some(Duration::from_secs(2))).ok();
                     let mut raw = Vec::new();
                     let mut tmp = [0u8; 4096];
