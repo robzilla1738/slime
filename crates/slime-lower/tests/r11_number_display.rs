@@ -519,6 +519,26 @@ pub fn main() {
 }
 
 #[test]
+fn r11_user_functions_cannot_shadow_the_formatter() {
+    let src = r#"
+fn __slime_float_fmt_f64() -> u32 { 7u32 }
+fn __slime_float_fmt_cmp() -> u32 { 11u32 }
+@export
+pub fn main() {
+    println(__slime_float_fmt_f64())
+    println(1.5f64)
+    println(__slime_float_fmt_cmp())
+    println(2.5f32)
+}
+"#;
+    let expected = "7\n1.5\n11\n2.5\n";
+    let native = compile_checked("r11_names64", src, PointerWidth::W64);
+    assert_eq!(run_main_stdout(&native, PointerWidth::W64), expected);
+    let wasm = compile_checked("r11_names32", src, PointerWidth::W32);
+    assert_eq!(run_wasm_stdout(&wasm), expected);
+}
+
+#[test]
 fn r11_contract_output_matches_on_all_printing_backends() {
     let f64_bits = bit_list_f64();
     let f32_bits = bit_list_f32();
