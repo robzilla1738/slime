@@ -1,0 +1,31 @@
+a11y 1 1 error[E_ALLOC_IN_NO_ALLOC]: @no_alloc function `__pkg_std.a11y__A11yHandle_click` reaches `TableNew` via shortest path: __pkg_std.a11y__A11yHandle_click [allocates via TableNew]
+assets 0 0 
+audio 0 0 
+cli 0 0 
+collections 0 0 
+color 0 0 
+csv 0 0 
+http 0 1 error[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression
+io 0 0 
+iter 0 0 
+json 0 0 
+map 1 1 error[E0316]: cannot define inherent `impl` on built-in type `Map`
+math 0 0 
+option 1 1 error[E0316]: cannot define inherent `impl` on built-in type `Option`
+physics2d 0 0 
+rand 0 0 
+render 0 0 
+result 1 1 error[E0316]: cannot define inherent `impl` on built-in type `Result`
+rpc 0 0 
+serde 0 0 
+set 1 1 error[E0316]: cannot define inherent `impl` on built-in type `Set`
+sim 0 0 
+sql 0 0 
+store 0 0 
+str 1 1 error[E0316]: cannot define inherent `impl` on built-in type `str`
+ui 0 0 
+utf8 0 0 
+vec 1 1 error[E0316]: cannot define inherent `impl` on built-in type `Vec`
+verify 0 0 
+wire 0 0 
+ws 0 0 

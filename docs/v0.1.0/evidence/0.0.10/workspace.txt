@@ -1,0 +1,62 @@
+Rust workspace results on macOS ARM64, cdc18ee3
+Totals across completed groups from the original and resumed runs. Excludes the interrupted portion of ticket22_real_json, which ran again in full. Standalone Wasm tests are separate.
+TOTAL                   1336 passed  21 failed  10 ignored
+slime-app                  4 passed   0 failed   0 ignored
+slime-check              121 passed   0 failed   0 ignored
+slime-cli                351 passed  11 failed   1 ignored
+slime-cranelift           54 passed   0 failed   0 ignored
+slime-db                  57 passed   2 failed   8 ignored
+slime-debug                8 passed   0 failed   0 ignored
+slime-diagnostics         15 passed   0 failed   0 ignored
+slime-gpu                 72 passed   0 failed   0 ignored
+slime-hir                  7 passed   0 failed   0 ignored
+slime-interop             34 passed   0 failed   0 ignored
+slime-io                  16 passed   0 failed   0 ignored
+slime-llvm                57 passed   1 failed   0 ignored
+slime-lower              296 passed   2 failed   1 ignored
+slime-lsp                 12 passed   1 failed   0 ignored
+slime-math                 4 passed   0 failed   0 ignored
+slime-mir                 30 passed   1 failed   0 ignored
+slime-net                 16 passed   0 failed   0 ignored
+slime-pkg                 52 passed   0 failed   0 ignored
+slime-replay              55 passed   0 failed   0 ignored
+slime-stdlib               8 passed   3 failed   0 ignored
+slime-store                8 passed   0 failed   0 ignored
+slime-syntax              23 passed   0 failed   0 ignored
+slime-tasks               18 passed   0 failed   0 ignored
+slime-vm                  18 passed   0 failed   0 ignored
+
+Failed tests
+slime-cli src/main.rs  fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent
+slime-cli tests/builtins_table_verify.rs  every_builtin_example_runs_on_every_claimed_target
+slime-cli tests/city_diagnostics.rs  contextual_hints_are_consistent
+slime-cli tests/fix_http_run_and_empty_replies.rs  http_client_framing_redirects_and_3backend_parity
+slime-cli tests/fix_http_run_and_empty_replies.rs  https_tls_eof_large_body_downgrade_and_3backend_parity
+slime-cli tests/main_result_return.rs  ticket21_main_result_http_error_shape_and_minimal_binary
+slime-cli tests/specializations.rs  specialization_costs_follow_reuse_reachability_and_linked_bodies
+slime-cli tests/ticket21_http.rs  twenty_line_http_server_holds_1000_open_conns_with_slow_client_isolation
+slime-cli tests/ticket21_http.rs  slow_response_reader_does_not_head_of_line_block
+slime-cli tests/ticket21_http.rs  slime_forall_http_fuzz_and_1m_native_parse_never_crash_or_hang
+slime-cli tests/ticket21_http.rs  http_client_get_post_limits_grants_and_tls_verification
+slime-db tests/db_suite.rs  moved_declaration_relowers_generated_table_callback
+slime-db tests/db_suite.rs  semantic_queries_on_golden_particle_arena_and_landing_flight
+slime-llvm tests/t18_asin_acos_parity.rs  t18_asin_acos_four_backend_bit_exact_and_fast_math_and_zero_bytes
+slime-lower tests/print_parity.rs  unused_print_emits_zero_helpers_or_imports
+slime-lower tests/t06_repo_bench.rs  t06_repo_400loc_parity_and_native_lookup_benchmark
+slime-lsp tests/lsp_e2e.rs  full_lsp_session_over_stdio_framing_on_golden_examples
+slime-mir tests/passes.rs  ownership_check_scales_near_linearly_4x_size_within_5x_time
+slime-stdlib tests/stdlib_check.rs  all_std_modules_parse_format_roundtrip_and_type_check
+slime-stdlib tests/stdlib_check.rs  execute_all_bundled_tests
+slime-stdlib tests/v05_stdlib.rs  v05_std_modules_check_clean_and_pass_tests_zero_alloc
+
+Ignored tests
+slime-cli tests/fix_http_run_and_empty_replies.rs  live_https_sites_vm_jit_native_parity ... ignored, requires outbound internet
+slime-db tests/incremental_trials.rs  differential_trial ... ignored, 1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC
+slime-db tests/incremental_trials.rs  editor_cache_memory ... ignored, isolated editor cache memory observation
+slime-db tests/incremental_trials.rs  large_edit_smoke ... ignored, focused large-file index and diagnostic comparison
+slime-db tests/incremental_trials.rs  multi_pkg_differential_trial_100k ... ignored, 1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace
+slime-db tests/incremental_trials.rs  multi_pkg_warm_loop_100k ... ignored, 100,000-LOC 4-package incremental latency and RSS plateau benchmark
+slime-db tests/incremental_trials.rs  single_file_100k_targets ... ignored, single-file 100k sig/field_add/variant_add latency benchmark
+slime-db tests/incremental_trials.rs  stage_profile ... ignored, release-mode stage profile
+slime-db tests/incremental_trials.rs  warm_loop_targets ... ignored, focused warm-loop latency breakdown
+slime-lower tests/columns.rs  w2_columns_bench_emit_and_run ... ignored, benchmark runner; invoke explicitly with -- --ignored --nocapture

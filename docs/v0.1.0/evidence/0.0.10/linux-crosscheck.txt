@@ -1,0 +1,23 @@
+ok: check-only/entry.slime (0 errors, 0 warnings)
+ok: check-only/insert.slime (0 errors, 0 warnings)
+ok: check-only/loop.slime (0 errors, 0 warnings)
+error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)
+ --> sort-team.slime:7:9
+  |
+7 |         t.names.sort_by(|a, b| a.len() < b.len())
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ in function `main`
+vm
+0.00
+Inf
+20.00
+19.995
+jit
+0.00
+Inf
+20.00
+19.995
+native
+0.00
+Inf
+20.00
+19.995000000000001

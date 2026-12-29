@@ -1,5 +1,9 @@
 # Slime contributor handoff
 
+## v0.1.0 starts here
+
+All open work now belongs to v0.1.0. Read [AGENTS.md](AGENTS.md), then [the start page](docs/v0.1.0/START-HERE.md). The [roadmap](docs/v0.1.0/ROADMAP.md) starts from `cdc18ee3`, the head of `v0.0.10/integration`. There will be no separate 0.0.10 release. Its repairs, including the release blockers named below, are stage 1 of v0.1.0. `v0.0.9/integration` and `v0.0.10/integration` stay as they are.
+
 ## 0.0.10 development preview
 
 The `v0.0.10/integration` branch builds on the complete `v0.0.9/integration` snapshot at `4df2efce`. That snapshot still printed `0.0.8` in the CLI. Use the commit ID to identify it. The [runtime guide](docs/v0.0.10-runtime.md) and [measurements](bench/v010/README.md) cover the changes to task scheduling and memory.

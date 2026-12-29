@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'v0.1.0/integration', 'v0.1.0/next', 'claude/project-thread-e4uoym']
   pull_request:
   workflow_dispatch:
 
@@ -15,8 +15,9 @@ env:
     ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release: '))) && 'full' || 'smoke' }}
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Every merge into the shared v0.1.0 line keeps its own complete result.
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/v0.1.0/integration' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/v0.1.0/integration' }}
 
 jobs:
   linux:

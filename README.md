@@ -9,6 +9,8 @@ Slime is a systems programming language for small native and WebAssembly program
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · [Install a release kit](#install) · [Build from source](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
 
+**Building v0.1.0** · The [roadmap](docs/v0.1.0/ROADMAP.md) splits the next version into 177 work orders that many agents can build side by side. Read [AGENTS.md](AGENTS.md) and [start here](docs/v0.1.0/START-HERE.md). The 0.0.10 repairs are its first stage.
+
 **New in 0.0.10** · A native task waiting for a TCP read can give its worker to another client. Keep writing ordinary functions with `tasks` and `spawn`. [Try nested tasks](docs/v0.0.10-runtime.md) or [run the TCP server with 4,095 waiting readers](bench/v010/README.md).
 
 **Run Dispatch** ([`apps/dispatch/`](apps/dispatch/)) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value.

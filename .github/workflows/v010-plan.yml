@@ -1,0 +1,41 @@
+name: v0.1.0 plan
+
+# Checks the plan, the no-nerf rule and the claiming tool. It builds and publishes nothing.
+on:
+  push:
+    branches: ['v0.1.0/integration', 'v0.1.0/next', 'claude/project-thread-e4uoym']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan, no nerfs and claims
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: The plan is complete and has no loops
+        run: python3 -B docs/v0.1.0/swarm.py verify
+      - name: Nothing was dropped or reworded
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            python3 -B docs/v0.1.0/swarm.py verify --against "$BASE"
+          else
+            echo "New branch. Nothing to compare."
+          fi
+      - name: Many agents can claim at once
+        run: python3 -B docs/v0.1.0/swarm_test.py --agents 24

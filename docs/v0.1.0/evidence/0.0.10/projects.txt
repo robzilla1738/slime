@@ -1,0 +1,62 @@
+0 apps/apex_vela/cam  
+0 apps/apex_vela/car  
+0 apps/apex_vela/core  
+0 apps/apex_vela/drill  
+0 apps/apex_vela/fx  
+0 apps/apex_vela/game  
+0 apps/apex_vela/hud  
+0 apps/apex_vela/kit  
+0 apps/apex_vela/paint  
+0 apps/apex_vela/race  
+0 apps/apex_vela/shade  
+0 apps/apex_vela/sound  
+0 apps/apex_vela/stage  
+0 apps/apex_vela/view  
+0 apps/apex_vela/world  
+0 apps/dispatch/desktop/linux locked 
+0 apps/dispatch/server locked 
+0 apps/life_of_jesus/figures  
+1 apps/life_of_jesus/globe locked error[E0221]: lockfile toolchain mismatch: lock specifies `slime-0.4.0`, current toolchain is `slime-0.0.10` 
+0 apps/life_of_jesus/landscape  
+0 apps/life_of_jesus/light  
+1 apps/life_of_jesus/pedestal locked error[E0221]: lockfile toolchain mismatch: lock specifies `slime-0.4.0`, current toolchain is `slime-0.0.10` 
+0 apps/life_of_jesus/sculpt  
+1 apps/life_of_jesus/story locked error[E0221]: lockfile toolchain mismatch: lock specifies `slime-0.4.0`, current toolchain is `slime-0.0.10` 
+0 apps/notes locked 
+0 apps/order_service  
+0 apps/order_service/slime_native  
+0 apps/relay/native  
+0 apps/slime_importer locked 
+0 apps/slime_shop/catalog  
+0 apps/slime_shop/payments  
+0 apps/slime_shop locked 
+0 apps/slime_studio/core locked 
+0 examples/cartridge_demo  
+0 examples/dsp_cartridge  
+0 packages/asset_3d  
+0 packages/audio_biquad  
+0 packages/cli_args  
+0 packages/color_oklab  
+0 packages/crc_hash  
+0 packages/csv_table  
+0 packages/dispatch_score locked 
+0 packages/dsp_ring  
+0 packages/geom_3d  
+0 packages/hex_base64  
+0 packages/http_head  
+0 packages/ini_env  
+0 packages/lens_core locked 
+0 packages/order_policy locked 
+0 packages/owned_index locked 
+0 packages/priority_queue locked 
+0 packages/rate_limiter  
+0 packages/retry_backoff  
+0 packages/ring_stats  
+0 packages/sdf_2d  
+0 packages/semver_ver  
+1 packages/stream_parser locked error[E0221]: package `json` content hash mismatch (local path dependency modified since `slime.lock` was generated): lock expects `10ea54d84508871af917da83a33086fed75fb859f20a30e211e76e5b62b491eb`, got `11b7002dd0e21ea7889859c29ac4ebbe4749acb79364f19f6cebc790714765f4` 
+0 packages/text_fuzzy  
+0 packages/uri_path  
+0 packages/varint_wire  
+0 packages/wal_frame  
+0 std  

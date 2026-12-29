@@ -1,0 +1,23 @@
+vm control.slime 0.35 1 error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)
+
+vm refill.slime 0.015 1 error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)
+
+vm forever.slime 0.037 1 error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)
+
+vm controlforever.slime 0.013 1 error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)
+
+jit control.slime 0.012 0 42
+
+jit refill.slime 1.015 0 1
+
+jit forever.slime 7.006 -9 WATCHDOG 
+jit controlforever.slime 0.014 0 42
+
+native control.slime 1.245 0 42
+
+native refill.slime 1.014 0 42
+
+native forever.slime 0.866 0 42
+
+native controlforever.slime 0.717 0 42
+

@@ -1,0 +1,42 @@
+[PASS    ] 01_calculator                chk=OK vm=OK jit=OK native=OK
+[PASS    ] 02_config_reader             chk=OK vm=OK jit=OK native=OK
+[FIX_PASS] 03_dates                     chk=X vm=X jit=X native=X
+[FAIL    ] 04_environment               chk=X vm=X jit=X native=X
+[PASS    ] 05_web_request               chk=OK vm=OK jit=OK native=OK
+[PASS    ] 06_guessing_game             chk=OK vm=OK jit=OK native=OK
+[FAIL    ] 07_web_page                  chk=X vm=X jit=X native=X
+[PASS    ] 08_primes                    chk=OK vm=OK jit=OK native=OK
+[PASS    ] 09_shapes                    chk=OK vm=OK jit=OK native=OK
+[FAIL    ] 10_sqlite                    chk=X vm=X jit=X native=X
+[PASS    ] 11_stack                     chk=OK vm=OK jit=OK native=OK
+[FAIL    ] 12_threads                   chk=X vm=X jit=X native=X
+[PASS    ] 13_todo_list                 chk=OK vm=OK jit=OK native=OK
+[PASS    ] 14_tree                      chk=OK vm=OK jit=OK native=OK
+[PASS    ] 15_word_count                chk=OK vm=OK jit=OK native=OK
+[PASS    ] 16_fizzbuzz                  chk=OK vm=OK jit=OK native=OK
+[PASS    ] 17_unit_converter            chk=OK vm=OK jit=OK native=OK
+[PASS    ] 18_shopping_cart             chk=OK vm=OK jit=OK native=OK
+[PASS    ] 19_grade_stats               chk=OK vm=OK jit=OK native=OK
+[PASS    ] 20_unique_tags               chk=OK vm=OK jit=OK native=OK
+[PASS    ] 21_kv_store                  chk=OK vm=OK jit=OK native=OK
+[PASS    ] 22_log_analyzer              chk=OK vm=OK jit=OK native=OK
+[PASS    ] 23_csv_summary               chk=OK vm=OK jit=OK native=OK
+[PASS    ] 24_json_api_parse            chk=OK vm=OK jit=OK native=OK
+[PASS    ] 25_json_roundtrip            chk=OK vm=OK jit=OK native=OK
+[PASS    ] 26_iter_pipeline             chk=OK vm=OK jit=OK native=OK
+[PASS    ] 27_result_chain              chk=OK vm=OK jit=OK native=OK
+[PASS    ] 28_multi_file_ledger         chk=OK vm=OK jit=OK native=OK
+[PASS    ] 29_matrix_math               chk=OK vm=OK jit=OK native=OK
+[PASS    ] 30_seeded_shuffle            chk=OK vm=OK jit=OK native=OK
+[PASS    ] 31_rle_compress              chk=OK vm=OK jit=OK native=OK
+[PASS    ] 32_palindrome_anagram        chk=OK vm=OK jit=OK native=OK
+[FAIL    ] 33_roman_numerals            chk=X vm=X jit=X native=X
+[PASS    ] 34_cli_flag_parser           chk=OK vm=OK jit=OK native=OK
+[PASS    ] 35_binary_search_contacts    chk=OK vm=OK jit=OK native=OK
+[PASS    ] 36_interval_merge            chk=OK vm=OK jit=OK native=OK
+[FAIL    ] 37_bracket_matcher           chk=X vm=X jit=X native=X
+[FAIL    ] 38_mini_template             chk=OK vm=X jit=X native=X
+[FAIL    ] 39_http_loopback             chk=X vm=X jit=X native=X
+[FAIL    ] 40_zlib_roundtrip            chk=X vm=X jit=X native=X
+
+SUMMARY (40 programs): check=31/40 vm=30/40 jit=30/40 native=30/40 first_try_all3=30/40 one_fix_all3=31/40

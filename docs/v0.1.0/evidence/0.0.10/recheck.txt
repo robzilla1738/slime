@@ -1,0 +1,19 @@
+PASS owner move error[E0404]: cannot move `v` while `s` holds an active borrowed view of `v`
+FAIL reject entry ok: check-only/entry.slime (0 errors, 0 warnings)
+FAIL reject insert ok: check-only/insert.slime (0 errors, 0 warnings)
+FAIL reject loop ok: check-only/loop.slime (0 errors, 0 warnings)
+FAIL HTTP import error[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression
+FAIL nested sort error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)
+FAIL team sort error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)
+FAIL vm decimal display 0.00 | Inf | 20.00 | 19.995
+FAIL jit decimal display 0.00 | Inf | 20.00 | 19.995
+FAIL native decimal display 0.00 | Inf | 20.00 | 19.995000000000001
+PASS native control 42
+PASS native refill 42
+PASS native controlforever 42
+PASS native forever 42
+PASS jit control 42
+FAIL jit refill 1
+PASS jit controlforever 42
+FAIL jit forever 10-second timeout
+FAIL headless clipboard sent=4095 received=4095 status=0 exact=1 | sent=4096 received=4095 status=0 exact=0 | sent=4097 received=4095 status=0 exact=0
