@@ -172,8 +172,9 @@ fn empty_strings_can_stay_on_the_stack_but_real_growth_is_rejected() {
         ("nonempty", "String.from(\"x\")", true),
         ("reserved", "String.with_capacity(4usize)", true),
         ("dynamic", "String.with_capacity(n)", true),
-        ("growing", "{ let mut s = String.new()\n s.push_str(\"x\")\n s }", true),
-        ("empty", "String.new()", false),
+        ("growing", "{ let mut s = String.with_capacity(0usize)\n s.push_str(\"x\")\n s }", true),
+        ("default", "String.new()", true),
+        ("empty", "String.with_capacity(0usize)", false),
     ] {
         let src = format!("@no_alloc\nfn make(n: usize) -> String {{ {body} }}\npub fn main() {{ let _s = make(0usize) }}\n");
         let pkg = create_pkg(&root, label, "0.5", "", &src);
@@ -523,7 +524,7 @@ fn empty_buffer_agrees_with_codegen_and_grows_on_first_write() {
     let root = temp_dir("empty_buffer");
     let path = root.join("empty.slime");
     fs::write(&path, r#"@no_alloc
-pub fn empty() -> String { String.new() }
+pub fn empty() -> String { String.with_capacity(0usize) }
 pub fn main() -> i32 {
     let mut s = empty()
     assert s.len() == 0usize
