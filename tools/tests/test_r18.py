@@ -97,6 +97,7 @@ class Performance(unittest.TestCase):
         candidate = copy.deepcopy(reference)
         candidate["targets"]["shop"]["check_ms"] = 30.6
         self.assertEqual(perf.compare_release(candidate, reference), [])
+        self.assertTrue(perf.compare_release(candidate, frozen))
         candidate["targets"]["shop"]["check_ms"] = 30.601
         self.assertTrue(perf.compare_release(candidate, reference))
         candidate = copy.deepcopy(reference)

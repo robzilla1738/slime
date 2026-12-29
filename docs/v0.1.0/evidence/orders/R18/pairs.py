@@ -98,11 +98,15 @@ def main() -> None:
     # use a measurement from a different host or toolchain, so anchor the same
     # 2% timing limit to the audited compiler's ten trials on this runner.
     host_baseline = paired_reference(baseline, rows["audit"])
-    errors = guard.compare_release(summary, host_baseline)
+    frozen_errors = guard.compare_release(summary, baseline)
+    paired_errors = guard.compare_release(summary, host_baseline)
     print("frozen size reference", json.dumps(baseline, sort_keys=True), flush=True)
     print("paired timing reference", json.dumps(host_baseline, sort_keys=True), flush=True)
-    print("release limits", json.dumps(summary, sort_keys=True), errors, flush=True)
-    failures.extend(errors)
+    print("release limits", json.dumps(summary, sort_keys=True), flush=True)
+    print("frozen reference verdict", frozen_errors, flush=True)
+    print("paired reference verdict", paired_errors, flush=True)
+    failures.extend(f"frozen reference: {error}" for error in frozen_errors)
+    failures.extend(f"paired reference: {error}" for error in paired_errors)
     if failures:
         raise SystemExit("\n".join(failures))
 
