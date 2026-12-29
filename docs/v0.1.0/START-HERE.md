@@ -2,6 +2,7 @@
 
 **One plan, one line of work.** v0.1.0 starts from [cdc18ee3](https://github.com/robzilla1738/slime/commit/cdc18ee3c36aed33e01f7665327025b71faa9d04), the head of `v0.0.10/integration`. Everything planned as 0.0.10 is stage 1 here, and there is no separate 0.0.10 release. No release, tag, distribution or outside message is authorized by this plan.
 
+- **Current checkpoint:** [handoff and live R19 status](CURRENT-STATE.md)
 - **The plan:** [roadmap](ROADMAP.md), [all 177 orders](INDEX.md) and [scorecard](SCORECARD.md)
 - **Why it looks this way:** [product brief](VISION.md), [coverage check](COVERAGE.md) and [what changed in the merge](CHANGES.md)
 - **For the project owner:** [prompt for the swarm](PROMPT.md) and [what needs people, hardware or money](OWNER-LIST.md)

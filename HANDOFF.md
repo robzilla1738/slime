@@ -2,7 +2,7 @@
 
 ## v0.1.0 starts here
 
-All open work now belongs to v0.1.0. Read [AGENTS.md](AGENTS.md), then [the start page](docs/v0.1.0/START-HERE.md). The [roadmap](docs/v0.1.0/ROADMAP.md) starts from `cdc18ee3`, the head of `v0.0.10/integration`. There will be no separate 0.0.10 release. Its repairs, including the release blockers named below, are stage 1 of v0.1.0. `v0.0.9/integration` and `v0.0.10/integration` stay as they are.
+All open work now belongs to v0.1.0. Read [AGENTS.md](AGENTS.md), then [the current v0.1.0 checkpoint](docs/v0.1.0/CURRENT-STATE.md) and [the start page](docs/v0.1.0/START-HERE.md). The [roadmap](docs/v0.1.0/ROADMAP.md) starts from `cdc18ee3`, the head of `v0.0.10/integration`. There will be no separate 0.0.10 release. Its repairs, including the release blockers named below, are stage 1 of v0.1.0. `v0.0.9/integration` and `v0.0.10/integration` stay as they are.
 
 ## 0.0.10 development preview
 
