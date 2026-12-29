@@ -7,6 +7,12 @@
    "since": "2026-12-29T04:43:26Z",
    "until": "2026-12-29T16:43:26Z"
   },
+  "R01": {
+   "agent": "hale",
+   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+   "since": "2026-12-29T04:43:30Z",
+   "until": "2026-12-29T16:43:30Z"
+  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
