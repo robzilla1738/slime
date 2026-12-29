@@ -221,9 +221,38 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
             match listener.accept() {
                 Ok((mut s, _)) => {
                     s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&tmp[..n]);
+                                if content_len == 0 {
+                                    if let Some(hend) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let head = String::from_utf8_lossy(&raw[..hend]);
+                                        for line in head.split("\r\n") {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        if raw.len() >= hend + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                } else if let Some(hend) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    if raw.len() >= hend + 4 + content_len {
+                                        break;
+                                    }
+                                }
+                                if raw.len() >= 4096 { break; }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
                     if req.starts_with("GET /ok ") {
                         let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
                         let _ = s.write_all(resp.as_bytes());

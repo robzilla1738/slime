@@ -1099,12 +1099,18 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
     int req = (cap > (size_t)0x7fffffffU) ? 0x7fffffff : (int)cap;
     errno = 0;
     ERR_clear_error();
+#if defined(_WIN32)
+    WSASetLastError(0);
+#endif
     int n = SSL_read(conn->ssl, buf, req);
     if (n > 0) {
         *out_read = (size_t)n;
         return SLIME_TLS_OK;
     }
     int saved_errno = errno;
+#if defined(_WIN32)
+    int saved_wsa = WSAGetLastError();
+#endif
     int err = SSL_get_error(conn->ssl, n);
     if (err == SSL_ERROR_ZERO_RETURN) {
         *out_read = 0;
@@ -1122,7 +1128,12 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
     }
 #endif
     if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT
+#if defined(_WIN32)
+            || saved_errno == WSAETIMEDOUT || saved_errno == WSAEWOULDBLOCK
+            || saved_wsa == WSAETIMEDOUT || saved_wsa == WSAEWOULDBLOCK
+#endif
+        )) {
         return SLIME_TLS_ERR_TIMEOUT;
     }
     return SLIME_TLS_ERR_IO;
@@ -1138,15 +1149,26 @@ int slime_tls_conn_write(slime_tls_conn_t *conn, const uint8_t *buf, size_t len,
     }
     int req = (len > (size_t)0x7fffffffU) ? 0x7fffffff : (int)len;
     errno = 0;
+#if defined(_WIN32)
+    WSASetLastError(0);
+#endif
     int n = SSL_write(conn->ssl, buf, req);
     if (n > 0) {
         *out_written = (size_t)n;
         return SLIME_TLS_OK;
     }
     int saved_errno = errno;
+#if defined(_WIN32)
+    int saved_wsa = WSAGetLastError();
+#endif
     int err = SSL_get_error(conn->ssl, n);
     if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT
+#if defined(_WIN32)
+            || saved_errno == WSAETIMEDOUT || saved_errno == WSAEWOULDBLOCK
+            || saved_wsa == WSAETIMEDOUT || saved_wsa == WSAEWOULDBLOCK
+#endif
+        )) {
         return SLIME_TLS_ERR_TIMEOUT;
     }
     return SLIME_TLS_ERR_IO;
