@@ -1,7 +1,8 @@
 # R15 evidence: Restore reproducible kits and locked builds
 
-See the [current verification record](resume.md) for the merged tree,
-the two hosts, symbol archives and remaining limitations. No publication
+See [private replay and kit verification](replay.md) for the latest
+return and [earlier measurements](resume.md) for the two hosts,
+symbol archives and remaining limitations. No publication
 or release.
 
 ## Previous measurements
