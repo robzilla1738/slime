@@ -1,6 +1,6 @@
 # Q01 evidence: Register independent evaluation
 
-**Status:** submitted for independent review.
+**Status:** returned by reviewer harbor; findings fixed and resubmitted for independent review.
 
 **Work branch:** `v0.1.0/work/Q01-register-independent-evaluation` (base `v0.1.0/next`).
 
@@ -10,6 +10,9 @@
 - `6c4a392a450db8b08806287b0d9e554647527f0e` — register, scorer, custody and exam binding implementation.
 - `c476f3f572e1f0ff808947c718c16e39084892fe` — test fixture reuse for the same proof.
 - `20048b72e635d012ada2a4bbd523648f72060099` — pin the frozen 0.0.9 comparison build in the register.
+- `a2f0bd151eebbdee427538df6a33b05c18a17678` — first submission evidence (returned by reviewer harbor).
+- `310a3f8ea5ea7c562d525cddddd3ea85384a7c12` — failing tests for the three review findings (red control).
+- `a76e6eeed21284bd02192ca3e6c342e972b60664` — enforce exam schema, measurement limits and workload timeouts.
 - The evidence file is in this submitted commit; `git rev-parse HEAD` names it.
 
 ## Machine and tools
@@ -47,8 +50,11 @@
 - Statistical analysis: 30 paired blocks, 10,000 seeded bootstrap resamples,
   95% intervals, geometric means with equal family weights, Holm-Bonferroni,
   W5/W10/endurance sample requirements and the 20% material-win margin.
-- Timeout and missing-data policy: retain every attempt, count failures and
-  timeouts, no exclusion or imputation, fail closed.
+- Timeout and missing-data policy: every workload has an explicit positive
+  `timeout_ms` value in the register (W1 900000; W2/W3/W4/W5/W10 120000; W6
+  300000), every attempt is retained, and failures/timeouts are counted with
+  no exclusion or imputation. Register verification rejects a workload with a
+  missing timeout (`MISSING_TIMEOUT`).
 - Reviewer independence: `assigned_reviewer` differs from
   `implementation_authors`; claims are rejected with `SELF_REVIEW` otherwise.
 - Holdout custody: sealed v0.3 reviewer draw commitment, pending R02 holdout
@@ -69,14 +75,20 @@ python3 -B bench/evaluation/test_custody.py
 
 # After implementation:
 python3 -B bench/evaluation/test_scorer.py
-# 10 scorer tests passed (exit 0; ~2.2 s user time on the shared host)
+# 11 scorer tests passed (exit 0; ~2.1 s user time on the shared host)
 
 python3 -B bench/evaluation/test_custody.py
-# 2 custody tests passed (exit 0; ~0.08 s user time)
+# 4 custody tests passed (exit 0; ~0.11 s user time)
+
+# Review round red control at 310a3f8e:
+#   test_workload_timeouts_are_frozen -> AssertionError: W4_order_policy
+#   test_exam_schema_is_enforced -> expected CustodyError INVALID_EXAM_MANIFEST
+#   test_exam_missing_and_over_limit_measurements_fail_closed -> got accepted=true 200/200
+# After a76e6eee all 15 tests pass, including the three new proof controls.
 
 python3 -B bench/evaluation/scorer.py verify-register
 # verdict pass; register_sha256
-# d1f85be6e8377043dbe3832fc05cc3f8ed6d700ac4785afd6150c86677615059
+# bb26ac72050b47a93e83f7631fb29cee49947efd13ffd13e8ebd5771c517db3b
 
 python3 -B bench/evaluation/scorer.py recompute-history
 # verdict pass; recomputes all four groups from raw bench/v010 samples:
@@ -99,9 +111,16 @@ python3 -B docs/v0.1.0/swarm.py verify
   `valid=true`, `claim_upheld=true`, geometric mean ratio `0.759868`,
   95% interval `[0.758869, 0.76087]`, material win 24.0132%.
 - `test_exam_rules_fixed_before_scoring_and_planted_wrong_answer`: a perfect
-  200/200 answer is accepted; a binding created after the frozen rules passes
-  verification; a hidden test in a private directory outside the workspace is
-  readable only by the evaluator.
+  200/200 answer with in-limit measurements is accepted; a binding created
+  after the frozen rules passes verification; a hidden test in a private
+  directory outside the workspace is readable only by the evaluator.
+- `test_exam_missing_and_over_limit_measurements_fail_closed`: valid in-limit
+  per-task measurements pass; missing measurements fail closed with score 0
+  and `missing_measurement`; all-over-limit measurements fail with score 0 and
+  `limit_exceeded`; one task over its time limit scores 199/200 with that task
+  rejected.
+- `test_workload_timeouts_are_frozen`: every registered workload has a positive
+  `timeout_ms`, and removing one raises `MISSING_TIMEOUT`.
 - `test_holdout_is_outside_implementation_workspace`: a clean workspace passes
   the leak scan; hidden material outside the workspace is read successfully by
   the evaluator.
@@ -130,15 +149,23 @@ python3 -B docs/v0.1.0/swarm.py verify
   rebinding a different manifest over an existing binding: `EXAM_ALREADY_BOUND`;
   one planted wrong answer (`task-042`) in a 200-task attempt:
   `accepted=false`, score `199/200`, reason `wrong_answer`.
+- Reviewer harbor findings, now failing controls: a manifest with schema
+  `"not-slime-exam"` is rejected with `INVALID_EXAM_MANIFEST` and writes no
+  binding; an attempt with outputs but no measurements yields `accepted=false`,
+  score `0/200`, reason `missing_measurement`; an attempt with every task over
+  time/memory/size limits yields `accepted=false`, score `0/200`, reason
+  `limit_exceeded`; one task at `time_ms=1001` over a `1000` limit yields
+  `accepted=false`, score `199/200`, reason `limit_exceeded`; a register
+  workload missing `timeout_ms` raises `MISSING_TIMEOUT`.
 
 ## Cost
 
-- New repository bytes: about 114 KiB under `bench/evaluation/` (register
-  28.7 KiB, scorer 41.3 KiB, custody 15.1 KiB, README 6.5 KiB, history claim
-  2.3 KiB, tests about 20 KiB).
-- Runtime: scorer proof tests ~2.2 s user / ~8.8 s wall on the shared host
-  (wall includes contention), custody tests ~0.16 s wall. No Rust build, no
-  external network, no paid trials.
+- New repository bytes: about 121 KiB under `bench/evaluation/` (register
+  29.6 KiB, scorer 41.5 KiB, custody 17.4 KiB, README 7.3 KiB, history claim
+  2.3 KiB, tests about 25.5 KiB).
+- Runtime: scorer proof tests ~2.1 s user / ~13.6 s wall on the shared host
+  (wall includes contention), custody tests ~0.11 s user / ~0.95 s wall. No
+  Rust build, no external network, no paid trials.
 
 ## What is still not true / open
 
