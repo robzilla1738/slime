@@ -292,38 +292,22 @@ def verify_exam_binding(binding_path, register, repo_root, manifest_path, hidden
 
 
 def _measurement_record(attempt, task_id):
-    """Find a per-task measurement record; no whole-attempt fallback is allowed."""
-    for container_key in ("measurements", "task_measurements", "metrics"):
-        container = attempt.get(container_key)
-        if isinstance(container, dict) and isinstance(container.get(task_id), dict):
-            return container[task_id]
-        if isinstance(container, list):
-            for entry in container:
-                if (isinstance(entry, dict)
-                        and entry.get("task_id", entry.get("id")) == task_id):
-                    return entry
-    for container_key in ("tasks", "results"):
-        container = attempt.get(container_key)
-        if isinstance(container, dict) and isinstance(container.get(task_id), dict):
-            return container[task_id]
-        if isinstance(container, list):
-            for entry in container:
-                if (isinstance(entry, dict)
-                        and entry.get("task_id", entry.get("id")) == task_id):
-                    return entry
-    outputs = attempt.get("outputs")
-    if isinstance(outputs, dict) and isinstance(outputs.get(task_id), dict):
-        return outputs[task_id]
+    """Find a per-task measurement record under the documented measurements key only."""
+    container = attempt.get("measurements")
+    if isinstance(container, dict):
+        record = container.get(task_id)
+        return record if isinstance(record, dict) else None
+    if isinstance(container, list):
+        for entry in container:
+            if isinstance(entry, dict) and entry.get("task_id") == task_id:
+                return entry
     return None
 
 
 def _measurement_values(record):
+    """Require explicit top-level measurement values; never read nested limits."""
     if not isinstance(record, dict):
         return None
-    if not all(key in record for key in ("time_ms", "memory_bytes", "max_size_bytes")):
-        nested = record.get("limits")
-        if isinstance(nested, dict):
-            record = nested
     values = {}
     for key in ("time_ms", "memory_bytes", "max_size_bytes"):
         value = record.get(key)

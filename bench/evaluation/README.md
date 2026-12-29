@@ -94,13 +94,16 @@ the binding. The register's exam slot then holds the exam hash. No answer may
 be scored before that step.
 
 An answer attempt supplies `outputs` (task ID to stdout text) and per-task
-measurements under `measurements` (task ID to a record with `time_ms`,
-`memory_bytes` and `max_size_bytes`; a list of records with `task_id` is also
-accepted). A task passes only when its output matches the hidden expected text
-and all three measurements are present, non-negative finite numbers within the
-frozen per-task limits. Missing measurements fail closed with
-`missing_measurement`; values above a frozen limit fail with `limit_exceeded`.
-An attempt without measurements can never be accepted.
+measurements under the single documented `measurements` container: either a
+mapping from task ID to a record, or a list of records each with `task_id`.
+Each record must have explicit top-level `time_ms`, `memory_bytes` and
+`max_size_bytes` values; nested `limits` or other container names (`metrics`,
+`tasks`, `results`, `task_measurements`) are not measurements. A task passes
+only when its output matches the hidden expected text and all three
+measurements are present, non-negative finite numbers within the frozen
+per-task limits. Missing measurements fail closed with `missing_measurement`;
+values above a frozen limit fail with `limit_exceeded`. An attempt without
+top-level measurements can never be accepted.
 
 ## Commands
 
