@@ -130,6 +130,18 @@ fn stored_text_conflicts_are_reported_at_the_mutation_or_move() {
             "E0404",
             9,
         ),
+        (
+            "chained_mut_view_field_assignment",
+            "view struct Holder { text: str }\nfn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Holder> = Vec.new()\n    outer.push(Holder { text: \"static\" })\n    outer.get_mut(0usize).unwrap().text = s.as_str()\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0].text)\n}\n",
+            "E0404",
+            7,
+        ),
+        (
+            "chained_mut_view_index_assignment",
+            "fn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Vec<str>> = Vec.new()\n    let inner: Vec<str> = [\"static\"]\n    outer.push(inner)\n    outer.get_mut(0usize).unwrap()[0usize] = s.as_str()\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0][0])\n}\n",
+            "E0404",
+            7,
+        ),
     ];
     for (label, source, expected_code, expected_line) in cases {
         let path = temp_file(label, source);

@@ -1610,6 +1610,94 @@ fn good(flag: bool) {
     s.clear()
 }"#,
         ),
+        (
+            "chained_holder_get_mut_unwrap_field_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    outer.get_mut(0usize).unwrap().text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "chained_vec_get_mut_unwrap_index_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    outer.get_mut(0usize).unwrap()[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "chained_holder_first_mut_field_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    outer.first_mut().unwrap().text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "chained_holder_last_mut_field_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    outer.last_mut().unwrap().text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "chained_vec_first_mut_index_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    outer.first_mut().unwrap()[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "chained_vec_last_mut_index_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    outer.last_mut().unwrap()[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "chained_map_get_mut_index_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Vec<str>> = Map.new()
+    let inner: Vec<str> = ["static"]
+    outer.insert(1, inner)
+    outer.get_mut(1).unwrap()[0usize] = s.as_str()
+    println(outer[1][0].len())
+    s.clear()
+}"#,
+        ),
     ];
     for (label, body) in cases {
         let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
@@ -1807,6 +1895,106 @@ fn bad(flag: bool) {
     row.push(s.as_str())
     s.clear()
     println(outer[0][0])
+    println(outer[1][0])
+}"#,
+        ),
+    ];
+    for (label, body) in cases {
+        let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
+        assert_rejected(label, &src);
+    }
+}
+
+#[test]
+fn chained_method_base_mutation_targets_reject_owner_mutations() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "chained_holder_get_mut_unwrap_field",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    outer.get_mut(0usize).unwrap().text = s.as_str()
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "chained_vec_get_mut_unwrap_index",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    outer.get_mut(0usize).unwrap()[0usize] = s.as_str()
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "chained_holder_first_mut_field",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    outer.first_mut().unwrap().text = s.as_str()
+    s.clear()
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "chained_holder_last_mut_field",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    outer.last_mut().unwrap().text = s.as_str()
+    s.clear()
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "chained_vec_first_mut_index",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    outer.first_mut().unwrap()[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "chained_vec_last_mut_index",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    outer.last_mut().unwrap()[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "chained_map_get_mut_index",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Vec<str>> = Map.new()
+    let inner: Vec<str> = ["static"]
+    outer.insert(1, inner)
+    outer.get_mut(1).unwrap()[0usize] = s.as_str()
+    s.clear()
     println(outer[1][0])
 }"#,
         ),
