@@ -246,6 +246,9 @@ fn repo_files_random_edits_match_clean_check() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(files.len());
+    if let Ok(filter) = std::env::var("R13_ATTACK_FILTER") {
+        files.retain(|path| path.to_string_lossy().contains(&filter));
+    }
     files.truncate(file_limit);
     assert!(!files.is_empty());
     let base = total_edits / files.len();

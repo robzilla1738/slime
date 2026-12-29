@@ -760,15 +760,34 @@ impl HirModule {
     /// byte spans overlap the user's own source offsets. Navigation and editor queries must skip
     /// those definitions and entries instead of treating them as user declarations.
     pub fn is_std_def(&self, id: DefId) -> bool {
-        if self.fns.get(&id).is_some_and(|f| f.from_std) {
-            return true;
+        if let Some(function) = self.fns.get(&id) {
+            return function.from_std;
         }
         let Some(info) = self.def(id) else {
             return false;
         };
-        embedded_std_decl_keys()
-            .get(&(info.span.start, info.span.end))
-            .is_some_and(|names| names.iter().any(|name| name == &info.name))
+        let Some(entries) = embedded_std_decl_keys().get(&(info.span.start, info.span.end)) else {
+            return false;
+        };
+        entries.iter().any(|(name, module)| {
+            name == &info.name && self.std_module_loaded(module)
+        })
+    }
+
+    /// Whether an embedded standard-library module was actually loaded into this HIR.
+    fn std_module_loaded(&self, module: &str) -> bool {
+        let prefix = format!("std__{module}__");
+        let keys = embedded_std_decl_keys();
+        self.fns.values().filter(|f| f.from_std).any(|f| {
+            f.name.starts_with(&prefix)
+                || keys
+                    .get(&(f.span.start, f.span.end))
+                    .is_some_and(|entries| {
+                        entries.iter().any(|(name, owner)| {
+                            name == &f.name && *owner == module
+                        })
+                    })
+        })
     }
 
     /// Whether an unqualified identifier resolves to a constant at this literal.
@@ -791,14 +810,15 @@ impl HirModule {
     }
 }
 
-/// Exact source keys of declarations in all embedded standard-library modules.
-fn embedded_std_decl_keys() -> &'static HashMap<(u32, u32), Vec<String>> {
-    static KEYS: OnceLock<HashMap<(u32, u32), Vec<String>>> = OnceLock::new();
+/// Exact source keys of declarations in all embedded standard-library modules,
+/// paired with the module that owns each declaration name.
+fn embedded_std_decl_keys() -> &'static HashMap<(u32, u32), Vec<(String, &'static str)>> {
+    static KEYS: OnceLock<HashMap<(u32, u32), Vec<(String, &'static str)>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let mut keys = HashMap::new();
         for module in slime_stdlib::ALL_MODULES {
             let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), module.source);
-            collect_std_decl_keys(&parsed.module.items, &mut keys);
+            collect_std_decl_keys(&parsed.module.items, module.name, &mut keys);
         }
         keys
     })
@@ -806,43 +826,49 @@ fn embedded_std_decl_keys() -> &'static HashMap<(u32, u32), Vec<String>> {
 
 fn collect_std_decl_keys(
     items: &[slime_syntax::ast::Item],
-    keys: &mut HashMap<(u32, u32), Vec<String>>,
+    module: &'static str,
+    keys: &mut HashMap<(u32, u32), Vec<(String, &'static str)>>,
 ) {
     use slime_syntax::ast::ItemKind;
-    fn insert(keys: &mut HashMap<(u32, u32), Vec<String>>, span: Span, name: &str) {
+    fn insert(
+        keys: &mut HashMap<(u32, u32), Vec<(String, &'static str)>>,
+        span: Span,
+        name: &str,
+        module: &'static str,
+    ) {
         let names = keys.entry((span.start, span.end)).or_default();
-        if !names.iter().any(|existing| existing == name) {
-            names.push(name.to_owned());
+        if !names.iter().any(|(existing, owner)| existing == name && *owner == module) {
+            names.push((name.to_owned(), module));
         }
     }
     for item in items {
         match &item.kind {
-            ItemKind::Fn(f) => insert(keys, item.span, &f.name.name),
-            ItemKind::Struct(s) => insert(keys, item.span, &s.name.name),
+            ItemKind::Fn(f) => insert(keys, item.span, &f.name.name, module),
+            ItemKind::Struct(s) => insert(keys, item.span, &s.name.name, module),
             ItemKind::Enum(e) => {
-                insert(keys, item.span, &e.name.name);
+                insert(keys, item.span, &e.name.name, module);
                 for v in &e.variants {
-                    insert(keys, v.span, &v.name.name);
+                    insert(keys, v.span, &v.name.name, module);
                 }
             }
             ItemKind::Trait(t) => {
-                insert(keys, item.span, &t.name.name);
-                collect_std_decl_keys(&t.items, keys);
+                insert(keys, item.span, &t.name.name, module);
+                collect_std_decl_keys(&t.items, module, keys);
             }
-            ItemKind::Impl(imp) => collect_std_decl_keys(&imp.items, keys),
+            ItemKind::Impl(imp) => collect_std_decl_keys(&imp.items, module, keys),
             ItemKind::Capability(c) => {
-                insert(keys, item.span, &c.name.name);
-                collect_std_decl_keys(&c.items, keys);
+                insert(keys, item.span, &c.name.name, module);
+                collect_std_decl_keys(&c.items, module, keys);
             }
-            ItemKind::TypeAlias(t) => insert(keys, item.span, &t.name.name),
-            ItemKind::Const(c) => insert(keys, item.span, &c.name.name),
+            ItemKind::TypeAlias(t) => insert(keys, item.span, &t.name.name, module),
+            ItemKind::Const(c) => insert(keys, item.span, &c.name.name, module),
             ItemKind::Mod(m) => {
-                insert(keys, item.span, &m.name.name);
+                insert(keys, item.span, &m.name.name, module);
                 if let Some(body) = &m.body {
-                    collect_std_decl_keys(body, keys);
+                    collect_std_decl_keys(body, module, keys);
                 }
             }
-            ItemKind::Extern(ext) => collect_std_decl_keys(&ext.items, keys),
+            ItemKind::Extern(ext) => collect_std_decl_keys(&ext.items, module, keys),
             ItemKind::Use(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
         }
     }

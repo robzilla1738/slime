@@ -290,6 +290,36 @@ fn shade(c: Rgba) -> Rgba { Rgba { r: c.r, g: c.g, b: c.b, a: c.a } }\n";
 }
 
 #[test]
+fn std_source_file_indexes_as_user_code_when_edited() {
+    let base = include_str!("../../../std/utf8.slime");
+    let mut warm = SlimeDb::new();
+    let id = warm.set_file("std/utf8.slime", base).file;
+    assert!(warm.document_symbols(id).iter().any(|s| s.name == "Utf8Policy"));
+    assert!(!warm.file_index(id).unwrap().occurrences.is_empty());
+    let moved = format!("// 🍃 moved\n{base}");
+    let swapped = {
+        let mut lines: Vec<&str> = base.lines().collect();
+        let last = lines.len() - 1;
+        lines.swap(0, last);
+        lines.join("\n")
+    };
+    for (step, source) in [moved, swapped].iter().enumerate() {
+        let report = warm.set_file("std/utf8.slime", source);
+        let mut clean = SlimeDb::new();
+        let cold = clean.set_file("std/utf8.slime", source);
+        assert_eq!(warm.diagnostics_json(id), clean.diagnostics_json(cold.file), "step {step}");
+        compare_index(&warm, &clean, id, source);
+        assert_eq!(
+            warm.verified_mir(id).map(|m| &m.functions),
+            clean.verified_mir(cold.file).map(|m| &m.functions),
+            "step {step} MIR"
+        );
+        assert!(warm.document_symbols(id).iter().any(|s| s.name == "Utf8Policy"));
+        let _ = report;
+    }
+}
+
+#[test]
 fn moved_generated_callback_queries_match_fresh_and_keep_table_completion() {
     let prefix = "@copy pub struct Row { pub n: u32 }\n";
     let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\n\
