@@ -14,6 +14,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
    "reviewer": "kelp"
   },
+  "E09": {
+   "at": "2026-12-29T06:11:53Z",
+   "author": "ivy",
+   "commit": "26d2ecfe0a42282de8dd4075f0560712d11e80f8",
+   "evidence": "docs/v0.1.0/evidence/orders/E09/README.md",
+   "reviewer": "quartz"
+  },
   "F01": {
    "at": "2026-12-29T05:41:11Z",
    "author": "vale",
@@ -293,14 +300,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
    "since": "2026-12-29T05:14:11Z",
    "submitted": "2026-12-29T06:07:46Z"
-  },
-  "E09": {
-   "agent": "ivy",
-   "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
-   "commit": "a52d7e39f8c2aa071392f9a6663527d9611326f9",
-   "evidence": "docs/v0.1.0/evidence/orders/E09/README.md",
-   "since": "2026-12-29T05:24:23Z",
-   "submitted": "2026-12-29T05:57:36Z"
   },
   "H01": {
    "agent": "kestrel",
