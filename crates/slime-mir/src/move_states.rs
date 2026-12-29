@@ -524,6 +524,21 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_moves_share_partial_paths_until_a_write() {
+        let mut original = MoveStates::entry(2, 2);
+        original.add_partial_move(0, vec![StaticProj::Field(0)]);
+        let mut branch = original.clone();
+        branch.set_moved(1);
+        assert!(std::ptr::eq(
+            original.0[0][0].extra.as_deref().unwrap(),
+            branch.0[0][0].extra.as_deref().unwrap(),
+        ));
+        branch.restore_partial_move(0, &[StaticProj::Field(0)]);
+        assert_eq!(branch.get(0).to_owned(), MoveState::Init);
+        assert_eq!(original.get(0).to_owned(), states()[5]);
+    }
+
+    #[test]
     fn partial_move_paths_are_private_to_each_successor() {
         let mut left = MoveStates::entry(GROUP_LOCALS + 1, 0);
         set_state(&mut left, GROUP_LOCALS, &states()[5]);
