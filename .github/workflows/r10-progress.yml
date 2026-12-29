@@ -1,0 +1,53 @@
+name: HTTP task progress
+
+on:
+  pull_request:
+    branches: ['v0.1.0/integration']
+    paths:
+      - .github/workflows/r10-progress.yml
+      - docs/v0.1.0/evidence/orders/R10/**
+      - apps/order_service/slime_native/src/main.slime
+      - std/http.slime
+      - runtime/slime-rt-tasks/**
+      - runtime/slime-rt-io/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build compiler and servers with pinned tools
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          docker build -t slime-r10 bench/v007/linux_x86_64
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -e CARGO_HOME=/tmp/cargo -e HOME=/tmp slime-r10 bash -ec '
+              rustc --version
+              clang --version
+              cargo build --locked --release -p slime-cli
+              target/release/slime build docs/v0.1.0/evidence/orders/R10/server.slime --target native --release -o target/r10
+              target/release/slime build apps/order_service/slime_native/src/main.slime --target native --release -o target/r10
+              sha256sum target/release/slime target/r10/{main,server}
+            '
+      - name: Verify handler order, admission and every byte boundary
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -e HOME=/tmp slime-r10 python3 -B docs/v0.1.0/evidence/orders/R10/progress.py \
+              target/r10/server target/r10/main target/r10/receipts
+      - name: Compare pinned latency and sustained useful throughput
+        if: '!cancelled()'
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -e HOME=/tmp slime-r10 bash -ec '
+              lscpu
+              python3 -B docs/v0.1.0/evidence/orders/R10/load.py target/r10/server
+            '

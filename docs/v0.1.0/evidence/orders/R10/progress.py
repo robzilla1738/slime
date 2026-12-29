@@ -25,11 +25,14 @@ def connect(port):
 
 
 @contextmanager
-def process(binary, args, workers, database=None):
+def process(binary, args, workers, database=None, cpus=()):
     env = dict(os.environ, SLIME_GRANT_NET="loopback", SLIME_TASK_WORKERS=str(workers))
     if database:
         env["SLIME_GRANT_DB"] = str(database)
-    with subprocess.Popen([binary, *args], stdout=subprocess.PIPE, env=env) as child:
+    cmd = [binary, *args]
+    if cpus:
+        cmd = ["taskset", "-c", ",".join(map(str, cpus)), *cmd]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env) as child:
         try:
             yield child
         finally:
@@ -44,11 +47,11 @@ def process(binary, args, workers, database=None):
 
 
 @contextmanager
-def server(binary, workers):
+def server(binary, workers, cpus=()):
     with socket.socket() as probe:
         probe.bind((LOCAL, 0))
         port = probe.getsockname()[1]
-    with process(binary, [f"{LOCAL}:{port}"], workers) as child:
+    with process(binary, [f"{LOCAL}:{port}"], workers, cpus=cpus) as child:
         until = monotonic() + 5
         while child.poll() is None and monotonic() < until:
             try:
@@ -58,6 +61,10 @@ def server(binary, workers):
                 sleep(0.01)
         else:
             raise RuntimeError("HTTP server did not listen")
+        if cpus:
+            tasks = Path(f"/proc/{child.pid}/task")
+            for task in tasks.iterdir():
+                require(os.sched_getaffinity(int(task.name)) <= set(cpus), "unexpected CPU affinity")
         yield port
 
 
@@ -118,6 +125,40 @@ def slow_handlers(port):
         require(3 <= monotonic() - start + 0.005, "slow handlers returned early")
 
 
+def admission(port):
+    # Hold a full admission window open. A socket past the limit must get
+    # explicit backpressure and the window must recover after disconnects.
+    with ExitStack() as stack:
+        for i in range(1100):
+            s = stack.enter_context(connect(port))
+            s.sendall(b"GET /pending HTTP/1.1\r\n")
+            if i == 999:
+                with closing(HTTPConnection(LOCAL, port, timeout=2)) as client:
+                    times = [fast(client, f"/bulk-{j}") for j in range(100)]
+                    print(f"1000 slow clients: fast p99={p99(times):.3f} ms", flush=True)
+                    require(p99(times) < 100, "slow clients held up new requests")
+        with connect(port) as excess:
+            reply(excess, 503)
+    until = monotonic() + 2
+    while True:
+        with connect(port) as recovered:
+            recovered.sendall(request("/recovered"))
+            with HTTPResponse(recovered) as response:
+                response.begin()
+                if response.status == 200:
+                    require(response.read() == b"/recovered", "slot reuse corrupted response")
+                    break
+                require(response.status == 503 and monotonic() < until, "admissions not restored")
+        sleep(0.01)
+    with connect(port) as pipeline:
+        pipeline.sendall(request("/first", keep=True) + request("/second"))
+        data = pipeline.makefile("rb")
+        with data:
+            wire = data.read()
+        require(wire.count(b"HTTP/1.1 200 ") == 2 and b"/firstHTTP/1.1" in wire
+                and wire.endswith(b"/second"), "pipelined replies out of order")
+
+
 def verify_import(port, rid, total):
     payload = json.dumps({"req_id": rid, "csv": f"{rid},7"}).encode()
     with connect(port) as s:
@@ -129,6 +170,25 @@ def verify_import(port, rid, total):
 def upload_boundaries(port):
     with connect(port) as idle:
         require(idle.recv(1) == b"", "idle connection received unsolicited reply")
+    with connect(port) as peer:
+        peer.settimeout(1)
+        health = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+        body = request("/import", b'{"req_id":"2","csv":"2,7"}')
+        peer.sendall(health + body[:-1])
+        with peer.makefile("rb") as wire:
+            response = wire.read()
+        require(response.startswith(b"HTTP/1.1 200 ") and response.count(b"HTTP/1.1 504 ") == 1
+                and b"deadline" in response, "buffered upload must expire after health reply")
+    with connect(port) as peer:
+        # New body bytes must not extend the first-byte deadline.
+        start = monotonic()
+        peer.sendall(body[:-20])
+        for byte in body[-20:-1]:
+            if select.select([peer], [], [], 0.02)[0]:
+                break
+            peer.sendall(bytes([byte]))
+        require(reply(peer, 504) and peer.recv(1) == b"", "trickle timeout")
+        require((monotonic() - start) * 1000 < 2 * DEADLINE_MS, "upload deadline restarted")
     latencies = []
     for keep in (False, True):
         packet = request("/import", b'{"req_id":"2","csv":"2,7"}', keep)
@@ -183,6 +243,7 @@ def main():
                 fast(client, "/control")
             print("fast control passed", flush=True)
             slow_handlers(port)
+            admission(port)
     except Exception as error:
         failures.append(f"serve: {error!r}")
     try:
