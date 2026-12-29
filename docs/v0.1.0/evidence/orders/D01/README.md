@@ -276,3 +276,46 @@ pub fn main() {
     print(name, result.returncode, result.stdout.splitlines()[0])
 PY
 ```
+
+## Stepped, clipped and reversed drains
+
+At `9c6f9cfd` the new range controls reproduced four failures on the
+existing VM. Both stepped cases selected the wrong rows. A reversed
+range overflowed during subtraction, and clipping a reversed range
+yielded the wrong selection. Both contiguous controls passed. Diagnostic
+SHA-256 was
+`4a6d44d44da3b1ef4baf6d24219c3e52eda9302abd88f9136a128d4b5d902fe2`.
+
+At `5a00e51a` drain determines direction from at most two positions and
+walks the selection in increasing order up to the first invalid position.
+This bounds traversal by the vector length even for a reversed range
+starting near the maximum unsigned 32-bit integer. Unit-stride ranges
+still require only the returned buffer. For a strided selection of k rows,
+one ring of k target positions tracks the selected owners as retained rows
+move left. Each final swap places one owner in its destination. Time
+is O(n), with O(k) extra indices for the strided case.
+
+All seven controls passed. The VM checked 1,440 range combinations
+against selection before mutation and an additional long clipped range.
+On VM, JIT, native and Wasm the small contiguous case released five
+owners. The six-string reversed cases released eight owners and the
+stepped cases nine, including the index buffer. The same four-engine
+run included byte-width ordering and wrapped probe clusters with
+mutable iteration and loop exits. All four bundled library tests passed.
+The regenerated parser lock and immutable edit control passed.
+
+```sh
+cargo test --locked --offline -p slime-stdlib --test stdlib_check
+cargo test --locked --offline -p slime-lower --test d01_collections -- drain_ draining_ scoped_sort wrapped_cluster --test-threads=1
+cargo build --locked --offline -p slime-cli --bin slime
+target/debug/slime build packages/stream_parser --offline --lib --target web --out target/d01/parser
+target/debug/slime check packages/stream_parser --offline --locked
+SLIME="$PWD/target/debug/slime" python3 -B tools/dist/tests/test_r10_standard_lock.py
+```
+
+| Record at `5a00e51a` | SHA-256 |
+| --- | --- |
+| Debug CLI | `4fd742d8041c966d0606012a275d454001e3edb5c1908a188588693ae8d2e762` |
+| Four std checks | `1075aba5f7f96d8289058f35423f82afaac9e7c5b1aea4de3e7dad390d12d3ce` |
+| Seven range and storage controls | `d2b8cb081a7da1f88d5f0f2db88c80b6ebcf0c93dee538faa8c2882c14685d33` |
+| Parser rebuild | `8667ab289fa707f64fa705008bf56773f78f3a88d6bda453c552f8e9cf4e6349` |
