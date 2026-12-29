@@ -473,6 +473,51 @@ pub fn main() {
 }
 
 #[test]
+fn r11_fmt_into_writes_the_callers_array() {
+    let src = r#"
+@no_alloc
+fn format(mut out: [u8; 8], x: f64) -> u32 {
+    match fmt_into(mut out, "{x}") {
+        Ok(s) => s.len().to_u32(),
+        Err(_) => 0u32,
+    }
+}
+@export
+pub fn main() {
+    let mut out = [42u8; 8]
+    println(format(mut out, 1.5f64))
+    println(out[0usize])
+    println(out[1usize])
+    println(out[2usize])
+    println(out[3usize])
+}
+"#;
+    let expected = "3\n49\n46\n53\n42\n";
+    let native = compile_checked("r11_buffer64", src, PointerWidth::W64);
+    assert_eq!(run_main_stdout(&native, PointerWidth::W64), expected);
+    let wasm = compile_checked("r11_buffer32", src, PointerWidth::W32);
+    assert_eq!(run_wasm_stdout(&wasm), expected);
+}
+
+#[test]
+fn r11_nonfinite_layout_does_not_pad_with_digits() {
+    let src = r#"
+@export
+pub fn main() {
+    let inf = f32.from_bits(0x7f800000u32)
+    let neg = f64.from_bits(0xfff0000000000000u64)
+    let nan = f64.from_bits(0xfff8000000000000u64)
+    println("[{inf:06}][{neg:06.2}][{nan:06}]")
+}
+"#;
+    let expected = "[   Inf][  -Inf][   NaN]\n";
+    let native = compile_checked("r11_padding64", src, PointerWidth::W64);
+    assert_eq!(run_main_stdout(&native, PointerWidth::W64), expected);
+    let wasm = compile_checked("r11_padding32", src, PointerWidth::W32);
+    assert_eq!(run_wasm_stdout(&wasm), expected);
+}
+
+#[test]
 fn r11_contract_output_matches_on_all_printing_backends() {
     let f64_bits = bit_list_f64();
     let f32_bits = bit_list_f32();
