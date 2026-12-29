@@ -643,8 +643,8 @@ def run_generated_backends(
     selected = select_value_programs(cases, seed_start)
     for b_idx in range(0, len(selected), batch_size):
         batch = selected[b_idx : b_idx + batch_size]
-        expected = batch_digest([g.expected["value"] for g in batch])
-        src = translate_batch([g.program for g in batch])
+        expected = 0
+        src = translate_batch([g.program for g in batch], [g.expected["value"] for g in batch])
         name = f"batch_{b_idx // batch_size:05d}"
         path = os.path.join(out_dir, name + ".slime")
         with open(path, "w", encoding="utf-8") as fh:
@@ -729,7 +729,7 @@ def run_generated_backends(
 
 
 def _bulk_backend_worker(args):
-    slime, backend, seed_start, seed_end, batch_size, out_dir, tag = args
+    slime, backend, seed_start, seed_end, batch_size, out_dir, tag, exact = args
     from generate import generate
     from slime_translate import translate_batch, batch_digest
 
@@ -744,12 +744,12 @@ def _bulk_backend_worker(args):
         nonlocal batches, cases, progs, vals
         if not progs:
             return
-        expected = batch_digest(vals)
+        expected = 0 if exact else batch_digest(vals)
         name = f"bulk_{tag}_{batches:05d}"
         path = os.path.join(out_dir, name + ".slime")
         try:
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(translate_batch(progs))
+                fh.write(translate_batch(progs, vals if exact else None))
             if backend == "wasm":
                 bdir = os.path.join(out_dir, name + "_w")
                 shutil.rmtree(bdir, ignore_errors=True)
@@ -781,7 +781,7 @@ def _bulk_backend_worker(args):
                         actual = None
                 else:
                     failures.append({"batch": name, "error": cp.stderr[:200]})
-            if actual != expected and not any(f.get("batch") == name for f in failures):
+            if (type(actual) is not int or actual != expected) and not any(f.get("batch") == name for f in failures):
                 failures.append({"batch": name, "expected": expected, "actual": actual})
             batches += 1
             cases += len(progs)
@@ -824,7 +824,7 @@ def cmd_bulk_backend(args):
         s = args.seed_start + (total_seeds * i) // workers
         e = args.seed_start + (total_seeds * (i + 1)) // workers
         if s < e:
-            ranges.append((args.slime, args.backend, s, e, args.batch_size, out_dir, i))
+            ranges.append((args.slime, args.backend, s, e, args.batch_size, out_dir, i, args.exact))
     t0 = time.perf_counter()
     if workers == 1:
         results = [_bulk_backend_worker(ranges[0])]
@@ -842,6 +842,7 @@ def cmd_bulk_backend(args):
         failures.extend(r["failures"])
     report = {
         "command": "bulk-backend",
+        "comparison": "exact-i32" if args.exact else "digest",
         "backend": args.backend,
         "seed_start": args.seed_start,
         "seed_end": args.seed_end,
@@ -1198,6 +1199,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_generated)
 
     p = sub.add_parser("bulk-backend")
+    p.add_argument("--exact", action="store_true")
     p.add_argument("--slime", required=True)
     p.add_argument("--backend", choices=["vm", "jit", "native", "wasm"], required=True)
     p.add_argument("--seed-start", type=int, default=0)

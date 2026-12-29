@@ -609,12 +609,17 @@ def batch_digest(values: list[int]) -> int:
     return h & 0x7FFFFFFF
 
 
-def translate_batch(programs: list[Program]) -> str:
-    """Translate many probe programs into one Slime module with a hash probe.
+def translate_batch(programs: list[Program], expected: list[int] | None = None) -> str:
+    """Translate many programs into one Slime module with an exact result probe.
 
     Helper function names in generated programs already carry their seed, so
     only the entry functions need renaming to __core_case_N.
     """
+    if expected is not None:
+        if len(expected) != len(programs) or not programs:
+            raise ValueError("provide one expected value per program")
+        if any(type(value) is not int or not -(2**31) <= value < 2**31 for value in expected):
+            raise ValueError("expected values must be i32")
     need_clock = False
     need_idx = False
     chunks: list[str] = []
@@ -642,6 +647,14 @@ def translate_batch(programs: list[Program]) -> str:
     dummy.need_clock = need_clock
     dummy.need_idx = need_idx
     prelude.extend(dummy.helper_chunks())
+    if expected is not None:
+        # OR cannot cancel a differing bit. Keep the sign bit and check every
+        # case in order, without the control flow cost of one branch per case.
+        body = ['@export("probe")', "pub fn probe() -> i32 {", "    let mut diff = 0i32"]
+        for i, value in enumerate(expected):
+            body.append(f"    diff = diff | (__core_case_{i}() ^ ({value}i32))")
+        body.extend(["    diff", "}"])
+        return "\n\n".join(prelude + chunks + ["\n".join(body)]) + "\n"
     body_lines = [
         "@export(\"probe\")",
         "pub fn probe() -> i32 {",
