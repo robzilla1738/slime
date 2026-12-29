@@ -4285,8 +4285,10 @@ fn compile_intrinsic_stub(
             for (i, &tf) in tasks.iter().enumerate() {
                 let tf_v = fb.ins().iconst(types::I32, i64::from(tf.0));
                 let cf_v = fb.ins().iconst(types::I32, on_cancel.get(i).map_or(-1, |c| i64::from(c.0)));
-                let no_discard = fb.ins().iconst(types::I32, -1);
-                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, no_discard, c_arg, tid_ptr])?;
+                // A static scope registers each cancellation hook at admission.
+                // Its shared context already exists even if another child traps
+                // before this worker first runs. Finalization picks only one path.
+                let spst = call_helper(&mut fb, jit, Helper::TaskSpawn, &[ctx_ptr, sid, tf_v, cf_v, cf_v, c_arg, tid_ptr])?;
                 emit_stub_check_status(&mut fb, spst);
             }
             let jst = call_helper(&mut fb, jit, Helper::TaskScopeJoin, &[ctx_ptr, sid, ret_ptr])?;
