@@ -27,6 +27,10 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn create_pkg(root: &Path, name: &str, edition: &str, extra: &str, body: &str) -> PathBuf {
+    create_pkg_at(root, name, edition, extra, "src/main.slime", body)
+}
+
+fn create_pkg_at(root: &Path, name: &str, edition: &str, extra: &str, entry: &str, body: &str) -> PathBuf {
     let pkg = root.join(name);
     fs::create_dir_all(pkg.join("src")).expect("create src");
     fs::write(
@@ -36,7 +40,7 @@ fn create_pkg(root: &Path, name: &str, edition: &str, extra: &str, body: &str) -
         ),
     )
     .expect("write manifest");
-    fs::write(pkg.join("src/main.slime"), body).expect("write main");
+    fs::write(pkg.join(entry), body).expect("write entry");
     pkg
 }
 
@@ -94,21 +98,88 @@ fn both_editions_import_http_as_package_and_file() {
 #[test]
 fn public_std_modules_import_in_both_editions() {
     let root = temp_dir("all_public_std");
-    // Built-in implementation modules (option, result, vec, str, map, set) and
-    // a11y are tracked by L09/R14; every other standard module is a public import.
-    let modules = [
-        "assets", "audio", "cli", "collections", "color", "csv", "http", "io", "iter", "json",
-        "math", "physics2d", "rand", "render", "rpc", "serde", "sim", "sql", "store", "ui",
-        "utf8", "verify", "wire", "ws",
-    ];
-    for edition in ["0.4", "0.5"] {
-        for module in modules {
-            let name = format!("{module}_{}", edition.replace('.', "_"));
-            let body = format!("use std.{module}.*\npub fn mark() {{}}\n");
-            let pkg = create_pkg(&root, &name, edition, "", &body);
-            let (ok, text) = run_check(&pkg);
-            assert!(ok, "edition {edition} could not import std.{module}:\n{text}");
+    // Cover each shipped module independently, including built-in impls.
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let mut modules = Vec::new();
+    for entry in fs::read_dir(std_dir).expect("standard library") {
+        let path = entry.expect("module entry").path();
+        if path.extension().is_some_and(|ext| ext == "slime") {
+            modules.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
         }
+    }
+    modules.sort();
+    assert!(modules.len() >= 31);
+    let mut failures = Vec::new();
+    for edition in ["0.4", "0.5"] {
+        for module in &modules {
+            for (kind, manifest, entry, main) in [
+                ("bin", "", "src/main.slime", "pub fn main() { mark() }\n"),
+                ("lib", "[lib]\npath = \"src/lib.slime\"\n", "src/lib.slime", ""),
+            ] {
+                let name = format!("{kind}_{module}_{}", edition.replace('.', "_"));
+                let body = format!("use std.{module}.*\npub fn mark() {{}}\n{main}");
+                let pkg = create_pkg_at(&root, &name, edition, manifest, entry, &body);
+                let (ok, text) = run_check(&pkg);
+                if !ok {
+                    failures.push(format!("{edition} {kind} could not import std.{module}:\n{text}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn standard_import_does_not_supply_an_executable_entry() {
+    let root = temp_dir("no_main");
+    for edition in ["0.4", "0.5"] {
+        let pkg = create_pkg(&root, "missing_main", edition, "", "use std.assets.*\npub fn mark() {}\n");
+        let (ok, text) = run_check(&pkg);
+        assert!(!ok && text.contains("E0201"), "{text}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn linked_builtin_methods_work_without_privileging_the_importer() {
+    let root = temp_dir("provenance");
+    for edition in ["0.4", "0.5"] {
+        let pkg = create_pkg(&root, "uses_vec", edition, "", r#"use std.vec.*
+pub fn main() {
+    let mut xs: Vec<i32> = Vec.new()
+    xs.push(1i32)
+    xs.reverse()
+}
+"#);
+        let (ok, text) = run_check(&pkg);
+        assert!(ok, "{edition} {text}");
+
+        let fake = create_pkg(&root, "pretender", edition, "", r#"use std.vec.*
+impl<T> Vec<T> { pub fn sneaky(self) {} }
+pub fn main() {}
+"#);
+        let (ok, text) = run_check(&fake);
+        assert!(!ok && text.contains("E0316") && text.contains("src/main.slime"), "{text}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_strings_can_stay_on_the_stack_but_real_growth_is_rejected() {
+    let root = temp_dir("allocation");
+    for (label, body, allocation) in [
+        ("nonempty", "String.from(\"x\")", true),
+        ("reserved", "String.with_capacity(4usize)", true),
+        ("dynamic", "String.with_capacity(n)", true),
+        ("growing", "{ let mut s = String.new()\n s.push_str(\"x\")\n s }", true),
+        ("empty", "String.new()", false),
+    ] {
+        let src = format!("@no_alloc\nfn make(n: usize) -> String {{ {body} }}\npub fn main() {{ let _s = make(0usize) }}\n");
+        let pkg = create_pkg(&root, label, "0.5", "", &src);
+        let (ok, text) = run_check(&pkg);
+        assert_eq!(ok, !allocation, "{label}: {text}");
+        assert_eq!(text.contains("E_ALLOC_IN_NO_ALLOC"), allocation, "{label}: {text}");
     }
     let _ = fs::remove_dir_all(&root);
 }
