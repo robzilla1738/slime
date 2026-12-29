@@ -139,3 +139,39 @@ pub fn run() -> u32 {
         Value::U32(43)
     );
 }
+
+#[test]
+fn drain_returns_owned_rows_in_order_and_keeps_both_outer_ranges() {
+    let module = compile(
+        r#"
+pub fn run() -> u32 {
+    let mut v: Vec<String> = Vec.new()
+    for key in ["one", "two", "three", "four", "five", "six"] {
+        v.push(String.from(key))
+    }
+    let empty = v.drain(1usize..1usize)
+    assert empty.is_empty() && v.len() == 6usize
+    let part = v.drain(1usize..4usize)
+    assert part.len() == 3usize
+    assert part[0usize] == "two" && part[1usize] == "three" && part[2usize] == "four"
+    assert v.len() == 3usize && v[0usize] == "one" && v[1usize] == "five" && v[2usize] == "six"
+    let suffix = v.drain(1usize..8usize)
+    assert suffix.len() == 2usize && suffix[0usize] == "five" && suffix[1usize] == "six"
+    let full = v.drain(0usize..1usize)
+    assert full[0usize] == "one" && v.is_empty()
+    let outside = v.drain(2usize..4usize)
+    assert outside.is_empty()
+    6u32
+}
+"#,
+    );
+    let mut vm = Vm::new(&module);
+    assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(6)));
+    let drops = vm.drop_count;
+    let mut jit = LiveSession::new(module, JitOptions::default()).expect("jit");
+    assert_eq!(
+        jit.call_by_name("run", vec![]).expect("jit run"),
+        Value::U32(6)
+    );
+    assert_eq!(jit.drop_count(), drops);
+}
