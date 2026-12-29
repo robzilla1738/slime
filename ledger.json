@@ -112,6 +112,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
    "reviewer": "cypress"
   },
+  "R11": {
+   "at": "2026-12-29T12:38:31Z",
+   "author": "larch",
+   "commit": "a15b9a1429140372dea880eb7e45f60799b15f16",
+   "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
+   "reviewer": "cypress"
+  },
   "R14": {
    "at": "2026-12-29T07:23:28Z",
    "author": "nix",
@@ -270,34 +277,6 @@
     "crates/slime-mir/src/move_states.rs",
     "crates/slime-mir/src/ownership.rs",
     "crates/slime-mir/tests/passes.rs"
-   ]
-  },
-  "R11": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/R11-make-number-display-portable",
-   "commit": "9c3493a783e77d6b65a97f14ce7a5ecccb1e24c1",
-   "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
-   "since": "2026-12-29T11:54:43Z",
-   "submitted": "2026-12-29T12:33:08Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-cranelift/src/imports.rs",
-    "crates/slime-cranelift/src/lower.rs",
-    "crates/slime-cranelift/src/runtime.rs",
-    "crates/slime-llvm/src/emit.rs",
-    "crates/slime-llvm/src/print.rs",
-    "crates/slime-lower/src/float_fmt.slime",
-    "crates/slime-lower/src/fmt.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/tests/r11_number_display.rs",
-    "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
-    "crates/slime-math",
-    "crates/slime-mir/src/ir.rs",
-    "crates/slime-mir/src/verify.rs",
-    "crates/slime-vm/src/vm.rs",
-    "docs/spec/01-grammar-and-types.md",
-    "docs/v0.0.7-api-reference.md",
-    "std/str.slime"
    ]
   }
  }
