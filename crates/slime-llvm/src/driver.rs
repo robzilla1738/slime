@@ -1,3 +1,5 @@
+mod runtime_objects;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -814,6 +816,13 @@ pub fn compile_native_with_units(
         clang_cmd.arg(cpu_flag);
     }
     clang_cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
+    let release = options.profile == slime_mir::BuildProfile::Release;
+    let linux = triple.contains("linux") || (triple.is_empty() && cfg!(target_os = "linux"));
+    // --gc-sections can only discard an unused function or constant if it
+    // occupies its own section. Include these flags in each unit's cache key.
+    if release && linux {
+        clang_cmd.args(["-ffunction-sections", "-fdata-sections"]);
+    }
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
@@ -904,8 +913,19 @@ pub fn compile_native_with_units(
         cmd.output()
             .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
     } else {
+        let bridges = if release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
+            Some(runtime_objects::compile(
+                &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, uses_threads, record_enabled,
+            ).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&tmp);
+            })?)
+        } else {
+            None
+        };
         let mut cmd = clang_cmd;
-        if is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }) {
+        if (is_cross && command_exists(if is_msvc { "lld-link" } else { "lld" }))
+            || (!is_cross && release && linux && command_exists("ld.lld"))
+        {
             cmd.arg("-fuse-ld=lld");
         }
         if let Some(units) = units {
@@ -944,8 +964,10 @@ pub fn compile_native_with_units(
             if uses_tasks {
                 cmd.arg(&tasks_c_path);
             }
-            for src in &cap_c_srcs {
-                cmd.arg(src);
+            if let Some(objects) = bridges {
+                cmd.args(["-x", "none"]).args(objects).args(["-x", "c"]);
+            } else {
+                cmd.args(&cap_c_srcs);
             }
             if has_shim {
                 cmd.arg(&shim_path);
