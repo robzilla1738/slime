@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/08-task-runtime/schema.json",
+  "title": "slime.tasks v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.tasks"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "id": {"type": "integer", "minimum": 1},
+    "event": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "parent"],
+          "properties": {
+            "kind": {"const": "spawn"}, "seq": {"type": "integer", "minimum": 1},
+            "task": {"$ref": "#/$defs/id"},
+            "parent": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task"],
+          "properties": {"kind": {"const": "admit"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "reason"],
+          "properties": {
+            "kind": {"const": "park"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "reason": {"enum": ["chan_recv", "chan_send", "lock", "timer"]}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "reason"],
+          "properties": {
+            "kind": {"const": "wake"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "reason": {"enum": ["chan_ready", "lock_ready", "timer"]}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "chan", "value", "ticket"],
+          "properties": {
+            "kind": {"const": "chan_send"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "chan": {"$ref": "#/$defs/id"}, "value": {"type": "integer"}, "ticket": {"$ref": "#/$defs/id"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "chan", "value", "ticket"],
+          "properties": {
+            "kind": {"const": "chan_recv"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "chan": {"$ref": "#/$defs/id"}, "value": {"type": "integer"}, "ticket": {"$ref": "#/$defs/id"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "chan"],
+          "properties": {
+            "kind": {"const": "chan_close"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "chan": {"$ref": "#/$defs/id"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "result"],
+          "properties": {
+            "kind": {"const": "complete"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "result": {"type": "integer"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "task", "message"],
+          "properties": {
+            "kind": {"const": "trap"}, "seq": {"type": "integer", "minimum": 1}, "task": {"$ref": "#/$defs/id"},
+            "message": {"type": "string"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "scope"],
+          "properties": {"kind": {"const": "cancel"}, "seq": {"type": "integer", "minimum": 1}, "scope": {"$ref": "#/$defs/id"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "seq", "scope"],
+          "properties": {"kind": {"const": "scope_exit"}, "seq": {"type": "integer", "minimum": 1}, "scope": {"$ref": "#/$defs/id"}}
+        }
+      ]
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["scope", "max_children", "events"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/id"},
+        "max_children": {"type": "integer", "minimum": 1},
+        "events": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/event"}}
+      }
+    }
+  }
+}

@@ -343,8 +343,6 @@ def check_converters(meta) -> dict:
         if not isinstance(conv, dict):
             raise PolicyError(f"{contract_id}: converter entry must be an object")
         src, dst, script = conv.get("from"), conv.get("to"), conv.get("script")
-        if src != version - 1 and not (isinstance(src, int) and 1 <= src < version - 1):
-            pass
         if not isinstance(src, int) or not isinstance(dst, int) or dst != src + 1:
             raise PolicyError(
                 f"{contract_id}: converter must go from N to N+1, got {src!r}->{dst!r}"

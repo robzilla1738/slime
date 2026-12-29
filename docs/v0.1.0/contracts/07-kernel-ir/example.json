@@ -1,0 +1,64 @@
+{
+  "input": {
+    "entry": "add_arrays",
+    "stage": "compute",
+    "workgroup": [64, 1, 1],
+    "buffers": [
+      {"name": "a", "group": 0, "binding": 0, "space": "storage", "access": "read", "elem": "f32"},
+      {"name": "b", "group": 0, "binding": 1, "space": "storage", "access": "read", "elem": "f32"},
+      {"name": "out", "group": 0, "binding": 2, "space": "storage", "access": "write", "elem": "f32"}
+    ],
+    "template": {"kind": "elementwise_binary", "op": "add", "inputs": ["a", "b"], "output": "out"}
+  },
+  "expected": {
+    "valid": true,
+    "entry": "add_arrays",
+    "stage": "compute",
+    "workgroup_size": [64, 1, 1],
+    "bindings": [
+      {"group": 0, "binding": 0, "name": "a", "space": "storage", "access": "read", "elem": "f32"},
+      {"group": 0, "binding": 1, "name": "b", "space": "storage", "access": "read", "elem": "f32"},
+      {"group": 0, "binding": 2, "name": "out", "space": "storage", "access": "write", "elem": "f32"}
+    ],
+    "shader": "@group(0) @binding(0) var<storage, read> a: array<f32>;\n@group(0) @binding(1) var<storage, read> b: array<f32>;\n@group(0) @binding(2) var<storage, read_write> out: array<f32>;\n@compute @workgroup_size(64, 1, 1)\nfn add_arrays(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let idx: u32 = gid.x;\n  let lhs: f32 = a[idx];\n  let rhs: f32 = b[idx];\n  let sum: f32 = (lhs + rhs);\n  out[idx] = sum;\n}"
+  },
+  "negative_wire": [
+    {
+      "name": "store_to_read_only",
+      "patch": [{"path": ["payload", "bindings", 2, "access"], "value": "read"}],
+      "expect_error": "E_KERNEL_BINDING_ACCESS"
+    },
+    {
+      "name": "duplicate_binding_slot",
+      "patch": [{"path": ["payload", "bindings", 1, "binding"], "value": 0}],
+      "expect_error": "E_KERNEL_BINDING_DUP"
+    },
+    {
+      "name": "binary_type_mismatch",
+      "patch": [{"path": ["payload", "bindings", 1, "ty", "elem"], "value": "i32"}],
+      "expect_error": "E_KERNEL_TYPE"
+    },
+    {
+      "name": "workgroup_too_large",
+      "patch": [{"path": ["payload", "workgroup_size", 0], "value": 2048}],
+      "expect_error": "E_KERNEL_WORKGROUP"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "unknown_template_op",
+      "patch": [{"path": ["template", "op"], "value": "pow"}],
+      "expect_error": "E_KERNEL_LOWER"
+    },
+    {
+      "name": "missing_output_buffer",
+      "patch": [{"path": ["template", "output"], "value": "missing"}],
+      "expect_error": "E_KERNEL_LOWER"
+    },
+    {
+      "name": "unreadable_input",
+      "patch": [{"path": ["buffers", 0, "access"], "value": "write"}],
+      "expect_error": "E_KERNEL_LOWER"
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/10-package-grants/schema.json",
+  "title": "slime.package v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.package"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "capability": {
+      "enum": ["Fs", "Net", "Db", "Clock", "Env", "Input", "Gpu", "Random", "Stdio"]
+    },
+    "grant": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["capability", "root", "readonly"],
+          "properties": {"capability": {"const": "Fs"}, "root": {"type": "string", "minLength": 1}, "readonly": {"type": "boolean"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["capability", "host", "mode", "port"],
+          "properties": {
+            "capability": {"const": "Net"}, "host": {"type": "string", "minLength": 1},
+            "mode": {"enum": ["connect", "listen"]}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["capability", "path"],
+          "properties": {"capability": {"const": "Db"}, "path": {"type": "string", "minLength": 1}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["capability", "names"],
+          "properties": {"capability": {"const": "Env"}, "names": {"type": "array", "items": {"type": "string", "minLength": 1}}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["capability"],
+          "properties": {"capability": {"enum": ["Clock", "Input", "Gpu", "Random", "Stdio"]}}
+        }
+      ]
+    },
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": {"enum": ["path", "vendor", "git", "registry"]},
+        "value": {"type": "string", "minLength": 1}
+      }
+    },
+    "package": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "version", "edition", "trusted", "requires"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "edition": {"enum": ["0.4", "0.5"]},
+        "trusted": {"type": "boolean"},
+        "requires": {"type": "array", "items": {"$ref": "#/$defs/capability"}}
+      }
+    },
+    "edge": {
+      "type": "object", "additionalProperties": false,
+      "required": ["parent", "alias", "child", "source", "capabilities", "grants", "allow_trusted"],
+      "properties": {
+        "parent": {"type": "string", "minLength": 1},
+        "alias": {"type": "string", "minLength": 1},
+        "child": {"type": "string", "minLength": 1},
+        "source": {"$ref": "#/$defs/source"},
+        "capabilities": {"type": "array", "items": {"$ref": "#/$defs/capability"}},
+        "grants": {"type": "array", "items": {"$ref": "#/$defs/grant"}},
+        "allow_trusted": {"type": "boolean"}
+      }
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["root", "packages", "edges"],
+      "properties": {
+        "root": {"type": "string", "minLength": 1},
+        "packages": {"type": "array", "items": {"$ref": "#/$defs/package"}},
+        "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
+      }
+    }
+  }
+}

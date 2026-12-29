@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/11-platform-host/schema.json",
+  "title": "slime.host v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.host"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "grants": {
+      "type": "object", "additionalProperties": false,
+      "required": ["clock", "fs", "net", "env", "desktop"],
+      "properties": {
+        "clock": {"type": "boolean"},
+        "fs": {
+          "type": "object", "additionalProperties": false,
+          "required": ["roots", "open_limit"],
+          "properties": {
+            "roots": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["path", "readonly"],
+                "properties": {"path": {"type": "string", "minLength": 1}, "readonly": {"type": "boolean"}}
+              }
+            },
+            "open_limit": {"type": "integer", "minimum": 1}
+          }
+        },
+        "net": {
+          "type": "object", "additionalProperties": false,
+          "required": ["rules"],
+          "properties": {
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["host", "port", "mode"],
+                "properties": {
+                  "host": {"type": "string", "minLength": 1},
+                  "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                  "mode": {"enum": ["connect", "listen"]}
+                }
+              }
+            }
+          }
+        },
+        "env": {
+          "type": "object", "additionalProperties": false,
+          "required": ["names"],
+          "properties": {"names": {"type": "array", "items": {"type": "string", "minLength": 1}}}
+        },
+        "desktop": {
+          "type": "object", "additionalProperties": false,
+          "required": ["clipboard"],
+          "properties": {"clipboard": {"type": "boolean"}}
+        }
+      }
+    },
+    "args": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false},
+        {
+          "type": "object", "additionalProperties": false, "required": ["path", "mode"],
+          "properties": {"path": {"type": "string"}, "mode": {"enum": ["read", "write"]}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["handle", "max_bytes"],
+          "properties": {"handle": {"type": "integer", "minimum": 1}, "max_bytes": {"type": "integer", "minimum": 0}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["handle", "text"],
+          "properties": {"handle": {"type": "integer", "minimum": 1}, "text": {"type": "string"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["handle"],
+          "properties": {"handle": {"type": "integer", "minimum": 1}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["host", "port"],
+          "properties": {"host": {"type": "string", "minLength": 1}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name"],
+          "properties": {"name": {"type": "string", "minLength": 1}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["max_bytes"],
+          "properties": {"max_bytes": {"type": "integer", "minimum": 0}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["text"],
+          "properties": {"text": {"type": "string"}}
+        }
+      ]
+    },
+    "request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["request_id", "op", "args"],
+      "properties": {
+        "request_id": {"type": "integer", "minimum": 1},
+        "op": {
+          "enum": [
+            "clock.monotonic_ns", "fs.open", "fs.read", "fs.write", "fs.close",
+            "net.tcp_connect", "process.env", "desktop.clipboard.read", "desktop.clipboard.write"
+          ]
+        },
+        "args": {"$ref": "#/$defs/args"}
+      }
+    },
+    "response": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["request_id", "ok", "value"],
+          "properties": {
+            "request_id": {"type": "integer", "minimum": 1},
+            "ok": {"const": true},
+            "value": {"type": "object"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["request_id", "ok", "error"],
+          "properties": {
+            "request_id": {"type": "integer", "minimum": 1},
+            "ok": {"const": false},
+            "error": {
+              "type": "object", "additionalProperties": false,
+              "required": ["code", "message"],
+              "properties": {
+                "code": {"enum": ["permission_denied", "path_escape", "not_found", "invalid_argument", "limit_exceeded", "io_error", "unsupported"]},
+                "message": {"type": "string"}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "payload": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["session", "requests"],
+          "properties": {
+            "session": {
+              "type": "object", "additionalProperties": false,
+              "required": ["id", "grants"],
+              "properties": {"id": {"type": "string", "minLength": 1}, "grants": {"$ref": "#/$defs/grants"}}
+            },
+            "requests": {"type": "array", "items": {"$ref": "#/$defs/request"}}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["responses"],
+          "properties": {"responses": {"type": "array", "items": {"$ref": "#/$defs/response"}}}
+        }
+      ]
+    }
+  }
+}

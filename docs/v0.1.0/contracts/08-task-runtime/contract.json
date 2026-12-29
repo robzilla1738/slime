@@ -1,0 +1,10 @@
+{
+  "id": "tasks",
+  "contract": "slime.tasks",
+  "title": "Task runtime",
+  "version": 1,
+  "encoding": "json",
+  "flow": "oneway",
+  "sides": {"a": "sides/a.py", "b": "sides/b.mjs"},
+  "converters": []
+}
