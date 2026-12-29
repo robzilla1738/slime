@@ -148,9 +148,10 @@
    "agent": "iris",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
    "since": "2026-12-29T04:43:24Z",
-   "until": "2026-12-29T17:10:43Z",
+   "until": "2026-12-29T18:40:16Z",
    "writes": [
     "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/commands.rs",
     "crates/slime-cranelift/src/net_wait.rs",
     "crates/slime-io/src/lib.rs",
     "crates/slime-io/src/os.rs",
