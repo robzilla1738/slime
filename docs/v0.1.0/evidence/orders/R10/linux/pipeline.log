@@ -1,0 +1,4 @@
+1024
+524288
+partial second request [(200, b'/piece-0'), (504, b'')] pipelined reads [(200, b'/piece-0'), (200, b'/piece-1'), (200, b'/piece-2'), (200, b'/piece-3'), (200, b'/piece-4'), (200, b'/piece-5'), (200, b'/piece-6'), (200, b'/piece-7'), (200, b'/piece-8'), (200, b'/piece-9'), (200, b'/piece-10'), (200, b'/piece-11')]
+0
