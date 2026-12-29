@@ -80,7 +80,10 @@ cp -R std examples "$data/"
 mkdir -p "$data/packages" "$data/bench/v03"/{contracts,fixtures,oracles}
 cp -R packages/{priority_queue,owned_index,stream_parser} "$data/packages/"
 # Make share/slime/packages/stream_parser standalone when copied without sibling share/slime/std.
-cp -R std "$data/packages/stream_parser/std"
+# Its only dependency is the self-contained JSON parser, so stage just that
+# package instead of duplicating the whole standard library in the SDK.
+mkdir -p "$data/packages/stream_parser/std"
+cp std/slime.toml std/json.slime "$data/packages/stream_parser/std/"
 python3 - "$data/packages/stream_parser" <<'PY'
 import pathlib, sys
 pkg = pathlib.Path(sys.argv[1])

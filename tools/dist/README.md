@@ -27,9 +27,11 @@ host. Neither script publishes a release.
   to that installation.
 - For the offline SDK kit (Linux and macOS), `package-kit.sh` enables fat
   LTO and one codegen unit for the Rust release compiler while retaining
-  unwinding and the compiler backends. [Kit overrides](linux-kit.toml)
-  optimize the CLI and support crates for size. Slime program optimization
-  levels stay unchanged. On Linux, install `libdeflate-dev` for the gzip
+  unwinding and the compiler backends. [Kit overrides](linux-kit.toml),
+  [Linux x86-64](linux-x86-kit.toml) and [macOS ARM64](macos-kit.toml)
+  profiles optimize the CLI, support crates and dependencies for size while
+  keeping the VM, numeric kernels and scheduler at release speed. Slime program
+  optimization levels stay unchanged. On Linux, install `libdeflate-dev` for the gzip
   encoder built with `cc -std=c11` and `-ldeflate` (round-trip verified
   before extraction). Both platforms group identical files in the tar stream
   for compression and keep independent copies with their own manifest entries.

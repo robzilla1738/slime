@@ -10,7 +10,7 @@ case "$profile" in
     export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
     build+=(--offline --config tools/dist/linux-kit.toml)
     case "$platform" in
-      macos-arm64) ;;
+      macos-arm64) build+=(--config tools/dist/macos-kit.toml) ;;
       linux-x86_64) build+=(--config tools/dist/linux-x86-kit.toml) ;;
       *) echo "No compact compiler profile for $platform" >&2; exit 2 ;;
     esac
