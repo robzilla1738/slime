@@ -1872,6 +1872,23 @@ fn finalize_scope(
     failed
 }
 
+// The scheduler wakes a cancelled parent. Its lexical child group has a
+// different cancellation token and must also drain before the parent returns.
+fn cancel_if_parent_stopped(ctx: *mut JitContext, scope: &ScopeRuntime) {
+    if scope.failed.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let stopped = with_host_mut(ctx, |host| {
+        host.parking_fiber().is_some_and(|fiber| fiber.is_cancelled())
+            || host.scope_failure.as_ref().is_some_and(|rc| rc.load(Ordering::Acquire) != 0)
+    });
+    if stopped == Some(true)
+        && scope.failed.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    {
+        (scope.cancel)();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn close_scope_and_finalize(
     ctx: *mut JitContext,
@@ -1891,7 +1908,9 @@ fn close_scope_and_finalize(
         if live == 0 {
             break;
         }
-        if fiber_tid.is_none() && scope.failed.load(Ordering::Acquire) == 0 {
+        if fiber_tid.is_some() {
+            cancel_if_parent_stopped(ctx, &scope);
+        } else if scope.failed.load(Ordering::Acquire) == 0 {
             if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, extra_join) {
                 abort_deadlock(&sync, &scope, &report);
                 continue;
@@ -1924,7 +1943,7 @@ fn close_scope_and_finalize(
     if let Some(report) = scope.deadlock.get() {
         let _ = with_host_mut(ctx, |host| {
             if host.pending_trap_ops.is_none() {
-                host.record_rt_trap_ops(TrapOperandKind::None, 0, 0, Some(report.clone()));
+                host.record_rt_trap_ops(TrapOperandKind::TaskFailure, status as u64, 0, Some(report.clone()));
             }
         });
     }
@@ -1962,6 +1981,9 @@ pub(super) extern "C" fn rt_task_spawn(
     let task_func = FuncId(task_fid);
     let cleanup = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
     loop {
+        if fiber_tid.is_some() {
+            cancel_if_parent_stopped(ctx, &scope);
+        }
         if scope.failed.load(Ordering::Acquire) != 0 {
             return if write_raw_u64(out, 0) { 0 } else { TrapCode::Panic as u32 };
         }

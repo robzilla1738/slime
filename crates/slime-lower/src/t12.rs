@@ -913,6 +913,9 @@ impl<'a> MirLowerCtx<'a> {
             // Check all arguments in source order before acquiring a scope.
             let mut bounds = Vec::with_capacity(limits.len());
             for arg in limits {
+                // Validation precedes the join. Its failure must never read
+                // an uninitialized child status at the outer scope span.
+                let span = Self::mir_span(arg.span);
                 let raw = self.lower_expr(bc, &arg.value);
                 let zero = match self.operand_ty(&bc.func, &raw) {
                     Type::I64 => ConstValue::I64(0),
