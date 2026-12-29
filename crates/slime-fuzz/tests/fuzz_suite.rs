@@ -452,18 +452,51 @@ fn fault_report_renderers_emit_stable_fields() {
     assert!(json.contains("\"percent\":100.00"));
 }
 
+// Cargo can put test executables several directories below the profile root.
+// Resolve the actual CLI, or build it when the harness runs on its own.
+fn compiler() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    static CLI: OnceLock<PathBuf> = OnceLock::new();
+    CLI.get_or_init(|| {
+        if let Some(path) = std::env::var_os("SLIME_FUZZ_CLI") {
+            return PathBuf::from(path).canonicalize().expect("SLIME_FUZZ_CLI");
+        }
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let harness = PathBuf::from(env!("CARGO_BIN_EXE_slime-fuzz"));
+        let sibling = harness.with_file_name(format!("slime{suffix}"));
+        if sibling.is_file() {
+            return sibling;
+        }
+        let output = std::process::Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "-p",
+                "slime-cli",
+                "--message-format=json-render-diagnostics",
+            ])
+            .output()
+            .expect("build slime-cli");
+        assert!(
+            output.status.success(),
+            "slime-cli build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("Cargo stdout")
+            .lines()
+            .filter_map(|line| slime_fuzz::runner::extract_json_string(line, "executable"))
+            .map(PathBuf::from)
+            .find(|p| p.ends_with(format!("slime{suffix}")) && p.is_file())
+            .expect("Cargo emitted slime-cli")
+    })
+    .clone()
+}
+
 #[test]
 fn cli_extras_if_compiler_built() {
-    let exe = std::env::current_exe().unwrap();
-    let target_debug = exe.parent().unwrap().parent().unwrap();
-    let slime = target_debug.join("slime");
-    if !slime.is_file() {
-        eprintln!(
-            "slime binary not present at {}; skipping compiler-backed extras smoke",
-            slime.display()
-        );
-        return;
-    }
+    let slime = compiler();
     let work = std::env::temp_dir().join(format!("slime_fuzz_extras_{}", std::process::id()));
     let config = slime_fuzz::runner::RunnerConfig {
         slime,
@@ -486,16 +519,7 @@ fn cli_extras_if_compiler_built() {
 
 #[test]
 fn cli_positive_and_reject_if_compiler_built() {
-    let exe = std::env::current_exe().unwrap();
-    let target_debug = exe.parent().unwrap().parent().unwrap();
-    let slime = target_debug.join("slime");
-    if !slime.is_file() {
-        eprintln!(
-            "slime binary not present at {}; skipping compiler-backed smoke",
-            slime.display()
-        );
-        return;
-    }
+    let slime = compiler();
     let work = std::env::temp_dir().join(format!("slime_fuzz_e2e_{}", std::process::id()));
     let config = slime_fuzz::runner::RunnerConfig {
         slime,
