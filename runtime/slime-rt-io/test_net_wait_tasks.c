@@ -441,6 +441,52 @@ static int test_one_worker_vs_deterministic(void) {
     return ok ? 0 : 1;
 }
 
+/* Cancelling one waiter must leave the shared channel armed for its sibling.
+ * Run both orders so the surviving waiter uses each of the two reactor paths. */
+static int test_cancel_shared_channel(int cancelled) {
+    slime_net_v1_t *net = NULL;
+    assert(slime_net_v1_create_loopback(16, &net) == SLIME_IO_OK);
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    assert(pool);
+    slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "shared");
+    assert(ch);
+    slime_task_scope_t *scopes[2];
+    wait_ctx_t waits[2];
+    uint64_t deadline = slime_monotonic_now_ns() + 2000000000ULL;
+    for (size_t i = 0; i < 2; i++) {
+        scopes[i] = slime_task_scope_create(pool);
+        waits[i] = (wait_ctx_t){.net = net, .chan = ch, .deadline_ns = deadline};
+        assert(slime_task_scope_spawn_fiber(scopes[i], 0, "shared wait", wait_step, &waits[i]));
+        while (slime_task_pool_parked_count(pool) != i + 1) {
+            assert(slime_monotonic_now_ns() < deadline);
+            sleep_ms(1);
+        }
+    }
+
+    slime_task_scope_cancel_all(scopes[cancelled]);
+    assert(slime_task_scope_join_all(scopes[cancelled], NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(waits[cancelled].kind == SLIME_WAIT_TIME_UP);
+    assert(slime_task_pool_parked_count(pool) == 1);
+    uint64_t value = 42;
+    assert(slime_chan_try_send(ch, &value) == 1);
+    int survivor = 1 - cancelled;
+    assert(slime_task_scope_join_all(scopes[survivor], NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    wait_ctx_t *w = &waits[survivor];
+    int ok = w->rc == SLIME_IO_OK && w->kind == SLIME_WAIT_MESSAGE && w->msg == value;
+    if (!ok) {
+        uint64_t pending = 0;
+        int queued = slime_chan_recv_state(ch, &pending);
+        fprintf(stderr, "FAIL shared waiter %d: rc=%u kind=%u queued=%d value=%llu\n",
+                survivor, (unsigned)w->rc, w->kind, queued, (unsigned long long)pending);
+    }
+    slime_task_scope_destroy(scopes[0]);
+    slime_task_scope_destroy(scopes[1]);
+    slime_chan_destroy(ch);
+    slime_task_pool_destroy(pool);
+    slime_net_v1_destroy(net);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     alarm(30);
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
@@ -450,6 +496,8 @@ int main(void) {
     if (test_cancel_wakes() != 0) return 1;
     if (test_contended_waiters_park() != 0) return 1;
     if (test_cancel_contended_waiters() != 0) return 1;
+    if (test_cancel_shared_channel(0) != 0) return 1;
+    if (test_cancel_shared_channel(1) != 0) return 1;
     if (test_channel_race() != 0) return 1;
     if (test_channel_race_parked() != 0) return 1;
     if (test_one_worker_vs_deterministic() != 0) return 1;

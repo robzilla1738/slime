@@ -74,6 +74,57 @@ static void test_shared_fd(slime_task_pool_t *pool) {
     close(fd[1]);
 }
 
+/* A timeout and cancellation must preserve a sibling's duplicate poll entries. */
+typedef struct {
+    int fds[3];
+    short ready[3];
+    uint64_t deadline;
+    int result;
+} group_t;
+
+static slime_task_poll_t wait_group(slime_task_frame_t *frame, void *arg) {
+    group_t *group = arg;
+    const short events[] = {POLLIN, POLLIN, POLLIN};
+    group->result = slime_task_wait_fds(group->fds, events, group->ready, 3, group->deadline);
+    return frame->cancelled ? SLIME_POLL_CANCELLED : SLIME_POLL_COMPLETED;
+}
+
+static slime_task_scope_t *spawn_group(slime_task_pool_t *pool, group_t *group) {
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    assert(scope);
+    assert(slime_task_scope_spawn_fiber(scope, 0, "overlap", wait_group, group));
+    return scope;
+}
+
+static void test_overlapping_groups(slime_task_pool_t *pool) {
+    int shared[2], idle[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, shared) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, idle) == 0);
+    group_t survivor = {.fds = {idle[0], shared[0], shared[0]}, .deadline = UINT64_MAX};
+    group_t victim = {.fds = {shared[0], idle[0], idle[1]}, .deadline = UINT64_MAX};
+    slime_task_scope_t *first = spawn_group(pool, &survivor);
+    slime_task_scope_t *second = spawn_group(pool, &victim);
+    await_parked(pool, 2);
+    group_t timeout = {.fds = {idle[1], idle[0], shared[0]},
+                       .deadline = slime_monotonic_now_ns() + 5000000};
+    join(spawn_group(pool, &timeout));
+    assert(timeout.result == -2 && slime_monotonic_now_ns() >= timeout.deadline);
+    slime_task_scope_cancel_all(second);
+    join(second);
+    assert(victim.result == -2);
+    assert(slime_task_pool_parked_count(pool) == 1);
+    assert(write(shared[1], "s", 1) == 1);
+    join(first);
+    assert(survivor.result == 0);
+    assert(survivor.ready[0] == 0);
+    assert(survivor.ready[1] == POLLIN && survivor.ready[2] == POLLIN);
+    assert(!slime_task_pool_parked_count(pool));
+    for (int i = 0; i < 2; i++) {
+        close(shared[i]);
+        close(idle[i]);
+    }
+}
+
 static void test_reuse(slime_task_pool_t *pool) {
     int fd[2];
     for (int i = 0; i < 100; i++) {
@@ -141,6 +192,7 @@ int main(void) {
     slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
     assert(pool);
     test_shared_fd(pool);
+    test_overlapping_groups(pool);
     test_reuse(pool);
     slime_task_pool_destroy(pool);
     pool = slime_task_pool_create(2, NULL, NULL);
