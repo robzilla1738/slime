@@ -121,16 +121,6 @@
   }
  },
  "active": {
-  "H07": {
-   "agent": "elm",
-   "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
-   "commit": "1415da130a186b957b7c62a6d9f27f2cae0f0b7e",
-   "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
-   "returned": "Fault campaign does not reproduce and misses the 95% target: with the committed generator at 1415da13 and the exact fault_inject.py catalog (sha256 bcc3a0ef...), the campaign caught 215/228 = 94.30% (not 222/228=97.37%). 13 faults were missed: F081, F082, F105-F112, F142, F172, F173; OF F081/F082/F110/F111/F142/F172/F173 are not in the evidence's missed list. Targeted repro:  and  both print MISSED (F110/F111 are in binop_for_types, bypassed like F105-F109/F112; VM Bool And/Or F172/F173 are bypassed by short-circuit). Feature coverage is also a false check:  reports  reached, but generated positive_42.slime plus all reject/trap programs contain zero occurrences of ; coverage only counts static tags in generate.rs/model.rs, not emitted source. Manifest descriptions also name operations the generator never emits (leading_zeros, trailing_zeros, clamp, try_from, Vec.last; verified across 12 generated seeds and num.rs code). The canonical H04 table (1048 rows) is also not mapped. Working tree clean; sources restored after fault build.",
-   "since": "2026-12-29T05:22:13Z",
-   "submitted": "2026-12-29T06:25:47Z",
-   "until": "2026-12-29T18:44:34Z"
-  },
   "R01": {
    "agent": "hale",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
