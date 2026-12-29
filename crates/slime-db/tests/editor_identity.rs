@@ -659,3 +659,18 @@ fn moving_module_trust_rechecks_foreign_declarations() {
         compare_index(&warm, &clean, id, text);
     }
 }
+
+#[test]
+fn switching_trust_in_equal_length_headers_rechecks_the_same_extern() {
+    let mut db = SlimeDb::new();
+    for header in ["@!trusted", "//trusted", "@!trusted", "//trusted"] {
+        let text = format!("{header}\nextern \"c\" fn probe(n: u32) -> u32\n");
+        let id = db.set_file(PATH, &text).file;
+        let mut fresh = SlimeDb::new();
+        let other = fresh.set_file(PATH, &text).file;
+        let diagnostics = db.diagnostics_json(id);
+        assert_eq!(diagnostics, fresh.diagnostics_json(other));
+        assert_eq!(diagnostics.contains("E0221"), header.starts_with("//"));
+        compare_index(&db, &fresh, id, &text);
+    }
+}
