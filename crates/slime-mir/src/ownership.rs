@@ -614,11 +614,11 @@ impl LivePlaces {
         }
     }
 
-    fn kill_and_add_reads<'a>(
+    fn kill_and_add_reads(
         &mut self,
         stmt: &Statement,
         def: Option<LocalId>,
-        reads: &[&'a Place],
+        reads: &[&Place],
     ) {
         if let Some(local) = def {
             self.remove(&local);
@@ -1043,13 +1043,13 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
     indices[..func.param_count].fill(IndexFact::Dynamic);
     def_counts[..func.param_count].fill(1);
     let mut loan_ends = Vec::with_capacity(n);
-    for b in 0..n {
+    for block in &func.blocks {
         cur.clear();
-        for_each_successor(&func.blocks[b].terminator, |succ| {
+        for_each_successor(&block.terminator, |succ| {
             cur.merge(&live_in[succ.index()]);
         });
         reads.clear();
-        let t_def = visit_term_uses_and_def(&func.blocks[b].terminator, |p| reads.push(p));
+        let t_def = visit_term_uses_and_def(&block.terminator, |p| reads.push(p));
         if let Some(d) = t_def {
             def_counts[d.index()] += 1;
             indices[d.index()] = IndexFact::Dynamic;
@@ -1059,7 +1059,7 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
             cur.add_place_read(place);
         }
 
-        let stmts = &func.blocks[b].stmts;
+        let stmts = &block.stmts;
         let mut ends = Vec::with_capacity(stmts.len());
         for i in (0..stmts.len()).rev() {
             if let Some(d) = cur.before_stmt(&stmts[i], &mut reads, Some((i, &mut ends))) {
