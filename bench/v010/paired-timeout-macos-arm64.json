@@ -4,6 +4,31 @@
   "baseline_commit": "4df2efce",
   "candidate_branch": "v0.0.10/integration",
   "timeout_seconds": 5,
+  "attribution_correction": {
+    "date": "2026-12-28",
+    "raw_field": "next_candidate_failure",
+    "corrected_build": "baseline",
+    "corrected_pair": 3,
+    "corrected_trial": 5,
+    "order_in_pair": "first",
+    "evidence": {
+      "alternating_order": "The driver runs baseline then candidate in pair 1, candidate then baseline in pair 2, and reverses the list after every pair. Pair 3 therefore runs baseline first (trial 5), so the record after pair 2 belongs to baseline.",
+      "worker_evidence": {
+        "failure_parked_threads": 6,
+        "baseline_parked_threads": [6, 6],
+        "candidate_parked_threads": [20, 20]
+      },
+      "memory_evidence_kib": {
+        "failure_drained_rss_kib": 70768,
+        "baseline_drained_rss_kib": [70816, 70800],
+        "candidate_drained_rss_kib": [6128, 6096]
+      }
+    },
+    "limitations": [
+      "The raw failure record did not store a binary hash. Attribution rests on the alternating schedule, the 6-thread server and 70,768 KiB retained RSS, all matching baseline records; no candidate record had fewer than 20 threads or retained more than 6,128 KiB.",
+      "The raw key next_candidate_failure is kept unchanged to preserve the trace; it does not describe the corrected attribution."
+    ]
+  },
   "alternating_completed": [
     {
       "pair": 1,

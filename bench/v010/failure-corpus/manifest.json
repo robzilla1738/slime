@@ -1,0 +1,1868 @@
+{
+  "schema": "slime-v010-failure-corpus/1",
+  "owner_order": "R02",
+  "created_from_revision": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+  "description": "Frozen reproductions, valid counterparts, expected diagnostic/span/output/final state, baseline proof, and missing-source inventories for Slime v0.1.0 corpus capture.",
+  "baselines": {
+    "v0.1.0/integration@be386d0b": {
+      "commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "observation_file": "inventory/baseline_be386d0b.json"
+    },
+    "v0.0.9/integration@4df2efce": {
+      "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+      "observation_file": "inventory/baseline_4df2efce.json"
+    }
+  },
+  "sets": {
+    "supplied_reproductions": {
+      "count": 13,
+      "provenance": "docs/v0.1.0/evidence/0.0.10"
+    },
+    "valid_counterparts": {
+      "count": 6,
+      "rule": "at least one valid counterpart per rejected pattern"
+    },
+    "private_holdout": {
+      "separate": true,
+      "manifest": "holdout/manifest.json",
+      "in_public_counts": false
+    }
+  },
+  "inventory": {
+    "linux_ownership": {
+      "path": "inventory/linux_ownership_inventory.json"
+    },
+    "everyday_sets": {
+      "path": "inventory/everyday_sets.json"
+    },
+    "duplicates": {
+      "path": "inventory/duplicates.json"
+    },
+    "baselines": {
+      "path": "inventory/baselines.json"
+    }
+  },
+  "cases": [
+    {
+      "id": "supplied/move",
+      "set": "supplied_reproductions",
+      "kind": "check_only",
+      "expect": "reject",
+      "path": "cases/supplied/move.slime",
+      "sha256": "8c76390e63dba641929b9789692f8c4004103a9971b43916ca75ce43a43b2833",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/move.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "move.slime",
+              "start_line": 6,
+              "start_col": 17,
+              "end_line": 6,
+              "end_col": 18,
+              "start_byte": 179,
+              "end_byte": 180,
+              "message": "cannot move `v` while `s` holds an active borrowed view of `v`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0404"
+              ]
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at move.slime:6:17"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "owner-move-while-view-live",
+      "counterparts": [
+        "counterparts/move_last_use"
+      ]
+    },
+    {
+      "id": "supplied/check-only/loop",
+      "set": "supplied_reproductions",
+      "kind": "check_only",
+      "expect": "reject",
+      "path": "cases/supplied/check-only/loop.slime",
+      "sha256": "7b64211a83fe6d710b9b2a0559a59f379de9f07cbf03a1290ac4b6649423c870",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/check-only/loop.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "loop.slime",
+              "start_line": 4,
+              "start_col": 30,
+              "end_line": 4,
+              "end_col": 31,
+              "start_byte": 131,
+              "end_byte": 132,
+              "message": "cannot move `o` while `parts` holds an active borrowed view of `o`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at loop.slime:4:30"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at loop.slime:4:30"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "loop-break-owner-move-with-live-view",
+      "counterparts": [
+        "counterparts/loop_last_use"
+      ]
+    },
+    {
+      "id": "supplied/check-only/entry",
+      "set": "supplied_reproductions",
+      "kind": "check_only",
+      "expect": "reject",
+      "path": "cases/supplied/check-only/entry.slime",
+      "sha256": "cb328ceb43344857791654f8a0140fc8511825ced67507f8f78f637dc739b74f",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/check-only/entry.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "entry.slime",
+              "start_line": 5,
+              "start_col": 36,
+              "end_line": 5,
+              "end_col": 37,
+              "start_byte": 177,
+              "end_byte": 178,
+              "message": "cannot move `o` while `parts` holds an active borrowed view of `o`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at entry.slime:5:36"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at entry.slime:5:36"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "map-entry-owner-move-with-live-view",
+      "counterparts": [
+        "counterparts/entry_last_use"
+      ]
+    },
+    {
+      "id": "supplied/check-only/insert",
+      "set": "supplied_reproductions",
+      "kind": "check_only",
+      "expect": "reject",
+      "path": "cases/supplied/check-only/insert.slime",
+      "sha256": "182f34f96484984effbfeaa0d9bbaae137c7a3aba6977936426cb560ff346c97",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/check-only/insert.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "insert.slime",
+              "start_line": 6,
+              "start_col": 5,
+              "end_line": 6,
+              "end_col": 6,
+              "start_byte": 166,
+              "end_byte": 167,
+              "message_contains": [
+                "cannot mutate `s`"
+              ]
+            },
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "insert.slime",
+              "start_line": 7,
+              "start_col": 5,
+              "end_line": 7,
+              "end_col": 6,
+              "start_byte": 180,
+              "end_byte": 181,
+              "message_contains": [
+                "cannot mutate `s`"
+              ]
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at insert.slime:6:5",
+            "missing expected diagnostic[1] E0404 at insert.slime:7:5"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at insert.slime:6:5",
+            "missing expected diagnostic[1] E0404 at insert.slime:7:5"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "stored-view-insert-then-mutate",
+      "counterparts": [
+        "counterparts/insert_last_use"
+      ]
+    },
+    {
+      "id": "supplied/sort",
+      "set": "supplied_reproductions",
+      "kind": "accept_check",
+      "expect": "accept_check",
+      "path": "cases/supplied/sort.slime",
+      "sha256": "4869e5c83118f2712b6b5560b6b1406a99be99e88023dcb8ecf4caf9b2feafca",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/sort.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": null,
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 1 != 0",
+            "unexpected diagnostic E_ALIAS_CONFLICT at sort.slime:9:32"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E_ALIAS_CONFLICT"
+              ]
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "nested-map-mutable-sort",
+      "counterparts": [
+        "counterparts/sort_direct"
+      ]
+    },
+    {
+      "id": "supplied/sort-team",
+      "set": "supplied_reproductions",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/supplied/sort-team.slime",
+      "sha256": "dac59f2e0f60496122c333ddc6239e5fd96bc625680ca037468a4b52966e43b2",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/sort-team.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "bo\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 1 != 0",
+            "unexpected diagnostic E_ALIAS_CONFLICT at sort-team.slime:7:9",
+            "run vm: exit 1 != 0",
+            "run jit: exit 1 != 0",
+            "run native: exit 1 != 0"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E_ALIAS_CONFLICT"
+              ]
+            },
+            "run": {
+              "jit": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)"
+              },
+              "native": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)"
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "sort-field-of-borrowed-row",
+      "counterparts": [
+        "counterparts/sort_team_local"
+      ]
+    },
+    {
+      "id": "supplied/decimal",
+      "set": "supplied_reproductions",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/supplied/decimal.slime",
+      "sha256": "c225e4a69e118d809120ea62bd80867d89471813cb8246f8eea0a634a1f3d3a2",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/decimal.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout_contract": "decimal_shortest",
+          "f64_bits": [
+            [
+              0,
+              "3f50624dd2f1a9fc"
+            ],
+            [
+              1,
+              "43abc16d674ec800"
+            ]
+          ],
+          "exact_lines": [
+            [
+              2,
+              "19.995"
+            ],
+            [
+              3,
+              "19.995"
+            ]
+          ],
+          "require_identical": true,
+          "canonical_stdout": "0.001\n1000000000000000000\n19.995\n19.995\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "run vm: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+            "run jit: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+            "run native: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+            "backend outputs differ"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "0.00\nInf\n20.00\n19.995\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "0.00\nInf\n20.00\n19.995000000000001\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "0.00\nInf\n20.00\n19.995\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "run vm: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+            "run jit: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+            "run native: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+            "backend outputs differ"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "0.00\nInf\n20.00\n19.995\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "0.00\nInf\n20.00\n19.995000000000001\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "0.00\nInf\n20.00\n19.995\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      }
+    },
+    {
+      "id": "supplied/control",
+      "set": "supplied_reproductions",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/supplied/control.slime",
+      "sha256": "149abee2b29c009e6948fe216cd2b1be3930ed876a55b85f60f5de607c3f9181",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/control.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "42\n",
+          "per_backend": {
+            "vm": {
+              "allowed": [
+                {
+                  "exit": 1,
+                  "stdout": "",
+                  "error_code": "E0426",
+                  "message_contains": [
+                    "E0426",
+                    "parked-task",
+                    "--backend"
+                  ]
+                },
+                {
+                  "exit": 0,
+                  "stdout": "42\n"
+                }
+              ]
+            },
+            "jit": {
+              "exit": 0,
+              "stdout": "42\n"
+            },
+            "native": {
+              "exit": 0,
+              "stdout": "42\n"
+            }
+          }
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "two-slot-task-parked-wait"
+    },
+    {
+      "id": "supplied/refill",
+      "set": "supplied_reproductions",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/supplied/refill.slime",
+      "sha256": "a2b7a107d9a3bb55dc68a7d0ce2d971f296d0e70912068e4015329fa5829be51",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/refill.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "42\n",
+          "per_backend": {
+            "vm": {
+              "allowed": [
+                {
+                  "exit": 1,
+                  "stdout": "",
+                  "error_code": "E0426",
+                  "message_contains": [
+                    "E0426",
+                    "parked-task",
+                    "--backend"
+                  ]
+                },
+                {
+                  "exit": 0,
+                  "stdout": "42\n"
+                }
+              ]
+            },
+            "jit": {
+              "exit": 0,
+              "stdout": "42\n"
+            },
+            "native": {
+              "exit": 0,
+              "stdout": "42\n"
+            }
+          }
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "run jit: stdout '1\\n' != expected"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "1\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "run jit: stdout '1\\n' != expected"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "1\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "two-slot-task-parked-wait",
+      "counterparts": [
+        "supplied/control"
+      ]
+    },
+    {
+      "id": "supplied/controlforever",
+      "set": "supplied_reproductions",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/supplied/controlforever.slime",
+      "sha256": "9765e2bd864a4e6f4e6f10072d3b13ac4ad38cb46d39ac8b4b4b4be813c725ef",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/controlforever.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "42\n",
+          "per_backend": {
+            "vm": {
+              "allowed": [
+                {
+                  "exit": 1,
+                  "stdout": "",
+                  "error_code": "E0426",
+                  "message_contains": [
+                    "E0426",
+                    "parked-task",
+                    "--backend"
+                  ]
+                },
+                {
+                  "exit": 0,
+                  "stdout": "42\n"
+                }
+              ]
+            },
+            "jit": {
+              "exit": 0,
+              "stdout": "42\n"
+            },
+            "native": {
+              "exit": 0,
+              "stdout": "42\n"
+            }
+          }
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "two-slot-task-parked-wait"
+    },
+    {
+      "id": "supplied/forever",
+      "set": "supplied_reproductions",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/supplied/forever.slime",
+      "sha256": "83dc27f632c20923751941ea750be01b09ed0914eea4912d3af08a32408667d6",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/forever.slime"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "42\n",
+          "per_backend": {
+            "vm": {
+              "allowed": [
+                {
+                  "exit": 1,
+                  "stdout": "",
+                  "error_code": "E0426",
+                  "message_contains": [
+                    "E0426",
+                    "parked-task",
+                    "--backend"
+                  ]
+                },
+                {
+                  "exit": 0,
+                  "stdout": "42\n"
+                }
+              ]
+            },
+            "jit": {
+              "exit": 0,
+              "stdout": "42\n"
+            },
+            "native": {
+              "exit": 0,
+              "stdout": "42\n"
+            }
+          }
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "run jit: timed out"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": null,
+                "timed_out": true,
+                "stdout": "",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "run jit: timed out"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": null,
+                "timed_out": true,
+                "stdout": "",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "42\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr_code": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / C"
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "two-slot-task-parked-wait",
+      "counterparts": [
+        "supplied/controlforever"
+      ],
+      "timeout": 8
+    },
+    {
+      "id": "supplied/http",
+      "set": "supplied_reproductions",
+      "kind": "package_check",
+      "expect": "accept_check",
+      "path": "cases/supplied/http",
+      "sha256": "c58c5cf7f0c22bf5081ecf080b6748f0dc5632f1f37063afac018b2ad195d3dc",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/http"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": null,
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 1 != 0",
+            "unexpected diagnostic E0409 at std/http.slime:1459:21"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0409"
+              ]
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "std-http-edition-05-import"
+    },
+    {
+      "id": "supplied/clipboard",
+      "set": "supplied_reproductions",
+      "kind": "native_clipboard",
+      "expect": "accept_run",
+      "path": "cases/supplied/clipboard.c",
+      "sha256": "06cbb7822e5f5522aff69423703b9630d858a1331be25212579ac216c5b251ae",
+      "source": {
+        "path": "docs/v0.1.0/evidence/0.0.10/clipboard.c"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": [],
+          "note": "native C harness; no Slime check"
+        },
+        "run": {
+          "exit": 0,
+          "stdout": "sent=4095 received=4095 status=0 exact=1\nsent=4096 received=4096 status=0 exact=1\nsent=4097 received=4097 status=0 exact=1\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "binary_built_outside_fixture_dir": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "stdout 'sent=4095 received=4095 status=0 exact=1\\nsent=4096 received=4095 status=0 exact=0\\nsent=4097 received=4095 status=0 exact=0\\n' != expected",
+            "exit 1 != 0"
+          ],
+          "observed_summary": {
+            "run": {
+              "exit": 1,
+              "timed_out": false,
+              "stdout": "sent=4095 received=4095 status=0 exact=1\nsent=4096 received=4095 status=0 exact=0\nsent=4097 received=4095 status=0 exact=0\n"
+            },
+            "compile": {
+              "exit": 0
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "stdout 'sent=4095 received=4095 status=0 exact=1\\nsent=4096 received=4095 status=0 exact=0\\nsent=4097 received=4095 status=0 exact=0\\n' != expected",
+            "exit 1 != 0"
+          ],
+          "observed_summary": {
+            "run": {
+              "exit": 1,
+              "timed_out": false,
+              "stdout": "sent=4095 received=4095 status=0 exact=1\nsent=4096 received=4095 status=0 exact=0\nsent=4097 received=4095 status=0 exact=0\n"
+            },
+            "compile": {
+              "exit": 0
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "pattern": "headless-clipboard-utf8-boundary",
+      "timeout": 30
+    },
+    {
+      "id": "counterparts/move_last_use",
+      "set": "valid_counterparts",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/counterparts/move_last_use.slime",
+      "sha256": "55e216158b4dfb14869ab226ffaf3b8a335e0ed3def5ef98eea813f3e96836f3",
+      "source": {
+        "origin": "R02 valid counterpart for supplied/move"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "alpha alpha alpha alpha alpha\n0\n20\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "supplied/move"
+      ]
+    },
+    {
+      "id": "counterparts/loop_last_use",
+      "set": "valid_counterparts",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/counterparts/loop_last_use.slime",
+      "sha256": "bbab06a8a2da92e703ef1eeefa4283cb25b621387faac0881b4400ba06fc1e46",
+      "source": {
+        "origin": "R02 valid counterpart for supplied/check-only/loop"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "supplied/check-only/loop"
+      ]
+    },
+    {
+      "id": "counterparts/entry_last_use",
+      "set": "valid_counterparts",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/counterparts/entry_last_use.slime",
+      "sha256": "60433bf784cd2010be9498b19c81d40744f2a3270a9d4b8b9adc273e8c61b66f",
+      "source": {
+        "origin": "R02 valid counterpart for supplied/check-only/entry"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "alpha alpha alpha alpha alpha\n20\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n20\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n20\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n20\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n20\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n20\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha alpha alpha alpha alpha\n20\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "supplied/check-only/entry"
+      ]
+    },
+    {
+      "id": "counterparts/insert_last_use",
+      "set": "valid_counterparts",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/counterparts/insert_last_use.slime",
+      "sha256": "f5b91f0b481c2ebcc0e6015ea31de5e002cead95d693eda16db35451fc3860c7",
+      "source": {
+        "origin": "R02 valid counterpart for supplied/check-only/insert"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "alpha beta alpha beta alpha beta\n41\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha beta alpha beta alpha beta\n41\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha beta alpha beta alpha beta\n41\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha beta alpha beta alpha beta\n41\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha beta alpha beta alpha beta\n41\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha beta alpha beta alpha beta\n41\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "alpha beta alpha beta alpha beta\n41\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "supplied/check-only/insert"
+      ]
+    },
+    {
+      "id": "counterparts/sort_direct",
+      "set": "valid_counterparts",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/counterparts/sort_direct.slime",
+      "sha256": "abd14ca195d9484c85457ca0ea77f6485fb1f5f2127c0e3d707b185d81f55207",
+      "source": {
+        "origin": "R02 valid counterpart for supplied/sort"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "a 10\nb 20\nc 30\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "a 10\nb 20\nc 30\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "a 10\nb 20\nc 30\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "a 10\nb 20\nc 30\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "a 10\nb 20\nc 30\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "a 10\nb 20\nc 30\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "a 10\nb 20\nc 30\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "supplied/sort"
+      ]
+    },
+    {
+      "id": "counterparts/sort_team_local",
+      "set": "valid_counterparts",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/counterparts/sort_team_local.slime",
+      "sha256": "098aa62497f9285535f2d39f778d2f7ed394b11982af7427f9e9728651271b1a",
+      "source": {
+        "origin": "R02 valid counterpart for supplied/sort-team"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "bo\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "bo\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "inventory/baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "supplied/sort-team"
+      ]
+    }
+  ]
+}

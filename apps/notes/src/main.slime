@@ -10,8 +10,19 @@
 mod notes
 mod editor
 use editor.{draw_editor, place_cursor}
-use notes.{ID_NOTE_EDITOR, ID_OPEN_BTN, ID_SAVE_BTN, ID_THEME_CHK, MENU_EDIT_PASTE, NotesApp}
+use notes.{
+    ID_CONFIRM_CANCEL_BTN,
+    ID_CONFIRM_DISCARD_BTN,
+    ID_CONFIRM_SAVE_BTN,
+    ID_NOTE_EDITOR,
+    ID_OPEN_BTN,
+    ID_SAVE_BTN,
+    ID_THEME_CHK,
+    MENU_EDIT_PASTE,
+    NotesApp,
+}
 use std.ui.{
+    ConfirmChoice,
     KeyModifiers,
     UiDrawCmd,
     UiFrame,
@@ -23,6 +34,9 @@ use std.ui.{
     map_sdl_mods,
     rgba_u32,
 }
+
+const READ_CHUNK_BYTES: usize = 1048576usize
+const MAX_NOTE_BYTES: usize = 67108864usize
 
 fn reset_event(mut frame: UiFrame) {
     frame.key = UiKey.None
@@ -178,17 +192,53 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
     if app.pending_open || frame.has_open_file_request() {
         app.pending_open = false
         match win.open_file_dialog(app.filename.as_str(), "*.txt") {
-            Ok(f) => {
-                match f.read(0u64, 4194304usize) {
-                    Ok(bytes) => {
-                        match bytes_to_utf8_string(bytes.as_slice()) {
-                            Some(txt) => app.load_file("note.txt", txt.as_str()),
-                            None => app.dialog.show("Open failed", "File is not valid UTF-8."),
-                        }
-                    },
-                    Err(_) => app.dialog.show("Open failed", "Could not read file."),
+            Ok(mut f) => {
+                let picked = win.event_text()
+                let fname = if picked.len() > 0usize {
+                    picked
+                } else {
+                    String.from("Untitled.txt")
+                }
+                let mut all: Vec<u8> = Vec.new()
+                let mut offset = 0u64
+                let mut total = 0usize
+                let mut failed = false
+                let mut too_large = false
+                loop {
+                    match f.read(offset, READ_CHUNK_BYTES) {
+                        Ok(chunk) => {
+                            let n = chunk.len()
+                            if n == 0usize { break }
+                            if n > MAX_NOTE_BYTES - total {
+                                too_large = true
+                                break
+                            }
+                            all.reserve(n)
+                            let mut j = 0usize
+                            while j < n {
+                                all.push(chunk[j])
+                                j = j + 1usize
+                            }
+                            total = total + n
+                            offset = offset + n.to_u64()
+                        },
+                        Err(_) => {
+                            failed = true
+                            break
+                        },
+                    }
                 }
                 let _ = f.close()
+                if too_large {
+                    app.dialog.show("Open failed", "File is too large (limit 64 MiB).")
+                } else if failed {
+                    app.dialog.show("Open failed", "Could not read file.")
+                } else {
+                    match bytes_to_utf8_string(all.as_slice()) {
+                        Some(txt) => app.offer_open(fname.as_str(), txt.as_str()),
+                        None => app.dialog.show("Open failed", "File is not valid UTF-8."),
+                    }
+                }
             },
             Err(_) => { app.pending_open = false },
         }
@@ -196,20 +246,35 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
         app.pending_save = false
         match win.save_file_dialog(app.filename.as_str(), "*.txt") {
             Ok(mut f) => {
+                let picked = win.event_text()
+                let fname = if picked.len() > 0usize {
+                    picked
+                } else {
+                    app.filename.clone()
+                }
                 let raw = app.editor.text.clone()
-                let fname = app.filename.clone()
+                let mut saved_ok = false
                 match f.write(raw.as_bytes()) {
                     Ok(n) if n == raw.len() => {
-                        let _ = app.complete_save(fname.as_str())
+                        match f.close() {
+                            Ok(_) => { saved_ok = true },
+                            Err(_) => {
+                                app.note_save_failed("Could not finish saving file. The original is unchanged.")
+                            },
+                        }
                     },
                     _ => {
-                        app.pending_save = false
-                        app.dialog.show("Save failed", "Could not write file.")
+                        let _ = f.close()
+                        app.note_save_failed("Could not write file. The original is unchanged.")
                     },
                 }
-                let _ = f.close()
+                if saved_ok {
+                    app.note_saved(fname.as_str())
+                }
             },
-            Err(_) => { app.pending_save = false },
+            Err(_) => {
+                app.cancel_save()
+            },
         }
     } else {
         return false
@@ -282,6 +347,57 @@ pub fn run_self_test() -> bool {
     let written = app.complete_save("note.txt")
     if written.as_str() != "Hello Slime 東京!" || app.dirty { return false }
 
+    // Unsaved work: New asks, Escape cancels, Discard starts a fresh note.
+    app.load_file("diary.txt", "keep")
+    reset_event(mut frame)
+    frame.focused_id = ID_NOTE_EDITOR
+    frame.key = UiKey.Char
+    frame.mods = none
+    frame.text_input = String.from("x")
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.text.as_str() != "keepx" || !app.dirty { return false }
+    reset_event(mut frame)
+    app.request_new()
+    if !app.confirm.open || app.editor.text.as_str() != "keepx" { return false }
+    reset_event(mut frame)
+    frame.key = UiKey.Escape
+    app.render(mut frame, 800.0, 600.0)
+    if app.confirm.open || app.editor.text.as_str() != "keepx" || !app.dirty { return false }
+    reset_event(mut frame)
+    app.request_new()
+    app.choose_confirm(ConfirmChoice.Secondary)
+    app.render(mut frame, 800.0, 600.0)
+    if app.editor.text.as_str() != "" || app.dirty || app.filename.as_str() != "Untitled.txt" { return false }
+
+    // Save continues the pending New action only after the save succeeds.
+    app.load_file("diary.txt", "draft")
+    reset_event(mut frame)
+    frame.focused_id = ID_NOTE_EDITOR
+    frame.key = UiKey.Char
+    frame.mods = none
+    frame.text_input = String.from("!")
+    app.render(mut frame, 800.0, 600.0)
+    if !app.dirty || app.editor.text.as_str() != "draft!" { return false }
+    app.request_new()
+    app.choose_confirm(ConfirmChoice.Primary)
+    reset_event(mut frame)
+    app.render(mut frame, 800.0, 600.0)
+    if !frame.has_save_file_request() || !app.pending_save { return false }
+    app.note_saved("diary.txt")
+    if app.editor.text.as_str() != "" || app.dirty || app.filename.as_str() != "Untitled.txt" { return false }
+
+    // A failed save keeps the document, its true name and dirty state.
+    app.load_file("diary.txt", "draft")
+    reset_event(mut frame)
+    frame.focused_id = ID_NOTE_EDITOR
+    frame.key = UiKey.Char
+    frame.mods = none
+    frame.text_input = String.from("!")
+    app.render(mut frame, 800.0, 600.0)
+    app.note_save_failed("Could not finish saving file.")
+    if !app.dirty || app.filename.as_str() != "diary.txt" || app.editor.text.as_str() != "draft!" { return false }
+    app.dialog.close()
+
     app.toggle_theme()
     reset_event(mut frame)
     app.render(mut frame, 800.0, 600.0)
@@ -326,7 +442,9 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
             if test_mode { break }
             continue
         }
-        if kind == 2u32 { break }
+        if kind == 2u32 {
+            if app.request_close() { break }
+        }
         if kind == 7u32 {
             frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
             pointer_moved = true
@@ -363,7 +481,7 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
             let btn = win.event_u32(3u32)
             frame.pointer_pressed = btn == 1u32
             frame.right_pressed = btn == 3u32
-            if frame.pointer_pressed && app.open_menu < 0 && !app.ctx_menu.open {
+            if frame.pointer_pressed && app.open_menu < 0 && !app.ctx_menu.open && !app.confirm.open {
                 if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
                     place_cursor(win, mut app.editor, rect, frame.pointer, app.scroll.offset_y)
                 }
@@ -394,9 +512,15 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
             if act == 2u32 {
                 frame.focused_id = target
             } else if target == ID_SAVE_BTN && act == 1u32 {
-                app.pending_save = true
+                app.request_save(mut frame)
             } else if target == ID_OPEN_BTN && act == 1u32 {
-                app.pending_open = true
+                app.request_open(mut frame)
+            } else if target == ID_CONFIRM_SAVE_BTN && act == 1u32 {
+                app.choose_confirm(ConfirmChoice.Primary)
+            } else if target == ID_CONFIRM_DISCARD_BTN && act == 1u32 {
+                app.choose_confirm(ConfirmChoice.Secondary)
+            } else if target == ID_CONFIRM_CANCEL_BTN && act == 1u32 {
+                app.choose_confirm(ConfirmChoice.Cancel)
             } else if target == ID_THEME_CHK && (act == 1u32 || act == 4u32) {
                 app.toggle_theme()
             } else if target == ID_NOTE_EDITOR && act == 3u32 {
@@ -412,6 +536,7 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
             reset_event(mut frame)
             app.render(mut frame, width, height)
         }
+        if app.close_approved { break }
         if editing && frame.focused_id != ID_NOTE_EDITOR {
             let _ = app.editor.cancel_preedit()
             let _ = win.text_input_stop()
