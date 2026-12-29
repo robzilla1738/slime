@@ -106,27 +106,6 @@
    "since": "2026-12-29T04:41:50Z",
    "until": "2026-12-29T16:41:50Z"
   },
-  "R06": {
-   "agent": "ember",
-   "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
-   "since": "2026-12-29T04:41:53Z",
-   "until": "2026-12-29T16:51:57Z",
-   "writes": [
-    "crates/slime-cli/src/commands.rs",
-    "crates/slime-cli/src/debugging.rs",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/src/test_watch.rs",
-    "crates/slime-diagnostics/src/source.rs",
-    "crates/slime-hir/src/std_imports.rs",
-    "crates/slime-llvm/src/debug.rs",
-    "crates/slime-lower/src/lib.rs",
-    "crates/slime-pkg/src/linked_source.rs",
-    "crates/slime-stdlib/Cargo.toml",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-wasm/src/vfs.rs",
-    "std/http.slime"
-   ]
-  },
   "R08": {
    "agent": "iris",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
@@ -226,6 +205,29 @@
  "held": {},
  "provisional": {},
  "review": {
+  "R06": {
+   "agent": "ember",
+   "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
+   "commit": "48edbc201ee2427a30eec4fd692a301c6bea5aec",
+   "evidence": "docs/v0.1.0/evidence/orders/R06/README.md",
+   "since": "2026-12-29T04:41:53Z",
+   "submitted": "2026-12-29T05:21:36Z",
+   "writes": [
+    "crates/slime-cli/src/commands.rs",
+    "crates/slime-cli/src/debugging.rs",
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/src/test_watch.rs",
+    "crates/slime-diagnostics/src/source.rs",
+    "crates/slime-hir/src/std_imports.rs",
+    "crates/slime-llvm/src/debug.rs",
+    "crates/slime-lower/src/lib.rs",
+    "crates/slime-pkg/src/linked_source.rs",
+    "crates/slime-stdlib/Cargo.toml",
+    "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-wasm/src/vfs.rs",
+    "std/http.slime"
+   ]
+  },
   "R17": {
    "agent": "jade",
    "branch": "v0.1.0/work/R17-eliminate-silent-language-errors",
