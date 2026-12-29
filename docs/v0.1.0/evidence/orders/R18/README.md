@@ -128,3 +128,19 @@ The full debug repository run at b2ad6a87 passed all 100,000 edits across
 took 391.13 s including comparisons with a clean database after each edit.
 The local log SHA-256 was
 `fa1adf77298980aca62f0dde1d09d57bbc69b9304eeba433c439a1ae7629dba6`.
+
+## Combined local checks
+
+At 524f751f on macOS arm64, strict workspace Clippy passed. The database
+controls passed 10,000 mixed edits and 100,000 repository edits across 1,161
+source files. Six large native project tests passed with one release code
+generation unit. The frozen everyday gate retained 30 of 40 on the first run
+and 31 after one repair. The original owner-authored set remains unavailable.
+The local log SHA-256 values were
+`dd8dbb775147cdf088462d21a7fef2061d63026dbdf4a96bb618245b826042a6`
+and `e51f4e1a72d5904dfd66e2e0f36e0fd2daef3155e0e62e3263771631efe8a60b`.
+
+At merged rehearsal 6037e7cf7245e718db3f3fa475b31b86fd53c780, the
+macOS R15 SDK packed to 8,396,399 bytes and passed offline package examples,
+Dispatch, rollback and second-project vendoring. Linux size and timing
+qualification on the latest compiler remains pending.
