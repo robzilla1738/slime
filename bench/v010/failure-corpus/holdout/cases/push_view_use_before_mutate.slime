@@ -1,0 +1,10 @@
+fn main() {
+    let mut buffer = String.from("holdout-push-holdout-push-holdout")
+    let mut views: Vec<str> = Vec.new()
+    views.push(buffer.as_str())
+    let kept = views[0]
+    println(kept)
+    buffer.clear()
+    buffer.push_str("after")
+    println(buffer)
+}

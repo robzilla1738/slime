@@ -54,6 +54,7 @@ typedef struct {
 typedef struct {
     uint64_t              win;
     slime_desktop_event_t last_ev;
+    char                 *picked_name;
     staged_a11y_t        *a11y;
     size_t                a11y_len;
     size_t                a11y_cap;
@@ -289,6 +290,7 @@ int32_t slime_cap_desktop_close(uint64_t win) {
         free(slot->a11y);
         clear_menu(slot);
         free(slot->menu);
+        free(slot->picked_name);
         memset(slot, 0, sizeof(*slot));
     }
     flush_record_locked();
@@ -299,6 +301,13 @@ int32_t slime_cap_desktop_close(uint64_t win) {
 int32_t slime_cap_desktop_next_event(uint64_t win, int32_t timeout_ms, uint32_t *out_kind) {
     if (!out_kind) return SLIME_IO_ERR_INVALID_INPUT;
     *out_kind = 0u;
+    pthread_mutex_lock(&s_lock);
+    win_slot_t *slot_before = find_slot(win);
+    if (slot_before) {
+        free(slot_before->picked_name);
+        slot_before->picked_name = NULL;
+    }
+    pthread_mutex_unlock(&s_lock);
     slime_desktop_event_t ev;
     memset(&ev, 0, sizeof(ev));
     slime_io_err_t err = slime_desktop_next_event(cap_desktop(), win, timeout_ms, &ev);
@@ -364,7 +373,15 @@ int32_t slime_cap_desktop_event_text(uint64_t win, uint8_t **out_ptr, uint64_t *
     *out_len = 0u;
     pthread_mutex_lock(&s_lock);
     win_slot_t *slot = find_slot(win);
-    if (slot && slot->last_ev.text_len > 0u) {
+    if (slot && slot->picked_name) {
+        size_t n = strlen(slot->picked_name);
+        uint8_t *buf = (uint8_t *)malloc(n ? n : 1u);
+        if (buf) {
+            if (n) memcpy(buf, slot->picked_name, n);
+            *out_ptr = buf;
+            *out_len = (uint64_t)n;
+        }
+    } else if (slot && slot->last_ev.text_len > 0u) {
         size_t n = slot->last_ev.text_len;
         if (n >= SLIME_DESKTOP_TEXT_MAX) n = SLIME_DESKTOP_TEXT_MAX - 1u;
         uint8_t *buf = (uint8_t *)malloc(n);
@@ -406,11 +423,14 @@ int32_t slime_cap_desktop_clipboard_get(uint64_t win, uint8_t **out_ptr, uint64_
     if (!buf) return SLIME_IO_ERR_NO_SPACE;
     size_t got = 0u;
     slime_io_err_t err = slime_desktop_clipboard_get(cap_desktop(), win, buf, cap, &got);
-    if (err == SLIME_IO_ERR_LIMIT_EXCEEDED && got > cap && got <= 16u * 1024u * 1024u) {
+    if (err == SLIME_IO_ERR_LIMIT_EXCEEDED && got > 0u && got <= (size_t)SLIME_DESKTOP_CLIPBOARD_MAX && cap <= got) {
+        if (got == SIZE_MAX) { free(buf); return SLIME_IO_ERR_NO_SPACE; }
         char *bigger = (char *)realloc(buf, got + 1u);
         if (!bigger) { free(buf); return SLIME_IO_ERR_NO_SPACE; }
         buf = bigger;
-        err = slime_desktop_clipboard_get(cap_desktop(), win, buf, got + 1u, &got);
+        size_t again = 0u;
+        err = slime_desktop_clipboard_get(cap_desktop(), win, buf, got + 1u, &again);
+        if (err == SLIME_IO_OK && again <= got) got = again;
     }
     if (err != SLIME_IO_OK) { free(buf); return (int32_t)err; }
     *out_ptr = (uint8_t *)buf;
@@ -419,6 +439,8 @@ int32_t slime_cap_desktop_clipboard_get(uint64_t win, uint8_t **out_ptr, uint64_
 }
 
 int32_t slime_cap_desktop_clipboard_set(uint64_t win, const uint8_t *ptr, uint64_t len) {
+    if (len > (uint64_t)SLIME_DESKTOP_CLIPBOARD_MAX) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+    if (len > (uint64_t)SIZE_MAX) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     return (int32_t)slime_desktop_clipboard_set(cap_desktop(), win, (const char *)ptr, (size_t)len);
 }
 
@@ -430,18 +452,46 @@ static int32_t dialog_common(
 ) {
     if (!out_file) return SLIME_IO_ERR_INVALID_INPUT;
     *out_file = 0u;
+    pthread_mutex_lock(&s_lock);
+    win_slot_t *slot = find_slot(win);
+    if (slot) {
+        free(slot->picked_name);
+        slot->picked_name = NULL;
+    }
+    pthread_mutex_unlock(&s_lock);
     char *dname = dup_slice_cstr(name_ptr, name_len);
     char *filt = dup_slice_cstr(filt_ptr, filt_len);
     if (!dname || !filt) { free(dname); free(filt); return SLIME_IO_ERR_NO_SPACE; }
-    char picked[512];
-    size_t plen = 0u;
     uint64_t fh = 0u;
     slime_io_err_t err = is_save
-        ? slime_desktop_save_file_dialog(cap_desktop(), win, dname, filt, &fh, picked, sizeof(picked), &plen)
-        : slime_desktop_open_file_dialog(cap_desktop(), win, dname, filt, &fh, picked, sizeof(picked), &plen);
+        ? slime_desktop_save_file_dialog(cap_desktop(), win, dname, filt, &fh, NULL, 0, NULL)
+        : slime_desktop_open_file_dialog(cap_desktop(), win, dname, filt, &fh, NULL, 0, NULL);
     free(dname);
     free(filt);
     if (err != SLIME_IO_OK) return (int32_t)err;
+    const char *display = NULL;
+    size_t display_len = 0u;
+    slime_io_err_t nerr = slime_desktop_file_display_name(cap_desktop(), fh, &display, &display_len);
+    if (nerr != SLIME_IO_OK || !display) {
+        (void)slime_desktop_file_close(cap_desktop(), fh);
+        return (int32_t)(nerr != SLIME_IO_OK ? nerr : SLIME_IO_ERR_IO);
+    }
+    char *dup = (char *)malloc(display_len + 1u);
+    if (!dup) {
+        (void)slime_desktop_file_close(cap_desktop(), fh);
+        return SLIME_IO_ERR_NO_SPACE;
+    }
+    memcpy(dup, display, display_len);
+    dup[display_len] = '\0';
+    pthread_mutex_lock(&s_lock);
+    win_slot_t *slot2 = find_slot(win);
+    if (slot2) {
+        free(slot2->picked_name);
+        slot2->picked_name = dup;
+    } else {
+        free(dup);
+    }
+    pthread_mutex_unlock(&s_lock);
     *out_file = fh;
     return SLIME_IO_OK;
 }

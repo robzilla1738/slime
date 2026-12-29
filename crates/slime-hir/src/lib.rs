@@ -30,4 +30,7 @@ pub use lower::{
 
 pub use scopes::ModuleScopes;
 pub use slime_syntax::Edition;
-pub use std_imports::{check_unresolved_imports, resolve_std_module, resolve_std_module_with_sources};
+pub use std_imports::{
+    attach_std_source_editions, check_unresolved_imports, register_std_sources, resolve_std_module,
+    resolve_std_module_with_sources,
+};
