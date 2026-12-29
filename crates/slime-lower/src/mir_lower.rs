@@ -4005,7 +4005,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             HirExprKind::Binary { op, lhs, rhs } => {
                 if *op == BinaryOp::And || *op == BinaryOp::Or {
-                    return self.lower_short_circuit(bc, *op == BinaryOp::And, lhs, rhs, span);
+                    return self.lower_short_circuit(bc, expr, span);
                 }
                 if let Some(mname) = match op {
                     BinaryOp::Add => Some("add"),
@@ -4670,51 +4670,52 @@ impl<'a> MirLowerCtx<'a> {
     fn lower_short_circuit(
         &mut self,
         bc: &mut BodyCtx,
-        is_and: bool,
-        lhs: &HirExpr,
-        rhs: &HirExpr,
+        expr: &HirExpr,
         span: MirSpan,
     ) -> Operand {
-        let l_op = self.lower_expr(bc, lhs);
-        let res = bc.new_temp(Type::Bool, span);
-        let rhs_bb = bc.func.add_block();
-        let short_bb = bc.func.add_block();
-        let join_bb = bc.func.add_block();
-        if is_and {
-            bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                cond: l_op,
-                then_block: rhs_bb,
-                else_block: short_bb,
-                span,
-            });
-        } else {
-            bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                cond: l_op,
-                then_block: short_bb,
-                else_block: rhs_bb,
-                span,
-            });
+        // Thread each operand to its true and false destinations. A chain of
+        // mixed && and || needs one result and no recursive lower_expr frames
+        // for the operators themselves (notably the editor's keyword list).
+        let result = bc.new_temp(Type::Bool, span);
+        let yes = bc.func.add_block();
+        let no = bc.func.add_block();
+        let join = bc.func.add_block();
+        let mut pending = vec![(expr, bc.cur_block, yes, no)];
+        while let Some((node, entry, on_true, on_false)) = pending.pop() {
+            if let HirExprKind::Binary { op: op @ (BinaryOp::And | BinaryOp::Or), lhs, rhs } = &node.kind {
+                // A projected row can replace the entire expression.
+                if !bc.row_overrides.contains_key(&node.id) {
+                    let next = bc.func.add_block();
+                    pending.push((rhs.as_ref(), next, on_true, on_false));
+                    let (pass, fail) = if *op == BinaryOp::And {
+                        (next, on_false)
+                    } else {
+                        (on_true, next)
+                    };
+                    pending.push((lhs.as_ref(), entry, pass, fail));
+                    continue;
+                }
+            }
+            bc.cur_block = entry;
+            bc.terminated = false;
+            let cond = self.lower_expr(bc, node);
+            if !bc.terminated {
+                bc.fork(cond, on_true, on_false, Self::mir_span(node.span));
+            }
         }
-        bc.cur_block = short_bb;
-        bc.emit(Statement::Assign {
-            place: Place::local(res),
-            rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(!is_and))),
-            span,
-        });
-        bc.func.block_mut(short_bb).set_term(Terminator::Goto(join_bb));
 
-        bc.cur_block = rhs_bb;
         bc.terminated = false;
-        let r_op = self.lower_expr(bc, rhs);
-        bc.emit(Statement::Assign {
-            place: Place::local(res),
-            rvalue: Rvalue::Use(r_op),
-            span,
-        });
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(join_bb));
-        bc.cur_block = join_bb;
-        bc.terminated = false;
-        Operand::Copy(Place::local(res))
+        for (block, value) in [(yes, true), (no, false)] {
+            bc.cur_block = block;
+            bc.emit(Statement::Assign {
+                place: Place::local(result),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(value))),
+                span,
+            });
+            bc.jumps(join);
+        }
+        bc.cur_block = join;
+        Operand::copy_local(result)
     }
 
     #[allow(clippy::too_many_arguments)]
