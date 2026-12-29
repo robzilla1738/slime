@@ -140,6 +140,50 @@ def vectors():
     ''', 'let joined = strs.join(",")', "assert joined.len() == 2usize*n-1usize", repeats=4)
 
 
+def iterations():
+    # A lazy adaptor alone performs no traversal. Consume the result and
+    # compare it with the closed-form answer for inputs 0, ..., n - 1.
+    setup = VECTOR + """
+        let sum = (n * (n - 1usize) / 2usize).to_u32()
+        let half = n / 2usize
+        let prefix = (half * (half - 1usize) / 2usize).to_u32()
+    """
+    for method, expression, expected in [
+        ("filter", "filter(|x| x < half.to_u32()).sum()", "prefix"),
+        ("map", "map(|x| x + 1u32).sum()", "sum + n.to_u32()"),
+        ("fold", "fold(10u32, |acc,x| acc + x)", "sum + 10u32"),
+        ("sum", "sum()", "sum"),
+        ("count", "filter(|x| x < half.to_u32()).count()", "half"),
+        ("any", "any(|x| x == n.to_u32() - 1u32)", "true"),
+        ("all", "all(|x| x < n.to_u32())", "true"),
+        ("skip", "skip(half).sum()", "sum - prefix"),
+        ("take", "take(half).sum()", "prefix"),
+        ("chain", "chain(v.iter()).sum()", "sum + sum"),
+        ("flat_map", "flat_map(|x| [x, x * 2u32]).sum()", "sum * 3u32"),
+        ("find", "find(|x| x == n.to_u32() - 1u32).unwrap()", "n.to_u32() - 1u32"),
+    ]:
+        yield Case("Iter." + method, setup, f"let answer = v.iter().{expression}",
+                   f"assert answer == {expected}", repeats=128)
+    for method, values, add in [
+        ("enumerate", "v.iter().enumerate()", "a.to_u32() + b"),
+        ("zip", "v.iter().zip(v.iter())", "a + b"),
+    ]:
+        operation = f"let mut total = 0u32\nfor (a,b) in {values} {{ total += {add} }}"
+        yield Case("Iter." + method, setup, operation, "assert total == sum + sum", repeats=64)
+    for method, chain, first in [
+        ("rev", "rev().collect()", "n.to_u32() - 1u32"),
+        ("collect", "map(|x| x + 1u32).collect()", "1u32"),
+    ]:
+        yield Case("Iter." + method, setup, f"let out: Vec<u32> = v.iter().{chain}",
+                   f"assert out.len() == n && out[0usize] == {first}")
+    for method, chain, expected in [
+        ("step_by", "step_by(2usize)", "prefix + prefix"),
+        ("rev", "rev()", "sum"),
+    ]:
+        operation = f"let mut total = 0u32\nfor i in (0usize..n).{chain} {{ total += i.to_u32() }}"
+        yield Case("Range." + method, setup, operation, f"assert total == {expected}", repeats=128)
+
+
 def associative():
     for owner, ty in [("Map", "Map<u32,u32>"), ("Set", "Set<u32>")]:
         create = f"let mut m: {ty} = {owner}.with_capacity(n)"
@@ -310,7 +354,7 @@ def inventory():
 
     names = set()
     contracts = tomllib.loads((ROOT / "contracts/v007_ops.toml").read_text())
-    receivers = {"Vec", "Map", "MapEntry", "Set", "Slice", "Array", "table", "columns"}
+    receivers = {"Vec", "Map", "MapEntry", "Set", "Slice", "Array", "table", "columns", "Iter", "Range"}
     for spec in contracts["builtins"]:
         types = set(spec.get("receivers", [spec.get("receiver")]))
         for owner in types & receivers:
@@ -324,6 +368,7 @@ def inventory():
 
 def cases():
     yield from vectors()
+    yield from iterations()
     yield from associative()
     yield from stores()
     yield from library()
@@ -377,7 +422,7 @@ def benchmark(binary, group, trials):
         hashes = [row[i * 8 + 1:(i + 1) * 8:2] for row in results]
         if any(row != hashes[0] for row in hashes):
             raise ValueError(f"{case.name} returned inconsistent answers")
-        medians = [statistics.median(column) for column in zip( * timings)]
+        medians = [statistics.median(column) for column in zip(*timings)]
         if min(medians) <= 0:
             failures.append(f"{case.name} below timer precision: {medians}")
             continue
