@@ -3637,6 +3637,8 @@ impl<'a> MirLowerCtx<'a> {
         operands
     }
 
+    // Keep this recursive dispatcher small. In debug builds the stack frame
+    // otherwise reserves the temporaries of every arm at every nested call.
     fn lower_expr_inner(&mut self, bc: &mut BodyCtx, expr: &HirExpr) -> Operand {
         let span = Self::mir_span(expr.span);
         if let Some(&ml) = bc.row_overrides.get(&expr.id) {
@@ -3664,106 +3666,7 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Literal(lit) => {
                 Operand::Const(self.lower_literal(lit, expr.id, expr.span, false))
             }
-            HirExprKind::Path { res, .. } => match res {
-                Resolution::Local(hl) => {
-                    if let Some(&ml) = bc.locals.get(hl) {
-                        if matches!(bc.func.locals[ml.index()].ty, Type::Struct(id) if self.t12.projected_rows.contains_key(&id)) {
-                            return self.unsupported_value(span, "select a field of the partial column row");
-                        }
-                        let is_view_expr = matches!(
-                            self.check.expr_types.get(&expr.id),
-                            Some(Ty::View(_) | Ty::MutView(_))
-                        );
-                        let mut p = Place::local(ml);
-                        if !is_view_expr
-                            && bc.is_ref_param.get(&ml).copied().unwrap_or(false)
-                        {
-                            p = p.deref();
-                        }
-                        self.read_place_op(&bc.func, p)
-                    } else if let Some(alias) = bc.template_aliases.get(hl) {
-                        let Some(fid) = self.named_function_instance(alias.reference, alias.definition, false) else {
-                            return self.unsupported_value(span, "cannot specialize this function value");
-                        };
-                        let ty = self.function_value_type(fid);
-                        bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
-                    } else if let Some((fid, captures)) = bc.callbacks.get(hl) {
-                        if !captures.is_empty() {
-                            return self.unsupported_value(span, "a callback with a captured environment cannot become a function pointer");
-                        }
-                        let fid = *fid;
-                        let ty = self.function_value_type(fid);
-                        bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
-                    } else {
-                        Operand::Const(ConstValue::Unit)
-                    }
-                }
-                Resolution::Def(did) if self.hir.consts.contains_key(did) => self.lower_constant(bc, *did),
-                Resolution::Def(did) if matches!(self.check.expr_types.get(&expr.id), Some(Ty::Fn { .. })) => {
-                    let Some(fid) = self.named_function_value(expr, *did) else {
-                        return self.unsupported_value(span, "cannot specialize this function value");
-                    };
-                    let ty = self.function_value_type(fid);
-                    bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
-                }
-                Resolution::Def(_) => Operand::Const(ConstValue::Unit),
-                Resolution::Variant(_, vidx) => {
-                    if let Some(eid) = self.enum_for_expr(expr.id) {
-                        let tmp = bc.new_temp(Type::Enum(eid), span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(tmp),
-                            rvalue: Rvalue::Aggregate {
-                                kind: AggregateKind::Enum {
-                                    enum_id: eid,
-                                    variant: *vidx as u32,
-                                },
-                                operands: Vec::new(),
-                            },
-                            span,
-                        });
-                        self.read_place_op(&bc.func, Place::local(tmp))
-                    } else {
-                        Operand::Const(ConstValue::Unit)
-                    }
-                }
-                Resolution::Builtin(BuiltinSym::None) => {
-                    let inner = self
-                        .check
-                        .expr_types
-                        .get(&expr.id)
-                        .and_then(|t| match t {
-                            Ty::Option(i) => Some(self.lower_checked_ty(i)),
-                            _ => None,
-                        })
-                        .unwrap_or(Type::I32);
-                    let eid = self.ensure_option_enum(inner);
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: 0,
-                            },
-                            operands: Vec::new(),
-                        },
-                        span,
-                    });
-                    self.read_place_op(&bc.func, Place::local(tmp))
-                }
-                Resolution::TypeParam(idx, _) => {
-                    if let Some(Ty::ConstVal(n)) = self.type_args.get(*idx as usize) {
-                        if self.check.pointer_width == PointerWidth::W64 {
-                            Operand::Const(ConstValue::U64(*n as u64))
-                        } else {
-                            Operand::Const(ConstValue::U32(*n as u32))
-                        }
-                    } else {
-                        self.unsupported_value(span, "unresolved const generic parameter")
-                    }
-                }
-                _ => self.unsupported_value(span, "unresolved value path"),
-            },
+            HirExprKind::Path { res, .. } => self.lower_path_expr(bc, expr, res, span),
             HirExprKind::EnumShorthand { name, args } => {
                 let Some(chk_ty) = self.check.expr_types.get(&expr.id).cloned() else {
                     return Operand::Const(ConstValue::Unit);
@@ -4003,483 +3906,10 @@ impl<'a> MirLowerCtx<'a> {
                     _ => result,
                 }
             }
-            HirExprKind::Binary { op, lhs, rhs } => {
-                if *op == BinaryOp::And || *op == BinaryOp::Or {
-                    return self.lower_short_circuit(bc, expr, span);
-                }
-                if let Some(mname) = match op {
-                    BinaryOp::Add => Some("add"),
-                    BinaryOp::Sub => Some("sub"),
-                    BinaryOp::Mul => Some("mul"),
-                    BinaryOp::Div => Some("div"),
-                    _ => None,
-                } {
-                    if let Some(v) = self.lower_op_trait_call(bc, expr.id, lhs, &[rhs], mname, span) {
-                        return v;
-                    }
-                }
-                let l_chk = self.effective_expr_ty(lhs);
-                let r_chk = self.effective_expr_ty(rhs);
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-                    // Comparing against None only observes the discriminant.
-                    // Never clone, move or compare the possibly owned payload.
-                    let none = |expr: &HirExpr| matches!(expr.kind, HirExprKind::Path {
-                        res: Resolution::Builtin(BuiltinSym::None), ..
-                    });
-                    let option = if none(rhs) && matches!(l_chk, Some(Ty::Option(_))) {
-                        Some(lhs)
-                    } else if none(lhs) && matches!(r_chk, Some(Ty::Option(_))) {
-                        Some(rhs)
-                    } else {
-                        None
-                    };
-                    if let Some(option) = option {
-                        let value = self.lower_expr(bc, option);
-                        return enum_tag_is(bc, value, u32::from(*op == BinaryOp::Ne), span);
-                    }
-                }
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
-                    && matches!(
-                        (l_chk.as_ref(), r_chk.as_ref()),
-                        (Some(Ty::String | Ty::Str), Some(Ty::Str | Ty::String))
-                    )
-                {
-                    let l_view = self.as_view(bc, lhs, false, span);
-                    let r_view = self.as_view(bc, rhs, false, span);
-                    if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-                        return self.aggregate_eq(
-                            bc,
-                            [Operand::Copy(l_view), Operand::Copy(r_view)],
-                            &text_type(),
-                            Some(&Ty::Str),
-                            *op == BinaryOp::Eq,
-                            span,
-                        );
-                    }
-                    let cmp = self.str_cmp_operand(bc, &l_view, &r_view, span);
-                    let bop = match op {
-                        BinaryOp::Lt => BinOp::Lt,
-                        BinaryOp::Le => BinOp::Le,
-                        BinaryOp::Gt => BinOp::Gt,
-                        _ => BinOp::Ge,
-                    };
-                    return bc.value(
-                        Type::Bool,
-                        Rvalue::BinaryOp {
-                            op: bop,
-                            lhs: cmp,
-                            rhs: Operand::Const(ConstValue::I32(0)),
-                        },
-                        span,
-                    );
-                }
-                let l = self.lower_expr(bc, lhs);
-                let r = self.lower_expr(bc, rhs);
-                let lty = self.operand_ty(&bc.func, &l);
-                let rty = self.operand_ty(&bc.func, &r);
-                if *op == BinaryOp::Mul {
-                    if let Some(Ty::Mat(n @ (2 | 3))) = self.check.expr_types.get(&lhs.id) {
-                        if rty == vector_shape(*n as usize).1 || rty == lty {
-                            return self.matrix_product(bc, *n as usize, l, r, span);
-                        }
-                    }
-                }
-                if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) &&
-                    matches!(self.check.expr_types.get(&expr.id), Some(Ty::Vec(slime_check::VecElem::I32 | slime_check::VecElem::U32, _))) {
-                    let (elem, count) = match (&lty, &rty) {
-                        (Type::Array(elem, n), _) | (_, Type::Array(elem, n)) => (*elem.clone(), *n),
-                        _ => unreachable!("checked integer vector operands"),
-                    };
-                    return vectors::binary(bc, elem.clone(), count, binop_for_types(*op, &elem), (l, lty), (r, rty), span);
-                }
-                if *op == BinaryOp::BitXor && lty == Type::Bool && rty == Type::Bool {
-                    return bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: l, rhs: r }, span);
-                }
-                let (bop, res_ty) = match op {
-                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                            && lty == rty
-                            && matches!(lty, Type::Enum(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Slice { mutable: false, .. })
-                        {
-                            if self.recursive_comparison(&lty, &mut Vec::new()) {
-                                return self.unsupported_value(span, "recursive collection equality needs a comparison function");
-                            }
-                            return self.aggregate_eq(bc, [l, r], &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
-                        }
-                        let b = match op {
-                            BinaryOp::Eq => BinOp::Eq,
-                            BinaryOp::Ne => BinOp::Ne,
-                            BinaryOp::Lt => BinOp::Lt,
-                            BinaryOp::Le => BinOp::Le,
-                            BinaryOp::Gt => BinOp::Gt,
-                            _ => BinOp::Ge,
-                        };
-                        (b, Type::Bool)
-                    }
-                    BinaryOp::Mul if lty == Type::Mat4 && rty == Type::Vec4 => {
-                        (BinOp::MatVecMul, Type::Vec4)
-                    }
-                    BinaryOp::Mul if lty == Type::Mat4 && rty == Type::Mat4 => {
-                        (BinOp::MatMul, Type::Mat4)
-                    }
-                    BinaryOp::Mul if lty.is_vec() && rty.is_float() => (BinOp::VecScale, lty.clone()),
-                    BinaryOp::Mul if lty.is_float() && rty.is_vec() => {
-                        let tmp = bc.new_temp(rty.clone(), span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(tmp),
-                            rvalue: Rvalue::BinaryOp {
-                                op: BinOp::VecScale,
-                                lhs: r,
-                                rhs: l,
-                            },
-                            span,
-                        });
-                        return Operand::Copy(Place::local(tmp));
-                    }
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div
-                        if (lty.is_vec() && rty == Type::F32) || (lty == Type::F32 && rty.is_vec()) =>
-                    {
-                        let (lhs, rhs, ty) = if lty.is_vec() {
-                            (l, vectors::splat(bc, r, &lty, span), lty)
-                        } else {
-                            (vectors::splat(bc, l, &rty, span), r, rty)
-                        };
-                        let op = binop_for_types(*op, &ty);
-                        return bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
-                    }
-                    _ => {
-                        let b = binop_for_types(*op, &lty);
-                        (b, lty.clone())
-                    }
-                };
-                emit_source_binary(bc, res_ty, self.check.expr_types.get(&lhs.id), bop, l, r, span)
-            }
-            HirExprKind::Try(inner) => {
-                let op = self.lower_expr(bc, inner);
-                let inner_ty = self.operand_ty(&bc.func, &op);
-                let Type::Enum(eid) = inner_ty else {
-                    return op;
-                };
-                let tmp = bc.new_temp(inner_ty.clone(), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Use(op),
-                    span,
-                });
-                let tag = bc.new_temp(Type::U32, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tag),
-                    rvalue: Rvalue::EnumTag(Place::local(tmp)),
-                    span,
-                });
-                let is_result = self.module.enums[eid.index()]
-                    .variants
-                    .first()
-                    .is_some_and(|v| v.name == "Ok");
-                let ok_tag = if is_result { 0u32 } else { 1u32 };
-                let err_tag = if is_result { 1u32 } else { 0u32 };
-                let ok_ty = self.module.enums[eid.index()].variants[ok_tag as usize]
-                    .payload
-                    .first()
-                    .cloned()
-                    .unwrap_or(Type::Unit);
-                let ok_out = bc.new_temp(ok_ty, span);
-
-                let ok_bb = bc.func.add_block();
-                let err_bb = bc.func.add_block();
-                let merge_bb = bc.func.add_block();
-
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::SwitchInt {
-                    discr: Operand::Copy(Place::local(tag)),
-                    targets: vec![(ok_tag as u64, ok_bb)],
-                    otherwise: err_bb,
-                    span,
-                });
-
-                // Error early-return path
-                bc.cur_block = err_bb;
-                let ret_ty = bc.func.ret_ty.clone();
-                if let Type::Enum(ret_eid) = ret_ty {
-                    let mut err_ops = Vec::new();
-                    if is_result {
-                        let raw_err = self.read_place_op(
-                            &bc.func,
-                            Place::local(tmp).downcast(err_tag).field(0),
-                        );
-                        let converted_err = if let Some(&from_did) = self
-                            .check
-                            .try_from_impls
-                            .as_deref()
-                            .and_then(|m| m.get(&expr.id))
-                        {
-                            if let Some(from_fid) = self.lookup_func(&from_did) {
-                                let dst_ty = self.module.functions[from_fid.index()].ret_ty.clone();
-                                let arg_op = if let Some(Type::Ref { mutable, inner }) = self
-                                    .module
-                                    .functions[from_fid.index()]
-                                    .locals
-                                    .first()
-                                    .map(|l| l.ty.clone())
-                                {
-                                    let p = Place::local(tmp).downcast(err_tag).field(0);
-                                    bc.value(
-                                        Type::Ref { mutable, inner },
-                                        Rvalue::Borrow { mutable, place: p },
-                                        span,
-                                    )
-                                } else {
-                                    raw_err
-                                };
-                                let c_tmp = bc.new_temp(dst_ty, span);
-                                let c_next = bc.func.add_block();
-                                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                                    callee: Operand::FuncRef(from_fid),
-                                    args: vec![arg_op],
-                                    dst: Some(Place::local(c_tmp)),
-                                    next: c_next,
-                                    span,
-                                });
-                                bc.cur_block = c_next;
-                                self.read_place_op(&bc.func, Place::local(c_tmp))
-                            } else {
-                                raw_err
-                            }
-                        } else {
-                            raw_err
-                        };
-                        err_ops.push(converted_err);
-                    }
-                    let ret_tmp = bc.new_temp(Type::Enum(ret_eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(ret_tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: ret_eid,
-                                variant: err_tag,
-                            },
-                            operands: err_ops,
-                        },
-                        span,
-                    });
-                    self.emit_all_owned_drops(bc, span);
-                    let ret_val = self.read_place_op(&bc.func, Place::local(ret_tmp));
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
-                        value: ret_val,
-                        span,
-                    });
-                } else {
-                    self.panic_with_cleanup(bc, span);
-                }
-
-                // Success path
-                bc.cur_block = ok_bb;
-                bc.emit(Statement::Assign {
-                    place: Place::local(ok_out),
-                    rvalue: Rvalue::Use(self.read_place_op(
-                        &bc.func,
-                        Place::local(tmp).downcast(ok_tag).field(0),
-                    )),
-                    span,
-                });
-                bc.func.block_mut(ok_bb).set_term(Terminator::Goto(merge_bb));
-
-                bc.cur_block = merge_bb;
-                bc.terminated = false;
-                self.read_place_op(&bc.func, Place::local(ok_out))
-            }
-            HirExprKind::Field { base, field, .. } => {
-                if let Some(v) = self.comptime_field_value(bc, base, field, span) {
-                    return v;
-                }
-                if field == "BufferTooSmall"
-                    && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(t)) if **t == Ty::FmtError)
-                {
-                    return Operand::Const(ConstValue::U32(0));
-                }
-                if let Some(Ty::TypeRef(t)) = self.check.expr_types.get(&base.id) {
-                    if let Some(code) = t.error_code(field) {
-                        return Operand::Const(ConstValue::U32(code));
-                    }
-                    match t.as_ref() {
-                        Ty::RecvState(inner) if matches!(field.as_str(), "Empty" | "Closed") => {
-                            let ty = self.lower_checked_ty(inner);
-                            let eid = self.ensure_chan_enum(0, ty);
-                            let variant = if field == "Empty" { 1 } else { 2 };
-                            let tmp = bc.new_temp(Type::Enum(eid), span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant }, operands: Vec::new() },
-                                span,
-                            });
-                            return Operand::Move(Place::local(tmp));
-                        }
-                        Ty::SendOwnedResult(inner) if field == "Ok" => {
-                            let ty = self.lower_checked_ty(inner);
-                            let eid = self.ensure_chan_enum(1, ty);
-                            let tmp = bc.new_temp(Type::Enum(eid), span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
-                                span,
-                            });
-                            return Operand::Move(Place::local(tmp));
-                        }
-                        Ty::RecvWaitResult(inner) if matches!(field.as_str(), "Closed" | "TimedOut" | "Cancelled") => {
-                            let ty = self.lower_checked_ty(inner);
-                            let eid = self.ensure_chan_enum(2, ty);
-                            let variant = match field.as_str() { "Closed" => 1, "TimedOut" => 2, _ => 3 };
-                            let tmp = bc.new_temp(Type::Enum(eid), span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant }, operands: Vec::new() },
-                                span,
-                            });
-                            return Operand::Move(Place::local(tmp));
-                        }
-                        Ty::SendWaitResult(inner) if field == "Ok" => {
-                            let ty = self.lower_checked_ty(inner);
-                            let eid = self.ensure_chan_enum(3, ty);
-                            let tmp = bc.new_temp(Type::Enum(eid), span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
-                                span,
-                            });
-                            return Operand::Move(Place::local(tmp));
-                        }
-                        Ty::WaitEvent(inner) if field == "TimeUp" => {
-                            let ty = self.lower_checked_ty(inner);
-                            let eid = self.ensure_chan_enum(4, ty);
-                            let tmp = bc.new_temp(Type::Enum(eid), span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 3 }, operands: Vec::new() },
-                                span,
-                            });
-                            return Operand::Move(Place::local(tmp));
-                        }
-                        _ => {}
-                    }
-                }
-                let bty_chk = self
-                    .check
-                    .expr_types
-                    .get(&base.id)
-                    .cloned()
-                    .unwrap_or(Ty::Error);
-                // Multi-component vector swizzle read (`c.rgb`, `p.xy`).
-                if matches!(bty_chk, Ty::Vec(_, _)) && field.len() > 1 {
-                    let b_op = self.lower_expr(bc, base);
-                    let b_ty = self.operand_ty(&bc.func, &b_op);
-                    let tmp = bc.new_temp(b_ty.clone(), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Use(b_op),
-                        span,
-                    });
-                    let lanes: Vec<Operand> = field
-                        .chars()
-                        .map(swizzle_lane)
-                        .map(|i| Operand::Copy(vectors::lane(Place::local(tmp), &b_ty, i, bc, span)))
-                        .collect();
-                    let (kind, out_ty) = vectors::shape(&b_ty, lanes.len());
-                    let out = bc.new_temp(out_ty, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(out),
-                        rvalue: Rvalue::Aggregate {
-                            kind,
-                            operands: lanes,
-                        },
-                        span,
-                    });
-                    return Operand::Copy(Place::local(out));
-                }
-                if matches!(bty_chk, Ty::ColumnsView { .. }) {
-                    if let Some(place) = self.lower_place(bc, base) {
-                        if let Type::ColumnsView { mutable, elem_type, fields } = self.place_ty(&bc.func, &place) {
-                            let elem = self.module.table_types[elem_type.index()].elem_ty.clone();
-                            let cols = self.module.soa_columns_for(&elem);
-                            if let Some(pos) = fields.iter().position(|&fi| cols.get(fi as usize).is_some_and(|(n, _)| n == field)) {
-                                let fi = fields[pos];
-                                let col_ty = cols[fi as usize].1.clone();
-                                let slice_ty = Type::Slice { mutable, elem: Box::new(col_ty) };
-                                let tmp = bc.new_temp(slice_ty, span);
-                                bc.emit(Statement::Assign {
-                                    place: Place::local(tmp),
-                                    rvalue: Rvalue::ColumnsViewField { view: place, field_pos: pos as u32 },
-                                    span,
-                                });
-                                return Operand::Copy(Place::local(tmp));
-                            }
-                        }
-                    }
-                }
-                let prior_diagnostics = self.diagnostics.len();
-                if let Some(place) = self.lower_place(bc, expr) {
-                    return self.read_place_op(&bc.func, place);
-                }
-                if self.diagnostics.len() != prior_diagnostics {
-                    return Operand::Const(ConstValue::Unit);
-                }
-                let b_op = self.lower_expr(bc, base);
-                let b_ty = self.operand_ty(&bc.func, &b_op);
-                let tmp = bc.new_temp(b_ty.clone(), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Use(b_op),
-                    span,
-                });
-                let (place, eff_ty) = if let Type::Ref { inner, .. } = &b_ty {
-                    (Place::local(tmp).deref(), inner.as_ref())
-                } else {
-                    (Place::local(tmp), &b_ty)
-                };
-                let idx = self.field_idx_for_ty(&bty_chk, field).unwrap_or(0) as u32;
-                Operand::Copy(vectors::lane(place, eff_ty, idx, bc, span))
-            }
-            HirExprKind::Index { base, index } => {
-                if let Some(v) = self.lower_op_trait_call(bc, expr.id, base, &[index], "index", span) {
-                    return v;
-                }
-                if matches!(index.kind, HirExprKind::Range { .. }) {
-                    return self.lower_range_view(bc, base, index, span);
-                }
-                if matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
-                    if let Some(cols_place) = self.lower_place(bc, base) {
-                        let raw_idx = self.lower_expr(bc, index);
-                        let idx = self.coerce_u32_index(bc, raw_idx, span);
-                        let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
-                        return bc.value(
-                            elem_ty,
-                            Rvalue::ColumnsGetAt {
-                                columns: cols_place,
-                                index: idx,
-                            },
-                            span,
-                        );
-                    }
-                }
-                if let Some(place) = self.lower_place(bc, expr) {
-                    return self.read_place_op(&bc.func, place);
-                }
-                let b_op = self.lower_expr(bc, base);
-                let i_op = self.lower_expr(bc, index);
-                let i_ty = self.operand_ty(&bc.func, &i_op);
-                let owner = self.materialize_temporary(bc, base, b_op, span);
-                let i_tmp = bc.new_temp(i_ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(i_tmp),
-                    rvalue: Rvalue::Use(i_op),
-                    span,
-                });
-                let storage = if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
-                    Place::local(self.buffer_view(bc, owner, false, span))
-                } else { owner };
-                if self.place_ty(&bc.func, &storage).is_slice() {
-                    slices::check_temporary_index(bc, &storage, i_tmp, span);
-                }
-                self.read_place_op(&bc.func, storage.index(i_tmp))
-            }
+            HirExprKind::Binary { op, lhs, rhs } => self.lower_binary_expr(bc, expr, op, lhs, rhs, span),
+            HirExprKind::Try(inner) => self.lower_try_expr(bc, expr, inner, span),
+            HirExprKind::Field { base, field, .. } => self.lower_field_expr(bc, expr, base, field, span),
+            HirExprKind::Index { base, index } => self.lower_index_expr(bc, expr, base, index, span),
             HirExprKind::Block(b) => self
                 .lower_block(bc, b)
                 .unwrap_or(Operand::Const(ConstValue::Unit)),
@@ -4664,6 +4094,624 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Provide { providers, body } => self.lower_provide(bc, providers, body),
             _ => self.unsupported_value(span, "unsupported expression"),
         }
+    }
+
+    fn lower_path_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        res: &Resolution,
+        span: MirSpan,
+    ) -> Operand {
+        match res {
+            Resolution::Local(hl) => {
+                if let Some(&ml) = bc.locals.get(hl) {
+                    if matches!(bc.func.locals[ml.index()].ty, Type::Struct(id) if self.t12.projected_rows.contains_key(&id)) {
+                        return self.unsupported_value(span, "select a field of the partial column row");
+                    }
+                    let is_view_expr = matches!(
+                        self.check.expr_types.get(&expr.id),
+                        Some(Ty::View(_) | Ty::MutView(_))
+                    );
+                    let mut p = Place::local(ml);
+                    if !is_view_expr
+                        && bc.is_ref_param.get(&ml).copied().unwrap_or(false)
+                    {
+                        p = p.deref();
+                    }
+                    self.read_place_op(&bc.func, p)
+                } else if let Some(alias) = bc.template_aliases.get(hl) {
+                    let Some(fid) = self.named_function_instance(alias.reference, alias.definition, false) else {
+                        return self.unsupported_value(span, "cannot specialize this function value");
+                    };
+                    let ty = self.function_value_type(fid);
+                    bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
+                } else if let Some((fid, captures)) = bc.callbacks.get(hl) {
+                    if !captures.is_empty() {
+                        return self.unsupported_value(span, "a callback with a captured environment cannot become a function pointer");
+                    }
+                    let fid = *fid;
+                    let ty = self.function_value_type(fid);
+                    bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
+                } else {
+                    Operand::Const(ConstValue::Unit)
+                }
+            }
+            Resolution::Def(did) if self.hir.consts.contains_key(did) => self.lower_constant(bc, *did),
+            Resolution::Def(did) if matches!(self.check.expr_types.get(&expr.id), Some(Ty::Fn { .. })) => {
+                let Some(fid) = self.named_function_value(expr, *did) else {
+                    return self.unsupported_value(span, "cannot specialize this function value");
+                };
+                let ty = self.function_value_type(fid);
+                bc.value(ty, Rvalue::Use(Operand::FuncRef(fid)), span)
+            }
+            Resolution::Def(_) => Operand::Const(ConstValue::Unit),
+            Resolution::Variant(_, vidx) => {
+                if let Some(eid) = self.enum_for_expr(expr.id) {
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Enum {
+                                enum_id: eid,
+                                variant: *vidx as u32,
+                            },
+                            operands: Vec::new(),
+                        },
+                        span,
+                    });
+                    self.read_place_op(&bc.func, Place::local(tmp))
+                } else {
+                    Operand::Const(ConstValue::Unit)
+                }
+            }
+            Resolution::Builtin(BuiltinSym::None) => {
+                let inner = self
+                    .check
+                    .expr_types
+                    .get(&expr.id)
+                    .and_then(|t| match t {
+                        Ty::Option(i) => Some(self.lower_checked_ty(i)),
+                        _ => None,
+                    })
+                    .unwrap_or(Type::I32);
+                let eid = self.ensure_option_enum(inner);
+                let tmp = bc.new_temp(Type::Enum(eid), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum {
+                            enum_id: eid,
+                            variant: 0,
+                        },
+                        operands: Vec::new(),
+                    },
+                    span,
+                });
+                self.read_place_op(&bc.func, Place::local(tmp))
+            }
+            Resolution::TypeParam(idx, _) => {
+                if let Some(Ty::ConstVal(n)) = self.type_args.get(*idx as usize) {
+                    if self.check.pointer_width == PointerWidth::W64 {
+                        Operand::Const(ConstValue::U64(*n as u64))
+                    } else {
+                        Operand::Const(ConstValue::U32(*n as u32))
+                    }
+                } else {
+                    self.unsupported_value(span, "unresolved const generic parameter")
+                }
+            }
+            _ => self.unsupported_value(span, "unresolved value path"),
+        }
+    }
+
+    fn lower_binary_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        op: &BinaryOp,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+        span: MirSpan,
+    ) -> Operand {
+        if *op == BinaryOp::And || *op == BinaryOp::Or {
+            return self.lower_short_circuit(bc, expr, span);
+        }
+        if let Some(mname) = match op {
+            BinaryOp::Add => Some("add"),
+            BinaryOp::Sub => Some("sub"),
+            BinaryOp::Mul => Some("mul"),
+            BinaryOp::Div => Some("div"),
+            _ => None,
+        } {
+            if let Some(v) = self.lower_op_trait_call(bc, expr.id, lhs, &[rhs], mname, span) {
+                return v;
+            }
+        }
+        let l_chk = self.effective_expr_ty(lhs);
+        let r_chk = self.effective_expr_ty(rhs);
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            // Comparing against None only observes the discriminant.
+            // Never clone, move or compare the possibly owned payload.
+            let none = |expr: &HirExpr| matches!(expr.kind, HirExprKind::Path {
+                res: Resolution::Builtin(BuiltinSym::None), ..
+            });
+            let option = if none(rhs) && matches!(l_chk, Some(Ty::Option(_))) {
+                Some(lhs)
+            } else if none(lhs) && matches!(r_chk, Some(Ty::Option(_))) {
+                Some(rhs)
+            } else {
+                None
+            };
+            if let Some(option) = option {
+                let value = self.lower_expr(bc, option);
+                return enum_tag_is(bc, value, u32::from(*op == BinaryOp::Ne), span);
+            }
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+            && matches!(
+                (l_chk.as_ref(), r_chk.as_ref()),
+                (Some(Ty::String | Ty::Str), Some(Ty::Str | Ty::String))
+            )
+        {
+            let l_view = self.as_view(bc, lhs, false, span);
+            let r_view = self.as_view(bc, rhs, false, span);
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                return self.aggregate_eq(
+                    bc,
+                    [Operand::Copy(l_view), Operand::Copy(r_view)],
+                    &text_type(),
+                    Some(&Ty::Str),
+                    *op == BinaryOp::Eq,
+                    span,
+                );
+            }
+            let cmp = self.str_cmp_operand(bc, &l_view, &r_view, span);
+            let bop = match op {
+                BinaryOp::Lt => BinOp::Lt,
+                BinaryOp::Le => BinOp::Le,
+                BinaryOp::Gt => BinOp::Gt,
+                _ => BinOp::Ge,
+            };
+            return bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: bop,
+                    lhs: cmp,
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                },
+                span,
+            );
+        }
+        let l = self.lower_expr(bc, lhs);
+        let r = self.lower_expr(bc, rhs);
+        let lty = self.operand_ty(&bc.func, &l);
+        let rty = self.operand_ty(&bc.func, &r);
+        if *op == BinaryOp::Mul {
+            if let Some(Ty::Mat(n @ (2 | 3))) = self.check.expr_types.get(&lhs.id) {
+                if rty == vector_shape(*n as usize).1 || rty == lty {
+                    return self.matrix_product(bc, *n as usize, l, r, span);
+                }
+            }
+        }
+        if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) &&
+            matches!(self.check.expr_types.get(&expr.id), Some(Ty::Vec(slime_check::VecElem::I32 | slime_check::VecElem::U32, _))) {
+            let (elem, count) = match (&lty, &rty) {
+                (Type::Array(elem, n), _) | (_, Type::Array(elem, n)) => (*elem.clone(), *n),
+                _ => unreachable!("checked integer vector operands"),
+            };
+            return vectors::binary(bc, elem.clone(), count, binop_for_types(*op, &elem), (l, lty), (r, rty), span);
+        }
+        if *op == BinaryOp::BitXor && lty == Type::Bool && rty == Type::Bool {
+            return bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: l, rhs: r }, span);
+        }
+        let (bop, res_ty) = match op {
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && lty == rty
+                    && matches!(lty, Type::Enum(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Slice { mutable: false, .. })
+                {
+                    if self.recursive_comparison(&lty, &mut Vec::new()) {
+                        return self.unsupported_value(span, "recursive collection equality needs a comparison function");
+                    }
+                    return self.aggregate_eq(bc, [l, r], &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
+                }
+                let b = match op {
+                    BinaryOp::Eq => BinOp::Eq,
+                    BinaryOp::Ne => BinOp::Ne,
+                    BinaryOp::Lt => BinOp::Lt,
+                    BinaryOp::Le => BinOp::Le,
+                    BinaryOp::Gt => BinOp::Gt,
+                    _ => BinOp::Ge,
+                };
+                (b, Type::Bool)
+            }
+            BinaryOp::Mul if lty == Type::Mat4 && rty == Type::Vec4 => {
+                (BinOp::MatVecMul, Type::Vec4)
+            }
+            BinaryOp::Mul if lty == Type::Mat4 && rty == Type::Mat4 => {
+                (BinOp::MatMul, Type::Mat4)
+            }
+            BinaryOp::Mul if lty.is_vec() && rty.is_float() => (BinOp::VecScale, lty.clone()),
+            BinaryOp::Mul if lty.is_float() && rty.is_vec() => {
+                let tmp = bc.new_temp(rty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::VecScale,
+                        lhs: r,
+                        rhs: l,
+                    },
+                    span,
+                });
+                return Operand::Copy(Place::local(tmp));
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div
+                if (lty.is_vec() && rty == Type::F32) || (lty == Type::F32 && rty.is_vec()) =>
+            {
+                let (lhs, rhs, ty) = if lty.is_vec() {
+                    (l, vectors::splat(bc, r, &lty, span), lty)
+                } else {
+                    (vectors::splat(bc, l, &rty, span), r, rty)
+                };
+                let op = binop_for_types(*op, &ty);
+                return bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
+            }
+            _ => {
+                let b = binop_for_types(*op, &lty);
+                (b, lty.clone())
+            }
+        };
+        emit_source_binary(bc, res_ty, self.check.expr_types.get(&lhs.id), bop, l, r, span)
+    }
+
+    fn lower_try_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        inner: &HirExpr,
+        span: MirSpan,
+    ) -> Operand {
+        let op = self.lower_expr(bc, inner);
+        let inner_ty = self.operand_ty(&bc.func, &op);
+        let Type::Enum(eid) = inner_ty else {
+            return op;
+        };
+        let tmp = bc.new_temp(inner_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(op),
+            span,
+        });
+        let tag = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tag),
+            rvalue: Rvalue::EnumTag(Place::local(tmp)),
+            span,
+        });
+        let is_result = self.module.enums[eid.index()]
+            .variants
+            .first()
+            .is_some_and(|v| v.name == "Ok");
+        let ok_tag = if is_result { 0u32 } else { 1u32 };
+        let err_tag = if is_result { 1u32 } else { 0u32 };
+        let ok_ty = self.module.enums[eid.index()].variants[ok_tag as usize]
+            .payload
+            .first()
+            .cloned()
+            .unwrap_or(Type::Unit);
+        let ok_out = bc.new_temp(ok_ty, span);
+
+        let ok_bb = bc.func.add_block();
+        let err_bb = bc.func.add_block();
+        let merge_bb = bc.func.add_block();
+
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::SwitchInt {
+            discr: Operand::Copy(Place::local(tag)),
+            targets: vec![(ok_tag as u64, ok_bb)],
+            otherwise: err_bb,
+            span,
+        });
+
+        // Error early-return path
+        bc.cur_block = err_bb;
+        let ret_ty = bc.func.ret_ty.clone();
+        if let Type::Enum(ret_eid) = ret_ty {
+            let mut err_ops = Vec::new();
+            if is_result {
+                let raw_err = self.read_place_op(
+                    &bc.func,
+                    Place::local(tmp).downcast(err_tag).field(0),
+                );
+                let converted_err = if let Some(&from_did) = self
+                    .check
+                    .try_from_impls
+                    .as_deref()
+                    .and_then(|m| m.get(&expr.id))
+                {
+                    if let Some(from_fid) = self.lookup_func(&from_did) {
+                        let dst_ty = self.module.functions[from_fid.index()].ret_ty.clone();
+                        let arg_op = if let Some(Type::Ref { mutable, inner }) = self
+                            .module
+                            .functions[from_fid.index()]
+                            .locals
+                            .first()
+                            .map(|l| l.ty.clone())
+                        {
+                            let p = Place::local(tmp).downcast(err_tag).field(0);
+                            bc.value(
+                                Type::Ref { mutable, inner },
+                                Rvalue::Borrow { mutable, place: p },
+                                span,
+                            )
+                        } else {
+                            raw_err
+                        };
+                        let c_tmp = bc.new_temp(dst_ty, span);
+                        let c_next = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                            callee: Operand::FuncRef(from_fid),
+                            args: vec![arg_op],
+                            dst: Some(Place::local(c_tmp)),
+                            next: c_next,
+                            span,
+                        });
+                        bc.cur_block = c_next;
+                        self.read_place_op(&bc.func, Place::local(c_tmp))
+                    } else {
+                        raw_err
+                    }
+                } else {
+                    raw_err
+                };
+                err_ops.push(converted_err);
+            }
+            let ret_tmp = bc.new_temp(Type::Enum(ret_eid), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(ret_tmp),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Enum {
+                        enum_id: ret_eid,
+                        variant: err_tag,
+                    },
+                    operands: err_ops,
+                },
+                span,
+            });
+            self.emit_all_owned_drops(bc, span);
+            let ret_val = self.read_place_op(&bc.func, Place::local(ret_tmp));
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
+                value: ret_val,
+                span,
+            });
+        } else {
+            self.panic_with_cleanup(bc, span);
+        }
+
+        // Success path
+        bc.cur_block = ok_bb;
+        bc.emit(Statement::Assign {
+            place: Place::local(ok_out),
+            rvalue: Rvalue::Use(self.read_place_op(
+                &bc.func,
+                Place::local(tmp).downcast(ok_tag).field(0),
+            )),
+            span,
+        });
+        bc.func.block_mut(ok_bb).set_term(Terminator::Goto(merge_bb));
+
+        bc.cur_block = merge_bb;
+        bc.terminated = false;
+        self.read_place_op(&bc.func, Place::local(ok_out))
+    }
+
+    fn lower_field_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        base: &HirExpr,
+        field: &str,
+        span: MirSpan,
+    ) -> Operand {
+        if let Some(v) = self.comptime_field_value(bc, base, field, span) {
+            return v;
+        }
+        if field == "BufferTooSmall"
+            && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(t)) if **t == Ty::FmtError)
+        {
+            return Operand::Const(ConstValue::U32(0));
+        }
+        if let Some(Ty::TypeRef(t)) = self.check.expr_types.get(&base.id) {
+            if let Some(code) = t.error_code(field) {
+                return Operand::Const(ConstValue::U32(code));
+            }
+            match t.as_ref() {
+                Ty::RecvState(inner) if matches!(field, "Empty" | "Closed") => {
+                    let ty = self.lower_checked_ty(inner);
+                    let eid = self.ensure_chan_enum(0, ty);
+                    let variant = if field == "Empty" { 1 } else { 2 };
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant }, operands: Vec::new() },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
+                Ty::SendOwnedResult(inner) if field == "Ok" => {
+                    let ty = self.lower_checked_ty(inner);
+                    let eid = self.ensure_chan_enum(1, ty);
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
+                Ty::RecvWaitResult(inner) if matches!(field, "Closed" | "TimedOut" | "Cancelled") => {
+                    let ty = self.lower_checked_ty(inner);
+                    let eid = self.ensure_chan_enum(2, ty);
+                    let variant = match field { "Closed" => 1, "TimedOut" => 2, _ => 3 };
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant }, operands: Vec::new() },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
+                Ty::SendWaitResult(inner) if field == "Ok" => {
+                    let ty = self.lower_checked_ty(inner);
+                    let eid = self.ensure_chan_enum(3, ty);
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
+                Ty::WaitEvent(inner) if field == "TimeUp" => {
+                    let ty = self.lower_checked_ty(inner);
+                    let eid = self.ensure_chan_enum(4, ty);
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 3 }, operands: Vec::new() },
+                        span,
+                    });
+                    return Operand::Move(Place::local(tmp));
+                }
+                _ => {}
+            }
+        }
+        let bty_chk = self
+            .check
+            .expr_types
+            .get(&base.id)
+            .cloned()
+            .unwrap_or(Ty::Error);
+        // Multi-component vector swizzle read (`c.rgb`, `p.xy`).
+        if matches!(bty_chk, Ty::Vec(_, _)) && field.len() > 1 {
+            let b_op = self.lower_expr(bc, base);
+            let b_ty = self.operand_ty(&bc.func, &b_op);
+            let tmp = bc.new_temp(b_ty.clone(), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::Use(b_op),
+                span,
+            });
+            let lanes: Vec<Operand> = field
+                .chars()
+                .map(swizzle_lane)
+                .map(|i| Operand::Copy(vectors::lane(Place::local(tmp), &b_ty, i, bc, span)))
+                .collect();
+            let (kind, out_ty) = vectors::shape(&b_ty, lanes.len());
+            let out = bc.new_temp(out_ty, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Aggregate {
+                    kind,
+                    operands: lanes,
+                },
+                span,
+            });
+            return Operand::Copy(Place::local(out));
+        }
+        if matches!(bty_chk, Ty::ColumnsView { .. }) {
+            if let Some(place) = self.lower_place(bc, base) {
+                if let Type::ColumnsView { mutable, elem_type, fields } = self.place_ty(&bc.func, &place) {
+                    let elem = self.module.table_types[elem_type.index()].elem_ty.clone();
+                    let cols = self.module.soa_columns_for(&elem);
+                    if let Some(pos) = fields.iter().position(|&fi| cols.get(fi as usize).is_some_and(|(n, _)| n == field)) {
+                        let fi = fields[pos];
+                        let col_ty = cols[fi as usize].1.clone();
+                        let slice_ty = Type::Slice { mutable, elem: Box::new(col_ty) };
+                        let tmp = bc.new_temp(slice_ty, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::ColumnsViewField { view: place, field_pos: pos as u32 },
+                            span,
+                        });
+                        return Operand::Copy(Place::local(tmp));
+                    }
+                }
+            }
+        }
+        let prior_diagnostics = self.diagnostics.len();
+        if let Some(place) = self.lower_place(bc, expr) {
+            return self.read_place_op(&bc.func, place);
+        }
+        if self.diagnostics.len() != prior_diagnostics {
+            return Operand::Const(ConstValue::Unit);
+        }
+        let b_op = self.lower_expr(bc, base);
+        let b_ty = self.operand_ty(&bc.func, &b_op);
+        let tmp = bc.new_temp(b_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(b_op),
+            span,
+        });
+        let (place, eff_ty) = if let Type::Ref { inner, .. } = &b_ty {
+            (Place::local(tmp).deref(), inner.as_ref())
+        } else {
+            (Place::local(tmp), &b_ty)
+        };
+        let idx = self.field_idx_for_ty(&bty_chk, field).unwrap_or(0) as u32;
+        Operand::Copy(vectors::lane(place, eff_ty, idx, bc, span))
+    }
+
+    fn lower_index_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        base: &HirExpr,
+        index: &HirExpr,
+        span: MirSpan,
+    ) -> Operand {
+        if let Some(v) = self.lower_op_trait_call(bc, expr.id, base, &[index], "index", span) {
+            return v;
+        }
+        if matches!(index.kind, HirExprKind::Range { .. }) {
+            return self.lower_range_view(bc, base, index, span);
+        }
+        if matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+            if let Some(cols_place) = self.lower_place(bc, base) {
+                let raw_idx = self.lower_expr(bc, index);
+                let idx = self.coerce_u32_index(bc, raw_idx, span);
+                let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
+                return bc.value(
+                    elem_ty,
+                    Rvalue::ColumnsGetAt {
+                        columns: cols_place,
+                        index: idx,
+                    },
+                    span,
+                );
+            }
+        }
+        if let Some(place) = self.lower_place(bc, expr) {
+            return self.read_place_op(&bc.func, place);
+        }
+        let b_op = self.lower_expr(bc, base);
+        let i_op = self.lower_expr(bc, index);
+        let i_ty = self.operand_ty(&bc.func, &i_op);
+        let owner = self.materialize_temporary(bc, base, b_op, span);
+        let i_tmp = bc.new_temp(i_ty, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(i_tmp),
+            rvalue: Rvalue::Use(i_op),
+            span,
+        });
+        let storage = if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
+            Place::local(self.buffer_view(bc, owner, false, span))
+        } else { owner };
+        if self.place_ty(&bc.func, &storage).is_slice() {
+            slices::check_temporary_index(bc, &storage, i_tmp, span);
+        }
+        self.read_place_op(&bc.func, storage.index(i_tmp))
     }
 
     fn lower_short_circuit(
