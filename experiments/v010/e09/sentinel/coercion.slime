@@ -1,0 +1,25 @@
+struct Thing {
+    msg: String,
+}
+
+fn mk_str(s: str) -> Thing {
+    Thing { msg: String.from(s) }
+}
+
+fn take_str(s: str) -> i32 {
+    s.len().to_i32()
+}
+
+fn take_string(s: String) -> i32 {
+    s.len().to_i32()
+}
+
+test "literal and String coerce to String and str" {
+    let a = mk_str("hello")
+    let b = mk_str(String.from("hello"))
+    assert a.msg == b.msg
+    let n = take_str("abc")
+    let m = take_str(String.from("abc"))
+    let p = take_string("abc")
+    assert n == 3 && m == 3 && p == 3
+}

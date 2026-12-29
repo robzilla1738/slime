@@ -1,0 +1,3 @@
+fn f(v: u32) -> char {
+    v.to_char()
+}

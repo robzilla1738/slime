@@ -1,0 +1,10 @@
+{
+  "id": "mir",
+  "contract": "slime.mir",
+  "title": "MIR 2",
+  "version": 2,
+  "encoding": "json",
+  "flow": "oneway",
+  "sides": {"a": "sides/a.py", "b": "sides/b.mjs"},
+  "converters": [{"from": 1, "to": 2, "script": "convert_v1_to_v2.py"}]
+}

@@ -1,0 +1,97 @@
+{
+  "build": {
+    "commit": "69374c6dd37be58021ec46e9d68521c317ff6c12",
+    "compiler_sha256": "89b320acac209d1e9bc65bc45c3030128a7989e5d8ab4fe3d76f6c75c9763345",
+    "prototype_sha256": "c0473b7d3b804c9c4234c60a2e1279e87067d633b167333cc2f4799e6c558824",
+    "record_sha256": "56a248073057b02119fe0c5a83ad6817f9e438d5e9838e637cc789f76e350bd5"
+  },
+  "capture": {
+    "bytes": 646582,
+    "events_per_order": 19.375,
+    "frames": 620,
+    "header": {
+      "abi_version": "0.0.7-v1",
+      "build_options": "record",
+      "capability_grants": [],
+      "compiler_version": "0.0.10",
+      "complete": true,
+      "dropped_bytes": 0,
+      "dropped_events": 0,
+      "excluded_requests": 0,
+      "fidelity": "exact",
+      "format_version": 2,
+      "handle_abi": "u64((generation_u32 << 32) | slot_u32)",
+      "handler_fn": "main",
+      "incomplete_reason": null,
+      "package_sha256": "",
+      "policy": {
+        "mode": "all"
+      },
+      "provider_id": "native_sqlite_v1",
+      "readonly_digests": {},
+      "redacted_fields": [],
+      "schema_id": "native_http_sql_v1",
+      "schema_version": 1,
+      "seed": 0,
+      "source_sha256": ""
+    },
+    "kinds": {
+      "CapCall": 296,
+      "HandleClose": 50,
+      "HandleOpen": 50,
+      "RequestStart": 32,
+      "ResponseSent": 32,
+      "TxCommitIntent": 32,
+      "TxOutcome": 32,
+      "TxPrestate": 96
+    },
+    "orders": 32,
+    "sha256": "b159b352e96d8c0c2daa505e7759470535618438702729c18bc26424111d9cd5"
+  },
+  "prototype": {
+    "events": 636,
+    "events_per_order": 19.875,
+    "kinds": {
+      "04": 48,
+      "08": 32,
+      "11": 2,
+      "12": 1,
+      "17": 296,
+      "21": 96,
+      "22": 32,
+      "23": 32,
+      "27": 48,
+      "28": 49
+    },
+    "orders": 32,
+    "payload_bytes": 185523,
+    "payload_bytes_per_order": 5797.59375,
+    "ring_bytes": 208576,
+    "summary": {
+      "dropped": 0,
+      "events": 636,
+      "failed": 0,
+      "kinds": {
+        "04": 48,
+        "08": 32,
+        "11": 2,
+        "12": 1,
+        "17": 296,
+        "21": 96,
+        "22": 32,
+        "23": 32,
+        "27": 48,
+        "28": 49
+      },
+      "mode": "bytes",
+      "payload_bytes": 185523,
+      "prototype": "e03-per-core-ring",
+      "publish_every": 64,
+      "ring_bytes": 208576,
+      "ring_bytes_per_thread": 4194304,
+      "threads": 11,
+      "wraps": 0
+    },
+    "threads": 11
+  }
+}

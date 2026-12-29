@@ -1,0 +1,5 @@
+@copy
+struct S { x: u32 }
+impl S {
+    pub const DUMMY: S = S { x: 0u32 }
+}

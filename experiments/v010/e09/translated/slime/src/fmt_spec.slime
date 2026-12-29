@@ -1,0 +1,277 @@
+//! Shared Edition 0.5 format specifier parser (`[[fill]align][sign][0][width][.precision][type]`).
+
+/// Horizontal alignment inside a padded format field.
+@copy @derive(Clone, PartialEq) 
+pub enum FormatAlign {
+    /// Left-aligned (`<`).
+    Left,
+    /// Right-aligned (`>`).
+    Right,
+    /// Centered (`^`).
+    Center,
+}
+
+/// Integer display radix requested by a format specifier.
+@copy @derive(Clone, PartialEq) 
+pub enum FormatRadix {
+    /// Decimal (default).
+    Dec,
+    /// Lowercase hexadecimal (`x`).
+    HexLower,
+    /// Uppercase hexadecimal (`X`).
+    HexUpper,
+    /// Binary (`b`).
+    Bin,
+}
+
+/// Parsed Edition 0.5 format specifier following `:` in `{expr:spec}`.
+@copy @derive(Clone, PartialEq) 
+pub struct FormatSpec {
+    /// Fill character used for alignment padding (default `' '`).
+    pub fill: char,
+    /// Optional explicit alignment (`<`, `>`, `^`).
+    pub align: Option<FormatAlign>,
+    /// Explicit `+` sign for non-negative signed integers and floats.
+    pub plus: bool,
+    /// Leading `0` flag placing zeros after sign and before digits.
+    pub zero_pad: bool,
+    /// Optional minimum field width in Unicode scalar characters (`1..=1024`).
+    pub width: Option<u32>,
+    /// Optional fractional precision for floats (`0..=12`).
+    pub precision: Option<u32>,
+    /// Integer display radix (`Dec`, `x`, `X`, `b`).
+    pub radix: FormatRadix,
+}
+
+impl Default for FormatSpec {
+    fn default() -> FormatSpec {
+        FormatSpec {
+            fill: ' ',
+            align: None,
+            plus: false,
+            zero_pad: false,
+            width: None,
+            precision: None,
+            radix: FormatRadix.Dec,
+        }
+    }
+}
+
+impl FormatSpec {
+    /// Returns `true` when alignment, width, sign, or zero-padding layout is requested.
+    pub  fn has_layout(self) -> bool {
+        self.width.is_some() || self.align.is_some() || self.plus || self.zero_pad
+    }
+
+    /// Returns `true` when any numeric-only specifier component is present.
+    pub  fn has_numeric_only(self) -> bool {
+        self.plus
+            || self.zero_pad
+            || self.precision.is_some()
+            || !(match self.radix { FormatRadix.Dec => true, _ => false })
+    }
+
+    /// Parses a format specifier matching `[[fill]align][sign][0][width][.precision][type]`.
+    pub fn parse(raw: str) -> Result<FormatSpec, String> {
+        if raw.is_empty() {
+            return Err(String.from("empty format specifier after `:`"))
+        }
+        let mut out = FormatSpec.default()
+        let mut rest = raw
+        let mut byte_off = 0usize
+
+        let cs = rest.chars()
+        if cs.len() > 0usize {
+            let c0 = cs[0usize]
+            let l0 = char_len(c0)
+            if cs.len() > 1usize {
+                let c1 = cs[1usize]
+                let l1 = char_len(c1)
+                match parse_align(c1) {
+                    Some(align) => {
+                        if c0 == '{' || c0 == '}' {
+                            return Err("invalid fill character `{c0}` in format specifier `{raw}`".to_string())
+                        }
+                        out.fill = c0
+                        out.align = Some(align)
+                        byte_off += l0 + l1
+                    },
+                    None => {
+                        match parse_align(c0) {
+                            Some(align) => {
+                                out.align = Some(align)
+                                byte_off += l0
+                            },
+                            None => {},
+                        }
+                    },
+                }
+            } else {
+                match parse_align(c0) {
+                    Some(align) => {
+                        out.align = Some(align)
+                        byte_off += l0
+                    },
+                    None => {},
+                }
+            }
+            rest = rest[byte_off..rest.len()]
+        }
+
+        match rest.strip_prefix("+") {
+            Some(after) => {
+                out.plus = true
+                rest = after
+            },
+            None => {},
+        }
+
+        match rest.strip_prefix("0") {
+            Some(after) => {
+                let bad_align = match out.align {
+                    Some(FormatAlign.Left) => true,
+                    Some(FormatAlign.Center) => true,
+                    _ => false,
+                }
+                if bad_align {
+                    return Err("zero-pad flag `0` cannot be combined with `<` or `^` alignment in `{raw}`".to_string())
+                }
+                let ab = after.as_bytes()
+                if ab.len() == 0usize || ab[0usize] < 48u8 || ab[0usize] > 57u8 {
+                    return Err("zero-pad flag `0` requires a positive width in `{raw}`".to_string())
+                }
+                out.zero_pad = true
+                rest = after
+            },
+            None => {},
+        }
+
+        let rb = rest.as_bytes()
+        let mut w_len = 0usize
+        while w_len < rb.len() && rb[w_len] >= 48u8 && rb[w_len] <= 57u8 {
+            w_len += 1usize
+        }
+        if w_len > 0usize {
+            let w_str = rest[0usize..w_len]
+            let w = match w_str.parse.<u32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Err("width `{w_str}` is out of range in format specifier `{raw}`".to_string())
+                },
+            }
+            if w == 0u32 || w > 1024u32 {
+                return Err("width `{w}` must be between 1 and 1024 in format specifier `{raw}`".to_string())
+            }
+            out.width = Some(w)
+            rest = rest[w_len..rest.len()]
+        }
+
+        match rest.strip_prefix(".") {
+            Some(after_dot) => {
+                let ab = after_dot.as_bytes()
+                let mut p_len = 0usize
+                while p_len < ab.len() && ab[p_len] >= 48u8 && ab[p_len] <= 57u8 {
+                    p_len += 1usize
+                }
+                if p_len == 0usize {
+                    return Err("expected digits after `.` in format specifier `{raw}`".to_string())
+                }
+                let p_str = after_dot[0usize..p_len]
+                let p = match p_str.parse.<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err("precision `{p_str}` is out of range in format specifier `{raw}`".to_string())
+                    },
+                }
+                if p > 12u32 {
+                    return Err("precision `{p}` must be between 0 and 12 in format specifier `{raw}`".to_string())
+                }
+                out.precision = Some(p)
+                rest = after_dot[p_len..after_dot.len()]
+            },
+            None => {},
+        }
+
+        if !rest.is_empty() {
+            match rest {
+                "x" => out.radix = FormatRadix.HexLower,
+                "X" => out.radix = FormatRadix.HexUpper,
+                "b" => out.radix = FormatRadix.Bin,
+                _ => {
+                    return Err("invalid format specifier `{raw}` (expected `[[fill]align][+][0][width][.precision][x|X|b]`)".to_string())
+                },
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+fn char_len(c: char) -> usize {
+    let v = c.to_u32()
+    if v < 128u32 {
+        1usize
+    } else if v < 2048u32 {
+        2usize
+    } else if v < 65536u32 {
+        3usize
+    } else {
+        4usize
+    }
+}
+
+fn parse_align(ch: char) -> Option<FormatAlign> {
+    match ch {
+        '<' => Some(FormatAlign.Left),
+        '>' => Some(FormatAlign.Right),
+        '^' => Some(FormatAlign.Center),
+        _ => None,
+    }
+}
+
+
+
+    
+
+    test "parses_valid_layout_and_numeric_specs" {
+        let s = FormatSpec.parse(">8").unwrap();
+        assert (s.fill, s.align, s.width, s.zero_pad) == (' ', Some(FormatAlign.Right), Some(8), false);
+
+        let s = FormatSpec.parse("05").unwrap();
+        assert (s.zero_pad, s.width, s.plus) == (true, Some(5), false);
+
+        let s = FormatSpec.parse("+08x").unwrap();
+        assert (s.plus, s.zero_pad, s.width, s.radix) == (true, true, Some(8), FormatRadix.HexLower);
+
+        let s = FormatSpec.parse("*>8.2").unwrap();
+        assert (s.fill, s.align, s.width, s.precision) == ('*', Some(FormatAlign.Right), Some(8), Some(2));
+
+        let s = FormatSpec.parse("<12").unwrap();
+        assert (s.align, s.width) == (Some(FormatAlign.Left), Some(12));
+
+        let s = FormatSpec.parse("^9").unwrap();
+        assert (s.align, s.width) == (Some(FormatAlign.Center), Some(9));
+
+        let s = FormatSpec.parse("08X").unwrap();
+        assert (s.zero_pad, s.width, s.radix) == (true, Some(8), FormatRadix.HexUpper);
+    }
+
+    test "rejects_malformed_and_json_specs" {
+        for bad in [
+            "",
+            "z",
+            "0",
+            "00",
+            "1025",
+            "<05",
+            "^05",
+            ".",
+            ".13",
+            "42,\"name\":\"Ada\"",
+            ">8extra",
+            "{{>8",
+        ] {
+            assert FormatSpec.parse(bad).is_err(), "expected error for `{bad}`";
+        }
+    }
+
