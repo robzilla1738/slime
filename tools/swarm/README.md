@@ -3,7 +3,8 @@
 Tools in this directory implement the busy-swarm machinery requested by order
 H01 on top of the existing assignment ledger and claim rules in
 `docs/v0.1.0/swarm.py`. They use only the Python standard library and real
-`git`, Cargo and Slime commands.
+`git`, Cargo and Slime commands. The queue needs Git 2.38 or newer for
+`git merge-tree --write-tree`.
 
 ## Files
 
@@ -48,7 +49,10 @@ Behavior:
   (for a one-entry failure, that entry; for an interaction, the change that
   introduced the red combination), and a failure report with the gate log tail
   and interacting order IDs is stored and handed to the owner. The rest of the
-  batch continues; `queue.failures(owner=...)` returns pending reports.
+  batch continues; `queue.failures(owner=...)` returns pending reports until
+  acknowledged. The queue does not impersonate the independent reviewer: the
+  coordinator/reviewer uses the report to run `swarm.py return` and notify the
+  owner, as the simulation does.
 - Landing is one entry at a time via compare-and-swap on the base ref (local
   `update-ref` with expected old value, or fast-forward `git push` when
   `--remote` is set; a rejected push refreshes the base and retries the batch).
