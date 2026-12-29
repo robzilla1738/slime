@@ -1,6 +1,6 @@
 {
   "build": {
-    "commit": "748fe4c90e9c52e0e7c586608e93ca93d0e78b94",
+    "commit": "69374c6dd37be58021ec46e9d68521c317ff6c12",
     "compiler_sha256": "89b320acac209d1e9bc65bc45c3030128a7989e5d8ab4fe3d76f6c75c9763345",
     "prototype_sha256": "c0473b7d3b804c9c4234c60a2e1279e87067d633b167333cc2f4799e6c558824",
     "record_sha256": "56a248073057b02119fe0c5a83ad6817f9e438d5e9838e637cc789f76e350bd5"
@@ -46,13 +46,13 @@
       "TxPrestate": 96
     },
     "orders": 32,
-    "sha256": "6cbcf1505653ed6745a24af34290cd0f13705bc2c7ec044371b171ecdd4314e6"
+    "sha256": "b159b352e96d8c0c2daa505e7759470535618438702729c18bc26424111d9cd5"
   },
   "prototype": {
-    "events": 632,
-    "events_per_order": 19.75,
+    "events": 636,
+    "events_per_order": 19.875,
     "kinds": {
-      "04": 44,
+      "04": 48,
       "08": 32,
       "11": 2,
       "12": 1,
@@ -66,13 +66,13 @@
     "orders": 32,
     "payload_bytes": 185523,
     "payload_bytes_per_order": 5797.59375,
-    "ring_bytes": 208448,
+    "ring_bytes": 208576,
     "summary": {
       "dropped": 0,
-      "events": 632,
+      "events": 636,
       "failed": 0,
       "kinds": {
-        "04": 44,
+        "04": 48,
         "08": 32,
         "11": 2,
         "12": 1,
@@ -87,7 +87,7 @@
       "payload_bytes": 185523,
       "prototype": "e03-per-core-ring",
       "publish_every": 64,
-      "ring_bytes": 208448,
+      "ring_bytes": 208576,
       "ring_bytes_per_thread": 4194304,
       "threads": 11,
       "wraps": 0
