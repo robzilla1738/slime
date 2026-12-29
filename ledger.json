@@ -141,27 +141,6 @@
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
   },
-  "R11": {
-   "agent": "birch",
-   "branch": "v0.1.0/work/R11-make-number-display-portable",
-   "since": "2026-12-29T04:41:43Z",
-   "until": "2026-12-29T16:59:17Z",
-   "writes": [
-    "crates/slime-cranelift/src/imports.rs",
-    "crates/slime-cranelift/src/lower.rs",
-    "crates/slime-cranelift/src/runtime.rs",
-    "crates/slime-llvm/src/emit.rs",
-    "crates/slime-llvm/src/print.rs",
-    "crates/slime-lower/src/float_fmt.slime",
-    "crates/slime-lower/src/fmt.rs",
-    "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
-    "crates/slime-math",
-    "crates/slime-mir/src/ir.rs",
-    "crates/slime-mir/src/verify.rs",
-    "crates/slime-vm/src/vm.rs",
-    "docs/spec/01-grammar-and-types.md"
-   ]
-  },
   "R13": {
    "agent": "flint",
    "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
@@ -287,6 +266,29 @@
    "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
    "since": "2026-12-29T05:22:13Z",
    "submitted": "2026-12-29T06:25:47Z"
+  },
+  "R11": {
+   "agent": "birch",
+   "branch": "v0.1.0/work/R11-make-number-display-portable",
+   "commit": "d356fea065031975b20ffaaf3a5821132e268d62",
+   "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
+   "since": "2026-12-29T04:41:43Z",
+   "submitted": "2026-12-29T06:33:37Z",
+   "writes": [
+    "crates/slime-cranelift/src/imports.rs",
+    "crates/slime-cranelift/src/lower.rs",
+    "crates/slime-cranelift/src/runtime.rs",
+    "crates/slime-llvm/src/emit.rs",
+    "crates/slime-llvm/src/print.rs",
+    "crates/slime-lower/src/float_fmt.slime",
+    "crates/slime-lower/src/fmt.rs",
+    "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
+    "crates/slime-math",
+    "crates/slime-mir/src/ir.rs",
+    "crates/slime-mir/src/verify.rs",
+    "crates/slime-vm/src/vm.rs",
+    "docs/spec/01-grammar-and-types.md"
+   ]
   },
   "R14": {
    "agent": "nix",
