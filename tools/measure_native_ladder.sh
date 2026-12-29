@@ -58,12 +58,12 @@ int main(void) {
     slime_win_send_synthetic_close(w);             /* WM_DELETE_WINDOW */
     int alive = slime_win_poll_events(w, &input, &fb);
     slime_fb_clear(&fb, 14, 17, 22, 255);
-    slime_win_present(w, &fb);
+    int presented = slime_win_present(w, &fb);
     SlimeWindowStats st;
     slime_win_get_stats(w, &st);
     slime_win_close(w);
     slime_fb_free(&fb);
-    if (alive != 0 || !st.close_requested || st.key_presses == 0 || st.key_releases == 0 ||
+    if (presented != 0 || st.frames_presented != 1 || alive != 0 || !st.close_requested || st.key_presses == 0 || st.key_releases == 0 ||
         st.resize_events == 0 || st.focus_out_events == 0 || st.focus_in_events == 0 ||
         st.width != 400 || st.height != 300) {
         fprintf(stderr, "02_window check failed: alive=%d close=%d kp=%llu kr=%llu res=%llu fo=%llu fi=%llu %ux%u\n",
@@ -92,12 +92,14 @@ int main(void) {
     uint64_t h_empty = slime_fb_hash_fnv1a(&fb);
     slime_fb_fill_triangle(&fb, 160.0f, 36.0f, 64.0f, 204.0f, 256.0f, 204.0f, 74, 222, 128, 255);
     uint64_t h_tri = slime_fb_hash_fnv1a(&fb);
-    slime_win_present(w, &fb);
+    int presented = slime_win_present(w, &fb);
     slime_win_send_synthetic_close(w);
     int alive = slime_win_poll_events(w, &input, &fb);
+    SlimeWindowStats st;
+    slime_win_get_stats(w, &st);
     slime_win_close(w);
     slime_fb_free(&fb);
-    if (h_tri == h_empty || alive != 0) return 3;
+    if (h_tri == h_empty || presented != 0 || st.frames_presented != 1 || alive != 0) return 3;
     return 0;
 }
 EOF
@@ -148,12 +150,14 @@ int main(void) {
     slime_fb_draw_soa_particles(&fb, pos, life, color, 4, 14.0f);
     slime_fb_draw_text(&fb, 14, 14, "SLIME NATIVE X11 4:260", 2, 226, 232, 240, 255);
     uint64_t h1 = slime_fb_hash_fnv1a(&fb);
-    slime_win_present(w, &fb);
+    int presented = slime_win_present(w, &fb);
     slime_win_send_synthetic_close(w);
     int alive = slime_win_poll_events(w, &input, &fb);
+    SlimeWindowStats st;
+    slime_win_get_stats(w, &st);
     slime_win_close(w);
     slime_fb_free(&fb);
-    if (h1 == h0 || alive != 0 || slime_live_bytes() != 0) return 3;
+    if (h1 == h0 || presented != 0 || st.frames_presented != 1 || alive != 0 || slime_live_bytes() != 0) return 3;
     return 0;
 }
 EOF
@@ -173,7 +177,7 @@ xvfb-run -a "$TMP/03_triangle"
 xvfb-run -a "$TMP/04_table_text"
 
 # ASan+UBSan verification on the full step-4 live X11 program.
-clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   -Iruntime/slime-rt-native -Itools/native_ladder runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c \
   tools/native_ladder/slime_window_x11.c "$TMP/04_table_text.c" -lX11 -o "$TMP/04_asan"
 xvfb-run -a "$TMP/04_asan"

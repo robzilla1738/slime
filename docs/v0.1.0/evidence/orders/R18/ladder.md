@@ -41,3 +41,9 @@ SLIME_X11_IMAGE=slime-v007-linux-x86_64:local bash tools/measure_native_ladder.s
 
 The resulting log matched the direct libX11 control byte for byte. The
 script now also fails at the documented 1,000,000-byte ceiling.
+
+Independent review found that the original steps ignored display presentation
+errors. Each step now requires one successful presentation and the window's
+recorded frame count. UBSan stops on its first undefined operation. The full
+Linux four-step run passed again under Xvfb, with log SHA-256
+`fe0f1ac777643e9491eebfd53caa69f3928bc3955d005c87efedbfe06ea8b719`.
