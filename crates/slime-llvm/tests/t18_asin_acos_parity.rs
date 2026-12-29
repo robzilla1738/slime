@@ -252,7 +252,7 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     let node = Command::new("node").args(["-e", &js]).output().expect("node");
     assert!(node.status.success(), "node wasm failed (code {:?}): {}", node.status.code(), String::from_utf8_lossy(&node.stderr));
 
-    // 4. @fast_math emits `call fast ... @llvm.{asin,acos}.{f32,f64}` on native (not wasm32).
+    // 4. @fast_math calls the linked CR helper with fast flags; LLVM has no asin/acos intrinsics.
     let mut fm = Module::new("t18_fast_math");
     let f_asinf = add_unary_intr(&mut fm, "f_asinf", Type::F32, MirIntrinsic::FAsinF32, true);
     let f_acosf = add_unary_intr(&mut fm, "f_acosf", Type::F32, MirIntrinsic::FAcosF32, true);
@@ -265,15 +265,15 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     fm.entry_points = vec![pf1, pf2, pf3, pf4];
     let fm_nat = emit_module(&fm, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, ..CodegenOptions::default() }).expect("emit fast native");
     for pat in [
-        "call fast float @llvm.asin.f32(float %p0)",
-        "call fast float @llvm.acos.f32(float %p0)",
-        "call fast double @llvm.asin.f64(double %p0)",
-        "call fast double @llvm.acos.f64(double %p0)",
+        "call fast float @__slime_cr_asinf(float %p0)",
+        "call fast float @__slime_cr_acosf(float %p0)",
+        "call fast double @__slime_cr_asin(double %p0)",
+        "call fast double @__slime_cr_acos(double %p0)",
     ] {
         assert!(fm_nat.llvm_ir.contains(pat), "missing `{pat}` in fast-math IR");
     }
-    assert!(!fm_nat.llvm_ir.contains("__slime_cr_asin"));
-    assert!(!fm_nat.llvm_ir.contains("__slime_cr_acos"));
+    assert!(!fm_nat.llvm_ir.contains("@llvm.asin."));
+    assert!(!fm_nat.llvm_ir.contains("@llvm.acos."));
     let fm_bin = dir.0.join("fast_bin");
     compile_native(
         &fm_nat.llvm_ir,
@@ -284,9 +284,24 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     .expect("compile fast native");
     assert!(Command::new(&fm_bin).output().expect("run fast native").status.success());
 
-    let fm_wasm = emit_module(&fm, &CodegenOptions { target: Target::Wasm32, opt_level: OptLevel::O2, ..CodegenOptions::default() }).expect("emit fast wasm");
+    let fm_wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O2,
+        wasm_exports: vec!["p_asinf".into(), "p_acosf".into(), "p_asin".into(), "p_acos".into()],
+        ..CodegenOptions::default()
+    };
+    let fm_wasm = emit_module(&fm, &fm_wasm_opts).expect("emit fast wasm");
     assert!(!fm_wasm.llvm_ir.contains("@llvm.asin."));
-    assert!(fm_wasm.llvm_ir.contains("@__slime_cr_asinf("));
+    assert!(!fm_wasm.llvm_ir.contains("@llvm.acos."));
+    assert!(fm_wasm.llvm_ir.contains("call fast float @__slime_cr_asinf("));
+    let fm_wasm_path = dir.0.join("fast_trig.wasm");
+    compile_wasm(&fm_wasm.llvm_ir, &fm_wasm_path, &fm_wasm_opts).expect("compile fast wasm");
+    let fm_js = format!(
+        r#"const fs=require("fs");WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{const e=instance.exports;if(e.p_asinf(0)!==0||e.p_acosf(1)!==0||e.p_asin(0)!==0||e.p_acos(1)!==0)process.exit(1);}});"#,
+        fm_wasm_path.display().to_string()
+    );
+    let fm_node = Command::new("node").args(["-e", &fm_js]).output().expect("node fast wasm");
+    assert!(fm_node.status.success(), "fast wasm failed: {}", String::from_utf8_lossy(&fm_node.stderr));
 
     // 5. Zero-byte invariant: non-math module emits zero asin/acos symbols.
     let mut tiny = Module::new("tiny_no_math");

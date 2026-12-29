@@ -290,8 +290,24 @@ fn print_is_rejected_in_no_alloc_and_gpu_and_for_structs() {
 
 #[test]
 fn unused_print_emits_zero_helpers_or_imports() {
-    let src = "@export pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
-    let mir = compile_checked(src, PointerWidth::W32);
+    let trap_free = compile_checked("@export pub fn id(a: i32) -> i32 { a }\n", PointerWidth::W32);
+    for target in [Target::Native, Target::Wasm32] {
+        let opts = CodegenOptions {
+            target,
+            opt_level: OptLevel::O3,
+            wasm_exports: vec!["id".to_owned()],
+            ..CodegenOptions::default()
+        };
+        let emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
+        for forbidden in ["__slime_print", ".slime.p.", "@write(", "__slime_trap_report"] {
+            assert!(
+                !emitted.llvm_ir.contains(forbidden),
+                "unexpected `{forbidden}` in trap-free {target:?}"
+            );
+        }
+    }
+
+    let add = compile_checked("@export pub fn add(a: i32, b: i32) -> i32 { a + b }\n", PointerWidth::W32);
     for target in [Target::Native, Target::Wasm32] {
         let opts = CodegenOptions {
             target,
@@ -299,9 +315,16 @@ fn unused_print_emits_zero_helpers_or_imports() {
             wasm_exports: vec!["add".to_owned()],
             ..CodegenOptions::default()
         };
-        let emitted = emit_module(&mir, &opts).expect("emit");
+        let emitted = emit_module(&add, &opts).expect("emit checked add");
         assert!(!emitted.llvm_ir.contains("__slime_print"), "unexpected print helper in {target:?}");
-        assert!(!emitted.llvm_ir.contains("@write("), "unexpected @write decl in {target:?}");
+        assert!(!emitted.llvm_ir.contains(".slime.p."), "unexpected print payload in {target:?}");
+        if target == Target::Native {
+            // Checked overflow is reported by the trap helper writing to stderr, not by print.
+            assert!(emitted.llvm_ir.contains("@__slime_trap_report"));
+            assert!(emitted.llvm_ir.contains("@write("));
+        } else {
+            assert!(!emitted.llvm_ir.contains("@write("));
+        }
     }
 }
 

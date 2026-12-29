@@ -94,10 +94,6 @@ fn contextual_hints_are_consistent() {
     let path = p.0.join("case.slime");
     for (src, hint) in [
         (
-            "fn f(v: vec3) -> f32 { v.length() }",
-            "use `len` instead of `length`",
-        ),
-        (
             "static U: [i32; 3] = [1, 2, 3]",
             "compile-time constant with `const`",
         ),
@@ -109,6 +105,14 @@ fn contextual_hints_are_consistent() {
             assert!(text.contains(hint), "{cmd}: {text}");
         }
     }
+    // contracts/v007_ops.toml defines vec2/3/4.length as an alias of len.
+    fs::write(
+        &path,
+        "fn speed(v: vec3) -> f32 { v.length() }\npub fn main() { assert speed(vec3(3.0, 4.0, 0.0)) == 5.0 }\n",
+    )
+    .expect("write valid vec3.length fixture");
+    let text = p.run(&["check", "case.slime"], true);
+    assert!(!text.contains("use `len` instead of `length`"), "{text}");
     fs::write(&path, "fn f(x: bool) -> i32 { i32(x) }").expect("write invalid boolean conversion");
     assert!(!p.run(&["check", "case.slime"], false).contains("trunc_i32"));
     fs::write(
