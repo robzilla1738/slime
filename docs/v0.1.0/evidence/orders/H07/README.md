@@ -384,3 +384,39 @@ Report SHA-256 (kept outside Git): JSON
   this order; they belong to the qualification and T08 stages.
 - `bash tools/ci.sh` (full workspace gate) was not run here; focused crate
   tests, strict clippy and real Slime VM/JIT/native/Wasm/GPU checks were run.
+
+## Independent review by cypress
+
+I did not author the candidate. I reviewed 2b7f98c0 against next at
+eceb68aa, then rebuilt the generator and both compilers on the combined
+tree at 669ab900936a4073ee88781f8277d306a6d665a4. My new test at
+46879288d21e0f3a7d01b322957a9477a0cb0070 checks deterministic generation at
+zero and u64::MAX. It requires the first and last value sections together,
+shrinks away everything between them and independently evaluates the
+two-term checksum in unsigned arithmetic. No production code changed.
+
+On macOS arm64, Rust 1.100.1, LLVM 23.1.8, Python 3.15.3 and Node 24.24.0,
+with two Cargo jobs, I used the README release build, fault injection and
+fault commands with seed 20261228. I also ran the following.
+
+- `SLIME_FUZZ_CLI="$PWD/target/release/slime" cargo test --locked --release -p slime-fuzz` passed 22 tests. The Python catalog suite passed 2.
+- `git show 0838c497:conformance/table.toml >target/review/table.toml` then
+  `target/release/slime-fuzz features --seed 20261228 --table target/review/table.toml --slime target/release/slime --dir target/review/features`
+  executed and mapped 70/70 feature rows. The 12 library gaps remain visible.
+- `target/release/slime-fuzz check --seed 18446744073709551615 --count 2 --slime target/release/slime --dir target/review/edges` passed both programs on VM, JIT, native, Wasm and the GPU oracle in 9.73 seconds.
+
+The rebuilt campaign detected 2,957 of 2,966 faults in 244.04 seconds.
+The same eight lowering faults F105–F112 and one MIR fault F142 remained
+undetected. The lowest group scored 331/339. Every group had at least 219
+faults. These results cover the ten groups and simulated GPU checks only.
+The full workspace gate was started separately on 46879288. This review
+does not certify the later R19 workspace or physical GPU gates.
+
+| Local artifact | SHA-256 |
+|---|---|
+| Instrumented compiler | 4a9354d94529f67fe7c02f106499d01885f1359363012d9fe1d3466ae848c800 |
+| Catalog | 22a8500230ad3e17310333b1ee84ec1fc3be313c1a26f31f244a952f6f1febc1 |
+| Campaign JSON | 03e841d1b2a3c88df55298bbb52d623e0bd42088d76fc0c33b006315b596582c |
+| Feature report | 51ea5b84c865a59ea347493d20c471b02da0610d0c228c64a7faa159ae587977 |
+| Extreme seeds | 07fef08cd32f0f601c6073bce84cf51a58d3e9d343ff71fe382990a869345b9c |
+| Rust tests | 920b59a14c513fc1a917caf72ac3a19c0ae262ccd3d67d08781c338943d16d72 |
