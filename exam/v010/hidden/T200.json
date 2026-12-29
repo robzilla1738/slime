@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T200",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "0 0\n",
+      "expected_stdout": "tp=0 tn=1 fp=0 fn=0 accuracy_ppm=1000000 precision_ppm=0 recall_ppm=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1 0\n0 1\n",
+      "expected_stdout": "tp=0 tn=0 fp=1 fn=1 accuracy_ppm=0 precision_ppm=0 recall_ppm=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "bad\n",
+      "expected_stdout": "tp=0 tn=0 fp=0 fn=0 accuracy_ppm=0 precision_ppm=0 recall_ppm=0\n"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn winner(b: [u8], ch: u8) -> bool {
+    if b[0] == ch && b[1] == ch && b[2] == ch { return true }
+    if b[3] == ch && b[4] == ch && b[5] == ch { return true }
+    if b[6] == ch && b[7] == ch && b[8] == ch { return true }
+    if b[0] == ch && b[3] == ch && b[6] == ch { return true }
+    if b[1] == ch && b[4] == ch && b[7] == ch { return true }
+    if b[2] == ch && b[5] == ch && b[8] == ch { return true }
+    if b[0] == ch && b[4] == ch && b[8] == ch { return true }
+    if b[2] == ch && b[4] == ch && b[6] == ch { return true }
+    false
+}
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let rows = input.lines()
+    if rows.len() != 3usize { println("invalid"); return }
+    let mut cells: [u8; 9] = [0u8; 9]
+    let mut x = 0i64
+    let mut o = 0i64
+    let mut bad = false
+    let mut i = 0usize
+    while i < 3usize {
+        let r = rows[i].as_bytes()
+        if r.len() != 3usize { bad = true; break }
+        let mut j = 0usize
+        while j < 3usize {
+            let c = r[j]
+            if c == 88u8 { x += 1i64 } else if c == 79u8 { o += 1i64 }
+            else if c != 46u8 { bad = true }
+            cells[i * 3usize + j] = c
+            j += 1usize
+        }
+        i += 1usize
+    }
+    if bad || !(x == o || x == o + 1i64) { println("invalid"); return }
+    let wx = winner(cells, 88u8)
+    let wo = winner(cells, 79u8)
+    if wx && wo { println("invalid") }
+    else if wx { if x == o + 1i64 { println("X") } else { println("invalid") } }
+    else if wo { if x == o { println("O") } else { println("invalid") } }
+    else if x + o == 9i64 { println("draw") }
+    else { println("none") }
+}

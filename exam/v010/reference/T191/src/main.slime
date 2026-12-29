@@ -1,0 +1,35 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 2usize { println("ERR"); return }
+    let p0 = lines[0usize].trim().split_whitespace()
+    if p0.len() != 4usize { println("ERR"); return }
+    let x0 = match p0[0usize].as_str().parse.<i64>() { Ok(v) => v.to_f64(), Err(_) => 0.0f64 }
+    let pv0 = match p0[1usize].as_str().parse.<i64>() { Ok(v) => v.to_f64(), Err(_) => 1.0f64 }
+    let q = match p0[2usize].as_str().parse.<i64>() { Ok(v) => v.to_f64(), Err(_) => 0.0f64 }
+    let r = match p0[3usize].as_str().parse.<i64>() { Ok(v) => v.to_f64(), Err(_) => 1.0f64 }
+    let mut x = x0; let mut p = pv0
+    let mut i = 1usize
+    while i < lines.len() {
+        let t = lines[i].trim()
+        i += 1usize
+        if t.len() == 0usize { continue }
+        let z = match t.parse.<i64>() { Ok(v) => v.to_f64(), Err(_) => { println("ERR"); return } }
+        p = p + q
+        let k = p / (p + r)
+        x = x + k * (z - x)
+        p = (1.0f64 - k) * p
+    }
+    println("x={x:.4} p={p:.4}")
+}

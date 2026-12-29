@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T181",
+  "slug": "kmeans_1d_iteration",
+  "title": "1D k-means assignment and update",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read three lines from standard input: K (positive integer cluster count); K space-separated initial centroid integers; space-separated integer data points (must be non-empty). Assign each point to the centroid with smallest absolute difference, breaking ties by lower centroid index. Update each centroid to the truncated-toward-zero integer mean of its assigned points (keep previous centroid if the cluster is empty). Print `centroid <i>=<value> count=<n>` for i=0..K-1.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\n0 10\n1 2 8 9\n",
+      "expected_stdout": "centroid 0=1 count=2\ncentroid 1=8 count=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\n0 5 10\n-1 0 4 6 11\n",
+      "expected_stdout": "centroid 0=0 count=2\ncentroid 1=5 count=2\ncentroid 2=11 count=1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T181.json"
+}

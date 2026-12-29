@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T094",
+  "slug": "memory_map_merge",
+  "title": "Kernel memory map coalescer",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read memory regions from standard input, one per non-empty line as `<start> <end> <name>` with non-negative integer start/end. Sort by start, then end, then name. Merge a region into the previous one only when it has the same name and its start is `<=` the previous merged end; the merged end becomes the larger end. Print each resulting region as `<start>-<end> <name>` in sorted order. Ignore malformed lines.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "0 10 ram\n10 20 ram\n20 30 mmio\n",
+      "expected_stdout": "0-20 ram\n20-30 mmio\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "5 8 a\n0 3 a\n",
+      "expected_stdout": "0-3 a\n5-8 a\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T094.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T107",
+  "slug": "temperature_calibration",
+  "title": "Temperature sensor calibration",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is `<offset_centi> <scale_percent>` (a signed offset in hundredths and an integer scale percentage); each later non-empty line is a raw signed integer sensor reading (ignore non-integer lines). For each valid reading compute `calibrated = trunc(raw * scale_percent / 100) + offset_centi` (integer division truncating toward zero) and print it on its own line. Print `ERR` if the first line is missing/malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "-50 100\n100\n200\n",
+      "expected_stdout": "50\n150\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0 50\n101\n-3\n",
+      "expected_stdout": "50\n-1\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T107.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T172",
+  "slug": "record_diff_job",
+  "title": "Key-value record diff",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two blocks of `key=value` lines separated by a line equal to `---` (trim keys and values; ignore malformed lines, later duplicates overwrite). For every key in sorted order print: `added <k>=<new>` for keys only on the right; `removed <k>=<old>` for keys only on the left; `changed <k>: <old> -> <new>` when both exist with different values. Finally print `added=<n> removed=<n> changed=<n>`. Print `ERR` if no separator line exists.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a=1\nb=2\n---\na=1\nb=3\nc=4\n",
+      "expected_stdout": "changed b: 2 -> 3\nadded c=4\nadded=1 removed=0 changed=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x=1\n---\nx=1\n",
+      "expected_stdout": "added=0 removed=0 changed=0\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T172.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T170",
+  "slug": "csv_schema_report",
+  "title": "CSV schema consistency report",
+  "category": "data_jobs",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read CSV from standard input: first non-empty line is the header; each later non-empty line is a data row. Print `columns=<header field count> rows=<data row count> malformed=<rows whose field count differs from header>`, then one line `col <index> <trimmed header name>` per header field in order. Print `ERR` for empty input.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "a,b,c\n1,2,3\n4,5\n",
+      "expected_stdout": "columns=3 rows=2 malformed=1\ncol 0 a\ncol 1 b\ncol 2 c\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x\n1\n",
+      "expected_stdout": "columns=1 rows=1 malformed=0\ncol 0 x\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T170.json"
+}

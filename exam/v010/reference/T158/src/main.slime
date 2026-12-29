@@ -1,0 +1,56 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut prods: Vec<String> = Vec.new()
+    let mut regs: Vec<Vec<String>> = Vec.new()
+    let mut sums: Vec<Vec<i64>> = Vec.new()
+    for raw in input.lines() {
+        let p = raw.split(",")
+        if p.len() != 3usize { continue }
+        let q = match p[2usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => continue }
+        let reg = p[0usize].trim(); let prod = p[1usize].trim()
+        let mut pi = -1i64
+        let mut i = 0usize
+        while i < prods.len() { if prods[i].as_str() == prod { pi = i.to_i64(); break }; i += 1usize }
+        if pi < 0i64 { prods.push(String.from(prod)); regs.push(Vec.<String>.new()); sums.push(Vec.<i64>.new()); pi = (prods.len() - 1usize).to_i64() }
+        let pii = pi.to_usize()
+        let mut ri = -1i64
+        let mut j = 0usize
+        while j < regs[pii].len() { if regs[pii][j].as_str() == reg { ri = j.to_i64(); break }; j += 1usize }
+        if ri < 0i64 { regs[pii].push(String.from(reg)); sums[pii].push(0i64); ri = (regs[pii].len() - 1usize).to_i64() }
+        sums[pii][ri.to_usize()] += q
+    }
+    let total = prods.len()
+    let mut order: Vec<usize> = Vec.new(); let mut i = 0usize
+    while i < total { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < total { let mut best = a; let mut b = a + 1usize; while b < total { if prods[order[b]].cmp(prods[order[best]].as_str()) < 0 { best = b }; b += 1usize }; if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }; a += 1usize }
+    i = 0usize
+    while i < total {
+        let k = order[i]
+        let n = regs[k].len()
+        let mut ord: Vec<usize> = Vec.new(); let mut j = 0usize
+        while j < n { ord.push(j); j += 1usize }
+        let mut x = 0usize
+        while x < n { let mut best = x; let mut y = x + 1usize; while y < n { if regs[k][ord[y]].cmp(regs[k][ord[best]].as_str()) < 0 { best = y }; y += 1usize }; if best != x { let tmp = ord[x]; ord[x] = ord[best]; ord[best] = tmp }; x += 1usize }
+        let mut line = String.new(); line.push_str(prods[k].as_str())
+        j = 0usize
+        while j < n {
+            line.push_str(" "); let r = ord[j]
+            line.push_str(regs[k][r].as_str()); line.push_str("="); line.push_str(sums[k][r].to_string().as_str())
+            j += 1usize
+        }
+        println(line)
+        i += 1usize
+    }
+}

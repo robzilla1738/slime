@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T086",
+  "slug": "syscall_dispatcher",
+  "title": "Minimal syscall dispatcher",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read syscall records from standard input, one per line: `<nr> <arg1> <arg2>`. Implement: `1 a b` -> integer `a+b`; `2 a b` -> `a-b`; `3 a b` -> `a*b`; `4 text n` -> the first `n` bytes of `text` (or all of it if `n` is not a valid non-negative integer or is larger than its length); any other syscall number or missing arguments prints `ENOSYS`. Print one result line per non-empty input line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 20 22\n2 10 3\n3 6 7\n4 hello 3\n",
+      "expected_stdout": "42\n7\n42\nhel\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "99 1 2\n",
+      "expected_stdout": "ENOSYS\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T086.json"
+}

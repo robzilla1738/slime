@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T004",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "  { \"s\" : \"a \\\"quoted\\\" b\" , \"k\" : -1.50e+2 }  \n",
+      "expected_stdout": "{\"s\":\"a \\\"quoted\\\" b\",\"k\":-1.50e+2}\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "[]\n",
+      "expected_stdout": "[]\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "{\"nested\":{\"x\":\"  stay  \",\"y\":[]}}\n",
+      "expected_stdout": "{\"nested\":{\"x\":\"  stay  \",\"y\":[]}}\n"
+    }
+  ]
+}

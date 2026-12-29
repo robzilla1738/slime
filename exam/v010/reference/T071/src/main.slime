@@ -1,0 +1,57 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let parts = input.trim().split_whitespace()
+    if parts.len() != 2usize { println("ERR"); return }
+    let piece = parts[0usize].as_str()
+    let sq = parts[1usize].as_str().as_bytes()
+    if piece.len() != 1usize || sq.len() != 2usize { println("ERR"); return }
+    if sq[0] < 97u8 || sq[0] > 104u8 || sq[1] < 49u8 || sq[1] > 56u8 { println("ERR"); return }
+    let ch = piece.as_bytes()[0]
+    if ch != 114u8 && ch != 82u8 && ch != 98u8 && ch != 66u8 { println("ERR"); return }
+    let x = (sq[0] - 97u8).to_i64()
+    let y = (sq[1] - 49u8).to_i64()
+    let mut outs: Vec<String> = Vec.new()
+    let mut di = -1i64
+    while di <= 1i64 {
+        let mut dj = -1i64
+        while dj <= 1i64 {
+            if di != 0i64 && dj != 0i64 {
+                let ok_dir = if ch == 114u8 { dj == -1i64 }
+                    else if ch == 98u8 { dj == 1i64 }
+                    else { true }
+                if ok_dir {
+                    let nx = x + di; let ny = y + dj
+                    if nx >= 0i64 && nx < 8i64 && ny >= 0i64 && ny < 8i64 {
+                        let mut s = String.new()
+                        let _ = s.push_scalar((nx + 97i64).to_u32())
+                        let _ = s.push_scalar((ny + 49i64).to_u32())
+                        outs.push(s)
+                    }
+                }
+            }
+            dj += 1i64
+        }
+        di += 1i64
+    }
+    outs.sort_by(|a, b| a.cmp(b.as_str()) < 0)
+    if outs.len() == 0usize { println("none"); return }
+    let mut line = String.new()
+    let mut i = 0usize
+    while i < outs.len() {
+        if i > 0usize { line.push_str(" ") }
+        line.push_str(outs[i].as_str())
+        i += 1usize
+    }
+    println(line)
+}

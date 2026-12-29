@@ -1,0 +1,41 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() == 0usize { println("ERR"); return }
+    let rows = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if rows <= 0i64 { println("ERR"); return }
+    let mut seats: Vec<String> = Vec.new()
+    let mut i = 1usize
+    while i < lines.len() {
+        let p = lines[i].split_whitespace()
+        i += 1usize
+        if p.len() == 0usize { continue }
+        let op = p[0usize].as_str()
+        if (op == "BOOK" || op == "CANCEL") && p.len() == 2usize {
+            let seat = p[1usize].as_str()
+            let mut found = -1i64
+            let mut j = 0usize
+            while j < seats.len() { if seats[j].as_str() == seat { found = j.to_i64(); break }; j += 1usize }
+            if op == "BOOK" {
+                if found >= 0i64 { println("err") } else { seats.push(String.from(seat)); println("ok") }
+            } else {
+                if found >= 0i64 { let _ = seats.remove(found.to_usize()); println("ok") } else { println("err") }
+            }
+        } else if op == "STATUS" { let b0 = seats.len()
+            println("booked={b0}") }
+        else { println("err") }
+    }
+    let b = seats.len()
+    println("booked={b}")
+}

@@ -1,0 +1,50 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut nrs: Vec<i64> = Vec.new()
+    let mut cnts: Vec<i64> = Vec.new()
+    let mut mss: Vec<i64> = Vec.new()
+    let mut total = 0i64
+    for raw in input.lines() {
+        let p = raw.split_whitespace()
+        if p.len() != 3usize { continue }
+        let nr = match p[1usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
+        let ms = match p[2usize].as_str().parse.<i64>() { Ok(v) => v, Err(_) => -1i64 }
+        if nr < 0i64 || ms < 0i64 { continue }
+        total += ms
+        let mut found = -1i64
+        let mut i = 0usize
+        while i < nrs.len() { if nrs[i] == nr { found = i.to_i64(); break }; i += 1usize }
+        if found < 0i64 { nrs.push(nr); cnts.push(1i64); mss.push(ms) }
+        else { cnts[found.to_usize()] += 1i64; mss[found.to_usize()] += ms }
+    }
+    // sort by nr
+    let mut i = 1usize
+    while i < nrs.len() {
+        let key = nrs[i]; let kc = cnts[i]; let km = mss[i]
+        let mut j = i
+        while j > 0usize && nrs[j - 1usize] > key {
+            nrs[j] = nrs[j - 1usize]; cnts[j] = cnts[j - 1usize]; mss[j] = mss[j - 1usize]
+            j -= 1usize
+        }
+        nrs[j] = key; cnts[j] = kc; mss[j] = km
+        i += 1usize
+    }
+    i = 0usize
+    while i < nrs.len() {
+        let nr = nrs[i]; let c = cnts[i]; let ms = mss[i]
+        println("syscall {nr} count={c} ms={ms}")
+        i += 1usize
+    }
+    println("total_ms={total}")
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T012",
+  "slug": "ini_merge_cli",
+  "title": "INI key-value merge",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read zero or more `key=value` lines from standard input. Ignore blank lines, lines whose first non-space character is `#`, lines equal to `---`, and lines without `=`. Trim whitespace around keys and values. Later occurrences of a key override earlier values. Print all surviving keys in ascending byte order as `key=value`, one per line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "# config\nhost = example.org\nport=80\n",
+      "expected_stdout": "host=example.org\nport=80\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a=1\nb=2\n---\na=3\n",
+      "expected_stdout": "a=3\nb=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T012.json"
+}

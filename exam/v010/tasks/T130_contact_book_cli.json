@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T130",
+  "slug": "contact_book_cli",
+  "title": "Contact book CLI",
+  "category": "apps",
+  "rust_shape": true,
+  "rust_shape_note": "record-store CLI app with get/set/list commands",
+  "prompt": "Read commands from standard input: `ADD <name> <phone>` inserts/replaces a contact and prints `ok`; `GET <name>` prints the phone or `missing`; `DEL <name>` deletes printing `deleted` or `missing`; `LIST` prints `list=` followed by `name:phone` pairs sorted by name and comma-separated; other lines print `err`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ADD alice 555\nADD bob 777\nGET bob\nLIST\n",
+      "expected_stdout": "ok\nok\n777\nlist=alice:555,bob:777\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "DEL zed\n",
+      "expected_stdout": "missing\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T130.json"
+}

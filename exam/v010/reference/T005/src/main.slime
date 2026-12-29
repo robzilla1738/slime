@@ -1,0 +1,35 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+const HEX: str = "0123456789abcdef"
+
+pub fn main() uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    let mut h = 14695981039346656037u64
+    let mut i = 0usize
+    while i < bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+        i += 1usize
+    }
+    let mut out = String.new()
+    let mut shift = 60i32
+    while shift >= 0i32 {
+        let nib = ((h >> shift.to_u32()) & 15u64).to_u32().to_usize()
+        let _ = out.push_scalar(HEX[nib..nib + 1usize].as_bytes()[0u32].to_u32())
+        shift -= 4i32
+    }
+    let n = bytes.len()
+    println("{out} {n}")
+}

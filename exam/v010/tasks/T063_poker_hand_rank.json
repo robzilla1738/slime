@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T063",
+  "slug": "poker_hand_rank",
+  "title": "Five-card poker hand classifier",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read five space-separated cards from one line of standard input. Each card is a rank (`2`-`9`, `T`, `J`, `Q`, `K`, `A`, or `10`) followed by a suit (`S`, `H`, `D`, `C`), case-insensitive (for example `AS`, `10H`, `KD`). Classify the best five-card category: `straight_flush`, `four_of_kind`, `full_house`, `flush`, `straight` (A can be low in A-2-3-4-5 or high in 10-J-Q-K-A), `three_of_kind`, `two_pair`, `one_pair`, or `high_card`. Print the category followed by one newline, or `ERR` for malformed input.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "AS KS QS JS 10S\n",
+      "expected_stdout": "straight_flush\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "2H 3D 4C 5S 6H\n",
+      "expected_stdout": "straight\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T063.json"
+}

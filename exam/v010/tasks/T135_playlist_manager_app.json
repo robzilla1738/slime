@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T135",
+  "slug": "playlist_manager_app",
+  "title": "Music playlist manager",
+  "category": "apps",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read commands from standard input: `ADD <title>` appends a track and prints `ok`; `REMOVE <n>` removes 1-based track n printing `ok` or `err`; `PLAY` starts at track 1 printing `playing <title>` or `empty`; `NEXT` advances to the next track printing `playing <title>` or `end` if at the last track, or `err` if not playing; other lines print `err`. Track titles are the remainder of the line after `ADD `.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 40000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ADD one\nADD two\nPLAY\nNEXT\n",
+      "expected_stdout": "ok\nok\nplaying one\nplaying two\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "PLAY\nREMOVE 1\n",
+      "expected_stdout": "empty\nerr\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T135.json"
+}

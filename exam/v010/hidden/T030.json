@@ -1,0 +1,31 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T030",
+  "cases": [
+    {
+      "name": "missing",
+      "stdin": "/nope.txt\n",
+      "files": {
+        "index.html": "x"
+      },
+      "expected_stdout": "404\n"
+    },
+    {
+      "name": "traversal",
+      "stdin": "/../secret.txt\n",
+      "files": {
+        "index.html": "x",
+        "secret.txt": "no"
+      },
+      "expected_stdout": "403\n"
+    },
+    {
+      "name": "text",
+      "stdin": "/a/b.txt\n",
+      "files": {
+        "a/b.txt": "hello\nthere"
+      },
+      "expected_stdout": "200\nContent-Type: text/plain\nContent-Length: 11\n\nhello\nthere\n"
+    }
+  ]
+}

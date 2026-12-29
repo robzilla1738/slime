@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T008",
+  "slug": "hex_dump_cli",
+  "title": "Hex dump tool",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read all bytes from standard input. Print a canonical 16-byte-per-row hex dump. Each row is `<8 lowercase hex offset digits>: `, then 16 entries each written as two lowercase hex digits followed by one space (missing bytes on the last row are padded with three spaces each), then a space and `|`, then the printable ASCII bytes (`32..126`) of the row with all other bytes shown as `.`, then `|` and a newline. Empty input prints nothing.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "hello\n",
+      "expected_stdout": "00000000: 68 65 6c 6c 6f 0a                                |hello.|\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0123456789abcdefXYZ\n",
+      "expected_stdout": "00000000: 30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66  |0123456789abcdef|\n00000010: 58 59 5a 0a                                      |XYZ.|\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T008.json"
+}

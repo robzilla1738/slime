@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T068",
+  "slug": "battleship_shot_report",
+  "title": "Battleship shot report",
+  "category": "games",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: the first five lines are a 5x5 board of `#` (ship) and `.` (water); the sixth line is a space-separated list of two-character coordinates like `12` (row digit 0..4, column digit 0..4). Ignore malformed or out-of-range shots. For each valid shot, mark a ship cell as hit or count a miss on water; repeated hits at the same cell count once in the hit total. Print `hits=<distinct ship cells hit> misses=<water shots> sunk=<yes if all ship cells were hit and there is at least one ship, else no>`. Print `ERR` if the board is malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "#....\n#....\n.....\n...##\n.....\n00 11 33 34 44\n",
+      "expected_stdout": "hits=3 misses=2 sunk=no\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": ".....\n.....\n.....\n.....\n.....\n00\n",
+      "expected_stdout": "hits=0 misses=1 sunk=no\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T068.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T192",
+  "slug": "mm1_queue_simulation",
+  "title": "Single-server queue simulation",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is positive integer service time S; each later non-empty line is an integer arrival timestamp (ignore non-integer/empty lines), in non-decreasing arrival order. Serve jobs FIFO with one server: job starts at max(arrival, previous finish time), finishes at start+S. Print `served=<n> max_wait=<maximum start-arrival> last_finish=<final finish time or 0>`. Print `ERR` for missing/non-positive S.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "5\n0\n2\n10\n",
+      "expected_stdout": "served=3 max_wait=3 last_finish=15\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "3\n0\n1\n2\n",
+      "expected_stdout": "served=3 max_wait=4 last_finish=9\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T192.json"
+}

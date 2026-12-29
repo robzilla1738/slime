@@ -1,0 +1,47 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let lines = input.lines()
+    if lines.len() < 3usize { println("ERR"); return }
+    let k = match lines[0usize].trim().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+    if k <= 0i64 { println("ERR"); return }
+    let c0 = lines[1usize].trim().split_whitespace()
+    if c0.len().to_i64() != k { println("ERR"); return }
+    let mut cents: Vec<i64> = Vec.new()
+    for t in c0 { match t.as_str().parse.<i64>() { Ok(v) => cents.push(v), Err(_) => { println("ERR"); return } } }
+    let p0 = lines[2usize].trim().split_whitespace()
+    if p0.len() == 0usize { println("ERR"); return }
+    let mut sums: Vec<i64> = Vec.new(); let mut cnts: Vec<i64> = Vec.new()
+    let mut i = 0i64
+    while i < k { sums.push(0i64); cnts.push(0i64); i += 1i64 }
+    for t in p0 {
+        let p = match t.as_str().parse.<i64>() { Ok(v) => v, Err(_) => { println("ERR"); return } }
+        let mut best = 0i64; let mut bd = 0i64
+        let mut j = 0i64
+        while j < k {
+            let d = p - cents[j.to_usize()]
+            let ad = if d < 0i64 { -d } else { d }
+            if j == 0i64 || ad < bd { best = j; bd = ad }
+            j += 1i64
+        }
+        sums[best.to_usize()] += p; cnts[best.to_usize()] += 1i64
+    }
+    i = 0i64
+    while i < k {
+        let ii = i.to_usize()
+        let mut c = cents[ii]
+        if cnts[ii] > 0i64 { c = sums[ii] / cnts[ii] }
+        println("centroid {i}={c} count={cnts[ii]}")
+        i += 1i64
+    }
+}

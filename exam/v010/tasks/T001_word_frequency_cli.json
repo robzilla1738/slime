@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T001",
+  "slug": "word_frequency_cli",
+  "title": "Word frequency CLI",
+  "category": "tools",
+  "rust_shape": true,
+  "rust_shape_note": "std::collections::HashMap word-frequency command-line filter",
+  "prompt": "Read all of standard input as UTF-8 text. A word is a maximal run of ASCII letters and digits (`A-Z`, `a-z`, `0-9`); convert words to ASCII lowercase. Count every word. Print one line per distinct word in ascending byte order as `<word> <count>`, then a final line `total <number-of-word-occurrences>`. Ignore punctuation and whitespace between words. Print one trailing newline on the final line.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "The cat and the hat.\nThe CAT sat.\n",
+      "expected_stdout": "and 1\ncat 2\nhat 1\nsat 1\nthe 3\ntotal 8\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "one two three\n",
+      "expected_stdout": "one 1\nthree 1\ntwo 1\ntotal 3\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T001.json"
+}

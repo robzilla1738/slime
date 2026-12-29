@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T115",
+  "slug": "can_frame_filter",
+  "title": "CAN acceptance filter",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 has two hexadecimal integers `filter_id` and `mask`; each later non-empty line is one hexadecimal CAN frame identifier. For each frame identifier print `pass` when `(frame_id & mask) == (filter_id & mask)`, otherwise `drop`; print `err` for non-hex frame lines. Print `ERR` if the filter line is missing or malformed.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "123 7ff\n120\n121\n",
+      "expected_stdout": "drop\ndrop\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "100 7f0\n1ff\n",
+      "expected_stdout": "drop\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T115.json"
+}

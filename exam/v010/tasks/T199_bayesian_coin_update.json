@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T199",
+  "slug": "bayesian_coin_update",
+  "title": "Bayesian coin posterior update",
+  "category": "models",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: line 1 is two non-negative integers `heads tails` (prior counts, not both zero); line 2 is a sequence of `H`, `T`, and spaces. Increment heads for each H and tails for each T; any other character prints `ERR`. After updates print `heads=<h> tails=<t> posterior_ppm=<truncated h*1000000/(h+t)>`. Print `ERR` for malformed prior or both zero.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "1 1\nHHT\n",
+      "expected_stdout": "heads=3 tails=2 posterior_ppm=600000\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0 1\nH\n",
+      "expected_stdout": "heads=1 tails=1 posterior_ppm=500000\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T199.json"
+}

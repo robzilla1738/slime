@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T113",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1\nSUBMIT 5\nCONSUME\nCONSUME\n",
+      "expected_stdout": "desc id=1 len=5\ndone id=1 len=5\nempty\npending=0\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "2\nSUBMIT x\n",
+      "expected_stdout": "err\npending=0\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "3\nSUBMIT 1\nSUBMIT 2\nSUBMIT 3\n",
+      "expected_stdout": "desc id=1 len=1\ndesc id=2 len=2\ndesc id=3 len=3\npending=3\n"
+    }
+  ]
+}

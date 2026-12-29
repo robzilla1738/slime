@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T070",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "1 2 3 4 5\n6 7 8 9 10\n11 12 13 14 15\n16 17 18 19 20\n21 22 23 24 25\n1 2\n",
+      "expected_stdout": "bingo=no marked=2\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "1 2 3 4 5\n",
+      "expected_stdout": "ERR\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "1 2 3 4 5\n6 7 8 9 10\n11 12 13 14 15\n16 17 18 19 20\n21 22 23 24 25\n1 2 3 4 8 9 10 16 17 18 19 20\n",
+      "expected_stdout": "bingo=yes marked=12\n"
+    }
+  ]
+}

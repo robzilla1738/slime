@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T116",
+  "slug": "modbus_crc16",
+  "title": "Modbus RTU CRC-16",
+  "category": "device_drivers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one hexadecimal byte string (spaces ignored) from standard input. If it is not valid hex or has an odd digit count print `ERR`. Otherwise compute CRC-16/MODBUS (reflected polynomial 0xA001, initial 0xFFFF, no final XOR) over the bytes and print the CRC as exactly 4 lowercase hexadecimal digits followed by one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "010300000001",
+      "expected_stdout": "0a84\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "01 03 00 00 00 0A",
+      "expected_stdout": "cdc5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T116.json"
+}

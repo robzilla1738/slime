@@ -1,0 +1,22 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let toks = input.split_whitespace()
+    let mut v: Vec<i64> = Vec.new()
+    for t in toks { match t.as_str().parse.<i64>() { Ok(x) => v.push(x), Err(_) => { println("ERR"); return } } }
+    if v.len() != 9usize { println("ERR"); return }
+    let det = v[0usize] * (v[4usize] * v[8usize] - v[5usize] * v[7usize])
+        - v[1usize] * (v[3usize] * v[8usize] - v[5usize] * v[6usize])
+        + v[2usize] * (v[3usize] * v[7usize] - v[4usize] * v[6usize])
+    println(det)
+}

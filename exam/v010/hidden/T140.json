@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T140",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "RESTOCK x 3\nSHIP x 4\nLEVEL x\n",
+      "expected_stdout": "ok\nerr\nx=3\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "RESTOCK a 1\nREPORT\n",
+      "expected_stdout": "ok\ninv=a:1\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "BAD\n",
+      "expected_stdout": "err\n"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "slime-final-exam-hidden-v1",
+  "task_id": "T136",
+  "cases": [
+    {
+      "name": "hidden-1",
+      "stdin": "Abcdef1\n",
+      "expected_stdout": "weak\n"
+    },
+    {
+      "name": "hidden-2",
+      "stdin": "aaaaaaaa\n",
+      "expected_stdout": "weak\n"
+    },
+    {
+      "name": "hidden-3",
+      "stdin": "A1!a\n",
+      "expected_stdout": "weak\n"
+    }
+  ]
+}

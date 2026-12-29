@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T035",
+  "slug": "basic_auth_decoder",
+  "title": "HTTP Basic Authorization decoder",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read one line from standard input, optionally `Authorization: Basic <token>`. The scheme name is case-insensitive and extra surrounding whitespace is ignored. Decode the Base64 token to UTF-8. It must contain a `:` splitting username and password. Print `user=<username> pass=<password>` (splitting at the first colon). If the header, scheme, Base64, UTF-8 or colon is invalid, print `invalid`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "Authorization: Basic YWRtaW46c2VjcmV0\n",
+      "expected_stdout": "user=admin pass=secret\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "basic dXNlcjpwYXNz\n",
+      "expected_stdout": "user=user pass=pass\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T035.json"
+}

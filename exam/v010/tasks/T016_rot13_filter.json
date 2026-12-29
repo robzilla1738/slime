@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T016",
+  "slug": "rot13_filter",
+  "title": "ROT13 byte filter",
+  "category": "tools",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read all bytes from standard input and apply ROT13 to ASCII letters (`a-z` and `A-Z` shifted by 13 preserving case); copy every other byte unchanged. Write exactly the transformed bytes to standard output, preserving the input line endings and without adding an extra newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 1500,
+    "memory_mib": 16,
+    "binary_bytes": 300000,
+    "source_bytes": 24000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "Hello, World!\n",
+      "expected_stdout": "Uryyb, Jbeyq!\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "abcXYZ 123\n",
+      "expected_stdout": "nopKLM 123\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T016.json"
+}

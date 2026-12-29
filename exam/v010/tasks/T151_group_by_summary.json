@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T151",
+  "slug": "group_by_summary",
+  "title": "CSV group-by summary",
+  "category": "data_jobs",
+  "rust_shape": true,
+  "rust_shape_note": "Rust csv+HashMap group-by aggregation job",
+  "prompt": "Read comma-separated lines `<group>,<amount>` from standard input (ignore blank lines, lines with fewer than two fields, and rows whose second field is not an integer). For each group count rows and sum integer amounts. Print `<group> count=<n> sum=<s>` per group sorted by group name, then `groups=<distinct group count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "east,10\nwest,5\neast,7\n",
+      "expected_stdout": "east count=2 sum=17\nwest count=1 sum=5\ngroups=2\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "a,1\nb,2\n",
+      "expected_stdout": "a count=1 sum=1\nb count=1 sum=2\ngroups=2\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T151.json"
+}

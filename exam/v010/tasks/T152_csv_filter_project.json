@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T152",
+  "slug": "csv_filter_project",
+  "title": "CSV filter and project",
+  "category": "data_jobs",
+  "rust_shape": true,
+  "rust_shape_note": "Rust csv Reader/Writer filtering and column projection",
+  "prompt": "Read from standard input: line 1 is `<filter_col> <filter_value> <col1,col2,...>`; line 2 is the CSV header; remaining non-empty lines are comma-separated records (no quoted fields). If the command line is malformed or any referenced column is missing from the header, print `ERR`. Otherwise print the projected header columns in the requested order, then each data row whose filter column exactly equals filter_value, projected to those columns, comma-separated. Missing trailing fields in short rows project as empty strings.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 3000,
+    "memory_mib": 64,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "dept eng id,name\ndept,name,id\neng,Ada,1\nops,Bob,2\neng,Lin,3\n",
+      "expected_stdout": "id,name\n1,Ada\n3,Lin\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "x 1 a\nx,a\n1,ok\n",
+      "expected_stdout": "a\nok\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T152.json"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T084",
+  "slug": "pipe_ring_buffer",
+  "title": "Bounded pipe ring buffer",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read from standard input: line 1 is a non-negative pipe capacity C; each later line is `W <char>` or `R` (single-byte tokens; ignore extra whitespace). A write appends the first character of the token and prints `ok`, or prints `full` when the buffer already holds C bytes. A read removes and prints the oldest character, or prints `empty`. Unknown commands print `err`. Finally print `count=<bytes buffered> buf=<buffered characters in order>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "2\nW a\nW b\nW c\nR\n",
+      "expected_stdout": "ok\nok\nfull\na\ncount=1 buf=b\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "0\nR\nW x\n",
+      "expected_stdout": "empty\nfull\ncount=0 buf=\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T084.json"
+}

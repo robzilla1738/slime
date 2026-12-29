@@ -1,0 +1,36 @@
+fn read_stdin() -> String uses { Stdio } {
+    let bytes = match Stdio.read_bytes(1048576usize) {
+        Ok(b) => b,
+        Err(_) => Vec.<u8>.new(),
+    }
+    match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+pub fn main() uses { Stdio } {
+    let input = read_stdin()
+    let mut keys: Vec<String> = Vec.new()
+    let mut rows: Vec<String> = Vec.new()
+    for raw in input.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize { continue }
+        let p = line.split(",")
+        if p.len() == 0usize || p[0usize].trim().len() == 0usize { continue }
+        let k = p[0usize].trim()
+        let mut idx = -1i64
+        let mut i = 0usize
+        while i < keys.len() { if keys[i].as_str() == k { idx = i.to_i64(); break }; i += 1usize }
+        if idx < 0i64 { keys.push(String.from(k)); rows.push(String.from(line)); idx = (keys.len() - 1usize).to_i64() }
+        else { rows[idx.to_usize()] = String.from(line) }
+    }
+    let n = keys.len()
+    let mut order: Vec<usize> = Vec.new(); let mut i = 0usize
+    while i < n { order.push(i); i += 1usize }
+    let mut a = 0usize
+    while a < n { let mut best = a; let mut b = a + 1usize; while b < n { if keys[order[b]].cmp(keys[order[best]].as_str()) < 0 { best = b }; b += 1usize }; if best != a { let tmp = order[a]; order[a] = order[best]; order[best] = tmp }; a += 1usize }
+    i = 0usize
+    while i < n { println(rows[order[i]].as_str()); i += 1usize }
+    println("rows={n}")
+}

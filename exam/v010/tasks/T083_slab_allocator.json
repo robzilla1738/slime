@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T083",
+  "slug": "slab_allocator",
+  "title": "Fixed-size slab allocator",
+  "category": "kernels",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Simulate a slab allocator where each slab holds 4 equal-size objects in slots 0..3. Read commands from standard input: `ALLOC` chooses the lowest slab index with any free slot and within it the lowest free slot (creating a new slab at the end only if all existing slabs are full), marks it used, and prints `ok id=<id> slab=<index> slot=<slot>` with allocation ids starting at 1; `FREE id` frees a live object (making its slot reusable) and prints `freed`, or `err` for unknown ids. Unknown commands print `err`. Finally print `slabs=<slab count> used=<live allocation count>`.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2000,
+    "memory_mib": 16,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "ALLOC\nALLOC\nFREE 1\n",
+      "expected_stdout": "ok id=1 slab=0 slot=0\nok id=2 slab=0 slot=1\nfreed\nslabs=1 used=1\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "ALLOC\nALLOC\nALLOC\nALLOC\nALLOC\n",
+      "expected_stdout": "ok id=1 slab=0 slot=0\nok id=2 slab=0 slot=1\nok id=3 slab=0 slot=2\nok id=4 slab=0 slot=3\nok id=5 slab=1 slot=0\nslabs=2 used=5\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T083.json"
+}

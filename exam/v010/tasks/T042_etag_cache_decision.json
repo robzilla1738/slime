@@ -1,0 +1,35 @@
+{
+  "schema": "slime-final-exam-task-v1",
+  "id": "T042",
+  "slug": "etag_cache_decision",
+  "title": "ETag conditional request decision",
+  "category": "servers",
+  "rust_shape": false,
+  "rust_shape_note": "",
+  "prompt": "Read two lines from standard input: the current ETag (trimmed), and an `If-None-Match` header value (with or without the `If-None-Match:` prefix, case-insensitive; trimmed). The latter is a comma-separated list of ETags or `*`. Print `304` if `*` is present or any trimmed list entry equals the current ETag (non-empty), otherwise print `200`. End with one newline.",
+  "capabilities": [
+    "Stdio"
+  ],
+  "kind": "package",
+  "entry": "src/main.slime",
+  "limits": {
+    "time_ms": 2500,
+    "memory_mib": 32,
+    "binary_bytes": 1000000,
+    "source_bytes": 32000,
+    "stdout_bytes": 65536
+  },
+  "public_cases": [
+    {
+      "name": "public-1",
+      "stdin": "\"abc123\"\n\"If-None-Match\": \"abc123\"\n",
+      "expected_stdout": "200\n"
+    },
+    {
+      "name": "public-2",
+      "stdin": "\"v1\"\nIf-None-Match: \"v2\", \"v3\"\n",
+      "expected_stdout": "200\n"
+    }
+  ],
+  "hidden_test_file": "hidden/T042.json"
+}
