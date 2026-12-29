@@ -73,23 +73,6 @@
    "since": "2026-12-29T05:22:13Z",
    "until": "2026-12-29T17:22:13Z"
   },
-  "Q01": {
-   "agent": "sage",
-   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
-   "commit": "ddd5cd6f54f587b1939d8e955662a7c70db16d34",
-   "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
-   "returned": "exam measurement fail-closed rule can still be bypassed via nested \"limits\": with a valid synthetic 200-task binding (limits time_ms=1000, memory_bytes=1048576, max_size_bytes=4096) and correct outputs, measurements={task_id: {\"limits\": {\"time_ms\": 1, \"memory_bytes\": 1, \"max_size_bytes\": 1}}} for every task returns accepted=true, score=200, failed_tasks=[] even though the record lacks top-level time_ms/memory_bytes/max_size_bytes. custody._measurement_values silently falls back to record[\"limits\"] as if it were measured values, contradicting the frozen exam measurement_rule and README (missing measurements must fail closed with missing_measurement); undocumented containers tasks/results/metrics also accepted. Repro: bind_exam on a valid \"slime-exam-1\" manifest, then score_exam_attempt with correct outputs and nested-limits records; expected accepted=false/200 missing_measurement, observed accepted=true/200/0.",
-   "since": "2026-12-29T05:14:04Z",
-   "submitted": "2026-12-29T05:34:14Z",
-   "until": "2026-12-29T17:36:15Z",
-   "writes": [
-    "bench/evaluation",
-    "bench/v008/agents",
-    "bench/v008/manifest.toml",
-    "bench/v008/peers",
-    "docs/v0.0.8-roadmap.md"
-   ]
-  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
@@ -266,6 +249,22 @@
    "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
    "since": "2026-12-29T04:43:26Z",
    "submitted": "2026-12-29T05:35:17Z"
+  },
+  "Q01": {
+   "agent": "sage",
+   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
+   "commit": "f0d227d23178b2a5661bfc5d89c6643ba61b2671",
+   "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
+   "returned": "exam measurement fail-closed rule can still be bypassed via nested \"limits\": with a valid synthetic 200-task binding (limits time_ms=1000, memory_bytes=1048576, max_size_bytes=4096) and correct outputs, measurements={task_id: {\"limits\": {\"time_ms\": 1, \"memory_bytes\": 1, \"max_size_bytes\": 1}}} for every task returns accepted=true, score=200, failed_tasks=[] even though the record lacks top-level time_ms/memory_bytes/max_size_bytes. custody._measurement_values silently falls back to record[\"limits\"] as if it were measured values, contradicting the frozen exam measurement_rule and README (missing measurements must fail closed with missing_measurement); undocumented containers tasks/results/metrics also accepted. Repro: bind_exam on a valid \"slime-exam-1\" manifest, then score_exam_attempt with correct outputs and nested-limits records; expected accepted=false/200 missing_measurement, observed accepted=true/200/0.",
+   "since": "2026-12-29T05:14:04Z",
+   "submitted": "2026-12-29T05:37:45Z",
+   "writes": [
+    "bench/evaluation",
+    "bench/v008/agents",
+    "bench/v008/manifest.toml",
+    "bench/v008/peers",
+    "docs/v0.0.8-roadmap.md"
+   ]
   },
   "R01": {
    "agent": "hale",
