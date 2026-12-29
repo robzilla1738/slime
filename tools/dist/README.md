@@ -114,6 +114,33 @@ dependencies and upgrades. After delivery, verify the archive digest
 from a trusted channel before extraction, then run the installed
 `bin/slime-verify` and `bin/slime-smoke`.
 
+## Debug symbols and offline checks
+
+Each retained kit has a matching archive under `symbols/` with its own
+SHA-256 sidecar. The compiler download stays stripped. The companion
+contains Rust line tables for crash reports. Verify both digests and
+extract both archives into the same directory to debug. macOS matches
+`bin/slime.dSYM` by UUID. Linux looks up `bin/slime.debug` through the
+executable's GNU debug link. The companion has its own `symbols.sha256`
+manifest so extracting it leaves the kit manifest intact.
+
+Run the offline checks from the matching checkout, once for each trusted
+kit archive. They use a fresh home directory and block Cargo. The SDK
+check also compares its shipped examples with the committed sources.
+The landing-flight replay fixture runs all five tests in the VM and must
+reject a release build with E0590. Other examples build for their
+respective web, compute, audio and native targets. Both kits must build
+Dispatch and pass the offline upgrade and rollback exercises.
+
+```fish
+bash tools/dist/check-examples.sh dist/slime-*.tar.gz
+bash tools/dist/check-examples.sh dist/toolchain/slime-*.tar.gz
+```
+
+The Offline Linux kits workflow repeats the lockfile regressions three
+times and builds both archives in a Linux x86-64 container with networking
+disabled after Cargo fetches the locked dependencies.
+
 ## Release qualification
 
 Run CI manually on the frozen ref or start a push to main with a commit subject

@@ -13,7 +13,11 @@ install -m755 "$compiler" "$installed"
 
 if [[ $(uname -s) == Darwin ]]; then
   debug="$symbols/bin/slime.dSYM"
-  cp -R "$compiler.dSYM" "$debug"
+  # Cargo may expose a relative dSYM symlink. Copy the actual symbol files,
+  # leaving local build paths in dsymutil's relocation metadata behind.
+  mkdir -p "$debug/Contents/Resources"
+  cp "$compiler.dSYM/Contents/Info.plist" "$debug/Contents/"
+  cp -R "$compiler.dSYM/Contents/Resources/DWARF" "$debug/Contents/Resources/"
   /usr/bin/strip -x "$installed"
   /usr/bin/codesign --force --sign - "$installed"
   uuid=$(dwarfdump --uuid "$installed" | awk '/^UUID:/ {print $2}')
