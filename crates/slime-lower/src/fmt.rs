@@ -15,7 +15,7 @@ fn float_fmt_template(width: slime_check::PointerWidth) -> &'static slime_mir::M
     static W32: OnceLock<Result<slime_mir::Module, String>> = OnceLock::new();
     let slot = if width == slime_check::PointerWidth::W64 { &W64 } else { &W32 };
     let result = slot.get_or_init(|| {
-        let module = crate::compile_to_mir_for_target_with_edition(
+        let mut module = crate::compile_to_mir_for_target_with_edition(
             "float_fmt_template",
             include_str!("float_fmt.slime"),
             BuildProfile::Dev,
@@ -32,6 +32,12 @@ fn float_fmt_template(width: slime_check::PointerWidth) -> &'static slime_mir::M
             || !module.extern_fns.is_empty()
         {
             return Err("unexpected module metadata in float formatter template".to_owned());
+        }
+        // Dotted MIR names cannot collide with user identifiers. The embedded
+        // entry points belong to the compiler, not the program's exported ABI.
+        for func in &mut module.functions {
+            func.name = func.name.replacen("__slime_float_fmt_", "__slime.float_fmt.", 1);
+            func.is_pub = false;
         }
         Ok(module)
     });
@@ -76,10 +82,10 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) -> (LocalId, LocalId) {
         let name = match (is_f64, precision.is_some()) {
-            (true, false) => "__slime_float_fmt_f64",
-            (false, false) => "__slime_float_fmt_f32",
-            (true, true) => "__slime_float_fmt_f64_fixed",
-            (false, true) => "__slime_float_fmt_f32_fixed",
+            (true, false) => "__slime.float_fmt.f64",
+            (false, false) => "__slime.float_fmt.f32",
+            (true, true) => "__slime.float_fmt.f64_fixed",
+            (false, true) => "__slime.float_fmt.f32_fixed",
         };
         let callee = self.float_fmt_func(name);
         let buf = if let Some(existing) = bc.float_scratch {

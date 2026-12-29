@@ -9148,7 +9148,7 @@ fn emit_function(
     };
     let inline_attr = if force_inline {
         " alwaysinline"
-    } else if f.name.starts_with("__slime_float_fmt_") {
+    } else if f.name.starts_with("__slime.float_fmt.") {
         // One shared formatter body; keep it out of caller loops and call sites.
         " noinline"
     } else if !is_exported
