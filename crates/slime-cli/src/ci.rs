@@ -374,8 +374,13 @@ impl Plan {
 }
 
 fn relative_input(root: &Path, dir: &Path) -> Result<String, String> {
+    // Git and Cargo can spell the same Windows checkout differently (for
+    // example, `D:\...` and `\\?\D:\...`). Compare resolved paths while
+    // still rejecting package dependencies outside the repository.
+    let root = root.canonicalize().map_err(|_| "repository unavailable")?;
+    let dir = dir.canonicalize().map_err(|_| "dependency unavailable")?;
     let dir = dir
-        .strip_prefix(root)
+        .strip_prefix(&root)
         .map_err(|_| "dependency outside repository")?;
     let path = dir
         .to_str()
