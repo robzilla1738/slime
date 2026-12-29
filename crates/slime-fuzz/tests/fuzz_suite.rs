@@ -547,3 +547,33 @@ fn cli_positive_and_reject_if_compiler_built() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn campaign_saves_a_reproducer_without_overwriting_the_input() {
+    use slime_fuzz::model::SectionKind;
+    use slime_fuzz::runner::{run_campaign, Engine, RunnerConfig};
+    let work = std::env::temp_dir().join(format!("slime_fuzz_reduction_{}", std::process::id()));
+    let mut config = RunnerConfig::full(compiler(), work.clone());
+    config.engines = vec![Engine::Vm];
+    let mut sections = positive_sections(42);
+    sections.truncate(3);
+    let SectionKind::Value { value, .. } = &mut sections[1].kind else {
+        panic!("expected probe")
+    };
+    *value = value.wrapping_add(1);
+    let survivor = sections[1].clone();
+    let original = render_program(7, 42, sections).unwrap();
+    let summary = run_campaign(&config, std::slice::from_ref(&original));
+    assert_eq!(summary.failures.len(), 1);
+    assert!(summary.failures[0].1.contains("stdout mismatch"));
+    assert_eq!(
+        std::fs::read_to_string(work.join("program_7_42.slime")).unwrap(),
+        original.source
+    );
+    let reduced = std::fs::read_to_string(work.join("program_7_42.shrunk.slime"))
+        .expect("automatic reproducer");
+    assert_eq!(
+        reduced,
+        render_program(7, 42, vec![survivor]).unwrap().source
+    );
+}
