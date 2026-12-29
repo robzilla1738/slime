@@ -840,6 +840,88 @@ impl CapabilityProvider for HostCapabilities {
         self.record(cap, method, &res);
         res
     }
+
+    fn net_poll_plan(&mut self, method: &str, args: &[Value]) -> Option<Vec<(u64, i32, u8)>> {
+        let Self::RealOs { providers, .. } = self else {
+            return None;
+        };
+        if providers.net_tls.is_some() {
+            return None;
+        }
+        let handle = match args.first() {
+            Some(Value::U64(value)) => *value,
+            _ => return None,
+        };
+        let (fd, events) = match method {
+            "tcplistener_accept" => (
+                providers.net.poll_fd_listener(ListenerHandle(HandleId(handle)))?,
+                1u8,
+            ),
+            "tcpstream_read_into" => (
+                providers.net.poll_fd_stream(StreamHandle(HandleId(handle)), false)?,
+                1u8,
+            ),
+            "tcpstream_write" => (
+                providers.net.poll_fd_stream(StreamHandle(HandleId(handle)), true)?,
+                2u8,
+            ),
+            "tcpstream_poll_ready" => {
+                let interest = match args.get(1) {
+                    Some(Value::U32(value)) => *value,
+                    Some(Value::U64(value)) => *value as u32,
+                    _ => return None,
+                };
+                let mut events = 0u8;
+                if interest & (slime_io::ready::READ | slime_io::ready::HUP | slime_io::ready::ERROR)
+                    != 0
+                {
+                    events |= 1;
+                }
+                if interest & slime_io::ready::WRITE != 0 {
+                    events |= 2;
+                }
+                if events == 0 {
+                    return None;
+                }
+                (
+                    providers.net.poll_fd_stream(StreamHandle(HandleId(handle)), false)?,
+                    events,
+                )
+            }
+            _ => return None,
+        };
+        Some(vec![(0, fd, events)])
+    }
+
+    fn net_wait_poll_plan(
+        &mut self,
+        listener: u64,
+        streams: &[u64],
+    ) -> Option<Vec<(u64, i32, u8)>> {
+        let Self::RealOs { providers, .. } = self else {
+            return None;
+        };
+        if providers.net_tls.is_some() {
+            return None;
+        }
+        let mut plan = Vec::new();
+        if listener != 0 {
+            let fd = providers
+                .net
+                .poll_fd_listener(ListenerHandle(HandleId(listener)))?;
+            plan.push((0, fd, 1));
+        }
+        for (index, &handle) in streams.iter().enumerate() {
+            if handle == 0 {
+                continue;
+            }
+            let fd = providers
+                .net
+                .poll_fd_stream(StreamHandle(HandleId(handle)), false)?;
+            plan.push(((index as u64) + 1, fd, 1));
+        }
+        Some(plan)
+    }
 }
 
 fn res_ok(v: Value) -> Value {

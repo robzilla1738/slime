@@ -1734,8 +1734,6 @@ fn verify_stmt(
                         crate::ir::PrintFormat::Bool => ty == Type::Bool,
                         crate::ir::PrintFormat::Signed => matches!(ty, Type::I32 | Type::I64),
                         crate::ir::PrintFormat::Unsigned => matches!(ty, Type::U32 | Type::U64),
-                        crate::ir::PrintFormat::F32 => ty == Type::F32,
-                        crate::ir::PrintFormat::F64 => ty == Type::F64,
                     };
                     if !ok {
                         diags.push(err(

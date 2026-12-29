@@ -64,6 +64,23 @@ pub trait CapabilityProvider {
     ) -> Result<Value, TrapCode> {
         self.call(cap, method, args)
     }
+
+    /// Optional OS poll plan for a pending Net operation. Each tuple is
+    /// `(tag, fd, events)` with event bit 1 = read and bit 2 = write.
+    /// Providers without host descriptors return `None` and keep timer probing.
+    fn net_poll_plan(&mut self, _method: &str, _args: &[Value]) -> Option<Vec<(u64, i32, u8)>> {
+        None
+    }
+
+    /// Optional OS poll plan for Net.wait: tag 0 is the listener, tag `i + 1`
+    /// is the `i`th stream handle.
+    fn net_wait_poll_plan(
+        &mut self,
+        _listener: u64,
+        _streams: &[u64],
+    ) -> Option<Vec<(u64, i32, u8)>> {
+        None
+    }
 }
 
 /// Default provider that rejects any capability invocation with `MissingCapability`.
