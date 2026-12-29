@@ -673,6 +673,18 @@
       "ci-self-check-macos-intel",
       "ci-self-check-windows"
     ],
+    "minimum_counts": {
+      "linux": { "tests_passed": 1420, "gates_passed": 23 },
+      "macos-arm64": { "tests_passed": 1367, "steps_passed": 2 },
+      "macos-intel": { "tests_passed": 1366, "steps_passed": 2 },
+      "windows-msvc": { "tests_passed": 4 },
+      "cross-targets": { "tests_passed": 6 },
+      "desktop-package": { "tests_passed": 6 },
+      "ci-self-check-linux": { "tests_passed": 23 },
+      "ci-self-check-macos-arm64": { "tests_passed": 23 },
+      "ci-self-check-macos-intel": { "tests_passed": 23 },
+      "ci-self-check-windows": { "tests_passed": 23 }
+    },
     "expected_skips": [
       {
         "name": "cache_peak",

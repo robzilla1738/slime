@@ -259,6 +259,10 @@ test('a passing command cannot replace the required tests or gates', (t) => {
   for (const job of jobs) {
     job.counts.tests_passed = commands.includes(job.job_id) ? 0 : 2000;
     job.counts.gates_passed = job.job_id === 'linux' ? 25 : 0;
+    if (job.job_id.startsWith('macos-')) {
+      job.steps.push({ label: 'wasm-tests', exit_code: 0 });
+      job.counts.steps_recorded = job.counts.steps_passed = 2;
+    }
     job.steps[0].label = job.job_id === 'linux' ? 'ci-suite' : 'suite';
     writeFileSync(join(fixture.results, job.job_id + '.json'), JSON.stringify(job));
   }

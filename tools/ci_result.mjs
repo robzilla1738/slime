@@ -375,10 +375,23 @@ function canonical(value) {
   return value;
 }
 
+// Local artifact replays can omit GitHub's context. A supplied context must
+// account for every job, including the parent of each matrix expansion.
+function githubNeeds(raw) {
+  if (raw === undefined) return null;
+  try {
+    const needs = JSON.parse(raw);
+    if (needs && typeof needs === 'object' && !Array.isArray(needs)) return needs;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return {};
+}
+
 function gate(flags) {
   if (!flags.commit) throw new Error('gate needs --commit');
   const dir = resultRoot(flags);
-  const baseline = flags.baseline && existsSync(flags.baseline) ? readJson(flags.baseline) : {};
+  const baseline = flags.baseline ? readJson(flags.baseline) : {};
   const ci = baseline.ci || {};
   const expectedJobs = (flags['expected-jobs'] ? flags['expected-jobs'].split(',') : ci.expected_jobs || [])
     .map((value) => value.trim()).filter(Boolean);
@@ -387,14 +400,7 @@ function gate(flags) {
   const expectedCommit = flags.commit;
   const expectedRunId = flags['run-id'] || null;
   const expectedRunAttempt = flags['run-attempt'] || null;
-  const needs = (() => {
-    if (!process.env.NEEDS_JSON) return {};
-    try {
-      return JSON.parse(process.env.NEEDS_JSON);
-    } catch {
-      return {};
-    }
-  })();
+  const needs = githubNeeds(process.env.NEEDS_JSON);
 
   const loaded = new Map();
   const extras = [];
@@ -460,9 +466,11 @@ function gate(flags) {
     }
     const reasons = [];
     const jobName = result.job_name || id;
-    const needsResult = needs[id] && needs[id].result;
-    if (needsResult && needsResult !== 'success') {
-      reasons.push(`github job result: ${needsResult}`);
+    if (needs) {
+      const parent = id.replace(/^(macos|ci-self-check|controls)-.+$/, '$1');
+      const outcome = needs[parent]?.result;
+      if (!outcome) reasons.push(`invalid NEEDS_JSON or missing GitHub result for ${parent}`);
+      else if (outcome !== 'success') reasons.push(`github job result: ${outcome}`);
     }
     const status = result.status || 'unknown';
     if (status !== 'success') {
@@ -501,9 +509,16 @@ function gate(flags) {
       'tests_passed', 'tests_failed', 'tests_ignored', 'gates_passed', 'gates_failed',
       'steps_recorded', 'steps_passed', 'steps_failed',
     ];
-    if (!counts || typeof counts !== 'object' || countKeys.some((key) => typeof counts[key] !== 'number')) {
+    if (!counts || typeof counts !== 'object' || countKeys.some((key) => !Number.isSafeInteger(counts[key]) || counts[key] < 0)) {
       reasons.push('missing counts');
     } else {
+      for (const [key, minimum] of Object.entries(ci.minimum_counts?.[id] ?? {})) {
+        if (!Number.isSafeInteger(minimum) || minimum < 1 || !Object.hasOwn(counts, key)) {
+          reasons.push(`invalid minimum count for ${key}`);
+        } else if (counts[key] < minimum) {
+          reasons.push(`${key}: ${counts[key]} below required minimum ${minimum}`);
+        }
+      }
       if (counts.tests_failed > 0) reasons.push(`failed tests: ${counts.tests_failed}`);
       if (Array.isArray(result.failed_tests) && result.failed_tests.length > 0) {
         reasons.push(`failed test names: ${result.failed_tests.map((item) => item.name).join(', ')}`);
@@ -620,7 +635,7 @@ function gate(flags) {
     skipped_tests: skippedTests,
     extra_jobs: extras,
   };
-  const out = flags.out || join(root, 'ci-result.json');
+  const out = flags.out || join(dir, 'ci-result.json');
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, `${JSON.stringify(output, null, 2)}\n`);
 
