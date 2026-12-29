@@ -141,10 +141,11 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
    "since": "2026-12-29T12:03:13Z",
-   "until": "2026-12-30T00:03:13Z",
+   "until": "2026-12-30T00:08:14Z",
    "writes": [
     "crates/slime-lower/tests/r04_generated.rs",
     "crates/slime-lower/tests/r04_sort_reborrows.rs",
+    "crates/slime-mir/src/move_states.rs",
     "crates/slime-mir/src/ownership.rs",
     "crates/slime-mir/tests/passes.rs"
    ]
