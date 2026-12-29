@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,14 @@ class Verdicts(unittest.TestCase):
             if key in builtins:
                 with self.subTest(operation=key):
                     self.assertEqual(row["description"], builtins[key]["doc"])
+
+    def test_tls_fixture_names_the_loopback_server(self):
+        cert = verify.HERE / "cases/fixtures/cert.pem"
+        result = subprocess.run(
+            ["openssl", "x509", "-in", cert, "-noout", "-ext", "subjectAltName"],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertIn("DNS:localhost", result.stdout)
 
     def test_refusals_require_a_diagnostic(self):
         for status in ("refused:TRAP_TIMEOUT", "refused:TRAP_RUNTIME", "refused:E0000"):
