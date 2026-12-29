@@ -14,5 +14,5 @@ dependencies = []
 name = "slime_importer"
 version = "0.1.0"
 source = "path:slime_importer"
-sha256 = "98932214f15bd3e3b3d5f2a569fa115773d3d5c5535b74cdd0e2d150c62309de"
+sha256 = "a9ef0988dd41d623a7704a65519b2f820a63580c69fd39851e1741173e8a8120"
 dependencies = ["order_policy"]

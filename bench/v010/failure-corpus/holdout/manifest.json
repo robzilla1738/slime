@@ -1,0 +1,884 @@
+{
+  "schema": "slime-v010-failure-corpus-holdout/1",
+  "owner_order": "R02",
+  "custodian": "independent reviewer / project owner (not the R02 author)",
+  "separation": "Never included in public counts; loaded only with run_corpus.py --holdout. Implementation agents must not read it.",
+  "seal": "SHA256SUMS",
+  "baselines": {
+    "v0.1.0/integration@be386d0b": {
+      "commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "observation_file": "baseline_be386d0b.json"
+    },
+    "v0.0.9/integration@4df2efce": {
+      "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+      "observation_file": "baseline_4df2efce.json"
+    }
+  },
+  "cases": [
+    {
+      "id": "holdout/take_owner_live_view",
+      "set": "private_holdout",
+      "kind": "check_only",
+      "expect": "reject",
+      "pattern": "take-argument-owner-move",
+      "path": "cases/take_owner_live_view.slime",
+      "sha256": "c84cf07934a10a80bbc2398762dd556baf7606de73277933e848d38bf551ade4",
+      "source": {
+        "origin": "R02 private holdout counterpart pair for take-argument-owner-move"
+      },
+      "counterparts": [
+        "holdout/take_owner_after_last_use"
+      ],
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "take_owner_live_view.slime",
+              "start_line": 8,
+              "start_col": 18,
+              "end_line": 8,
+              "end_col": 24,
+              "start_byte": 215,
+              "end_byte": 221,
+              "message": "cannot move `parcel` while `seen` holds an active borrowed view of `parcel`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0404",
+                "E0409"
+              ]
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "missing expected diagnostic[0] E0404 at take_owner_live_view.slime:8:18",
+            "unexpected diagnostic E0404 at take_owner_live_view.slime:8:18"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0404",
+                "E0409"
+              ]
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      }
+    },
+    {
+      "id": "holdout/push_view_mutate_owner",
+      "set": "private_holdout",
+      "kind": "check_only",
+      "expect": "reject",
+      "pattern": "push-stored-view-then-mutate",
+      "path": "cases/push_view_mutate_owner.slime",
+      "sha256": "7ddfab4b5171010ab5bcfb3f8ba053dac09dc54b2bc0d5c01eb8a0b3d1293195",
+      "source": {
+        "origin": "R02 private holdout counterpart pair for push-stored-view-then-mutate"
+      },
+      "counterparts": [
+        "holdout/push_view_use_before_mutate"
+      ],
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "push_view_mutate_owner.slime",
+              "start_line": 6,
+              "start_col": 5,
+              "end_line": 6,
+              "end_col": 11,
+              "start_byte": 182,
+              "end_byte": 188,
+              "message": "cannot mutate `buffer` while `kept` holds an active borrowed view of `buffer`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0404",
+                "E0409"
+              ]
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0404"
+              ]
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      }
+    },
+    {
+      "id": "holdout/assign_owner_live_view",
+      "set": "private_holdout",
+      "kind": "check_only",
+      "expect": "reject",
+      "pattern": "assignment-owner-move",
+      "path": "cases/assign_owner_live_view.slime",
+      "sha256": "90b9f34d9ea1a6aae28d6e025fa442e5ca489a954ec396bb49c4f8068e81c1e0",
+      "source": {
+        "origin": "R02 private holdout counterpart pair for assignment-owner-move"
+      },
+      "counterparts": [
+        "holdout/assign_owner_after_last_use"
+      ],
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "assign_owner_live_view.slime",
+              "start_line": 5,
+              "start_col": 13,
+              "end_line": 5,
+              "end_col": 20,
+              "start_byte": 164,
+              "end_byte": 171,
+              "message": "cannot move `current` while `seen` holds an active borrowed view of `current`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E0404"
+              ]
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "missing expected diagnostic[0] E0404 at assign_owner_live_view.slime:5:13",
+            "unexpected diagnostic E_ALIAS_CONFLICT at assign_owner_live_view.slime:5:5"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 1,
+              "timed_out": false,
+              "diagnostic_codes": [
+                "E_ALIAS_CONFLICT"
+              ]
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      }
+    },
+    {
+      "id": "holdout/loop_break_text_live_view",
+      "set": "private_holdout",
+      "kind": "check_only",
+      "expect": "reject",
+      "pattern": "loop-break-owner-move",
+      "path": "cases/loop_break_text_live_view.slime",
+      "sha256": "7e5fb05040dbed302c65f750c5acf4a7e673a830c0e7523583e3d2dab081f1f6",
+      "source": {
+        "origin": "R02 private holdout counterpart pair for loop-break-owner-move"
+      },
+      "counterparts": [
+        "holdout/loop_break_text_after_last_use"
+      ],
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "loop_break_text_live_view.slime",
+              "start_line": 4,
+              "start_col": 34,
+              "end_line": 4,
+              "end_col": 38,
+              "start_byte": 140,
+              "end_byte": 144,
+              "message": "cannot move `text` while `parts` holds an active borrowed view of `text`"
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at loop_break_text_live_view.slime:4:34"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at loop_break_text_live_view.slime:4:34"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      }
+    },
+    {
+      "id": "holdout/vec_index_store_view_mutate",
+      "set": "private_holdout",
+      "kind": "check_only",
+      "expect": "reject",
+      "pattern": "index-assignment-stored-view-then-mutate",
+      "path": "cases/vec_index_store_view_mutate.slime",
+      "sha256": "d50661caa90121ff8c5c535206616a68f1b11518ee7ca0e24e4802cbca4c557c",
+      "source": {
+        "origin": "R02 private holdout counterpart pair for index-assignment-stored-view-then-mutate"
+      },
+      "counterparts": [
+        "holdout/vec_index_store_view_after_last_use"
+      ],
+      "expected": {
+        "check": {
+          "exit": 1,
+          "diagnostics": [
+            {
+              "severity": "error",
+              "code": "E0404",
+              "file": "vec_index_store_view_mutate.slime",
+              "start_line": 6,
+              "start_col": 5,
+              "end_line": 6,
+              "end_col": 11,
+              "start_byte": 176,
+              "end_byte": 182,
+              "message_contains": [
+                "cannot mutate `buffer`"
+              ]
+            }
+          ],
+          "allowed_extra_codes": [
+            "E0409"
+          ]
+        },
+        "run": null,
+        "final_state": {
+          "executed": false,
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at vec_index_store_view_mutate.slime:6:5"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "fail",
+          "diffs": [
+            "check exit 0 != 1",
+            "missing expected diagnostic[0] E0404 at vec_index_store_view_mutate.slime:6:5"
+          ],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      }
+    },
+    {
+      "id": "holdout/take_owner_after_last_use",
+      "set": "private_holdout",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/take_owner_after_last_use.slime",
+      "sha256": "4e897de7cac716a2f18265f413fcb44d2b47a6a482de50c3bbc056eee0276880",
+      "source": {
+        "origin": "R02 private holdout valid twin"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "holdout-take-holdout-take\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-take-holdout-take\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-take-holdout-take\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-take-holdout-take\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-take-holdout-take\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-take-holdout-take\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-take-holdout-take\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "holdout/take_owner_live_view"
+      ]
+    },
+    {
+      "id": "holdout/push_view_use_before_mutate",
+      "set": "private_holdout",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/push_view_use_before_mutate.slime",
+      "sha256": "80eb7cde7e0edda875ccea90a246a5809b84019fcd45dfd8995bafa258494b73",
+      "source": {
+        "origin": "R02 private holdout valid twin"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "holdout-push-holdout-push-holdout\nafter\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "holdout/push_view_mutate_owner"
+      ]
+    },
+    {
+      "id": "holdout/assign_owner_after_last_use",
+      "set": "private_holdout",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/assign_owner_after_last_use.slime",
+      "sha256": "944aebf7fa231f5f04e35f997cda6515938aecada56a3dd7de3cb691aee676f6",
+      "source": {
+        "origin": "R02 private holdout valid twin"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "holdout/assign_owner_live_view"
+      ]
+    },
+    {
+      "id": "holdout/loop_break_text_after_last_use",
+      "set": "private_holdout",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/loop_break_text_after_last_use.slime",
+      "sha256": "a6433b672e3dfcd180b99db246eb3f81c2c51708f3e627701eea5b0b9cb467bd",
+      "source": {
+        "origin": "R02 private holdout valid twin"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "holdout-break-holdout-break\nafter\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-break-holdout-break\nafter\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-break-holdout-break\nafter\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-break-holdout-break\nafter\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-break-holdout-break\nafter\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-break-holdout-break\nafter\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-break-holdout-break\nafter\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "holdout/loop_break_text_live_view"
+      ]
+    },
+    {
+      "id": "holdout/vec_index_store_view_after_last_use",
+      "set": "private_holdout",
+      "kind": "accept_run",
+      "expect": "accept_run",
+      "path": "cases/vec_index_store_view_after_last_use.slime",
+      "sha256": "4bd6a32bfbdc897b24532ab00c7ccf72c2320cb028859af8575011fca660fc38",
+      "source": {
+        "origin": "R02 private holdout valid twin"
+      },
+      "expected": {
+        "check": {
+          "exit": 0,
+          "diagnostics": []
+        },
+        "run": {
+          "backends": [
+            "vm",
+            "jit",
+            "native"
+          ],
+          "exit": 0,
+          "stdout": "holdout-index-holdout-index\nafter\n"
+        },
+        "final_state": {
+          "cwd_unchanged": true
+        }
+      },
+      "baselines": {
+        "v0.1.0/integration@be386d0b": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-index-holdout-index\nafter\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-index-holdout-index\nafter\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-index-holdout-index\nafter\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_be386d0b.json"
+        },
+        "v0.0.9/integration@4df2efce": {
+          "verdict": "pass",
+          "diffs": [],
+          "observed_summary": {
+            "check": {
+              "exit": 0,
+              "timed_out": false,
+              "diagnostic_codes": []
+            },
+            "run": {
+              "jit": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-index-holdout-index\nafter\n",
+                "stderr_code": ""
+              },
+              "native": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-index-holdout-index\nafter\n",
+                "stderr_code": ""
+              },
+              "vm": {
+                "exit": 0,
+                "timed_out": false,
+                "stdout": "holdout-index-holdout-index\nafter\n",
+                "stderr_code": ""
+              }
+            }
+          },
+          "full_observation": "baseline_4df2efce.json"
+        }
+      },
+      "counterpart_for": [
+        "holdout/vec_index_store_view_mutate"
+      ]
+    }
+  ]
+}

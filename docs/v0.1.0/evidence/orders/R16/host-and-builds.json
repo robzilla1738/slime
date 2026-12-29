@@ -1,0 +1,98 @@
+{
+  "order": "R16",
+  "recorded": "2026-12-29",
+  "host": {
+    "model": "MacBookPro18,1",
+    "cpu": "Apple M1 Pro",
+    "logical_cpus": 10,
+    "memory_bytes": 34359738368,
+    "os": "macOS 27.3 (26C60) arm64",
+    "kernel": "Darwin 27.3.0"
+  },
+  "sysctl": {
+    "kern.ipc.somaxconn": 128,
+    "net.inet.tcp.msl": 15000,
+    "net.inet.tcp.syncookie": 1,
+    "net.inet.tcp.keepinit": 75000,
+    "net.inet.ip.portrange.first": 49152,
+    "net.inet.ip.portrange.last": 65535
+  },
+  "limits": {
+    "interactive_session_hard_nofile": 4096,
+    "runs_ulimit_n": 20000,
+    "launchd_process_type": "Interactive",
+    "note": "Interactive agent shell had a 4096 hard NOFILE limit. Benchmark and netstat commands were launched as interactive launchd jobs with ulimit -n 20000; each JSON sample records host load average. The host load average was 110-145 from other jobs during the runs."
+  },
+  "toolchain": {
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "clang": "Homebrew clang version 23.1.8",
+    "lld": "Homebrew LLD 23.1.8",
+    "python": "Python 3.14.6"
+  },
+  "commits": {
+    "base": "74bc06813a22d9621bff6064cdd80d203bbb1ddd",
+    "baseline_source": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+    "baseline_source_note": "origin/v0.0.9/integration; equals 2b3e40cd plus the record guard and app lock hash commits",
+    "code_commit": "b5c23655fde3b211f862fd2283b0fa0e3730397d"
+  },
+  "cli_binary": {
+    "baseline": {
+      "name": "slime",
+      "bytes": 32775504,
+      "sha256": "49c52a368b6b374ea0496cd608db4a5a7bf1b675f3a84585aaced14106d65983"
+    },
+    "candidate": {
+      "name": "slime",
+      "bytes": 32845008,
+      "sha256": "bcfe7194e3bf2dd4f041e9167778e60355579190c65737fbb55e557c9fb18ef3"
+    }
+  },
+  "server_binary": {
+    "baseline": {
+      "name": "parked_readers",
+      "bytes": 86768,
+      "sha256": "957f173c61bfe9bfc5475d922baa7af1c2e3ee2a8326514fea01a4ec1e4c1204"
+    },
+    "candidate": {
+      "name": "parked_readers",
+      "bytes": 86880,
+      "sha256": "5285c09d167ca2110900a3135212c91bffcf6020676a2864d601b785b33bd501"
+    }
+  },
+  "source_sha256": {
+    "bench/v010/parked_readers.py": "8e7e8380a1ba436eab2e2b33692d537085ba3490f53855b5c7abb2b0f01baab6",
+    "bench/v010/loopback_control.py": "3ac3ad1053709c86f958a17666dd78940771620e21599c60ccb4d1e3a48e5c22",
+    "bench/v010/parked_readers.slime": "099171da0bbc1fab0b2e0ccd643ad74410aea3f6cdf850611e318dc77f1efdac",
+    "docs/v0.1.0/evidence/orders/R16/queue_full_control.py": "bd3117e21f9cad99a77713777790aaa2ddbd4fcfebbffc89538fd325e9c387cb",
+    "docs/v0.1.0/evidence/orders/R16/withheld-greeting-control.py": "9936576659a399c3db42e05e7e0f679f1f6b7446900689716d5f1d37e641a55e",
+    "docs/v0.1.0/evidence/orders/R16/queue-full-probe-control.py": "bdacad06e38d040578e8a1e4fc410856fb814e62f4ed51a9e3dcd6fe69be2ef8"
+  },
+  "evidence_sha256": {
+    "docs/v0.1.0/evidence/orders/R16/baseline-only-256-env.jsonl": "c06972bfec9ae4c1a717fcf1b18c1f2be677b67c7a4218a8a2d9c1e78d27fb1c",
+    "docs/v0.1.0/evidence/orders/R16/baseline-only-256-status.jsonl": "518420146c7b73beb55d47b02cb839536d931a6d11349f27ad1ff192d8ad036d",
+    "docs/v0.1.0/evidence/orders/R16/baseline-only-256.jsonl": "627119f86a630bb6b247291327c3645b6cfe89fe3b7db3c69556a09cddf7944c",
+    "docs/v0.1.0/evidence/orders/R16/baseline-only-4095-env.jsonl": "61ba0bb53c2c55f9690a7be964ba3e925437e14de6985f71f7c4cf6a96fa7524",
+    "docs/v0.1.0/evidence/orders/R16/baseline-only-4095-status.jsonl": "518420146c7b73beb55d47b02cb839536d931a6d11349f27ad1ff192d8ad036d",
+    "docs/v0.1.0/evidence/orders/R16/baseline-only-4095.jsonl": "8bc528a4f78c90d0cc231c6361c7863c515de9d9d27025150116ca1fc8c565ad",
+    "docs/v0.1.0/evidence/orders/R16/control-256-back-to-back-env.jsonl": "1e7e3ef8200b2291046394ca84626ac9aeb7702b0adb43def408b4ea13f76def",
+    "docs/v0.1.0/evidence/orders/R16/control-256-back-to-back.jsonl": "321bf39987566aaaba52522e9feee48c160cd39060e34997d4b5bfcf42b0aee5",
+    "docs/v0.1.0/evidence/orders/R16/control-256-spaced-30s-env.jsonl": "4079d8b385fb297e25895b27969e84a9c4a5695f648ef4928b79f98dd9190f9d",
+    "docs/v0.1.0/evidence/orders/R16/control-256-spaced-30s.jsonl": "1cd4157a4971359bb75f510b365920b23a0f618744628b22d8415fb46e6f77d8",
+    "docs/v0.1.0/evidence/orders/R16/control-4095-back-to-back-env.jsonl": "e60cd13dbb7a5fe57f4af60a72e5da8585162c4a4732c849ef808f31395d55df",
+    "docs/v0.1.0/evidence/orders/R16/control-4095-back-to-back.jsonl": "5cb104df55f574f074529944a8a452d45d4327541dda7e07889f47a7209e42cd",
+    "docs/v0.1.0/evidence/orders/R16/control-4095-spaced-30s-env.jsonl": "7d4b26e9bbc01e76607aceb1cfe960e4b7f6da1b079af8966482885cd820f58c",
+    "docs/v0.1.0/evidence/orders/R16/control-4095-spaced-30s.jsonl": "69444a2a4cab58ecb2f856f24ca953dbdb55667f609e870f878cb57553c4da8d",
+    "docs/v0.1.0/evidence/orders/R16/driver-connect-failure-control.jsonl": "fb5a4669dfcec0a31e7cdee0862ff7e46a065cd6db7305df48a74736dc35cba3",
+    "docs/v0.1.0/evidence/orders/R16/driver-failure-control.jsonl": "66dc6b9c7b02cd68193d4657e0be7c54e8013a4b962acfb1435f535810f39fc2",
+    "docs/v0.1.0/evidence/orders/R16/paired-256-back-to-back-env.jsonl": "a59ae38c528d583f62ca1b1186ae290f019e0862c16d4a224610ec1c15f21139",
+    "docs/v0.1.0/evidence/orders/R16/paired-256-back-to-back.jsonl": "fb427595c9ea71cba00bb76b4cd5e822ccb48d12156b5eb1ba2098e023002d60",
+    "docs/v0.1.0/evidence/orders/R16/paired-256-spaced-30s-env.jsonl": "d3aed5cfb01d2799cc99fc5d44c507757d9eb5973ffcd11f4ab5c1d0d2a2a451",
+    "docs/v0.1.0/evidence/orders/R16/paired-256-spaced-30s.jsonl": "cfce1f3f06126310f56e42befc54fddf0778558586309c9597eb31be880c52d2",
+    "docs/v0.1.0/evidence/orders/R16/paired-4095-back-to-back-env.jsonl": "96e90312071edd6341e48105a526df97e7d631a9e7b3de1cca7d89c62ac49ad4",
+    "docs/v0.1.0/evidence/orders/R16/paired-4095-back-to-back.jsonl": "5f6f9bef1039573f3c7fa06ba9369202877328e6180b2b5bd18ab62d09698209",
+    "docs/v0.1.0/evidence/orders/R16/paired-4095-spaced-30s-env.jsonl": "539534a4f266111350f1b64d40702c5467bd1ad963aef8a548ca4c6393a0a18f",
+    "docs/v0.1.0/evidence/orders/R16/paired-4095-spaced-30s.jsonl": "bb4afa60abd060100d35670fedbacbe29f0f1da28f776d385a6bcd2f25750934",
+    "docs/v0.1.0/evidence/orders/R16/queue-full-control.json": "8dbbc10979747c91eca49e4ffdbab41242c22e27ffe0b63446a4f44b61257e74"
+  }
+}
