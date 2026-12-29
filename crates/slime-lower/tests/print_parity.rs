@@ -463,8 +463,10 @@ int main(int argc, char **argv) {
     assert!(emitted.llvm_ir.contains("@.slime.trap.0"));
     let write_symbol = if cfg!(target_os = "windows") {
         assert!(
-            emitted.llvm_ir.contains("declare i32 @_write(i32, ptr, i32)"),
-            "Windows trap reporter must route through UCRT _write"
+            emitted
+                .llvm_ir
+                .contains("declare dllimport i32 @_write(i32, ptr, i32)"),
+            "Windows trap reporter must route through the imported UCRT _write"
         );
         assert!(
             emitted
