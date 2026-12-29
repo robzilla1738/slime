@@ -1362,6 +1362,11 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
     let in_states = entry_states(module, func, &rpo, &liveness);
     let n = func.blocks.len();
 
+    // Only an owning type or a tracked raw allocation can require an edge
+    // drop. Compute the static half once instead of scanning every changed
+    // move-state word on each edge of a scalar function.
+    let has_drop_types = func.locals.iter().any(|local| module.type_needs_drop(&local.ty));
+
     // Final pass: collect exact diagnostics and drop insertion plan.
     let mut plan = DropPlan {
         before_stmt: BTreeMap::new(),
@@ -1384,6 +1389,9 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
             Some(&mut plan),
         );
 
+        if !has_drop_types && state.heap_allocs.is_empty() {
+            continue;
+        }
         // Edge drops for locals initialized on exit from `b` but moved/maybe-moved on entry to `succ`.
         for succ in func.blocks[b].terminator.successors() {
             let s = succ.index();
