@@ -817,6 +817,9 @@ REJECT_VARIANTS = [
     ("tasks_max_zero", ["C0402"], ["E0424"]),
     ("move_borrowed_param", ["C0104"], ["E_MOVE_OUT_OF_BORROW", "E0407", "E0301"]),
     ("underdeclared_uses", ["C0302"], ["E0315"]),
+    ("read_owner_mview", ["C0202"], ["E0404", "E0409", "E_ALIAS_CONFLICT"]),
+    ("unsupported_fs", ["C0303"], ["E0315"]),
+    ("unsupported_fs_probe", ["C0303"], ["E0315"]),
 ]
 
 
@@ -1031,6 +1034,59 @@ def gen_reject(seed: int, rng: random.Random) -> Generated:
         return Generated(seed, "reject", ("reject", variant), mk_probe(body, [helper]),
                          {"status": "reject", "core_codes": core_codes, "slime_codes": slime_codes},
                          "moves a read-only borrowed Buf parameter")
+    elif variant == "read_owner_mview":
+        body = Let(
+            "v",
+            True,
+            BufNew(),
+            Do(
+                [
+                    Push(var("v"), IntLit(v)),
+                    Let(
+                        "w",
+                        True,
+                        MView(var("v")),
+                        Let(
+                            "n",
+                            False,
+                            len_(var("v")) if rng.getrandbits(1) else Get(var("v"), IntLit(0)),
+                            Do(
+                                [
+                                    Set(var("w"), IntLit(0), IntLit(v + 4)),
+                                    add(var("n"), Get(var("w"), IntLit(0))),
+                                ]
+                            ),
+                        ),
+                    ),
+                ]
+            ),
+        )
+    elif variant == "unsupported_fs":
+        hh = f"h_rj_fs_{hi}"
+        helpers = [
+            Func(hh, [], "Int", lit(v), ["Fs"], bool(rng.getrandbits(1)), None)
+        ]
+        body = call(hh)
+        return Generated(
+            seed,
+            "reject",
+            ("reject", variant),
+            mk_probe(body, helpers),
+            {"status": "reject", "core_codes": core_codes, "slime_codes": slime_codes},
+            "unsupported Fs declaration on helper",
+        )
+    elif variant == "unsupported_fs_probe":
+        body = lit(v)
+        prog = Program([Func("probe", [], "Int", body, ["Fs"], False, None)])
+        assign_nids(prog)
+        return Generated(
+            seed,
+            "reject",
+            ("reject", variant),
+            prog,
+            {"status": "reject", "core_codes": core_codes, "slime_codes": slime_codes},
+            "unsupported Fs declaration on probe",
+        )
     elif variant == "underdeclared_uses":
         tk = f"h_rj_tk2_{hi}"
         hh = f"h_rj_h2_{hi}"

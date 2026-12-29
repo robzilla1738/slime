@@ -286,6 +286,18 @@ theorem exclusive_conflicts_with_any (a b : Loan)
     loansConflict a b = true := by
   simp [loansConflict, howner, hholder, hover, hex]
 
+def readConflictsLoan (owner : Nat) (p : Nat) (loan : Loan) : Bool :=
+  if loan.owner = owner ∧ loan.kind = LoanKind.exclusive then
+    loan.activeAt p
+  else
+    false
+
+theorem read_during_exclusive_loan_conflicts (owner p : Nat) (loan : Loan)
+    (ho : loan.owner = owner) (hk : loan.kind = LoanKind.exclusive)
+    (ha : loan.activeAt p = true) :
+    readConflictsLoan owner p loan = true := by
+  simp [readConflictsLoan, ho, hk, ha]
+
 def loansConflictSym (a b : Loan) : Bool :=
   loansConflict a b || loansConflict b a
 

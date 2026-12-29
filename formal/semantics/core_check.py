@@ -48,12 +48,15 @@ C_LOAN_CONFLICT = "C0202"
 C_VIEW_ESCAPE = "C0203"
 C_MISSING_EFFECT = "C0301"
 C_UNDERDECLARED_EFFECT = "C0302"
+C_UNSUPPORTED_EFFECT = "C0303"
 C_TASK_CAPTURE = "C0401"
 C_BAD_TASK_LIMIT = "C0402"
 C_BAD_SIGNATURE = "C0105"
 
 LOAN_VIEW = "view"
 LOAN_MVIEW = "mview"
+
+SUPPORTED_EFFECTS = {"Clock"}
 
 
 @dataclass
@@ -131,6 +134,40 @@ BUILTINS = {
     "clock",
     "tasks",
 }
+
+
+def expr_max_nid(e: Expr) -> int:
+    best = e.nid
+    if isinstance(e, Do):
+        for x in e.exprs:
+            best = max(best, expr_max_nid(x))
+    elif isinstance(e, Let):
+        best = max(best, expr_max_nid(e.init), expr_max_nid(e.body))
+    elif isinstance(e, If):
+        best = max(best, expr_max_nid(e.cond), expr_max_nid(e.then), expr_max_nid(e.els))
+    elif isinstance(e, Assert):
+        best = max(best, expr_max_nid(e.cond))
+    elif isinstance(e, BinOp):
+        best = max(best, expr_max_nid(e.left), expr_max_nid(e.right))
+    elif isinstance(e, Len):
+        best = max(best, expr_max_nid(e.target))
+    elif isinstance(e, Get):
+        best = max(best, expr_max_nid(e.target), expr_max_nid(e.index))
+    elif isinstance(e, Set):
+        best = max(best, expr_max_nid(e.target), expr_max_nid(e.index), expr_max_nid(e.value))
+    elif isinstance(e, Push):
+        best = max(best, expr_max_nid(e.target), expr_max_nid(e.value))
+    elif isinstance(e, Clear):
+        best = max(best, expr_max_nid(e.target))
+    elif isinstance(e, (View, MView, Move)):
+        best = max(best, expr_max_nid(e.target))
+    elif isinstance(e, Call):
+        for a in e.args:
+            best = max(best, expr_max_nid(a))
+    elif isinstance(e, Tasks):
+        for sp in e.spawns:
+            best = max(best, expr_max_nid(sp.body))
+    return best
 
 
 class FunctionChecker:
@@ -362,6 +399,11 @@ class FunctionChecker:
             ty = self.check_expr(e.target, depth, consuming=False)
             if ty is not None and ty not in ("Buf", "View", "MView"):
                 self.error(C_TYPE, "len expects Buf, View or MView", e.target.nid)
+            elif isinstance(e.target, Var) and e.target.binding is not None:
+                if e.target.binding.ty == "Buf":
+                    self.events.append(Event(e.nid, "read", e.target.binding))
+                elif e.target.binding.ty == "MView":
+                    e.target.binding.uses.append(expr_max_nid(e))
             return "Int"
         if isinstance(e, Get):
             ty = self.check_expr(e.target, depth, consuming=False)
@@ -370,6 +412,11 @@ class FunctionChecker:
             ity = self.check_expr(e.index, depth, consuming=False)
             if ity is not None and ity != "Int":
                 self.error(C_TYPE, "get index must be Int", e.index.nid)
+            if isinstance(e.target, Var) and e.target.binding is not None:
+                if e.target.binding.ty == "Buf":
+                    self.events.append(Event(e.nid, "read", e.target.binding))
+                elif e.target.binding.ty == "MView":
+                    e.target.binding.uses.append(expr_max_nid(e))
             return "Int"
         if isinstance(e, Set):
             return self.check_set(e, depth)
@@ -669,6 +716,7 @@ class FunctionChecker:
             if b.holder_loan is None:
                 self.error(C_OWNERSHIP_FORM, "mutable view has no owner", e.target.nid)
                 return None
+            b.uses.append(expr_max_nid(e))
             self.events.append(
                 Event(e.nid, "mutate", b.holder_loan.owner, exclude_holder=b)
             )
@@ -823,6 +871,13 @@ class FunctionChecker:
                                     f"{b.name} is borrowed while an exclusive loan is live",
                                     ev.pos,
                                 )
+                        elif ev.kind == "read":
+                            if kind == LOAN_MVIEW:
+                                self.error(
+                                    C_LOAN_CONFLICT,
+                                    f"{b.name} is read directly while an exclusive loan is live",
+                                    ev.pos,
+                                )
                     # creating a loan while a conflicting loan is active is
                     # covered by pairwise start/end overlap above.
 
@@ -928,6 +983,18 @@ class Checker:
                     changed = True
         for f in self.program.funcs:
             fx = inferred[f.name]
+            if f.uses:
+                unsupported = sorted(set(f.uses) - SUPPORTED_EFFECTS)
+                if unsupported:
+                    self.diags.append(
+                        Diag(
+                            C_UNSUPPORTED_EFFECT,
+                            f"{f.name} declares unsupported effect(s) {unsupported}; Core Slime v1 supports only Clock",
+                            f.name,
+                            0,
+                        )
+                    )
+                    continue
             if f.name == "probe":
                 # The probe entry is wrapped in the deterministic Clock
                 # provider.  Calling Clock helpers is therefore allowed.

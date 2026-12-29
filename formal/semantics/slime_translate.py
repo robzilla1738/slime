@@ -68,6 +68,7 @@ class Emitter:
         self.call_types = {}
         self.var_types = {}
         self.capture_aliases: list[dict[int, str]] = []
+        self.unsupported_effects: set[str] = set()
 
     def scan(self, program: Program):
         def walk(e):
@@ -114,8 +115,12 @@ class Emitter:
 
         for f in program.funcs:
             walk(f.body)
-            if f.uses is not None and "Clock" in f.uses:
-                self.need_clock = True
+            if f.uses is not None:
+                for eff in f.uses:
+                    if eff == "Clock":
+                        self.need_clock = True
+                    else:
+                        self.unsupported_effects.add(eff)
 
     def indent(self, text: str, spaces: int) -> str:
         pad = " " * spaces
@@ -123,6 +128,13 @@ class Emitter:
 
     def helper_chunks(self) -> list[str]:
         chunks = []
+        if self.unsupported_effects:
+            caps = ", ".join(sorted(self.unsupported_effects))
+            chunks.append(
+                f"pub fn __core_unsupported_effect() -> i32 uses {{ {caps} }} {{\n"
+                "    0i32\n"
+                "}"
+            )
         if self.need_clock:
             chunks.append(
                 "fn __core_clock_tick() -> i32 uses { Clock } {\n"
@@ -197,6 +209,13 @@ class Emitter:
             body = (
                 "    with { Clock.Fixed(0.25f32) } {\n"
                 + self.indent(body, 4)
+                + "\n    }"
+            )
+        if f.name == "probe" and self.unsupported_effects:
+            body = (
+                "    {\n"
+                "        let _ = __core_unsupported_effect()\n"
+                + self.indent(body, 8)
                 + "\n    }"
             )
         return f"{attrs}{header} {{\n{body}\n}}"

@@ -78,7 +78,7 @@ limits at this revision:
   the base revision.  `h04_bridge.py` parses that exact TOML schema when
   present (or via `--table`), maps rows through `h04_map.json`, and never
   reports completion while the table is absent or has unmapped rows.  The
-  25 Core Slime feature rows are validated; the H04 row-by-row mapping stays
+  27 Core Slime feature rows are validated; the H04 row-by-row mapping stays
   open until H04 is accepted.
 - One million generated programs were compared against the independent
   oracle through the Core interpreter; every generated AST is unique because

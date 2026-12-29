@@ -406,7 +406,7 @@ def _interp_chunk(args):
             token_code = int.from_bytes(hashlib.sha256(token.encode()).digest()[:8], "little") & 0xFFFFFFFF
         h = _mix64(seed * 0x9E3779B97F4A7C15 + token_code)
         acc1 = (acc1 + h) & ((1 << 64) - 1)
-        acc2 = (acc2 + _mix64(seed + 0xD1B54A32D192ED03) ^ h) & ((1 << 64) - 1)
+        acc2 = (acc2 + (_mix64(seed + 0xD1B54A32D192ED03) ^ h)) & ((1 << 64) - 1)
     return {
         "start": start,
         "count": count,

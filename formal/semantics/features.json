@@ -652,7 +652,8 @@
       ],
       "generator_tags": [
         "reject",
-        "unsupported_fs"
+        "unsupported_fs",
+        "unsupported_fs_probe"
       ],
       "slime_errors": [
         "E0315"

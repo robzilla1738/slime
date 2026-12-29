@@ -194,6 +194,30 @@
         "views",
         "loans"
       ]
+    },
+    "mview_last_use_owner_read": {
+      "status": "ok",
+      "value": 6,
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "owner_read_before_mview": {
+      "status": "ok",
+      "value": 1,
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "mview_len_then_owner_read": {
+      "status": "ok",
+      "value": 2,
+      "tags": [
+        "mviews",
+        "loans"
+      ]
     }
   },
   "reject": {
@@ -430,6 +454,60 @@
       ],
       "tags": [
         "effects"
+      ]
+    },
+    "read_owner_mview_helper": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "read_owner_mview_set_index": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "read_owner_then_mview_len": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "uses_fs_clock_mix": {
+      "core_codes": [
+        "C0303"
+      ],
+      "slime_codes": [
+        "E0315"
+      ],
+      "tags": [
+        "effects",
+        "unsupported_fs"
       ]
     }
   }

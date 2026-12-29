@@ -10,7 +10,7 @@ and a direct Slime translator ([slime_translate.py](slime_translate.py)).
 The interpreter and translator share no code with the Slime compiler.
 
 The formal statements in this directory are versioned with this document.
-Rule identifiers below (`R1`…`R10`) are referenced by
+Rule identifiers below (`R1`…`R11`) are referenced by
 [features.json](features.json), which is the bridge to H04's feature table.
 
 ## 1. Syntax
@@ -95,6 +95,13 @@ Strings and generic collections are outside Core Slime v1.
   inside a live loan's `[start, last-use]` interval is rejected (`C0202`;
   Slime `E0404`/`E0409`).  Mutation through an `MView` is permitted for its
   own loan and conflicts with any other live loan on the same owner.
+- A direct read of the owner (`len v`, `get v i`, or passing `v` to a read
+  helper) while an exclusive `MView` loan is live is also rejected (`C0202`;
+  Slime `E0404`).  The holder's own `len/get/set` through the `MView` remain
+  valid, as do direct owner reads after the last use of the `MView` and
+  direct reads while only shared views are live.  A use of an `MView` extends
+  its loan through the full enclosing `set!`/`get`/`len` expression, including
+  index and value subexpressions.
 - Every write increments the owner epoch and invalidates older views;
   writing through an `MView` updates that view's epoch to the new value so the
   same view remains usable until its last use.  In unchecked interpreter
@@ -105,8 +112,12 @@ Strings and generic collections are outside Core Slime v1.
 
 ### R5 — Effects
 
-- `(clock)` is the single Core Slime effect operation, producing `Int 7`
-  under the deterministic fixed provider (`Clock.Fixed(dt: 0.25f32)`).
+- `Clock` is the only supported Core Slime effect; `(clock)` is its single
+  operation, producing `Int 7` under the deterministic fixed provider
+  (`Clock.Fixed(dt: 0.25f32)`).  No `Fs`, network, store or other capability
+  operation or provider exists in Core Slime v1.  The parser recognises the
+  name `Fs` only so the checker can report `C0303` for an explicit
+  unsupported declaration (never an accepted or executable program).
 - A function's transitive effects are its direct `clock` uses plus the
   transitive effects of called functions, including calls inside `tasks`.
 - A private function without `(uses ...)` has its effects inferred (legal in
@@ -121,7 +132,11 @@ Strings and generic collections are outside Core Slime v1.
   inferred.  `probe` receives the deterministic
   `with { Clock.Fixed(0.25f32) } { ... }` wrapper whenever any function uses
   `Clock` literally or declares `(uses Clock)`, so declared-only effects
-  still have a provider.
+  still have a provider.  An unsupported declaration (currently `Fs`) is
+  rejected by Core `C0303`; for rejected-program diagnostics the translator
+  also emits a public helper with `uses { Fs }` called by `probe`, so Slime
+  reports `E0315` even when the declaration was written on `probe` itself
+  (Slime alone accepts a uses declaration on an exported entry).
 
 ### R6 — Checked arithmetic and traps
 
@@ -176,10 +191,11 @@ The Core checker (`core_check.py`) emits stable categories:
 | `C0104` | ownership form error (missing move, moved borrowed value, temporary view) | `E0401`/`E0407`/`E_MOVE_OUT_OF_BORROW`; moving a read `Buf` parameter slice is `E0301` |
 | `C0105` | bad signature | `E0301` |
 | `C0201` | use of moved value | `E0407` |
-| `C0202` | overlapping loan / mutation or move while loan live | `E0404`, `E0409`, `E_ALIAS_CONFLICT` |
+| `C0202` | overlapping loan / mutation, move or direct read while conflicting loan live | `E0404`, `E0409`, `E_ALIAS_CONFLICT` |
 | `C0203` | invalid returned view / view escape | `E0409` |
 | `C0301` | public boundary missing effect declaration | `E0315` |
 | `C0302` | declared `uses` misses a transitive effect | `E0315` |
+| `C0303` | unsupported effect declaration (e.g. `Fs`) | `E0315` |
 | `C0401` | invalid task capture/mutation of outer binding | `E0421`, `E0409` |
 | `C0402` | `tasks(max: 0)` or negative limit | `E0424` |
 
@@ -218,6 +234,7 @@ is a resource guard, not a language feature.
 | `(tasks ...)` | `Chan<i32>` bounded by child count; `tasks { spawn { send } }`; join; `recv` each; checked sum |
 | `probe` | `@export("probe") pub fn probe() -> i32`, Clock provider wrapped when any Clock use or declared `uses Clock` exists |
 | function with explicit `(uses ...)`, including `(uses)` | `pub fn ... uses { ... }` or `uses { }` (enforces `C0302` as E0315) |
+| unsupported `(uses Fs)` (invalid) | `uses { Fs }` plus a public Fs-requiring helper called by `probe` (E0315 for helper or probe declarations) |
 | outer `Buf` read in a task child | `let __core_cap_N_bid: [i32] = v.as_slice()` before `tasks`; child references use the alias |
 | read helper call on an outer `Buf` in a child | pass the `[i32]` capture alias to `fn f(x: [i32])` |
 | `(move b)` on a read `Buf` parameter (invalid) | conversion to `Vec<i32>`, rejected as E0301 (`C0104`) |
@@ -226,6 +243,14 @@ is a resource guard, not a language feature.
 `__core_idx` triggers a real Slime `OutOfBounds` trap for negative or too-large
 indices before the array access.  The generated tasks pattern is valid on VM,
 JIT, native and Wasm without parked waits.
+
+### R11 — Supported effect rows
+
+Core Slime v1 supports only `Clock` (R5).  `Fs` and every other capability
+name are outside the supported row set: the parser accepts `Fs` only to let
+the checker report `C0303` for an explicit declaration, and no accepted Core
+Slime program can contain an `Fs` operation.  This matches the Slime
+checker's refusal (E0315) for every translated `Fs` declaration.
 
 ## 3. Lean 4 statement
 
@@ -238,8 +263,8 @@ rows, traps and task-scope result function, and proves (without `sorry`):
 - `dropped_view_unreadable`, `moved_view_unreadable`,
   `write_invalidates_old_views`, `write_keeps_live`, `live_buffer_bounds`;
 - `shared_shared_not_conflicting`, `exclusive_conflicts_with_any`,
-  `wellFormed_no_conflict` (a well-formed loan table forbids conflicting
-  exclusive/shared overlaps);
+  `read_during_exclusive_loan_conflicts`, `wellFormed_no_conflict` (a
+  well-formed loan table forbids conflicting exclusive/shared overlaps);
 - `effectSubset_mem` (declared effect rows contain all used effects);
 - `spawn_empty`, `spawn_trap_propagates`, `spawn_cancels_siblings`,
   `spawn_single_value` (task join sums and trap cancellation).
