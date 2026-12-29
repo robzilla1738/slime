@@ -182,12 +182,16 @@
    "agent": "alder",
    "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
    "since": "2026-12-29T12:46:12Z",
-   "until": "2026-12-30T00:49:12Z",
+   "until": "2026-12-30T01:04:53Z",
    "writes": [
     "crates/slime-lower/src/fmt.rs",
     "crates/slime-lower/src/slices.rs",
+    "crates/slime-lower/src/temporary.rs",
     "crates/slime-lower/src/text.rs",
-    "crates/slime-lower/tests/r05_temporary_text.rs"
+    "crates/slime-lower/tests/r05_matrix.rs",
+    "crates/slime-lower/tests/r05_temporary_text.rs",
+    "crates/slime-mir/src/ownership.rs",
+    "crates/slime-mir/src/temporary.rs"
    ]
   },
   "R09": {
