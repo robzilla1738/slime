@@ -27,6 +27,15 @@
     "tools/ci_result.mjs"
    ]
   },
+  "R02": {
+   "agent": "onyx",
+   "branch": "v0.1.0/work/R02-capture-the-failure-corpus",
+   "since": "2026-12-29T05:06:24Z",
+   "until": "2026-12-29T17:06:24Z",
+   "writes": [
+    "bench/v010/failure-corpus"
+   ]
+  },
   "R03": {
    "agent": "grove",
    "branch": "v0.1.0/work/R03-track-text-through-every-write-and-move",
