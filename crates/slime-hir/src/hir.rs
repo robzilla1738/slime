@@ -679,6 +679,8 @@ pub enum DefKind {
 /// Complete resolved HIR module.
 #[derive(Clone, Debug)]
 pub struct HirModule {
+    /// Identity of a standalone embedded module, independent of its source-map file ID.
+    pub std_module: Option<String>,
     /// Edition of the primary source.
     pub edition: slime_syntax::Edition,
     /// Base directory for assets declared by each linked source file.
