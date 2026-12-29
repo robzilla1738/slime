@@ -885,3 +885,41 @@ pub fn run() -> u32 {
     let mut vm = Vm::new(&mir);
     assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(31)));
 }
+
+#[test]
+fn embedded_map_uses_its_own_index_helper_once() {
+    let identity = slime_hir::resolve_std_module("map", slime_diagnostics::FileId(0))
+        .expect("embedded map")
+        .module
+        .items[0]
+        .span
+        .file;
+    let source = concat!(
+        include_str!("../../../std/map.slime"),
+        r#"
+pub fn exercise() -> bool {
+    let mut keys: Set<u32> = Set.new()
+    assert keys.insert(4u32)
+    keys.remove(4u32)
+}
+"#
+    );
+    let parsed = slime_syntax::parse(identity, source);
+    assert!(!parsed.diagnostics.has_errors());
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+    assert_eq!(
+        hir.fns
+            .values()
+            .filter(|f| f.name.ends_with("erase_index"))
+            .count(),
+        1,
+        "the current module must not be loaded a second time"
+    );
+    let checked = slime_check::check_module(&hir);
+    assert!(!checked.diagnostics.has_errors());
+    let mut mir = slime_lower::lower_to_mir("map", &hir, &checked).expect("lower std.map");
+    verify_all(&mut mir).expect("verify map self use");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("exercise", vec![]), Ok(Value::Bool(true)));
+}
