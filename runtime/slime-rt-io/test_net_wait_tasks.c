@@ -511,6 +511,37 @@ static int test_cancel_shared_channel(int cancelled, size_t workers) {
     return ok ? 0 : 1;
 }
 
+/* The second waiter loses its only event source when the channel is closed.
+ * A deadline-only wait must still yield and respond to cancellation. */
+static void test_empty_wait_set(void) {
+    slime_net_v1_t *net = NULL;
+    assert(slime_net_v1_create_loopback(16, &net) == SLIME_IO_OK);
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    slime_chan_t *closed = slime_chan_create(pool, 1, sizeof(uint64_t), "closed");
+    slime_chan_close(closed, 0);
+    uint64_t deadline = slime_monotonic_now_ns() + 2000000000ULL;
+    wait_ctx_t waits[2];
+    for (size_t i = 0; i < 2; i++) {
+        waits[i] = (wait_ctx_t){.net = net, .chan = closed, .deadline_ns = deadline};
+        assert(slime_task_scope_spawn_fiber(scope, 0, "empty set", wait_step, &waits[i]));
+        while (slime_task_pool_parked_count(pool) != i + 1) {
+            assert(slime_monotonic_now_ns() < deadline);
+            sleep_ms(1);
+        }
+    }
+    slime_task_scope_cancel_all(scope);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(slime_monotonic_now_ns() < deadline);
+    for (size_t i = 0; i < 2; i++) {
+        assert(waits[i].rc == SLIME_IO_OK && waits[i].kind == SLIME_WAIT_TIME_UP);
+    }
+    slime_chan_destroy(closed);
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+    slime_net_v1_destroy(net);
+}
+
 int main(void) {
     alarm(30);
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
@@ -520,6 +551,7 @@ int main(void) {
     if (test_cancel_wakes() != 0) return 1;
     if (test_contended_waiters_park() != 0) return 1;
     if (test_cancel_contended_waiters() != 0) return 1;
+    test_empty_wait_set();
     const size_t workers[] = {1, 2, 4, 0};
     for (size_t i = 0; i < sizeof(workers) / sizeof(workers[0]); i++) {
         if (test_cancel_shared_channel(0, workers[i]) != 0) return 1;
