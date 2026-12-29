@@ -1,0 +1,97 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../..', import.meta.url));
+const read = (path) => readFileSync(join(root, path), 'utf8');
+const matches = (value, pattern, message = '') => assert.ok(pattern.test(value), message || `expected ${pattern}`);
+
+function jobBlock(yaml, key) {
+  const marker = `\n  ${key}:\n`;
+  const start = yaml.indexOf(marker);
+  assert.notEqual(start, -1, `missing job ${key}`);
+  const rest = yaml.slice(start + marker.length);
+  const match = rest.match(/\n  [A-Za-z0-9_-]+:\n/);
+  return match ? rest.slice(0, match.index) : rest;
+}
+
+test('CI triggers on v*/integration and release/** and runs Linux, both macOS architectures and Windows', () => {
+  const ci = read('.github/workflows/ci.yml');
+  matches(ci, /branches:/);
+  matches(ci, /'v\*\/integration'/);
+  matches(ci, /'release\/\*\*'/);
+  matches(ci, /macos-latest/);
+  matches(ci, /macos-15-intel/);
+  matches(ci, /ubuntu-24\.04/);
+  matches(ci, /windows-latest/);
+  matches(ci, /startsWith\(github\.ref, 'refs\/heads\/release\/'\)/);
+  matches(ci, /endsWith\(github\.ref, '\/integration'\)/);
+  matches(ci, /'full' \|\| 'smoke'/);
+});
+
+test('every CI job reports its commit and exit status and the promotion gate covers every job', () => {
+  const ci = read('.github/workflows/ci.yml');
+  const jobs = ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify'];
+  for (const job of jobs) {
+    const block = jobBlock(ci, job);
+    assert.match(block, /ci_result\.mjs record --job/, `${job} must record its result`);
+    assert.match(block, /ci-job-/, `${job} must upload its result artifact`);
+  }
+  const promotion = jobBlock(ci, 'promotion');
+  assert.match(promotion, /if: always\(\)/);
+  assert.match(promotion, /ci_result\.mjs gate/);
+  for (const job of ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify']) {
+    assert.match(promotion, new RegExp(`needs: \\[[^\\]]*${job}`), `promotion must depend on ${job}`);
+  }
+  for (const id of ['linux', 'macos-arm64', 'macos-intel', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify']) {
+    assert.match(promotion, new RegExp(`--expected-jobs [^\\n]*${id}`), `promotion must expect ${id}`);
+  }
+  assert.match(promotion, /ci-result-/);
+  assert.match(promotion, /--commit "\$TESTED_COMMIT"/);
+  assert.ok(!/gh release|softprops\/action-gh-release|npm publish|cargo publish/.test(ci));
+});
+
+test('manual Linux qualification pins the candidate and does not publish a release', () => {
+  const qualify = read('.github/workflows/qualify-linux.yml');
+  matches(qualify, /workflow_dispatch:/);
+  matches(qualify, /candidate:/);
+  matches(qualify, /ref: \$\{\{ env\.TESTED_COMMIT \}\}/);
+  matches(qualify, /check-commit --expected "\$TESTED_COMMIT"/);
+  matches(qualify, /ci_result\.mjs record --job/);
+  matches(qualify, /ci-job-qualify/);
+  assert.ok(!/gh release|softprops\/action-gh-release|npm publish|cargo publish/.test(qualify));
+});
+
+test('the baseline record keeps the requested scorecard rows, budgets, provenance and CI expectations', () => {
+  const path = join(root, 'docs/v0.1.0/baseline.json');
+  assert.ok(existsSync(path), 'baseline.json must be committed');
+  const baseline = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(baseline.base.commit, 'be386d0b9dade3ce6c16d885163c08ee14a66008');
+  assert.ok(baseline.base.source_snapshot.startsWith('cdc18ee3'));
+  assert.ok(Array.isArray(baseline.provenance) && baseline.provenance.length >= 4);
+  assert.ok(baseline.tool_versions.local.rustc.includes('1.99.1'));
+  assert.ok(baseline.runner_versions.ubuntu);
+  assert.ok(baseline.dependency_hashes['Cargo.lock']);
+  assert.ok(baseline.direct_dependencies.length > 0);
+  for (const id of ['A01', 'A02', 'A04', 'A05', 'A06', 'A08', 'A13', 'A16', 'A17']) {
+    const row = baseline.scorecard_rows.find((item) => item.id === id);
+    assert.ok(row, `scorecard row ${id} must be recorded`);
+    assert.equal(row.build_commit, baseline.base.commit);
+    assert.ok(row.required.length > 20);
+  }
+  assert.ok(baseline.release_budgets.length > 0);
+  assert.ok(baseline.original_results.length > 0);
+  assert.ok(baseline.ci.expected_jobs.includes('macos-intel'));
+  assert.ok(baseline.ci.expected_jobs.includes('linux'));
+  assert.ok(baseline.ci.expected_jobs.includes('windows-msvc'));
+  assert.ok(baseline.ci.expected_skips.length > 0);
+});
+
+test('tools/ci.sh snapshots and verifies existing worktree changes', () => {
+  const ci = read('tools/ci.sh');
+  matches(ci, /worktree_snapshot/);
+  matches(ci, /trap finish EXIT/);
+  matches(ci, /changed existing worktree changes|worktree changed/);
+});
