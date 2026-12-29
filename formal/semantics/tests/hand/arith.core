@@ -1,0 +1,7 @@
+(program
+  (fn probe () -> Int
+    (let a 4
+      (let b 7
+        (if (lt a b)
+          (add (mul (sub b a) 9) (div 11 3))
+          (sub (mul a b) 1))))))

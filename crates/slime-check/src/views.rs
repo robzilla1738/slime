@@ -3359,13 +3359,26 @@ impl<'a> LoanAnalyzer<'a> {
         call_span: Span,
     ) {
         let mut participants: Vec<(&HirExpr, bool, Span, Vec<Loan>)> = Vec::new();
+        let outgoing_loans = |expr: &HirExpr, is_mut: bool| {
+            // A temporary view used to compute a Copy scalar ends before the
+            // next argument. A mutable place remains borrowed for the call
+            // even when its value has a Copy type.
+            if is_mut || self.expr_types.get(&expr.id).is_some_and(|ty| {
+                contains_return_view_in(self.hir, ty)
+                    || (!ty.is_copy(self.hir) && !matches!(ty, Ty::Error | Ty::Never))
+            }) {
+                self.expr_loans(expr)
+            } else {
+                Vec::new()
+            }
+        };
         if let Some((base, is_mut)) = receiver {
-            participants.push((base, is_mut, base.span, self.expr_loans(base)));
+            participants.push((base, is_mut, base.span, outgoing_loans(base, is_mut)));
         }
         for a in args {
             let is_mut = matches!(a.mode, ArgMode::Mut | ArgMode::Take)
                 || self.move_access_exprs.contains(&a.value.id);
-            participants.push((&a.value, is_mut, a.span, self.expr_loans(&a.value)));
+            participants.push((&a.value, is_mut, a.span, outgoing_loans(&a.value, is_mut)));
         }
         for i in 0..participants.len() {
             for j in (i + 1)..participants.len() {

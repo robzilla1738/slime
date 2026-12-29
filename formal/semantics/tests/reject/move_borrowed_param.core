@@ -1,0 +1,7 @@
+(program
+  (fn steal ((b Buf)) -> Int
+    (let c (move b)
+      (len c)))
+  (fn probe () -> Int
+    (let mut v (buf)
+      (do (push! v 1) (call steal v)))))

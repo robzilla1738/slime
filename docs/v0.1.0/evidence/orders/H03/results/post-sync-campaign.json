@@ -1,0 +1,39 @@
+{
+  "comparison": "exact-i32",
+  "binary_sha256": "51935733325ac309f024263bd29abbeb86b693c8738e59e5b842bbbd4182268f",
+  "seeds": 1100000,
+  "traps": {
+    "Overflow": 21939,
+    "Bounds": 11028,
+    "AssertFailed": 10766,
+    "DivByZero": 10908,
+    "TaskPanic": 11057
+  },
+  "values_per_backend": 1034302,
+  "distinct_value_programs": 1033009,
+  "distinct_trap_programs": 20322,
+  "backends": {
+    "vm": {
+      "blocks": 110,
+      "batches": 1100,
+      "worker_seconds": 413.48
+    },
+    "jit": {
+      "blocks": 110,
+      "batches": 1100,
+      "worker_seconds": 2687.824
+    },
+    "native": {
+      "blocks": 110,
+      "batches": 1100,
+      "worker_seconds": 3872.448
+    },
+    "wasm": {
+      "blocks": 110,
+      "batches": 2090,
+      "worker_seconds": 13055.074
+    }
+  },
+  "blocks_sha256": "f1bc49a499ecdb33bb7c21cf6a37e4120204bdc2566a4e0522cb7d1fb8d1cb0f",
+  "ok": true
+}
