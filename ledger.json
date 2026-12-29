@@ -25,6 +25,12 @@
    "since": "2026-12-29T04:41:47Z",
    "until": "2026-12-29T16:41:47Z"
   },
+  "R09": {
+   "agent": "cedar",
+   "branch": "v0.1.0/work/R09-admit-the-next-jit-child-immediately",
+   "since": "2026-12-29T04:42:03Z",
+   "until": "2026-12-29T16:42:03Z"
+  },
   "R11": {
    "agent": "birch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
