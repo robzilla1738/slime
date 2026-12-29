@@ -503,3 +503,43 @@ fn failed_uncle_cancels_a_parent_waiting_to_admit_a_sender() {
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn failed_outer_sibling_unwinds_a_nested_join() {
+    // The handshake keeps the failure from winning before the nested child
+    // starts. Only cancellation can release its second, private channel.
+    let source = r#"fn park(ready: Chan<u64>) {
+    let wait: Chan<u64> = Chan.bounded(1usize)
+    tasks(max: 1u32) {
+        spawn {
+            assert ready.send(1u64)
+            let _ = wait.recv_wait(18446744073709551615u64)
+        }
+    }
+}
+
+pub fn main() {
+    let ready: Chan<u64> = Chan.bounded(1usize)
+    tasks(max: 2u32, running: 1u32) {
+        spawn { park(ready) }
+        spawn {
+            let _ = ready.recv_wait(18446744073709551615u64)
+            assert false
+        }
+    }
+    println("resumed")
+}
+"#;
+    let path = temp_case("nested-join-cancel", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(6));
+        assert!(!result.timed_out, "{backend} left a nested child parked");
+        assert_eq!(result.code, Some(1), "{backend}: {}", result.stderr);
+        assert!(
+            result.stderr.contains("Panic (5)") && !result.stderr.contains("deadlock"),
+            "{backend} lost the sibling trap: {}",
+            result.stderr
+        );
+        assert!(!result.stdout.contains("resumed"), "{backend} resumed after failure");
+    }
+}
