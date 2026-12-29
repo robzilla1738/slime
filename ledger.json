@@ -125,7 +125,17 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
    "since": "2026-12-29T11:54:37Z",
-   "until": "2026-12-29T23:54:37Z"
+   "until": "2026-12-29T23:54:50Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "docs/v0.1.0/BASELINE.md",
+    "docs/v0.1.0/baseline.json",
+    "tools/ci.sh",
+    "tools/ci_result.mjs",
+    "tools/tests/ci_result.test.mjs",
+    "tools/tests/ci_wiring.test.mjs"
+   ]
   },
   "R11": {
    "agent": "larch",
