@@ -77,6 +77,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H06/README.md",
    "reviewer": "kudzu"
   },
+  "H07": {
+   "at": "2026-12-29T12:56:29Z",
+   "author": "alder",
+   "commit": "791ef595066f204ec65f9897b916419eb77b55d9",
+   "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
+   "reviewer": "cypress"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -269,14 +276,6 @@
   }
  },
  "review": {
-  "H07": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/H07-write-a-generator-for-whole-slime-progra",
-   "commit": "2b7f98c013ea854845389a41c97e3da6e9d8647b",
-   "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
-   "since": "2026-12-29T12:25:10Z",
-   "submitted": "2026-12-29T12:43:49Z"
-  },
   "R04": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
