@@ -16,7 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#define slime_getcwd _getcwd
+#else
 #include <unistd.h>
+#define slime_getcwd getcwd
+#endif
 
 static int s_argc = 0;
 static char **s_argv = NULL;
@@ -168,7 +175,7 @@ uint32_t slime_cap_process_current_dir(uint8_t **out_ptr, uint64_t *out_len) {
     for (;;) {
         char *buf = (char *)malloc(cap);
         if (!buf) return 1u;
-        if (getcwd(buf, cap)) {
+        if (slime_getcwd(buf, cap)) {
             size_t len = strlen(buf);
             if (out_ptr) *out_ptr = (uint8_t *)buf;
             else free(buf);
@@ -196,9 +203,13 @@ uint32_t slime_cap_process_read_bytes(uint64_t limit, uint8_t **data, uint64_t *
     if (!limit) return 0;
     uint8_t *buf = malloc((size_t)limit);
     if (!buf) return 14;
-    ssize_t n;
+    long n;
     do {
-        n = read(STDIN_FILENO, buf, (size_t)limit);
+#if defined(_WIN32)
+        n = (long)_read(_fileno(stdin), buf, (unsigned int)limit);
+#else
+        n = (long)read(STDIN_FILENO, buf, (size_t)limit);
+#endif
     } while (n < 0 && errno == EINTR);
     if (n <= 0) {
         free(buf);

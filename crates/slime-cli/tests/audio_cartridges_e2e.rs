@@ -39,10 +39,17 @@ impl Drop for TempDir {
 }
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .expect("repo root")
+        .expect("repo root");
+    // Rust's Windows canonicalize adds a \\?\ verbatim prefix that some
+    // external tools (clang include search, Cargo paths) do not resolve.
+    #[cfg(windows)]
+    if let Some(rest) = root.to_string_lossy().strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    root
 }
 
 fn slime_bin() -> &'static str {

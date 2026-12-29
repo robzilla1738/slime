@@ -33,9 +33,6 @@ impl Hasher for Key {
 
 impl Key {
     fn compiler(domain: &str) -> io::Result<Self> {
-        if !cfg!(unix) {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         // Include paths supplied by the caller can contain mutable overlays
         // outside the installed toolchain (e.g. a project-local stdint.h).
         for name in [
@@ -63,7 +60,7 @@ impl Key {
         // before consulting the record, still under the output writer lock.
         let archiver = || -> io::Result<_> {
             let mut key = Key::default();
-            key.tool("ar")?;
+            key.tool(if cfg!(windows) { "llvm-ar" } else { "ar" })?;
             Ok(key.0.finalize())
         };
         let compiler = || Key::compiler("slime-native-v3");
@@ -92,8 +89,13 @@ impl Key {
 
     fn tool(&mut self, name: &str) -> io::Result<()> {
         let dirs = env::var_os("PATH").ok_or(io::ErrorKind::NotFound)?;
+        let file_name = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        };
         let path = env::split_paths(&dirs)
-            .map(|dir| dir.join(name))
+            .map(|dir| dir.join(&file_name))
             .find(|path| path.is_file())
             .ok_or(io::ErrorKind::NotFound)?;
         #[cfg(unix)]
