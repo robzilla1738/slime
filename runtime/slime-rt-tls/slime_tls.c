@@ -12,6 +12,12 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <stdio.h>
+#define DBG_TLS(...) fprintf(stderr, "[tlsdbg] " __VA_ARGS__)
+#else
+#define DBG_TLS(...) ((void)0)
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -776,7 +782,8 @@ static int select_dynamic_alpn(
 static void set_sock_timeo(int fd, int optname, uint32_t timeout_ms) {
 #if defined(_WIN32)
     DWORD ms = (DWORD)timeout_ms;
-    (void)setsockopt(fd, SOL_SOCKET, optname, (const void *)&ms, (socklen_t)sizeof(ms));
+    int rc = setsockopt(fd, SOL_SOCKET, optname, (const void *)&ms, (socklen_t)sizeof(ms));
+    DBG_TLS("set_sock_timeo fd=%d opt=%d ms=%u rc=%d errno=%d wsa=%d\n", fd, optname, (unsigned)timeout_ms, rc, errno, WSAGetLastError());
 #else
     struct timeval tv;
     tv.tv_sec = (time_t)(timeout_ms / 1000U);
@@ -1059,7 +1066,9 @@ int slime_tls_connect_fd(
             return SLIME_TLS_ERR_INVAL;
         }
     }
+    DBG_TLS("connect_fd pre fd=%d timeout=%u\n", fd, (unsigned)timeout_ms);
     int hs = SSL_connect(ssl);
+    DBG_TLS("connect_fd ret=%d errno=%d wsa=%d\n", hs, errno, WSAGetLastError());
     long vr = SSL_get_verify_result(ssl);
     if (out_verify_code) {
         *out_verify_code = vr;
@@ -1080,6 +1089,7 @@ int slime_tls_connect_fd(
 }
 
 int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms, uint32_t write_timeout_ms) {
+    DBG_TLS("set_timeouts conn=%p fd=%d r=%u w=%u\n", (void*)conn, conn ? conn->fd : -2, (unsigned)read_timeout_ms, (unsigned)write_timeout_ms);
     if (!conn || conn->fd < 0) {
         return SLIME_TLS_ERR_INVAL;
     }
@@ -1102,7 +1112,9 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
 #if defined(_WIN32)
     WSASetLastError(0);
 #endif
+    DBG_TLS("read pre fd=%d cap=%d\n", conn->fd, req);
     int n = SSL_read(conn->ssl, buf, req);
+    DBG_TLS("read ret=%d errno=%d wsa=%d\n", n, errno, WSAGetLastError());
     if (n > 0) {
         *out_read = (size_t)n;
         return SLIME_TLS_OK;
@@ -1112,6 +1124,7 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
     int saved_wsa = WSAGetLastError();
 #endif
     int err = SSL_get_error(conn->ssl, n);
+    DBG_TLS("read ssl_err=%d saved_errno=%d saved_wsa=%d\n", err, saved_errno, saved_wsa);
     if (err == SSL_ERROR_ZERO_RETURN) {
         *out_read = 0;
         return SLIME_TLS_OK;
@@ -1243,6 +1256,7 @@ int slime_tls_conn_peer_cert_serial_hex(const slime_tls_conn_t *conn, char *buf,
 }
 
 void slime_tls_conn_destroy(slime_tls_conn_t *conn) {
+    DBG_TLS("conn_destroy conn=%p\n", (void*)conn);
     if (!conn) {
         return;
     }
