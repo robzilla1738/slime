@@ -9,9 +9,11 @@ from pathlib import Path
 
 from core_ast import parse, render_func
 from h04_collections import collection
+from h04_external import external
 from h04_features import validate
 from h04_model import accept, buffer, eq, matches, program, text
 from h04_numeric import SCALAR, numeric
+from h04_providers import access
 from h04_values import value_case
 from lean_bridge import run_lean_corpus
 from runner import run_hand_slime, sha256_file
@@ -47,12 +49,12 @@ def check_library(row, root):
     if sources().get(key) != hashlib.sha256(content).hexdigest():
         raise ValueError(f"{key} needs retranslation after a source change")
     case = builtin(key, content.decode()) if key.startswith("library.builtin.") else None
+    case = case or external(key, content.decode())
     if case is None:
         return None
     validate(case)
     for backend, cell in row["cells"].items():
-        debug_denied = key == "library.builtin.builtin.dbg.free" and backend == "wasm"
-        expected = "refused:E_RELEASE_DEV_CAP" if debug_denied else "works"
+        expected = access(key, backend)
         if cell["status"] != expected:
             raise ValueError(f"unexpected backend restriction on {key}.{backend}")
     return case
@@ -65,6 +67,8 @@ def batch(cases):
         if len(prog.funcs) != 1:
             raise ValueError(f"library projection {name} needs independent helper names")
         fn = replace(prog.entry(), name=f"example{index}")
+        if "(clock)" in render_func(fn):
+            fn = replace(fn, uses=["Clock"])
         helpers.append(render_func(fn))
         checks.append(eq(f"(call {fn.name})", expected["value"]))
     return parse(program(*checks, helpers="\n".join(helpers)))
