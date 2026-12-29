@@ -656,7 +656,7 @@
     "platforms": {
       "linux": "ubuntu-24.04",
       "macos_arm64": "macos-latest",
-      "macos_intel": "macos-15-intel",
+      "macos_intel": "macos-15-intel (LLVM/Clang/LLD 23.1.7 from conda-forge; Homebrew no longer provides Intel macOS LLVM 23 bottles)",
       "windows": "windows-latest"
     },
     "expected_jobs": [

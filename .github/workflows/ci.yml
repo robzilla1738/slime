@@ -315,11 +315,32 @@ jobs:
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - name: Install LLVM 23, LLD and OpenSSL 3
         run: |
-          brew install llvm@23 lld openssl@3 pkgconf
-          openssl_bin="$(brew --prefix openssl@3)/bin"
-          llvm_bin="$(brew --prefix llvm@23)/bin"
-          lld_bin="$(brew --prefix lld)/bin"
-          "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
+          set -euo pipefail
+          if [ "${{ matrix.arch }}" = "ARM64" ]; then
+            brew install llvm@23 lld openssl@3 pkgconf
+            openssl_bin="$(brew --prefix openssl@3)/bin"
+            llvm_bin="$(brew --prefix llvm@23)/bin"
+            lld_bin="$(brew --prefix lld)/bin"
+            "$openssl_bin/openssl" version | grep '^OpenSSL 3\.'
+          else
+            # Homebrew no longer ships x86_64 macOS bottles for LLVM 23.
+            tool_root="$RUNNER_TEMP/slime-tools"
+            mkdir -p "$tool_root"
+            curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C "$tool_root" bin/micromamba
+            MAMBA_ROOT_PREFIX="$tool_root/root" "$tool_root/bin/micromamba" create -y -q \
+              -p "$tool_root/env" -c conda-forge \
+              llvmdev=23.1.7 clangxx=23.1.7 lld=23.1.7 openssl pkg-config
+            lenv="$tool_root/env"
+            openssl_bin="$lenv/bin"
+            llvm_bin="$lenv/bin"
+            lld_bin="$lenv/bin"
+            "$openssl_bin/openssl" version
+            echo "PKG_CONFIG_PATH=$lenv/lib/pkgconfig" >> "$GITHUB_ENV"
+            if [ ! -f /usr/local/opt/openssl@3/include/openssl/ssl.h ]; then
+              sudo mkdir -p /usr/local/opt
+              sudo ln -sfn "$lenv" /usr/local/opt/openssl@3
+            fi
+          fi
           printf '%s\n' "$openssl_bin" "$llvm_bin" "$lld_bin" >> "$GITHUB_PATH"
           llvm_version="$("$llvm_bin/llc" --version)"
           lld_version="$("$lld_bin/wasm-ld" --version)"
@@ -327,6 +348,7 @@ jobs:
           echo "$lld_version"
           grep -q 'LLVM version 23\.' <<< "$llvm_version"
           grep -q 'LLD 23\.' <<< "$lld_version"
+          "$llvm_bin/clang" --version | head -n 1
       - name: Qualify the complete offline development kit
         if: env.SLIME_SOURCE_CAMPAIGN == 'full'
         run: |
