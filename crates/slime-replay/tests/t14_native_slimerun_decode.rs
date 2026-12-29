@@ -9,6 +9,21 @@ use std::process::Command;
 
 use slime_replay::decode_slimerun_bin;
 
+fn c_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 struct CleanDir(PathBuf);
 impl Drop for CleanDir {
     fn drop(&mut self) {
@@ -24,7 +39,7 @@ fn t14_c11_native_slimerun_decodes_in_rust_without_secret_leaks() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let rec_dir = root.join("runtime/slime-rt-record");
     let driver = dir.0.join("emit.c");
-    let bin = dir.0.join("emit");
+    let bin = dir.0.join(if cfg!(windows) { "emit.exe" } else { "emit" });
     let out_file = dir.0.join("xref.slimerun");
 
     let c_src = format!(
@@ -104,12 +119,17 @@ int main(void) {{
     return 0;
 }}
 "#,
-        out_file.display()
+        c_string(&out_file.to_string_lossy())
     );
     fs::write(&driver, c_src).expect("write emit.c");
-    let comp = Command::new("clang")
+    let mut comp_cmd = Command::new("clang");
+    comp_cmd
         .args(["-Wall", "-Wextra", "-Werror", "-std=c11", "-O2", "-I"])
-        .arg(&rec_dir)
+        .arg(&rec_dir);
+    if cfg!(windows) {
+        comp_cmd.arg("-D_CRT_SECURE_NO_WARNINGS");
+    }
+    let comp = comp_cmd
         .arg(rec_dir.join("slime_record.c"))
         .arg(&driver)
         .arg("-o")

@@ -4,6 +4,14 @@ use slime_pkg::{compile_package, compile_package_with_sources, AbiExports, Compi
 use slime_vm::{Value, Vm};
 use std::{fs, path::PathBuf};
 
+/// Source labels keep the literal `/` after the package name and use the host
+/// separator inside the package-relative source path.
+fn source_name(path: &str) -> String {
+    let (package, relative) = path.split_once('/').expect("package/source path");
+    let sep = std::path::MAIN_SEPARATOR.to_string();
+    format!("{package}/{}", relative.replace('/', sep.as_str()))
+}
+
 fn app(case: &str, client: &str, library: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("slime_modules_{case}_{}", std::process::id()));
     for (name, source, deps) in [
@@ -167,7 +175,8 @@ fn errors_point_at_original_dependency_file_and_module_declaration() {
     let (file, start, _) = map
         .locate(error.primary_span().expect("diagnostic span"))
         .expect("mapped source");
-    assert_eq!(file.name(), "dep/src/inner.slime");
+    let expected_source = source_name("dep/src/inner.slime");
+    assert_eq!(file.name(), expected_source.as_str());
     assert_eq!((start.line, start.column), (3, 9));
     fs::write(
         root.join("../dep/src/lib.slime"),
@@ -183,7 +192,8 @@ fn errors_point_at_original_dependency_file_and_module_declaration() {
     let (file, start, _) = map
         .locate(error.primary_span().expect("diagnostic span"))
         .expect("mapped source");
-    assert_eq!(file.name(), "dep/src/lib.slime");
+    let expected_source = source_name("dep/src/lib.slime");
+    assert_eq!(file.name(), expected_source.as_str());
     assert_eq!((start.line, start.column), (1, 1));
 }
 
@@ -269,12 +279,14 @@ pub fn nested() -> bool { "{LIMIT}" == "{ROOT}" && "{MAX}" == "" }"#,
         }
     }
     warnings.sort_unstable();
+    let client_lib = source_name("client/src/lib.slime");
+    let dep_math = source_name("dep/src/math.slime");
     assert_eq!(
         warnings,
         [
-            ("client/src/lib.slime", "\"{MAX}\""),
-            ("client/src/lib.slime", "\"{ROOT}\""),
-            ("dep/src/math.slime", "\"{LIMIT}\""),
+            (client_lib.as_str(), "\"{MAX}\""),
+            (client_lib.as_str(), "\"{ROOT}\""),
+            (dep_math.as_str(), "\"{LIMIT}\""),
         ]
     );
 }
@@ -282,8 +294,8 @@ pub fn nested() -> bool { "{LIMIT}" == "{ROOT}" && "{MAX}" == "" }"#,
 #[test]
 fn mixed_editions_follow_the_declaring_package_including_nested_modules() {
     for (root_edition, dep_edition, expected, warning_source) in [
-        ("0.4", "0.5", 1, "client/src/lib.slime"),
-        ("0.5", "0.4", 10, "dep/src/math.slime"),
+        ("0.4", "0.5", 1, source_name("client/src/lib.slime")),
+        ("0.5", "0.4", 10, source_name("dep/src/math.slime")),
     ] {
         let root = app(
             &format!("mixed_{root_edition}"),
@@ -334,7 +346,7 @@ pub fn calculate() -> i32 {
                         .name()
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(warnings, [warning_source]);
+            assert_eq!(warnings, [warning_source.as_str()]);
         }
     }
 }
@@ -558,7 +570,8 @@ fn package_diagnostics_preserve_source_types_and_operator_errors() {
         let (file, start, _) = sources
             .locate(d.primary_span().expect("operator span"))
             .expect("original module");
-        assert_eq!(file.name(), "dep/src/lib.slime");
+        let expected_source = source_name("dep/src/lib.slime");
+        assert_eq!(file.name(), expected_source.as_str());
         assert_eq!(start.line, 2);
     }
 }
@@ -608,7 +621,8 @@ fn draw_properties() -> u32 {
         .find(|l| l.message.contains("borrow created"))
         .expect("borrow label");
     let (file, start, _) = sources.locate(label.span).expect("borrow source");
-    assert_eq!(file.name(), "client/src/properties.slime");
+    let expected_source = source_name("client/src/properties.slime");
+    assert_eq!(file.name(), expected_source.as_str());
     assert_eq!(start.line, 6);
     let message =
         slime_diagnostics::render_diagnostic_human(diagnostic, &sources, Default::default());

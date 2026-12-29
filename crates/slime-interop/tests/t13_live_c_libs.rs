@@ -53,10 +53,25 @@ fn macos_sdk_include(name: &str) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+fn c_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn run_c11_dlopen_harness(label: &str, c_src: &str, extra_flags: &[&str]) {
     let dir = CleanDir(temp_dir(label));
     let src = dir.0.join("harness.c");
-    let bin = dir.0.join("harness");
+    let bin = dir.0.join(if cfg!(windows) { "harness.exe" } else { "harness" });
     fs::write(&src, c_src).expect("write harness.c");
     let mut cmd = Command::new("clang");
     cmd.args(["-Wall", "-Wextra", "-Werror", "-std=c11", "-O2"]);
@@ -171,7 +186,7 @@ pub fn ok_flow() -> i32 {
         consumer.join("slime.toml"),
         format!(
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nsqlite3_sys = {{ path = \"{}\", capabilities = [] }}\n",
-            pkg_dir.display()
+            pkg_dir.display().to_string().replace('\\', "/")
         ),
     )
     .expect("write consumer toml");
@@ -301,6 +316,8 @@ fn t13_live_sdl3_abi_fixture_linear_and_dlopen() {
     let cfile = dir.0.join("SDL3_fixture.c");
     let dylib = dir.0.join(if cfg!(target_os = "macos") {
         "libSDL3_fixture.dylib"
+    } else if cfg!(windows) {
+        "SDL3_fixture.dll"
     } else {
         "libSDL3_fixture.so"
     });
@@ -353,8 +370,25 @@ int SDL_FixtureActiveCount(void) { return g_active; }
 "#;
     fs::write(&hdr, hdr_src).expect("write hdr");
     fs::write(&cfile, c_src).expect("write c");
-    let build = Command::new("clang")
-        .args(["-Wall", "-Wextra", "-Werror", "-std=c11", "-shared", "-fPIC"])
+    let mut build_cmd = Command::new("clang");
+    build_cmd.args(["-Wall", "-Wextra", "-Werror", "-std=c11", "-shared"]);
+    if !cfg!(windows) {
+        build_cmd.arg("-fPIC");
+    } else {
+        for export in [
+            "SDL_CreateWindow",
+            "SDL_CreateRenderer",
+            "SDL_RenderClear",
+            "SDL_DestroyRenderer",
+            "SDL_DestroyWindow",
+            "SDL_FixtureActiveCount",
+        ] {
+            build_cmd.arg(format!("-Wl,/export:{export}"));
+        }
+        let implib = dir.0.join("SDL3_fixture.lib");
+        build_cmd.arg(format!("-Wl,/implib:{}", implib.display()));
+    }
+    let build = build_cmd
         .arg(&cfile)
         .arg("-o")
         .arg(&dylib)
@@ -395,13 +429,25 @@ int SDL_FixtureActiveCount(void) { return g_active; }
     let c_harness = format!(
         r#"
 #include <assert.h>
-#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#if defined(_WIN32)
+#include <windows.h>
+typedef HMODULE slime_dso_t;
+static slime_dso_t slime_dso_open(const char *path) {{ return LoadLibraryA(path); }}
+static void *slime_dso_symbol(slime_dso_t lib, const char *name) {{ return (void *)GetProcAddress(lib, name); }}
+static void slime_dso_close(slime_dso_t lib) {{ FreeLibrary(lib); }}
+#else
+#include <dlfcn.h>
+typedef void *slime_dso_t;
+static slime_dso_t slime_dso_open(const char *path) {{ return dlopen(path, RTLD_LAZY); }}
+static void *slime_dso_symbol(slime_dso_t lib, const char *name) {{ return dlsym(lib, name); }}
+static void slime_dso_close(slime_dso_t lib) {{ dlclose(lib); }}
+#endif
 typedef struct SDL_Window SDL_Window;
 typedef struct SDL_Renderer SDL_Renderer;
 int main(void) {{
-    void *lib = dlopen("{}", RTLD_LAZY);
+    slime_dso_t lib = slime_dso_open("{}");
     assert(lib != NULL);
     SDL_Window *(*create_win)(const char *, int, int, uint64_t) = NULL;
     SDL_Renderer *(*create_ren)(SDL_Window *, const char *) = NULL;
@@ -409,12 +455,12 @@ int main(void) {{
     void (*destroy_ren)(SDL_Renderer *) = NULL;
     void (*destroy_win)(SDL_Window *) = NULL;
     int (*active_fn)(void) = NULL;
-    *(void **)(&create_win) = dlsym(lib, "SDL_CreateWindow");
-    *(void **)(&create_ren) = dlsym(lib, "SDL_CreateRenderer");
-    *(void **)(&clear_fn) = dlsym(lib, "SDL_RenderClear");
-    *(void **)(&destroy_ren) = dlsym(lib, "SDL_DestroyRenderer");
-    *(void **)(&destroy_win) = dlsym(lib, "SDL_DestroyWindow");
-    *(void **)(&active_fn) = dlsym(lib, "SDL_FixtureActiveCount");
+    *(void **)(&create_win) = slime_dso_symbol(lib, "SDL_CreateWindow");
+    *(void **)(&create_ren) = slime_dso_symbol(lib, "SDL_CreateRenderer");
+    *(void **)(&clear_fn) = slime_dso_symbol(lib, "SDL_RenderClear");
+    *(void **)(&destroy_ren) = slime_dso_symbol(lib, "SDL_DestroyRenderer");
+    *(void **)(&destroy_win) = slime_dso_symbol(lib, "SDL_DestroyWindow");
+    *(void **)(&active_fn) = slime_dso_symbol(lib, "SDL_FixtureActiveCount");
     assert(create_win && create_ren && clear_fn && destroy_ren && destroy_win && active_fn);
     SDL_Window *w = create_win("slime", 800, 600, 0);
     SDL_Renderer *r = create_ren(w, "metal");
@@ -424,12 +470,12 @@ int main(void) {{
     destroy_ren(r);
     destroy_win(w);
     assert(active_fn() == 0);
-    dlclose(lib);
+    slime_dso_close(lib);
     printf("SDL3_FIXTURE_OK\n");
     return 0;
 }}
 "#,
-        dylib.display()
+        c_string(&dylib.to_string_lossy())
     );
     run_c11_dlopen_harness("sdl3_dlopen", &c_harness, &[]);
 }

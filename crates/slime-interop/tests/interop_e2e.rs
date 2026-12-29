@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use slime_interop::fixtures::web_physics_lib_module;
 use slime_interop::{
     emit_c_header, emit_mjs_wrapper, emit_ts_declarations, evaluate_budgets, format_size_json,
-    format_size_table, parse_elf_size, parse_wasm_size, AbiEnum, AbiEnumVariant, AbiError,
+    format_size_table, parse_elf_size, parse_pe_size, parse_wasm_size, AbiEnum, AbiEnumVariant, AbiError,
     AbiField, AbiFunc, AbiParam, AbiStruct, AbiType, BudgetDecl, CEmitOptions, ExportModule,
     SizeKind, SizeReport, TargetAbi, TsEmitOptions,
 };
@@ -47,6 +47,23 @@ fn repo_root() -> PathBuf {
         .parent()
         .unwrap()
         .to_path_buf()
+}
+
+/// File URL accepted by Node's ESM loader on both Unix and Windows.
+fn file_url(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    if !s.starts_with('/') {
+        s.insert(0, '/');
+    }
+    let mut out = String::from("file://");
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[test]
@@ -376,20 +393,23 @@ int main(void) {
 }
 "#;
     let c_path = tmp.path().join("driver.c");
-    let exe_path = tmp.path().join("driver_c");
+    let exe_path = tmp.path().join(if cfg!(windows) { "driver_c.exe" } else { "driver_c" });
     fs::write(&c_path, impl_c).unwrap();
 
-    let status = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"])
+    let mut build_c = Command::new("clang");
+    build_c.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"]);
+    if cfg!(windows) {
+        build_c.arg("-D_CRT_SECURE_NO_WARNINGS");
+    }
+    build_c
         .arg(format!("-I{}", tmp.path().display()))
         .arg(format!("-I{}", rt_dir.display()))
         .arg(&c_path)
-        .arg(rt_dir.join("slime_rt.c"))
-        .arg("-lm")
-        .arg("-o")
-        .arg(&exe_path)
-        .status()
-        .unwrap();
+        .arg(rt_dir.join("slime_rt.c"));
+    if !cfg!(windows) {
+        build_c.arg("-lm");
+    }
+    let status = build_c.arg("-o").arg(&exe_path).status().unwrap();
     assert!(status.success(), "clang C11 compilation failed");
     assert!(Command::new(&exe_path).status().unwrap().success());
 
@@ -441,6 +461,10 @@ int main(void) {
         let report = slime_interop::parse_macho_size("driver_c", &bytes).unwrap();
         assert!(report.sections.iter().any(|s| s.name == "__TEXT,__text"));
         (report, SizeKind::MachO)
+    } else if cfg!(windows) {
+        let report = parse_pe_size("driver_c.exe", &bytes).unwrap();
+        assert!(report.sections.iter().any(|s| s.name == ".text"));
+        (report, SizeKind::Coff)
     } else {
         let elf = parse_elf_size(&bytes).unwrap();
         assert_eq!(elf.class_bits, 64);
@@ -470,7 +494,7 @@ fn ts_and_mjs_wrapper_runs_end_to_end_against_real_wasm_in_node() {
     let host_mjs = repo_root().join("runtime/slime-rt-web/slime_host.mjs");
 
     let opts = TsEmitOptions {
-        host_import_path: host_mjs.to_string_lossy().into_owned(),
+        host_import_path: file_url(&host_mjs),
         camel_case_functions: true,
         target: TargetAbi::WASM32,
     };
@@ -686,7 +710,7 @@ const nodeGz = gzipSync(wasmBytes, {{ level: 9 }}).byteLength;
 assert.ok(Math.abs(nodeGz - {}) <= 64, `gzip mismatch: node=${{nodeGz}} rust={}`);
 console.log("ok", wasmBytes.byteLength, nodeGz);
 "#,
-        serde_quote(&wrapper_path.to_string_lossy()),
+        serde_quote(&file_url(&wrapper_path)),
         serde_quote(&wasm_path.to_string_lossy()),
         parsed.gzip_bytes,
         parsed.gzip_bytes
@@ -747,7 +771,7 @@ fn target_abi_widths_and_str_typed_array_trap_interop() {
     let tmp = TempDir::new("dsp_e2e");
     let host_mjs = repo_root().join("runtime/slime-rt-web/slime_host.mjs");
     let opts = TsEmitOptions {
-        host_import_path: host_mjs.to_string_lossy().into_owned(),
+        host_import_path: file_url(&host_mjs),
         camel_case_functions: true,
         target: TargetAbi::WASM32,
     };
@@ -836,7 +860,7 @@ assert.ok(beforeHighWater >= beforeBump);
 assert.ok(scratch + 8 <= sentinel || scratch >= sentinel + 8);
 assert.equal(afterSentinelBump, sentinel + 8);
 "#,
-        serde_quote(&wrapper_path.to_string_lossy()),
+        serde_quote(&file_url(&wrapper_path)),
         serde_quote(&wasm_path.to_string_lossy())
     );
     let test_mjs = tmp.path().join("run_dsp.mjs");
@@ -1025,7 +1049,7 @@ fn nested_slice_abi_native64_vs_wasm32_c11_cpp17() {
 
     let c64 = tmp.path().join("check64.c");
     fs::write(&c64, "#include \"slice64.h\"\nfloat process_batch(Batch b) { float s = 0.0f; for (size_t i = 0; i < b.items.len && i < b.weights.len; ++i) s += b.items.ptr[i].val * b.weights.ptr[i]; return s; }\nint main(void) { Item it[2] = {{1, 3.0f}, {2, 4.0f}}; float w[2] = {2.0f, 5.0f}; Batch b = {7, {it, 2}, {w, 2}}; return process_batch(b) == 26.0f ? 0 : 1; }\n").unwrap();
-    let exe64 = tmp.path().join("check64");
+    let exe64 = tmp.path().join(if cfg!(windows) { "check64.exe" } else { "check64" });
     assert!(Command::new("clang").args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"]).arg(format!("-I{}", tmp.path().display())).arg(&c64).arg("-o").arg(&exe64).status().unwrap().success());
     assert!(Command::new(&exe64).status().unwrap().success());
 

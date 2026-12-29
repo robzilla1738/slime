@@ -3,18 +3,37 @@
 use slime_lsp::{JsonValue, LspServer};
 use std::fs;
 
+fn json_string(value: &str) -> String {
+    JsonValue::String(value.to_owned()).to_json_string()
+}
+
+fn file_uri(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let mut out = String::from("file://");
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn editor(root: &str) -> LspServer {
     let mut server = LspServer::new();
+    let root = json_string(root);
     server.handle_raw(&format!(
-        r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"rootUri":"{root}","initializationOptions":{{"slimeSingleBuffer":true}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"rootUri":{root},"initializationOptions":{{"slimeSingleBuffer":true}}}}}}"#
     ));
     server
 }
 
 fn request(server: &mut LspServer, uri: &str, text: &str) -> JsonValue {
-    let text = JsonValue::String(text.to_owned()).to_json_string();
+    let uri = json_string(uri);
+    let text = json_string(text);
     let (response, _) = server.handle_raw(&format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"slime/checkBuffer","params":{{"textDocument":{{"uri":"{uri}","version":1,"text":{text}}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":1,"method":"slime/checkBuffer","params":{{"textDocument":{{"uri":{uri},"version":1,"text":{text}}}}}}}"#
     ));
     response[0].get("result").expect("check result").clone()
 }
@@ -24,8 +43,8 @@ fn incremental_reports_preserve_ranges_and_never_publish_a_failed_edit() {
     let dir = std::env::temp_dir().join(format!("slime-buffer-{}", std::process::id()));
     fs::create_dir_all(dir.join("src")).expect("create source directory");
     let dir = dir.canonicalize().expect("resolve fixture path");
-    let root = format!("file://{}", dir.display());
-    let uri = format!("{root}/src/lib.slime");
+    let root = file_uri(&dir);
+    let uri = file_uri(&dir.join("src/lib.slime"));
     let source = "fn cost(x: i32) -> i32 { let price = x + 5\n price + 24 }\npub fn quote() -> i32 { cost(10) }\n";
     fs::write(
         dir.join("slime.toml"),
@@ -123,8 +142,8 @@ fn directory_alias_checks_overlay_bytes_and_preserves_disk_inputs() {
     if !alias.exists() {
         symlink(&package, &alias).expect("alias package directory");
     }
-    let root = format!("file://{}", alias.display());
-    let uri = format!("{root}/src/lib.slime");
+    let root = file_uri(&alias);
+    let uri = file_uri(&alias.join("src/lib.slime"));
     let mut live = editor(&root);
     let source = "pub fn price() -> i32 { 7 }";
     for reused in [false, true] {
@@ -151,13 +170,14 @@ fn line_outlines_match_full_selection_ranges_and_preserve_diagnostics() {
     let dir = std::env::temp_dir().join(format!("slime-outline-{}", std::process::id()));
     fs::create_dir_all(dir.join("src")).expect("create source directory");
     let dir = dir.canonicalize().expect("resolve fixture path");
-    let root = format!("file://{}", dir.display());
-    let uri = format!("{root}/src/lib.slime");
+    let root = file_uri(&dir);
+    let uri = file_uri(&dir.join("src/lib.slime"));
     let source = "// 🦀\r\nstruct Quote { fee: i32 }\r\npub fn total() -> i32 { 123 }\r\n";
     fs::write(dir.join("slime.toml"), "[package]\nname = \"bill\"\nedition = \"2026\"\n").expect("manifest");
     fs::write(dir.join("src/lib.slime"), source).expect("original");
     let mut live = editor(&root);
     let mut full = editor(&root);
+    let uri_json = json_string(&uri);
     for text in [
         source.to_owned(),
         format!("// ☃\n{source}"),
@@ -168,7 +188,7 @@ fn line_outlines_match_full_selection_ranges_and_preserve_diagnostics() {
         let reference = request(&mut full, &uri, &text);
         let encoded = JsonValue::String(text.clone()).to_json_string();
         let (response, _) = live.handle_raw(&format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"slime/checkBuffer","params":{{"symbolFormat":"lines","textDocument":{{"uri":"{uri}","version":1,"text":{encoded}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":1,"method":"slime/checkBuffer","params":{{"symbolFormat":"lines","textDocument":{{"uri":{uri_json},"version":1,"text":{encoded}}}}}}}"#
         ));
         let result = response[0].get("result").expect("line outline");
         for key in ["uri", "version", "diagnostics", "reused"] {
@@ -190,7 +210,7 @@ fn line_outlines_match_full_selection_ranges_and_preserve_diagnostics() {
         assert_eq!(result.get("symbols"), Some(&JsonValue::Array(expected)));
     }
     let (invalid, _) = live.handle_raw(&format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"slime/checkBuffer","params":{{"symbolFormat":0,"textDocument":{{"uri":"{uri}","version":2,"text":""}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":2,"method":"slime/checkBuffer","params":{{"symbolFormat":0,"textDocument":{{"uri":{uri_json},"version":2,"text":""}}}}}}"#
     ));
     assert_eq!(invalid[0].get("error").and_then(|e| e.get("code")), Some(&JsonValue::Number(-32602.0)));
 }
