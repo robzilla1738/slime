@@ -39,6 +39,12 @@
    "since": "2026-12-29T05:22:05Z",
    "until": "2026-12-29T17:22:05Z"
   },
+  "E09": {
+   "agent": "ivy",
+   "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
+   "since": "2026-12-29T05:24:23Z",
+   "until": "2026-12-29T17:24:23Z"
+  },
   "F01": {
    "agent": "vale",
    "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
