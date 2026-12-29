@@ -210,7 +210,11 @@ impl SlimeDb {
             })
             .unwrap_or_default();
 
-        let mut fns: Vec<_> = hir.fns.values().filter(|f| f.owner.is_none()).collect();
+        let mut fns: Vec<_> = hir
+            .fns
+            .values()
+            .filter(|f| f.owner.is_none() && !hir.is_std_def(f.def_id))
+            .collect();
         fns.sort_by_key(|f| (f.span.start, f.def_id.0));
 
         let mut out = Vec::with_capacity(fns.len());
