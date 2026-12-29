@@ -14,6 +14,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
    "reviewer": "violet"
   },
+  "E04": {
+   "at": "2026-12-29T12:12:48Z",
+   "author": "thistle",
+   "commit": "78f8ea8800dfd1bc382521c004f93ee0858e5bc7",
+   "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
+   "reviewer": "cypress"
+  },
   "E05": {
    "at": "2026-12-29T06:50:34Z",
    "author": "xena",
@@ -247,14 +254,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "E04": {
-   "agent": "thistle",
-   "branch": "v0.1.0/work/E04-can-every-edit-be-answered-in-ten-millis",
-   "commit": "f4dfe0771579f88eb819fccef8e1098ea450ae0d",
-   "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
-   "since": "2026-12-29T05:14:19Z",
-   "submitted": "2026-12-29T06:34:27Z"
-  }
- }
+ "review": {}
 }
