@@ -1,0 +1,99 @@
+{
+  "schema": "slime-v010-linux-ownership-inventory/1",
+  "id": "linux_ownership_1167",
+  "status": "missing_original_external_people_check",
+  "reported": {
+    "total": 1167,
+    "rejected": 1124,
+    "missed": 43,
+    "missed_breakdown": {
+      "stored_views": 39,
+      "other_transfer_forms": 4
+    },
+    "baseline_commit": "cdc18ee3c36aed33e01f7665327025b71faa9d04",
+    "source": "docs/v0.1.0/evidence/0.0.10/README.md"
+  },
+  "original_cases_present": 0,
+  "originals_imported": 0,
+  "search": {
+    "checked_git_refs": [
+      "v0.1.0/integration",
+      "v0.1.0/next",
+      "v0.0.10/integration",
+      "v0.0.9/integration",
+      "main"
+    ],
+    "checked_paths": [
+      "crates/slime-cli/tests/owner_moves.rs",
+      "crates/slime-check/tests",
+      "crates/slime-lower/tests",
+      "bench/v009",
+      "bench/v010",
+      "docs/v0.1.0/evidence/0.0.10"
+    ],
+    "found": false,
+    "note": "No 1,167-case source corpus is present in the repository, its reachable history or the 0.0.10 audit bundle. The brief and OWNER-LIST.md identify it as an external people check: the project owner may still hold the original Linux cases."
+  },
+  "missing": [
+    {
+      "source": "linux-ownership-campaign/original-1167/rejected",
+      "count": 1124,
+      "kind": "unsafe ownership programs rejected on the Linux campaign baseline",
+      "expected_fields": [
+        "program source",
+        "valid paired twin",
+        "intended diagnostic code and span",
+        "baseline checker result"
+      ],
+      "substitute_allowed": false
+    },
+    {
+      "source": "linux-ownership-campaign/original-1167/missed-stored-views",
+      "count": 39,
+      "kind": "unsafe stored-view programs accepted on the Linux campaign baseline",
+      "expected_fields": [
+        "program source",
+        "valid paired twin",
+        "intended diagnostic code and span",
+        "baseline acceptance reproof"
+      ],
+      "substitute_allowed": false
+    },
+    {
+      "source": "linux-ownership-campaign/original-1167/missed-other-transfers",
+      "count": 4,
+      "kind": "unsafe other-transfer programs accepted on the Linux campaign baseline",
+      "expected_fields": [
+        "program source",
+        "valid paired twin",
+        "intended diagnostic code and span",
+        "baseline acceptance reproof"
+      ],
+      "substitute_allowed": false
+    }
+  ],
+  "duplicate_analysis": {
+    "scope": "available ownership references and supplied reproductions; the missing 1,167 originals cannot be deduplicated until recovered",
+    "original_duplicates_checked": false,
+    "known_duplicates": [
+      {
+        "canonical": "supplied/move",
+        "duplicate_of": "crates/slime-cli/tests/owner_moves.rs::REPRO",
+        "relationship": "identical program bytes inside the Rust raw string",
+        "recorded_in": "inventory/duplicates.json"
+      }
+    ],
+    "near_duplicate_families": [
+      "supplied/check-only/loop and supplied/check-only/entry share the owner/split preamble",
+      "supplied/refill and supplied/forever differ only in the deadline constant and effect need",
+      "supplied/control and supplied/controlforever differ only in the deadline constant"
+    ]
+  },
+  "paired_move_controls": {
+    "source": "crates/slime-cli/tests/owner_moves.rs",
+    "expected_pairs": 144,
+    "preserved_unmodified": true,
+    "note": "The 144 paired invalid/valid move controls stay in their original test file. This order does not edit or duplicate them; R02 records their hash and count in inventory/duplicates.json."
+  },
+  "scoring_rule": "Original cases remain listed as missing and are never replaced mechanically. Any future reconstructed or generated ownership set is labelled separately and scored separately from the 1,167 original cases."
+}

@@ -148,6 +148,7 @@ pub(crate) fn read_source(file: &str) -> Result<String, String> {
 pub(crate) fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> String {
     let mut sm = SourceMap::new();
     sm.add_file(file, source);
+    slime_hir::register_std_sources(&mut sm);
     render_mapped_diags(&sm, diags, json)
 }
 
@@ -889,6 +890,7 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
     if json {
         let mut sources = SourceMap::new();
         sources.add_file(file, source);
+        slime_hir::register_std_sources(&mut sources);
         println!("{}", render_mapped_diags(&sources, &diags, true));
     } else if !diags.is_empty() {
         eprint!("{}", render_diags(file, &source, &diags, false));
@@ -1074,6 +1076,7 @@ pub fn cmd_run(
         let mir = compile_verified_mir(file, &source)?;
         let bytes = source.as_bytes().to_vec();
         sources.add_file(file, source);
+        slime_hir::register_std_sources(&mut sources);
         (None, mir, Vec::new(), Vec::new(), bytes)
     };
     let explicit_record_mode = match record_mode_opt {
@@ -1757,6 +1760,7 @@ fn compile_tests(
         }).transpose()?;
         let names = hir.tests.iter().map(|t| (t.name.clone(), hir.def(t.def_id).and_then(|d| d.attrs.max_steps))).collect();
         sources.add_file(file, source);
+        slime_hir::register_std_sources(&mut sources);
         (names, mir, gpu, Vec::new())
     };
     Ok(TestProgram { bodies: Default::default(), vm_cache: None, pending_empty: None, mir, sources, lockfile, inputs, ast_names, gpu, _loaded_libs })
@@ -2458,6 +2462,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         } else {
             let src = read_source(req.file)?;
             sources.add_file(req.file, src.clone());
+            slime_hir::register_std_sources(&mut sources);
             let stem = module_stem(req.file);
             let m = compile_build_mir(req.file, &src, profile, target_kind, req.json)?;
             let interop = try_compile_interop(req.file, &src, abi_exports)?;

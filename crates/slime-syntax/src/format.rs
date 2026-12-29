@@ -77,11 +77,90 @@ fn restore_comments(source: &str, tokens: &[Token], formatted: &str) -> Option<S
         let anchor = printed.get(next)?;
         let to = anchor.span.start as usize;
         let from = next.checked_sub(1).map_or(0, |i| printed[i].span.end as usize);
-        for comment in token.leading_trivia.iter().filter(|t| ordinary_comment(t)) {
-            let indent = formatted[..to].rsplit('\n').next()?.chars().take_while(|c| *c == ' ').count();
-            let trailing = last_end > 0 && !source[last_end..comment.span.start as usize].contains('\n');
-            let inline = comment.kind == TriviaKind::BlockComment
+        let same_printed_line = from <= to
+            && formatted
+                .get(from..to)
+                .is_some_and(|gap| !gap.contains('\n'));
+        let printed_line_start = formatted[..to].rfind('\n').map_or(0, |i| i + 1);
+        let printed_indent_len = formatted[printed_line_start..]
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let printed_indent = &formatted[printed_line_start..printed_line_start + printed_indent_len];
+        let at_open_brace = from == to
+            && formatted
+                .get(..from)
+                .is_some_and(|prefix| prefix.ends_with('{'));
+        let comments: Vec<&Trivia> = token
+            .leading_trivia
+            .iter()
+            .filter(|t| ordinary_comment(t))
+            .collect();
+        if same_printed_line && !at_open_brace {
+            // Hoist all line comments before any inline block comments from the
+            // same token. Otherwise a preceding block comment advances the
+            // cursor past the printed line start and aborts restoration.
+            for comment in &comments {
+                if comment.kind != TriviaKind::LineComment {
+                    continue;
+                }
+                if printed_line_start < cursor {
+                    return None;
+                }
+                result.push_str(formatted.get(cursor..printed_line_start)?);
+                result.push_str(printed_indent);
+                result.push_str(&comment.text);
+                result.push('\n');
+                cursor = printed_line_start;
+            }
+        }
+        for comment in comments {
+            if comment.kind == TriviaKind::LineComment && same_printed_line && !at_open_brace {
+                continue;
+            }
+            let indent = formatted[..to]
+                .rsplit('\n')
+                .next()?
+                .chars()
+                .take_while(|c| *c == ' ')
+                .count();
+            let trailing = last_end > 0
+                && !source[last_end..comment.span.start as usize].contains('\n');
+            let block = comment.kind == TriviaKind::BlockComment;
+            let inline = block
                 && !source[comment.span.end as usize..token.span.start as usize].contains('\n');
+
+            if block && same_printed_line {
+                if trailing {
+                    // Keep a trailing block comment inline without introducing
+                    // a newline or a split continuation.
+                    if from < cursor {
+                        return None;
+                    }
+                    result.push_str(formatted.get(cursor..from)?);
+                    result.push(' ');
+                    result.push_str(&comment.text);
+                    cursor = from;
+                } else {
+                    // A block comment that was on its own source line can sit
+                    // inline before the joined token on the same printed line.
+                    if to < cursor {
+                        return None;
+                    }
+                    result.push_str(formatted.get(cursor..to)?);
+                    if !result.is_empty()
+                        && !result.ends_with([' ', '\n', '\t'])
+                    {
+                        result.push(' ');
+                    }
+                    result.push_str(&comment.text);
+                    result.push(' ');
+                    cursor = to;
+                }
+                last_end = comment.span.end as usize;
+                continue;
+            }
+
             let at = if trailing { from } else { to };
             result.push_str(formatted.get(cursor..at)?);
             cursor = at;
@@ -94,10 +173,14 @@ fn restore_comments(source: &str, tokens: &[Token], formatted: &str) -> Option<S
             }
             result.push_str(&comment.text);
             if inline {
-                if !trailing || from == to { result.push(' '); }
+                if !trailing || from == to {
+                    result.push(' ');
+                }
             } else if !trailing || !formatted[from..to].contains('\n') {
                 result.push('\n');
-                if to < formatted.len() { result.push_str(&" ".repeat(indent)); }
+                if to < formatted.len() {
+                    result.push_str(&" ".repeat(indent));
+                }
             }
             last_end = comment.span.end as usize;
         }

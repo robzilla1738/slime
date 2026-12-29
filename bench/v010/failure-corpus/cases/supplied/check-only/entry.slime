@@ -1,0 +1,10 @@
+pub fn main() {
+    let o: String = "alpha alpha alpha alpha alpha"
+    let parts = o.split("zz")
+    let mut m: Map<i32, String> = Map.new()
+    { let e = m.entry(1).or_insert(o) }
+    m.clear()
+    let mut z: Vec<String> = Vec.new()
+    for i in 0..20 { z.push("omega omega omega omega {i}") }
+    println(parts[0])
+}
