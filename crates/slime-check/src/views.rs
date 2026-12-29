@@ -310,11 +310,92 @@ fn peel_field_index_projections(expr: &HirExpr) -> (Vec<PlaceProj>, &HirExpr) {
     (projs, base)
 }
 
+fn append_projected(
+    places: Vec<PlacePath>,
+    projections: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    for mut place in places {
+        place.projs.extend(projections.iter().cloned());
+        if !out.contains(&place) {
+            out.push(place);
+        }
+    }
+}
+
+fn callee_resolution(mut callee: &HirExpr) -> Option<&Resolution> {
+    loop {
+        match &callee.kind {
+            HirExprKind::TypeApply { expr, .. } => callee = expr,
+            HirExprKind::Path { res, .. } => return Some(res),
+            _ => return None,
+        }
+    }
+}
+
+struct StoragePlaceCtx<'a> {
+    hir: &'a slime_hir::HirModule,
+    expr_types: &'a crate::checker::HirIdMap<Ty>,
+    fn_sigs: &'a HashMap<DefId, FnSigInfo>,
+    call_trait_ids: &'a crate::checker::HirIdMap<DefId>,
+    views: &'a HashMap<LocalId, BorrowedViewInfo>,
+}
+
+fn collect_loop_break_values(
+    ctx: &StoragePlaceCtx<'_>,
+    block: &HirBlock,
+    projections: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    for stmt in &block.stmts {
+        if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+            collect_break_expr(ctx, expr, projections, out);
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_break_expr(ctx, tail, projections, out);
+    }
+}
+
+fn collect_break_expr(
+    ctx: &StoragePlaceCtx<'_>,
+    expr: &HirExpr,
+    projections: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    match &expr.kind {
+        HirExprKind::Break(Some(value)) => {
+            collect_storage_place_paths(ctx, value, projections, out);
+        }
+        HirExprKind::Block(block) => collect_loop_break_values(ctx, block, projections, out),
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_loop_break_values(ctx, then_branch, projections, out);
+            if let Some(other) = else_branch {
+                collect_break_expr(ctx, other, projections, out);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_break_expr(ctx, &arm.body, projections, out);
+            }
+        }
+        // Nested loops and closures own their break/return edges.
+        HirExprKind::Loop(_)
+        | HirExprKind::For { .. }
+        | HirExprKind::While { .. }
+        | HirExprKind::Closure { .. } => {}
+        _ => {}
+    }
+}
+
 fn collect_storage_place_paths(
+    ctx: &StoragePlaceCtx<'_>,
     expr: &HirExpr,
     trailing: &[PlaceProj],
-    expr_types: &crate::checker::HirIdMap<Ty>,
-    views: &HashMap<LocalId, BorrowedViewInfo>,
     out: &mut Vec<PlacePath>,
 ) {
     let (mut projections, base) = peel_field_index_projections(expr);
@@ -326,7 +407,30 @@ fn collect_storage_place_paths(
         } if segments.len() == 1 => {
             let mut place = PlacePath::local(*lid);
             place.projs = projections;
-            expand_storage_place(place, views, &mut HashSet::new(), out);
+            expand_storage_place(place, ctx.views, &mut HashSet::new(), out);
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            let mut places = Vec::new();
+            match callee_resolution(callee) {
+                Some(Resolution::Builtin(
+                    BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err,
+                )) => {
+                    if let Some(arg) = args.first() {
+                        collect_storage_place_paths(ctx, &arg.value, &[], &mut places);
+                    }
+                }
+                Some(Resolution::Def(did)) => {
+                    if let Some(sig) = ctx.fn_sigs.get(did) {
+                        for (i, arg) in args.iter().enumerate() {
+                            if sig.return_loans.borrows_param(i) {
+                                collect_storage_place_paths(ctx, &arg.value, &[], &mut places);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            append_projected(places, &projections, out);
         }
         HirExprKind::MethodCall {
             base: receiver,
@@ -334,43 +438,69 @@ fn collect_storage_place_paths(
             args,
             ..
         } => {
-            let result_alias = expr_types
-                .get(&base.id)
-                .is_some_and(type_is_view_alias);
-            if !(result_alias
-                || matches!(
-                    method.as_str(),
-                    "entry" | "or_insert" | "or_insert_with" | "as_mut_slice"
-                ))
-            {
-                return;
-            }
-            let mut places = Vec::new();
-            collect_storage_place_paths(receiver, &[], expr_types, views, &mut places);
-            let projection = match method.as_str() {
-                "get_mut" | "get" => args
-                    .first()
-                    .map(|arg| PlaceProj::from_index(&arg.value)),
-                "first_mut" | "first" => Some(PlaceProj::Index(Some(0))),
-                "last_mut" | "last" => Some(PlaceProj::Index(None)),
-                _ => None,
-            };
-            for mut place in places {
-                if let Some(projection) = &projection {
-                    place.projs.push(projection.clone());
+            if matches!(
+                method.as_str(),
+                "get_mut" | "get" | "first_mut" | "first" | "last_mut" | "last"
+            ) {
+                let projection = match method.as_str() {
+                    "get_mut" | "get" => args
+                        .first()
+                        .map(|arg| PlaceProj::from_index(&arg.value)),
+                    "first_mut" | "first" => Some(PlaceProj::Index(Some(0))),
+                    "last_mut" | "last" => Some(PlaceProj::Index(None)),
+                    _ => None,
+                };
+                let mut places = Vec::new();
+                collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                if let Some(projection) = projection {
+                    for place in &mut places {
+                        place.projs.push(projection.clone());
+                    }
                 }
-                place.projs.extend(projections.iter().cloned());
-                if !out.contains(&place) {
-                    out.push(place);
+                append_projected(places, &projections, out);
+            } else if matches!(
+                method.as_str(),
+                "entry" | "or_insert" | "or_insert_with" | "as_mut_slice"
+            ) {
+                let mut places = Vec::new();
+                collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                append_projected(places, &projections, out);
+            } else {
+                let mut places = Vec::new();
+                let sig = resolve_method_def(
+                    ctx.hir,
+                    receiver,
+                    method,
+                    base.id,
+                    ctx.expr_types,
+                    ctx.call_trait_ids,
+                )
+                .and_then(|mid| ctx.fn_sigs.get(&mid));
+                if let Some(sig) = sig.filter(|sig| !sig.return_loans.is_empty()) {
+                    if sig.return_loans.borrows_param(0) {
+                        collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        if sig.return_loans.borrows_param(i + 1) {
+                            collect_storage_place_paths(ctx, &arg.value, &[], &mut places);
+                        }
+                    }
+                } else if ctx
+                    .expr_types
+                    .get(&base.id)
+                    .is_some_and(type_is_view_alias)
+                {
+                    collect_storage_place_paths(ctx, receiver, &[], &mut places);
                 }
+                append_projected(places, &projections, out);
             }
         }
         HirExprKind::Try(inner) | HirExprKind::TypeApply { expr: inner, .. } => {
-            collect_storage_place_paths(inner, &projections, expr_types, views, out);
+            collect_storage_place_paths(ctx, inner, &projections, out);
         }
         HirExprKind::Block(block) => {
             if let Some(tail) = &block.tail {
-                collect_storage_place_paths(tail, &projections, expr_types, views, out);
+                collect_storage_place_paths(ctx, tail, &projections, out);
             }
         }
         HirExprKind::If {
@@ -379,15 +509,28 @@ fn collect_storage_place_paths(
             ..
         } => {
             if let Some(tail) = &then_branch.tail {
-                collect_storage_place_paths(tail, &projections, expr_types, views, out);
+                collect_storage_place_paths(ctx, tail, &projections, out);
             }
             if let Some(other) = else_branch {
-                collect_storage_place_paths(other, &projections, expr_types, views, out);
+                collect_storage_place_paths(ctx, other, &projections, out);
             }
         }
         HirExprKind::Match { arms, .. } => {
             for arm in arms {
-                collect_storage_place_paths(&arm.body, &projections, expr_types, views, out);
+                collect_storage_place_paths(ctx, &arm.body, &projections, out);
+            }
+        }
+        HirExprKind::Loop(block) => {
+            collect_loop_break_values(ctx, block, &projections, out);
+        }
+        HirExprKind::ComptimeFor { body, .. } => {
+            if let Some(tail) = &body.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
+            }
+        }
+        HirExprKind::Provide { body, .. } => {
+            if let Some(tail) = &body.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
             }
         }
         _ => {}
@@ -396,15 +539,24 @@ fn collect_storage_place_paths(
 
 /// Resolve every storage destination a store operation writes through,
 /// including backing containers reached through mutable view/view-slice aliases,
-/// field/index projections over method-returned views, and map-entry receivers.
+/// projections over method- or helper-returned views, and map-entry receivers.
 pub(super) fn storage_place_paths(
+    hir: &slime_hir::HirModule,
     expr: &HirExpr,
     expr_types: &crate::checker::HirIdMap<Ty>,
-    _local_types: &HashMap<LocalId, Ty>,
+    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    call_trait_ids: &crate::checker::HirIdMap<DefId>,
     views: &HashMap<LocalId, BorrowedViewInfo>,
 ) -> Vec<PlacePath> {
+    let ctx = StoragePlaceCtx {
+        hir,
+        expr_types,
+        fn_sigs,
+        call_trait_ids,
+        views,
+    };
     let mut out = Vec::new();
-    collect_storage_place_paths(expr, &[], expr_types, views, &mut out);
+    collect_storage_place_paths(&ctx, expr, &[], &mut out);
     out
 }
 
@@ -2229,9 +2381,11 @@ impl<'a> LoanAnalyzer<'a> {
                         .is_some_and(type_is_view_alias)
                     {
                         let places = storage_place_paths(
+                            self.hir,
                             expr,
                             self.expr_types,
-                            self.local_types,
+                            self.fn_sigs,
+                            self.call_trait_ids,
                             self.views,
                         );
                         if !places.is_empty() {
@@ -2565,7 +2719,14 @@ impl<'a> LoanAnalyzer<'a> {
     }
 
     fn record_stored_loans(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
-        let places = storage_place_paths(dest, self.expr_types, self.local_types, self.views);
+        let places = storage_place_paths(
+            self.hir,
+            dest,
+            self.expr_types,
+            self.fn_sigs,
+            self.call_trait_ids,
+            self.views,
+        );
         for place in places {
             self.record_stored_loans_place(place, value, span);
         }
@@ -2648,7 +2809,14 @@ impl<'a> LoanAnalyzer<'a> {
         {
             return;
         }
-        let places = storage_place_paths(base, self.expr_types, self.local_types, self.views);
+        let places = storage_place_paths(
+            self.hir,
+            base,
+            self.expr_types,
+            self.fn_sigs,
+            self.call_trait_ids,
+            self.views,
+        );
         let mut previous = Vec::new();
         for place in places {
             let root = place.root;

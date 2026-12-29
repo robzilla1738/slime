@@ -7046,9 +7046,11 @@ impl<'a> Checker<'a> {
             }
         }
         let mut iter_aliases = views::storage_place_paths(
+            self.hir,
             iter_place,
             &self.expr_types,
-            &self.local_types,
+            &self.fn_sigs,
+            &self.call_trait_ids,
             &self.borrowed_views,
         );
         for place in &mut iter_aliases {
@@ -8298,9 +8300,11 @@ impl<'a> Checker<'a> {
     /// Record the loans carried by values written into a storage receiver.
     fn record_stored_view_into(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
         let places = views::storage_place_paths(
+            self.hir,
             dest,
             &self.expr_types,
-            &self.local_types,
+            &self.fn_sigs,
+            &self.call_trait_ids,
             &self.borrowed_views,
         );
         for place in places {
@@ -8462,9 +8466,11 @@ impl<'a> Checker<'a> {
             return;
         }
         let places = views::storage_place_paths(
+            self.hir,
             dest,
             &self.expr_types,
-            &self.local_types,
+            &self.fn_sigs,
+            &self.call_trait_ids,
             &self.borrowed_views,
         );
         for place in places {
@@ -8925,9 +8931,11 @@ impl<'a> Checker<'a> {
 
     fn collect_view_alias_places(&self, expr: &HirExpr, out: &mut Vec<PlacePath>) {
         for place in views::storage_place_paths(
+            self.hir,
             expr,
             &self.expr_types,
-            &self.local_types,
+            &self.fn_sigs,
+            &self.call_trait_ids,
             &self.borrowed_views,
         ) {
             self.add_storage_alias_place(place, out);
@@ -8951,9 +8959,11 @@ impl<'a> Checker<'a> {
                             for (i, arg) in args.iter().enumerate() {
                                 if sig.return_loans.borrows_param(i) {
                                     for place in views::storage_place_paths(
+                                        self.hir,
                                         &arg.value,
                                         &self.expr_types,
-                                        &self.local_types,
+                                        &self.fn_sigs,
+                                        &self.call_trait_ids,
                                         &self.borrowed_views,
                                     ) {
                                         self.add_storage_alias_place(place, out);
@@ -8982,9 +8992,11 @@ impl<'a> Checker<'a> {
                         {
                             if sig.return_loans.borrows_param(i) {
                                 for place in views::storage_place_paths(
+                                    self.hir,
                                     input,
                                     &self.expr_types,
-                                    &self.local_types,
+                                    &self.fn_sigs,
+                                    &self.call_trait_ids,
                                     &self.borrowed_views,
                                 ) {
                                     self.add_storage_alias_place(place, out);
@@ -9321,9 +9333,11 @@ impl<'a> Checker<'a> {
                     .is_some_and(views::type_is_view_alias)
                 {
                     let places = views::storage_place_paths(
+                        self.hir,
                         expr,
                         &self.expr_types,
-                        &self.local_types,
+                        &self.fn_sigs,
+                        &self.call_trait_ids,
                         &self.borrowed_views,
                     );
                     if !places.is_empty() {
