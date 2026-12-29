@@ -906,28 +906,32 @@ impl<'a> MirLowerCtx<'a> {
         &mut self,
         bc: &mut BodyCtx,
         block: &HirBlock,
-        limit_expr: Option<&HirExpr>,
+        limits: &[HirCallArg],
         span: MirSpan,
     ) -> Operand {
-        if let Some(lim_e) = limit_expr {
-            let raw_lim = self.lower_expr(bc, lim_e);
-            let lim_ty = self.operand_ty(&bc.func, &raw_lim);
-            if matches!(lim_ty, Type::I32 | Type::I64) {
-                let is_neg = bc.value(
+        if !limits.is_empty() {
+            // Check all arguments in source order before acquiring a scope.
+            let mut bounds = Vec::with_capacity(limits.len());
+            for arg in limits {
+                let raw = self.lower_expr(bc, &arg.value);
+                let zero = match self.operand_ty(&bc.func, &raw) {
+                    Type::I64 => ConstValue::I64(0),
+                    Type::I32 => ConstValue::I32(0),
+                    Type::U32 => ConstValue::U32(0),
+                    _ => ConstValue::U64(0),
+                };
+                let invalid = bc.value(
                     Type::Bool,
                     Rvalue::BinaryOp {
-                        op: BinOp::Lt,
-                        lhs: raw_lim.clone(),
-                        rhs: Operand::Const(match lim_ty {
-                            Type::I64 => ConstValue::I64(0),
-                            _ => ConstValue::I32(0),
-                        }),
+                        op: BinOp::Le,
+                        lhs: raw.clone(),
+                        rhs: Operand::Const(zero),
                     },
                     span,
                 );
                 let ok_bb = bc.func.add_block();
                 let bad_bb = bc.func.add_block();
-                bc.fork(is_neg, bad_bb, ok_bb, span);
+                bc.fork(invalid, bad_bb, ok_bb, span);
                 bc.cur_block = bad_bb;
                 self.emit_all_owned_drops(bc, span);
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Trap {
@@ -935,8 +939,9 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 bc.cur_block = ok_bb;
+                let running = arg.label.as_deref() == Some("running");
+                bounds.push((self.coerce_u64(bc, raw, span), running));
             }
-            let lim_u64 = self.coerce_u64(bc, raw_lim, span);
             let new_fid = self.get_or_add_conc_stub(
                 "__conc_tscope_new".into(),
                 Vec::new(),
@@ -946,7 +951,7 @@ impl<'a> MirLowerCtx<'a> {
             );
             let set_fid = self.get_or_add_conc_stub(
                 "__conc_tscope_limit".into(),
-                vec![("scope", Type::U64, false), ("limit", Type::U64, false)],
+                vec![("scope", Type::U64, false), ("limit", Type::U64, false), ("running", Type::Bool, false)],
                 Type::Unit,
                 MirIntrinsic::TaskScopeSetLimit,
                 span,
@@ -960,13 +965,15 @@ impl<'a> MirLowerCtx<'a> {
             );
             let scope_op = self.call_stub(bc, new_fid, Vec::new(), Type::U64, span);
             let scope_ml = bc.value_local(scope_op, Type::U64, span);
-            let _ = self.call_stub(
-                bc,
-                set_fid,
-                vec![Operand::copy_local(scope_ml), lim_u64],
-                Type::Unit,
-                span,
-            );
+            for (limit, running) in bounds {
+                let _ = self.call_stub(
+                    bc,
+                    set_fid,
+                    vec![Operand::copy_local(scope_ml), limit, Operand::Const(ConstValue::Bool(running))],
+                    Type::Unit,
+                    span,
+                );
+            }
             let prev_scope = bc.active_task_scope;
             bc.active_task_scope = Some(scope_ml);
             let _ = self.lower_block(bc, block);

@@ -146,7 +146,7 @@ runtime_api! {
     LockWith => lock_with(ptr, I64, I32, I64, I32, ptr) -> I32,
     LockDrop => lock_drop(ptr, I64) -> I32,
     TaskScopeNew => task_scope_new(ptr, ptr) -> I32,
-    TaskScopeSetLimit => task_scope_set_limit(ptr, I64, I64) -> I32,
+    TaskScopeSetLimit => task_scope_set_limit(ptr, I64, I64, I32) -> I32,
     TaskSpawn => task_spawn(ptr, I64, I32, I32, I64, ptr) -> I32,
     TaskScopeJoin => task_scope_join(ptr, I64, ptr) -> I32,
     ParForReduce => par_for_reduce(ptr, I64, I64, I64, ptr, I32, I32, I32, I64, ptr) -> I32,

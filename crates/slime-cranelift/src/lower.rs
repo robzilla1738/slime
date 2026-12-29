@@ -4254,7 +4254,9 @@ fn compile_intrinsic_stub(
         MirIntrinsic::TaskScopeSetLimit => {
             let sid = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 0);
             let lim = fb.ins().load(types::I64, MemFlagsData::new(), args_ptr, 8);
-            let st = call_helper(&mut fb, jit, Helper::TaskScopeSetLimit, &[ctx_ptr, sid, lim])?;
+            let flag = fb.ins().load(types::I8, MemFlagsData::new(), args_ptr, 16);
+            let running = fb.ins().uextend(types::I32, flag);
+            let st = call_helper(&mut fb, jit, Helper::TaskScopeSetLimit, &[ctx_ptr, sid, lim, running])?;
             emit_stub_check_status(&mut fb, st);
         }
         MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {

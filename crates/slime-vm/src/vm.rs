@@ -1388,7 +1388,13 @@ impl<'m> Vm<'m> {
                 let Some(entry) = self.task_scopes.get_mut(&sid) else {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
                 };
-                entry.1 = Some(lim as usize);
+                // The serial VM runs at most one child at a time. A running
+                // permit never changes the number of admitted children.
+                match args.get(2) {
+                    Some(Value::Bool(false)) => entry.1 = Some(lim as usize),
+                    Some(Value::Bool(true)) => {}
+                    _ => return Err(VmError::Runtime("TaskScopeSetLimit expects a running flag".into())),
+                }
                 Ok(Value::Unit)
             }
             MirIntrinsic::TaskSpawn { task_fn, on_cancel } => {

@@ -251,8 +251,6 @@ struct ScopeInner {
     joining: bool,
 }
 
-const RUNNING_LIMIT_TAG: u64 = 1u64 << 63;
-
 struct ScopeRuntime {
     id: u64,
     inner: Mutex<ScopeInner>,
@@ -1597,7 +1595,7 @@ pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
     .unwrap_or(TrapCode::Panic as u32)
 }
 
-pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id: u64, limit: u64) -> u32 {
+pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id: u64, limit: u64, running: u32) -> u32 {
     if limit == 0 {
         return TrapCode::Panic as u32;
     }
@@ -1616,12 +1614,8 @@ pub(super) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id:
         if inner.scope.is_none() || inner.joining {
             return TrapCode::StaleHandle as u32;
         }
-        if limit & RUNNING_LIMIT_TAG != 0 {
-            let running = limit & !RUNNING_LIMIT_TAG;
-            if running == 0 {
-                return TrapCode::Panic as u32;
-            }
-            inner.running_limit = Some(running as usize);
+        if running != 0 {
+            inner.running_limit = Some(limit as usize);
         } else {
             inner.limit = Some(limit as usize);
         }

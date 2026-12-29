@@ -621,7 +621,7 @@ pub enum MirIntrinsic {
     },
     /// T12b: Create a dynamic structured task scope (`() -> u64`).
     TaskScopeNew,
-    /// Ticket 21: Set max concurrent in-flight tasks on a dynamic scope (`(scope: u64, limit: u64) -> ()`).
+    /// Set a scope’s live or running bound (`(scope: u64, limit: u64, running: bool) -> ()`).
     TaskScopeSetLimit,
     /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
     TaskSpawn {

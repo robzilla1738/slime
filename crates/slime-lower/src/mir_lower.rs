@@ -6006,7 +6006,7 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::FnTasks => {
                         if let Some(a0) = args.first() {
                             if let HirExprKind::Block(b) = &a0.value.kind {
-                                return self.lower_tasks_scope(bc, b, args.get(1).map(|a| &a.value), span);
+                                return self.lower_tasks_scope(bc, b, &args[1..], span);
                             }
                         }
                         Operand::Const(ConstValue::Unit)

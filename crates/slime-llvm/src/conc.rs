@@ -84,6 +84,7 @@ declare ptr @slime_task_pool_create_default()
 declare void @slime_task_pool_destroy(ptr)
 declare ptr @slime_task_scope_create_closed(ptr)
 declare void @slime_task_scope_set_limit(ptr, i64)
+declare i1 @slime_task_scope_set_running_limit(ptr, i64)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
@@ -864,7 +865,14 @@ pub(super) fn emit_conc_intrinsic(
             let _ = writeln!(out, "ok:");
             if !is_wasm {
                 let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  br i1 %p2, label %running, label %live");
+                let _ = writeln!(out, "running:");
+                let _ = writeln!(out, "  %set = call i1 @slime_task_scope_set_running_limit(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  br i1 %set, label %done, label %trap");
+                let _ = writeln!(out, "live:");
                 let _ = writeln!(out, "  call void @slime_task_scope_set_limit(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
             }
             let _ = writeln!(out, "  ret void");
         }
