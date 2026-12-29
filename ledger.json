@@ -121,26 +121,6 @@
   }
  },
  "active": {
-  "R01": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
-   "commit": "6e364b833517a6960065dd1d55e1fe9c5be329ba",
-   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
-   "returned": "Independent Node TAP case 062d8529 reproduces unnamed nested and reasonless skips, two ignored but unexpected_skips empty. Preserve all names.",
-   "since": "2026-12-29T11:54:37Z",
-   "submitted": "2026-12-29T12:13:34Z",
-   "until": "2026-12-30T00:16:00Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "docs/v0.1.0/BASELINE.md",
-    "docs/v0.1.0/baseline.json",
-    "tools/ci.sh",
-    "tools/ci_result.mjs",
-    "tools/tests/ci_result.test.mjs",
-    "tools/tests/ci_wiring.test.mjs"
-   ]
-  },
   "R06": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
@@ -263,6 +243,25 @@
   }
  },
  "review": {
+  "R01": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+   "commit": "5754a91ad210f78e812d8cdd679bb778172702ff",
+   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
+   "returned": "Independent Node TAP case 062d8529 reproduces unnamed nested and reasonless skips, two ignored but unexpected_skips empty. Preserve all names.",
+   "since": "2026-12-29T11:54:37Z",
+   "submitted": "2026-12-29T12:18:14Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "docs/v0.1.0/BASELINE.md",
+    "docs/v0.1.0/baseline.json",
+    "tools/ci.sh",
+    "tools/ci_result.mjs",
+    "tools/tests/ci_result.test.mjs",
+    "tools/tests/ci_wiring.test.mjs"
+   ]
+  },
   "R04": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
