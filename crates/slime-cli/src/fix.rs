@@ -757,7 +757,8 @@ mod tests {
             "fn add(a: i32, b: i32) -> i32 { a + b }\n",
             "@copy struct Pt { x: f32, y: f32 }\nfn dot(a: Pt, b: Pt) -> f32 { a.x * b.x + a.y * b.y }\n",
             "enum Mode { Idle, Run(i32) }\nfn val(m: Mode) -> i32 { match m { Mode.Idle => 0, Mode.Run(n) => n } }\n",
-            "fn greet() -> str { \"hello {world}\" }\n",
+            "fn greet() -> str { \"hello {{world}}\" }\n",
+            "fn greet_num(world: i32) -> String { \"hello {world}\" }\n",
             "@world struct W { t: i32 }\n@step fn step(mut w: W) { w.t += 1 }\n",
         ];
         for (i, src) in compiling_fixtures.iter().enumerate() {

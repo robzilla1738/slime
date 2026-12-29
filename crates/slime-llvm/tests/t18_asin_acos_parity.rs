@@ -252,7 +252,7 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     let node = Command::new("node").args(["-e", &js]).output().expect("node");
     assert!(node.status.success(), "node wasm failed (code {:?}): {}", node.status.code(), String::from_utf8_lossy(&node.stderr));
 
-    // 4. @fast_math emits `call fast ... @llvm.{asin,acos}.{f32,f64}` on native (not wasm32).
+    // 4. @fast_math calls the linked CR helper with fast flags; LLVM has no asin/acos intrinsics.
     let mut fm = Module::new("t18_fast_math");
     let f_asinf = add_unary_intr(&mut fm, "f_asinf", Type::F32, MirIntrinsic::FAsinF32, true);
     let f_acosf = add_unary_intr(&mut fm, "f_acosf", Type::F32, MirIntrinsic::FAcosF32, true);
@@ -265,15 +265,15 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     fm.entry_points = vec![pf1, pf2, pf3, pf4];
     let fm_nat = emit_module(&fm, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, ..CodegenOptions::default() }).expect("emit fast native");
     for pat in [
-        "call fast float @llvm.asin.f32(float %p0)",
-        "call fast float @llvm.acos.f32(float %p0)",
-        "call fast double @llvm.asin.f64(double %p0)",
-        "call fast double @llvm.acos.f64(double %p0)",
+        "call fast float @__slime_cr_asinf(float %p0)",
+        "call fast float @__slime_cr_acosf(float %p0)",
+        "call fast double @__slime_cr_asin(double %p0)",
+        "call fast double @__slime_cr_acos(double %p0)",
     ] {
         assert!(fm_nat.llvm_ir.contains(pat), "missing `{pat}` in fast-math IR");
     }
-    assert!(!fm_nat.llvm_ir.contains("__slime_cr_asin"));
-    assert!(!fm_nat.llvm_ir.contains("__slime_cr_acos"));
+    assert!(!fm_nat.llvm_ir.contains("@llvm.asin."));
+    assert!(!fm_nat.llvm_ir.contains("@llvm.acos."));
     let fm_bin = dir.0.join("fast_bin");
     compile_native(
         &fm_nat.llvm_ir,
@@ -284,9 +284,24 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     .expect("compile fast native");
     assert!(Command::new(&fm_bin).output().expect("run fast native").status.success());
 
-    let fm_wasm = emit_module(&fm, &CodegenOptions { target: Target::Wasm32, opt_level: OptLevel::O2, ..CodegenOptions::default() }).expect("emit fast wasm");
+    let fm_wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O2,
+        wasm_exports: vec!["p_asinf".into(), "p_acosf".into(), "p_asin".into(), "p_acos".into()],
+        ..CodegenOptions::default()
+    };
+    let fm_wasm = emit_module(&fm, &fm_wasm_opts).expect("emit fast wasm");
     assert!(!fm_wasm.llvm_ir.contains("@llvm.asin."));
-    assert!(fm_wasm.llvm_ir.contains("@__slime_cr_asinf("));
+    assert!(!fm_wasm.llvm_ir.contains("@llvm.acos."));
+    assert!(fm_wasm.llvm_ir.contains("call fast float @__slime_cr_asinf("));
+    let fm_wasm_path = dir.0.join("fast_trig.wasm");
+    compile_wasm(&fm_wasm.llvm_ir, &fm_wasm_path, &fm_wasm_opts).expect("compile fast wasm");
+    let fm_js = format!(
+        r#"const fs=require("fs");WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{const e=instance.exports;if(e.p_asinf(0)!==0||e.p_acosf(1)!==0||e.p_asin(0)!==0||e.p_acos(1)!==0)process.exit(1);}});"#,
+        fm_wasm_path.display().to_string()
+    );
+    let fm_node = Command::new("node").args(["-e", &fm_js]).output().expect("node fast wasm");
+    assert!(fm_node.status.success(), "fast wasm failed: {}", String::from_utf8_lossy(&fm_node.stderr));
 
     // 5. Zero-byte invariant: non-math module emits zero asin/acos symbols.
     let mut tiny = Module::new("tiny_no_math");
@@ -300,4 +315,265 @@ WebAssembly.instantiate(fs.readFileSync({w_path:?}), {{}}).then(({{ instance }})
     for forbidden in ["__slime_cr_asin", "__slime_cr_acos", "@llvm.asin.", "@llvm.acos."] {
         assert!(!t_ir.contains(forbidden), "unexpected `{forbidden}` in non-math IR");
     }
+}
+
+#[test]
+fn fast_trig_helper_contract_links_and_matches_exact_bits() {
+    let mut fm = Module::new("r14_fast_trig");
+    let f_asinf = add_unary_intr(&mut fm, "f_asinf", Type::F32, MirIntrinsic::FAsinF32, true);
+    let f_acosf = add_unary_intr(&mut fm, "f_acosf", Type::F32, MirIntrinsic::FAcosF32, true);
+    let f_asin = add_unary_intr(&mut fm, "f_asin", Type::F64, MirIntrinsic::FAsinF64, true);
+    let f_acos = add_unary_intr(&mut fm, "f_acos", Type::F64, MirIntrinsic::FAcosF64, true);
+    let pf1 = add_pub_wrapper(&mut fm, "p_asinf", Type::F32, f_asinf, false);
+    let pf2 = add_pub_wrapper(&mut fm, "p_acosf", Type::F32, f_acosf, false);
+    let pf3 = add_pub_wrapper(&mut fm, "p_asin", Type::F64, f_asin, false);
+    let pf4 = add_pub_wrapper(&mut fm, "p_acos", Type::F64, f_acos, false);
+    fm.entry_points = vec![pf1, pf2, pf3, pf4];
+    verify_module(&fm).expect("verify fast module");
+
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O2,
+        trap_mode: TrapMode::TrapCode,
+        ..CodegenOptions::default()
+    };
+    let fast_em = emit_module(&fm, &opts).expect("emit fast helper module");
+    for pat in [
+        "call fast float @__slime_cr_asinf(float %p0)",
+        "call fast float @__slime_cr_acosf(float %p0)",
+        "call fast double @__slime_cr_asin(double %p0)",
+        "call fast double @__slime_cr_acos(double %p0)",
+        "declare float @__slime_cr_asinf(float)",
+        "declare float @__slime_cr_acosf(float)",
+        "declare double @__slime_cr_asin(double)",
+        "declare double @__slime_cr_acos(double)",
+    ] {
+        assert!(fast_em.llvm_ir.contains(pat), "fast IR missing `{pat}`");
+    }
+    assert!(!fast_em.llvm_ir.contains("@llvm.asin."));
+    assert!(!fast_em.llvm_ir.contains("@llvm.acos."));
+
+    let f32_inputs: &[f32] = &[
+        0.0, -0.0, 0.25, -0.25, 0.5, -0.5, 0.70710677, -0.70710677, 0.99999994,
+        -0.99999994, 1.0, -1.0, 1e-38, -1e-38, 1.5, -1.5, f32::INFINITY,
+        f32::NEG_INFINITY, f32::NAN,
+    ];
+    let f64_inputs: &[f64] = &[
+        0.0, -0.0, 0.25, -0.25, 0.5, -0.5, std::f64::consts::FRAC_1_SQRT_2,
+        -std::f64::consts::FRAC_1_SQRT_2, 0.9999999999999999, -0.9999999999999999,
+        1.0, -1.0, 1e-300, -1e-300, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let mut vm = Vm::new(&fm);
+    let mut want_asinf = Vec::new();
+    let mut want_acosf = Vec::new();
+    for &x in f32_inputs {
+        let Value::F32(v) = vm.call_by_name("p_asinf", vec![Value::F32(x)]).expect("vm asinf") else {
+            panic!("expected f32");
+        };
+        want_asinf.push(v.to_bits());
+        let Value::F32(v) = vm.call_by_name("p_acosf", vec![Value::F32(x)]).expect("vm acosf") else {
+            panic!("expected f32");
+        };
+        want_acosf.push(v.to_bits());
+    }
+    let mut want_asin = Vec::new();
+    let mut want_acos = Vec::new();
+    for &x in f64_inputs {
+        let Value::F64(v) = vm.call_by_name("p_asin", vec![Value::F64(x)]).expect("vm asin") else {
+            panic!("expected f64");
+        };
+        want_asin.push(v.to_bits());
+        let Value::F64(v) = vm.call_by_name("p_acos", vec![Value::F64(x)]).expect("vm acos") else {
+            panic!("expected f64");
+        };
+        want_acos.push(v.to_bits());
+    }
+
+    let x32: Vec<String> = f32_inputs.iter().map(|v| format!("0x{:08x}u", v.to_bits())).collect();
+    let x64: Vec<String> = f64_inputs.iter().map(|v| format!("0x{:016x}ULL", v.to_bits())).collect();
+    let was32: Vec<String> = want_asinf.iter().map(|v| format!("0x{v:08x}u")).collect();
+    let wac32: Vec<String> = want_acosf.iter().map(|v| format!("0x{v:08x}u")).collect();
+    let was64: Vec<String> = want_asin.iter().map(|v| format!("0x{v:016x}ULL")).collect();
+    let wac64: Vec<String> = want_acos.iter().map(|v| format!("0x{v:016x}ULL")).collect();
+    let harness = format!(
+        r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern float p_asinf(float);
+extern float p_acosf(float);
+extern double p_asin(double);
+extern double p_acos(double);
+static int eq_f32(float a, uint32_t want) {{
+    uint32_t got; float wf; memcpy(&got, &a, 4); memcpy(&wf, &want, 4);
+    if (isnan(a) && isnan(wf)) return 1;
+    return got == want;
+}}
+static int eq_f64(double a, uint64_t want) {{
+    uint64_t got; double wd; memcpy(&got, &a, 8); memcpy(&wd, &want, 8);
+    if (isnan(a) && isnan(wd)) return 1;
+    return got == want;
+}}
+int main(void) {{
+    uint32_t x32[] = {{ {x32} }};
+    uint32_t was[] = {{ {was32} }};
+    uint32_t wac[] = {{ {wac32} }};
+    for (int i = 0; i < {n32}; i++) {{
+        float x; memcpy(&x, &x32[i], 4);
+        if (!eq_f32(p_asinf(x), was[i])) {{ fprintf(stderr, "asinf[%d]\n", i); return 1; }}
+        if (!eq_f32(p_acosf(x), wac[i])) {{ fprintf(stderr, "acosf[%d]\n", i); return 2; }}
+    }}
+    uint64_t x64[] = {{ {x64} }};
+    uint64_t was64[] = {{ {was64} }};
+    uint64_t wac64[] = {{ {wac64} }};
+    for (int i = 0; i < {n64}; i++) {{
+        double x; memcpy(&x, &x64[i], 8);
+        if (!eq_f64(p_asin(x), was64[i])) {{ fprintf(stderr, "asin[%d]\n", i); return 3; }}
+        if (!eq_f64(p_acos(x), wac64[i])) {{ fprintf(stderr, "acos[%d]\n", i); return 4; }}
+    }}
+    return 0;
+}}
+"#,
+        x32 = x32.join(","),
+        was32 = was32.join(","),
+        wac32 = wac32.join(","),
+        n32 = f32_inputs.len(),
+        x64 = x64.join(","),
+        was64 = was64.join(","),
+        wac64 = wac64.join(","),
+        n64 = f64_inputs.len(),
+    );
+
+    let dir = temp_dir("helper_contract");
+    let fast_bin = dir.0.join("fast_bin");
+    compile_native(&fast_em.llvm_ir, &fast_bin, &opts, Some(&harness))
+        .expect("compile fast helper binary");
+    let run = Command::new(&fast_bin).output().expect("run fast helper binary");
+    assert!(
+        run.status.success(),
+        "fast helper binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let mut exact = fm.clone();
+    for f in &mut exact.functions {
+        f.is_fast_math = false;
+    }
+    let exact_em = emit_module(&exact, &opts).expect("emit exact twin");
+    for pat in [
+        "call float @__slime_cr_asinf(float %p0)",
+        "call float @__slime_cr_acosf(float %p0)",
+        "call double @__slime_cr_asin(double %p0)",
+        "call double @__slime_cr_acos(double %p0)",
+    ] {
+        assert!(exact_em.llvm_ir.contains(pat), "exact twin missing `{pat}`");
+    }
+    assert!(!exact_em.llvm_ir.contains("call fast float @__slime_cr_"));
+    let exact_bin = dir.0.join("exact_bin");
+    compile_native(&exact_em.llvm_ir, &exact_bin, &opts, Some(&harness))
+        .expect("compile exact twin binary");
+    let run = Command::new(&exact_bin).output().expect("run exact twin binary");
+    assert!(
+        run.status.success(),
+        "exact twin binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let nm = Command::new("nm").arg(&fast_bin).output().expect("nm fast binary");
+    assert!(nm.status.success(), "nm fast binary failed");
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    for required in ["__slime_cr_asinf", "__slime_cr_acosf", "__slime_cr_asin", "__slime_cr_acos"] {
+        assert!(syms.contains(required), "fast binary missing helper `{required}`");
+    }
+    for line in syms.lines().filter(|line| line.contains(" U ")) {
+        assert!(
+            !line.contains("asin") && !line.contains("acos"),
+            "fast trig must not leave host libm asin/acos unresolved: {line}"
+        );
+    }
+
+    let fast_size = fs::metadata(&fast_bin).expect("stat fast binary").len();
+    let exact_size = fs::metadata(&exact_bin).expect("stat exact binary").len();
+    assert!(
+        fast_size <= exact_size + exact_size / 100,
+        "fast trig binary grew from {exact_size} to {fast_size} bytes"
+    );
+
+    let cr_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/wasm_math/cr");
+    let fast_ll = dir.0.join("fast_lld.ll");
+    let harness_c = dir.0.join("harness.c");
+    fs::write(&fast_ll, &fast_em.llvm_ir).expect("write fast IR");
+    fs::write(&harness_c, &harness).expect("write harness");
+    let ir_obj = dir.0.join("fast_lld.o");
+    let ir_compile = Command::new("clang")
+        .args(["-O2", "-c", "-x", "ir"])
+        .arg(&fast_ll)
+        .arg("-o")
+        .arg(&ir_obj)
+        .output()
+        .expect("clang IR object");
+    assert!(
+        ir_compile.status.success(),
+        "clang IR object failed:\n{}",
+        String::from_utf8_lossy(&ir_compile.stderr)
+    );
+    let harness_obj = dir.0.join("harness.o");
+    let harness_compile = Command::new("clang")
+        .args(["-O2", "-ffp-contract=off", "-c"])
+        .arg(&harness_c)
+        .arg("-o")
+        .arg(&harness_obj)
+        .output()
+        .expect("clang harness object");
+    assert!(
+        harness_compile.status.success(),
+        "clang harness object failed:\n{}",
+        String::from_utf8_lossy(&harness_compile.stderr)
+    );
+    let mut lld_inputs = vec![harness_obj, ir_obj];
+    for src in ["slime_math_bf.c", "slime_math_f32.c", "slime_math_fma.c", "slime_math_f64.c"] {
+        let obj = dir.0.join(src.replace(".c", ".o"));
+        let out = Command::new("clang")
+            .args(["-c", "-O3", "-I"])
+            .arg(&cr_dir)
+            .args([
+                "-ffreestanding",
+                "-fno-stack-protector",
+                "-ffp-contract=off",
+                "-fno-builtin",
+                "-fvisibility=hidden",
+            ])
+            .arg(cr_dir.join(src))
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .expect("clang CR object");
+        assert!(
+            out.status.success(),
+            "CR object {src} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        lld_inputs.push(obj);
+    }
+    let lld_bin = dir.0.join("fast_lld");
+    let link = Command::new("clang")
+        .args(["-O2", "-fuse-ld=lld"])
+        .args(&lld_inputs)
+        .arg("-o")
+        .arg(&lld_bin)
+        .output()
+        .expect("lld link");
+    assert!(
+        link.status.success(),
+        "lld link failed:\n{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let run = Command::new(&lld_bin).output().expect("run lld binary");
+    assert!(
+        run.status.success(),
+        "lld-linked fast trig binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
