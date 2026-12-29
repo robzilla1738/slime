@@ -781,6 +781,7 @@ version = "0.0.10"
 name = "slime-check"
 version = "0.0.10"
 dependencies = [
+ "slime-app",
  "slime-diagnostics",
  "slime-gpu",
  "slime-hir",

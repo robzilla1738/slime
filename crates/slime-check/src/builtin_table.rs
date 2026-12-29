@@ -216,6 +216,18 @@ impl Checker<'_> {
             );
         }
         for (idx, arg) in args.iter().enumerate() {
+            // Input accepts qualified user keys as well as the app shell's
+            // built-in unit keys. Only an actual key in argument zero has
+            // the shell's u16 representation. All other shorthands still
+            // go through normal enum and payload checking.
+            if idx == 0 && entry.receiver == "Input"
+                && matches!(entry.method, "pressed" | "held" | "released")
+                && matches!(&arg.value.kind, HirExprKind::EnumShorthand { name, args: None }
+                    if slime_app::KeyCode::from_name(name).is_some())
+            {
+                self.expr_types.insert(arg.value.id, Ty::Int(IntTy::U16));
+                continue;
+            }
             let expected = entry
                 .params
                 .get(idx)
