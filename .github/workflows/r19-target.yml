@@ -3,8 +3,9 @@ on:
   push:
     branches: ['v0.1.0/r19-debug']
     paths:
+      - 'crates/slime-cli/tests/ticket20_net_security.rs'
       - 'crates/slime-cli/tests/ticket21_http.rs'
-      - 'runtime/slime-rt-tls/slime_tls.c'
+      - 'runtime/**'
       - '.github/workflows/r19-target.yml'
 permissions:
   contents: read
@@ -27,4 +28,4 @@ jobs:
       - name: Run
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: cargo test --locked --no-fail-fast -p slime-cli --test ticket21_http http_client_get_post_limits_grants_and_tls_verification -- --nocapture
+        run: cargo test --locked --no-fail-fast -- --nocapture -p slime-cli --test ticket20_net_security --test ticket21_http
