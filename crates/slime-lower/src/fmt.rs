@@ -1154,20 +1154,11 @@ impl MirLowerCtx<'_> {
         args: &[HirCallArg],
         span: MirSpan,
     ) -> Operand {
-        let mut buf_place = self.as_view(bc, &args[0].value, true, span);
-        if matches!(self.place_ty(&bc.func, &buf_place), Type::Ref { .. }) {
-            buf_place = buf_place.deref();
-        }
-        let buf_local = bc.new_temp(self.place_ty(&bc.func, &buf_place), span);
-        if let Some(&bits) = bc.func.narrow_views.get(&buf_place.local) {
-            bc.func.narrow_views.insert(buf_local, bits);
-        }
-        bc.emit(Statement::Assign {
-            place: Place::local(buf_local),
-            rvalue: Rvalue::Use(Operand::Copy(buf_place)),
-            span,
-        });
-        let cap = bc.value(Type::U32, Rvalue::Len(Place::local(buf_local)), span);
+        // Keep the write and returned view rooted in the caller's storage.
+        // Copying a fixed array here would create a private buffer.
+        let view = self.as_view(bc, &args[0].value, true, span);
+        let (buf, _) = self.storage_place(&bc.func, view);
+        let cap = bc.value(Type::U32, Rvalue::Len(buf.clone()), span);
         let pos = bc.new_temp(Type::U32, span);
         bc.emit(Statement::Assign {
             place: Place::local(pos),
@@ -1180,7 +1171,7 @@ impl MirLowerCtx<'_> {
         let done_bb = bc.func.add_block();
 
         let mut sink = ByteSink::Slice {
-            buf: Place::local(buf_local),
+            buf: buf.clone(),
             pos,
             cap,
             err_bb,
@@ -1203,7 +1194,7 @@ impl MirLowerCtx<'_> {
         bc.func.narrow_views.insert(sliced, 8);
         let end64 = emit_cast(bc, CastKind::U32ToU64, Operand::copy_local(pos), Type::U64, span);
         slices::Window {
-            source: Place::local(buf_local),
+            source: buf.clone(),
             destination: Place::local(sliced),
             start: Operand::Const(ConstValue::U64(0)),
             end: Some(end64),
@@ -1212,7 +1203,7 @@ impl MirLowerCtx<'_> {
             is_utf8: false,
             span,
         }
-        .emit(bc, Place::local(buf_local));
+        .emit(bc, buf);
         bc.emit(Statement::Assign {
             place: Place::local(out),
             rvalue: Rvalue::Aggregate {
