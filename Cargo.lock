@@ -781,6 +781,7 @@ version = "0.0.10"
 name = "slime-check"
 version = "0.0.10"
 dependencies = [
+ "slime-app",
  "slime-diagnostics",
  "slime-gpu",
  "slime-hir",
@@ -792,6 +793,7 @@ name = "slime-cli"
 version = "0.0.10"
 dependencies = [
  "blake3",
+ "flate2",
  "gimli",
  "nix",
  "notify",
@@ -897,6 +899,7 @@ version = "0.0.10"
 name = "slime-llvm"
 version = "0.0.10"
 dependencies = [
+ "shlex",
  "slime-diagnostics",
  "slime-mir",
  "slime-vm",

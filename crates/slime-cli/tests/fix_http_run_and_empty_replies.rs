@@ -3,7 +3,7 @@
 //!    `--backend jit`, `--backend native`, and compiled `slime build --target native` binaries.
 //! 2. Real-world HTTP/1.1 response shapes: EOF-delimited HTTP/1.1 `Connection: close` and HTTP/1.0,
 //!    chunked with RFC 9112 trailers, `identity, chunked`, split 1-byte reads, lowercase headers,
-//!    >64 KiB bodies (plain + TLS), OpenSSL 3 unexpected-EOF close without `close_notify`,
+//!    bodies larger than 64 KiB (plain + TLS), OpenSSL 3 unexpected-EOF close without `close_notify`,
 //!    truncated `Content-Length`/`chunked` still rejected as `Malformed`, `Accept-Encoding: identity`.
 //! 3. Safe 301/302/303/307/308 redirects: relative + query resolution, POST->GET (303) vs
 //!    POST->POST (307/308), cross-origin credential stripping, ungranted redirect target refused,
@@ -166,9 +166,9 @@ fn run_all_modes(pkg: &Path, built_bin: &Path, grant_net: Option<&str>) -> Vec<(
 fn http_client_framing_redirects_and_3backend_parity() {
     let dir = temp_dir("plain");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().unwrap().port();
+    let port = listener.local_addr().expect("read bound address").port();
     let other_listener = TcpListener::bind("127.0.0.1:0").expect("bind other");
-    let other_port = other_listener.local_addr().unwrap().port();
+    let other_port = other_listener.local_addr().expect("read bound address").port();
 
     let srv = thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -413,7 +413,7 @@ fn https_tls_eof_large_body_downgrade_and_3backend_parity() {
         cert_dir.join("good.cnf"),
         "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n",
     )
-    .unwrap();
+    .expect("write test fixture");
     openssl_cmd(
         &["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=Bug3CA", "-keyout", "ca.key", "-out", "ca.pem"],
         &cert_dir,
@@ -530,7 +530,7 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock, Console }} {{
         .spawn()
         .expect("spawn tls_srv");
     let mut port_line = String::new();
-    BufReader::new(srv_child.stdout.take().unwrap())
+    BufReader::new(srv_child.stdout.take().expect("capture child stdout"))
         .read_line(&mut port_line)
         .expect("read port");
     let port: u16 = port_line.trim().parse().expect("parse tls port");

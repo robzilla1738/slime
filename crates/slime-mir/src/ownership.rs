@@ -1238,22 +1238,28 @@ pub fn check_and_insert_drops_reusing(
             *slot = true;
         }
     }
-    for fi in 0..func_count {
-        if already_verified[fi] {
-            continue;
-        }
+    let fresh: Vec<_> = (0..func_count).filter(|&i| !already_verified[i]).collect();
+    let blocks: usize = fresh.iter().map(|&i| module.functions[i].blocks.len()).sum();
+    let workers = if fresh.len() >= 8 && blocks >= 512 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
+
+    // A body can read another function's signature and return-loan masks,
+    // never its local state. Stage calls before sharing the immutable module,
+    // then commit drops and diagnostics in declaration order.
+    for &fi in &fresh {
         stage_call_results(module, fi);
-        // Check against immutable snapshot of module for type/copy/drop queries.
-        let (func_diags, plan) = {
-            let func = &module.functions[fi];
-            analyze_function(module, func)
-        };
-        if !func_diags.is_empty() {
-            diags.extend(func_diags);
-            continue;
+    }
+    if workers == 1 {
+        for fi in fresh {
+            let analysis = analyze_function(module, &module.functions[fi]);
+            apply_analysis(analysis, &mut module.functions[fi], &mut report, &mut diags);
         }
-        if let Some(plan) = plan {
-            apply_drop_plan(&mut module.functions[fi], plan, &mut report);
+    } else {
+        for (fi, analysis) in analyze_bodies(module, fresh, workers) {
+            apply_analysis(analysis, &mut module.functions[fi], &mut report, &mut diags);
         }
     }
 
@@ -1385,7 +1391,47 @@ fn entry_states<'a>(
     in_states
 }
 
-fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Option<DropPlan>) {
+type Analysis = (Vec<MirDiagnostic>, Option<DropPlan>);
+
+fn apply_analysis(analysis: Analysis, func: &mut Function, report: &mut OwnershipReport, diags: &mut Vec<MirDiagnostic>) {
+    let (errors, plan) = analysis;
+    diags.extend(errors);
+    if let Some(plan) = plan {
+        apply_drop_plan(func, plan, report);
+    }
+}
+
+fn analyze_bodies(module: &Module, mut fresh: Vec<usize>, workers: usize) -> Vec<(usize, Analysis)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Start longer control-flow graphs first. The caller drains the same queue
+    // even if the host cannot supply all of the requested threads.
+    fresh.sort_unstable_by_key(|&i| std::cmp::Reverse(module.functions[i].blocks.len()));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut results = Vec::new();
+        while let Some(&i) = fresh.get(next.fetch_add(1, Ordering::Relaxed)) {
+            results.push((i, analyze_function(module, &module.functions[i])));
+        }
+        results
+    };
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = (1..workers)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut results = work();
+        for job in jobs {
+            match job.join() {
+                Ok(batch) => results.extend(batch),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        results.sort_unstable_by_key(|&(i, _)| i);
+        results
+    })
+}
+
+fn analyze_function(module: &Module, func: &Function) -> Analysis {
     let mut diags = Vec::new();
     if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
         return (diags, None);

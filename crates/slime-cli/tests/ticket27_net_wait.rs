@@ -133,7 +133,7 @@ pub fn main() -> i32 uses { Net, Clock } {
     // 3-backend parity: vm, jit, native.
     for backend in ["vm", "jit"] {
         let out = Command::new(slime_bin())
-            .args(["run", file.to_str().unwrap(), "--backend", backend, "--grant-net", "loopback"])
+            .args(["run", file.to_str().expect("UTF-8 fixture path"), "--backend", backend, "--grant-net", "loopback"])
             .output()
             .expect("run slime");
         assert!(
@@ -151,7 +151,7 @@ pub fn main() -> i32 uses { Net, Clock } {
 
     let out_dir = dir.join("native_out");
     let build = Command::new(slime_bin())
-        .args(["build", file.to_str().unwrap(), "--target", "native", "--release", "-o", out_dir.to_str().unwrap()])
+        .args(["build", file.to_str().expect("UTF-8 fixture path"), "--target", "native", "--release", "-o", out_dir.to_str().expect("UTF-8 fixture path")])
         .output()
         .expect("build native");
     assert!(
@@ -211,9 +211,9 @@ pub fn bad(l: TcpListener, cs: Vec<TcpStream>, ch: Chan<i32>) -> i32 uses { Cloc
 }
 "#,
     )
-    .unwrap();
+    .expect("write test fixture");
     let out = Command::new(slime_bin())
-        .args(["check", no_cap.to_str().unwrap()])
+        .args(["check", no_cap.to_str().expect("UTF-8 fixture path")])
         .output()
         .expect("check no_cap");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -238,9 +238,9 @@ pub fn main() -> i32 uses { Net, Clock } {
 }
 "#,
     )
-    .unwrap();
+    .expect("write test fixture");
     let out2 = Command::new(slime_bin())
-        .args(["check", leaked_ev.to_str().unwrap()])
+        .args(["check", leaked_ev.to_str().expect("UTF-8 fixture path")])
         .output()
         .expect("check leaked_ev");
     let stderr2 = String::from_utf8_lossy(&out2.stderr);

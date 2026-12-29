@@ -25,7 +25,7 @@ fn assert_all3_stdout(src: &str, expected: &str, tag: &str) {
     fs::write(&file, src).expect("write source");
     for backend in ["vm", "jit", "native"] {
         let out = Command::new(slime_bin())
-            .args(["run", file.to_str().unwrap(), "--backend", backend, "--no-record"])
+            .args(["run", file.to_str().expect("UTF-8 fixture path"), "--backend", backend, "--no-record"])
             .output()
             .expect("run slime");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -160,8 +160,8 @@ fn main() {
     let dir = temp_dir("fmt_specs_err");
     let check_err = |name: &str, src: &str, code: &str| {
         let p = dir.join(name);
-        fs::write(&p, src).unwrap();
-        let o = Command::new(slime_bin()).args(["check", p.to_str().unwrap()]).output().unwrap();
+        fs::write(&p, src).expect("write test fixture");
+        let o = Command::new(slime_bin()).args(["check", p.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success(), "{name} should fail check:\n{err}");
         assert!(err.contains(code), "{name} expected {code}:\n{err}");
@@ -300,8 +300,8 @@ fn main() { println(leak()) }
     ];
     for (fname, src, code) in cases {
         let p = dir.join(fname);
-        fs::write(&p, src).unwrap();
-        let out = Command::new(slime_bin()).args(["check", p.to_str().unwrap()]).output().unwrap();
+        fs::write(&p, src).expect("write test fixture");
+        let out = Command::new(slime_bin()).args(["check", p.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{fname} should be rejected");
         assert!(stderr.contains(code), "{fname} expected {code}:\n{stderr}");
@@ -335,16 +335,16 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
         &f1,
         "fn dec_sum(mut n: i32) -> i32 {\n    let mut s = 0\n    while n > 0 {\n        s += n\n        n -= 1\n    }\n    s\n}\nfn main() {\n    let nums = [3, 4]\n    for n in nums {\n        println(dec_sum(n))\n    }\n}\n",
     )
-    .unwrap();
-    let chk1 = Command::new(slime_bin()).args(["check", f1.to_str().unwrap()]).output().unwrap();
+    .expect("write test fixture");
+    let chk1 = Command::new(slime_bin()).args(["check", f1.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
     let chk1_err = String::from_utf8_lossy(&chk1.stderr);
     assert!(!chk1.status.success(), "{chk1_err}");
     assert!(chk1_err.contains("E0405"), "{chk1_err}");
     assert!(chk1_err.contains("let mut n_mut = n"), "expected E0405 help hint:\n{chk1_err}");
 
-    let fix1 = Command::new(slime_bin()).args(["fix", f1.to_str().unwrap()]).output().unwrap();
+    let fix1 = Command::new(slime_bin()).args(["fix", f1.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
     let fix1_out = String::from_utf8_lossy(&fix1.stdout);
-    let fix1_src = fs::read_to_string(&f1).unwrap();
+    let fix1_src = fs::read_to_string(&f1).expect("read fixture source");
     assert_eq!(fix1.status.code(), Some(1), "{fix1_out}");
     assert!(fix1_out.starts_with("partial:"), "expected partial:, got:\n{fix1_out}");
     assert!(!fix1_src.contains("for mut n"), "must not silently mutate collection:\n{fix1_src}");
@@ -355,16 +355,16 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
         &f1b,
         "fn dec_sum(mut n: i32) -> i32 {\n    let mut s = 0\n    while n > 0 {\n        s += n\n        n -= 1\n    }\n    s\n}\nfn main() {\n    let n = 4\n    println(dec_sum(n))\n}\n",
     )
-    .unwrap();
-    let fix1b = Command::new(slime_bin()).args(["fix", f1b.to_str().unwrap()]).output().unwrap();
+    .expect("write test fixture");
+    let fix1b = Command::new(slime_bin()).args(["fix", f1b.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
     let fix1b_out = String::from_utf8_lossy(&fix1b.stdout);
     assert!(fix1b.status.success(), "fix failed:\n{fix1b_out}\n{}", String::from_utf8_lossy(&fix1b.stderr));
     assert!(fix1b_out.starts_with("fixed:"), "{fix1b_out}");
     for backend in ["vm", "jit", "native"] {
         let r = Command::new(slime_bin())
-            .args(["run", f1b.to_str().unwrap(), "--backend", backend, "--no-record"])
+            .args(["run", f1b.to_str().expect("UTF-8 fixture path"), "--backend", backend, "--no-record"])
             .output()
-            .unwrap();
+            .expect("run Slime command");
         assert!(r.status.success(), "[{backend}] {}", String::from_utf8_lossy(&r.stderr));
         assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "10");
     }
@@ -375,8 +375,8 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
         &f2,
         "fn bump(mut x: i32) -> i32 { x + 1 }\nfn run(v: view i32) -> i32 { bump(v) }\nfn main() { println(run(1)) }\n",
     )
-    .unwrap();
-    let fix2 = Command::new(slime_bin()).args(["fix", f2.to_str().unwrap()]).output().unwrap();
+    .expect("write test fixture");
+    let fix2 = Command::new(slime_bin()).args(["fix", f2.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
     let fix2_out = String::from_utf8_lossy(&fix2.stdout);
     assert_eq!(fix2.status.code(), Some(1), "{fix2_out}");
     assert!(fix2_out.starts_with("partial:"), "expected partial:, got:\n{fix2_out}");
@@ -384,8 +384,8 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
     // 3. `Env.get`, `Vec.next`, `Vec.as_mut_ptr`, and `E_LINEAR_UNCONSUMED` diagnostics.
     let check_stderr = |name: &str, src: &str| {
         let p = dir.join(name);
-        fs::write(&p, src).unwrap();
-        let o = Command::new(slime_bin()).args(["check", p.to_str().unwrap()]).output().unwrap();
+        fs::write(&p, src).expect("write test fixture");
+        let o = Command::new(slime_bin()).args(["check", p.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
         assert!(!o.status.success(), "{name} should fail check");
         String::from_utf8_lossy(&o.stderr).into_owned()
     };
@@ -405,8 +405,8 @@ fn slime_fix_handles_for_mut_partial_verb_and_safe_diagnostics() {
         &f_lin,
         "fn main() uses { Fs } {\n    if let Ok(b) = Fs.read_bytes(\"x\") { println(b.len()) }\n}\n",
     )
-    .unwrap();
-    let fix_lin = Command::new(slime_bin()).args(["fix", f_lin.to_str().unwrap()]).output().unwrap();
+    .expect("write test fixture");
+    let fix_lin = Command::new(slime_bin()).args(["fix", f_lin.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
     let out_lin = String::from_utf8_lossy(&fix_lin.stdout);
     assert!(!out_lin.contains("consume handle"), "{out_lin}");
 
@@ -419,8 +419,8 @@ fn spawn_format_string_capture_and_views() {
 
     let check_e0323 = |name: &str, src: &str| {
         let p = dir.join(name);
-        fs::write(&p, src).unwrap();
-        let o = Command::new(slime_bin()).args(["check", p.to_str().unwrap()]).output().unwrap();
+        fs::write(&p, src).expect("write test fixture");
+        let o = Command::new(slime_bin()).args(["check", p.to_str().expect("UTF-8 fixture path")]).output().expect("run Slime command");
         let err = String::from_utf8_lossy(&o.stderr);
         assert_eq!(o.status.code(), Some(1), "{name} should exit 1 (not panic):\n{err}");
         assert!(err.contains("E0323"), "{name} expected E0323:\n{err}");

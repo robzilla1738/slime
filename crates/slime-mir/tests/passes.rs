@@ -896,6 +896,10 @@ fn ownership_check_scales_near_linearly_4x_size_within_5x_time() {
     let t_400 = measure(133); // ~400 blocks, ~400 locals in a wrapping loop
     let t_1600 = measure(533); // ~1600 blocks, ~1600 locals in a wrapping loop
     let ratio = t_1600.as_secs_f64() / t_400.as_secs_f64().max(1e-6);
+    eprintln!(
+        "ownership scaling small_ns={} large_ns={} ratio={ratio:.6}",
+        t_400.as_nanos(), t_1600.as_nanos()
+    );
     assert!(
         ratio <= 5.0,
         "expected 1600-block ownership check ({t_1600:?}) <= 5x 400-block ({t_400:?}), got {ratio:.2}x"

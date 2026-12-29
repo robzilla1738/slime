@@ -16,7 +16,9 @@ Fails with exit 1 if any tracked metric grows by more than `--max-growth-pct`
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zlib
 
 
 OVERRIDE_RE = re.compile(
@@ -78,6 +81,49 @@ def measure_check_ms(slime: Path, target: Path, runs: int = 3) -> float:
             )
         best = min(best, elapsed_ms)
     return round(best, 2)
+
+
+def cache_ledger(cache: Path) -> dict:
+    """Count each physical slot once, naming all dependencies sharing it."""
+    slots = []
+    by_group = {}
+    with tempfile.TemporaryDirectory(prefix="slime-cache-ledger-") as folder:
+        for path in sorted(p for p in cache.rglob("*") if p.is_file()):
+            stored = path.stat().st_size
+            row = {"slot": path.name, "bytes": stored}
+            group = "other"
+            if path.name.startswith("unit") and "llvm-units-v2" in path.parts:
+                raw = path.read_bytes()
+                data = zlib.decompress(raw[36:]) if raw.startswith(b"SLZ1") else raw[32:]
+                obj = Path(folder) / "unit.o"
+                obj.write_bytes(data)
+                symbols = subprocess.check_output(
+                    ["llvm-nm", "--format=posix", "--defined-only", obj], text=True
+                )
+                owners = set()
+                for line in symbols.splitlines():
+                    fields = line.split()
+                    if len(fields) < 2 or fields[1] not in {"t", "T"}:
+                        continue
+                    name = fields[0].lstrip("_")
+                    if name.startswith("std__"):
+                        owners.add("std." + name.split("__")[1])
+                    elif name.startswith("pkg_"):
+                        owners.add(name.split("__")[0])
+                    elif name.startswith("slime_"):
+                        owners.add("runtime")
+                    elif not name.startswith(("ltmp", "$")):
+                        owners.add("application")
+                group = " + ".join(sorted(owners)) or "data"
+                row["object_bytes"] = len(data)
+            row["dependencies"] = group
+            slots.append(row)
+            by_group[group] = by_group.get(group, 0) + stored
+    if not any(row.get("object_bytes", 0) for row in slots):
+        raise ValueError("Shop cache is missing native units")
+    if sum(by_group.values()) != dir_size_bytes(cache):
+        raise ValueError("cache changed during accounting")
+    return {"bytes_by_dependency_group": by_group, "slots": slots}
 
 
 def measure_release_build(
@@ -144,6 +190,8 @@ def collect_metrics(slime: Path, repo_root: Path) -> dict:
                 "cache_bytes": cache_bytes,
                 "binary_bytes": bin_bytes,
             }
+            if name == "shop":
+                results[name]["cache_ledger"] = cache_ledger(tmp_path / f"cache_{name}")
 
         return {
             "compiler_bytes": slime.stat().st_size,
@@ -151,25 +199,58 @@ def collect_metrics(slime: Path, repo_root: Path) -> dict:
         }
 
 
+METRICS = ("check_ms", "release_build_ms", "cache_bytes", "binary_bytes")
+TARGETS = ("hello", "dispatch", "shop", "order_service")
+
+
+def invalid_metrics(report: dict, side: str) -> list[str]:
+    errors = []
+
+    def validate(label: str, value: object) -> None:
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            errors.append(f"{side} {label}: missing or invalid metric")
+        elif label.endswith("_bytes") and type(value) is not int:
+            errors.append(f"{side} {label}: expected whole bytes")
+        elif value == 0 and label != "hello.cache_bytes":
+            errors.append(f"{side} {label}: empty measurement")
+
+    validate("compiler_bytes", report.get("compiler_bytes"))
+    for name in TARGETS:
+        target = report.get("targets", {}).get(name, {})
+        for key in METRICS:
+            validate(f"{name}.{key}", target.get(key))
+    return errors
+
+
 def compare_against_baseline(
     current: dict,
     baseline: dict,
     max_growth_pct: float,
     min_timing_delta_ms: float,
+    *,
+    binary_pct: float | None = None,
+    timing_pct: float | None = None,
 ) -> list[str]:
-    regressions = []
-    limit = 1.0 + max_growth_pct / 100.0
+    regressions = invalid_metrics(current, 'current') + invalid_metrics(baseline, 'baseline')
+    if regressions:
+        return regressions
 
     def check_metric(label: str, cur: float, base: float, is_timing: bool) -> None:
         if base <= 0:
             if cur > 0 and not is_timing:
                 regressions.append(f"{label}: {base} -> {cur} (grew from zero)")
             return
-        if cur > base * limit:
+        threshold = max_growth_pct
+        if is_timing and timing_pct is not None:
+            threshold = min(threshold, timing_pct)
+        elif label.endswith(("compiler_bytes", "binary_bytes")) and binary_pct is not None:
+            threshold = min(threshold, binary_pct)
+        limit = 1 + Decimal(str(threshold)) / 100
+        if Decimal(str(cur)) > Decimal(str(base)) * limit:
             if is_timing and (cur - base) < min_timing_delta_ms:
                 return
             pct = ((cur - base) / base) * 100.0
-            regressions.append(f"{label}: {base} -> {cur} (+{pct:.1f}% > {max_growth_pct:.1f}%)")
+            regressions.append(f"{label}: {base} -> {cur} (+{pct:.1f}% > {threshold:.1f}%)")
 
     check_metric("compiler_bytes", current["compiler_bytes"], baseline["compiler_bytes"], False)
     for name, base_metrics in baseline.get("targets", {}).items():
@@ -177,7 +258,7 @@ def compare_against_baseline(
         if cur_metrics is None:
             regressions.append(f"{name}: missing from current run")
             continue
-        for key in ("check_ms", "release_build_ms", "cache_bytes", "binary_bytes"):
+        for key in METRICS:
             if key in base_metrics and key in cur_metrics:
                 check_metric(
                     f"{name}.{key}",
@@ -186,6 +267,11 @@ def compare_against_baseline(
                     is_timing=key.endswith("_ms"),
                 )
     return regressions
+
+
+def compare_release(current: dict, baseline: dict) -> list[str]:
+    """Apply the release limits without the single-run CI timing noise floor."""
+    return compare_against_baseline(current, baseline, 15, 0, binary_pct=1, timing_pct=2)
 
 
 def main() -> int:
@@ -208,7 +294,20 @@ def main() -> int:
     if not slime.is_file():
         raise SystemExit(f"slime binary not found: {slime}")
 
+    if not math.isfinite(args.max_growth_pct) or not math.isfinite(args.min_timing_delta_ms):
+        parser.error("limits must be finite")
+    if not args.baseline and (os.environ.get("CI") or not args.out):
+        parser.error("a baseline is required except for local measurement with --out")
+    baseline = None
+    if args.baseline:
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        errors = invalid_metrics(baseline, "baseline")
+        if errors:
+            parser.error("\n".join(errors))
     current = collect_metrics(slime, repo_root)
+    errors = invalid_metrics(current, "current")
+    if errors:
+        parser.error("\n".join(errors))
     rendered = json.dumps(current, indent=2, sort_keys=True) + "\n"
     if args.out:
         out_path = Path(args.out)
@@ -223,8 +322,7 @@ def main() -> int:
             failures.append(
                 f"hello.binary_bytes: {hello_bytes} > strict cap {args.max_hello_bytes}"
             )
-    if args.baseline:
-        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    if baseline is not None:
         failures.extend(
             compare_against_baseline(
                 current, baseline, args.max_growth_pct, args.min_timing_delta_ms
@@ -232,7 +330,7 @@ def main() -> int:
         )
 
     if not failures:
-        print("ci_perf_guard: OK")
+        print("ci_perf_guard: OK" if baseline else "ci_perf_guard: measurement only")
         return 0
 
     override = find_override_note(repo_root)
