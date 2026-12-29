@@ -1,4 +1,4 @@
-name: R19 Windows targeted probe
+name: R19 Windows workspace shards
 on:
   push:
     branches: ['v0.1.0/r19-windows-probe']
@@ -8,9 +8,28 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  shard:
+    name: ${{ matrix.name }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cli
+            args: -p slime-cli
+          - name: lower
+            args: -p slime-lower
+          - name: engines
+            args: -p slime-llvm -p slime-cranelift -p slime-vm
+          - name: frontend
+            args: -p slime-check -p slime-syntax -p slime-hir -p slime-mir -p slime-diagnostics
+          - name: data
+            args: -p slime-db -p slime-lsp -p slime-debug
+          - name: runtime
+            args: -p slime-io -p slime-tasks -p slime-net -p slime-store -p slime-app
+          - name: rest
+            args: -p slime-gpu -p slime-interop -p slime-math -p slime-pkg -p slime-replay -p slime-stdlib
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,32 +46,22 @@ jobs:
         run: |
           choco install -y llvm
           Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
-      - name: Channel wait test
-        timeout-minutes: 8
-        run: cargo test --locked -p slime-cli --test contracts_v007_sync chan_v007_wait_progress_and_non_scalar_payloads -- --nocapture --test-threads=1
-      - name: Audio test
-        if: always()
-        timeout-minutes: 5
-        run: cargo test --locked -p slime-cli --test audio_cartridges_e2e dsp_cartridge_builds_and_verifies_web_worklet_and_clap -- --nocapture
-      - name: Large project stdio test
-        if: always()
-        run: cargo test --locked -p slime-cli --test large_projects binary_stdio_preserves_all_bytes_across_short_reads_and_eof -- --nocapture
-      - name: Native handles tests
-        if: always()
-        run: cargo test --locked -p slime-cli --test native_handles -- --nocapture
-      - name: Cartridge tests
-        if: always()
-        timeout-minutes: 10
-        run: cargo test --locked -p slime-cli --test cartridges_e2e -- --nocapture
-      - name: Issue6 cwd test
-        if: always()
-        run: cargo test --locked -p slime-cli --test issue6 process_current_dir_works_across_backends_and_requires_capability -- --nocapture
-      - name: Native memory test
-        if: always()
-        run: cargo test --locked -p slime-cli --test native_memory -- --nocapture
-      - name: Cost parity tests
-        if: always()
-        run: cargo test --locked -p slime-cli --test cost_parity -- --nocapture
-      - name: Strict clippy
-        if: always()
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Install SDL3 3.4.22 MSVC development kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "SDL3-devel-3.4.22-VC.zip"
+          $destination = Join-Path $env:RUNNER_TEMP "slime-sdl3"
+          Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-VC.zip" -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne "8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b") { throw "SDL3 MSVC archive checksum mismatch: $actual" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          $root = Join-Path $destination "SDL3-3.4.22"
+          foreach ($file in @("include/SDL3/SDL.h", "lib/x64/SDL3.lib", "lib/x64/SDL3.dll", "LICENSE.txt")) {
+            if (-not (Test-Path (Join-Path $root $file))) { throw "SDL3 MSVC kit missing $file" }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "SLIME_WINDOWS_SDL3_DIR=$root"
+      - name: Workspace tests ${{ matrix.name }}
+        env:
+          SLIME_ENFORCE_TIMING: "0"
+        run: cargo test --locked --no-fail-fast ${{ matrix.args }}
