@@ -1,3 +1,4 @@
 pub fn main() {
-    assert "".is_empty()
+    let text = String.from("")
+    assert text.is_empty()
 }

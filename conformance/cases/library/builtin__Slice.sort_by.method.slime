@@ -1,5 +1,6 @@
 pub fn main() {
-    let mut a = [3, 1, 2]
+    let mut values = [3, 1, 2]
+    let mut a = values.as_mut_slice()
     a.sort_by(|x, y| x < y)
     assert a[0] == 1
 }

@@ -1,3 +1,4 @@
 pub fn main() {
-    assert "  hi  ".trim() == "hi"
+    let text = String.from("  hi  ")
+    assert text.trim() == "hi"
 }

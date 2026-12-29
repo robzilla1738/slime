@@ -1,5 +1,3 @@
 pub fn main() {
-    assert 42usize.to_string().as_str() == "42"
-    assert (-7i32).to_string().as_str() == "-7"
-    assert true.to_string().as_str() == "true"
+    assert (-7i64).to_string().as_str() == "-7"
 }

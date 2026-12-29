@@ -1,4 +1,4 @@
 pub fn main() {
-    let sp = StrSpan.new(0u32, 2u32)
-    assert "abc".slice(sp) == "ab"
+    let sp = ByteSpan.new(1u32, 2u32)
+    assert sp.start == 1u32 && sp.len == 2u32
 }

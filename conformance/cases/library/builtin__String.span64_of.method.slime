@@ -1,5 +1,5 @@
 pub fn main() {
-    let s = "hello"
+    let s = String.from("hello")
     let sp = s.span64_of(s.trim())
     assert s.slice(sp) == "hello"
 }

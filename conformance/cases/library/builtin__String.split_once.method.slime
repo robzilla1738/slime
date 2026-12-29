@@ -1,4 +1,5 @@
 pub fn main() {
-    let p = "k=v".split_once("=").unwrap()
+    let text = String.from("k=v")
+    let p = text.split_once("=").unwrap()
     assert p.0 == "k" && p.1 == "v"
 }

@@ -1,3 +1,4 @@
 pub fn main() {
-    assert "aBc".to_uppercase().as_str() == "ABC"
+    let text = String.from("aBc")
+    assert text.to_uppercase().as_str() == "ABC"
 }

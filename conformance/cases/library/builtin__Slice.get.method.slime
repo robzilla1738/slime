@@ -1,4 +1,5 @@
 pub fn main() {
-    let a = [4, 5]
+    let values = [4, 5]
+    let a = values.as_slice()
     assert a.get(1usize).unwrap() == 5
 }

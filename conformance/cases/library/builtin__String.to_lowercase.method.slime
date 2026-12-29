@@ -1,3 +1,4 @@
 pub fn main() {
-    assert "AbC".to_lowercase().as_str() == "abc"
+    let text = String.from("AbC")
+    assert text.to_lowercase().as_str() == "abc"
 }

@@ -1,3 +1,4 @@
 pub fn main() {
-    assert "file.slime".strip_suffix(".slime") == Some("file")
+    let text = String.from("file.slime")
+    assert text.strip_suffix(".slime") == Some("file")
 }

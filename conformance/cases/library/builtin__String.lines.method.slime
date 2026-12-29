@@ -1,3 +1,4 @@
 pub fn main() {
-    assert "a\nb".lines().len() == 2usize
+    let text = String.from("a\nb")
+    assert text.lines().len() == 2usize
 }

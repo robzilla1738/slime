@@ -1,5 +1,6 @@
 pub fn main() {
-    let mut a = [1, 2]
+    let mut values = [1, 2]
+    let mut a = values.as_mut_slice()
     a.swap(0usize, 1usize)
     assert a[0] == 2
 }

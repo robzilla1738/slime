@@ -1,4 +1,5 @@
 pub fn main() {
-    let mut a = [1, 2]
+    let mut values = [1, 2]
+    let mut a = values.as_mut_slice()
     match a.split_at_mut(1usize) { Some((mut left, mut right)) => { assert left.len() == 1usize && right.len() == 1usize }, None => { assert false } }
 }

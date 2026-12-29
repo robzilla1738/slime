@@ -1,4 +1,5 @@
 pub fn main() {
-    let a = [1, 2]
+    let values = [1, 2]
+    let a = values.as_slice()
     assert a.as_slice().len() == 2usize
 }
