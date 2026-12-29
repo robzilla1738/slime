@@ -66,12 +66,6 @@
    "since": "2026-12-29T05:46:36Z",
    "until": "2026-12-29T17:46:36Z"
   },
-  "E09": {
-   "agent": "ivy",
-   "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
-   "since": "2026-12-29T05:24:23Z",
-   "until": "2026-12-29T17:24:23Z"
-  },
   "H02": {
    "agent": "reed",
    "branch": "v0.1.0/work/H02-agree-twelve-shared-interfaces-first",
@@ -307,6 +301,14 @@
     ".github/workflows/e06-windows.yml",
     "experiments/v010/e06"
    ]
+  },
+  "E09": {
+   "agent": "ivy",
+   "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
+   "commit": "a52d7e39f8c2aa071392f9a6663527d9611326f9",
+   "evidence": "docs/v0.1.0/evidence/orders/E09/README.md",
+   "since": "2026-12-29T05:24:23Z",
+   "submitted": "2026-12-29T05:57:36Z"
   },
   "H01": {
    "agent": "kestrel",
