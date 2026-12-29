@@ -223,7 +223,7 @@
    "agent": "elmwood",
    "branch": "v0.1.0/work/D01-fix-sorting-and-removal-that-slow-to-a-c",
    "since": "2026-12-29T15:50:20Z",
-   "until": "2026-12-30T04:13:52Z",
+   "until": "2026-12-30T04:46:13Z",
    "writes": [
     "contracts/v007_ops.toml",
     "crates/slime-hir/src/lib.rs",
@@ -238,6 +238,7 @@
     "std/vec.slime",
     "tools/tests/d01_growth.py",
     "tools/tests/d01_growth.slime",
+    "tools/tests/d01_index.py",
     "tools/tests/d01_inventory.py",
     "tools/tests/d01_rust.rs"
    ]
