@@ -18,3 +18,74 @@ python3 -B tools/ci_everyday.py --slime target/release/slime --skip-fix
 ```
 
 The Linux comparison uses the pinned qualification container and ten alternating pairs against 8a355dd6. The strict workspace lint, measured comparisons and full CI are still pending. No qualification claim yet.
+
+## Cold builds and the first ten alternating Linux pairs
+
+[Run 52528273920](https://github.com/robzilla1738/slime/actions/runs/52528273920)
+compared 8a355dd6 with e68965e6. Its downloaded log SHA-256 was
+`091c873972b56d87be5a893ada3e45bf4bf58fc06b7add602a12fc422a62d920`.
+All ten samples per build gave the same byte counts. The original Shop
+cache occupied 114,232 bytes, up 16.23% from 98,280. Its four units
+contained 114,104 bytes of objects. The repaired cache used 46,123 bytes
+for 114,040 bytes of objects. All four Linux units shared application,
+runtime and std.http code. The ledger charges shared bytes once and
+does not assign an entire unit to each symbol.
+
+| Linux metric | Audited | Candidate |
+| --- | ---: | ---: |
+| Compiler bytes | 43,216,408 | 43,559,520 |
+| Shop executable bytes | 456,272 | 460,376 |
+| Dispatch executable bytes | 431,688 | 431,696 |
+| Order service executable bytes | 759,752 | 751,568 |
+| Shop check, median ms | 48.07 | 48.42 |
+| Dispatch cold build, median ms | 1,615.20 | 1,655.21 |
+| Ownership trials within 5× | 10/10 | 10/10 |
+
+The overall run **failed**. Nine Shop checks exceeded the timing guard.
+The first Dispatch build took 4,638.47 and 4,576.43 ms respectively.
+Both included building the toolchain's Rust HTTP static library with LTO.
+The normal CI prepares this before the performance comparison when it
+builds Dispatch. Pair 6 also missed at 1,748.84 ms. The archived 5.27×
+ownership miss remains an observed failure. A single noisy trial cannot
+establish a cause. The initial workflow recorded pass counts only.
+5df6b4ba prints each existing sample's ratio without changing the test.
+
+## Focused Mac checks
+
+M5 Max arm64, macOS 27.3.1, Rust/Cargo 1.100.1, LLVM/Clang/LLD 23.1.8,
+Python 3.15.3 and Node 24.24.0. No timing qualification on the shared host.
+
+The 54b18b25 release CLI SHA-256 was
+`db386451777e1e843d19e4ddb1a67db570207e03e386571b375d3606e668bde9`.
+The frozen exam retained 30/40 first answers and 31/40 after measuring
+repairs. Skipping the repair round returned null. The Shop executable was
+390,200 bytes, its cache 43,813 bytes. Seven guard tests passed after
+7f60da92 rejected missing native units, metadata alone and zero-byte
+caches on multi-unit targets. Hello legitimately has no cache.
+
+| Failure | Repair | Observed test |
+| --- | --- | --- |
+| Editor keyword list exhausted a debug worker's stack at 06ef4b51 | 89a55e59 uses explicit pending boolean branches | Identifier and edit agree with a clean check. Mixed division control passes. |
+| Nested reflection exhausted the same stack at e8dcba5c and intermittently after 9e177f6e | b2ad6a87 extracts aggregate and control-flow lowering from the recursive dispatcher | Twelve fresh serde databases plus an edited copy passed. No change to stack size. |
+| Input.pressed, held and released lacked a type for shorthand keys | 90b1f917 resolves declared app keys only in the first Input argument | All builtin examples passed in 360.30 s. Bad keys still fail. Unavailable entry points retain E0315. |
+| The independent review found unit operands for three different keys | d1fecdbb uses the same key lookup to emit their codes | Verified MIR contains 14, 3 and 6 respectively for KeyZ, Tab and Left. |
+
+```sh
+cargo test --locked -p slime-check --test r18_input_context --test t01_frontend -p slime-app --test t21_phase_a
+cargo test --locked -p slime-cli --test builtins_table_verify
+cargo test --locked -p slime-db --test r18_highlight -p slime-lower --test r18_short_circuit --test r18_input_lowering --test r18_alder
+cargo test --locked -p slime-db --test r13_repo_attack -- --nocapture
+cargo clippy --locked -p slime-lower -p slime-check --all-targets --no-deps -- -D warnings
+```
+
+| Local record | SHA-256 |
+| --- | --- |
+| Exam, measured | dbd6714ef633d553e6d5dcfa4d1db36acc5582245b15ef3b6e243dc092958031 |
+| Exam, skipped | 388ffee74129cae3081e05150fb2ad00cd6a43890ed5f5406298859979f75701 |
+| Mac metrics | f996da00ee496c21bd06446fbab5511d16b84e8cc134374f965cc6a816d6c025 |
+| Boolean regression | 73c27829c11e7b6a18a61edc97fb91524cfa8ce4a3f7fd944aa3b768fe24efc3 |
+| Repeated serde failure | 80eaedc86e8cbc1721e5b939b284afb52c891ca8b321a7b9d19bf0a690dd2839 |
+| Repeated serde pass and lowering controls | 53654968b8475a2abea3162aa85be770aed2d66447faabc239601d2e4e6bd41d |
+| Builtin examples | 17c871bf6301cdd7d7775f0dc2971b399496042f0ad4546c54808d9b48064397 |
+| Erased operands | 752a1e0883aee5f14aff927832669f3419d8f3fe92bbdf58bd1b16722d88e185 |
+| Repaired operands | a6f2a234ea15861a82f033e68f16d74fa976334ff02d9dac51b4445635e95846 |

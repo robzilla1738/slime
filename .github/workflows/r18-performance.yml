@@ -42,6 +42,11 @@ jobs:
               for dir in target/audit .; do
                 (cd "$dir"
                  cargo build --locked --release -p slime-cli
+                 # The SDK includes the HTTP runtime. Build the identical archive
+                 # for both compilers before measuring any user program.
+                 ffi=crates/slime-net/ffi
+                 time cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$ffi/target"
+                 sha256sum "$ffi/target/release/libslime_net_ffi.a" target/release/slime
                  cargo test --locked --release -p slime-mir --test passes --no-run)
               done
             '
