@@ -162,16 +162,6 @@
    "since": "2026-12-29T12:33:28Z",
    "until": "2026-12-30T00:33:28Z"
   },
-  "H04": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
-   "since": "2026-12-29T12:39:55Z",
-   "until": "2026-12-30T00:40:59Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    "conformance"
-   ]
-  },
   "H05": {
    "agent": "larch",
    "branch": "v0.1.0/work/H05-freeze-slime-s-own-final-exam",
@@ -324,6 +314,18 @@
   }
  },
  "review": {
+  "H04": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
+   "commit": "43d9d69b48e37178ccbf822e827ddd7bf22d5f81",
+   "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
+   "since": "2026-12-29T12:39:55Z",
+   "submitted": "2026-12-29T13:15:13Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    "conformance"
+   ]
+  },
   "R13": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
