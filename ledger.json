@@ -21,6 +21,12 @@
    "since": "2026-12-29T05:03:44Z",
    "until": "2026-12-29T17:03:44Z"
   },
+  "Q01": {
+   "agent": "sage",
+   "branch": "v0.1.0/work/Q01-register-independent-evaluation",
+   "since": "2026-12-29T05:14:04Z",
+   "until": "2026-12-29T17:14:04Z"
+  },
   "R01": {
    "agent": "hale",
    "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
