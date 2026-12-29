@@ -55,3 +55,8 @@ jobs:
           set -euo pipefail
           ulimit -n 8192
           python3 -B "$R08/pinned.py" target/r08/order/main target/r08/http/srv1000
+      - name: Keep admission responsive while another SQLite connection holds the write lock
+        if: '!cancelled()'
+        run: |
+          SLIME_TASK_WORKERS=1 SLIME_ORDER_BIN="$PWD/target/r08/order/main" \
+            node --test apps/order_service/slime_native/verify_connections.mjs
