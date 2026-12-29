@@ -126,6 +126,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R05/README.md",
    "reviewer": "cypress"
   },
+  "R06": {
+   "at": "2026-12-29T13:54:36Z",
+   "author": "cypress",
+   "commit": "7c7ab1255c5b6db229103506080d9e61b3a3cf25",
+   "evidence": "docs/v0.1.0/evidence/orders/R06/README.md",
+   "reviewer": "larch"
+  },
   "R07": {
    "at": "2026-12-29T05:13:14Z",
    "author": "amber",
@@ -337,26 +344,6 @@
     "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-cli/src/db_rpc.rs",
     "crates/slime-cli/tests/h04_db_first_use.rs"
-   ]
-  },
-  "R06": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
-   "commit": "7245d00a21bc8a6b515a73c2c82593ba194f00b4",
-   "evidence": "docs/v0.1.0/evidence/orders/R06/README.md",
-   "since": "2026-12-29T13:32:58Z",
-   "submitted": "2026-12-29T13:49:53Z",
-   "writes": [
-    "crates/slime-cli/src/codegen_explain.rs",
-    "crates/slime-cli/tests/r06_http_imports.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-hir/src/std_imports.rs",
-    "crates/slime-llvm/src/buffer.rs",
-    "crates/slime-lower/src/collections.rs",
-    "crates/slime-lower/src/lib.rs",
-    "crates/slime-mir/src/no_alloc.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "std/a11y.slime"
    ]
   }
  }
