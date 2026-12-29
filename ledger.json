@@ -28,6 +28,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/F01/README.md",
    "reviewer": "ivory"
   },
+  "H01": {
+   "at": "2026-12-29T06:23:10Z",
+   "author": "kestrel",
+   "commit": "15636fba20e96ed175d43c943ec05b9219cf0b48",
+   "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
+   "reviewer": "linden"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -267,14 +274,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
    "since": "2026-12-29T05:46:36Z",
    "submitted": "2026-12-29T06:12:58Z"
-  },
-  "H01": {
-   "agent": "kestrel",
-   "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
-   "commit": "3338afd9173584b6fb0ec6b8676971eb738b4578",
-   "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
-   "since": "2026-12-29T04:43:26Z",
-   "submitted": "2026-12-29T05:35:17Z"
   },
   "H02": {
    "agent": "reed",
