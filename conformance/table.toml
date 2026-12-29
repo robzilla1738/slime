@@ -1153,16 +1153,16 @@ spec = ["02#1.2.3"]
 description = "Replacing the parent of a live label is refused."
 [rows.cells.vm]
 program = "conformance/cases/feature/refusal_borrow_parent.slime"
-status = "refused:E0409"
+status = "refused:E0404"
 [rows.cells.jit]
 program = "conformance/cases/feature/refusal_borrow_parent.slime"
-status = "refused:E0409"
+status = "refused:E0404"
 [rows.cells.native]
 program = "conformance/cases/feature/refusal_borrow_parent.slime"
-status = "refused:E0409"
+status = "refused:E0404"
 [rows.cells.wasm]
 program = "conformance/cases/feature/refusal_borrow_parent.slime"
-status = "refused:E0409"
+status = "refused:E0404"
 
 [[rows]]
 id = "feature.refusal_linear_unconsumed"

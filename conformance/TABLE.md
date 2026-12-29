@@ -803,10 +803,10 @@ Spec: `02#1.2.3`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0409` | `conformance/cases/feature/refusal_borrow_parent.slime` |
-| jit | `refused:E0409` | `conformance/cases/feature/refusal_borrow_parent.slime` |
-| native | `refused:E0409` | `conformance/cases/feature/refusal_borrow_parent.slime` |
-| wasm | `refused:E0409` | `conformance/cases/feature/refusal_borrow_parent.slime` |
+| vm | `refused:E0404` | `conformance/cases/feature/refusal_borrow_parent.slime` |
+| jit | `refused:E0404` | `conformance/cases/feature/refusal_borrow_parent.slime` |
+| native | `refused:E0404` | `conformance/cases/feature/refusal_borrow_parent.slime` |
+| wasm | `refused:E0404` | `conformance/cases/feature/refusal_borrow_parent.slime` |
 
 ### `feature.refusal_linear_unconsumed` — Refuse unconsumed @linear value
 
