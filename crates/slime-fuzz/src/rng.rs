@@ -51,6 +51,11 @@ impl Rng {
         self.range_i64(i64::from(lo), i64::from(hi)) as u32
     }
 
+    /// Inclusive u64 range.
+    pub fn range_u64(&mut self, lo: u64, hi: u64) -> u64 {
+        self.range_i64(lo as i64, hi as i64) as u64
+    }
+
     /// Inclusive usize range rendered as `u32`-safe values for portable Wasm/native parity.
     pub fn range_usize(&mut self, lo: usize, hi: usize) -> usize {
         self.range_i64(lo as i64, hi as i64) as usize

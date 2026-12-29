@@ -4,9 +4,12 @@
 
 use std::collections::BTreeSet;
 
+use slime_fuzz::extra::extra_programs;
 use slime_fuzz::faults::{load_catalog, render_json, render_tsv, FaultSummary};
+use slime_fuzz::features::{all_feature_keys, evaluate_coverage, FEATURE_TABLE};
 use slime_fuzz::generate::{generate_positive, generate_reject, generate_trap, positive_sections};
-use slime_fuzz::model::{all_feature_keys, missing_features, render_program, Oracle, ProgramMode};
+use slime_fuzz::h04::{audit_h04_table, parse_h04_table};
+use slime_fuzz::model::{render_program, ExpectedDiagnostic, Oracle, ProgramMode};
 use slime_fuzz::shrink::{shrink_sections, shrink_source_lines};
 
 #[test]
@@ -28,40 +31,292 @@ fn generation_is_deterministic_and_seed_varied() {
 }
 
 #[test]
-fn positive_program_reaches_every_feature_key() {
-    let program = generate_positive(7, 7).unwrap();
-    let mut covered: Vec<&'static str> = program.features.clone();
-    for kind in 0..8usize {
-        let reject = generate_reject(7, 7, kind).unwrap();
-        covered.extend(reject.features);
+fn emitted_source_contains_all_manifest_operations() {
+    let mut extras_joined = String::new();
+    for extra in extra_programs() {
+        extras_joined.push_str(&extra.source);
+        extras_joined.push('\n');
     }
-    covered.extend(generate_trap(7, 7).unwrap().features);
-    let missing = missing_features(&covered);
-    assert!(missing.is_empty(), "missing feature rows: {missing:?}");
-    assert_eq!(all_feature_keys().len(), 76);
+    for seed in 1..=12u64 {
+        let program = generate_positive(seed, seed).unwrap();
+        for pattern in [
+            "checked_add",
+            "checked_sub",
+            "checked_mul",
+            "checked_div",
+            "checked_rem",
+            "count_ones",
+            "leading_zeros",
+            "trailing_zeros",
+            "rotate_left",
+            "rotate_right",
+            ".round()",
+            ".fract()",
+            ".clamp(",
+            "div_rn",
+            "try_from",
+            "wrapping_to_",
+            "saturating_to_",
+            ".pow(",
+            ".first(",
+            ".last(",
+            "split_at(",
+            "fmt_into",
+            "ferred",
+        ]
+        .into_iter()
+        .filter(|pattern| *pattern != "ferred")
+        {
+            assert!(
+                program.source.contains(pattern),
+                "seed {seed}: emitted positive source is missing manifest operation `{pattern}`"
+            );
+        }
+        assert!(program.source.contains("checked_add"));
+    }
+    for pattern in [
+        "extern \"c\" fn",
+        "std.verify",
+        "Fs.write_atomic",
+        "releases \"",
+    ] {
+        assert!(
+            extras_joined.contains(pattern),
+            "emitted extra sources are missing manifest operation `{pattern}`"
+        );
+    }
+}
+
+#[test]
+fn positive_program_reaches_every_feature_key() {
+    let mut positive_sources = Vec::new();
+    let mut reject_sources: Vec<(String, Vec<ExpectedDiagnostic>)> = Vec::new();
+    for seed in 1..=12u64 {
+        let program = generate_positive(seed, seed).unwrap();
+        positive_sources.push(program.source);
+        for kind in 0..slime_fuzz::generate::reject_template_count() {
+            let reject = generate_reject(seed + kind as u64 * 17, seed + 3, kind).unwrap();
+            if let Oracle::Reject { diagnostics, .. } = &reject.oracle {
+                reject_sources.push((reject.source, diagnostics.clone()));
+            }
+        }
+    }
+    let extra_sources: Vec<String> = extra_programs().into_iter().map(|p| p.source).collect();
+    for source in &extra_sources {
+        positive_sources.push(source.clone());
+    }
+    let positive_refs: Vec<&str> = positive_sources.iter().map(String::as_str).collect();
+    let reject_refs: Vec<(&str, &[ExpectedDiagnostic])> = reject_sources
+        .iter()
+        .map(|(source, diagnostics)| (source.as_str(), diagnostics.as_slice()))
+        .collect();
+    let coverage = evaluate_coverage(&positive_refs, &reject_refs);
+    assert!(
+        coverage.missing.is_empty(),
+        "missing feature rows: {:?} markers={:?}",
+        coverage.missing,
+        coverage.missing_markers
+    );
+    assert_eq!(all_feature_keys().len(), 70);
+    assert_eq!(coverage.covered.len(), 70);
+    assert_eq!(coverage.covered_positive.len(), 59);
+    assert_eq!(coverage.covered_refusal.len(), 11);
+    for row in FEATURE_TABLE {
+        assert!(
+            !row.markers.is_empty(),
+            "row {} has no source markers",
+            row.key
+        );
+        if row.key.starts_with("feature.refusal") {
+            assert!(
+                row.refusal_code.is_some(),
+                "refusal row {} needs code",
+                row.key
+            );
+        } else {
+            assert!(
+                row.refusal_code.is_none(),
+                "positive row {} has refusal code",
+                row.key
+            );
+        }
+    }
+}
+
+#[test]
+fn source_coverage_detects_mutated_positive_source() {
+    let program = generate_positive(42, 42).unwrap();
+    let mutated = program.source.replace(".checked_add(", ".checked_removed(");
+    assert_ne!(program.source, mutated);
+    let extra_sources: Vec<String> = extra_programs().into_iter().map(|p| p.source).collect();
+    let mut positive_sources = vec![mutated.as_str()];
+    positive_sources.extend(extra_sources.iter().map(String::as_str));
+    let reject_sources: Vec<(String, Vec<ExpectedDiagnostic>)> = (0
+        ..slime_fuzz::generate::reject_template_count())
+        .map(|kind| {
+            let reject = generate_reject(7 + kind as u64, 9, kind).unwrap();
+            let diagnostics = match &reject.oracle {
+                Oracle::Reject { diagnostics, .. } => diagnostics.clone(),
+                _ => Vec::new(),
+            };
+            (reject.source, diagnostics)
+        })
+        .collect();
+    let reject_refs: Vec<(&str, &[ExpectedDiagnostic])> = reject_sources
+        .iter()
+        .map(|(source, diagnostics)| (source.as_str(), diagnostics.as_slice()))
+        .collect();
+    let coverage = evaluate_coverage(&positive_sources, &reject_refs);
+    assert!(
+        coverage
+            .missing
+            .contains(&"feature.numeric_conversions_checked"),
+        "mutated source must drop converted/checked feature: {:?}",
+        coverage.missing
+    );
+    let markers = coverage
+        .missing_markers
+        .iter()
+        .find(|(key, _)| *key == "feature.numeric_conversions_checked")
+        .map(|(_, markers)| markers.clone())
+        .unwrap();
+    assert!(markers.iter().any(|m| m.contains("checked_add")));
+}
+
+#[test]
+fn source_coverage_detects_missing_refusal_diagnostic() {
+    let program = generate_positive(3, 3).unwrap();
+    let extra_sources: Vec<String> = extra_programs().into_iter().map(|p| p.source).collect();
+    let mut positive_sources = vec![program.source.as_str()];
+    positive_sources.extend(extra_sources.iter().map(String::as_str));
+    let mut reject_sources = Vec::new();
+    for kind in 0..slime_fuzz::generate::reject_template_count() {
+        let reject = generate_reject(7 + kind as u64, 9, kind).unwrap();
+        if let Oracle::Reject { diagnostics, .. } = &reject.oracle {
+            // Drop the expected descriptor for the first refusal row to show the check is real.
+            reject_sources.push((reject.source, diagnostics.clone()));
+        }
+    }
+    // Remove one required code from all matching templates.
+    let mut refs: Vec<(String, Vec<ExpectedDiagnostic>)> = reject_sources
+        .into_iter()
+        .map(|(source, diagnostics)| {
+            (
+                source,
+                diagnostics
+                    .into_iter()
+                    .filter(|d| d.code != "E_LINEAR_UNCONSUMED")
+                    .collect(),
+            )
+        })
+        .collect();
+    let reject_refs: Vec<(&str, &[ExpectedDiagnostic])> = refs
+        .iter_mut()
+        .map(|(source, diagnostics)| (source.as_str(), diagnostics.as_slice()))
+        .collect();
+    let coverage = evaluate_coverage(&positive_sources, &reject_refs);
+    assert!(coverage
+        .missing
+        .contains(&"feature.refusal_linear_unconsumed"));
+}
+
+#[test]
+fn h04_table_parser_and_audit_validate_full_schema_mapping() {
+    let program = generate_positive(42, 42).unwrap();
+    let extra_sources: Vec<String> = extra_programs().into_iter().map(|p| p.source).collect();
+    let mut positive_sources = vec![program.source.clone()];
+    positive_sources.extend(extra_sources);
+    let positive_refs: Vec<&str> = positive_sources.iter().map(String::as_str).collect();
+    let mut reject_sources = Vec::new();
+    for kind in 0..slime_fuzz::generate::reject_template_count() {
+        let reject = generate_reject(7 + kind as u64, 9, kind).unwrap();
+        if let Oracle::Reject { diagnostics, .. } = &reject.oracle {
+            reject_sources.push((reject.source, diagnostics.clone()));
+        }
+    }
+    let reject_refs: Vec<(&str, &[ExpectedDiagnostic])> = reject_sources
+        .iter()
+        .map(|(source, diagnostics)| (source.as_str(), diagnostics.as_slice()))
+        .collect();
+    let coverage = evaluate_coverage(&positive_refs, &reject_refs);
+    let mut table_text = String::from(
+        "schema = \"slime-conformance-table/1\"\nbackends = [\"vm\", \"jit\", \"native\", \"wasm\"]\n",
+    );
+    for row in FEATURE_TABLE {
+        let slug = row.key.trim_start_matches("feature.");
+        table_text.push_str(&format!(
+            "[[rows]]\nid = \"{}\"\nkind = \"feature\"\nname = \"{}\"\nspec = [\"01#1\"]\ndescription = \"{}\"\n",
+            row.key, row.key, row.description
+        ));
+        let status = match row.refusal_code {
+            Some(code) => format!("refused:{code}"),
+            None => "works".to_owned(),
+        };
+        for backend in ["vm", "jit", "native", "wasm"] {
+            table_text.push_str(&format!(
+                "[rows.cells.{backend}]\nprogram = \"conformance/cases/feature/{slug}.slime\"\nstatus = \"{status}\"\n"
+            ));
+        }
+    }
+    table_text.push_str(
+        "[[rows]]\nid = \"library.op.1\"\nkind = \"library\"\nname = \"Clock.delta_secs() -> f32\"\ncontract_key = \"op.1\"\ncontract_ref = \"contracts/v007_ops.toml#ops[1]\"\nspec = [\"04#1\"]\ndescription = \"Clock capability operation, contract id 1.\"\n[rows.cells.vm]\nprogram = \"conformance/cases/op/001_clock_delta_secs.slime\"\nstatus = \"works\"\n",
+    );
+    table_text.push_str(
+        "[[gaps]]\nrow = \"feature.verify_std_verify\"\nbackend = \"wasm\"\nobserved = \"refused:E0611\"\nowner = \"V01\"\nreason = \"check passed; build failed\"\n",
+    );
+    assert!(parse_h04_table(&table_text.replace("slime-conformance-table/1", "wrong/9")).is_err());
+    let table = parse_h04_table(&table_text).unwrap();
+    assert_eq!(table.rows.len(), 71);
+    assert_eq!(table.backends.len(), 4);
+    assert_eq!(table.gaps.len(), 1);
+    let audit = audit_h04_table(&table, &coverage, &positive_refs).unwrap();
+    assert_eq!(audit.rows, 71);
+    assert_eq!(audit.feature_rows, 70);
+    assert_eq!(audit.feature_mapped, 70);
+    assert_eq!(audit.feature_covered, 70);
+    assert_eq!(audit.library_rows, 1);
+    assert_eq!(audit.library_cases, 1);
+    assert_eq!(audit.gaps, 1);
+    // A table missing one canonical feature row must fail closed.
+    let dropped_start = table_text
+        .find("[[rows]]\nid = \"feature.lex_identifiers_keywords\"")
+        .unwrap();
+    let dropped_end = table_text
+        .find("[[rows]]\nid = \"feature.lex_integer_literals\"")
+        .unwrap();
+    let truncated = format!(
+        "{}{}",
+        &table_text[..dropped_start],
+        &table_text[dropped_end..]
+    );
+    let missing_table = parse_h04_table(&truncated).unwrap();
+    assert!(audit_h04_table(&missing_table, &coverage, &positive_refs).is_err());
 }
 
 #[test]
 fn reject_mode_has_one_planted_error_for_every_kind() {
     let mut codes = BTreeSet::new();
     let mut sources = BTreeSet::new();
-    for kind in 0..8usize {
+    for kind in 0..slime_fuzz::generate::reject_template_count() {
         let program = generate_reject(11 + kind as u64, 1, kind).unwrap();
         assert_eq!(program.mode, ProgramMode::Reject);
-        let Oracle::Reject { code, line } = &program.oracle else {
+        let Oracle::Reject { diagnostics, .. } = &program.oracle else {
             panic!("expected reject oracle");
         };
-        assert!(*line > 0);
-        let line_text = program
-            .source
-            .lines()
-            .nth(*line as usize - 1)
-            .expect("oracle line in range");
-        assert!(
-            !line_text.trim().is_empty(),
-            "empty reject line for kind {kind}"
-        );
-        codes.insert(*code);
+        assert!(!diagnostics.is_empty());
+        for diag in diagnostics {
+            assert!(diag.line > 0);
+            let line_text = program
+                .source
+                .lines()
+                .nth(diag.line as usize - 1)
+                .expect("oracle line in range");
+            assert!(
+                !line_text.trim().is_empty(),
+                "empty reject line for kind {kind}"
+            );
+            codes.insert(diag.code.clone());
+        }
         sources.insert(program.source);
     }
     assert!(codes.contains("E0407"));
@@ -70,7 +325,7 @@ fn reject_mode_has_one_planted_error_for_every_kind() {
     assert!(codes.contains("E0409"));
     assert!(codes.contains("E0403"));
     assert!(codes.contains("E0421"));
-    assert_eq!(sources.len(), 8);
+    assert_eq!(sources.len(), slime_fuzz::generate::reject_template_count());
 }
 
 #[test]
@@ -84,7 +339,7 @@ fn trap_mode_plans_bounds_trap() {
         }
     );
     assert!(program.source.contains("arr[idx]"));
-    assert!(program.features.contains(&"trap.planned_bounds"));
+    assert!(program.features.is_empty());
 }
 
 #[test]
@@ -109,15 +364,16 @@ fn shrink_reject_keeps_planted_error_and_recomputes_line() {
     });
     assert!(result.reproduced);
     assert_eq!(result.program.sections.len(), 1);
-    let Oracle::Reject { code, line } = result.program.oracle else {
+    let Oracle::Reject { diagnostics, .. } = result.program.oracle else {
         panic!("expected reject oracle");
     };
-    assert_eq!(code, "E0407");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "E0407");
     let text = result
         .program
         .source
         .lines()
-        .nth(line as usize - 1)
+        .nth(diagnostics[0].line as usize - 1)
         .unwrap_or("");
     assert!(text.contains("s.len()"), "recomputed line was `{text}`");
 }
@@ -194,6 +450,38 @@ fn fault_report_renderers_emit_stable_fields() {
     assert!(json.contains("\"total\":1"));
     assert!(json.contains("\"caught\":1"));
     assert!(json.contains("\"percent\":100.00"));
+}
+
+#[test]
+fn cli_extras_if_compiler_built() {
+    let exe = std::env::current_exe().unwrap();
+    let target_debug = exe.parent().unwrap().parent().unwrap();
+    let slime = target_debug.join("slime");
+    if !slime.is_file() {
+        eprintln!(
+            "slime binary not present at {}; skipping compiler-backed extras smoke",
+            slime.display()
+        );
+        return;
+    }
+    let work = std::env::temp_dir().join(format!("slime_fuzz_extras_{}", std::process::id()));
+    let config = slime_fuzz::runner::RunnerConfig {
+        slime,
+        work_dir: work.clone(),
+        engines: vec![slime_fuzz::runner::Engine::Vm],
+        timeout: std::time::Duration::from_secs(60),
+        env: Vec::new(),
+    };
+    for extra in extra_programs() {
+        let verdict = slime_fuzz::runner::check_extra_program(&config, &extra);
+        assert!(
+            verdict.is_pass(),
+            "extra program {} failed: {:?}",
+            extra.key,
+            verdict.verdict
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]

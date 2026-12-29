@@ -198,8 +198,6 @@ pub enum NumOp {
     FMin,
     /// Floating maximum.
     FMax,
-    /// Floating clamp.
-    FClamp,
 }
 
 /// Checked operation selecting `Some(result)` or a fallback.
@@ -478,7 +476,6 @@ fn classify(op: &NumOp, ty: NumTy) -> OpForm {
         NumOp::CountOnes => OpForm::Method("count_ones"),
         NumOp::LeadingZeros => OpForm::Method("leading_zeros"),
         NumOp::TrailingZeros => OpForm::Method("trailing_zeros"),
-        NumOp::FClamp => OpForm::Method("clamp"),
         _ => {
             let _ = ty;
             OpForm::Other
@@ -516,7 +513,6 @@ fn method_name(op: NumOp) -> &'static str {
         NumOp::FAdd => "add",
         NumOp::FSub => "sub",
         NumOp::FMul => "mul",
-        NumOp::FClamp => "clamp",
         NumOp::CheckedAdd => "checked_add",
     }
 }
@@ -599,12 +595,6 @@ fn eval_bin(op: NumOp, a: NumVal, b: NumVal) -> NumVal {
         (NumOp::FMin, NumVal::F64(x), NumVal::F64(y)) => NumVal::F64(x.min(y)),
         (NumOp::FMax, NumVal::F32(x), NumVal::F32(y)) => NumVal::F32(x.max(y)),
         (NumOp::FMax, NumVal::F64(x), NumVal::F64(y)) => NumVal::F64(x.max(y)),
-        (NumOp::FClamp, NumVal::F32(x), NumVal::F32(y)) => {
-            NumVal::F32(x.clamp(y.min(0.0), y.max(1.0)))
-        }
-        (NumOp::FClamp, NumVal::F64(x), NumVal::F64(y)) => {
-            NumVal::F64(x.clamp(y.min(0.0), y.max(1.0)))
-        }
         _ => a,
     }
 }
@@ -944,6 +934,66 @@ pub fn build_numeric_probe(rng: &mut Rng) -> NumericProbe {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64),
     );
     env.push(("vb0".into(), bit_val));
+
+    for (name, op) in [
+        ("vlead", NumOp::LeadingZeros),
+        ("vtrail", NumOp::TrailingZeros),
+    ] {
+        let expr = Expr {
+            ty: NumTy::U32,
+            node: ExprNode::Unary(op, Box::new(gen_expr_typed(NumTy::U32, rng, 1, &vars))),
+        };
+        let val = expr.eval(&env);
+        body.push_str(&expr.emit_let(name));
+        fold_expr.push_str(&format!(
+            "    acc = acc.wrapping_mul(0x5851f42d4c957f2di64).wrapping_add(({name}).to_i64().wrapping_mul(-7046029254386353131i64))\n"
+        ));
+        acc = acc.wrapping_mul(0x5851_f42d_4c95_7f2d_u64 as i64);
+        acc = acc.wrapping_add(
+            val.to_i64_bits()
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64),
+        );
+        env.push((name.to_owned(), val));
+    }
+
+    let checked_conv = Expr {
+        ty: NumTy::I64,
+        node: ExprNode::Convert(
+            ConvertMode::Checked,
+            NumTy::I64,
+            Box::new(expr_lit(
+                NumTy::I32,
+                NumVal::I32(rng.range_i32(-1000, 1000)),
+            )),
+        ),
+    };
+    let checked_conv_val = checked_conv.eval(&env);
+    body.push_str(&checked_conv.emit_let("vck"));
+    fold_expr.push_str("    acc = acc.wrapping_mul(0x5851f42d4c957f2di64).wrapping_add((vck).wrapping_mul(-7046029254386353131i64))\n");
+    acc = acc.wrapping_mul(0x5851_f42d_4c95_7f2d_u64 as i64);
+    acc = acc.wrapping_add(
+        checked_conv_val
+            .to_i64_bits()
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64),
+    );
+
+    let pow_expr = Expr {
+        ty: NumTy::I32,
+        node: ExprNode::Bin(
+            NumOp::Pow,
+            Box::new(expr_lit(NumTy::I32, NumVal::I32(rng.range_i32(-4, 4)))),
+            Box::new(expr_lit(NumTy::U32, NumVal::U32(rng.range_u32(0, 3)))),
+        ),
+    };
+    let pow_val = pow_expr.eval(&env);
+    body.push_str(&pow_expr.emit_let("vpow"));
+    fold_expr.push_str("    acc = acc.wrapping_mul(0x5851f42d4c957f2di64).wrapping_add((vpow).to_i64().wrapping_mul(-7046029254386353131i64))\n");
+    acc = acc.wrapping_mul(0x5851_f42d_4c95_7f2d_u64 as i64);
+    acc = acc.wrapping_add(
+        pow_val
+            .to_i64_bits()
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64),
+    );
 
     let rot_expr = Expr {
         ty: NumTy::U64,

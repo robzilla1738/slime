@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::model::{Oracle, Program, ProgramMode};
+use crate::extra::{ExtraCheck, ExtraProgram};
+use crate::model::{ExpectedDiagnostic, Oracle, Program, ProgramMode};
 
 /// Execution engines the runner can exercise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -241,7 +242,10 @@ pub fn check_program(config: &RunnerConfig, program: &Program) -> ProgramVerdict
         Oracle::Output { stdout, probe } => {
             check_positive(config, program, &source_path, stdout, *probe)
         }
-        Oracle::Reject { code, line } => check_reject(config, program, &source_path, code, *line),
+        Oracle::Reject {
+            diagnostics,
+            check_run,
+        } => check_reject(config, program, &source_path, diagnostics, *check_run),
         Oracle::Trap { code } => check_trap(config, program, &source_path, code),
     }
 }
@@ -489,12 +493,77 @@ fn check_wasm(
     Ok(())
 }
 
+fn parse_check_diagnostics(stdout: &str) -> Result<Vec<ExpectedDiagnostic>, String> {
+    let text = stdout.trim();
+    if !text.starts_with('[') || !text.ends_with(']') {
+        return Err(format!("expected JSON diagnostic array, got: {stdout}"));
+    }
+    let inner = &text[1..text.len() - 1];
+    let mut objects = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        objects.push(&inner[s..=i]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_string || depth != 0 {
+        return Err(format!("unbalanced JSON diagnostic array: {stdout}"));
+    }
+    let mut out = Vec::new();
+    for object in objects {
+        let severity = extract_json_string(object, "severity")
+            .ok_or_else(|| format!("diagnostic missing severity: {object}"))?;
+        if severity != "error" {
+            return Err(format!("unexpected non-error diagnostic: {object}"));
+        }
+        let code = extract_json_string(object, "code")
+            .ok_or_else(|| format!("diagnostic missing code: {object}"))?;
+        if !code.starts_with('E') && !code.starts_with("E_") {
+            return Err(format!("unexpected diagnostic code {code}"));
+        }
+        let line = extract_json_token(object, "start_line")
+            .and_then(|v| v.parse::<u32>().ok())
+            .ok_or_else(|| format!("diagnostic missing start_line: {object}"))?;
+        out.push(ExpectedDiagnostic { code, line });
+    }
+    Ok(out)
+}
+
 fn check_reject(
     config: &RunnerConfig,
     program: &Program,
     source_path: &Path,
-    code: &str,
-    line: u32,
+    expected: &[ExpectedDiagnostic],
+    check_run: bool,
 ) -> ProgramVerdict {
     let start = Instant::now();
     let mut cmd = compiler_command(config, &[]);
@@ -506,45 +575,71 @@ fn check_reject(
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() {
                 Err(format!(
-                    "expected rejection {code} at line {line}, but check accepted the program"
+                    "expected rejection {expected:?}, but check accepted the program"
                 ))
+            } else if !stderr.is_empty() {
+                Err(format!("unexpected stderr: {}", stderr.trim()))
             } else {
-                let needle_code = format!("\"code\":\"{code}\"");
-                let needle_line = format!("\"start_line\":{line}");
-                if !stdout.contains(&needle_code) {
-                    Err(format!("expected diagnostic {code}, got: {stdout}"))
-                } else if !stdout.contains(&needle_line) {
-                    Err(format!(
-                        "diagnostic {code} present but expected line {line}: {stdout}"
-                    ))
-                } else if !stderr.is_empty() {
-                    Err(format!("unexpected stderr: {}", stderr.trim()))
-                } else {
-                    // A rejected program must also be refused by the run path,
-                    // not only by the checker CLI.
-                    let mut run_cmd = compiler_command(config, &[]);
-                    run_cmd.args([
-                        "run",
-                        source_path.to_str().unwrap_or(""),
-                        "--no-record",
-                        "--backend",
-                        "vm",
-                    ]);
-                    match run_with_timeout(&mut run_cmd, config.timeout) {
-                        Err(e) => Err(e),
-                        Ok(run) => {
-                            let run_stderr = String::from_utf8_lossy(&run.stderr);
-                            if run.status.success() {
-                                Err(format!(
-                                    "check rejected program with {code} but run accepted it"
-                                ))
-                            } else if !run_stderr.contains(code) {
-                                Err(format!(
-                                    "run refused without expected {code}: {}",
-                                    run_stderr.trim()
-                                ))
-                            } else {
-                                Ok(())
+                match parse_check_diagnostics(&stdout) {
+                    Err(e) => Err(e),
+                    Ok(mut actual) => {
+                        let mut wanted = expected.to_vec();
+                        wanted.sort();
+                        actual.sort();
+                        if actual != wanted {
+                            Err(format!(
+                                "diagnostic mismatch: expected {wanted:?}, got {actual:?}"
+                            ))
+                        } else if !check_run {
+                            Ok(())
+                        } else {
+                            let mut run_cmd = compiler_command(config, &[]);
+                            run_cmd.args([
+                                "run",
+                                source_path.to_str().unwrap_or(""),
+                                "--no-record",
+                                "--backend",
+                                "vm",
+                            ]);
+                            match run_with_timeout(&mut run_cmd, config.timeout) {
+                                Err(e) => Err(e),
+                                Ok(run) => {
+                                    let run_stderr = String::from_utf8_lossy(&run.stderr);
+                                    if run.status.success() {
+                                        Err(format!(
+                                            "check rejected program with {wanted:?} but run accepted it"
+                                        ))
+                                    } else {
+                                        for diag in &wanted {
+                                            let code_needle = format!("[{}]", diag.code);
+                                            let line_needle = format!(":{}:", diag.line);
+                                            if !run_stderr.contains(&code_needle)
+                                                || !run_stderr.contains(&line_needle)
+                                            {
+                                                return ProgramVerdict {
+                                                    program_id: program.id,
+                                                    mode: program.mode,
+                                                    observations: vec![Observation {
+                                                        engine: Engine::Check,
+                                                        passed: false,
+                                                        ms: start.elapsed().as_secs_f64() * 1000.0,
+                                                        detail: format!(
+                                                            "run refused without expected {} at line {}: {}",
+                                                            diag.code,
+                                                            diag.line,
+                                                            run_stderr.trim()
+                                                        ),
+                                                    }],
+                                                    verdict: Verdict::Fail(format!(
+                                                        "run diagnostics missing {}:{}",
+                                                        diag.code, diag.line
+                                                    )),
+                                                };
+                                            }
+                                        }
+                                        Ok(())
+                                    }
+                                }
                             }
                         }
                     }
@@ -702,4 +797,181 @@ pub fn compiler_version(slime: &Path) -> Result<String, String> {
 /// Writes a log line to stderr safely.
 pub fn log_line(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+/// Checks one specialized H04 extra feature program.
+pub fn check_extra_program(config: &RunnerConfig, extra: &ExtraProgram) -> ProgramVerdict {
+    fs::create_dir_all(&config.work_dir).ok();
+    let slug = extra.key.replace('.', "_");
+    let source_path = config.work_dir.join(format!("extra_{slug}.slime"));
+    if let Err(err) = write_file(&source_path, &extra.source) {
+        return ProgramVerdict {
+            program_id: 0,
+            mode: ProgramMode::Positive,
+            observations: vec![Observation {
+                engine: Engine::Check,
+                passed: false,
+                ms: 0.0,
+                detail: err.clone(),
+            }],
+            verdict: Verdict::Fail(err),
+        };
+    }
+    let mut observations = Vec::new();
+    match &extra.check {
+        ExtraCheck::RunStdout {
+            stdout,
+            engines,
+            needs_fs_grant,
+        } => {
+            for engine_name in engines {
+                let start = Instant::now();
+                let engine = match Engine::parse_list(engine_name)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                {
+                    Some(engine) => engine,
+                    None => {
+                        observations.push(Observation {
+                            engine: Engine::Check,
+                            passed: false,
+                            ms: 0.0,
+                            detail: format!("unknown extra engine `{engine_name}`"),
+                        });
+                        continue;
+                    }
+                };
+                let backend = engine.as_str();
+                let mut cmd = compiler_command(config, &[]);
+                cmd.args([
+                    "run",
+                    source_path.to_str().unwrap_or(""),
+                    "--no-record",
+                    "--backend",
+                    backend,
+                ]);
+                let mut fs_root = None;
+                if *needs_fs_grant {
+                    let root = config
+                        .work_dir
+                        .join(format!("fs_{slug}_{}", backend.replace('-', "_")));
+                    let _ = fs::remove_dir_all(&root);
+                    if let Err(e) = fs::create_dir_all(&root) {
+                        observations.push(Observation {
+                            engine,
+                            passed: false,
+                            ms: start.elapsed().as_secs_f64() * 1000.0,
+                            detail: format!("fresh fs grant mkdir failed: {e}"),
+                        });
+                        continue;
+                    }
+                    cmd.args(["--grant-fs", root.to_str().unwrap_or("")]);
+                    cmd.current_dir(&root);
+                    fs_root = Some(root);
+                }
+                let result = match run_with_timeout(&mut cmd, config.timeout) {
+                    Ok(out) => {
+                        let actual = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        if !out.status.success() {
+                            Err(format!("exit {:?}: {}", out.status.code(), stderr.trim()))
+                        } else if actual.as_ref() != stdout {
+                            Err(format!(
+                                "stdout mismatch: expected {:?}, got {:?}",
+                                stdout, actual
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Some(root) = fs_root {
+                    let _ = fs::remove_dir_all(root);
+                }
+                observations.push(Observation {
+                    engine,
+                    passed: result.is_ok(),
+                    ms: start.elapsed().as_secs_f64() * 1000.0,
+                    detail: result.err().unwrap_or_default(),
+                });
+            }
+        }
+        ExtraCheck::TestPass { engines } => {
+            for engine_name in engines {
+                let start = Instant::now();
+                let engine = match Engine::parse_list(engine_name)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                {
+                    Some(engine) => engine,
+                    None => {
+                        observations.push(Observation {
+                            engine: Engine::Check,
+                            passed: false,
+                            ms: 0.0,
+                            detail: format!("unknown extra engine `{engine_name}`"),
+                        });
+                        continue;
+                    }
+                };
+                let mut cmd = compiler_command(config, &[]);
+                cmd.args([
+                    "test",
+                    source_path.to_str().unwrap_or(""),
+                    "--backend",
+                    engine.as_str(),
+                    "--json",
+                ]);
+                let result = match run_with_timeout(&mut cmd, config.timeout) {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        if !out.status.success() {
+                            Err(format!(
+                                "test exit {:?}: {}",
+                                out.status.code(),
+                                stderr.trim()
+                            ))
+                        } else if extract_json_token(&stdout, "failed").as_deref() != Some("0") {
+                            Err(format!("test reported failure: {stdout}"))
+                        } else if extract_json_token(&stdout, "executed")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            == 0
+                        {
+                            Err(format!("test executed no tests: {stdout}"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                observations.push(Observation {
+                    engine,
+                    passed: result.is_ok(),
+                    ms: start.elapsed().as_secs_f64() * 1000.0,
+                    detail: result.err().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    let failures: Vec<String> = observations
+        .iter()
+        .filter(|o| !o.passed)
+        .map(|o| format!("{}: {}", o.engine.as_str(), o.detail))
+        .collect();
+    let verdict = if observations.is_empty() {
+        Verdict::Fail(format!("extra program `{}` has no engines", extra.key))
+    } else if failures.is_empty() {
+        Verdict::Pass
+    } else {
+        Verdict::Fail(failures.join("; "))
+    };
+    ProgramVerdict {
+        program_id: 0,
+        mode: ProgramMode::Positive,
+        observations,
+        verdict,
+    }
 }

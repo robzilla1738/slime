@@ -143,12 +143,12 @@ fn verdict_detail(verdict: &crate::runner::ProgramVerdict) -> String {
     }
 }
 
-/// Builds the canonical corpus: one whole positive program, all eight planted
-/// ownership rejections and one planned-trap program.
+/// Builds the canonical corpus: one whole positive program, every planted
+/// ownership refusal template and one planned-trap program.
 pub fn build_corpus(seed: u64) -> Result<Vec<Program>, String> {
     let mut programs = Vec::new();
     programs.push(generate_positive(seed, 1)?);
-    for kind in 0..8usize {
+    for kind in 0..crate::generate::reject_template_count() {
         programs.push(generate_reject(
             seed.wrapping_add(kind as u64 * 7919),
             seed.wrapping_add(kind as u64 + 10),

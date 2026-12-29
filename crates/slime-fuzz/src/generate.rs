@@ -13,7 +13,7 @@ fn ascii_word(rng: &mut Rng) -> String {
     (*rng.pick(ASCII_WORDS)).to_owned()
 }
 
-fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
+pub(crate) fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = template.to_owned();
     for (key, value) in pairs {
         out = out.replace(key, value);
@@ -21,7 +21,7 @@ fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
     out
 }
 
-fn value_section(
+pub(crate) fn value_section(
     name: &str,
     features: &[&'static str],
     items: String,
@@ -269,8 +269,11 @@ fn views_probe() -> i64 {
     }
     let place_score = items[0usize].qty + items[1usize].qty
         + items[0usize].name.len().to_i32() + got0
+    items.push(ViewItem { name: String.from("%FIRST%"), qty: %VQ2% })
+    let final_len = items.len().to_i32()
 
-    (label_len + shared_sum + mut_slice_score + field_score + span_score + tok_score + place_score).to_i64()
+    (label_len + shared_sum + mut_slice_score + field_score + span_score + tok_score
+        + place_score + final_len).to_i64()
 }
 "#,
         &[
@@ -308,7 +311,8 @@ fn views_probe() -> i64 {
             + field_score
             + span_score
             + tok_score
-            + place_score,
+            + place_score
+            + 3,
     );
     let _ = raw;
     value_section(
@@ -590,6 +594,10 @@ trait Add {
     fn add(self, rhs: Self) -> Self
 }
 
+trait TrSpecial: Price {
+    fn extra(self) -> i32
+}
+
 @copy
 struct TrItem { unit: i32, qty: i32 }
 
@@ -614,9 +622,15 @@ impl Add for TrItem {
     }
 }
 
+impl TrSpecial for TrItem {
+    fn extra(self) -> i32 { 7i32 }
+}
+
 fn tr_apply<T: Price>(x: T) -> i32 { x.cents() }
 
 fn tr_multi<T: Price + Bonus>(x: T) -> i32 { x.cents() + x.bonus() }
+
+fn tr_special_call<T: TrSpecial>(x: T) -> i32 { x.cents() + x.extra() }
 
 fn tr_borrowed(x: dyn Price) -> i32 { x.cents() }
 
@@ -625,6 +639,7 @@ fn traits_probe() -> i64 {
     let direct = item.cents()
     let generic = tr_apply(item)
     let multi = tr_multi(item)
+    let special = tr_special_call(item)
     let borrowed = tr_borrowed(item)
     let big = TrBig { unit: %BUNIT%, qty: %BQTY% }
     let big_generic = tr_apply(big)
@@ -634,7 +649,7 @@ fn traits_probe() -> i64 {
     let right = TrItem { unit: %Y%, qty: 2i32 }
     let added = left + right
     let add_score = added.unit + added.qty * 10i32
-    (direct + generic + multi + borrowed + big_generic + boxed_val + add_score).to_i64()
+    (direct + generic + multi + special + borrowed + big_generic + boxed_val + add_score).to_i64()
 }
 "#,
         &[
@@ -648,11 +663,13 @@ fn traits_probe() -> i64 {
     );
     let cents = unit.wrapping_mul(qty);
     let multi = cents + 5;
+    let special = cents + 7;
     let big = big_unit.wrapping_mul(big_qty) + 1;
     let added_unit = x + y;
     let added_qty = 3;
-    let value =
-        i64::from(cents + cents + multi + cents + big + cents + added_unit + added_qty * 10);
+    let value = i64::from(
+        cents + cents + multi + special + cents + big + cents + added_unit + added_qty * 10,
+    );
     value_section(
         "traits",
         &[
@@ -722,6 +739,12 @@ fn coll_vec_section(rng: &mut Rng) -> Section {
         if x > 0i32 { true } else { dropped += 1i32; false }
     })
     let kept_sum = if v.len() >= 1usize { v[0usize] } else { 0i32 }
+    let first_val = match v.first() { .Some(x) => x, .None => 0i32 }
+    let last_val = match v.last() { .Some(x) => x, .None => 0i32 }
+    let shared_split = match v.split_at(v.len() / 2usize) {
+        .Some(pair) => pair.0.len().to_i32() + pair.1.len().to_i32(),
+        .None => 0i32,
+    }
     let found = match v.find(|x| x == %F%) { .Some(x) => x, .None => -1i32 }
     let missing = match v.get(99usize) { .Some(x) => x, .None => 13i32 }
     let mut split_sum = 0i32
@@ -734,7 +757,8 @@ fn coll_vec_section(rng: &mut Rng) -> Section {
         }
     }
     (len1 * 10i32 + popped + removed + swapped
-        + sorted_sig + dropped * 3i32 + kept_sum + found + missing + split_sum + empty_flag).to_i64()
+        + sorted_sig + dropped * 3i32 + kept_sum + found + missing + split_sum + empty_flag
+        + first_val + last_val + shared_split).to_i64()
 }
 "#,
         &[
@@ -767,6 +791,12 @@ fn coll_vec_section(rng: &mut Rng) -> Section {
         }
     });
     let kept_sum = if !v.is_empty() { v[0] } else { 0 };
+    let first_val = v.first().copied().unwrap_or(0);
+    let last_val = v.last().copied().unwrap_or(0);
+    let shared_split = {
+        let mid = v.len() / 2;
+        (mid as i32) + ((v.len() - mid) as i32)
+    };
     let found = if v.contains(&f) { f } else { -1 };
     let missing = 13;
     let empty_flag = i32::from(v.is_empty());
@@ -787,7 +817,10 @@ fn coll_vec_section(rng: &mut Rng) -> Section {
             .wrapping_add(found)
             .wrapping_add(missing)
             .wrapping_add(split_sum)
-            .wrapping_add(empty_flag),
+            .wrapping_add(empty_flag)
+            .wrapping_add(first_val)
+            .wrapping_add(last_val)
+            .wrapping_add(shared_split),
     );
     value_section(
         "coll_vec",
@@ -848,13 +881,14 @@ fn coll_set_probe() -> i64 {
     let i3 = st.insert(%S1%)
     let r1 = st.remove(%S2%)
     let i4 = st.insert(%S3%)
+    let has3 = st.contains(%S3%)
     let mut s_hash = 5i32
     for key in st {
         s_hash = s_hash.wrapping_mul(13i32).wrapping_add(key)
     }
     let b = (if i1 { 1i32 } else { 0i32 }) + (if i2 { 2i32 } else { 0i32 })
         + (if i3 { 4i32 } else { 0i32 }) + (if r1 { 8i32 } else { 0i32 })
-        + (if i4 { 16i32 } else { 0i32 })
+        + (if i4 { 16i32 } else { 0i32 }) + (if has3 { 32i32 } else { 0i32 })
     (s_hash.wrapping_add(b).wrapping_add(st.len().to_i32())).to_i64()
 }
 "#,
@@ -956,7 +990,8 @@ fn coll_set_probe() -> i64 {
         + i32::from(i2) * 2
         + i32::from(i3) * 4
         + i32::from(r1) * 8
-        + i32::from(i4) * 16;
+        + i32::from(i4) * 16
+        + 32;
     let set_value = i64::from(s_hash + bflags + st.len() as i32);
     // Use one combined probe returning both values so the section oracle covers
     // the map and set probes together.
@@ -1219,11 +1254,12 @@ fn operators_section(rng: &mut Rng) -> Section {
     let mixed_bor = 9i32 | 2i32 ^ 3i32
     let mixed_land = if true || false && false { 1i32 } else { 0i32 }
     let mixed_cmp = if 1i32 | 2i32 == 3i32 { 1i32 } else { 0i32 }
+    let mixed_range = if (0i32..=2i32) == (0i32..=2i32) { 1i32 } else { 0i32 }
     let fd: f64 = 1.5f64
     let fs: f32 = 2.5f32
     let core_sum = add + sub + mul + div + rem + band + bor + bxor + shl + shr
         + eq + ne + lt + le + gt + ge + land + lor + mixed_mul + mixed_shift
-        + mixed_band + mixed_bxor + mixed_bor + mixed_land + mixed_cmp
+        + mixed_band + mixed_bxor + mixed_bor + mixed_land + mixed_cmp + mixed_range
     let sum = core_sum.to_i64() + fd.to_bits().wrapping_to_i64() + fs.to_bits().to_i64()
     -(sum) - 17i64
 }
@@ -1261,6 +1297,7 @@ fn operators_section(rng: &mut Rng) -> Section {
     let mixed_bor = 9 | (2 ^ 3);
     let mixed_land = 1i32;
     let mixed_cmp = 1i32;
+    let mixed_range = 1i32;
     let sum = add
         .wrapping_add(sub)
         .wrapping_add(mul)
@@ -1285,7 +1322,8 @@ fn operators_section(rng: &mut Rng) -> Section {
         .wrapping_add(mixed_bxor)
         .wrapping_add(mixed_bor)
         .wrapping_add(mixed_land)
-        .wrapping_add(mixed_cmp);
+        .wrapping_add(mixed_cmp)
+        .wrapping_add(mixed_range);
     let value = -(i64::from(sum) + 4_609_434_218_613_702_656i64 + 1_075_838_976i64) - 17;
     value_section(
         "operators",
@@ -1340,6 +1378,9 @@ fn text_section(rng: &mut Rng) -> Section {
     let trimmed = raw.trim()
     let trim_len = trimmed.len().to_i32()
     let starts = if trimmed.starts_with("alpha") { 1i32 } else { 0i32 }
+    let ends = if s.ends_with("!") { 1i32 } else { 0i32 }
+    let to_s = "a".to_string()
+    let to_s_len = to_s.len().to_i32()
     let contains = if trimmed.contains("beta") { 1i32 } else { 0i32 }
     let find_pos = match trimmed.find("beta") { .Some(pos) => pos.to_i32(), .None => -1i32 }
     let replaced = trimmed.replace("beta", "Z")
@@ -1356,7 +1397,7 @@ fn text_section(rng: &mut Rng) -> Section {
     let parsed = match "%PARSED%".parse.<i32>() { .Ok(v) => v, .Err(_) => -1i32 }
     let bad = match "xyz".parse.<i32>() { .Ok(v) => 1i32, .Err(_) => 0i32 }
     (len1 + fmt_len + fmt_ok + ffmt_ok + esc_len + raw_len + esc_sum + parts_len + second_part + pair_len
-        + trim_len + starts + contains + find_pos + rep_len + lines_len + cs_len + bytes_len
+        + trim_len + starts + ends + to_s_len + contains + find_pos + rep_len + lines_len + cs_len + bytes_len
         + utf8_len + parsed + bad).to_i64()
 }
 "#,
@@ -1391,6 +1432,8 @@ fn text_section(rng: &mut Rng) -> Section {
     let trimmed = raw.trim();
     let trim_len = trimmed.len() as i32;
     let starts = i32::from(trimmed.starts_with("alpha"));
+    let ends = i32::from(s.ends_with('!'));
+    let to_s_len = "a".len() as i32;
     let contains = i32::from(trimmed.contains("beta"));
     let find_pos = trimmed.find("beta").map(|p| p as i32).unwrap_or(-1);
     let replaced = trimmed.replace("beta", "Z");
@@ -1413,6 +1456,8 @@ fn text_section(rng: &mut Rng) -> Section {
             + pair_len
             + trim_len
             + starts
+            + ends
+            + to_s_len
             + contains
             + find_pos
             + rep_len
@@ -1481,6 +1526,11 @@ fn tasks_section(rng: &mut Rng) -> Section {
     let par_sum = par for i in 0u64..%N%u64 {
         i * 3u64 + 1u64
     }
+    let par_side_counter = AtomicU64.new(0u64)
+    par for i in 0u64..4u64 {
+        let _ = par_side_counter.fetch_add(1u64)
+    }
+    let par_side = par_side_counter.load().to_i64()
     let arr = [1i32, 2i32, 3i32, 4i32]
     let par_arr = par for x in arr { x * x }
 
@@ -1498,7 +1548,7 @@ fn tasks_section(rng: &mut Rng) -> Section {
         + (if after { 4i32 } else { 0i32 })
 
     spawned + empty_rc.to_i64() + (v1 + v2).to_i64() + (c1 + c2).to_i64()
-        + par_sum.to_i64() + par_arr.to_i64() + lk_out + bool_score.to_i64()
+        + par_sum.to_i64() + par_side + par_arr.to_i64() + lk_out + bool_score.to_i64()
 }
 "#,
         &[
@@ -1520,6 +1570,7 @@ fn tasks_section(rng: &mut Rng) -> Section {
         + i64::from(b)
         + i64::from(d)
         + par_sum as i64
+        + 4
         + i64::from(par_arr)
         + (lock_start + lock_delta)
         + 2;
@@ -1559,16 +1610,29 @@ fn effects_section(rng: &mut Rng) -> Section {
 
     let items = fill(
         r#"fn fx_delta() -> f32 { Clock.delta_secs() }
+fn fx_frame<T>(x: T) -> f32 {
+    let _ = x
+    Clock.delta_secs()
+}
+fn fx_invoke<T>(callback: fn(T) -> f32 uses { Clock }, value: T) -> f32 {
+    callback(value)
+}
+fn fx_sample() -> f32 {
+    let call = fx_invoke
+    call(fx_frame, 7i32)
+}
 
 fn effects_probe() -> i64 {
     let a = with { Clock.Fixed(f32.from_bits(%OUTER_BITS%u32)) } { fx_delta() }
+    let via_cb = with { Clock.Fixed(f32.from_bits(%OUTER_BITS%u32)) } { fx_sample() }
     let nested = with { Clock.Fixed(f32.from_bits(%OUTER_BITS%u32)) } {
         let before = fx_delta()
         let inside = with { Clock.Fixed(f32.from_bits(%INNER_BITS%u32)) } { fx_delta() }
         let after = fx_delta()
         before + inside + after
     }
-    (a.to_bits().to_i64() * 1000000007i64 + nested.to_bits().to_i64()).wrapping_add(3i64)
+    (a.to_bits().to_i64() * 1000000007i64 + nested.to_bits().to_i64()
+        + via_cb.to_bits().to_i64()).wrapping_add(3i64)
 }
 "#,
         &[
@@ -1577,9 +1641,12 @@ fn effects_probe() -> i64 {
         ],
     );
     let a = outer;
+    let via_cb = outer;
     let nested = outer + inner + outer;
-    let value =
-        (i64::from(a.to_bits()) * 1_000_000_007i64 + i64::from(nested.to_bits())).wrapping_add(3);
+    let value = (i64::from(a.to_bits()) * 1_000_000_007i64
+        + i64::from(nested.to_bits())
+        + i64::from(via_cb.to_bits()))
+    .wrapping_add(3);
     value_section(
         "effects",
         &["effect.clock", "effect.nested"],
@@ -1789,6 +1856,61 @@ fn typed_ops_section(rng: &mut Rng) -> Section {
     let vdot = p.dot(q)
     let vcross = cross(p, q)
     let vdiv = vec3(8.0f32, -6.0f32, 9.0f32) / vec3(2.0f32, -3.0f32, 3.0f32)
+    let chk_add = match ai.checked_add(bi) {{ .Some(v) => v, .None => 0i32 }}
+    let chk_sub = match ai.checked_sub(bi) {{ .Some(v) => v, .None => 0i32 }}
+    let chk_mul = match ai.checked_mul(bi) {{ .Some(v) => v, .None => 0i32 }}
+    let chk_div = match ai.checked_div({idivisor}i32) {{ .Some(v) => v, .None => 0i32 }}
+    let chk_rem = match ai.checked_rem({idivisor}i32) {{ .Some(v) => v, .None => 0i32 }}
+    let bits_ones = ui.count_ones()
+    let bits_lead = ui.leading_zeros()
+    let bits_trail = ui.trailing_zeros()
+    let bits_rotl = ui.rotate_left(3u32)
+    let bits_rotr = ui.rotate_right(5u32)
+    let bits_shl = ui.wrapping_shl(2u32)
+    let bits_shr = ui.wrapping_shr(1u32)
+    let w8 = 300u32.wrapping_to_u8()
+    let s8 = 300u32.saturating_to_u8()
+    let tr_ok = match i16.try_from(300i32) {{ .Some(v) => v.to_i32(), .None => -1i32 }}
+    let tr_bad = match i16.try_from(40000i32) {{ .Some(v) => v.to_i32(), .None => -1i32 }}
+    let tr_uok = match u8.try_from(255u32) {{ .Some(v) => v.to_i32(), .None => -1i32 }}
+    let tr_ubad = match u8.try_from(300u32) {{ .Some(v) => v.to_i32(), .None => -1i32 }}
+    let fro = (5.25f32).round()
+    let ffr = (5.75f32).fract()
+    let fcl = (5.75f32).clamp(1.0f32, 3.5f32)
+    let fsqrt = sqrt(9.0f32)
+    let fabs = abs(-3.0f32)
+    let ffloor = floor(1.9f32)
+    let fceil = ceil(1.1f32)
+    let fpow = pow(2.0f32, 3.0f32)
+    let fexp2 = exp2(3.0f32)
+    let flog2 = log2(8.0f32)
+    let fsign = sign(-2.0f32)
+    let fsin = sin(0.0f32)
+    let fcos = cos(0.0f32)
+    let ftan = tan(0.0f32)
+    let fasin = asin(0.0f32)
+    let facos = acos(1.0f32)
+    let fatan = atan(0.0f32)
+    let fatan2 = atan2(0.0f32, 1.0f32)
+    let fmin2 = min(2.0f32, 3.0f32)
+    let fmax2 = max(2.0f32, 3.0f32)
+    let fhyp = hypot(f32.from_bits(0x7f800000u32), f32.from_bits(0x7fc00000u32))
+    let flerp = lerp(1.0f32, 5.0f32, 0.5f32)
+    let fdist = distance(vec2(0.0f32, 0.0f32), vec2(3.0f32, 4.0f32))
+    let fnorm = normalize(vec2(1.0f32, 0.0f32))
+    let fexp = exp(0.0f32)
+    let flog = log(1.0f32)
+    let v2 = vec2(3.0f32, 4.0f32)
+    let v2len = v2.len()
+    let v2dot = v2.dot(v2)
+    let wvec = vec3(1.0f32, 2.0f32, 3.0f32)
+    let wsw = wvec.zy
+    let mat = mat4.identity()
+    let mv = mat * vec4(v2, 0.0f32, 1.0f32)
+    let usz: usize = 7usize
+    let isz: isize = -3isize
+    let usz64 = usz.to_u64()
+    let isz32 = isz.to_i32()
 "#
     );
     let mut acc: i64 = 0;
@@ -1944,6 +2066,92 @@ fn typed_ops_section(rng: &mut Rng) -> Section {
     ] {
         term(&mut code, &mut acc, expr, value);
     }
+    for (name, value) in [
+        ("chk_add", i64::from(ai.checked_add(bi).unwrap_or(0))),
+        ("chk_sub", i64::from(ai.checked_sub(bi).unwrap_or(0))),
+        ("chk_mul", i64::from(ai.checked_mul(bi).unwrap_or(0))),
+        ("chk_div", i64::from(ai.checked_div(idivisor).unwrap_or(0))),
+        ("chk_rem", i64::from(ai.checked_rem(idivisor).unwrap_or(0))),
+        ("bits_ones", i64::from(ui.count_ones())),
+        ("bits_lead", i64::from(ui.leading_zeros())),
+        ("bits_trail", i64::from(ui.trailing_zeros())),
+        ("bits_rotl", i64::from(ui.rotate_left(3))),
+        ("bits_rotr", i64::from(ui.rotate_right(5))),
+        ("bits_shl", i64::from(ui.wrapping_shl(2))),
+        ("bits_shr", i64::from(ui.wrapping_shr(1))),
+        ("w8", i64::from(300u32 as u8)),
+        ("s8", i64::from(255u8)),
+        (
+            "tr_ok",
+            i64::from(i16::try_from(300i32).map(i32::from).unwrap_or(-1)),
+        ),
+        (
+            "tr_bad",
+            i64::from(i16::try_from(40000i32).map(i32::from).unwrap_or(-1)),
+        ),
+        (
+            "tr_uok",
+            i64::from(u8::try_from(255u32).map(i32::from).unwrap_or(-1)),
+        ),
+        (
+            "tr_ubad",
+            i64::from(u8::try_from(300u32).map(i32::from).unwrap_or(-1)),
+        ),
+    ] {
+        term(&mut code, &mut acc, &format!("{name}.to_i64()"), value);
+    }
+    for (name, value) in [
+        ("fro", 5.25f32.round().to_bits()),
+        ("ffr", (5.75f32 - 5.75f32.floor()).to_bits()),
+        ("fcl", 3.5f32.to_bits()),
+        ("fsqrt", 3.0f32.to_bits()),
+        ("fabs", 3.0f32.to_bits()),
+        ("ffloor", 1.0f32.to_bits()),
+        ("fceil", 2.0f32.to_bits()),
+        ("fpow", 8.0f32.to_bits()),
+        ("fexp2", 8.0f32.to_bits()),
+        ("flog2", 3.0f32.to_bits()),
+        ("fsign", (-1.0f32).to_bits()),
+        ("fsin", 0.0f32.to_bits()),
+        ("fcos", 1.0f32.to_bits()),
+        ("ftan", 0.0f32.to_bits()),
+        ("fasin", 0.0f32.to_bits()),
+        ("facos", 0.0f32.to_bits()),
+        ("fatan", 0.0f32.to_bits()),
+        ("fatan2", 0.0f32.to_bits()),
+        ("fmin2", 2.0f32.to_bits()),
+        ("fmax2", 3.0f32.to_bits()),
+        ("fhyp", 0x7f80_0000u32),
+        ("flerp", 3.0f32.to_bits()),
+        ("fdist", 5.0f32.to_bits()),
+        ("fnorm.x", 1.0f32.to_bits()),
+        ("fexp", 1.0f32.to_bits()),
+        ("flog", 0.0f32.to_bits()),
+    ] {
+        term(
+            &mut code,
+            &mut acc,
+            &format!("{name}.to_bits().to_i64()"),
+            i64::from(value),
+        );
+    }
+    for (name, value) in [
+        ("v2len", 5.0f32.to_bits()),
+        ("v2dot", 25.0f32.to_bits()),
+        ("wsw.x", 3.0f32.to_bits()),
+        ("wsw.y", 2.0f32.to_bits()),
+        ("mv.x", 3.0f32.to_bits()),
+        ("mv.y", 4.0f32.to_bits()),
+    ] {
+        term(
+            &mut code,
+            &mut acc,
+            &format!("{name}.to_bits().to_i64()"),
+            i64::from(value),
+        );
+    }
+    term(&mut code, &mut acc, "usz64.wrapping_to_i64()", 7);
+    term(&mut code, &mut acc, "isz32.to_i64()", -3);
     code.push_str("    acc ^ 0x5a5a5a5ai64\n}\n");
     let value = acc ^ 0x5a5a_5a5a_i64;
     value_section(
@@ -2084,7 +2292,7 @@ fn gpu_probe() -> i64 {
 /// Builds every positive feature section in deterministic order.
 pub fn positive_sections(seed: u64) -> Vec<Section> {
     let mut rng = Rng::new(seed);
-    vec![
+    let mut sections = vec![
         ownership_section(&mut rng),
         views_section(&mut rng),
         closures_section(&mut rng),
@@ -2104,7 +2312,9 @@ pub fn positive_sections(seed: u64) -> Vec<Section> {
         typed_ops_section(&mut rng),
         vectors_section(&mut rng),
         gpu_section(&mut rng),
-    ]
+    ];
+    sections.extend(crate::extra::extra_feature_sections(seed));
+    sections
 }
 
 /// Builds one positive whole program with every generated feature family.
@@ -2127,8 +2337,8 @@ pub fn generate_typed_ops_program(seed: u64, id: u64) -> Result<Program, String>
 struct RejectTemplate {
     feature: &'static str,
     items: &'static str,
-    code: &'static str,
-    marker: &'static str,
+    diagnostics: &'static [(&'static str, &'static str)],
+    check_run: bool,
 }
 
 const REJECT_TEMPLATES: &[RejectTemplate] = &[
@@ -2140,8 +2350,8 @@ const REJECT_TEMPLATES: &[RejectTemplate] = &[
     s.len()
 }
 "#,
-        code: "E0407",
-        marker: "s.len()",
+        diagnostics: &[("E0407", "s.len()")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.mutate_borrowed",
@@ -2151,8 +2361,8 @@ const REJECT_TEMPLATES: &[RejectTemplate] = &[
     text == "green"
 }
 "#,
-        code: "E0404",
-        marker: "s.clear()",
+        diagnostics: &[("E0404", "s.clear()"), ("E0409", "text == \"green\"")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.missing_mut",
@@ -2162,8 +2372,8 @@ const REJECT_TEMPLATES: &[RejectTemplate] = &[
     x
 }
 "#,
-        code: "E0405",
-        marker: "x = 2i32",
+        diagnostics: &[("E0405", "x = 2i32")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.view_escape",
@@ -2172,8 +2382,8 @@ const REJECT_TEMPLATES: &[RejectTemplate] = &[
     s.as_str()
 }
 "#,
-        code: "E0409",
-        marker: "s.as_str()",
+        diagnostics: &[("E0409", "s.as_str()")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.mutate_in_loop",
@@ -2188,8 +2398,8 @@ const REJECT_TEMPLATES: &[RejectTemplate] = &[
     total
 }
 "#,
-        code: "E0403",
-        marker: "v.push(x)",
+        diagnostics: &[("E0403", "v.push(x)")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.task_borrow",
@@ -2203,8 +2413,8 @@ const REJECT_TEMPLATES: &[RejectTemplate] = &[
     0i32
 }
 "#,
-        code: "E0421",
-        marker: "data.fill(0)",
+        diagnostics: &[("E0421", "data.fill(0)")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.linear_drop",
@@ -2216,8 +2426,8 @@ fn reject_linear_drop() -> i64 {
     0i64
 }
 "#,
-        code: "E_LINEAR_UNCONSUMED",
-        marker: "let h = RejectLinear",
+        diagnostics: &[("E_LINEAR_UNCONSUMED", "fn reject_linear_drop()")],
+        check_run: true,
     },
     RejectTemplate {
         feature: "reject.duplicate_mut",
@@ -2228,28 +2438,173 @@ fn reject_duplicate_mut() -> i32 {
     reject_both(mut a, mut a)
 }
 "#,
-        code: "E0404",
-        marker: "reject_both(mut a, mut a)",
+        diagnostics: &[
+            ("E0404", "reject_both(mut a, mut a)"),
+            ("E0404", "reject_both(mut a, mut a)"),
+        ],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.borrow_parent",
+        items: r#"struct RejProduct { name: String, qty: i32 }
+struct RejStock { product: RejProduct }
+fn reject_borrow_parent() {
+    let mut stock = RejStock { product: RejProduct { name: String.from("tea"), qty: 2 } }
+    let label = stock.product.name.as_str()
+    stock.product = RejProduct { name: String.from("coffee"), qty: 3 }
+    let _ = label
+}
+"#,
+        diagnostics: &[
+            ("E0404", "stock.product = RejProduct"),
+            ("E0409", "let _ = label"),
+        ],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.mutate_owner_view",
+        items: r#"fn reject_mutate_owner_view() {
+    let mut s = String.from("x")
+    let t = s.as_str()
+    s = String.from("y")
+    println(t)
+}
+"#,
+        diagnostics: &[("E0404", "s = String.from(\"y\")"), ("E0409", "println(t)")],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.no_alloc_heap",
+        items: r#"@no_alloc
+fn reject_no_alloc() -> usize {
+    let tmp: Vec<f32> = Vec.new()
+    tmp.len()
+}
+"#,
+        diagnostics: &[("E_ALLOC_IN_NO_ALLOC", "let tmp: Vec<f32> = Vec.new()")],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.gpu_divergent_barrier",
+        items: r#"@gpu(compute)
+@workgroup_size(64)
+fn reject_bad_barrier(
+    @builtin(local_invocation_id) lid: vec3u,
+    @storage(read_write) out: gpu_buf<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    if li < 32u32 {
+        tile[li] = 1.0f32
+        Gpu.workgroup_barrier()
+    }
+    out[li] = tile[li]
+}
+"#,
+        diagnostics: &[("E_GPU_DIVERGENT_BARRIER", "Gpu.workgroup_barrier()")],
+        check_run: false,
+    },
+    RejectTemplate {
+        feature: "reject.gpu_binding_alias",
+        items: r#"@gpu(compute)
+@workgroup_size(64)
+fn reject_copy_buf(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<f32>,
+    @storage(read_write) dst: gpu_buf<f32>,
+) {
+    let i = gid.x
+    dst[i] = src[i]
+}
+fn reject_bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } {
+    Gpu.dispatch(reject_copy_buf, [1u32, 1u32, 1u32], buf, buf)
+}
+"#,
+        diagnostics: &[("E_GPU_BINDING_ALIAS", "Gpu.dispatch(reject_copy_buf")],
+        check_run: false,
+    },
+    RejectTemplate {
+        feature: "reject.unknown_net_op",
+        items: r#"pub fn reject_resolve_name() uses { Net } {
+    let _ = Net.dns_resolve("localhost")
+}
+"#,
+        diagnostics: &[("E0310", "Net.dns_resolve")],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.private_effect",
+        items: r#"fn reject_frame() -> f32 { Clock.delta_secs() }
+fn reject_sample() -> f32 {
+    let read = reject_frame
+    read()
+}
+pub fn reject_tick() -> f32 { reject_sample() }
+"#,
+        diagnostics: &[("E0315", "pub fn reject_tick")],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.clock_precision",
+        items: r#"fn reject_wrong_precision() -> f32 {
+    with { Clock.Fixed(dt: 0.125f64) } { Clock.delta_secs() }
+}
+"#,
+        diagnostics: &[("E0301", "with { Clock.Fixed(dt: 0.125f64)")],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.str_in_task",
+        items: r#"fn reject_forward(label: str) -> str from label {
+    tasks { spawn { return label } }
+    label
+}
+"#,
+        diagnostics: &[("E0409", "spawn { return label }")],
+        check_run: true,
+    },
+    RejectTemplate {
+        feature: "reject.literal_width",
+        items: r#"fn reject_identity<T>(value: T) -> T { value }
+fn reject_narrow() -> u8 {
+    let start = reject_identity(256)
+    reject_identity(start + 0)
+}
+"#,
+        diagnostics: &[("E0319", "let start = reject_identity(256)")],
+        check_run: true,
     },
 ];
+
+/// Number of distinct refusal templates the generator can emit.
+pub fn reject_template_count() -> usize {
+    REJECT_TEMPLATES.len()
+}
 
 /// Builds a program with one planted ownership error and its expected diagnostic.
 pub fn generate_reject(seed: u64, id: u64, kind: usize) -> Result<Program, String> {
     let template = &REJECT_TEMPLATES[kind % REJECT_TEMPLATES.len()];
-    let line_in_items = template
-        .items
-        .lines()
-        .position(|line| line.contains(template.marker))
-        .map(|i| i as u32 + 1)
-        .ok_or_else(|| format!("reject marker `{}` missing from template", template.marker))?;
+    let mut expected = Vec::new();
+    for &(code, marker) in template.diagnostics {
+        let line_in_items = template
+            .items
+            .lines()
+            .position(|line| line.contains(marker))
+            .map(|i| i as u32 + 1)
+            .ok_or_else(|| format!("reject marker `{marker}` missing from template"))?;
+        expected.push(crate::model::RejectExpectation {
+            code,
+            line_in_items,
+            marker,
+        });
+    }
     let mut sections = vec![Section {
         name: "reject".to_owned(),
         features: vec![template.feature],
         items: template.items.to_owned(),
         kind: SectionKind::Reject {
-            code: template.code,
-            line_in_items,
-            marker: template.marker,
+            expected,
+            check_run: template.check_run,
         },
     }];
     // Add one valid positive probe so the module is a real whole program and

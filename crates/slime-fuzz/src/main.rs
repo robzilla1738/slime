@@ -5,18 +5,22 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use slime_fuzz::extra::extra_programs;
 use slime_fuzz::faults::{render_json, render_tsv, run_fault_campaign, FaultCampaignConfig};
+use slime_fuzz::features::{all_feature_keys, evaluate_coverage};
 use slime_fuzz::generate::{generate_positive, generate_reject, generate_trap};
-use slime_fuzz::model::{all_feature_keys, missing_features, Oracle};
-use slime_fuzz::runner::{check_program, run_campaign, Engine, RunnerConfig};
+use slime_fuzz::h04::{audit_h04_table, parse_h04_table};
+use slime_fuzz::model::Oracle;
+use slime_fuzz::runner::{check_extra_program, check_program, run_campaign, Engine, RunnerConfig};
 use slime_fuzz::shrink::shrink_failure;
 
 fn usage() -> &'static str {
-    "usage: slime-fuzz <generate|check|features|shrink> [options]\n\
+    "usage: slime-fuzz <generate|check|features|extras|shrink|faults> [options]\n\
      \n\
      generate --seed N [--count K] [--mode positive|reject|trap] --out DIR\n\
      check --slime PATH --dir DIR [--engines vm,jit,native,wasm,gpu-oracle] [--count K]\n\
-     features --count K --seed N\n\
+     features [--count K] [--seed N] [--table conformance/table.toml]\n\
+     extras --slime PATH --dir DIR [--only KEY] [--timeout S]\n\
      shrink --slime PATH --file SOURCE.slime [--seed N --id N --fault-id ID] [--engines vm] [--timeout S]\n\
      faults --fault-bin PATH --catalog PATH --dir DIR --seed N [--only ID] [--report JSON] [--tsv TSV]\n"
 }
@@ -42,6 +46,7 @@ fn run() -> Result<(), String> {
         "generate" => cmd_generate(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "features" => cmd_features(&args[1..]),
+        "extras" => cmd_extras(&args[1..]),
         "shrink" => cmd_shrink(&args[1..]),
         "faults" => cmd_faults(&args[1..]),
         "--help" | "-h" | "help" => {
@@ -82,12 +87,13 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| format!("write expected: {e}"))?;
             }
-            Oracle::Reject { code, line } => {
-                fs::write(
-                    path.with_extension("expected"),
-                    format!("reject:{code}:{line}\n"),
-                )
-                .map_err(|e| format!("write expected: {e}"))?;
+            Oracle::Reject { diagnostics, .. } => {
+                let mut text = String::new();
+                for d in diagnostics {
+                    text.push_str(&format!("reject:{}:{}\n", d.code, d.line));
+                }
+                fs::write(path.with_extension("expected"), text)
+                    .map_err(|e| format!("write expected: {e}"))?;
             }
             Oracle::Trap { code } => {
                 fs::write(path.with_extension("expected"), format!("trap:{code}\n"))
@@ -179,59 +185,123 @@ fn cmd_features(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "1".into())
         .parse()
         .map_err(|_| "invalid --count")?;
-    let mut covered: Vec<&'static str> = Vec::new();
-    let mut reject_covered: Vec<&'static str> = Vec::new();
+    let extras = extra_programs();
+    let mut positive_sources: Vec<String> = Vec::new();
+    let mut reject_results: Vec<(String, Vec<slime_fuzz::model::ExpectedDiagnostic>)> = Vec::new();
     for i in 0..count {
-        let p = generate_positive(
-            seed.wrapping_add(i as u64 * 7919),
-            seed.wrapping_add(i as u64),
-        )?;
-        for f in p.features {
-            if !covered.contains(&f) {
-                covered.push(f);
-            }
-        }
-        for kind in 0..8 {
+        let item_seed = seed.wrapping_add(i as u64);
+        let p = generate_positive(seed.wrapping_add(i as u64 * 7919), item_seed)?;
+        positive_sources.push(p.source);
+        let trap = generate_trap(seed.wrapping_add(i as u64 * 1049), item_seed)?;
+        positive_sources.push(trap.source);
+        let reject_kinds = slime_fuzz::generate::reject_template_count();
+        for kind in 0..reject_kinds {
             let r = generate_reject(
-                seed.wrapping_add(kind as u64),
-                seed.wrapping_add(kind as u64),
+                seed.wrapping_add(kind as u64 * 7919),
+                seed.wrapping_add(kind as u64 + 10),
                 kind,
             )?;
-            for f in r.features {
-                if !reject_covered.contains(&f) {
-                    reject_covered.push(f);
-                }
-            }
-        }
-        let t = generate_trap(seed, seed)?;
-        for f in t.features {
-            if !reject_covered.contains(&f) {
-                reject_covered.push(f);
+            if let Oracle::Reject { diagnostics, .. } = &r.oracle {
+                reject_results.push((r.source, diagnostics.clone()));
             }
         }
     }
-    let mut all: Vec<&'static str> = all_feature_keys();
-    let total = all.len();
-    for f in reject_covered {
-        if !covered.contains(&f) {
-            covered.push(f);
-        }
+    for extra in &extras {
+        positive_sources.push(extra.source.clone());
     }
-    let _ = &mut all;
-    let missing = missing_features(&covered);
+    let positive_refs: Vec<&str> = positive_sources.iter().map(String::as_str).collect();
+    let reject_refs: Vec<(&str, &[slime_fuzz::model::ExpectedDiagnostic])> = reject_results
+        .iter()
+        .map(|(source, diagnostics)| (source.as_str(), diagnostics.as_slice()))
+        .collect();
+    let coverage = evaluate_coverage(&positive_refs, &reject_refs);
+    let total = all_feature_keys().len();
     println!(
-        "features_total={total} covered={} missing={}",
-        covered.len(),
-        missing.len()
+        "features_total={total} covered={} missing={} positive={} refusal={}",
+        coverage.covered.len(),
+        coverage.missing.len(),
+        coverage.covered_positive.len(),
+        coverage.covered_refusal.len()
     );
-    if !missing.is_empty() {
-        println!("missing: {}", missing.join(", "));
+    if !coverage.missing.is_empty() {
+        println!("missing: {}", coverage.missing.join(", "));
+        for (key, markers) in &coverage.missing_markers {
+            println!("missing_markers {key}: {}", markers.join(", "));
+        }
     }
-    println!("reached: {}", covered.join(","));
-    if missing.is_empty() {
+    println!("reached: {}", coverage.covered.join(","));
+    let table_path = parse_flag(args, "--table");
+    if let Some(table_path) = table_path {
+        let text = fs::read_to_string(&table_path)
+            .map_err(|e| format!("read table `{table_path}`: {e}"))?;
+        let table = parse_h04_table(&text)?;
+        let audit = audit_h04_table(&table, &coverage, &positive_refs)?;
+        println!(
+            "h04 schema={} rows={} feature_rows={} mapped={} covered={} library_rows={} library_cases={} library_source_hits={} gaps={}",
+            table.schema,
+            audit.rows,
+            audit.feature_rows,
+            audit.feature_mapped,
+            audit.feature_covered,
+            audit.library_rows,
+            audit.library_cases,
+            audit.library_source_hits,
+            audit.gaps
+        );
+    }
+    if !coverage.missing.is_empty() {
+        Err(format!("{} feature(s) missing", coverage.missing.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_extras(args: &[String]) -> Result<(), String> {
+    let slime = PathBuf::from(parse_flag(args, "--slime").ok_or("missing --slime")?);
+    let dir = PathBuf::from(parse_flag(args, "--dir").ok_or("missing --dir")?);
+    let timeout_secs: u64 = parse_flag(args, "--timeout")
+        .unwrap_or_else(|| "60".into())
+        .parse()
+        .map_err(|_| "invalid --timeout")?;
+    let only = parse_flag(args, "--only");
+    let config = RunnerConfig {
+        slime,
+        work_dir: dir,
+        engines: vec![Engine::Vm],
+        timeout: Duration::from_secs(timeout_secs),
+        env: Vec::new(),
+    };
+    let mut checked = 0usize;
+    let mut passed = 0usize;
+    let mut failures = Vec::new();
+    for extra in extra_programs() {
+        if let Some(only_key) = &only {
+            if extra.key != only_key {
+                continue;
+            }
+        }
+        checked += 1;
+        let verdict = check_extra_program(&config, &extra);
+        if verdict.is_pass() {
+            passed += 1;
+            println!("EXTRA {} pass", extra.key);
+        } else {
+            let detail = match &verdict.verdict {
+                slime_fuzz::runner::Verdict::Fail(detail) => detail.clone(),
+                slime_fuzz::runner::Verdict::Pass => String::new(),
+            };
+            println!("EXTRA {} FAIL: {detail}", extra.key);
+            failures.push(format!("{}: {detail}", extra.key));
+        }
+    }
+    println!(
+        "extras total={checked} passed={passed} failed={}",
+        failures.len()
+    );
+    if failures.is_empty() {
         Ok(())
     } else {
-        Err(format!("{} feature(s) missing", missing.len()))
+        Err(format!("{} extra program(s) failed", failures.len()))
     }
 }
 
