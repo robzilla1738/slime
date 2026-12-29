@@ -38,6 +38,17 @@ Regenerate both with `python3 conformance/verify.py --write-docs` after editing
 
 ## Verify
 
+The Linux job in `.github/workflows/ci.yml` runs `bash conformance/check.sh`
+on every CI revision. This builds the release CLI after running the
+verifier unit tests. It then executes all four backends and sends each
+named verdict through the same commit report as the other Linux gates.
+The recorded commit identifies both the compiler and the table.
+
+Normal verification requires a matching owner record for every
+post-check build failure, execution diagnostic and failed assertion.
+A missing generated document fails validation. Timeouts, unclassified
+errors and missing binaries fail verification even with `--update`.
+
 Build a Slime CLI first (`cargo build --locked --release -p slime-cli`), then
 run every cell on every backend:
 
@@ -118,6 +129,7 @@ did.
 | `verify.py` | Validator, runner, gap recorder and docs generator |
 | `cases/fixtures/` | Test certificate/key copied into each cell work directory |
 | `wasm_runner.mjs` | Node runner for one exported Wasm entry |
+| `test_verdicts.py` | Refusal codes, ownership, generated docs and short-circuit controls |
 | `test_verify.py` | Failing/passing controls for the static guards |
 | `test_mutations.py` | Real-cell mutation controls against the verifier |
 | `TABLE.md`, `SPEC_RULES.md` | Generated documentation; do not edit by hand |

@@ -9,6 +9,7 @@ mutation, then restores the file. Run with a built Slime CLI:
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,7 +26,7 @@ def run_verify(args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-def with_mutation(rel_path: str, mutate, check, slime: str) -> None:
+def with_mutation(rel_path: str, mutate, check, slime: str) -> str:
     path = ROOT / rel_path
     original = path.read_text()
     try:
@@ -67,10 +68,14 @@ def main() -> int:
             lambda exe, n=name: run_verify(["--slime", exe, "--row", f"library.builtin.{n}", "--jobs", "4"]),
             slime,
         )
-        if f"MISMATCH library.builtin.{name}" not in out:
+        failures = re.findall(
+            rf"^MISMATCH library\.builtin\.{re.escape(name)}\.(?:cap|method) "
+            r"\[(\w+)\]: declared works, observed refused:TRAP_6 ",
+            out, re.MULTILINE,
+        )
+        if sorted(failures) != ["jit", "native", "vm"] or out.count("MISMATCH ") != 3:
             raise AssertionError(out)
-        works = [l for l in out.splitlines() if l.startswith("MISMATCH")]
-        results.append(f"{name}: assert false after target call -> {len(works)} MISMATCH line(s)")
+        results.append(f"{name}: assert after call failed on VM, JIT and native")
 
     # 3. Reproduce the reviewer's dead-branch replacement of String.split.
     out = with_mutation(

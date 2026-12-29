@@ -28,7 +28,7 @@ TABLE_PATH = HERE / "table.toml"
 CONTRACT_PATH = ROOT / "contracts" / "v007_ops.toml"
 SPEC_DIR = ROOT / "docs" / "spec"
 BACKENDS = ("vm", "jit", "native", "wasm")
-STATUS_RE = re.compile(r"^(works|refused:(E[A-Z0-9_]+|TRAP_[A-Z0-9_]+))$")
+STATUS_RE = re.compile(r"works|refused:(?:E(?!0000)\d{4}|E_[A-Z][A-Z0-9_]*|TRAP_\d+)")
 CODE_RE = re.compile(r"\b(E\d{4}|E_[A-Z0-9_]+)\b")
 TRAP_RE = re.compile(r"trap(?:ped)?(?:\s*\(?\s*code\s*(\d+))?|trap code (\d+)", re.I)
 
@@ -557,6 +557,10 @@ def control_block_ranges(text: str):
         end = _matching(text, body, "{", "}")
         if end > 0:
             ranges.append((kw, body, end))
+    # Short-circuit operands may never run, even without a branch body.
+    # Include the next line when the operator ends the first line.
+    for match in re.finditer(r"(?:&&|\|\|)\s*([^;}\n]+)", text):
+        ranges.append(("short-circuit", match.start(), match.end()))
     return ranges
 
 
@@ -820,7 +824,7 @@ def validate(check_docs: bool = True) -> list[str]:
             if set(cell) != {"program", "status"}:
                 errors.append(f"{rid}.{backend}: cell allows only program and status")
             status = cell.get("status", "")
-            if not STATUS_RE.match(status):
+            if not STATUS_RE.fullmatch(status):
                 errors.append(f"{rid}.{backend}: invalid status {status!r}")
             program = cell.get("program", "")
             if not program.startswith("conformance/cases/"):
@@ -864,25 +868,26 @@ def validate(check_docs: bool = True) -> list[str]:
         )
     if extra_ops:
         errors.append("rows without contract operation: " + ", ".join(extra_ops[:10]))
-    # Gaps must point to an existing refused cell and name an owner.
+    seen_gaps = set()
     for gap in table.get("gaps", []):
         rid, backend = gap.get("row"), gap.get("backend")
-        if not gap.get("owner"):
+        if (rid, backend) in seen_gaps:
+            errors.append(f"duplicate gap {rid}.{backend}")
+        seen_gaps.add((rid, backend))
+        if not gap.get("owner", "").strip():
             errors.append(f"gap {rid}.{backend}: missing owner")
         row = next((r for r in rows if r.get("id") == rid), None)
         if row is None or backend not in row.get("cells", {}):
             errors.append(f"gap {rid}.{backend}: unknown cell")
         elif not row["cells"][backend]["status"].startswith("refused:"):
             errors.append(f"gap {rid}.{backend}: cell is not refused")
+        elif gap.get("observed") != row["cells"][backend]["status"]:
+            errors.append(f"gap {rid}.{backend}: observed refusal differs from cell status")
     if check_docs:
-        if (HERE / "TABLE.md").exists():
-            expected = render_docs(table, rules)
-            if (HERE / "TABLE.md").read_text() != expected:
-                errors.append("TABLE.md is stale; run verify.py --write-docs")
-        if (HERE / "SPEC_RULES.md").exists():
-            expected = render_spec_docs(table, rules)
-            if (HERE / "SPEC_RULES.md").read_text() != expected:
-                errors.append("SPEC_RULES.md is stale; run verify.py --write-docs")
+        for name, render in (("TABLE.md", render_docs), ("SPEC_RULES.md", render_spec_docs)):
+            path = HERE / name
+            if not path.is_file() or path.read_text() != render(table, rules):
+                errors.append(f"{name} is missing or stale; run verify.py --write-docs")
     return errors
 
 
@@ -1139,6 +1144,8 @@ def main() -> int:
                     help="restrict execution to matching row ids (repeatable substring)")
     ap.add_argument("--kind", choices=["feature", "library"], help="restrict to a kind")
     ap.add_argument("--validate-only", action="store_true")
+    ap.add_argument("--report-gates", action="store_true",
+                    help="emit one named CI result per verified backend cell")
     args = ap.parse_args()
 
     if args.write_docs:
@@ -1154,7 +1161,7 @@ def main() -> int:
         print("wrote TABLE.md and SPEC_RULES.md")
         return 0
     errors = validate()
-    if args.validate_only:
+    if args.validate_only or errors:
         for e in errors:
             print("INVALID:", e)
         print(f"validate: {len(errors)} error(s)")
@@ -1176,7 +1183,10 @@ def main() -> int:
         for b in BACKENDS:
             selected.append((row, b))
 
-    results: dict[tuple[str, str], tuple[str, str]] = {}
+    if not selected:
+        print("No conformance cells matched", file=sys.stderr)
+        return 2
+    results: dict[tuple[str, str], tuple[str, str, str]] = {}
     tmp_root = Path(tempfile.mkdtemp(prefix="slime-conformance-"))
     try:
         def job(item):
@@ -1197,12 +1207,23 @@ def main() -> int:
 
     mismatches = 0
     counts: dict[str, int] = {}
-    gaps: list[dict] = []
+    gaps = {(gap["row"], gap["backend"]): gap for gap in table.get("gaps", [])}
     check_passed_failures: list[dict] = []
     for row, backend in selected:
         status, stage, detail = results[(row["id"], backend)]
         counts[status] = counts.get(status, 0) + 1
         declared = row["cells"][backend]["status"]
+        key = (row["id"], backend)
+        needs_gap = stage == "build" or (stage == "run" and (
+            not status.startswith("refused:TRAP_") or status == "refused:TRAP_6"
+        ))
+        if args.report_gates and not args.update:
+            passed = status == declared and (not needs_gap or key in gaps)
+            verdict = "PASS" if passed else "FAIL"
+            print(f"[{verdict}] H04 {row['id']} [{backend}] {status}")
+        if not STATUS_RE.fullmatch(status):
+            errors.append(f"{row['id']}.{backend}: {stage} failed without a diagnostic ({detail})")
+            continue
         if args.update:
             row["cells"][backend]["status"] = status
         elif status != declared:
@@ -1211,20 +1232,26 @@ def main() -> int:
                 f"MISMATCH {row['id']} [{backend}]: declared {declared}, observed {status} (stage {stage})"
                 + (f": {detail.splitlines()[0]}" if detail else "")
             )
-        if args.update and status != "works":
-            if stage in ("build", "run") and (not status.startswith("refused:TRAP_") or status == "refused:TRAP_6"):
-                check_passed_failures.append({
-                    "row": row["id"], "backend": backend, "observed": status,
-                    "reason": f"check passed; {stage} failed",
-                })
+        # Expected capability and explicit language traps are runtime outcomes.
+        # Every post-check build error and unexpected execution refusal needs an owner.
+        if needs_gap:
+            if not args.update and key not in gaps:
+                errors.append(f"{row['id']}.{backend}: missing gap for {stage} failure {status}")
+            check_passed_failures.append({
+                "row": row["id"], "backend": backend, "observed": status,
+                "reason": f"check passed; {stage} failed",
+            })
 
+    if errors:
+        for error in errors:
+            print("INVALID:", error)
+        return 1
     if args.update:
         # Record every cell that passes check and then fails to build or run.
-        existing = {(g["row"], g["backend"]): g for g in table.get("gaps", [])}
         new_gaps = []
         for failure in check_passed_failures:
             key = (failure["row"], failure["backend"])
-            prev = existing.pop(key, {})
+            prev = gaps.get(key, {})
             new_gaps.append({
                 "row": failure["row"], "backend": failure["backend"],
                 "observed": failure["observed"],
@@ -1257,10 +1284,7 @@ def main() -> int:
     print(f"Ran {len(selected)} cells across {len(BACKENDS)} backends.")
     for status in sorted(counts):
         print(f"  {status}: {counts[status]}")
-    if errors:
-        for e in errors:
-            print("INVALID:", e)
-    if mismatches or errors:
+    if mismatches:
         return 1
     print("Conformance table verified.")
     return 0
