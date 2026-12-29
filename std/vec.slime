@@ -129,32 +129,73 @@ impl<T> Vec<T> {
         out
     }
 
-    /// O(n) for a nonempty range. The result owns the removed rows in
-    /// their original order. Out-of-range positions contribute no rows.
+    /// O(n) time, including clipped and reversed ranges. Rows are returned
+    /// in range order. A strided selection also needs one index per result.
     pub fn drain(mut self, range: Range<usize>) -> Vec<T> {
+        // Inspect at most two positions to find the traversal direction.
+        // Ascending iteration can stop at the first out-of-bounds position,
+        // even if a reversed range starts far beyond the end of the vector.
+        let mut first = 0usize
+        let mut seen = false
+        let mut reverse = false
+        for i in range {
+            if seen { reverse = i < first; break }
+            first = i
+            seen = true
+        }
+        let forward = if reverse { range.rev() } else { range }
         let n = self.len()
         let mut start = 0usize
+        let mut step = 1usize
         let mut count = 0usize
-        for i in range {
+        for i in forward {
             if i >= n { break }
             if count == 0usize { start = i }
+            if count == 1usize { step = i - start }
             count += 1usize
         }
         let mut out: Vec<T> = Vec.with_capacity(count)
         if count == 0usize { return out }
-
-        // [prefix, removed, tail] -> [prefix, reverse(tail), reverse(removed)].
-        // Restore the tail, then pop the reversed rows directly into out.
-        for i in 0usize..(n - start) / 2usize {
-            self.swap(start + i, n - 1usize - i)
-        }
         let end = n - count
-        for i in 0usize..(end - start) / 2usize {
-            self.swap(start + i, end - 1usize - i)
+        if step == 1usize {
+            // Reverse [removed, tail], then restore the surviving tail.
+            for i in 0usize..(n - start) / 2usize {
+                self.swap(start + i, n - 1usize - i)
+            }
+            for i in 0usize..(end - start) / 2usize {
+                self.swap(start + i, end - 1usize - i)
+            }
+        } else {
+            // The gap [write, read) holds only selected rows. Its length
+            // never exceeds count, so a ring tracks every row's final slot
+            // as the retained prefix advances, without copying an owner.
+            let mut target: Vec<usize> = Vec.with_capacity(count)
+            for i in 0usize..count { target.push(0usize) }
+            let mut write = start
+            let mut remaining = count
+            for read in start..n {
+                if remaining > 0usize && (read - start) % step == 0usize {
+                    remaining -= 1usize
+                    target[read % count] = end + remaining
+                } else {
+                    self.swap(write, read)
+                    target[read % count] = target[write % count]
+                    write += 1usize
+                }
+            }
+            // Each swap fixes one destination. Pop the suffix from the end.
+            for i in end..n {
+                while target[i % count] != i {
+                    let j = target[i % count]
+                    self.swap(i, j)
+                    target.swap(i % count, j % count)
+                }
+            }
         }
         for i in 0usize..count {
             if let Some(row) = self.pop() { out.push(row) }
         }
+        if reverse { out.reverse() }
         out
     }
 }
