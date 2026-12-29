@@ -164,28 +164,6 @@
     "crates/slime-hir/src/hir.rs",
     "crates/slime-lsp/tests/lsp_e2e.rs"
    ]
-  },
-  "R17": {
-   "agent": "jade",
-   "branch": "v0.1.0/work/R17-eliminate-silent-language-errors",
-   "commit": "708c951edf6067f1f8017cf938d28667004101ae",
-   "evidence": "docs/v0.1.0/evidence/orders/R17/README.md",
-   "returned": "No empty successful binary / Reject a missing main in an executable are still violated for explicit [[bin]] packages with @export. EntryFacts::satisfies(Executable/ExecutableOrApp) treats `explicit_bin && has_native_exports` as a valid executable, so `slime build apps/slime_importer --target native --release --out imp` exits 0 and writes an empty `int main(void){return 0;}` binary (16,832 B, 8 B code) that exits 0, although apps/slime_importer/src/main.slime has no main (only @export native functions). Same minimal repro: manifest with [[bin]] and src/main.slime `@export(\"abi_fn\") pub fn foo(x: i32) -> i32 { x + 1 }` passes `slime check .`, `slime build . --target native --release --out out` produces/executes the empty binary, and `slime package . --format app --out pkout` packages pkout/.build/abin/abin (exit 0). This exemption also bypasses the new package validation. Check is further inconsistent: CheckOrTest accepts has_native_exports even without explicit_bin, so an implicit src/main.slime containing only @export passes `slime check .` while native build rejects E0201. Remove the native-export carve-out from executable contracts and resolve v02_e2e/slime_importer properly (give the importer a real main or build it as a library; if the test expectation itself is wrong, fix it with written independent proof per AGENTS) instead of emitting the empty harness. Everything else from my prior return now passes: missing-main package/package-with-existing-out/watch-json/inline-mod app+test/file-mod+file-mod app/cli_main/formatter-block+line repros all fixed, 18/18 ticket03 x3, syntax 5/5, pkg_suite/modules, docs codeblocks, v02_e2e and selected CLI suites pass.",
-   "since": "2026-12-29T04:44:49Z",
-   "submitted": "2026-12-29T06:17:48Z",
-   "until": "2026-12-29T18:32:10Z",
-   "writes": [
-    "apps/slime_importer/slime.lock",
-    "apps/slime_importer/src/main.slime",
-    "crates/slime-cli/src/entry_contract.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/package.rs",
-    "crates/slime-cli/tests/ticket03_no_silent_programs.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/manifest.rs",
-    "crates/slime-syntax/src"
-   ]
   }
  },
  "held": {},
@@ -348,6 +326,27 @@
     "bench/v010/loopback_control.py",
     "bench/v010/paired-timeout-macos-arm64.json",
     "bench/v010/parked_readers.py"
+   ]
+  },
+  "R17": {
+   "agent": "jade",
+   "branch": "v0.1.0/work/R17-eliminate-silent-language-errors",
+   "commit": "ed37318fb15994f3ec01e705e711e74c935a4b9b",
+   "evidence": "docs/v0.1.0/evidence/orders/R17/README.md",
+   "returned": "No empty successful binary / Reject a missing main in an executable are still violated for explicit [[bin]] packages with @export. EntryFacts::satisfies(Executable/ExecutableOrApp) treats `explicit_bin && has_native_exports` as a valid executable, so `slime build apps/slime_importer --target native --release --out imp` exits 0 and writes an empty `int main(void){return 0;}` binary (16,832 B, 8 B code) that exits 0, although apps/slime_importer/src/main.slime has no main (only @export native functions). Same minimal repro: manifest with [[bin]] and src/main.slime `@export(\"abi_fn\") pub fn foo(x: i32) -> i32 { x + 1 }` passes `slime check .`, `slime build . --target native --release --out out` produces/executes the empty binary, and `slime package . --format app --out pkout` packages pkout/.build/abin/abin (exit 0). This exemption also bypasses the new package validation. Check is further inconsistent: CheckOrTest accepts has_native_exports even without explicit_bin, so an implicit src/main.slime containing only @export passes `slime check .` while native build rejects E0201. Remove the native-export carve-out from executable contracts and resolve v02_e2e/slime_importer properly (give the importer a real main or build it as a library; if the test expectation itself is wrong, fix it with written independent proof per AGENTS) instead of emitting the empty harness. Everything else from my prior return now passes: missing-main package/package-with-existing-out/watch-json/inline-mod app+test/file-mod+file-mod app/cli_main/formatter-block+line repros all fixed, 18/18 ticket03 x3, syntax 5/5, pkg_suite/modules, docs codeblocks, v02_e2e and selected CLI suites pass.",
+   "since": "2026-12-29T04:44:49Z",
+   "submitted": "2026-12-29T06:35:09Z",
+   "writes": [
+    "apps/slime_importer/slime.lock",
+    "apps/slime_importer/src/main.slime",
+    "crates/slime-cli/src/entry_contract.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/package.rs",
+    "crates/slime-cli/tests/ticket03_no_silent_programs.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-syntax/src"
    ]
   }
  }
