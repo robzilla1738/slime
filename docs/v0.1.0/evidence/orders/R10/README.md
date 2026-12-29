@@ -258,3 +258,16 @@ the ten individual ratios exceeded 1.10.
 | 8 | 0.25813 | 0.27992 | 1.08442 |
 | 9 | 0.16829 | 0.09425 | 0.56004 |
 | 10 | 0.16804 | 0.22721 | 1.35209 |
+
+## Review handoff
+
+The independent reviewer reproduced the two pipeline failures and
+confirmed all twelve replies and the 200 followed by 504 on `5bf0ea87`.
+Local proof is complete. The following checks on the same implementation
+were queued at handoff, so the Linux comparison and whole gate remain
+open. The reviewer must record their actual verdicts before acceptance.
+
+* [Pinned Linux task progress](https://github.com/robzilla1738/slime/actions/runs/52539151922)
+* [One-worker progress and idle-client regression](https://github.com/robzilla1738/slime/actions/runs/52539151868)
+* [CI](https://github.com/robzilla1738/slime/actions/runs/52539151783)
+* [Plan validation](https://github.com/robzilla1738/slime/actions/runs/52539151733)
