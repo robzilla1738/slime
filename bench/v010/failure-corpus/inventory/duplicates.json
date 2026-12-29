@@ -1,0 +1,217 @@
+{
+  "schema": "slime-v010-duplicates/1",
+  "method": "sha256 over exact bytes; semantic comparison to owner_moves::REPRO; explicit near-duplicate families recorded with line similarity",
+  "public_case_count": 19,
+  "deduplicated_cases": [
+    {
+      "id": "supplied/move",
+      "path": "cases/supplied/move.slime",
+      "sha256": "8c76390e63dba641929b9789692f8c4004103a9971b43916ca75ce43a43b2833",
+      "kind": "check_only",
+      "expect": "reject"
+    },
+    {
+      "id": "supplied/check-only/loop",
+      "path": "cases/supplied/check-only/loop.slime",
+      "sha256": "7b64211a83fe6d710b9b2a0559a59f379de9f07cbf03a1290ac4b6649423c870",
+      "kind": "check_only",
+      "expect": "reject"
+    },
+    {
+      "id": "supplied/check-only/entry",
+      "path": "cases/supplied/check-only/entry.slime",
+      "sha256": "cb328ceb43344857791654f8a0140fc8511825ced67507f8f78f637dc739b74f",
+      "kind": "check_only",
+      "expect": "reject"
+    },
+    {
+      "id": "supplied/check-only/insert",
+      "path": "cases/supplied/check-only/insert.slime",
+      "sha256": "182f34f96484984effbfeaa0d9bbaae137c7a3aba6977936426cb560ff346c97",
+      "kind": "check_only",
+      "expect": "reject"
+    },
+    {
+      "id": "supplied/sort",
+      "path": "cases/supplied/sort.slime",
+      "sha256": "4869e5c83118f2712b6b5560b6b1406a99be99e88023dcb8ecf4caf9b2feafca",
+      "kind": "accept_check",
+      "expect": "accept_check"
+    },
+    {
+      "id": "supplied/sort-team",
+      "path": "cases/supplied/sort-team.slime",
+      "sha256": "dac59f2e0f60496122c333ddc6239e5fd96bc625680ca037468a4b52966e43b2",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "supplied/decimal",
+      "path": "cases/supplied/decimal.slime",
+      "sha256": "c225e4a69e118d809120ea62bd80867d89471813cb8246f8eea0a634a1f3d3a2",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "supplied/control",
+      "path": "cases/supplied/control.slime",
+      "sha256": "149abee2b29c009e6948fe216cd2b1be3930ed876a55b85f60f5de607c3f9181",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "supplied/refill",
+      "path": "cases/supplied/refill.slime",
+      "sha256": "a2b7a107d9a3bb55dc68a7d0ce2d971f296d0e70912068e4015329fa5829be51",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "supplied/controlforever",
+      "path": "cases/supplied/controlforever.slime",
+      "sha256": "9765e2bd864a4e6f4e6f10072d3b13ac4ad38cb46d39ac8b4b4b4be813c725ef",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "supplied/forever",
+      "path": "cases/supplied/forever.slime",
+      "sha256": "83dc27f632c20923751941ea750be01b09ed0914eea4912d3af08a32408667d6",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "supplied/http",
+      "path": "cases/supplied/http",
+      "sha256": "c58c5cf7f0c22bf5081ecf080b6748f0dc5632f1f37063afac018b2ad195d3dc",
+      "kind": "package_check",
+      "expect": "accept_check"
+    },
+    {
+      "id": "supplied/clipboard",
+      "path": "cases/supplied/clipboard.c",
+      "sha256": "06cbb7822e5f5522aff69423703b9630d858a1331be25212579ac216c5b251ae",
+      "kind": "native_clipboard",
+      "expect": "accept_run"
+    },
+    {
+      "id": "counterparts/move_last_use",
+      "path": "cases/counterparts/move_last_use.slime",
+      "sha256": "55e216158b4dfb14869ab226ffaf3b8a335e0ed3def5ef98eea813f3e96836f3",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "counterparts/loop_last_use",
+      "path": "cases/counterparts/loop_last_use.slime",
+      "sha256": "bbab06a8a2da92e703ef1eeefa4283cb25b621387faac0881b4400ba06fc1e46",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "counterparts/entry_last_use",
+      "path": "cases/counterparts/entry_last_use.slime",
+      "sha256": "60433bf784cd2010be9498b19c81d40744f2a3270a9d4b8b9adc273e8c61b66f",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "counterparts/insert_last_use",
+      "path": "cases/counterparts/insert_last_use.slime",
+      "sha256": "f5b91f0b481c2ebcc0e6015ea31de5e002cead95d693eda16db35451fc3860c7",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "counterparts/sort_direct",
+      "path": "cases/counterparts/sort_direct.slime",
+      "sha256": "abd14ca195d9484c85457ca0ea77f6485fb1f5f2127c0e3d707b185d81f55207",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    },
+    {
+      "id": "counterparts/sort_team_local",
+      "path": "cases/counterparts/sort_team_local.slime",
+      "sha256": "098aa62497f9285535f2d39f778d2f7ed394b11982af7427f9e9728651271b1a",
+      "kind": "accept_run",
+      "expect": "accept_run"
+    }
+  ],
+  "exact_duplicate_groups_among_cases": [],
+  "source_copy_note": "Every supplied case is a byte-identical provenance copy of its original in docs/v0.1.0/evidence/0.0.10; those intentional copies are not counted as duplicate cases.",
+  "semantic_duplicates_between_case_and_existing_sources": [
+    {
+      "canonical_case": "supplied/move",
+      "canonical_path": "cases/supplied/move.slime",
+      "duplicate_of": "crates/slime-cli/tests/owner_moves.rs::REPRO",
+      "duplicate_kind": "identical program bytes inside a Rust raw string literal",
+      "duplicate_sha256": "8c76390e63dba641929b9789692f8c4004103a9971b43916ca75ce43a43b2833"
+    }
+  ],
+  "near_duplicate_families": [
+    {
+      "family": "task-slot controls",
+      "cases": [
+        "supplied/refill",
+        "supplied/forever"
+      ],
+      "line_similarity": 0.875,
+      "distinct_fixtures": true
+    },
+    {
+      "family": "task-slot controls",
+      "cases": [
+        "supplied/control",
+        "supplied/controlforever"
+      ],
+      "line_similarity": 0.875,
+      "distinct_fixtures": true
+    },
+    {
+      "family": "task-slot controls",
+      "cases": [
+        "supplied/control",
+        "supplied/refill"
+      ],
+      "line_similarity": 0.938,
+      "distinct_fixtures": true
+    },
+    {
+      "family": "task-slot controls",
+      "cases": [
+        "supplied/controlforever",
+        "supplied/forever"
+      ],
+      "line_similarity": 0.938,
+      "distinct_fixtures": true
+    },
+    {
+      "family": "split-view preamble",
+      "cases": [
+        "supplied/check-only/loop",
+        "supplied/check-only/entry"
+      ],
+      "line_similarity": 0.444,
+      "distinct_fixtures": true
+    }
+  ],
+  "paired_move_controls": {
+    "path": "crates/slime-cli/tests/owner_moves.rs",
+    "sha256": "8711648620b17b0621b5a70d3b456b5798bc156cfd02906a39a19bd82cb6e8d0",
+    "preserved_unmodified": true,
+    "pairs": 144,
+    "programs": 288,
+    "count_derivation": "String: 3 projections x 8 transfer forms = 24 pairs; Vec/Map: 3 collections x 5 view forms x 8 transfer forms = 120 pairs; total 144 invalid/valid pairs (288 programs) generated at test runtime.",
+    "note": "These controls stay in the original Rust test (not re-imported). R02 does not modify that file."
+  },
+  "everyday_duplicate_check": {
+    "sets_checked": [
+      "reconstructed_original_16",
+      "new_24"
+    ],
+    "entries": 40,
+    "duplicate_groups": [],
+    "original_16_note": "Original 16 tasks are missing and cannot be duplicate-checked."
+  },
+  "missing_original_1167_note": "Exact duplicate analysis of the earlier Linux 1,167-case corpus is deferred until the originals are recovered; see linux_ownership_inventory.json."
+}

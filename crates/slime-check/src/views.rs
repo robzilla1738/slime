@@ -8,10 +8,13 @@ use slime_hir::{
     BuiltinSym, DefId, HirBlock, HirCallArg, HirExpr, HirExprKind, HirFn, HirParam, HirPattern,
     HirPatternKind, HirStmt, HirStmtKind, LocalId, Resolution,
 };
-use slime_syntax::ast::{ArgMode, Literal, ParamMode};
+use slime_syntax::ast::{ArgMode, AssignOp, Literal, ParamMode};
 
-use crate::checker::{loan_flow, resolve_hir_type, view_fields, BorrowedViewInfo, FnSigInfo, PlaceProj};
-use crate::ty::Ty;
+use crate::checker::{
+    loan_flow, resolve_hir_type, view_fields, BorrowedViewInfo, ClosureCaptures, FnSigInfo,
+    PlacePath, PlaceProj,
+};
+use crate::ty::{subst_ty, Ty};
 
 /// Compact return-loan bitmasks for a function signature (bit `i` = parameter `i`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -56,6 +59,33 @@ impl ReturnLoanInfo {
             .map(|(_, p)| p.name.as_str())
             .collect()
     }
+}
+
+/// Map each call argument to the signature parameter slot it supplies.
+/// Labeled arguments select parameters by name; unlabeled arguments fill
+/// parameter positions in order, matching `check_call_against_sig`.
+pub(super) fn call_arg_param_indices(
+    sig: &FnSigInfo,
+    skip_self: bool,
+    args: &[HirCallArg],
+) -> Vec<(usize, usize)> {
+    let offset = usize::from(skip_self && !sig.params.is_empty());
+    let params = &sig.params[offset..];
+    let mut position = 0usize;
+    let mut slots = Vec::new();
+    for (arg_index, arg) in args.iter().enumerate() {
+        let slot = if let Some(label) = &arg.label {
+            params.iter().position(|(name, ..)| name == label)
+        } else {
+            let slot = position;
+            position += 1;
+            Some(slot)
+        };
+        if let Some(local) = slot.filter(|&i| i < params.len()) {
+            slots.push((arg_index, offset + local));
+        }
+    }
+    slots
 }
 
 /// Computes the [`ReturnLoanInfo`] bitmasks for `f` from HIR alone (shared by `slime-check`
@@ -185,6 +215,642 @@ fn contains_mut_view_inner(
                 || contains_mut_view_inner(hir, b, visiting)
         }
         _ => false,
+    }
+}
+
+/// True when values of `ty` have storage slots that can keep borrowed views.
+/// Strings store bytes, not descriptors, so `String` and owned values do not.
+pub(super) fn type_stores_view_loans(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
+    match ty {
+        Ty::View(inner) | Ty::MutView(inner) => type_stores_view_loans(hir, inner),
+        Ty::VecList(elem) | Ty::Set(elem) | Ty::Table(elem) | Ty::Columns(elem) => {
+            contains_return_view_in(hir, elem)
+        }
+        Ty::Map(k, v) | Ty::MapEntry(k, v) => {
+            contains_return_view_in(hir, k) || contains_return_view_in(hir, v)
+        }
+        Ty::Array(elem, _) => contains_return_view_in(hir, elem),
+        Ty::Tuple(fields) => fields.iter().any(|f| contains_return_view_in(hir, f)),
+        Ty::Option(inner) | Ty::RecvState(inner) | Ty::SendOwnedResult(inner)
+        | Ty::RecvWaitResult(inner) | Ty::SendWaitResult(inner) | Ty::WaitEvent(inner) => {
+            contains_return_view_in(hir, inner)
+        }
+        Ty::Result(a, b) => contains_return_view_in(hir, a) || contains_return_view_in(hir, b),
+        Ty::Named(id, args) => hir.structs.get(id).is_some_and(|s| {
+            s.is_view
+                && s.fields.iter().any(|f| {
+                    let mut fty = resolve_hir_type(hir, &f.ty);
+                    if !args.is_empty() {
+                        fty = subst_ty(&fty, args);
+                    }
+                    contains_return_view_in(hir, &fty)
+                })
+        }),
+        _ => false,
+    }
+}
+
+/// The place expression without following call receivers.
+pub(super) fn place_path_from_expr(expr: &HirExpr) -> Option<PlacePath> {
+    match &expr.kind {
+        HirExprKind::Path {
+            segments,
+            res: Resolution::Local(lid),
+        } if segments.len() == 1 => Some(PlacePath::local(*lid)),
+        HirExprKind::Field { base, field, .. } => {
+            let mut place = place_path_from_expr(base)?;
+            place.projs.push(PlaceProj::Field(field.clone()));
+            Some(place)
+        }
+        HirExprKind::Index { base, index } => {
+            let mut place = place_path_from_expr(base)?;
+            place.projs.push(PlaceProj::from_index(index));
+            Some(place)
+        }
+        _ => None,
+    }
+}
+
+/// True when working through a value of this type mutates another container's
+/// storage (named view/mut-view/slice/entry alias, possibly wrapped in Option).
+pub(super) fn type_is_view_alias(ty: &Ty) -> bool {
+    match ty {
+        Ty::View(_) | Ty::MutView(_) | Ty::Slice(_) | Ty::MapEntry(..) => true,
+        Ty::Option(inner) => type_is_view_alias(inner),
+        Ty::Result(ok, err) => type_is_view_alias(ok) || type_is_view_alias(err),
+        _ => false,
+    }
+}
+
+fn expand_storage_place(
+    place: PlacePath,
+    views: &HashMap<LocalId, BorrowedViewInfo>,
+    visited: &mut HashSet<LocalId>,
+    out: &mut Vec<PlacePath>,
+) {
+    if !out
+        .iter()
+        .any(|p| p.root == place.root && p.projs == place.projs)
+    {
+        out.push(place.clone());
+    }
+    let root = place.root;
+    let alias_sources = views
+        .get(&root)
+        .map(|view| view.view_aliases.clone())
+        .unwrap_or_default();
+    if alias_sources.is_empty() || !visited.insert(root) {
+        return;
+    }
+    for source in alias_sources {
+        if source.root == root {
+            continue;
+        }
+        let mut backing = source;
+        backing.projs.extend(place.projs.iter().cloned());
+        expand_storage_place(backing, views, visited, out);
+    }
+    visited.remove(&root);
+}
+
+fn peel_field_index_projections(expr: &HirExpr) -> (Vec<PlaceProj>, &HirExpr) {
+    let mut projs = Vec::new();
+    let mut base = expr;
+    loop {
+        match &base.kind {
+            HirExprKind::Field {
+                base: inner, field, ..
+            } => {
+                projs.push(PlaceProj::Field(field.clone()));
+                base = inner;
+            }
+            HirExprKind::Index {
+                base: inner, index, ..
+            } => {
+                projs.push(PlaceProj::from_index(index));
+                base = inner;
+            }
+            _ => break,
+        }
+    }
+    projs.reverse();
+    (projs, base)
+}
+
+fn append_projected(
+    places: Vec<PlacePath>,
+    projections: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    for mut place in places {
+        place.projs.extend(projections.iter().cloned());
+        if !out.contains(&place) {
+            out.push(place);
+        }
+    }
+}
+
+pub(super) fn callee_resolution(mut callee: &HirExpr) -> Option<&Resolution> {
+    loop {
+        match &callee.kind {
+            HirExprKind::TypeApply { expr, .. } => callee = expr,
+            HirExprKind::Path { res, .. } => return Some(res),
+            _ => return None,
+        }
+    }
+}
+
+struct StoragePlaceCtx<'a> {
+    hir: &'a slime_hir::HirModule,
+    expr_types: &'a crate::checker::HirIdMap<Ty>,
+    fn_sigs: &'a HashMap<DefId, FnSigInfo>,
+    call_trait_ids: &'a crate::checker::HirIdMap<DefId>,
+    views: &'a HashMap<LocalId, BorrowedViewInfo>,
+}
+
+fn collect_loop_break_values(
+    ctx: &StoragePlaceCtx<'_>,
+    block: &HirBlock,
+    projections: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    for stmt in &block.stmts {
+        if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+            collect_break_expr(ctx, expr, projections, out);
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_break_expr(ctx, tail, projections, out);
+    }
+}
+
+fn collect_break_expr(
+    ctx: &StoragePlaceCtx<'_>,
+    expr: &HirExpr,
+    projections: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    match &expr.kind {
+        HirExprKind::Break(Some(value)) => {
+            collect_storage_place_paths(ctx, value, projections, out);
+        }
+        HirExprKind::Block(block) => collect_loop_break_values(ctx, block, projections, out),
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_loop_break_values(ctx, then_branch, projections, out);
+            if let Some(other) = else_branch {
+                collect_break_expr(ctx, other, projections, out);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_break_expr(ctx, &arm.body, projections, out);
+            }
+        }
+        // Nested loops and closures own their break/return edges.
+        HirExprKind::Loop(_)
+        | HirExprKind::For { .. }
+        | HirExprKind::While { .. }
+        | HirExprKind::Closure { .. } => {}
+        _ => {}
+    }
+}
+
+fn collect_storage_place_paths(
+    ctx: &StoragePlaceCtx<'_>,
+    expr: &HirExpr,
+    trailing: &[PlaceProj],
+    out: &mut Vec<PlacePath>,
+) {
+    let (mut projections, base) = peel_field_index_projections(expr);
+    projections.extend_from_slice(trailing);
+    match &base.kind {
+        HirExprKind::Path {
+            segments,
+            res: Resolution::Local(lid),
+        } if segments.len() == 1 => {
+            let mut place = PlacePath::local(*lid);
+            place.projs = projections;
+            expand_storage_place(place, ctx.views, &mut HashSet::new(), out);
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            let mut places = Vec::new();
+            match callee_resolution(callee) {
+                Some(Resolution::Builtin(
+                    BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err,
+                )) => {
+                    if let Some(arg) = args.first() {
+                        collect_storage_place_paths(ctx, &arg.value, &[], &mut places);
+                    }
+                }
+                Some(Resolution::Def(did)) => {
+                    if let Some(sig) = ctx.fn_sigs.get(did) {
+                        for (arg_index, param_index) in
+                            call_arg_param_indices(sig, false, args)
+                        {
+                            if sig.return_loans.borrows_param(param_index) {
+                                collect_storage_place_paths(
+                                    ctx,
+                                    &args[arg_index].value,
+                                    &[],
+                                    &mut places,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            append_projected(places, &projections, out);
+        }
+        HirExprKind::MethodCall {
+            base: receiver,
+            method,
+            args,
+            ..
+        } => {
+            if matches!(
+                method.as_str(),
+                "get_mut" | "get" | "first_mut" | "first" | "last_mut" | "last"
+            ) {
+                let projection = match method.as_str() {
+                    "get_mut" | "get" => args
+                        .first()
+                        .map(|arg| PlaceProj::from_index(&arg.value)),
+                    "first_mut" | "first" => Some(PlaceProj::Index(Some(0))),
+                    "last_mut" | "last" => Some(PlaceProj::Index(None)),
+                    _ => None,
+                };
+                let mut places = Vec::new();
+                collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                if let Some(projection) = projection {
+                    for place in &mut places {
+                        place.projs.push(projection.clone());
+                    }
+                }
+                append_projected(places, &projections, out);
+            } else if matches!(
+                method.as_str(),
+                "entry" | "or_insert" | "or_insert_with" | "as_mut_slice"
+            ) {
+                let mut places = Vec::new();
+                collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                append_projected(places, &projections, out);
+            } else {
+                let mut places = Vec::new();
+                let sig = resolve_method_def(
+                    ctx.hir,
+                    receiver,
+                    method,
+                    base.id,
+                    ctx.expr_types,
+                    ctx.call_trait_ids,
+                )
+                .and_then(|mid| ctx.fn_sigs.get(&mid));
+                if let Some(sig) = sig.filter(|sig| !sig.return_loans.is_empty()) {
+                    if sig.return_loans.borrows_param(0) {
+                        collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                    }
+                    for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
+                        if sig.return_loans.borrows_param(param_index) {
+                            collect_storage_place_paths(
+                                ctx,
+                                &args[arg_index].value,
+                                &[],
+                                &mut places,
+                            );
+                        }
+                    }
+                } else if ctx
+                    .expr_types
+                    .get(&base.id)
+                    .is_some_and(type_is_view_alias)
+                {
+                    collect_storage_place_paths(ctx, receiver, &[], &mut places);
+                }
+                append_projected(places, &projections, out);
+            }
+        }
+        HirExprKind::Try(inner) | HirExprKind::TypeApply { expr: inner, .. } => {
+            collect_storage_place_paths(ctx, inner, &projections, out);
+        }
+        HirExprKind::Block(block) => {
+            if let Some(tail) = &block.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
+            }
+        }
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if let Some(tail) = &then_branch.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
+            }
+            if let Some(other) = else_branch {
+                collect_storage_place_paths(ctx, other, &projections, out);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_storage_place_paths(ctx, &arm.body, &projections, out);
+            }
+        }
+        HirExprKind::Loop(block) => {
+            collect_loop_break_values(ctx, block, &projections, out);
+        }
+        HirExprKind::ComptimeFor { body, .. } => {
+            if let Some(tail) = &body.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
+            }
+        }
+        HirExprKind::Provide { body, .. } => {
+            if let Some(tail) = &body.tail {
+                collect_storage_place_paths(ctx, tail, &projections, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolve every storage destination a store operation writes through,
+/// including backing containers reached through mutable view/view-slice aliases,
+/// projections over method- or helper-returned views, and map-entry receivers.
+pub(super) fn storage_place_paths(
+    hir: &slime_hir::HirModule,
+    expr: &HirExpr,
+    expr_types: &crate::checker::HirIdMap<Ty>,
+    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    call_trait_ids: &crate::checker::HirIdMap<DefId>,
+    views: &HashMap<LocalId, BorrowedViewInfo>,
+) -> Vec<PlacePath> {
+    let ctx = StoragePlaceCtx {
+        hir,
+        expr_types,
+        fn_sigs,
+        call_trait_ids,
+        views,
+    };
+    let mut out = Vec::new();
+    collect_storage_place_paths(&ctx, expr, &[], &mut out);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StorageValueRef {
+    Receiver,
+    Arg(usize),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct StorageEffect {
+    pub target: StorageValueRef,
+    pub sources: Vec<StorageValueRef>,
+}
+
+/// Derive storage effects from a call signature: a mutable parameter whose
+/// type can keep views receives the loans carried by view arguments.
+pub(super) fn signature_storage_effects(
+    hir: &slime_hir::HirModule,
+    sig: &FnSigInfo,
+    skip_self: bool,
+    receiver: Option<&HirExpr>,
+    args: &[HirCallArg],
+    expr_types: &crate::checker::HirIdMap<Ty>,
+) -> Vec<StorageEffect> {
+    let bound: Vec<(usize, usize, ParamMode)> = call_arg_param_indices(sig, skip_self, args)
+        .into_iter()
+        .map(|(ai, pidx)| (ai, pidx, sig.params[pidx].1))
+        .collect();
+    let mut targets: Vec<StorageValueRef> = Vec::new();
+    if skip_self && !sig.params.is_empty() && sig.params[0].1 == ParamMode::Mut {
+        if let Some(base) = receiver {
+            if expr_types
+                .get(&base.id)
+                .is_some_and(|ty| type_stores_view_loans(hir, ty))
+            {
+                targets.push(StorageValueRef::Receiver);
+            }
+        }
+    }
+    for &(ai, _, mode) in &bound {
+        if mode == ParamMode::Mut
+            && expr_types
+                .get(&args[ai].value.id)
+                .is_some_and(|ty| type_stores_view_loans(hir, ty))
+        {
+            targets.push(StorageValueRef::Arg(ai));
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let carries_loan = |ty: &Ty| {
+        contains_return_view_in(hir, ty) || (!ty.is_copy(hir) && !matches!(ty, Ty::Error | Ty::Never))
+    };
+    let mut sources: Vec<StorageValueRef> = Vec::new();
+    if skip_self {
+        if let Some(base) = receiver {
+            if expr_types.get(&base.id).is_some_and(carries_loan) {
+                sources.push(StorageValueRef::Receiver);
+            }
+        }
+    }
+    for (ai, arg) in args.iter().enumerate() {
+        if expr_types
+            .get(&arg.value.id)
+            .is_some_and(carries_loan)
+        {
+            sources.push(StorageValueRef::Arg(ai));
+        }
+    }
+    let mut effects = Vec::new();
+    for target in targets {
+        let sources: Vec<_> = sources
+            .iter()
+            .filter(|source| **source != target)
+            .cloned()
+            .collect();
+        if !sources.is_empty() {
+            effects.push(StorageEffect { target, sources });
+        }
+    }
+    effects
+}
+
+/// Arguments written into the receiver's storage by built-in methods.
+pub(super) fn builtin_stored_args(receiver: &Ty, method: &str, arity: usize) -> Vec<usize> {
+    let receiver = match receiver {
+        Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+        other => other,
+    };
+    let slots: &[usize] = match (receiver, method) {
+        (Ty::VecList(_), "push") => &[0],
+        (Ty::VecList(_), "insert") => &[1],
+        (Ty::Map(..), "insert") => &[0, 1],
+        (Ty::Map(..), "entry") => &[0],
+        (Ty::Set(_), "insert") => &[0],
+        (Ty::MapEntry(..), "or_insert") => &[0],
+        (Ty::Columns(_), "push" | "try_push") => &[0],
+        (Ty::Columns(_), "set") => &[1],
+        (Ty::Table(_), "insert" | "try_insert") => &[0],
+        _ => &[],
+    };
+    slots.iter().copied().filter(|&i| i < arity).collect()
+}
+
+/// Visit every `break value` belonging directly to the enclosing loop, not
+/// nested loops or closures.
+pub(super) fn for_each_loop_break_block<'a>(
+    block: &'a HirBlock,
+    visit: &mut impl FnMut(&'a HirExpr),
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                init, else_branch, ..
+            } => {
+                for_each_loop_break_expr(init, visit);
+                if let Some(eb) = else_branch {
+                    for_each_loop_break_block(eb, visit);
+                }
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                for_each_loop_break_expr(target, visit);
+                for_each_loop_break_expr(value, visit);
+            }
+            HirStmtKind::Expr { expr, .. } => for_each_loop_break_expr(expr, visit),
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        for_each_loop_break_expr(tail, visit);
+    }
+}
+
+pub(super) fn for_each_loop_break_expr<'a>(expr: &'a HirExpr, visit: &mut impl FnMut(&'a HirExpr)) {
+    match &expr.kind {
+        HirExprKind::Break(Some(value)) => visit(value),
+        HirExprKind::Block(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+            for_each_loop_break_block(b, visit);
+        }
+        // Nested loops own their breaks. Closures cannot break across calls.
+        HirExprKind::Loop(_)
+        | HirExprKind::While { .. }
+        | HirExprKind::For { .. }
+        | HirExprKind::Closure { .. } => {}
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            for_each_loop_break_expr(cond, visit);
+            for_each_loop_break_block(then_branch, visit);
+            if let Some(e) = else_branch {
+                for_each_loop_break_expr(e, visit);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            for_each_loop_break_expr(scrutinee, visit);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    for_each_loop_break_expr(g, visit);
+                }
+                for_each_loop_break_expr(&arm.body, visit);
+            }
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            for_each_loop_break_expr(callee, visit);
+            for arg in args {
+                for_each_loop_break_expr(&arg.value, visit);
+            }
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            for_each_loop_break_expr(base, visit);
+            for arg in args {
+                for_each_loop_break_expr(&arg.value, visit);
+            }
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            for_each_loop_break_expr(lhs, visit);
+            for_each_loop_break_expr(rhs, visit);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Try(expr)
+        | HirExprKind::Field { base: expr, .. }
+        | HirExprKind::FieldProject { base: expr, .. }
+        | HirExprKind::TypeApply { expr, .. }
+        | HirExprKind::Return(Some(expr)) => for_each_loop_break_expr(expr, visit),
+        HirExprKind::Index { base, index } => {
+            for_each_loop_break_expr(base, visit);
+            for_each_loop_break_expr(index, visit);
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                for_each_loop_break_expr(e, visit);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                for_each_loop_break_expr(e, visit);
+            }
+            if let Some(r) = rest {
+                for_each_loop_break_expr(r, visit);
+            }
+        }
+        HirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                for_each_loop_break_expr(k, visit);
+                for_each_loop_break_expr(v, visit);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            for_each_loop_break_expr(value, visit);
+            for_each_loop_break_expr(count, visit);
+        }
+        HirExprKind::Provide { providers, body } => {
+            for p in providers {
+                for_each_loop_break_expr(p, visit);
+            }
+            for_each_loop_break_block(body, visit);
+        }
+        HirExprKind::Assert { cond, message } => {
+            for_each_loop_break_expr(cond, visit);
+            if let Some(m) = message {
+                for_each_loop_break_expr(m, visit);
+            }
+        }
+        HirExprKind::FormatString { parts } => {
+            for part in parts {
+                if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                    for_each_loop_break_expr(expr, visit);
+                }
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                for_each_loop_break_expr(s, visit);
+            }
+            if let Some(e) = end {
+                for_each_loop_break_expr(e, visit);
+            }
+        }
+        HirExprKind::EnumShorthand { args, .. } => {
+            if let Some(args) = args {
+                for arg in args {
+                    for_each_loop_break_expr(&arg.value, visit);
+                }
+            }
+        }
+        HirExprKind::Literal(_)
+        | HirExprKind::Path { .. }
+        | HirExprKind::Return(None)
+        | HirExprKind::Break(None)
+        | HirExprKind::Continue
+        | HirExprKind::Error => {}
     }
 }
 
@@ -739,13 +1405,6 @@ fn check_mut_return_slots(
                 check_mut_return_slots(hir, &arm.body, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
             }
         }
-        (_, HirExprKind::Loop(body)) => {
-            let mut values = Vec::new();
-            for_each_loop_break_value(body, &mut |value| values.push(value));
-            for value in values {
-                check_mut_return_slots(hir, value, ret_ty, params, param_index_by_local, local_types, expr_types, diags);
-            }
-        }
         (Ty::Tuple(ts), HirExprKind::Tuple(es)) => {
             for (t, e) in ts.iter().zip(es.iter()) {
                 check_mut_return_slots(hir, e, t, params, param_index_by_local, local_types, expr_types, diags);
@@ -835,6 +1494,16 @@ fn collect_expr_view_origins(
                 temps.push(expr.span);
             }
         }
+        HirExprKind::Loop(body) => {
+            let mut values = Vec::new();
+            for_each_loop_break_block(body, &mut |value| values.push(value));
+            for value in values {
+                collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+            }
+        }
+        HirExprKind::Break(Some(value)) => {
+            collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+        }
         HirExprKind::Path {
             res: Resolution::Local(lid),
             ..
@@ -901,39 +1570,42 @@ fn collect_expr_view_origins(
             }
         }
         HirExprKind::Call { callee, args, .. } => {
-            if let HirExprKind::Path {
-                res: Resolution::Builtin(sym @ (BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err)),
-                ..
-            } = &callee.kind
-            {
-                if let Some(arg) = args.first() {
-                    let inner_ty = match (sym, expected_ty) {
-                        (BuiltinSym::Some, Some(Ty::Option(t))) => Some(t.as_ref()),
-                        (BuiltinSym::Ok, Some(Ty::Result(ok, _))) => Some(ok.as_ref()),
-                        (BuiltinSym::Err, Some(Ty::Result(_, err))) => Some(err.as_ref()),
-                        _ => None,
-                    };
-                    if inner_ty.is_some_and(contains_return_view)
-                        || (inner_ty.is_none()
-                            && expr_types.get(&arg.value.id).map_or(true, contains_return_view))
-                    {
-                        collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+            if let Some(resolution) = callee_resolution(callee) {
+                match resolution {
+                    Resolution::Builtin(
+                        sym @ (BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
+                    ) => {
+                        if let Some(arg) = args.first() {
+                            let inner_ty = match (sym, expected_ty) {
+                                (BuiltinSym::Some, Some(Ty::Option(t))) => Some(t.as_ref()),
+                                (BuiltinSym::Ok, Some(Ty::Result(ok, _))) => Some(ok.as_ref()),
+                                (BuiltinSym::Err, Some(Ty::Result(_, err))) => Some(err.as_ref()),
+                                _ => None,
+                            };
+                            if inner_ty.is_some_and(contains_return_view)
+                                || (inner_ty.is_none()
+                                    && expr_types
+                                        .get(&arg.value.id)
+                                        .map_or(true, contains_return_view))
+                            {
+                                collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                            }
+                        }
+                        return;
                     }
-                }
-                return;
-            }
-            if let HirExprKind::Path {
-                res: Resolution::Def(did),
-                ..
-            } = &callee.kind
-            {
-                if let Some(sig) = fn_sigs.get(did) {
-                    for (i, arg) in args.iter().enumerate() {
-                        if sig.return_loans.borrows_param(i) {
-                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                    Resolution::Def(did) => {
+                        if let Some(sig) = fn_sigs.get(did) {
+                            for (arg_index, param_index) in
+                                call_arg_param_indices(sig, false, args)
+                            {
+                                if sig.return_loans.borrows_param(param_index) {
+                                    collect_expr_view_origins(hir, &args[arg_index].value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                                }
+                            }
+                            return;
                         }
                     }
-                    return;
+                    _ => {}
                 }
             }
             for arg in args {
@@ -956,9 +1628,9 @@ fn collect_expr_view_origins(
                         if sig.return_loans.borrows_param(0) {
                             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
-                        for (i, arg) in args.iter().enumerate() {
-                            if sig.return_loans.borrows_param(i + 1) {
-                                collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                        for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
+                            if sig.return_loans.borrows_param(param_index) {
+                                collect_expr_view_origins(hir, &args[arg_index].value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                             }
                         }
                         return;
@@ -981,7 +1653,7 @@ fn collect_expr_view_origins(
                 collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
-        HirExprKind::StructLit { fields, .. } => {
+        HirExprKind::StructLit { fields, rest, .. } => {
             if matches!(expected_ty, Some(Ty::View(_) | Ty::MutView(_))) {
                 temps.push(expr.span);
             } else {
@@ -990,17 +1662,17 @@ fn collect_expr_view_origins(
                         collect_expr_view_origins(hir, fexpr, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                     }
                 }
+                if let Some(r) = rest {
+                    collect_expr_view_origins(hir, r, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                }
             }
         }
-        HirExprKind::Loop(body) => {
-            let mut values = Vec::new();
-            for_each_loop_break_value(body, &mut |value| values.push(value));
-            for value in values {
-                collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for arg in args {
+                if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
+                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                }
             }
-        }
-        HirExprKind::Break(Some(value)) => {
-            collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
         }
         _ => {}
     }
@@ -1111,161 +1783,8 @@ pub(super) fn for_each_view_result(expr: &HirExpr, visit: &mut impl FnMut(&HirEx
                 for_each_view_result(tail, visit);
             }
         }
-        HirExprKind::Loop(body) => {
-            let mut values = Vec::new();
-            for_each_loop_break_value(body, &mut |value| values.push(value));
-            for value in values {
-                for_each_view_result(value, visit);
-            }
-        }
-        HirExprKind::Break(Some(value)) => for_each_view_result(value, visit),
         _ => visit(expr),
     }
-}
-
-/// Visits every `break value` that exits the loop body `body`. Nested loops
-/// and closures have their own break targets and are not entered.
-pub(super) fn for_each_loop_break_value<'a>(
-    body: &'a HirBlock,
-    visit: &mut impl FnMut(&'a HirExpr),
-) {
-    fn walk_expr<'a>(expr: &'a HirExpr, visit: &mut impl FnMut(&'a HirExpr)) {
-        match &expr.kind {
-            HirExprKind::Break(Some(value)) => visit(value),
-            HirExprKind::Loop(_)
-            | HirExprKind::While { .. }
-            | HirExprKind::For { .. }
-            | HirExprKind::ComptimeFor { .. }
-            | HirExprKind::Closure { .. }
-            | HirExprKind::Break(None)
-            | HirExprKind::Continue => {}
-            HirExprKind::Block(block) => walk_block(block, visit),
-            HirExprKind::If { cond, then_branch, else_branch } => {
-                walk_expr(cond, visit);
-                walk_block(then_branch, visit);
-                if let Some(other) = else_branch {
-                    walk_expr(other, visit);
-                }
-            }
-            HirExprKind::Match { scrutinee, arms } => {
-                walk_expr(scrutinee, visit);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        walk_expr(guard, visit);
-                    }
-                    walk_expr(&arm.body, visit);
-                }
-            }
-            HirExprKind::Tuple(xs) | HirExprKind::Array(xs) => {
-                for x in xs {
-                    walk_expr(x, visit);
-                }
-            }
-            HirExprKind::ArrayRepeat { value, count, .. } => {
-                walk_expr(value, visit);
-                walk_expr(count, visit);
-            }
-            HirExprKind::MapLit(entries) => {
-                for (key, value) in entries {
-                    walk_expr(key, visit);
-                    walk_expr(value, visit);
-                }
-            }
-            HirExprKind::StructLit { fields, rest, .. } => {
-                for (_, value, _) in fields {
-                    walk_expr(value, visit);
-                }
-                if let Some(rest) = rest {
-                    walk_expr(rest, visit);
-                }
-            }
-            HirExprKind::EnumShorthand { args: Some(args), .. } => {
-                for arg in args {
-                    walk_expr(&arg.value, visit);
-                }
-            }
-            HirExprKind::Unary { expr: value, .. }
-            | HirExprKind::Field { base: value, .. }
-            | HirExprKind::FieldProject { base: value, .. }
-            | HirExprKind::Try(value)
-            | HirExprKind::TypeApply { expr: value, .. }
-            | HirExprKind::Return(Some(value)) => walk_expr(value, visit),
-            HirExprKind::Binary { lhs, rhs, .. } => {
-                walk_expr(lhs, visit);
-                walk_expr(rhs, visit);
-            }
-            HirExprKind::Range { start, end, .. } => {
-                if let Some(start) = start {
-                    walk_expr(start, visit);
-                }
-                if let Some(end) = end {
-                    walk_expr(end, visit);
-                }
-            }
-            HirExprKind::Index { base, index } => {
-                walk_expr(base, visit);
-                walk_expr(index, visit);
-            }
-            HirExprKind::Call { callee, args, .. } => {
-                walk_expr(callee, visit);
-                for arg in args {
-                    walk_expr(&arg.value, visit);
-                }
-            }
-            HirExprKind::MethodCall { base, args, .. } => {
-                walk_expr(base, visit);
-                for arg in args {
-                    walk_expr(&arg.value, visit);
-                }
-            }
-            HirExprKind::Assert { cond, message } => {
-                walk_expr(cond, visit);
-                if let Some(message) = message {
-                    walk_expr(message, visit);
-                }
-            }
-            HirExprKind::Provide { providers, body } => {
-                for provider in providers {
-                    walk_expr(provider, visit);
-                }
-                walk_block(body, visit);
-            }
-            HirExprKind::FormatString { parts } => {
-                for part in parts {
-                    if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
-                        walk_expr(expr, visit);
-                    }
-                }
-            }
-            HirExprKind::Literal(_)
-            | HirExprKind::Path { .. }
-            | HirExprKind::EnumShorthand { args: None, .. }
-            | HirExprKind::Return(None)
-            | HirExprKind::Error => {}
-        }
-    }
-    fn walk_block<'a>(block: &'a HirBlock, visit: &mut impl FnMut(&'a HirExpr)) {
-        for stmt in &block.stmts {
-            match &stmt.kind {
-                HirStmtKind::Let { init, else_branch, .. } => {
-                    walk_expr(init, visit);
-                    if let Some(other) = else_branch {
-                        walk_block(other, visit);
-                    }
-                }
-                HirStmtKind::Assign { target, value, .. } => {
-                    walk_expr(target, visit);
-                    walk_expr(value, visit);
-                }
-                HirStmtKind::Expr { expr, .. } => walk_expr(expr, visit),
-                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
-            }
-        }
-        if let Some(tail) = &block.tail {
-            walk_expr(tail, visit);
-        }
-    }
-    walk_block(body, visit);
 }
 
 fn extract_place_path(expr: &HirExpr) -> Option<(LocalId, Vec<String>)> {
@@ -1422,6 +1941,7 @@ pub(super) fn check_caller_loans(
     mut_access_exprs: &HashSet<slime_hir::HirId>,
     move_access_exprs: &HashSet<slime_hir::HirId>,
     views: &HashMap<LocalId, BorrowedViewInfo>,
+    closure_captures: &HashMap<LocalId, ClosureCaptures>,
     body: &HirBlock,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -1471,12 +1991,15 @@ pub(super) fn check_caller_loans(
         mut_access_exprs,
         move_access_exprs,
         views,
+        closure_captures,
         name_to_local,
         from_constraints,
         loans_by_local,
         loan_owners: HashSet::new(),
         tuple_loans_by_local: HashMap::new(),
         conditional_writes: false,
+        branch_depth: 0,
+        closure_depth: 0,
         loops: LoopBindings::default(),
         branches: loan_flow::Branches::new(),
         joins: HashMap::new(),
@@ -1515,12 +2038,15 @@ struct LoanAnalyzer<'a> {
     mut_access_exprs: &'a HashSet<slime_hir::HirId>,
     move_access_exprs: &'a HashSet<slime_hir::HirId>,
     views: &'a HashMap<LocalId, BorrowedViewInfo>,
+    closure_captures: &'a HashMap<LocalId, ClosureCaptures>,
     name_to_local: HashMap<String, LocalId>,
     from_constraints: HashMap<LocalId, Vec<LocalId>>,
     loans_by_local: HashMap<LocalId, Vec<Loan>>,
     loan_owners: HashSet<LocalId>,
     tuple_loans_by_local: HashMap<LocalId, Vec<Vec<Loan>>>,
     conditional_writes: bool,
+    branch_depth: usize,
+    closure_depth: usize,
     loops: LoopBindings,
     branches: loan_flow::Branches<Vec<Loan>>,
     joins: HashMap<slime_hir::HirId, LoanSnapshot>,
@@ -1610,6 +2136,34 @@ impl<'a> LoanAnalyzer<'a> {
         true
     }
 
+    fn add_alias_place_loan(
+        &self,
+        place: &PlacePath,
+        mutable: bool,
+        origin: Span,
+        out: &mut Vec<Loan>,
+    ) {
+        Self::push_loan(
+            out,
+            Loan {
+                slot: 0,
+                owner: place.root,
+                fields: Vec::new(),
+                mutable,
+                origin,
+            },
+        );
+        if let Some(existing) = self.loans_by_local.get(&place.root) {
+            for loan in existing {
+                let mut merged = loan.clone();
+                merged.slot = 0;
+                merged.mutable |= mutable;
+                merged.origin = origin;
+                Self::push_loan(out, merged);
+            }
+        }
+    }
+
     fn collect_expr_loans(&self, expr: &HirExpr, out: &mut Vec<Loan>, include_self_view: bool) {
         if self.projected_loans(expr, &[], out) {
             return;
@@ -1641,10 +2195,23 @@ impl<'a> LoanAnalyzer<'a> {
                     );
                 }
             }
-            HirExprKind::StructLit { fields, .. } => {
+            HirExprKind::StructLit { fields, rest, .. } => {
                 for (_, fexpr, _) in fields {
                     self.collect_expr_loans(fexpr, out, include_self_view);
                 }
+                if let Some(rest) = rest {
+                    self.collect_expr_loans(rest, out, include_self_view);
+                }
+            }
+            HirExprKind::Loop(body) => {
+                let mut values = Vec::new();
+                for_each_loop_break_block(body, &mut |value| values.push(value));
+                for value in values {
+                    self.collect_expr_loans(value, out, include_self_view);
+                }
+            }
+            HirExprKind::Break(Some(value)) => {
+                self.collect_expr_loans(value, out, include_self_view);
             }
             HirExprKind::Index { base, index } => {
                 if matches!(index.kind, HirExprKind::Range { .. })
@@ -1693,63 +2260,63 @@ impl<'a> LoanAnalyzer<'a> {
                     self.collect_expr_loans(&arm.body, out, include_self_view);
                 }
             }
-            HirExprKind::Loop(body) => {
-                let mut values = Vec::new();
-                for_each_loop_break_value(body, &mut |value| values.push(value));
-                for value in values {
-                    self.collect_expr_loans(value, out, include_self_view);
-                }
-            }
-            HirExprKind::Break(Some(value)) => {
-                self.collect_expr_loans(value, out, include_self_view);
-            }
-            HirExprKind::Tuple(elems) => {
+            HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
                 for e in elems {
                     self.collect_expr_loans(e, out, include_self_view);
                 }
             }
+            HirExprKind::ArrayRepeat { value, .. } => {
+                self.collect_expr_loans(value, out, include_self_view);
+            }
+            HirExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.collect_expr_loans(k, out, include_self_view);
+                    self.collect_expr_loans(v, out, include_self_view);
+                }
+            }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for arg in args {
+                    self.collect_expr_loans(&arg.value, out, include_self_view);
+                }
+            }
             HirExprKind::Call { callee, args, .. } => {
-                if let HirExprKind::Path {
-                    res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
-                    ..
-                } = &callee.kind
-                {
-                    if let Some(arg) = args.first() {
-                        self.collect_expr_loans(&arg.value, out, include_self_view);
+                match callee_resolution(callee) {
+                    Some(Resolution::Builtin(
+                        BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err,
+                    )) => {
+                        if let Some(arg) = args.first() {
+                            self.collect_expr_loans(&arg.value, out, include_self_view);
+                        }
                     }
-                    return;
-                }
-                if matches!(
-                    &callee.kind,
-                    HirExprKind::Path {
-                        res: Resolution::Builtin(BuiltinSym::FnFmtInto),
-                        ..
+                    Some(Resolution::Builtin(BuiltinSym::FnFmtInto)) => {
+                        if let Some(arg) = args.first() {
+                            self.add_place_loan(&arg.value, false, expr.span, out);
+                        }
                     }
-                ) {
-                    if let Some(arg) = args.first() {
-                        self.add_place_loan(&arg.value, false, expr.span, out);
-                    }
-                    return;
-                }
-                if let HirExprKind::Path {
-                    res: Resolution::Def(did),
-                    ..
-                } = &callee.kind
-                {
-                    if let Some(sig) = self.fn_sigs.get(did) {
-                        if !sig.return_loans.is_empty() {
-                            for (i, arg) in args.iter().enumerate() {
-                                if sig.return_loans.borrows_param(i) {
-                                    self.add_place_loan(
-                                        &arg.value,
-                                        sig.return_loans.borrows_mut(i),
-                                        expr.span,
-                                        out,
-                                    );
+                    Some(Resolution::Def(did)) => {
+                        if let Some(sig) = self.fn_sigs.get(did) {
+                            if !sig.return_loans.is_empty() {
+                                for (arg_index, param_index) in
+                                    call_arg_param_indices(sig, false, args)
+                                {
+                                    if sig.return_loans.borrows_param(param_index) {
+                                        self.add_place_loan(
+                                            &args[arg_index].value,
+                                            sig.return_loans.borrows_mut(param_index),
+                                            expr.span,
+                                            out,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                    Some(Resolution::Variant(..)) => {
+                        for arg in args {
+                            self.collect_expr_loans(&arg.value, out, include_self_view);
+                        }
+                    }
+                    _ => {}
                 }
             }
             HirExprKind::MethodCall {
@@ -1758,6 +2325,21 @@ impl<'a> LoanAnalyzer<'a> {
                 args,
                 ..
             } => {
+                if method == "iter" && args.is_empty() {
+                    self.collect_expr_loans(base, out, false);
+                    return;
+                }
+                if method == "clone"
+                    && args.is_empty()
+                    && self
+                        .expr_types
+                        .get(&expr.id)
+                        .is_some_and(|t| contains_return_view_in(self.hir, t))
+                {
+                    self.collect_expr_loans(base, out, false);
+                    return;
+                }
+                let mut loans_from_sig = false;
                 if let Some(mid) = resolve_method_def(
                     self.hir,
                     base,
@@ -1768,6 +2350,7 @@ impl<'a> LoanAnalyzer<'a> {
                 ) {
                     if let Some(sig) = self.fn_sigs.get(&mid) {
                         if !sig.return_loans.is_empty() {
+                            loans_from_sig = true;
                             if sig.return_loans.borrows_param(0) {
                                 self.add_place_loan(
                                     base,
@@ -1776,11 +2359,11 @@ impl<'a> LoanAnalyzer<'a> {
                                     out,
                                 );
                             }
-                            for (i, arg) in args.iter().enumerate() {
-                                if sig.return_loans.borrows_param(i + 1) {
+                            for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
+                                if sig.return_loans.borrows_param(param_index) {
                                     self.add_place_loan(
-                                        &arg.value,
-                                        sig.return_loans.borrows_mut(i + 1),
+                                        &args[arg_index].value,
+                                        sig.return_loans.borrows_mut(param_index),
                                         expr.span,
                                         out,
                                     );
@@ -1788,24 +2371,87 @@ impl<'a> LoanAnalyzer<'a> {
                             }
                         }
                     }
-                } else if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
-                    && matches!(self.expr_types.get(&base.id), Some(Ty::VecList(elem))
-                        if contains_return_view_in(self.hir, elem))
-                {
-                    // The element has left the vector. Keep its backing
-                    // loans, without borrowing the vacated vector slot.
-                    self.collect_expr_loans(base, out, false);
-                } else if let Some(is_mut) = collection_return_loan(
-                    self.hir,
-                    self.expr_types,
-                    base,
-                    method,
-                    self.expr_types.get(&expr.id),
-                ) {
-                    if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
-                        self.collect_expr_loans(base, out, include_self_view);
-                    } else {
-                        self.add_place_loan(base, is_mut, expr.span, out);
+                }
+                if !loans_from_sig {
+                    if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
+                        && self.expr_types.get(&base.id).is_some_and(|base_ty| {
+                            let base_ty = match base_ty {
+                                Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                                other => other,
+                            };
+                            match base_ty {
+                                Ty::VecList(elem) | Ty::Table(elem) => {
+                                    contains_return_view_in(self.hir, elem)
+                                }
+                                Ty::Map(_, elem) => contains_return_view_in(self.hir, elem),
+                                _ => false,
+                            }
+                        })
+                    {
+                        // The element has left the collection. Keep its backing
+                        // loans, without borrowing the vacated slot.
+                        self.collect_expr_loans(base, out, false);
+                    } else if self
+                        .expr_types
+                        .get(&expr.id)
+                        .is_some_and(type_is_view_alias)
+                    {
+                        let places = storage_place_paths(
+                            self.hir,
+                            expr,
+                            self.expr_types,
+                            self.fn_sigs,
+                            self.call_trait_ids,
+                            self.views,
+                        );
+                        if !places.is_empty() {
+                            let mutable = self
+                                .expr_types
+                                .get(&expr.id)
+                                .is_some_and(contains_mut_view)
+                                || matches!(
+                                    method.as_str(),
+                                    "as_mut_slice"
+                                        | "get_mut"
+                                        | "first_mut"
+                                        | "last_mut"
+                                        | "entry"
+                                        | "or_insert"
+                                        | "or_insert_with"
+                                );
+                            for place in places {
+                                self.add_alias_place_loan(
+                                    &place,
+                                    mutable,
+                                    expr.span,
+                                    out,
+                                );
+                            }
+                        } else if let Some(is_mut) = collection_return_loan(
+                            self.hir,
+                            self.expr_types,
+                            base,
+                            method,
+                            self.expr_types.get(&expr.id),
+                        ) {
+                            if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
+                                self.collect_expr_loans(base, out, include_self_view);
+                            } else {
+                                self.add_place_loan(base, is_mut, expr.span, out);
+                            }
+                        }
+                    } else if let Some(is_mut) = collection_return_loan(
+                        self.hir,
+                        self.expr_types,
+                        base,
+                        method,
+                        self.expr_types.get(&expr.id),
+                    ) {
+                        if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
+                            self.collect_expr_loans(base, out, include_self_view);
+                        } else {
+                            self.add_place_loan(base, is_mut, expr.span, out);
+                        }
                     }
                 }
             }
@@ -1867,10 +2513,18 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
-    fn bind_pat_loans(&mut self, pat: &HirPattern, loans: Vec<Loan>) {
-        if loans.is_empty() {
-            return;
+    fn binding_value_loans(&self, local: LocalId, loans: &[Loan]) -> Vec<Loan> {
+        if self.views.get(&local).is_some_and(|v| !v.fields.is_empty()) {
+            loans.to_vec()
+        } else {
+            loans.iter().cloned().map(|mut loan| {
+                loan.slot = 0;
+                loan
+            }).collect()
         }
+    }
+
+    fn bind_pat_loans(&mut self, pat: &HirPattern, loans: Vec<Loan>) {
         match &pat.kind {
             HirPatternKind::Binding { local, subpattern, .. } => {
                 let ty_holds_view = self
@@ -1878,7 +2532,8 @@ impl<'a> LoanAnalyzer<'a> {
                     .get(local)
                     .is_some_and(|t| contains_return_view_in(self.hir, t));
                 if ty_holds_view {
-                    self.loans_by_local.insert(*local, loans.clone());
+                    let normalized = self.binding_value_loans(*local, &loans);
+                    self.loans_by_local.insert(*local, normalized);
                 }
                 if let Some(sub) = subpattern {
                     self.bind_pat_loans(sub, loans);
@@ -1900,7 +2555,8 @@ impl<'a> LoanAnalyzer<'a> {
                     for f in fields {
                         if let Some(lid) = f.shorthand_local {
                             if self.local_types.get(&lid).is_some_and(|t| contains_return_view_in(self.hir, t)) {
-                                self.loans_by_local.insert(lid, loans.clone());
+                                let normalized = self.binding_value_loans(lid, &loans);
+                                self.loans_by_local.insert(lid, normalized);
                             }
                         }
                         if let Some(p) = &f.pattern {
@@ -1913,7 +2569,8 @@ impl<'a> LoanAnalyzer<'a> {
                 for f in fields {
                     if let Some(lid) = f.shorthand_local {
                         if self.local_types.get(&lid).is_some_and(|t| contains_return_view_in(self.hir, t)) {
-                            self.loans_by_local.insert(lid, loans.clone());
+                            let normalized = self.binding_value_loans(lid, &loans);
+                            self.loans_by_local.insert(lid, normalized);
                         }
                     }
                     if let Some(p) = &f.pattern {
@@ -2020,7 +2677,13 @@ impl<'a> LoanAnalyzer<'a> {
 
     fn loans_for_init(&self, init: &HirExpr) -> Vec<Loan> {
         let mut loans = self.expr_loans(init);
-        if loans.is_empty() && self.view_projection(init, &[]).is_none() {
+        let tracked_static_place = place_path_from_expr(init)
+            .and_then(|place| self.views.get(&place.root))
+            .is_some_and(|view| view.sources.is_empty());
+        if loans.is_empty()
+            && !tracked_static_place
+            && self.view_projection(init, &[]).is_none()
+        {
             if let Some(init_ty) = self.expr_types.get(&init.id) {
                 if matches!(init_ty, Ty::View(_) | Ty::MutView(_)) {
                     self.add_place_loan(
@@ -2068,6 +2731,175 @@ impl<'a> LoanAnalyzer<'a> {
     fn rewind_loans(&mut self, id: slime_hir::HirId) {
         if let Some(snapshot) = self.rewind.remove(&id) {
             self.loans_by_local.extend(snapshot);
+        }
+    }
+
+    fn record_stored_loans(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
+        let places = storage_place_paths(
+            self.hir,
+            dest,
+            self.expr_types,
+            self.fn_sigs,
+            self.call_trait_ids,
+            self.views,
+        );
+        for place in places {
+            self.record_stored_loans_place(place, value, span);
+        }
+    }
+
+    fn record_stored_loans_place(&mut self, place: PlacePath, value: &HirExpr, span: Span) {
+        let root = place.root;
+        let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
+        if !type_stores_view_loans(self.hir, &root_ty) {
+            return;
+        }
+        let value_ty = self.expr_types.get(&value.id).cloned().unwrap_or(Ty::Error);
+        let value_has_view = contains_return_view_in(self.hir, &value_ty);
+        if !value_has_view && (value_ty.is_copy(self.hir) || matches!(value_ty, Ty::Error | Ty::Never)) {
+            return;
+        }
+        let mut item_loans = self.expr_loans(value);
+        if item_loans.is_empty() && !value_has_view {
+            if let Some((root, fields)) = extract_place_path(value) {
+                item_loans.push(Loan {
+                    slot: 0,
+                    owner: root,
+                    fields,
+                    mutable: false,
+                    origin: value.span,
+                });
+            }
+        }
+        if let Some(allowed) = self.from_constraints.get(&root).cloned() {
+            for loan in &item_loans {
+                if !allowed.contains(&loan.owner) {
+                    let src_name = self.hir.local(loan.owner).map_or("?", |l| l.name.as_str());
+                    let out_name = self.hir.local(root).map_or("?", |l| l.name.as_str());
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "value stored into `{out_name}` borrows from `{src_name}`, which is not listed in its `from` clause"
+                        ))
+                        .with_code("E0409")
+                        .with_primary(span, "loan source not permitted by `from`"),
+                    );
+                }
+            }
+        }
+        let slots: Vec<u32> = match self
+            .views
+            .get(&root)
+            .filter(|view| !view.fields.is_empty())
+        {
+            Some(view) => {
+                let mut slots = Vec::new();
+                for (idx, field) in view.fields.iter().enumerate() {
+                    if view_fields::overlaps(&field.path, &place.projs) {
+                        slots.push(idx as u32 + 1);
+                    }
+                }
+                if slots.is_empty() {
+                    slots.push(0);
+                }
+                slots
+            }
+            None => vec![0],
+        };
+        let entry = self.loans_by_local.entry(root).or_default();
+        for loan in item_loans {
+            for &slot in &slots {
+                let mut stored = loan.clone();
+                stored.slot = slot;
+                Self::push_loan(entry, stored);
+            }
+        }
+        self.loops
+            .record(root, &place.projs, value, self.local_types);
+    }
+
+    fn record_clear_loans(&mut self, base: &HirExpr, expr_id: slime_hir::HirId) {
+        if self.conditional_writes
+            || self.loops.active
+            || self.branch_depth > 0
+            || self.closure_depth > 0
+        {
+            return;
+        }
+        let places = storage_place_paths(
+            self.hir,
+            base,
+            self.expr_types,
+            self.fn_sigs,
+            self.call_trait_ids,
+            self.views,
+        );
+        let mut previous = Vec::new();
+        for place in places {
+            let root = place.root;
+            let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
+            if !type_stores_view_loans(self.hir, &root_ty) {
+                continue;
+            }
+            let slots: Option<Vec<u32>> = self
+                .views
+                .get(&root)
+                .filter(|view| !view.fields.is_empty())
+                .map(|view| {
+                    view.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, field)| view_fields::overlaps(&field.path, &place.projs))
+                        .map(|(idx, _)| idx as u32 + 1)
+                        .collect()
+                });
+            let old = self.loans_by_local.get(&root).cloned().unwrap_or_default();
+            if old.is_empty() {
+                continue;
+            }
+            let entry = self.loans_by_local.get_mut(&root).expect("existing loans");
+            self.branches.changing(root, entry);
+            match &slots {
+                Some(slots) => entry.retain(|loan| !slots.contains(&loan.slot)),
+                None => entry.clear(),
+            }
+            previous.push((root, old));
+        }
+        if !previous.is_empty() {
+            self.rewind.insert(expr_id, previous);
+        }
+    }
+
+    fn apply_signature_storage(
+        &mut self,
+        sig: &FnSigInfo,
+        skip_self: bool,
+        receiver: Option<&HirExpr>,
+        args: &[HirCallArg],
+        span: Span,
+    ) {
+        let effects = signature_storage_effects(
+            self.hir,
+            sig,
+            skip_self,
+            receiver,
+            args,
+            self.expr_types,
+        );
+        for effect in effects {
+            let dest = match effect.target {
+                StorageValueRef::Receiver => receiver,
+                StorageValueRef::Arg(i) => args.get(i).map(|a| &a.value),
+            };
+            let Some(dest) = dest else { continue };
+            for source in effect.sources {
+                let src = match source {
+                    StorageValueRef::Receiver => receiver,
+                    StorageValueRef::Arg(i) => args.get(i).map(|a| &a.value),
+                };
+                if let Some(src) = src {
+                    self.record_stored_loans(dest, src, span);
+                }
+            }
         }
     }
 
@@ -2125,7 +2957,7 @@ impl<'a> LoanAnalyzer<'a> {
                         self.conditional_writes = outer;
                     }
                 }
-                HirStmtKind::Assign { target, value, .. } => {
+                HirStmtKind::Assign { target, op, value } => {
                     self.collect_expr(target);
                     self.collect_expr(value);
                     if let Some((id, path)) = view_fields::field_path(target) {
@@ -2156,12 +2988,23 @@ impl<'a> LoanAnalyzer<'a> {
                             && self.local_types.get(lid).is_some_and(contains_return_view)
                         {
                             self.loops.record(*lid, &[], value, self.local_types);
-                            let new_loans = self.binding_loans(*lid, value);
-                            if !self.conditional_writes && matches!(self.local_types.get(lid), Some(Ty::Str | Ty::Slice(_)))
+                            let view_fields = self
+                                .views
+                                .get(lid)
+                                .filter(|view| !view.fields.is_empty());
+                            let new_loans = if let Some(view) = view_fields {
+                                self.field_loans(view, &[], value)
+                            } else {
+                                self.binding_loans(*lid, value)
+                            };
+                            let tracked_local = self.views.contains_key(lid);
+                            if !self.conditional_writes
                                 && !self.from_constraints.contains_key(lid)
                                 // A tracked slot with no loan holds a static value.
-                                && (!new_loans.is_empty() || matches!(value.kind, HirExprKind::Literal(_))
-                                    || self.view_projection(value, &[]).is_some())
+                                && (!new_loans.is_empty()
+                                    || matches!(value.kind, HirExprKind::Literal(_))
+                                    || self.view_projection(value, &[]).is_some()
+                                    || tracked_local)
                             {
                                 let entry = self.loans_by_local.entry(*lid).or_default();
                                 self.branches.changing(*lid, entry);
@@ -2174,7 +3017,13 @@ impl<'a> LoanAnalyzer<'a> {
                                     Self::push_loan(entry, l);
                                 }
                             }
+                            continue;
                         }
+                    }
+                    if *op == AssignOp::Assign
+                        && !matches!(&target.kind, HirExprKind::Path { .. })
+                    {
+                        self.record_stored_loans(target, value, stmt.span);
                     }
                 }
                 HirStmtKind::Expr { expr, .. } => self.collect_expr(expr),
@@ -2229,6 +3078,7 @@ impl<'a> LoanAnalyzer<'a> {
             } => {
                 self.collect_expr(cond);
                 self.branches.begin();
+                self.branch_depth += 1;
                 self.collect_block(then_branch);
                 self.finish_arm(then_branch.id, self.block_reaches_join(then_branch));
                 if let Some(e) = else_branch {
@@ -2237,6 +3087,7 @@ impl<'a> LoanAnalyzer<'a> {
                 } else {
                     self.branches.finish_arm(&mut self.loans_by_local, true);
                 }
+                self.branch_depth -= 1;
                 self.finish_branch(expr.id);
             }
             HirExprKind::While { cond, body } => {
@@ -2245,9 +3096,11 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::For { binders, iter, body, .. } => {
                 self.collect_expr(iter);
+                let iter_loans = self.expr_loans(iter);
                 let saved = self.name_to_local.clone();
                 for (_, pat) in binders {
                     self.register_pat_names(pat);
+                    self.bind_pat_loans(pat, iter_loans.clone());
                 }
                 self.collect_block(body);
                 self.name_to_local = saved;
@@ -2256,6 +3109,7 @@ impl<'a> LoanAnalyzer<'a> {
                 self.collect_expr(scrutinee);
                 let sc_loans = self.expr_loans(scrutinee);
                 self.branches.begin();
+                self.branch_depth += 1;
                 for arm in arms {
                     let saved = self.name_to_local.clone();
                     self.register_pat_names(&arm.pattern);
@@ -2281,6 +3135,7 @@ impl<'a> LoanAnalyzer<'a> {
                     self.finish_arm(arm.body.id, self.reaches_join(&arm.body));
                     self.name_to_local = saved;
                 }
+                self.branch_depth -= 1;
                 self.finish_branch(expr.id);
             }
             HirExprKind::Call { callee, args, .. } => {
@@ -2289,6 +3144,65 @@ impl<'a> LoanAnalyzer<'a> {
                     self.collect_expr(&a.value);
                 }
                 self.check_call_participants_conflicts(None, args, expr.span);
+                if let Some(Resolution::Def(did)) = callee_resolution(callee) {
+                    if let Some(sig) = self.fn_sigs.get(did).cloned() {
+                        self.apply_signature_storage(&sig, false, None, args, expr.span);
+                    }
+                } else {
+                    let mut caps: Vec<LocalId> = Vec::new();
+                    if let HirExprKind::Path {
+                        res: Resolution::Local(clid),
+                        ..
+                    } = &callee.kind
+                    {
+                        if let Some((_, mut_caps)) = self.closure_captures.get(clid) {
+                            for (cap, _) in mut_caps {
+                                caps.push(*cap);
+                            }
+                        }
+                    } else if let HirExprKind::Closure {
+                        params,
+                        body: callee_body,
+                        ..
+                    } = &callee.kind
+                    {
+                        let mut bound = HashSet::new();
+                        for (_, pat, _) in params {
+                            collect_pat_locals(pat, &mut bound);
+                        }
+                        let mut free = Vec::new();
+                        super::collect_expr_mut_free_locals(
+                            callee_body,
+                            &bound,
+                            &mut free,
+                        );
+                        for (cap, _) in free {
+                            caps.push(cap);
+                        }
+                    }
+                    for cap in caps {
+                        let root_ty =
+                            self.local_types.get(&cap).cloned().unwrap_or(Ty::Error);
+                        if !type_stores_view_loans(self.hir, &root_ty) {
+                            continue;
+                        }
+                        for arg in args {
+                            let ty =
+                                self.expr_types.get(&arg.value.id).cloned().unwrap_or(Ty::Error);
+                            if !contains_return_view_in(self.hir, &ty)
+                                && (ty.is_copy(self.hir)
+                                    || matches!(ty, Ty::Error | Ty::Never))
+                            {
+                                continue;
+                            }
+                            self.record_stored_loans_place(
+                                PlacePath::local(cap),
+                                &arg.value,
+                                expr.span,
+                            );
+                        }
+                    }
+                }
             }
             HirExprKind::MethodCall {
                 base,
@@ -2316,40 +3230,37 @@ impl<'a> LoanAnalyzer<'a> {
                             .is_some_and(|p| matches!(p.1, ParamMode::Mut | ParamMode::Take))
                     });
                 self.check_call_participants_conflicts(Some((base, base_is_mut)), args, expr.span);
-                if method == "push" && args.len() == 1 {
-                    let elem_has_view = match self.expr_types.get(&base.id) {
-                        Some(Ty::VecList(e)) => contains_return_view_in(self.hir, e),
-                        Some(Ty::MutView(inner)) => matches!(
-                            inner.as_ref(),
-                            Ty::VecList(e) if contains_return_view_in(self.hir, e)
-                        ),
-                        _ => false,
-                    };
-                    if elem_has_view {
-                        if let Some((out_lid, _)) = extract_place_path(base) {
-                            let item_loans = self.expr_loans(&args[0].value);
-                            if let Some(allowed) = self.from_constraints.get(&out_lid).cloned() {
-                                for l in &item_loans {
-                                    if !allowed.contains(&l.owner) {
-                                        let src_name = self.hir.local(l.owner).map_or("?", |loc| loc.name.as_str());
-                                        let out_name = self.hir.local(out_lid).map_or("?", |loc| loc.name.as_str());
-                                        self.diags.push(
-                                            Diagnostic::error(format!(
-                                                "value pushed into `{out_name}` borrows from `{src_name}`, which is not listed in its `from` clause"
-                                            ))
-                                            .with_code("E0409")
-                                            .with_primary(args[0].span, "loan source not permitted by `from`"),
-                                        );
-                                    }
-                                }
-                            }
-                            if !item_loans.is_empty() {
-                                let entry = self.loans_by_local.entry(out_lid).or_default();
-                                for l in item_loans {
-                                    Self::push_loan(entry, l);
+                if let Some(mid) = resolve_method_def(
+                    self.hir,
+                    base,
+                    method,
+                    expr.id,
+                    self.expr_types,
+                    self.call_trait_ids,
+                ) {
+                    if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                        self.apply_signature_storage(&sig, true, Some(base), args, expr.span);
+                    }
+                } else {
+                    let recv_ty = self.expr_types.get(&base.id).cloned().unwrap_or(Ty::Error);
+                    for idx in builtin_stored_args(&recv_ty, method, args.len()) {
+                        self.record_stored_loans(base, &args[idx].value, expr.span);
+                    }
+                    if method == "or_insert_with" {
+                        let inner = match &recv_ty {
+                            Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        if matches!(inner, Ty::MapEntry(..)) {
+                            if let Some(arg) = args.first() {
+                                if let HirExprKind::Closure { body, .. } = &arg.value.kind {
+                                    self.record_stored_loans(base, body, expr.span);
                                 }
                             }
                         }
+                    }
+                    if method == "clear" {
+                        self.record_clear_loans(base, expr.id);
                     }
                 }
             }
@@ -2362,7 +3273,9 @@ impl<'a> LoanAnalyzer<'a> {
                 for (_, pat, _) in params {
                     self.register_pat_names(pat);
                 }
+                self.closure_depth += 1;
                 self.collect_expr(e);
+                self.closure_depth -= 1;
                 self.name_to_local = saved;
             }
             HirExprKind::Unary { expr: e, .. }
@@ -2845,6 +3758,11 @@ impl<'a> LoanAnalyzer<'a> {
                     }
                 }
                 self.walk_expr(base, live, emit);
+                if let Some(previous) = self.rewind.remove(&expr.id) {
+                    for (slot, loans) in previous {
+                        self.loans_by_local.insert(slot, loans);
+                    }
+                }
             }
             HirExprKind::Binary { lhs, rhs, .. } => {
                 self.walk_expr(rhs, live, emit);

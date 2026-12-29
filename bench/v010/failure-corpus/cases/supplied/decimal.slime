@@ -1,0 +1,9 @@
+pub fn main() {
+    let small = 0.001f64
+    let large = 1000000000000000000.0f64
+    let x = 19.995f64
+    println("{small}")
+    println("{large}")
+    println("{x}")
+    println(x)
+}

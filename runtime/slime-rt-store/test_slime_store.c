@@ -8,11 +8,27 @@
 
 #include "slime_store.h"
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SLIME_ASAN_TEST 1
+#endif
+#elif defined(__SANITIZE_ADDRESS__)
+#define SLIME_ASAN_TEST 1
+#endif
+#ifdef SLIME_ASAN_TEST
+/* Reuse freed row storage immediately so uninitialized cells remain visible
+ * to the sanitizer instead of being hidden by the quarantine or fill byte. */
+const char *__asan_default_options(void) {
+    return "quarantine_size_mb=0:max_malloc_fill_size=0:max_free_fill_size=0";
+}
+#endif
+
 #include <assert.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -405,6 +421,269 @@ static void test_48_thread_contention(void) {
     cleanup_db_files(path);
 }
 
+#define R07_RESULT_BYTE_LIMIT (64u * 1024u * 1024u)
+
+static void expect_query_range(slime_store_handle_t conn, const char *sql) {
+    slime_store_handle_t st = 0;
+    slime_store_handle_t rows = 0x12345678ULL; /* must be reset even on failure */
+    assert(slime_store_v1_prepare(conn, sql, &st) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_ERR_RANGE);
+    assert(rows == SLIME_STORE_HANDLE_INVALID);
+    int db_err = 0, ext_err = 0;
+    char msg[256];
+    assert(slime_store_v1_last_error(conn, &db_err, &ext_err, msg, sizeof(msg)) == SLIME_DB_OK);
+    assert(db_err == SLIME_DB_ERR_RANGE);
+    assert(ext_err == SQLITE_TOOBIG);
+    assert(strcmp(msg, "result byte limit exceeded") == 0);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+}
+
+static void expect_rows_three_columns(slime_store_handle_t rows, size_t blob_len,
+                                      const char *text_a, const char *text_c) {
+    uint32_t rc = 0u, cc = 0u;
+    assert(slime_store_v1_rows_row_count(rows, &rc) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_col_count(rows, &cc) == SLIME_DB_OK);
+    assert(rc == 2u && cc == 3u);
+    const uint8_t *p = NULL;
+    size_t len = 0u;
+    assert(slime_store_v1_rows_cell_bytes(rows, 0u, 0u, &p, &len) == SLIME_DB_OK);
+    assert(len == strlen(text_a) && memcmp(p, text_a, len) == 0);
+    assert(slime_store_v1_rows_cell_bytes(rows, 1u, 0u, &p, &len) == SLIME_DB_OK);
+    assert(len == strlen("next") && memcmp(p, "next", len) == 0);
+    assert(slime_store_v1_rows_cell_bytes(rows, 0u, 1u, &p, &len) == SLIME_DB_OK);
+    assert(len == 1u);
+    assert(slime_store_v1_rows_cell_bytes(rows, 1u, 1u, &p, &len) == SLIME_DB_OK);
+    assert(len == blob_len);
+    assert(len == 0u || p[0] == 0u);
+    assert(slime_store_v1_rows_cell_bytes(rows, 0u, 2u, &p, &len) == SLIME_DB_OK);
+    assert(len == strlen(text_c) && memcmp(p, text_c, len) == 0);
+    assert(slime_store_v1_rows_cell_bytes(rows, 1u, 2u, &p, &len) == SLIME_DB_OK);
+    assert(len == strlen("end") && memcmp(p, "end", len) == 0);
+}
+
+static void expect_subsequent_query(slime_store_handle_t conn) {
+    slime_store_handle_t st = 0, rows = 0;
+    int64_t answer = 0;
+    const uint8_t *p = NULL;
+    size_t len = 0;
+    assert(slime_store_v1_prepare(conn, "SELECT 42 AS answer, 'still alive' AS state;", &st) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_OK);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_cell_i64(rows, 0, 0, &answer) == SLIME_DB_OK && answer == 42);
+    assert(slime_store_v1_rows_cell_bytes(rows, 0, 1, &p, &len) == SLIME_DB_OK);
+    assert(len == strlen("still alive") && memcmp(p, "still alive", len) == 0);
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_ERR_STALE_HANDLE);
+}
+
+static void test_rejected_rows_are_disposable(void) {
+    slime_store_handle_t conn = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+
+    /* Prime freed inline storage with a TEXT pointer so the old uninitialized
+     * inline row cleanup would free a stale buffer. */
+    slime_store_handle_t st = 0, rows = 0;
+    assert(slime_store_v1_prepare(conn, "SELECT 'prime' AS x, 'second' AS y;", &st) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+
+    char sql[512];
+    const size_t inline_base = R07_RESULT_BYTE_LIMIT - (size_t)11u; /* names 3 + 8 data bytes */
+    for (int delta = -1; delta <= 1; ++delta) {
+        size_t n = inline_base + (size_t)delta;
+        snprintf(sql, sizeof(sql),
+                 "SELECT 'head' AS a, zeroblob(%zu) AS b, 'tail' AS c;", n);
+        if (delta < 0) {
+            slime_store_handle_t qst = 0;
+            rows = 0;
+            assert(slime_store_v1_prepare(conn, sql, &qst) == SLIME_DB_OK);
+            assert(slime_store_v1_query_owned(qst, 0, &rows) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(qst) == SLIME_DB_OK);
+            uint32_t rc = 0, cc = 0;
+            assert(slime_store_v1_rows_row_count(rows, &rc) == SLIME_DB_OK && rc == 1u);
+            assert(slime_store_v1_rows_col_count(rows, &cc) == SLIME_DB_OK && cc == 3u);
+            const uint8_t *p = NULL;
+            size_t len = 0;
+            assert(slime_store_v1_rows_cell_bytes(rows, 0, 1, &p, &len) == SLIME_DB_OK);
+            assert(len == n && p[0] == 0);
+            assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        } else if (delta == 0) {
+            slime_store_handle_t qst = 0;
+            rows = 0;
+            assert(slime_store_v1_prepare(conn, sql, &qst) == SLIME_DB_OK);
+            assert(slime_store_v1_query_owned(qst, 0, &rows) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(qst) == SLIME_DB_OK);
+            const uint8_t *p = NULL;
+            size_t len = 0;
+            assert(slime_store_v1_rows_cell_bytes(rows, 0, 1, &p, &len) == SLIME_DB_OK);
+            assert(len == n);
+            assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        } else {
+            expect_query_range(conn, sql);
+        }
+        expect_subsequent_query(conn);
+    }
+
+    /* Later row: first row is inline, second row uses attached storage. */
+    const size_t later_base = R07_RESULT_BYTE_LIMIT - (size_t)19u;
+    for (int delta = -1; delta <= 1; ++delta) {
+        size_t n = later_base + (size_t)delta;
+        snprintf(sql, sizeof(sql),
+                 "SELECT a, b, c FROM ("
+                 "SELECT 1 AS k, 'head' AS a, zeroblob(1) AS b, 'tail' AS c "
+                 "UNION ALL SELECT 2, 'next', zeroblob(%zu), 'end'"
+                 ") ORDER BY k;", n);
+        if (delta < 0) {
+            slime_store_handle_t qst = 0;
+            rows = 0;
+            assert(slime_store_v1_prepare(conn, sql, &qst) == SLIME_DB_OK);
+            assert(slime_store_v1_query_owned(qst, 0, &rows) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(qst) == SLIME_DB_OK);
+            expect_rows_three_columns(rows, n, "head", "tail");
+            assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        } else if (delta == 0) {
+            slime_store_handle_t qst = 0;
+            rows = 0;
+            assert(slime_store_v1_prepare(conn, sql, &qst) == SLIME_DB_OK);
+            assert(slime_store_v1_query_owned(qst, 0, &rows) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(qst) == SLIME_DB_OK);
+            const uint8_t *p = NULL;
+            size_t len = 0;
+            assert(slime_store_v1_rows_cell_bytes(rows, 1, 1, &p, &len) == SLIME_DB_OK);
+            assert(len == n);
+            assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        } else {
+            expect_query_range(conn, sql);
+        }
+        expect_subsequent_query(conn);
+    }
+
+    /* More than four columns takes the allocated first-row path. */
+    const size_t wide_n = R07_RESULT_BYTE_LIMIT - (size_t)14u;
+    snprintf(sql, sizeof(sql),
+             "SELECT 'head' AS a, zeroblob(%zu) AS b, 'x' AS c, 'y' AS d, 'tail' AS e;",
+             wide_n);
+    expect_query_range(conn, sql);
+    expect_subsequent_query(conn);
+
+    /* Supplied 70 MB rejected row on both first and later row paths. */
+    const size_t huge = 70u * 1000u * 1000u;
+    snprintf(sql, sizeof(sql),
+             "SELECT 'head' AS a, zeroblob(%zu) AS b, 'tail' AS c;", huge);
+    expect_query_range(conn, sql);
+    expect_subsequent_query(conn);
+    snprintf(sql, sizeof(sql),
+             "SELECT a, b, c FROM ("
+             "SELECT 1 AS k, 'head' AS a, zeroblob(1) AS b, 'tail' AS c "
+             "UNION ALL SELECT 2, 'next', zeroblob(%zu), 'end'"
+             ") ORDER BY k;", huge);
+    expect_query_range(conn, sql);
+    expect_subsequent_query(conn);
+
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
+static void test_multirow_growth_and_ceiling(void) {
+    slime_store_handle_t conn = 0;
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+
+    /* Twenty 5-column rows exercise heap rows and pointer-array growth. */
+    slime_store_handle_t st = 0, rows = 0;
+    assert(slime_store_v1_prepare(conn,
+        "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<20) "
+        "SELECT i AS a, 'row-' || i AS b, x'00ff' AS c, 1.5 AS d, NULL AS e "
+        "FROM t ORDER BY i;", &st) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_OK);
+    uint32_t rr = 0, cc = 0;
+    assert(slime_store_v1_rows_row_count(rows, &rr) == SLIME_DB_OK && rr == 20u);
+    assert(slime_store_v1_rows_col_count(rows, &cc) == SLIME_DB_OK && cc == 5u);
+    for (uint32_t r = 0; r < 20u; ++r) {
+        int64_t a = 0;
+        double d = 0.0;
+        uint8_t t = 99;
+        const uint8_t *p = NULL;
+        size_t len = 0;
+        char want[32];
+        snprintf(want, sizeof(want), "row-%u", r + 1u);
+        assert(slime_store_v1_rows_cell_i64(rows, r, 0, &a) == SLIME_DB_OK && a == (int64_t)(r + 1u));
+        assert(slime_store_v1_rows_cell_bytes(rows, r, 1, &p, &len) == SLIME_DB_OK);
+        assert(len == strlen(want) && memcmp(p, want, len) == 0);
+        assert(slime_store_v1_rows_cell_bytes(rows, r, 2, &p, &len) == SLIME_DB_OK);
+        assert(len == 2u && p[0] == 0u && p[1] == 0xffu);
+        assert(slime_store_v1_rows_cell_f64(rows, r, 3, &d) == SLIME_DB_OK && d == 1.5);
+        assert(slime_store_v1_rows_cell_type(rows, r, 4, &t) == SLIME_DB_OK && t == SLIME_DB_VAL_NULL);
+    }
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_ERR_STALE_HANDLE);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+
+    /* Inline first row, then pointer-array growth from 1 to 16 to 32. */
+    assert(slime_store_v1_prepare(conn,
+        "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<20) "
+        "SELECT 'r' || i AS a, zeroblob(i) AS b, i AS c FROM t ORDER BY i;", &st) == SLIME_DB_OK);
+    assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_OK);
+    assert(slime_store_v1_rows_row_count(rows, &rr) == SLIME_DB_OK && rr == 20u);
+    assert(slime_store_v1_rows_col_count(rows, &cc) == SLIME_DB_OK && cc == 3u);
+    for (uint32_t r = 0; r < 20u; ++r) {
+        const uint8_t *p = NULL;
+        size_t len = 0;
+        int64_t c = 0;
+        char want[32];
+        snprintf(want, sizeof(want), "r%u", r + 1u);
+        assert(slime_store_v1_rows_cell_bytes(rows, r, 0, &p, &len) == SLIME_DB_OK);
+        assert(len == strlen(want) && memcmp(p, want, len) == 0);
+        assert(slime_store_v1_rows_cell_bytes(rows, r, 1, &p, &len) == SLIME_DB_OK);
+        assert(len == (size_t)(r + 1u));
+        for (size_t k = 0; k < len; ++k) assert(p[k] == 0u);
+        assert(slime_store_v1_rows_cell_i64(rows, r, 2, &c) == SLIME_DB_OK && c == (int64_t)(r + 1u));
+    }
+    assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+
+    /* Heap first row and a later row at/over the ceiling with extra columns. */
+    const size_t base = R07_RESULT_BYTE_LIMIT - 25u; /* 5 names + 11 + 9 bytes */
+    for (int delta = -1; delta <= 1; ++delta) {
+        char sql[512];
+        snprintf(sql, sizeof(sql),
+            "SELECT a,b,c,d,e FROM ("
+            "SELECT 1 AS k, 'head' AS a, zeroblob(1) AS b, 'x' AS c, 'y' AS d, 'tail' AS e "
+            "UNION ALL SELECT 2, 'next', zeroblob(%zu), 'x', 'y', 'end') ORDER BY k;",
+            base + (size_t)delta);
+        if (delta <= 0) {
+            assert(slime_store_v1_prepare(conn, sql, &st) == SLIME_DB_OK);
+            assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_OK);
+            assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+            const uint8_t *p = NULL;
+            size_t len = 0;
+            assert(slime_store_v1_rows_cell_bytes(rows, 1, 1, &p, &len) == SLIME_DB_OK);
+            assert(len == base + (size_t)delta && p[0] == 0u);
+            assert(slime_store_v1_rows_free(rows) == SLIME_DB_OK);
+        } else {
+            expect_query_range(conn, sql);
+        }
+        expect_subsequent_query(conn);
+    }
+
+    /* 17 published heap rows, then row 18 exceeds the ceiling after growth. */
+    assert(slime_store_v1_prepare(conn,
+        "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<18) "
+        "SELECT i AS a, zeroblob(CASE WHEN i<18 THEN 3500000 ELSE 8000000 END) AS b, "
+        "'x' AS c, 'y' AS d, 'z' AS e FROM t ORDER BY i;", &st) == SLIME_DB_OK);
+    rows = 0x12345678ULL;
+    assert(slime_store_v1_query_owned(st, 0, &rows) == SLIME_DB_ERR_RANGE);
+    assert(rows == SLIME_STORE_HANDLE_INVALID);
+    int db_err = 0, ext_err = 0;
+    char msg[256];
+    assert(slime_store_v1_last_error(conn, &db_err, &ext_err, msg, sizeof(msg)) == SLIME_DB_OK);
+    assert(db_err == SLIME_DB_ERR_RANGE && ext_err == SQLITE_TOOBIG);
+    assert(strcmp(msg, "result byte limit exceeded") == 0);
+    assert(slime_store_v1_finalize(st) == SLIME_DB_OK);
+    expect_subsequent_query(conn);
+
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+}
+
 int main(void) {
     test_legacy_v006();
     test_v1_conformance(":memory:", "memory");
@@ -416,6 +695,8 @@ int main(void) {
 
     test_canon_json();
     test_48_thread_contention();
+    test_rejected_rows_are_disposable();
+    test_multirow_growth_and_ceiling();
     printf("slime-rt-store v1 C11 + WAL-FULL + 48-thread contention + JSON canon tests PASS\n");
     return 0;
 }

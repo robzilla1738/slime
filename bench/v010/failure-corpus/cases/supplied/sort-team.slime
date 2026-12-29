@@ -1,0 +1,10 @@
+struct Team { names: Vec<String> }
+
+pub fn main() {
+    let mut teams: Vec<Team> = Vec.new()
+    teams.push(Team { names: ["bo".to_string(), "al".to_string()] })
+    for mut t in teams {
+        t.names.sort_by(|a, b| a.len() < b.len())
+    }
+    println(teams[0].names[0])
+}

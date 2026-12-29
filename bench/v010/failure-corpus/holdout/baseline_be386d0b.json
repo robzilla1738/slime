@@ -1,0 +1,475 @@
+{
+  "baseline": "v0.1.0/integration@be386d0b",
+  "cases": {
+    "holdout/assign_owner_after_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "assign_owner_after_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 10.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 345.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 8.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-assign-holdout-assign\nholdout-assign-holdout-assign\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "holdout/assign_owner_live_view": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [
+            {
+              "code": "E0404",
+              "end_byte": 171,
+              "end_col": 20,
+              "end_line": 5,
+              "file": "assign_owner_live_view.slime",
+              "labels": [
+                {
+                  "file": "assign_owner_live_view.slime",
+                  "message": "conflicting access to `current` while `seen` is still live",
+                  "start_col": 13,
+                  "start_line": 5,
+                  "style": "primary"
+                },
+                {
+                  "file": "assign_owner_live_view.slime",
+                  "message": "`current` borrowed by `seen` here",
+                  "start_col": 16,
+                  "start_line": 4,
+                  "style": "secondary"
+                }
+              ],
+              "message": "cannot move `current` while `seen` holds an active borrowed view of `current`",
+              "severity": "error",
+              "start_byte": 164,
+              "start_col": 13,
+              "start_line": 5
+            }
+          ],
+          "exit": 1,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "assign_owner_live_view.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "pass"
+    },
+    "holdout/loop_break_text_after_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "loop_break_text_after_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 21.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-break-holdout-break\nafter\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 259.8,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-break-holdout-break\nafter\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 9.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-break-holdout-break\nafter\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "holdout/loop_break_text_live_view": {
+      "diffs": [
+        "check exit 0 != 1",
+        "missing expected diagnostic[0] E0404 at loop_break_text_live_view.slime:4:34"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "loop_break_text_live_view.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "fail"
+    },
+    "holdout/push_view_mutate_owner": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [
+            {
+              "code": "E0404",
+              "end_byte": 188,
+              "end_col": 11,
+              "end_line": 6,
+              "file": "push_view_mutate_owner.slime",
+              "labels": [
+                {
+                  "file": "push_view_mutate_owner.slime",
+                  "message": "conflicting access to `buffer` while `kept` is still live",
+                  "start_col": 5,
+                  "start_line": 6,
+                  "style": "primary"
+                },
+                {
+                  "file": "push_view_mutate_owner.slime",
+                  "message": "`buffer` borrowed by `kept` here",
+                  "start_col": 16,
+                  "start_line": 4,
+                  "style": "secondary"
+                }
+              ],
+              "message": "cannot mutate `buffer` while `kept` holds an active borrowed view of `buffer`",
+              "severity": "error",
+              "start_byte": 182,
+              "start_col": 5,
+              "start_line": 6
+            },
+            {
+              "code": "E0409",
+              "end_byte": 213,
+              "end_col": 17,
+              "end_line": 7,
+              "file": "push_view_mutate_owner.slime",
+              "labels": [
+                {
+                  "file": "push_view_mutate_owner.slime",
+                  "message": "view used here after owner was mutated",
+                  "start_col": 13,
+                  "start_line": 7,
+                  "style": "primary"
+                },
+                {
+                  "file": "push_view_mutate_owner.slime",
+                  "message": "`buffer` mutated/refilled here",
+                  "start_col": 5,
+                  "start_line": 6,
+                  "style": "secondary"
+                },
+                {
+                  "file": "push_view_mutate_owner.slime",
+                  "message": "borrowed string initialized here",
+                  "start_col": 16,
+                  "start_line": 5,
+                  "style": "secondary"
+                }
+              ],
+              "message": "borrowed view `kept` was invalidated by mutation/refill of `buffer`",
+              "severity": "error",
+              "start_byte": 209,
+              "start_col": 13,
+              "start_line": 7
+            }
+          ],
+          "exit": 1,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "push_view_mutate_owner.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "pass"
+    },
+    "holdout/push_view_use_before_mutate": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "push_view_use_before_mutate.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 10.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 280.9,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 6.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-push-holdout-push-holdout\nafter\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "holdout/take_owner_after_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "take_owner_after_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 10.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-take-holdout-take\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 253.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-take-holdout-take\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 7.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-take-holdout-take\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "holdout/take_owner_live_view": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [
+            {
+              "code": "E0404",
+              "end_byte": 221,
+              "end_col": 24,
+              "end_line": 8,
+              "file": "take_owner_live_view.slime",
+              "labels": [
+                {
+                  "file": "take_owner_live_view.slime",
+                  "message": "conflicting access to `parcel` while `seen` is still live",
+                  "start_col": 18,
+                  "start_line": 8,
+                  "style": "primary"
+                },
+                {
+                  "file": "take_owner_live_view.slime",
+                  "message": "`parcel` borrowed by `seen` here",
+                  "start_col": 16,
+                  "start_line": 7,
+                  "style": "secondary"
+                }
+              ],
+              "message": "cannot move `parcel` while `seen` holds an active borrowed view of `parcel`",
+              "severity": "error",
+              "start_byte": 215,
+              "start_col": 18,
+              "start_line": 8
+            },
+            {
+              "code": "E0409",
+              "end_byte": 239,
+              "end_col": 17,
+              "end_line": 9,
+              "file": "take_owner_live_view.slime",
+              "labels": [
+                {
+                  "file": "take_owner_live_view.slime",
+                  "message": "view used here after owner was mutated",
+                  "start_col": 13,
+                  "start_line": 9,
+                  "style": "primary"
+                },
+                {
+                  "file": "take_owner_live_view.slime",
+                  "message": "`parcel` mutated/refilled here",
+                  "start_col": 18,
+                  "start_line": 8,
+                  "style": "secondary"
+                },
+                {
+                  "file": "take_owner_live_view.slime",
+                  "message": "borrowed string initialized here",
+                  "start_col": 16,
+                  "start_line": 7,
+                  "style": "secondary"
+                }
+              ],
+              "message": "borrowed view `seen` was invalidated by mutation/refill of `parcel`",
+              "severity": "error",
+              "start_byte": 235,
+              "start_col": 13,
+              "start_line": 9
+            }
+          ],
+          "exit": 1,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "take_owner_live_view.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "pass"
+    },
+    "holdout/vec_index_store_view_after_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "vec_index_store_view_after_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 14.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-index-holdout-index\nafter\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 229.4,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-index-holdout-index\nafter\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 8.3,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "holdout-index-holdout-index\nafter\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "holdout/vec_index_store_view_mutate": {
+      "diffs": [
+        "check exit 0 != 1",
+        "missing expected diagnostic[0] E0404 at vec_index_store_view_mutate.slime:6:5"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "vec_index_store_view_mutate.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "fail"
+    }
+  },
+  "commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+  "slime_sha256": "46dfcbfff2048cab34e9bdd8e7dd60f150d88ff68286583e51d8973b0ba44406",
+  "slime_version": "slime 0.0.10",
+  "summary": {
+    "pass": 8,
+    "fail": 2
+  }
+}

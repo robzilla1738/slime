@@ -1,0 +1,9 @@
+fn main() {
+    let mut text = String.from("holdout-break-holdout-break")
+    let parts = text.split("zz")
+    println(parts[0])
+    let mut moved = loop { break text }
+    moved.clear()
+    moved.push_str("after")
+    println(moved)
+}
