@@ -3,6 +3,19 @@
 set -euo pipefail
 profile=${1:?expected compiler profile}
 platform=${2:?expected host platform}
+# Keep local checkout and registry paths out of compiler line tables.
+if [[ -z ${CARGO_ENCODED_RUSTFLAGS+x} && -n ${RUSTFLAGS:-} ]]; then
+  read -r -a flags <<< "${RUSTFLAGS:-}"
+  CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")
+fi
+for mapping in "$HOME=/home/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$(pwd -P)=/src/slime"; do
+  CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}--remap-path-prefix=$mapping"
+done
+export CARGO_ENCODED_RUSTFLAGS
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+if [[ "$platform" == macos-* ]]; then
+  export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
+fi
 build=(cargo build --locked --release -p slime-cli --bin slime)
 case "$profile" in
   standard) ;;

@@ -51,13 +51,7 @@ name="slime-$version-${rev:0:12}-$platform"
 root="$work/$name"
 data="$root/share/slime"
 mkdir -p "$root/bin" "$data/tools" "$data/runtime/slime-rt-web"
-install -m755 "$compiler" "$root/bin/slime"
-if [[ "$platform" == "macos-arm64" ]]; then
-  /usr/bin/strip -x "$root/bin/slime"
-  /usr/bin/codesign --force --sign - "$root/bin/slime"
-else
-  strip "$root/bin/slime"
-fi
+bash tools/dist/stage-compiler.sh "$compiler" "$root" "$work" "$epoch"
 install -m755 tools/dist/verify.sh "$root/bin/slime-verify"
 install -m755 tools/dist/smoke.sh "$root/bin/slime-smoke"
 install -m755 tools/dist/check-upgrade.sh "$root/bin/slime-check-upgrade"
@@ -71,7 +65,7 @@ install -m755 tools/test_std.sh "$data/tools/test_std.sh"
 if [[ "$platform" == "linux-x86_64" ]]; then
   ldd "$root/bin/slime" | sed -E 's/ \(0x[0-9a-f]+\)//g' > "$root/dependencies.txt"
 else
-  otool -L "$root/bin/slime" > "$root/dependencies.txt"
+  (cd "$root" && otool -L bin/slime > dependencies.txt)
 fi
 cp tools/bundle_web.mjs "$data/tools/"
 bash tools/dist/stage-runtime.sh "$data"
@@ -116,5 +110,7 @@ trap 'rm -rf "$work" "$check"' EXIT
 tar xzf "$work/$name.tar.gz" -C "$check"
 "$check/$name/bin/slime-smoke"
 bash tools/dist/verify-dispatch.sh "$check/$name/bin/slime"
+mkdir -p "$out/symbols"
+cp "$work/symbols/$name.tar.gz" "$work/symbols/$name.tar.gz.sha256" "$out/symbols/"
 cp "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" "$out/"
 echo "$out/$name.tar.gz"
