@@ -210,3 +210,51 @@ Direct CLI baseline at base for the audit reproductions:
 Consequently the public `tasks(max: N, running: M)` syntax, native running limit and native
 deadlock report remain unimplemented; the committed `r09_task_admission` and `r09_task_graphs`
 suites include failing native deadlock assertions as the required proof and are not weakened.
+
+## Independent review by alder
+
+I recommend accepting `60788ec79d43c8e19d823d506ee22c0ab3b0fb98`.
+I built the CLI in a detached checkout on macOS arm64 with one Cargo
+build job in 2m35s. SHA-256 of the debug CLI was
+`e1383df937931623ec88af44969ff08515170250e16065f0b5bd51db9521df51`.
+The trial merges against `d077135a` and `bf668e56` were clean.
+
+Before reading the submitted tests I chose a four-child relay that
+needs two slot refills, a nested join and a parked receiver. It must
+produce 42 with two live children and one running permit. Reducing
+the live limit to one must report the stuck task and its receive wait.
+I also used an admission expression with a counted side effect and a
+failure between a parked sibling and a queued assertion.
+
+```sh
+cargo build --locked -p slime-cli
+python3 -B docs/v0.1.0/evidence/orders/R09/review/review.py target/debug/slime
+```
+
+All 138 independent observations passed with a 12-second execution
+watchdog and a separate 90-second build limit. The nonparking control
+on VM and Wasm checked the single evaluation, all 8,192 increments
+and lack of overlap. JIT and native each ran five cases four times on
+one, two and four workers. A sixth case on two and four workers required
+two children to execute together, counted all twelve completions and
+rejected more than two concurrent children.
+
+The queued assertion and post-join sentinel never printed on failure.
+The JIT preserved the first child's OutOfBounds or DivideByZero cause
+under the outer Panic. Native standalone reported the scope Panic and
+exited 105. Its diagnostic exposes no child code, so the native check
+verifies cancellation, no spurious deadlock and the outer failure.
+Independent run SHA-256 was
+`8eecb806b58c1d5b0678d4e3a4306ca2d62100ca09a5c29128be2efbac16b125`.
+
+I also repeated the single-worker CLI command above, including all
+20 admission, channel, graph and replay cases, in 47.68 s of test time.
+The C runtime limit suite passed ASan and UBSan. I regenerated the
+30,729 representatives and read the counting and scheduler changes.
+The two full representative sweeps remain the builder's evidence.
+
+| Local log | SHA-256 |
+|---|---|
+| CLI | `059e08cde290dcdc15d73e17ba1404953f9014b9f82491219e9ddc4e9884b507` |
+| C limit suite | `b3d1f17cb7ec02825e97424f37241ede53e002bec3f98f7bb9fa88144c66e00f` |
+| Graph generation | `488cefb7f6a2f5909f0ac6f83e0c231488bdfc30d0596577b06833bc15524cb4` |
