@@ -247,6 +247,16 @@
     "tools/dist/stage-compiler.sh",
     "tools/dist/test_stage_compiler.py"
    ]
+  },
+  "R18": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
+   "since": "2026-12-29T13:01:04Z",
+   "until": "2026-12-30T01:01:04Z",
+   "writes": [
+    "bench/v009/everyday/run_exam.py",
+    "tools/ci_perf_guard.py"
+   ]
   }
  },
  "held": {},
