@@ -259,3 +259,30 @@ fn store(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_object_data_is_compact_and_restored_exactly() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("slime-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let source = dir.join("object");
+        let entry = dir.join("unit0");
+        let restored = dir.join("restored");
+        let key = blake3::hash(b"unchanged input");
+        let data = b"repeated object sections and symbol names".repeat(1024);
+        fs::write(&source, &data)?;
+        store(&entry, &key, &source)?;
+        assert!(entry.metadata()?.len() < data.len() as u64 / 2);
+        restore(&entry, &key, &restored)?;
+        assert_eq!(fs::read(&restored)?, data);
+        assert!(restore(&entry, &blake3::hash(b"different input"), &restored).is_err());
+        let mut packed = fs::read(&entry)?;
+        packed.truncate(packed.len() / 2);
+        fs::write(&entry, packed)?;
+        assert!(restore(&entry, &key, &restored).is_err());
+        fs::remove_dir_all(dir)
+    }
+}
