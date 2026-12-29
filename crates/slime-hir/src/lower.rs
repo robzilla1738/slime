@@ -1139,7 +1139,7 @@ impl<'a> LowerCtx<'a> {
             attrs,
             span,
             hash,
-            from_std: self.is_std_source || self.names.is_std_file(span.file),
+            from_std: self.is_std_item(span),
         });
         id
     }
@@ -1412,7 +1412,6 @@ impl<'a> LowerCtx<'a> {
     fn load_std_module_into(
         &mut self,
         mod_name: &str,
-        file: slime_diagnostics::FileId,
         span: Span,
         width: PointerWidth,
         missing_diag: bool,
@@ -1423,7 +1422,7 @@ impl<'a> LowerCtx<'a> {
             return cached.clone();
         }
         let empty_scopes = crate::ModuleScopes::default();
-        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, file) else {
+        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, span.file) else {
             if missing_diag {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -1557,7 +1556,6 @@ impl<'a> LowerCtx<'a> {
             };
             let Some(exports) = self.load_std_module_into(
                 &mod_name,
-                span.file,
                 span,
                 width,
                 true,
@@ -1616,7 +1614,6 @@ impl<'a> LowerCtx<'a> {
                 }
                 let _ = self.load_std_module_into(
                     mod_name,
-                    file,
                     Span::new(file, 0, 0),
                     width,
                     false,

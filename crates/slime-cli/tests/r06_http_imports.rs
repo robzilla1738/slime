@@ -104,7 +104,8 @@ fn public_std_modules_import_in_both_editions() {
     for entry in fs::read_dir(std_dir).expect("standard library") {
         let path = entry.expect("module entry").path();
         if path.extension().is_some_and(|ext| ext == "slime") {
-            modules.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            let module = path.file_stem().and_then(|name| name.to_str()).expect("UTF-8 module name");
+            modules.push(module.to_owned());
         }
     }
     modules.sort();
