@@ -2,13 +2,16 @@
 
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core_ast import parse
 from core_interp import interpret
 from h04_features import bindings, project, validate
+from lean_bridge import ensure_oleans
 
 
 class FeatureTests(unittest.TestCase):
@@ -47,6 +50,15 @@ class FeatureTests(unittest.TestCase):
             if item.repair:
                 with self.subTest(item=item.reason):
                     self.assertEqual(interpret(parse(item.repair))["value"], 1)
+
+    @patch("lean_bridge.subprocess.run")
+    def test_stale_compilation_never_proves_a_new_rule(self, run):
+        run.return_value.returncode = 0
+        with TemporaryDirectory() as folder:
+            for module in ("CoreSlime", "Eval"):
+                (Path(folder) / f"{module}.olean").write_bytes(b"stale")
+            ensure_oleans("lean", folder)
+            self.assertEqual(run.call_count, 2)
 
 
 if __name__ == "__main__":
