@@ -162,6 +162,14 @@
  },
  "held": {},
  "provisional": {
+  "E01": {
+   "at": "2026-12-29T06:37:12Z",
+   "author": "willow",
+   "commit": "167fbaa46b9f2ebfd7aaff7615808b5781305ddc",
+   "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
+   "open": "hardware: six kinds of graphics chip (NVIDIA, AMD, Intel, Apple, Qualcomm and ARM); only Apple M1 Pro physically measured; NVIDIA, AMD, Intel, Qualcomm and ARM physical runs remain open",
+   "reviewer": "orchid"
+  },
   "E08": {
    "at": "2026-12-29T06:33:16Z",
    "author": "yarrow",
@@ -188,14 +196,6 @@
   }
  },
  "review": {
-  "E01": {
-   "agent": "willow",
-   "branch": "v0.1.0/work/E01-can-a-gpu-match-the-cpu-bit-for-bit-at-a",
-   "commit": "2bc420035017a901592b71d0e5e38504b951f68a",
-   "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
-   "since": "2026-12-29T05:46:30Z",
-   "submitted": "2026-12-29T06:16:22Z"
-  },
   "E02": {
    "agent": "basil",
    "branch": "v0.1.0/work/E02-can-multicore-runs-replay-from-lock-orde",
