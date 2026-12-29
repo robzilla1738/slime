@@ -105,3 +105,28 @@ fn mixed_map_set_transactions_match_dense_rows_on_all_backends() {
         assert!(run.status.success(), "{target:?}: {}", String::from_utf8_lossy(&run.stderr));
     }
 }
+
+#[test]
+fn isolated_standard_map_does_not_import_itself_from_a_regular_source_file() {
+    let source = format!(
+        "{}\n{}",
+        include_str!("../../../std/map.slime"),
+        r#"pub fn exercise() -> bool {
+    let mut keys: Set<u32> = Set.new()
+    assert keys.insert(4u32)
+    keys.remove(4u32)
+}"#
+    );
+    let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), &source);
+    assert!(!parsed.diagnostics.has_errors(), "parse standard map");
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), "map", &parsed.module);
+    assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+    assert_eq!(
+        hir.fns
+            .values()
+            .filter(|function| function.name.ends_with("erase_index"))
+            .count(),
+        1,
+        "the standalone standard module must not import itself"
+    );
+}
