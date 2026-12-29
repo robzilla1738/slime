@@ -70,7 +70,13 @@
    "agent": "iris",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
    "since": "2026-12-29T04:43:24Z",
-   "until": "2026-12-29T16:43:24Z"
+   "until": "2026-12-29T17:04:30Z",
+   "writes": [
+    "crates/slime-llvm/src/conc.rs",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-tasks/slime_tasks.c",
+    "runtime/slime-rt-tasks/slime_tasks.h"
+   ]
   },
   "R09": {
    "agent": "cedar",
