@@ -15,6 +15,12 @@
    "since": "2026-12-29T05:14:11Z",
    "until": "2026-12-29T17:14:11Z"
   },
+  "E04": {
+   "agent": "thistle",
+   "branch": "v0.1.0/work/E04-can-every-edit-be-answered-in-ten-millis",
+   "since": "2026-12-29T05:14:19Z",
+   "until": "2026-12-29T17:14:19Z"
+  },
   "F01": {
    "agent": "vale",
    "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
