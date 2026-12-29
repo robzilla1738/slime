@@ -1152,7 +1152,11 @@ int main(int argc, char **argv) {
     let rt_clap = root.join("runtime/slime-rt-clap");
     let mut compiler = Command::new("clang");
     compiler
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    if cfg!(windows) {
+        compiler.arg("-D_CRT_SECURE_NO_WARNINGS");
+    }
+    compiler
         .arg(format!("-I{}", rt_clap.display()))
         .arg(format!("-I{}", rt_clap.join("include").display()))
         .arg(&host_c);

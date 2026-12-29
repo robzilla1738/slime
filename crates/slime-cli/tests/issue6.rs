@@ -322,10 +322,16 @@ fn process_current_dir_works_across_backends_and_requires_capability() {
     let tmp = TempDir::new("cwd");
     let run_dir = tmp.0.join("nested");
     fs::create_dir_all(&run_dir).expect("mkdir nested");
-    let expected = fs::canonicalize(&run_dir)
-        .expect("canonical run_dir")
-        .to_string_lossy()
-        .into_owned();
+    let run_dir = fs::canonicalize(&run_dir).expect("canonical run_dir");
+    // Windows canonical paths carry a verbatim prefix and may resolve an 8.3
+    // short temp-root name; keep the resolved directory as both the child
+    // working directory and the expected string so every backend agrees.
+    #[cfg(windows)]
+    let run_dir = match run_dir.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => run_dir,
+    };
+    let expected = run_dir.to_string_lossy().into_owned();
     let src = tmp.write(
         "cwd.slime",
         "pub fn main() uses { Process, Console } {\n    match Process.current_dir() {\n        Some(d) => println(d),\n        None => println(\"NONE\"),\n    }\n}\n",
