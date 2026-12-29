@@ -292,10 +292,6 @@ impl Checker<'_> {
             };
             if !ok {
                 self.type_mismatch(a.span, &want, &got);
-            } else if matches!((inner_receiver, method),
-                (Ty::VecList(_), "push") | (Ty::Map(..) | Ty::Set(_), "insert"))
-            {
-                self.record_move(&a.value, &want);
             }
         }
         if matches!(inner_receiver, Ty::MapEntry(..))
@@ -321,24 +317,7 @@ impl Checker<'_> {
                 self.mut_access_exprs.insert(base.id);
                 self.check_receiver_mut_exclusivity(base, args, span);
                 self.invalidate_place_views(owner, base, None, span);
-                // A Vec<str> contains descriptors. Removing one transfers
-                // the source text's lifetime to the result, independent
-                // of the vector's storage. Track possible sources as rows
-                // are appended, including writes on conditional paths.
-                if method == "push" && args.len() == 1 && self.is_bare_local(base)
-                    && matches!(inner_receiver, Ty::VecList(t) if self.tctx.resolve(t) == Ty::Str)
-                {
-                    let item = &args[0].value;
-                    let sources = self.view_sources(item);
-                    if !sources.is_empty() || self.is_static_view_expr(item) {
-                        let view = self.borrowed_views.entry(owner).or_default();
-                        self.view_branches.changing(owner, view);
-                        loan_flow::Join::join(view, &BorrowedViewInfo {
-                            sources, ..BorrowedViewInfo::default()
-                        });
-                        self.view_loops.record(owner, &[], item, &self.local_types);
-                    }
-                }
+                self.record_builtin_storage(base, inner_receiver, method, args, span);
             } else {
                 let mut diag = Diagnostic::error(format!("{method} requires a mutable collection"))
                     .with_code("E0405")
@@ -348,6 +327,10 @@ impl Checker<'_> {
                 }
                 self.diagnostics.push(diag);
             }
+        } else if matches!(inner_receiver, Ty::MapEntry(..))
+            && matches!(method, "or_insert" | "or_insert_with")
+        {
+            self.record_builtin_storage(base, inner_receiver, method, args, span);
         }
         let elem = match inner_receiver {
             Ty::VecList(t) => Some((false, self.tctx.zonk(t, true))),

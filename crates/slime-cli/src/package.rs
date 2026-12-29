@@ -173,6 +173,7 @@ impl PackageArgs {
 
     /// Executes packaging and prints artifacts (or JSON report).
     pub fn run(&self) -> Result<i32, String> {
+        crate::entry_contract::validate_package_args(self)?;
         let mut meta = resolve_metadata(self)?;
         fs::create_dir_all(&self.out)
             .map_err(|e| format!("failed to create `{}`: {e}", self.out.display()))?;

@@ -1,0 +1,670 @@
+{
+  "baseline": "v0.0.9/integration@4df2efce",
+  "cases": {
+    "counterparts/entry_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "entry_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 19.8,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\n20\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 366.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\n20\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 8.3,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\n20\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "counterparts/insert_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "insert_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 17.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha beta alpha beta alpha beta\n41\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 280.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha beta alpha beta alpha beta\n41\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 8.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha beta alpha beta alpha beta\n41\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "counterparts/loop_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "loop_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 13.9,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 332.3,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 7.0,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\nomega omega omega omega omega\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "counterparts/move_last_use": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "move_last_use.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 14.4,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 315.5,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 7.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "alpha alpha alpha alpha alpha\n0\n20\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "counterparts/sort_direct": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "sort_direct.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 22.7,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "a 10\nb 20\nc 30\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 315.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "a 10\nb 20\nc 30\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 11.8,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "a 10\nb 20\nc 30\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "counterparts/sort_team_local": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "sort_team_local.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 22.4,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "bo\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 265.5,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "bo\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 19.0,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "bo\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "supplied/check-only/entry": {
+      "diffs": [
+        "check exit 0 != 1",
+        "missing expected diagnostic[0] E0404 at entry.slime:5:36"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "entry.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "fail"
+    },
+    "supplied/check-only/insert": {
+      "diffs": [
+        "check exit 0 != 1",
+        "missing expected diagnostic[0] E0404 at insert.slime:6:5",
+        "missing expected diagnostic[1] E0404 at insert.slime:7:5"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "insert.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "fail"
+    },
+    "supplied/check-only/loop": {
+      "diffs": [
+        "check exit 0 != 1",
+        "missing expected diagnostic[0] E0404 at loop.slime:4:30"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "loop.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "fail"
+    },
+    "supplied/clipboard": {
+      "diffs": [
+        "stdout 'sent=4095 received=4095 status=0 exact=1\\nsent=4096 received=4095 status=0 exact=0\\nsent=4097 received=4095 status=0 exact=0\\n' != expected",
+        "exit 1 != 0"
+      ],
+      "observed": {
+        "compile": {
+          "elapsed_ms": 255.8,
+          "exit": 0,
+          "stderr": "",
+          "stdout": "",
+          "timed_out": false
+        },
+        "cwd_unchanged": true,
+        "entries": [
+          "clipboard.c"
+        ],
+        "run": {
+          "elapsed_ms": 62.8,
+          "exit": 1,
+          "stderr": "",
+          "stdout": "sent=4095 received=4095 status=0 exact=1\nsent=4096 received=4095 status=0 exact=0\nsent=4097 received=4095 status=0 exact=0\n",
+          "timed_out": false
+        }
+      },
+      "verdict": "fail"
+    },
+    "supplied/control": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "control.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 19.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "42\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 1366.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "42\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 8.7,
+            "exit": 1,
+            "stderr": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)\n",
+            "stdout": "",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "supplied/controlforever": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "controlforever.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 45.8,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "42\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 1141.3,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "42\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 15.7,
+            "exit": 1,
+            "stderr": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)\n",
+            "stdout": "",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    },
+    "supplied/decimal": {
+      "diffs": [
+        "run vm: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+        "run jit: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+        "run native: line 1 bits 0000000000000000 != 3f50624dd2f1a9fc",
+        "backend outputs differ"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "decimal.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 15.5,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "0.00\nInf\n20.00\n19.995\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 297.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "0.00\nInf\n20.00\n19.995000000000001\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 12.3,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "0.00\nInf\n20.00\n19.995\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "fail"
+    },
+    "supplied/forever": {
+      "diffs": [
+        "run jit: timed out"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "forever.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 8007.7,
+            "exit": null,
+            "stderr": "",
+            "stdout": "",
+            "timed_out": true
+          },
+          "native": {
+            "elapsed_ms": 873.5,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "42\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 7.8,
+            "exit": 1,
+            "stderr": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)\n",
+            "stdout": "",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "fail"
+    },
+    "supplied/http": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "http",
+            "http/slime.toml",
+            "http/src",
+            "http/src/main.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "pass"
+    },
+    "supplied/move": {
+      "diffs": [
+        "check exit 0 != 1",
+        "missing expected diagnostic[0] E0404 at move.slime:6:17"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "move.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "fail"
+    },
+    "supplied/refill": {
+      "diffs": [
+        "run jit: stdout '1\\n' != expected"
+      ],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "refill.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 1019.6,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "1\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 878.9,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "42\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 6.9,
+            "exit": 1,
+            "stderr": "error: vm error: [E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)\n",
+            "stdout": "",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "fail"
+    },
+    "supplied/sort": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "sort.slime"
+          ]
+        },
+        "run": null
+      },
+      "verdict": "pass"
+    },
+    "supplied/sort-team": {
+      "diffs": [],
+      "observed": {
+        "check": {
+          "diagnostics": [],
+          "exit": 0,
+          "stderr": "",
+          "timed_out": false
+        },
+        "final_state": {
+          "cwd_unchanged": true,
+          "entries": [
+            "sort-team.slime"
+          ]
+        },
+        "run": {
+          "jit": {
+            "elapsed_ms": 30.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "bo\n",
+            "timed_out": false
+          },
+          "native": {
+            "elapsed_ms": 381.2,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "bo\n",
+            "timed_out": false
+          },
+          "vm": {
+            "elapsed_ms": 11.1,
+            "exit": 0,
+            "stderr": "",
+            "stdout": "bo\n",
+            "timed_out": false
+          }
+        }
+      },
+      "verdict": "pass"
+    }
+  },
+  "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+  "slime_sha256": "a8d040134b1f852127be07c3445fff560745eed36d83aa5641775b61c5f85aa8",
+  "slime_version": "slime 0.0.8",
+  "summary": {
+    "pass": 11,
+    "fail": 8
+  }
+}

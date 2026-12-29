@@ -5,9 +5,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Embedded Slime standard library sources (math, color, ui, audio, physics2d, io, utf8, json, csv, collections) and verification suite"
 
+[dependencies]
+slime-syntax = { path = "../slime-syntax" }
+
 [dev-dependencies]
 slime-diagnostics = { path = "../slime-diagnostics" }
-slime-syntax = { path = "../slime-syntax" }
 slime-hir = { path = "../slime-hir" }
 slime-check = { path = "../slime-check" }
 slime-lower = { path = "../slime-lower" }

@@ -1,0 +1,8 @@
+fn main() {
+    let mut current = String.from("holdout-assign-holdout-assign")
+    let mut other = String.from("other")
+    let seen = current.as_str()
+    println(seen)
+    other = current
+    println(other)
+}

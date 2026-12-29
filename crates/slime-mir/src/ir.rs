@@ -1563,8 +1563,6 @@ pub enum PrintFormat {
     Bool,
     Signed,
     Unsigned,
-    F32,
-    F64,
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]
