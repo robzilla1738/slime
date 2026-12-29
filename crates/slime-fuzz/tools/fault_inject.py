@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Instrument compiler passes with runtime-selectable planted faults.
 
-The script patches compiler source files in place, builds `slime-cli`, copies
-the binary, and restores every source file before exiting. Each planted fault
+The script instruments an isolated source copy under target/, builds
+`slime-cli` and optionally copies the binary. Each planted fault
 is active only when SLIME_FUZZ_FAULT names its id, so one instrumented build
 can measure all faults. The generated catalog JSON records each fault's pass,
 file, line and description.
@@ -13,18 +13,24 @@ Usage:
   python3 crates/slime-fuzz/tools/fault_inject.py --repo . --dry-run
 """
 import argparse
-import hashlib
+from mutation_matrix import add_matrix
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HELPER = r'''
 #[allow(dead_code)]
 fn __slime_fuzz_fault_active(id: &str) -> bool {
-    std::env::var("SLIME_FUZZ_FAULT").map(|v| v == id).unwrap_or(false)
+    __slime_fuzz_selected() == id
+}
+
+fn __slime_fuzz_selected() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| std::env::var("SLIME_FUZZ_FAULT").unwrap_or_default())
 }
 '''
 
@@ -915,10 +921,26 @@ def apply_patches(p: Patcher):
         p.replace_one(rel, old, new_fn, "gpu", desc)
 
 
-def restore(p: Patcher):
-    for rel, text in p.originals.items():
-        path = p.repo / rel
-        path.write_text(text)
+    add_matrix(p)
+
+
+def instrumented_copy(patcher):
+    """Build from the working sources without ever patching the real checkout."""
+    target = patcher.repo / "target"
+    target.mkdir(exist_ok=True)
+    copy = Path(tempfile.mkdtemp(prefix="fault-compiler-", dir=target))
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=patcher.repo)
+    for item in files.split(b"\0"):
+        if not item:
+            continue
+        rel = os.fsdecode(item)
+        dst = copy / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel in patcher.contents:
+            dst.write_text(patcher.contents[rel])
+        else:
+            shutil.copy2(patcher.repo / rel, dst)
+    return copy
 
 
 def main():
@@ -928,6 +950,7 @@ def main():
     ap.add_argument("--copy-binary")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--release", action="store_true")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     p = Patcher(repo)
@@ -935,7 +958,7 @@ def main():
     # Add fault helper to every modified file.
     for rel in list(p.contents.keys()):
         text = p.contents[rel]
-        if "__slime_fuzz_fault_active" in text and "fn __slime_fuzz_fault_active" not in text:
+        if "__slime_fuzz_" in text and "fn __slime_fuzz_selected" not in text:
             if not text.endswith("\n"):
                 text += "\n"
             text = text + HELPER
@@ -944,7 +967,7 @@ def main():
     used_ids = set()
     for rel, text in p.contents.items():
         import re
-        for m in re.finditer(r'__slime_fuzz_fault_active\("(F\d{3})"\)', text):
+        for m in re.finditer(r'"(F\d{3,})"', text):
             used_ids.add(m.group(1))
     defined_ids = {f["id"] for f in p.faults}
     missing = defined_ids - used_ids
@@ -958,33 +981,27 @@ def main():
         raise SystemExit("--catalog required unless --dry-run")
     catalog = Path(args.catalog)
     catalog.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        for rel, text in p.contents.items():
-            (repo / rel).write_text(text)
-        if not args.skip_build:
-            env = os.environ.copy()
-            proc = subprocess.run(
-                ["cargo", "build", "-p", "slime-cli"],
-                cwd=repo,
-                env=env,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError("instrumented slime-cli build failed")
-            target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(repo / "target")))
-            binary = target_dir / "debug" / "slime"
-            if not binary.is_file():
-                raise RuntimeError(f"missing built binary {binary}")
-            if args.copy_binary:
-                dest = Path(args.copy_binary)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(binary, dest)
-                os.chmod(dest, 0o755)
-        catalog.write_text(json.dumps({"faults": p.faults}, indent=2) + "\n")
-        print(f"wrote {len(p.faults)} faults to {catalog}")
+    copied = instrumented_copy(p)
+    print(f"isolated source: {copied.relative_to(repo)}", flush=True)
+    if not args.skip_build:
+        env = os.environ.copy()
+        # Never put an instrumented build in the normal target directory.
+        target_dir = repo / "target" / "fault-build"
+        env["CARGO_TARGET_DIR"] = str(target_dir)
+        command = ["cargo", "build", "--locked", "-p", "slime-cli"]
+        if args.release:
+            command.append("--release")
+        subprocess.run(command, cwd=copied, env=env, check=True)
+        binary = target_dir / ("release" if args.release else "debug") / "slime"
+        if not binary.is_file():
+            raise RuntimeError(f"missing built binary {binary}")
         if args.copy_binary:
-            print(f"copied instrumented binary to {args.copy_binary}")
-    finally:
-        restore(p)
+            dest = Path(args.copy_binary)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(binary, dest)
+            print(f"copied instrumented binary to {dest}")
+    catalog.write_text(json.dumps({"faults": p.faults}, indent=2) + "\n")
+    print(f"wrote {len(p.faults)} faults to {catalog}")
 
 
 if __name__ == "__main__":
