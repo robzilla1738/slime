@@ -61,6 +61,33 @@ impl ReturnLoanInfo {
     }
 }
 
+/// Map each call argument to the signature parameter slot it supplies.
+/// Labeled arguments select parameters by name; unlabeled arguments fill
+/// parameter positions in order, matching `check_call_against_sig`.
+pub(super) fn call_arg_param_indices(
+    sig: &FnSigInfo,
+    skip_self: bool,
+    args: &[HirCallArg],
+) -> Vec<(usize, usize)> {
+    let offset = usize::from(skip_self && !sig.params.is_empty());
+    let params = &sig.params[offset..];
+    let mut position = 0usize;
+    let mut slots = Vec::new();
+    for (arg_index, arg) in args.iter().enumerate() {
+        let slot = if let Some(label) = &arg.label {
+            params.iter().position(|(name, ..)| name == label)
+        } else {
+            let slot = position;
+            position += 1;
+            Some(slot)
+        };
+        if let Some(local) = slot.filter(|&i| i < params.len()) {
+            slots.push((arg_index, offset + local));
+        }
+    }
+    slots
+}
+
 /// Computes the [`ReturnLoanInfo`] bitmasks for `f` from HIR alone (shared by `slime-check`
 /// and `slime-pkg`'s `.slime.iface.json` emitter).
 pub fn infer_fn_return_loans(hir: &slime_hir::HirModule, f: &HirFn) -> ReturnLoanInfo {
@@ -323,7 +350,7 @@ fn append_projected(
     }
 }
 
-fn callee_resolution(mut callee: &HirExpr) -> Option<&Resolution> {
+pub(super) fn callee_resolution(mut callee: &HirExpr) -> Option<&Resolution> {
     loop {
         match &callee.kind {
             HirExprKind::TypeApply { expr, .. } => callee = expr,
@@ -421,9 +448,16 @@ fn collect_storage_place_paths(
                 }
                 Some(Resolution::Def(did)) => {
                     if let Some(sig) = ctx.fn_sigs.get(did) {
-                        for (i, arg) in args.iter().enumerate() {
-                            if sig.return_loans.borrows_param(i) {
-                                collect_storage_place_paths(ctx, &arg.value, &[], &mut places);
+                        for (arg_index, param_index) in
+                            call_arg_param_indices(sig, false, args)
+                        {
+                            if sig.return_loans.borrows_param(param_index) {
+                                collect_storage_place_paths(
+                                    ctx,
+                                    &args[arg_index].value,
+                                    &[],
+                                    &mut places,
+                                );
                             }
                         }
                     }
@@ -480,9 +514,14 @@ fn collect_storage_place_paths(
                     if sig.return_loans.borrows_param(0) {
                         collect_storage_place_paths(ctx, receiver, &[], &mut places);
                     }
-                    for (i, arg) in args.iter().enumerate() {
-                        if sig.return_loans.borrows_param(i + 1) {
-                            collect_storage_place_paths(ctx, &arg.value, &[], &mut places);
+                    for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
+                        if sig.return_loans.borrows_param(param_index) {
+                            collect_storage_place_paths(
+                                ctx,
+                                &args[arg_index].value,
+                                &[],
+                                &mut places,
+                            );
                         }
                     }
                 } else if ctx
@@ -582,25 +621,10 @@ pub(super) fn signature_storage_effects(
     args: &[HirCallArg],
     expr_types: &crate::checker::HirIdMap<Ty>,
 ) -> Vec<StorageEffect> {
-    let params = if skip_self && !sig.params.is_empty() {
-        &sig.params[1..]
-    } else {
-        &sig.params[..]
-    };
-    let mut bound: Vec<(usize, usize, ParamMode)> = Vec::new();
-    let mut pos = 0usize;
-    for (ai, arg) in args.iter().enumerate() {
-        let slot = if let Some(label) = &arg.label {
-            params.iter().position(|(name, ..)| name == label)
-        } else {
-            let idx = pos;
-            pos += 1;
-            Some(idx)
-        };
-        if let Some(pidx) = slot.filter(|&i| i < params.len()) {
-            bound.push((ai, pidx, params[pidx].1));
-        }
-    }
+    let bound: Vec<(usize, usize, ParamMode)> = call_arg_param_indices(sig, skip_self, args)
+        .into_iter()
+        .map(|(ai, pidx)| (ai, pidx, sig.params[pidx].1))
+        .collect();
     let mut targets: Vec<StorageValueRef> = Vec::new();
     if skip_self && !sig.params.is_empty() && sig.params[0].1 == ParamMode::Mut {
         if let Some(base) = receiver {
@@ -1546,39 +1570,42 @@ fn collect_expr_view_origins(
             }
         }
         HirExprKind::Call { callee, args, .. } => {
-            if let HirExprKind::Path {
-                res: Resolution::Builtin(sym @ (BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err)),
-                ..
-            } = &callee.kind
-            {
-                if let Some(arg) = args.first() {
-                    let inner_ty = match (sym, expected_ty) {
-                        (BuiltinSym::Some, Some(Ty::Option(t))) => Some(t.as_ref()),
-                        (BuiltinSym::Ok, Some(Ty::Result(ok, _))) => Some(ok.as_ref()),
-                        (BuiltinSym::Err, Some(Ty::Result(_, err))) => Some(err.as_ref()),
-                        _ => None,
-                    };
-                    if inner_ty.is_some_and(contains_return_view)
-                        || (inner_ty.is_none()
-                            && expr_types.get(&arg.value.id).map_or(true, contains_return_view))
-                    {
-                        collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+            if let Some(resolution) = callee_resolution(callee) {
+                match resolution {
+                    Resolution::Builtin(
+                        sym @ (BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
+                    ) => {
+                        if let Some(arg) = args.first() {
+                            let inner_ty = match (sym, expected_ty) {
+                                (BuiltinSym::Some, Some(Ty::Option(t))) => Some(t.as_ref()),
+                                (BuiltinSym::Ok, Some(Ty::Result(ok, _))) => Some(ok.as_ref()),
+                                (BuiltinSym::Err, Some(Ty::Result(_, err))) => Some(err.as_ref()),
+                                _ => None,
+                            };
+                            if inner_ty.is_some_and(contains_return_view)
+                                || (inner_ty.is_none()
+                                    && expr_types
+                                        .get(&arg.value.id)
+                                        .map_or(true, contains_return_view))
+                            {
+                                collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                            }
+                        }
+                        return;
                     }
-                }
-                return;
-            }
-            if let HirExprKind::Path {
-                res: Resolution::Def(did),
-                ..
-            } = &callee.kind
-            {
-                if let Some(sig) = fn_sigs.get(did) {
-                    for (i, arg) in args.iter().enumerate() {
-                        if sig.return_loans.borrows_param(i) {
-                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                    Resolution::Def(did) => {
+                        if let Some(sig) = fn_sigs.get(did) {
+                            for (arg_index, param_index) in
+                                call_arg_param_indices(sig, false, args)
+                            {
+                                if sig.return_loans.borrows_param(param_index) {
+                                    collect_expr_view_origins(hir, &args[arg_index].value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                                }
+                            }
+                            return;
                         }
                     }
-                    return;
+                    _ => {}
                 }
             }
             for arg in args {
@@ -1601,9 +1628,9 @@ fn collect_expr_view_origins(
                         if sig.return_loans.borrows_param(0) {
                             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
-                        for (i, arg) in args.iter().enumerate() {
-                            if sig.return_loans.borrows_param(i + 1) {
-                                collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                        for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
+                            if sig.return_loans.borrows_param(param_index) {
+                                collect_expr_view_origins(hir, &args[arg_index].value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                             }
                         }
                         return;
@@ -2253,54 +2280,43 @@ impl<'a> LoanAnalyzer<'a> {
                 }
             }
             HirExprKind::Call { callee, args, .. } => {
-                if let HirExprKind::Path {
-                    res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
-                    ..
-                } = &callee.kind
-                {
-                    if let Some(arg) = args.first() {
-                        self.collect_expr_loans(&arg.value, out, include_self_view);
+                match callee_resolution(callee) {
+                    Some(Resolution::Builtin(
+                        BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err,
+                    )) => {
+                        if let Some(arg) = args.first() {
+                            self.collect_expr_loans(&arg.value, out, include_self_view);
+                        }
                     }
-                    return;
-                }
-                if matches!(
-                    &callee.kind,
-                    HirExprKind::Path {
-                        res: Resolution::Builtin(BuiltinSym::FnFmtInto),
-                        ..
+                    Some(Resolution::Builtin(BuiltinSym::FnFmtInto)) => {
+                        if let Some(arg) = args.first() {
+                            self.add_place_loan(&arg.value, false, expr.span, out);
+                        }
                     }
-                ) {
-                    if let Some(arg) = args.first() {
-                        self.add_place_loan(&arg.value, false, expr.span, out);
-                    }
-                    return;
-                }
-                if let HirExprKind::Path {
-                    res: Resolution::Def(did),
-                    ..
-                } = &callee.kind
-                {
-                    if let Some(sig) = self.fn_sigs.get(did) {
-                        if !sig.return_loans.is_empty() {
-                            for (i, arg) in args.iter().enumerate() {
-                                if sig.return_loans.borrows_param(i) {
-                                    self.add_place_loan(
-                                        &arg.value,
-                                        sig.return_loans.borrows_mut(i),
-                                        expr.span,
-                                        out,
-                                    );
+                    Some(Resolution::Def(did)) => {
+                        if let Some(sig) = self.fn_sigs.get(did) {
+                            if !sig.return_loans.is_empty() {
+                                for (arg_index, param_index) in
+                                    call_arg_param_indices(sig, false, args)
+                                {
+                                    if sig.return_loans.borrows_param(param_index) {
+                                        self.add_place_loan(
+                                            &args[arg_index].value,
+                                            sig.return_loans.borrows_mut(param_index),
+                                            expr.span,
+                                            out,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                } else if matches!(
-                    &callee.kind,
-                    HirExprKind::Path { res: Resolution::Variant(..), .. }
-                ) {
-                    for arg in args {
-                        self.collect_expr_loans(&arg.value, out, include_self_view);
+                    Some(Resolution::Variant(..)) => {
+                        for arg in args {
+                            self.collect_expr_loans(&arg.value, out, include_self_view);
+                        }
                     }
+                    _ => {}
                 }
             }
             HirExprKind::MethodCall {
@@ -2343,11 +2359,11 @@ impl<'a> LoanAnalyzer<'a> {
                                     out,
                                 );
                             }
-                            for (i, arg) in args.iter().enumerate() {
-                                if sig.return_loans.borrows_param(i + 1) {
+                            for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
+                                if sig.return_loans.borrows_param(param_index) {
                                     self.add_place_loan(
-                                        &arg.value,
-                                        sig.return_loans.borrows_mut(i + 1),
+                                        &args[arg_index].value,
+                                        sig.return_loans.borrows_mut(param_index),
                                         expr.span,
                                         out,
                                     );
@@ -3128,11 +3144,7 @@ impl<'a> LoanAnalyzer<'a> {
                     self.collect_expr(&a.value);
                 }
                 self.check_call_participants_conflicts(None, args, expr.span);
-                if let HirExprKind::Path {
-                    res: Resolution::Def(did),
-                    ..
-                } = &callee.kind
-                {
+                if let Some(Resolution::Def(did)) = callee_resolution(callee) {
                     if let Some(sig) = self.fn_sigs.get(did).cloned() {
                         self.apply_signature_storage(&sig, false, None, args, expr.span);
                     }

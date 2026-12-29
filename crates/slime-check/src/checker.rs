@@ -8942,25 +8942,23 @@ impl<'a> Checker<'a> {
         }
         match &expr.kind {
             HirExprKind::Call { callee, args, .. } => {
-                match &callee.kind {
-                    HirExprKind::Path {
-                        res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
-                        ..
-                    } => {
+                match views::callee_resolution(callee) {
+                    Some(Resolution::Builtin(
+                        BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err,
+                    )) => {
                         if let Some(arg) = args.first() {
                             self.collect_view_alias_places(&arg.value, out);
                         }
                     }
-                    HirExprKind::Path {
-                        res: Resolution::Def(did),
-                        ..
-                    } => {
+                    Some(Resolution::Def(did)) => {
                         if let Some(sig) = self.fn_sigs.get(did) {
-                            for (i, arg) in args.iter().enumerate() {
-                                if sig.return_loans.borrows_param(i) {
+                            for (arg_index, param_index) in
+                                views::call_arg_param_indices(sig, false, args)
+                            {
+                                if sig.return_loans.borrows_param(param_index) {
                                     for place in views::storage_place_paths(
                                         self.hir,
-                                        &arg.value,
+                                        &args[arg_index].value,
                                         &self.expr_types,
                                         &self.fn_sigs,
                                         &self.call_trait_ids,
@@ -8987,13 +8985,25 @@ impl<'a> Checker<'a> {
                 .and_then(|mid| self.fn_sigs.get(&mid));
                 if let Some(sig) = sig {
                     if !sig.return_loans.is_empty() {
-                        for (i, input) in
-                            std::iter::once(base.as_ref()).chain(args.iter().map(|a| &a.value)).enumerate()
+                        if sig.return_loans.borrows_param(0) {
+                            for place in views::storage_place_paths(
+                                self.hir,
+                                base,
+                                &self.expr_types,
+                                &self.fn_sigs,
+                                &self.call_trait_ids,
+                                &self.borrowed_views,
+                            ) {
+                                self.add_storage_alias_place(place, out);
+                            }
+                        }
+                        for (arg_index, param_index) in
+                            views::call_arg_param_indices(sig, true, args)
                         {
-                            if sig.return_loans.borrows_param(i) {
+                            if sig.return_loans.borrows_param(param_index) {
                                 for place in views::storage_place_paths(
                                     self.hir,
-                                    input,
+                                    &args[arg_index].value,
                                     &self.expr_types,
                                     &self.fn_sigs,
                                     &self.call_trait_ids,
@@ -9308,17 +9318,21 @@ impl<'a> Checker<'a> {
                 self.collect_view_sources(base, sources);
             }
             HirExprKind::Try(base) => self.collect_view_sources(base, sources),
-            HirExprKind::Call { callee, args, .. } => match &callee.kind {
-                HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err), .. } => {
+            HirExprKind::Call { callee, args, .. } => match views::callee_resolution(callee) {
+                Some(Resolution::Builtin(
+                    BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err,
+                )) => {
                     if let Some(arg) = args.first() {
                         self.collect_view_sources(&arg.value, sources);
                     }
                 }
-                HirExprKind::Path { res: Resolution::Def(did), .. } => {
+                Some(Resolution::Def(did)) => {
                     if let Some(sig) = self.fn_sigs.get(did) {
-                        for (i, arg) in args.iter().enumerate() {
-                            if sig.return_loans.borrows_param(i) {
-                                self.collect_view_sources(&arg.value, sources);
+                        for (arg_index, param_index) in
+                            views::call_arg_param_indices(sig, false, args)
+                        {
+                            if sig.return_loans.borrows_param(param_index) {
+                                self.collect_view_sources(&args[arg_index].value, sources);
                             }
                         }
                     }
@@ -9366,9 +9380,14 @@ impl<'a> Checker<'a> {
                 let sig = views::resolve_method_def(self.hir, base, method, expr.id, &self.expr_types, &self.call_trait_ids)
                     .and_then(|mid| self.fn_sigs.get(&mid));
                 if let Some(sig) = sig {
-                    for (i, input) in std::iter::once(base.as_ref()).chain(args.iter().map(|a| &a.value)).enumerate() {
-                        if sig.return_loans.borrows_param(i) {
-                            self.collect_view_sources(input, sources);
+                    if sig.return_loans.borrows_param(0) {
+                        self.collect_view_sources(base, sources);
+                    }
+                    for (arg_index, param_index) in
+                        views::call_arg_param_indices(sig, true, args)
+                    {
+                        if sig.return_loans.borrows_param(param_index) {
+                            self.collect_view_sources(&args[arg_index].value, sources);
                         }
                     }
                 } else {
