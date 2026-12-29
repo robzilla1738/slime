@@ -23,7 +23,8 @@
 | `8963db9b077841ec8d939354b2bff43728764c39` | Failing-first tests for the reviewer findings (20 tests: 4 failed, 16 passed) |
 | `47a1cb80a02fe3a66f260801c5d8417ee2504f8d` | Fix gate activity enforcement, indented gate-summary parsing, run cancellation, dependent-job recording, mingw C++ package and baseline/evidence inaccuracies |
 | `a7985b99630861b04803fdcf2d7d8a7b9ddb6462` | Second attack control: temporary deliberately broken test for the full run proof |
-| submitted HEAD | Revert of the temporary broken test plus corrected docs/evidence |
+| `fe48884189ece2de48c5e9c89988f14def7b565c` | Revert of the temporary broken test plus corrected baseline/evidence docs |
+| this evidence-only HEAD | Adds exact run IDs/results and external-limit evidence; code/test tree is identical to `fe48884189ece2de48c5e9c89988f14def7b565c` except this file |
 
 The submitted tree changes only `.github/workflows/ci.yml`,
 `.github/workflows/qualify-linux.yml`, `tools/ci.sh`, `tools/ci_result.mjs`,
@@ -144,10 +145,20 @@ by name.
     remains queued. This is a GitHub Actions account/runner concurrency limit,
     not a workflow failure; `gh run watch 52460827858` follows it to the
     completed exact-commit result file.
-- **Revert commit (submitted HEAD)** removes only
-  `tools/tests/ci_attack_probe.test.mjs`; its workflow run is triggered on this
-  exact commit and uses the same non-cancelling workflow. Its completed job
-  results and promotion artifact are attached to that commit/run.
+- **Revert commit `fe48884189ece2de48c5e9c89988f14def7b565c`**, run
+  https://github.com/robzilla1738/slime/actions/runs/52466223584
+  (`pull_request`, fixed non-cancelling workflow; this evidence commit has the
+  identical code/test tree and differs only in this README):
+  - Completed at capture (07:06 UTC): `CI self-check (linux)` **success**,
+    `CI self-check (windows)` **success**, `Cross-compile` success,
+    `Desktop packaging` success, `Windows x86-64 MSVC` success,
+    `Windows clean-machine install...` in progress, and `Linux x86-64` failure
+    matching the known starting baseline. Job artifacts uploaded:
+    `ci-job-desktop-package`, `ci-job-linux`, `ci-job-ci-self-check-windows`,
+    `ci-job-ci-self-check-linux`, `ci-job-cross-targets`,
+    `ci-job-windows-msvc`.
+  - Queued at capture: the four macOS jobs wait on the shared GitHub macOS
+    runner capacity described below; this run is not cancelled.
 - Local macOS ARM64 control on the same trees: the attack tree failed
   `node --test tools/tests/*.test.mjs` (21 tests, 1 failed: deliberately broken
   system probe; log SHA-256
@@ -205,15 +216,20 @@ With pre-existing tracked edits and an untracked sentinel, `bash tools/ci.sh
 - **Base is intentionally red:** 12 reduced-check failures (of 19 checks), 21
   workspace test failures and 3 strict-clippy errors remain; R03–R17 own them,
   all green is the exit condition of R19.
-- **GitHub macOS runner capacity is an external limit.** At capture time the
-  attack run `52460827858` had 7/12 jobs completed (all non-macOS jobs that can
-  start without macOS artifacts), with its four macOS jobs queued behind
-  other agents' runs on the shared account runner limit (5 running, 27 runs
-  with queued macOS jobs). The submitted revert run is triggered on the
-  submitted HEAD with the fixed non-cancelling workflow. Full exact-commit
-  `ci-result-*.json` artifacts will be attached when GitHub assigns those
-  macOS runners; the runs are not cancelled and the workflow fixes remove the
-  prior skipped/missing-job and cancellation failure modes.
+- **GitHub macOS runner capacity is an external limit.** At capture time
+  (06:38 UTC) only **5** macOS jobs were running across the repository while
+  **27** queued CI runs had macOS jobs; 19 of the 20 concurrent job slots were
+  occupied. Attack run `52460827858` had 7/12 jobs completed and its macOS
+  Intel job started at 06:50 UTC (past conda-forge LLVM 23 setup and clippy,
+  in `Build and check the candidate used by integration tests`) while its
+  other three macOS jobs remained queued. Revert run `52466223584` had 6/12
+  jobs completed with identical non-macOS job artifacts and its macOS jobs
+  queued. Both runs remain queued/not cancelled; full exact-commit
+  `ci-result-*.json` artifacts are attached when GitHub assigns those macOS
+  runners (`gh run watch 52460827858`, `gh run watch 52466223584`). The
+  workflow fixes remove the prior skipped/missing-job and cancellation
+  failure modes; all non-macOS jobs and both local macOS controls above are
+  proven now.
 - **macOS Intel toolchain:** uses conda-forge LLVM/Clang/LLD 23.1.7 because
   Homebrew no longer ships x86_64 macOS LLVM 23 bottles; ARM64 keeps Homebrew
   23.1.8. ARM64-only retire microbench scripts explicitly log not-applicable
