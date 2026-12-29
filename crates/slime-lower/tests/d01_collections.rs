@@ -719,3 +719,87 @@ pub fn exercise(clipped: u32) -> u32 {
 fn reverse_drain_clips_before_walking_the_range_and_keeps_two_buffers() {
     check_drops("reversed", REVERSED_DRAIN, 8);
 }
+
+#[test]
+fn draining_ranges_matches_indices_selected_before_mutation() {
+    let module = compile(
+        r#"
+fn check(n:usize, range:Range<usize>) -> u32 {
+    let mut original: Vec<usize> = Vec.with_capacity(n)
+    let mut selected: Vec<usize> = Vec.new()
+    let mut taken: Vec<bool> = Vec.with_capacity(n)
+    for i in 0usize..n { original.push(i); taken.push(false) }
+    for i in range {
+        if i < n {
+            selected.push(i)
+            taken[i] = true
+        }
+    }
+    let removed = original.drain(range)
+    assert removed.len() == selected.len() && original.len() + removed.len() == n
+    for i in 0usize..removed.len() { assert removed[i] == selected[i] }
+    let mut j = 0usize
+    for i in 0usize..n {
+        if !taken[i] {
+            assert original[j] == i
+            j += 1usize
+        }
+    }
+    assert j == original.len()
+    1u32
+}
+pub fn run() -> u32 {
+    let mut cases = 0u32
+    for n in [0usize,1usize,2usize,5usize,11usize,16usize] {
+        for start in [0usize,1usize,4usize,9usize] {
+            for end in [0usize,2usize,8usize,16usize,23usize] {
+                for step in [1usize,2usize,3usize,7usize] {
+                    let r = start..end
+                    cases += check(n,r.step_by(step))
+                    cases += check(n,r.step_by(step).rev())
+                    cases += check(n,r.rev().step_by(step))
+                }
+            }
+        }
+    }
+    assert cases == 1440u32
+    let mut v: Vec<usize> = Vec.new()
+    for i in 0usize..8usize { v.push(i) }
+    let clipped = v.drain((1usize..4294967295usize).rev().step_by(2usize))
+    assert clipped.len() == 3usize && clipped[0usize] == 6usize && clipped[2usize] == 2usize
+    assert v.len() == 5usize && v[4usize] == 7usize
+    cases
+}
+"#,
+    );
+    let mut vm = Vm::new(&module);
+    assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(1440)));
+}
+
+#[test]
+fn scoped_sort_preserves_byte_stride_and_distinguishes_equivalent_keys() {
+    check_drops(
+        "narrow",
+        r#"
+@export
+pub fn exercise(descending: u32) -> u32 {
+    let mut bytes: Vec<u8> = Vec.with_capacity(9usize)
+    for n in [255u8,47u8,11u8,19u8,44u8,10u8,6u8,0u8,253u8] {
+        bytes.push(n)
+    }
+    bytes.sort_by(|a,b| a / 10u8 < b / 10u8)
+    let equal = [6u8,0u8,11u8,19u8,10u8,47u8,44u8,255u8,253u8]
+    for i in 0usize..bytes.len() { assert bytes[i] == equal[i] }
+    if descending == 1u32 {
+        bytes.sort_by(|a,b| b < a)
+        assert bytes[0usize] == 255u8 && bytes[8usize] == 0u8
+        return bytes[2usize].to_u32() - 40u32
+    }
+    bytes.sort_by(|a,b| a < b)
+    assert bytes[0usize] == 0u8 && bytes[8usize] == 255u8
+    bytes[4usize].to_u32() - 10u32
+}
+"#,
+        1,
+    );
+}
