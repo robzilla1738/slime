@@ -1591,9 +1591,6 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        if self.is_std_source {
-            return;
-        }
         let file = module
             .items
             .first()
@@ -1602,6 +1599,12 @@ impl<'a> LowerCtx<'a> {
         let mut seen_methods = std::collections::HashSet::new();
         while let Some(method) = pending_methods.pop() {
             if !seen_methods.insert(method.clone()) {
+                continue;
+            }
+            // A standalone standard module supplies its own inherent impls.
+            // These intrinsics instead call private free functions during MIR
+            // lowering, so their contract modules are required in both modes.
+            if self.is_std_source && !matches!(method.as_str(), "sort_by" | "remove" | "swap_remove") {
                 continue;
             }
             for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
