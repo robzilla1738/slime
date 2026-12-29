@@ -1,0 +1,37 @@
+use std.collections.{sort_buffered_by}
+
+@copy struct Tagged { key: u32, position: u32 }
+
+pub fn main() uses { Clock, Console, Process } {
+    let buffered = Process.arg(1u32) == "buffered"
+    let mut random = 0u32
+    for ch in Process.arg(2u32).as_str().as_bytes() {
+        random = 10u32 * random + (ch.to_u32() - 48u32)
+    }
+    let n = 100000usize
+    let mut original: Vec<u32> = Vec.with_capacity(n)
+    let mut rows: Vec<Tagged> = Vec.with_capacity(n)
+    for i in 0usize..n {
+        random = random.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let key = random % 4093u32
+        rows.push(Tagged { key, position: i.to_u32() })
+        original.push(key)
+    }
+    let start = Clock.now_ns()
+    if buffered {
+        sort_buffered_by(mut rows.as_mut_slice(), |a,b| a.key < b.key)
+    } else {
+        rows.sort_by(|a,b| a.key < b.key)
+    }
+    let elapsed = Clock.now_ns() - start
+    assert rows.len() == n
+    for i in 0usize..n {
+        let row = rows[i]
+        assert original[row.position.to_usize()] == row.key
+        if i > 0usize {
+            let prev = rows[i - 1usize]
+            assert prev.key < row.key || (prev.key == row.key && prev.position < row.position)
+        }
+    }
+    println(elapsed)
+}
