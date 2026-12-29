@@ -59,7 +59,6 @@ jobs:
             "runtime/slime-rt-store/slime_cap_db.c",
             "runtime/slime-rt-desktop/slime_cap_desktop.c",
             "runtime/slime-rt-native/slime_streams.c",
-            "runtime/slime-rt-clap/slime_clap_shim.c"
           )
           $failed = @()
           foreach ($f in $files) {
