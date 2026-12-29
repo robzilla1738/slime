@@ -14,10 +14,7 @@ struct RunResult {
 }
 
 fn temp_case(name: &str, source: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "slime-r09-{name}-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("slime-r09-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create case dir");
     let path = dir.join("main.slime");
@@ -50,7 +47,7 @@ fn wait_with_watchdog(mut child: Child, timeout: Duration) -> RunResult {
     }
 }
 
-fn run_case(path: &PathBuf, backend: &str, timeout: Duration) -> RunResult {
+fn run_case(path: &std::path::Path, backend: &str, timeout: Duration) -> RunResult {
     let child = Command::new(env!("CARGO_BIN_EXE_slime"))
         .args(["run"])
         .arg(path)
@@ -67,10 +64,10 @@ fn refill_source(max: u32, deadline: Option<u64>) -> String {
         Some(ns) => format!("let deadline = Clock.deadline_after_ns({ns}u64)"),
         None => "let deadline = 18446744073709551615u64".to_string(),
     };
-    let uses = if deadline.is_some() { " uses { Clock }" } else { "" };
-    let arg = match deadline {
-        Some(_) => "deadline",
-        None => "deadline",
+    let uses = if deadline.is_some() {
+        " uses { Clock }"
+    } else {
+        ""
     };
     format!(
         r#"pub fn main(){uses} {{
@@ -79,7 +76,7 @@ fn refill_source(max: u32, deadline: Option<u64>) -> String {
     {deadline_line}
     tasks(max: {max}u32) {{
         spawn {{
-            match ch.recv_wait({arg}) {{
+            match ch.recv_wait(deadline) {{
                 RecvWaitResult.Item(v) => {{ let _ = n.fetch_add(v) }},
                 _ => {{}},
             }}
@@ -100,7 +97,10 @@ fn refill_two_and_three_slots_with_deadline_and_without() {
         ("forever", None, Duration::from_secs(6)),
     ] {
         for max in [2u32, 3u32] {
-            let path = temp_case(&format!("refill-{label}-{max}"), &refill_source(max, deadline));
+            let path = temp_case(
+                &format!("refill-{label}-{max}"),
+                &refill_source(max, deadline),
+            );
             for backend in ["jit", "native"] {
                 let result = run_case(&path, backend, timeout);
                 assert!(
@@ -112,7 +112,8 @@ fn refill_two_and_three_slots_with_deadline_and_without() {
                     result.code,
                     Some(0),
                     "{label} max={max} {backend} failed: stdout={:?} stderr={:?}",
-                    result.stdout, result.stderr
+                    result.stdout,
+                    result.stderr
                 );
                 assert_eq!(
                     result.stdout.lines().next(),
@@ -157,7 +158,12 @@ fn nested_groups_progress_while_a_slot_is_released() {
             "nested {backend} hung: stdout={:?} stderr={:?}",
             result.stdout, result.stderr
         );
-        assert_eq!(result.code, Some(0), "nested {backend}: {:?}", result.stderr);
+        assert_eq!(
+            result.code,
+            Some(0),
+            "nested {backend}: {:?}",
+            result.stderr
+        );
         assert_eq!(
             result.stdout.lines().next(),
             Some("42"),
@@ -197,7 +203,8 @@ fn true_deadlock_is_reported_instead_of_hanging() {
             result.code,
             Some(0),
             "deadlock {backend} should fail: stdout={:?} stderr={:?}",
-            result.stdout, result.stderr
+            result.stdout,
+            result.stderr
         );
         assert!(
             result.stderr.contains("task") && result.stderr.contains("recv_wait"),
@@ -250,12 +257,15 @@ fn failed_sibling_cancels_indefinite_parked_work() {
             result.code,
             Some(0),
             "cancelled scope {backend} should fail: stdout={:?} stderr={:?}",
-            result.stdout, result.stderr
+            result.stdout,
+            result.stderr
         );
         assert!(
-            !result.stdout.contains("done") && (result.stderr.contains("trap") || result.stderr.contains("DivideByZero")),
+            !result.stdout.contains("done")
+                && (result.stderr.contains("trap") || result.stderr.contains("DivideByZero")),
             "cancelled scope {backend} lost failure/report: stdout={:?} stderr={:?}",
-            result.stdout, result.stderr
+            result.stdout,
+            result.stderr
         );
     }
 }
@@ -365,7 +375,12 @@ pub fn main() {
             "nested-batch {backend} hung: stdout={:?} stderr={:?}",
             result.stdout, result.stderr
         );
-        assert_eq!(result.code, Some(0), "nested-batch {backend}: {:?}", result.stderr);
+        assert_eq!(
+            result.code,
+            Some(0),
+            "nested-batch {backend}: {:?}",
+            result.stderr
+        );
         assert_eq!(result.stdout.lines().next(), Some("93"));
     }
 }
@@ -395,7 +410,12 @@ fn one_running_permit_is_released_by_parked_children() {
         for backend in ["jit", "native"] {
             let result = run_case(&path, backend, Duration::from_secs(6));
             assert!(!result.timed_out, "{limits} {backend}");
-            assert_eq!(result.code, Some(0), "{limits} {backend}: {}", result.stderr);
+            assert_eq!(
+                result.code,
+                Some(0),
+                "{limits} {backend}: {}",
+                result.stderr
+            );
             assert_eq!(result.stdout.trim(), "42");
         }
     }
@@ -416,14 +436,23 @@ fn both_task_bounds_are_checked_even_when_the_other_one_is_valid() {
             .arg("check")
             .arg(path)
             .output()
-            .unwrap();
+            .expect("check bounds");
         let stderr = String::from_utf8_lossy(&check.stderr);
         let stdout = String::from_utf8_lossy(&check.stdout);
         assert!(!check.status.success(), "accepted {limits}");
-        assert!(stderr.contains("E0424") || stdout.contains("E0424"), "{limits}: {stderr} {stdout}");
-        let bad = if limits.starts_with("running: 1u32,") { "max:" } else { "running:" };
-        assert!(stderr.contains(&format!("tasks({bad}")) || stdout.contains(&format!("tasks({bad}")),
-            "{limits}: {stderr} {stdout}");
+        assert!(
+            stderr.contains("E0424") || stdout.contains("E0424"),
+            "{limits}: {stderr} {stdout}"
+        );
+        let bad = if limits.starts_with("running: 1u32,") {
+            "max:"
+        } else {
+            "running:"
+        };
+        assert!(
+            stderr.contains(&format!("tasks({bad}")) || stdout.contains(&format!("tasks({bad}")),
+            "{limits}: {stderr} {stdout}"
+        );
     }
 }
 
@@ -440,7 +469,11 @@ fn running_does_not_override_live_bound_or_consume_its_high_bit() {
             let result = run_case(&path, backend, Duration::from_secs(8));
             assert!(!result.timed_out, "{limits} {backend}");
             assert_ne!(result.code, Some(0));
-            assert!(result.stderr.contains("recv_wait"), "{limits} {backend}: {}", result.stderr);
+            assert!(
+                result.stderr.contains("recv_wait"),
+                "{limits} {backend}: {}",
+                result.stderr
+            );
         }
     }
     let source = refill_source(2, None).replace("max: 2u32", "max: 9223372036854775808u64");
@@ -454,23 +487,36 @@ fn running_does_not_override_live_bound_or_consume_its_high_bit() {
 
 #[test]
 fn bounded_join_retains_the_child_cause_and_limit_errors_stay_separate() {
-    let path = temp_case("bounded-detail", r#"
+    let path = temp_case(
+        "bounded-detail",
+        r#"
 pub fn rate(limit: i32) {
     tasks(running: 1u32, max: limit) {
         spawn { let sample = 10i32 / (limit - 1i32) }
     }
 }
-"#);
+"#,
+    );
     for backend in ["vm", "jit"] {
         for limit in [0, 1, 2] {
             let result = Command::new(env!("CARGO_BIN_EXE_slime"))
-                .arg("run").arg(&path)
+                .arg("run")
+                .arg(&path)
                 .args(["--fn", "rate", "--backend", backend, "--no-record", "--arg"])
                 .arg(format!("i32:{limit}"))
-                .output().expect("run limit");
+                .output()
+                .expect("run limit");
             let err = String::from_utf8_lossy(&result.stderr);
-            assert_eq!(result.status.success(), limit == 2, "{backend} {limit}: {err}");
-            assert_eq!(err.contains("DivideByZero (2)"), limit == 1, "{backend} {limit}: {err}");
+            assert_eq!(
+                result.status.success(),
+                limit == 2,
+                "{backend} {limit}: {err}"
+            );
+            assert_eq!(
+                err.contains("DivideByZero (2)"),
+                limit == 1,
+                "{backend} {limit}: {err}"
+            );
             if limit != 2 {
                 assert!(err.contains("Panic (5)"), "{backend} {limit}: {err}");
             }
@@ -498,8 +544,16 @@ fn failed_uncle_cancels_a_parent_waiting_to_admit_a_sender() {
         let result = run_case(&path, backend, Duration::from_secs(8));
         assert!(!result.timed_out, "{backend} hung");
         assert_ne!(result.code, Some(0));
-        assert!(result.stderr.contains("Panic (5)"), "{backend}: {}", result.stderr);
-        assert!(!result.stderr.contains("task deadlock"), "{backend}: {}", result.stderr);
+        assert!(
+            result.stderr.contains("Panic (5)"),
+            "{backend}: {}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains("task deadlock"),
+            "{backend}: {}",
+            result.stderr
+        );
         assert!(result.stdout.is_empty());
     }
 }
@@ -540,6 +594,9 @@ pub fn main() {
             "{backend} lost the sibling trap: {}",
             result.stderr
         );
-        assert!(!result.stdout.contains("resumed"), "{backend} resumed after failure");
+        assert!(
+            !result.stdout.contains("resumed"),
+            "{backend} resumed after failure"
+        );
     }
 }

@@ -18,9 +18,10 @@ pub fn group(fail: bool) -> u64 {
     n.load()
 }
 "#;
-    let (hir, checked) = compile_source_with_edition(source, Edition::V05).unwrap();
-    let mut module = lower_to_mir("scoped", &hir, &checked).unwrap();
-    verify_mir(&mut module).unwrap();
+    let (hir, checked) =
+        compile_source_with_edition(source, Edition::V05).expect("check captured group");
+    let mut module = lower_to_mir("scoped", &hir, &checked).expect("lower captured group");
+    verify_mir(&mut module).expect("verify captured group");
     module
 }
 
@@ -39,7 +40,7 @@ fn pending_vm_captures_release_even_when_first_child_fails() {
                 })
             ));
         } else {
-            assert_eq!(answer.unwrap(), Value::U64(5));
+            assert_eq!(answer.expect("run VM group"), Value::U64(5));
         }
         assert_eq!(vm.alloc_count, vm.free_count, "fail={fail}");
     }
@@ -47,7 +48,7 @@ fn pending_vm_captures_release_even_when_first_child_fails() {
 
 #[test]
 fn dynamic_jit_captures_release_in_success_and_failure_paths() {
-    let mut jit = LiveSession::new(program(), JitOptions::default()).unwrap();
+    let mut jit = LiveSession::new(program(), JitOptions::default()).expect("compile JIT group");
     for fail in [false, true, false] {
         let answer = jit.call_by_name("group", vec![Value::Bool(fail)]);
         if fail {
@@ -59,7 +60,7 @@ fn dynamic_jit_captures_release_in_success_and_failure_paths() {
                 })
             ));
         } else {
-            assert_eq!(answer.unwrap(), Value::U64(5));
+            assert_eq!(answer.expect("run JIT group"), Value::U64(5));
         }
         assert_eq!(jit.alloc_count(), jit.free_count(), "fail={fail}");
     }

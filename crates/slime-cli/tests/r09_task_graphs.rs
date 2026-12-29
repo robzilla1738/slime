@@ -13,7 +13,10 @@ struct Outcome {
 }
 
 fn run_graph(name: &str, source: &str, backend: &str, expect_finish: bool) -> Outcome {
-    let dir = std::env::temp_dir().join(format!("slime-r09-graph-{name}-{}-{backend}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "slime-r09-graph-{name}-{}-{backend}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("graph dir");
     let path: PathBuf = dir.join("main.slime");
@@ -27,7 +30,11 @@ fn run_graph(name: &str, source: &str, backend: &str, expect_finish: bool) -> Ou
         .spawn()
         .expect("spawn slime");
     let start = Instant::now();
-    let limit = if expect_finish { Duration::from_secs(8) } else { Duration::from_secs(5) };
+    let limit = if expect_finish {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(5)
+    };
     let mut timed_out = false;
     loop {
         if child.try_wait().expect("poll").is_some() {
@@ -106,7 +113,9 @@ fn refill_source(slots: u32) -> String {
 fn fan_in_source(slots: u32) -> String {
     let mut spawns = String::new();
     for value in 1u64..=5 {
-        spawns.push_str(&format!("        spawn {{ let _ = ch.send({value}u64) }}\n"));
+        spawns.push_str(&format!(
+            "        spawn {{ let _ = ch.send({value}u64) }}\n"
+        ));
     }
     format!(
         r#"pub fn main() {{
@@ -174,7 +183,8 @@ fn check_all_slots(name: &str, source: impl Fn(u32) -> String, finishes_from: u3
                     outcome.code,
                     Some(0),
                     "{name} slots={slots} {backend}: stdout={:?} stderr={:?}",
-                    outcome.stdout, outcome.stderr
+                    outcome.stdout,
+                    outcome.stderr
                 );
                 assert_eq!(
                     outcome.stdout.lines().next(),
