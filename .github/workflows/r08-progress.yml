@@ -1,0 +1,57 @@
+name: One-worker progress
+
+on:
+  pull_request:
+    branches: ['v0.1.0/integration']
+    paths:
+      - .github/workflows/r08-progress.yml
+      - docs/v0.1.0/evidence/orders/R08/**
+      - runtime/slime-rt-tasks/**
+      - runtime/slime-rt-io/**
+      - std/http.slime
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  progress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      R08: docs/v0.1.0/evidence/orders/R08
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Record host and check cancellation and rearm
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          rustc --version
+          clang --version
+          node --version
+          lscpu
+          mkdir -p target/r08
+          flags=(-std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread -Iruntime/slime-rt-io -Iruntime/slime-rt-tasks)
+          clang "${flags[@]}" runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-io/{slime_net_v1,test_net_wait_tasks}.c -lm -o target/r08/net
+          clang "${flags[@]}" runtime/slime-rt-tasks/{slime_tasks,test_slime_tasks_io}.c -lm -o target/r08/io
+          cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" target/r08/net
+          taskset -c "$cpu" target/r08/io
+      - name: Build the compiler and native servers
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p slime-cli
+          target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release -o target/r08/order
+          target/release/slime build "$R08/srv1000.slime" --target native --release -o target/r08/http
+          sha256sum target/release/slime target/r08/order/main target/r08/http/srv1000
+      - name: Reconcile receipts and compare pinned latency
+        run: |
+          set -euo pipefail
+          ulimit -n 8192
+          python3 -B "$R08/pinned.py" target/r08/order/main target/r08/http/srv1000
