@@ -286,9 +286,8 @@ fn serde_keeps_library_edition_in_both_client_editions() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn partial_writes_and_retries_preserve_response_bytes() {
-    let root = temp_dir("partial_write");
+fn partial_write_case(edition: &str) {
+    let root = temp_dir(&format!("partial_write_{}", edition.replace('.', "_")));
     let tmp = TcpListener::bind("127.0.0.1:0").expect("bind probe");
     let port = tmp.local_addr().expect("probe address").port();
     drop(tmp);
@@ -326,7 +325,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
 }}
 "#
     );
-    let pkg = create_pkg(&root, "pattern_server", "0.5", "", &src);
+    let pkg = create_pkg(&root, "pattern_server", edition, "", &src);
     let out_dir = root.join("out");
     fs::create_dir_all(&out_dir).expect("create out");
     let build = Command::new(slime_bin())
@@ -386,5 +385,64 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
         .status();
     let status = child.wait().expect("wait server");
     assert!(status.success(), "server exited abnormally: {status:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn partial_writes_and_retries_preserve_response_bytes() {
+    partial_write_case("0.5");
+}
+
+#[test]
+fn edition_04_package_partial_writes_and_retries_preserve_response_bytes() {
+    partial_write_case("0.4");
+}
+
+#[test]
+fn serde_runtime_keeps_literal_braces_independent_of_client_edition() {
+    let root = temp_dir("serde_runtime");
+    let src = r#"use std.serde.{json_encode_struct}
+@copy
+struct Row { id: i32, score: i32 }
+pub fn main() -> i32 {
+    let out = json_encode_struct(Row { id: 1i32, score: 2i32 })
+    println(out)
+    if out == "{\"id\":1,\"score\":2}" { 0i32 } else { 9i32 }
+}
+"#;
+    for edition in ["0.4", "0.5"] {
+        let pkg = create_pkg(
+            &root,
+            &format!("serde_runtime_{}", edition.replace('.', "_")),
+            edition,
+            "",
+            src,
+        );
+        for backend in ["vm", "jit", "native"] {
+            let out = Command::new(slime_bin())
+                .arg("run")
+                .arg(&pkg)
+                .args(["--backend", backend, "--no-record"])
+                .output()
+                .expect("slime run");
+            assert!(
+                out.status.success(),
+                "edition {edition} {backend} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<_> = stdout.lines().collect();
+            assert_eq!(
+                lines.first().copied(),
+                Some("{\"id\":1,\"score\":2}"),
+                "edition {edition} {backend}: {stdout}"
+            );
+            assert_eq!(
+                lines.last().copied(),
+                Some("0"),
+                "edition {edition} {backend}: {stdout}"
+            );
+        }
+    }
     let _ = fs::remove_dir_all(&root);
 }
