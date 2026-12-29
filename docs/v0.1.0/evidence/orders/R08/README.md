@@ -1,5 +1,141 @@
 # R08 evidence — Guarantee native progress with one worker
 
+## Repaired submission by alder
+
+Review of `80308b6a` returned this order. The record below supersedes the
+original submission on the shared-wait failures, Linux qualification,
+storage lock and Windows build. Code through
+`5dda16c91e159674a1f8f2b79b99a128669c4cc0` includes integration at
+`93de8585`. No increase to the pool or connection grant.
+
+### Distinguishing controls
+
+- At `5d716d43` two tasks wait on one channel. Cancelling either could
+  clear the other task's wake, so a receiver timed out with 42 still queued.
+  Overlapping groups also lost duplicate ready descriptors after a sibling
+  timed out or cancelled, reporting `[0,0,POLLIN]` for `[0,POLLIN,POLLIN]`.
+  At `5083406b` a channel's registrations and pending notifications share
+  its mutex and the reactor collects all matching arms before unlinking.
+  Both orders of cancellation and the surviving duplicate pass.
+- An intermittent 30-second watchdog in the channel stress left a sender
+  stuck on a full queue. The receiver had returned after a valid loopback
+  Visitor (return code 0, kind 0, live stream). An explicit client reproduced
+  this. At `6c446b6f` each race requires a real visitor, closes it, accounts
+  for every one of 20,000 ordered messages and closes the channel on error.
+  Both paths retain the watchdog.
+- At `1f717f80` a contended wait that lost its final descriptor to channel
+  close blocked a sole worker for two seconds. Since `eaa01792` that task
+  parks on its deadline. The listener A→B→A and omitted readable stream
+  probes at `6fb313f1` exposed lost readiness and potential spinning.
+  At `c1436117` we track the active listener and detach stale interest when
+  the unrequested stream becomes readable.
+- Under a SQLite write lock, the one-worker connection test at `459bac44`
+  returned 503 before the expected 429. SQLite's busy timeout could hold
+  the only worker for 1,500 ms. At `729d6c0b` startup keeps its timeout.
+  While serving, only a busy BEGIN IMMEDIATE retries, yielding on a channel
+  timer from 0.5 to 8 ms within the existing busy and request deadlines.
+  The writer checks cancellation before retry and preserves FIFO. No retry
+  runs inside a transaction. Three consecutive one-worker tests and the
+  2/4/default tests passed, along with the four write/rollback controls.
+- The [MSVC control](windows.md) failed at `c1436117`. Since `bdde48a6`
+  the JIT uses real descriptors only on Unix, with poll FFI in the trampoline
+  and the existing locked libc dependency available in Unix production
+  builds. Other hosts and providers without descriptors keep timed probes.
+  At `5dda16c9` only a valid plan starts the poller. The MSVC check now
+  passes. This is cross-compilation evidence only.
+
+### Pinned Linux
+
+[Run 52517762394](https://github.com/robzilla1738/slime/actions/runs/52517762394/job/162479177358)
+passed at `c14361172a3bb2a768208f6f9f8ddfd3ef36b86e` on Ubuntu 24.04,
+clang 18.1.3, Rust 1.100.1 and Node 24.22.3. See the exact [build and
+test commands](../../../../../.github/workflows/r08-progress.yml) and
+[all 29 measured rows](linux-c1436117.jsonl). Release SHA-256 values follow.
+
+| Binary | SHA-256 |
+|---|---|
+| CLI | b30c19aaae72c41f9fcb46eba9963b74a2c618a4b95f6d3286fba44ac5f5fb0d |
+| W5 | d9de8a6bbff35b640eb1b0706b0fd043624dee31ec86421e5df609e69e247928 |
+| srv1000 | 3deddec05bda8e2f821f2eea31b2b6338e167b999f7eb1c7cf43dc6d5f855c58 |
+
+The C tests ran on CPU 0. `pinned.py` applied taskset to each server,
+leaving the driver unpinned. At 1/2/4/default (4 available CPUs), health
+was 200 and all six orders plus 10,000 acknowledged requests matched
+10,006 durable receipts, 10,006 orders and 10,210 cents after restart.
+Integrity passed and both exits were 0 in all four configurations.
+
+On CPU 0 with one worker, ten alternating pairs of 5,000 fresh connections
+each gave a median ratio of 0.856 for p99 with 1,000 idle peers divided
+by p99 without them. Worst pair 1.031, limit 1.10. In separate 15-second
+runs the four busy lanes completed 116,242 / 157,890 / 144,842 / 147,726
+correct responses. Each run verified 1,000 idle and 32 slow connections
+accepted on the server, issued 10,000 resets, completed the slow requests,
+checked a fresh request and shut down cleanly. The one-worker SQLite
+connection checks passed both tests.
+
+### Shared Mac checks and costs
+
+macOS 27.3 arm64, Apple M5 Max, clang/LLD 23.1.8, Rust 1.100.1,
+Node 26.15.1, two concurrent Cargo jobs. Native results at `c1436117`
+reproduced byte-identical servers when rebuilt at `5dda16c9`.
+
+| Release build | SHA-256 |
+|---|---|
+| CLI at c1436117 | 73dd75242fcee8ffa7e80e76114de5124cbb0742890e51ecf777f4864e539eb0 |
+| CLI at 5dda16c9 | 919b06be2b5c3f3e9cc82d8ebf49632a0e4ed918449b9677bcd3386fe1eae6ed |
+| W5 (490,632 B, originally 507,144 B at 80308b6a) | 79c3180abc8b8498495ac33c0720e4747f71bdb1bf267d3c7dc308cab1c827e0 |
+| srv1000 (371,368 B) | d5e708e77ac2abafd63d99e6c784a282849c6ff0eaf4f87a8d0297d765515d22 |
+
+With the same release build commands as Linux, run the following from the
+repository root using the output paths in the workflow.
+
+```sh
+R08=docs/v0.1.0/evidence/orders/R08
+export SLIME_ORDER_BIN="$PWD/target/r08/order/main"
+for workers in 1 2 4 default
+do
+    SLIME_TASK_WORKERS=$workers node "$R08/w5_r08_driver.mjs" "$SLIME_ORDER_BIN"
+    SLIME_TASK_WORKERS=$workers node --test apps/order_service/slime_native/verify_connections.mjs
+done
+SLIME_TASK_WORKERS=1 node --test apps/order_service/slime_native/verify_writes.mjs
+SLIME_TASK_WORKERS=1 node "$R08/mixed.mjs" target/r08/http/srv1000
+```
+
+At 1/2/4/default the driver completed in 1732/1535/1673/1120 ms.
+Every run returned health 200 and reconciled six initial orders plus
+10,000 more to 10,006 orders, 10,006 receipts and 10,210 cents with clean
+integrity and restart. Mixed traffic completed 214,577 fast probes while
+holding 1,000 idle and 32 slow peers and sending 10,000 resets in 18,060 ms.
+
+The C builds in the workflow also passed on macOS, including the net test
+rebuilt with `-O1 -fsanitize=address,undefined -fno-omit-frame-pointer`.
+Substituting `test_slime_tasks_wakeup.c` for `test_slime_tasks_io.c` passed
+one million wakes, 200k arm/drain races, 200k pool races and the 25 ms timer
+(28 ms observed). Idle CPU was 0.017 ms over 500 ms. The standalone I/O
+test passed both concurrent waits and backpressure on this host.
+
+```sh
+clang -std=c11 -O2 -g -Wall -Wextra -Werror -pedantic -pthread -DSLIME_IO_NO_RECORD runtime/slime-rt-io/{slime_io,slime_io_v1,slime_net_v1,test_slime_io_v1}.c -lm -o target/r08/io_v1
+target/r08/io_v1
+cargo test --locked --release -p slime-tasks --test tasks_suite --test timeout_order --test chan_v007_stress
+SLIME_TASK_WORKERS=1 cargo test --locked --release -p slime-cli --test ticket21_http -- --test-threads=1
+cargo test --locked --release -p slime-cli --test v007_server_surface -- --test-threads=1
+cargo test --locked --release -p slime-cranelift --lib
+cargo test --locked --release -p slime-cli --test r08_native_net_wait_progress --test ticket27_net_wait --test fix_spawn_jit_chan -- --test-threads=1
+cargo check --locked --target x86_64-pc-windows-msvc -p slime-cranelift
+cargo clippy --locked --release -p slime-cranelift --lib --no-deps -- -D warnings
+```
+
+At `c1436117` all 51 Rust tests passed (16 task, 5 HTTP, 5 server, 18 JIT,
+7 network/spawn). After the JIT portability changes at `5dda16c9`, the last
+four commands passed again (25 tests, Windows compile and lint).
+The 1,000-peer claim is for native. The JIT grant cap of 256 and the original
+200-peer tail measurements still apply. This order leaves handler design to
+R10 and does not certify a release.
+
+## Initial submission (historical)
+
+
 Order: `R08` · Builder: `iris` · Branch: `v0.1.0/work/R08-guarantee-native-progress-with-one-worke`
 
 Code commits on top of `v0.1.0/integration`:
