@@ -1246,7 +1246,7 @@ impl IntegerLiteral {
     }
 }
 
-type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
+pub(super) type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
 
 struct Checker<'a> {
     calls: Option<Box<DirectCalls>>,
@@ -1336,6 +1336,7 @@ struct Checker<'a> {
     split_scrutinee: Option<HirId>,
     split_owners: Vec<(LocalId, Span)>,
     shared_slices: HashSet<LocalId>,
+    closure_depth: usize,
     /// Whether inside a loop (for `break`/`continue`).
     // None for while/for, Some((result type, saw break)) for value-producing loops.
     loops: Vec<Option<(Ty, bool)>>,
@@ -1420,6 +1421,7 @@ impl<'a> Checker<'a> {
             split_scrutinee: None,
             split_owners: Vec::new(),
             shared_slices: HashSet::new(),
+            closure_depth: 0,
             loops: Vec::new(),
             module_has_linear,
             saw_gpu_dispatch: false,
@@ -2250,6 +2252,7 @@ impl<'a> Checker<'a> {
                 &self.mut_access_exprs,
                 &self.move_access_exprs,
                 &self.borrowed_views,
+                &self.closure_captures,
                 &t.body,
                 &mut loan_diags,
             );
@@ -2485,6 +2488,7 @@ impl<'a> Checker<'a> {
                 &self.mut_access_exprs,
                 &self.move_access_exprs,
                 &self.borrowed_views,
+                &self.closure_captures,
                 body,
                 &mut loan_diags,
             );
@@ -2770,9 +2774,13 @@ impl<'a> Checker<'a> {
                 // Assigning to a view slot does not read its old view. The RHS
                 // still sees the old loan, including any invalidation.
                 let rebind = self.place_root_local(target).filter(|id| {
-                    *op == AssignOp::Assign && self.is_bare_local(target)
-                        && self.is_shared_binding(*id)
-                        && self.borrowed_views.contains_key(id)
+                    *op == AssignOp::Assign
+                        && self.is_bare_local(target)
+                        && (self.is_shared_binding(*id)
+                            || self.local_types.get(id).is_some_and(|t| {
+                                let resolved = self.tctx.resolve(t);
+                                views::contains_return_view_in(self.hir, &resolved)
+                            }))
                 });
                 let projected = if *op == AssignOp::Assign {
                     view_fields::field_path(target).filter(|(id, path)| {
@@ -2833,18 +2841,32 @@ impl<'a> Checker<'a> {
                     self.view_loops.record(id, &[], value, &self.local_types);
                     let sources = self.binding_sources(id, value);
                     if !sources.is_empty() || self.is_static_view_expr(value) {
-                        let next = BorrowedViewInfo {
-                            sources, ..BorrowedViewInfo::default()
+                        let prior = self.borrowed_views.get(&id).cloned().unwrap_or_default();
+                        let mut next = BorrowedViewInfo {
+                            sources,
+                            ..BorrowedViewInfo::default()
                         };
-                        if let Some(view) = self.borrowed_views.get_mut(&id) {
-                            self.view_branches.changing(id, view);
-                            if self.conditional_writes {
-                                loan_flow::Join::join(view, &next);
-                            } else {
-                                *view = next;
+                        if !prior.fields.is_empty() {
+                            let mut info = prior;
+                            for field in &mut info.fields {
+                                field.sources = next.sources.clone();
+                                field.invalidated_at = None;
                             }
+                            info.sources = next.sources.clone();
+                            info.invalidated_at = None;
+                            next = info;
+                            next.refresh_sources();
+                        }
+                        let view = self.borrowed_views.entry(id).or_default();
+                        self.view_branches.changing(id, view);
+                        if self.conditional_writes {
+                            loan_flow::Join::join(view, &next);
+                        } else {
+                            *view = next;
                         }
                     }
+                } else if *op == AssignOp::Assign && !self.is_bare_local(target) {
+                    self.record_stored_view_into(target, value, stmt.span);
                 }
             }
             HirStmtKind::Expr { expr, .. } => {
@@ -3550,7 +3572,11 @@ impl<'a> Checker<'a> {
                         None
                     }
                 };
-                let actual = val.as_ref().map(|v| self.check_expr(v, result.as_ref())).unwrap_or(Ty::Unit);
+                let actual = val.as_ref().map(|v| {
+                    let ty = self.check_expr(v, result.as_ref());
+                    self.record_move(v, result.as_ref().unwrap_or(&ty));
+                    ty
+                }).unwrap_or(Ty::Unit);
                 if let Some(ty) = result {
                     if !self.tctx.unify_coerce(&actual, &ty) {
                         self.type_mismatch(expr.span, &ty, &actual);
@@ -4682,7 +4708,7 @@ impl<'a> Checker<'a> {
                 {
                     self.check_extern_call_against_sig(call_id, &fn_name, &sig, args, call_span);
                 } else {
-                    self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
+                    self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, None, call_span);
                 }
                 // Record after argument checking so nested calls retain
                 // the exact diagnostic order of a clean check.
@@ -4732,6 +4758,7 @@ impl<'a> Checker<'a> {
                         self.check_expr(&arg.value, None);
                     }
                 }
+                self.record_closure_call_storage(callee, args, call_span);
                 *ret
             }
             Ty::Closure { kind, ref params, ref ret } => {
@@ -4747,6 +4774,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                self.record_closure_call_storage(callee, args, call_span);
                 (**ret).clone()
             }
             Ty::Error => {
@@ -4886,6 +4914,7 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_call_against_sig(
         &mut self,
         fn_name: &str,
@@ -4893,6 +4922,7 @@ impl<'a> Checker<'a> {
         g_vars: &[Ty],
         args: &[HirCallArg],
         skip_self: bool,
+        receiver: Option<&HirExpr>,
         call_span: Span,
     ) {
         let params = if skip_self && !sig.params.is_empty() {
@@ -4938,6 +4968,30 @@ impl<'a> Checker<'a> {
         for (i, (pname, _, _, has_default, _)) in params.iter().enumerate() {
             if !satisfied[i] && !*has_default {
                 self.diagnostics.push(missing_argument(fn_name, pname, call_span));
+            }
+        }
+        let effects = views::signature_storage_effects(
+            self.hir,
+            sig,
+            skip_self,
+            receiver,
+            args,
+            &self.expr_types,
+        );
+        for effect in effects {
+            let dest = match effect.target {
+                views::StorageValueRef::Receiver => receiver,
+                views::StorageValueRef::Arg(i) => args.get(i).map(|a| &a.value),
+            };
+            let Some(dest) = dest else { continue };
+            for source in effect.sources {
+                let src = match source {
+                    views::StorageValueRef::Receiver => receiver,
+                    views::StorageValueRef::Arg(i) => args.get(i).map(|a| &a.value),
+                };
+                if let Some(src) = src {
+                    self.record_stored_view_into(dest, src, call_span);
+                }
             }
         }
     }
@@ -5669,7 +5723,7 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
                                 );
                             }
-                            self.check_call_against_sig(method, &sig, &g_vars, args, false, call_span);
+                            self.check_call_against_sig(method, &sig, &g_vars, args, false, None, call_span);
                             self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
                             if !g_vars.is_empty() {
                                 self.generic_call(call_id, mid, call_span, g_vars.clone());
@@ -5858,7 +5912,7 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
                                 })
                                 .collect();
-                            self.check_call_against_sig(m, &sig, &g_vars, args, false, call_span);
+                            self.check_call_against_sig(m, &sig, &g_vars, args, false, None, call_span);
                             self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
                             self.call_trait_ids.insert(call_id, trait_id);
                             if !g_vars.is_empty() {
@@ -5923,7 +5977,7 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
                                 })
                                 .collect();
-                            self.check_call_against_sig(m, &sig, &g_vars, args, false, call_span);
+                            self.check_call_against_sig(m, &sig, &g_vars, args, false, None, call_span);
                             self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
                             if !g_vars.is_empty() {
                                 self.generic_call(call_id, mid, call_span, g_vars.clone());
@@ -6010,7 +6064,7 @@ impl<'a> Checker<'a> {
                                 .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
                         })
                         .collect();
-                    self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
+                    self.check_call_against_sig(method, &sig, &g_vars, args, true, Some(base), call_span);
                     self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
                     self.call_trait_ids.insert(call_id, trait_id);
                     if !g_vars.is_empty() {
@@ -6266,6 +6320,7 @@ impl<'a> Checker<'a> {
             resolved
         };
         if let Some(ret) = self.check_builtin_method(&resolved, method, args, call_span) {
+            self.record_builtin_storage(base, &resolved, method, args, call_span);
             return ret;
         }
 
@@ -6392,7 +6447,7 @@ impl<'a> Checker<'a> {
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General)),
             );
         }
-        self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
+        self.check_call_against_sig(method, &sig, &g_vars, args, true, Some(base), call_span);
         self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
         if !g_vars.is_empty() {
             self.generic_call(call_id, mid, call_span, g_vars.clone());
@@ -6964,17 +7019,12 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // A copied str in an array still borrows the bytes of the original
-        // strings. The loop binding itself owns no storage. Keep every
-        // possible element owner, just as for a dynamic index into the array.
-        if let Ty::Array(elem, _) = &iter_res {
-            if self.tctx.resolve(elem) == Ty::Str && matches!(binders.len(), 1 | 2) {
-                if let Some((false, pat)) = binders.last() {
-                    let sources = self.view_sources(iter);
-                    if !sources.is_empty() || self.is_static_view_expr(iter) {
-                        self.record_borrowed_view_pattern(pat, &sources, None);
-                    }
-                }
+        // A loop binding copies a view descriptor from the iterable. Keep
+        // every possible element owner, just as for a dynamic index.
+        let iter_sources = self.view_sources(iter_place);
+        if !iter_sources.is_empty() || self.is_static_view_expr(iter_place) {
+            for (_, pat) in binders {
+                self.record_borrowed_view_pattern(pat, &iter_sources, None);
             }
         }
         self.loops.push(None);
@@ -7028,7 +7078,9 @@ impl<'a> Checker<'a> {
         let outer_loops = std::mem::take(&mut self.loops);
         let outer_task = self.task_body;
         self.task_body = outer_task.filter(|&id| id == body.id);
+        self.closure_depth += 1;
         let body_ty = self.check_expr(body, exp_ret.as_ref());
+        self.closure_depth -= 1;
         self.task_body = outer_task;
         self.loops = outer_loops;
         self.cur_ret_ty = outer_ret;
@@ -8211,6 +8263,246 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Record the loans carried by values written into a storage receiver.
+    fn record_stored_view_into(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
+        let Some(place) = views::storage_place_path(
+            dest,
+            &self.expr_types,
+            &self.local_types,
+            &self.borrowed_views,
+        ) else {
+            return;
+        };
+        self.record_stored_view_place(place, value, span);
+    }
+
+    fn record_stored_view_place(
+        &mut self,
+        place: PlacePath,
+        value: &HirExpr,
+        span: Span,
+    ) {
+        let root = place.root;
+        let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
+        if !views::type_stores_view_loans(self.hir, &root_ty) {
+            return;
+        }
+        let value_raw = self.expr_types.get(&value.id).cloned().unwrap_or(Ty::Error);
+        let value_ty = self.tctx.zonk(&value_raw, true);
+        let value_has_view = views::contains_return_view_in(self.hir, &value_ty);
+        if !value_has_view
+            && (value_ty.is_copy(self.hir) || matches!(value_ty, Ty::Error | Ty::Never))
+        {
+            return;
+        }
+        let roots = self.view_sources(value);
+        let static_view = roots.is_empty() && self.is_static_view_expr(value);
+        if roots.is_empty() && !static_view {
+            return;
+        }
+        if self.current_fn_params.contains(&root) && !roots.is_empty() {
+            let dest_name = self.hir.local(root).map_or("?", |l| l.name.as_str());
+            let mut reported = HashSet::new();
+            for source in &roots {
+                let source_root = source.root;
+                if !reported.insert(source_root) {
+                    continue;
+                }
+                let allowed = self
+                    .current_fn_id
+                    .and_then(|fid| self.hir.fns.get(&fid))
+                    .and_then(|f| f.params.iter().find(|p| p.local == source_root))
+                    .is_some_and(|p| {
+                        let ty = self
+                            .local_types
+                            .get(&source_root)
+                            .cloned()
+                            .unwrap_or(Ty::Error);
+                        let ty = self.tctx.zonk(&ty, true);
+                        p.mode != ParamMode::Take
+                            && (p.mode == ParamMode::Mut
+                                || views::contains_return_view_in(self.hir, &ty)
+                                || !ty.is_copy(self.hir))
+                    });
+                if !allowed {
+                    let source_name = self
+                        .hir
+                        .local(source_root)
+                        .map_or("?", |l| l.name.as_str());
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "borrowed view stored through parameter `{dest_name}` outlives `{source_name}`"
+                        ))
+                        .with_code("E0409")
+                        .with_primary(span, "stored view cannot outlive its owner")
+                        .with_help("accept the owner as a parameter that outlives the call, or store an owned copy"),
+                    );
+                }
+            }
+        }
+        let has_fields = self
+            .borrowed_views
+            .get(&root)
+            .is_some_and(|v| !v.fields.is_empty());
+        if has_fields {
+            let snapshot = self.borrowed_views[&root].clone();
+            self.view_branches.changing(root, &snapshot);
+            if let Some(view) = self.borrowed_views.get_mut(&root) {
+                for field in &mut view.fields {
+                    if view_fields::overlaps(&field.path, &place.projs) {
+                        for src in &roots {
+                            if !field.sources.contains(src) {
+                                field.sources.push(src.clone());
+                            }
+                        }
+                    }
+                }
+                view.refresh_sources();
+            }
+        } else {
+            let view = self.borrowed_views.entry(root).or_default();
+            self.view_branches.changing(root, view);
+            for src in &roots {
+                if !view.sources.contains(src) {
+                    view.sources.push(src.clone());
+                }
+            }
+        }
+        self.view_loops
+            .record(root, &place.projs, value, &self.local_types);
+    }
+
+    /// A closure that mutably captures a view-storing container may store a
+    /// view argument into it. The call signature is a mutable receiver.
+    fn record_closure_call_storage(
+        &mut self,
+        callee: &HirExpr,
+        args: &[HirCallArg],
+        span: Span,
+    ) {
+        let mut caps: Vec<LocalId> = Vec::new();
+        match &callee.kind {
+            HirExprKind::Path {
+                res: Resolution::Local(clid),
+                ..
+            } => {
+                if let Some((_, mut_caps)) = self.closure_captures.get(clid) {
+                    for (lid, _) in mut_caps {
+                        if !caps.contains(lid) {
+                            caps.push(*lid);
+                        }
+                    }
+                }
+            }
+            HirExprKind::Closure { params, body, .. } => {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
+                }
+                let mut free = Vec::new();
+                collect_expr_mut_free_locals(body, &bound, &mut free);
+                for (lid, _) in free {
+                    if !caps.contains(&lid) {
+                        caps.push(lid);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for cap in caps {
+            let root_ty = self.local_types.get(&cap).cloned().unwrap_or(Ty::Error);
+            if !views::type_stores_view_loans(self.hir, &root_ty) {
+                continue;
+            }
+            for arg in args {
+                let ty = self.expr_types.get(&arg.value.id).cloned().unwrap_or(Ty::Error);
+                let has_view = views::contains_return_view_in(self.hir, &ty);
+                if !has_view && (ty.is_copy(self.hir) || matches!(ty, Ty::Error | Ty::Never)) {
+                    continue;
+                }
+                self.record_stored_view_place(PlacePath::local(cap), &arg.value, span);
+            }
+        }
+    }
+
+    fn clear_stored_view_place(&mut self, dest: &HirExpr) {
+        if self.view_loops.active || self.closure_depth > 0 {
+            return;
+        }
+        let Some(place) = views::storage_place_path(
+            dest,
+            &self.expr_types,
+            &self.local_types,
+            &self.borrowed_views,
+        ) else {
+            return;
+        };
+        let root = place.root;
+        let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
+        if !views::type_stores_view_loans(self.hir, &root_ty) {
+            return;
+        }
+        let has_fields = self
+            .borrowed_views
+            .get(&root)
+            .is_some_and(|v| !v.fields.is_empty());
+        if has_fields {
+            let snapshot = self.borrowed_views[&root].clone();
+            self.view_branches.changing(root, &snapshot);
+            if let Some(view) = self.borrowed_views.get_mut(&root) {
+                for field in &mut view.fields {
+                    if view_fields::overlaps(&field.path, &place.projs) {
+                        field.sources.clear();
+                        field.invalidated_at = None;
+                    }
+                }
+                view.refresh_sources();
+            }
+        } else {
+            let view = self.borrowed_views.entry(root).or_default();
+            self.view_branches.changing(root, view);
+            view.sources.clear();
+            view.invalidated_at = None;
+        }
+    }
+
+    /// Apply the signature-derived storage rule to a built-in collection step.
+    pub(super) fn record_builtin_storage(
+        &mut self,
+        base: &HirExpr,
+        receiver_ty: &Ty,
+        method: &str,
+        args: &[HirCallArg],
+        span: Span,
+    ) {
+        if method == "clear" {
+            self.clear_stored_view_place(base);
+        }
+        for idx in views::builtin_stored_args(receiver_ty, method, args.len()) {
+            let arg = &args[idx];
+            let ty = self
+                .expr_types
+                .get(&arg.value.id)
+                .cloned()
+                .unwrap_or(Ty::Error);
+            self.record_move(&arg.value, &ty);
+            self.record_stored_view_into(base, &arg.value, span);
+        }
+        let entry_opt = match receiver_ty {
+            Ty::View(inner) | Ty::MutView(inner) => Some(inner.as_ref()),
+            other => Some(other),
+        };
+        if method == "or_insert_with"
+            && matches!(entry_opt, Some(Ty::MapEntry(..)))
+        {
+            if let Some(arg) = args.first() {
+                if let HirExprKind::Closure { body, .. } = &arg.value.kind {
+                    self.record_stored_view_into(base, body, span);
+                }
+            }
+        }
+    }
+
     fn invalidate_borrowed_views(&mut self, owner: LocalId, mut_span: Span) {
         self.invalidate_borrowed_views_for(&PlacePath::local(owner), None, mut_span);
     }
@@ -8353,6 +8645,7 @@ impl<'a> Checker<'a> {
                     let _ = self.tctx.unify(&vt, elem);
                 }
                 self.require_mut_columns_receiver(base, method, args, call_span);
+                self.record_builtin_storage(base, resolved, method, args, call_span);
                 Some(Ty::Unit)
             }
             (Ty::Columns(elem), "try_push") => {
@@ -8361,6 +8654,7 @@ impl<'a> Checker<'a> {
                     let _ = self.tctx.unify(&vt, elem);
                 }
                 self.require_mut_columns_receiver(base, method, args, call_span);
+                self.record_builtin_storage(base, resolved, method, args, call_span);
                 Some(Ty::Result(Box::new(Ty::Unit), Box::new(Ty::CapacityError)))
             }
             (Ty::Columns(elem), "get") => {
@@ -8380,6 +8674,7 @@ impl<'a> Checker<'a> {
                     let _ = self.tctx.unify(&vt, elem);
                 }
                 self.require_mut_columns_receiver(base, method, args, call_span);
+                self.record_builtin_storage(base, resolved, method, args, call_span);
                 Some(Ty::Unit)
             }
             (Ty::Columns(elem), "pop") => {
@@ -8599,9 +8894,26 @@ impl<'a> Checker<'a> {
     }
 
     fn is_static_view_expr(&self, expr: &HirExpr) -> bool {
+        let static_elem = |e: &HirExpr| {
+            !self
+                .expr_types
+                .get(&e.id)
+                .is_some_and(|t| views::contains_return_view_in(self.hir, t))
+                || self.is_static_view_expr(e)
+        };
         match &expr.kind {
             HirExprKind::Literal(Literal::String(_) | Literal::RawString { .. }) => true,
-            HirExprKind::Field { .. } | HirExprKind::Index { .. } => self.projected_sources(expr).is_some_and(|s| s.is_empty()),
+            HirExprKind::Field { .. } | HirExprKind::Index { .. } => {
+                if let Some(projected) = self.projected_sources(expr) {
+                    return projected.is_empty();
+                }
+                if let Some(place) = views::place_path_from_expr(expr) {
+                    if let Some(info) = self.borrowed_views.get(&place.root) {
+                        return info.sources.is_empty();
+                    }
+                }
+                false
+            }
             HirExprKind::Path { res: Resolution::Local(lid), .. } => {
                 self.borrowed_views.get(lid).is_some_and(|v| v.sources.is_empty())
             }
@@ -8616,12 +8928,30 @@ impl<'a> Checker<'a> {
                 _ => false,
             },
             HirExprKind::MethodCall { base, method, args, .. } => {
-                // Split fields borrow the source text. Removing an entry
-                // shifts the vector of descriptors but leaves the bytes of
-                // a static string intact, even if the delimiter was local.
-                if matches!(method.as_str(), "split" | "lines")
-                    && matches!(self.expr_types.get(&base.id), Some(Ty::Str))
+                if method == "clone" && args.is_empty() {
+                    return self.is_static_view_expr(base);
+                }
+                if matches!(method.as_str(), "new" | "with_capacity")
+                    && matches!(
+                        &base.kind,
+                        HirExprKind::Path {
+                            res: Resolution::Builtin(_) | Resolution::Def(_),
+                            ..
+                        }
+                    )
                 {
+                    return true;
+                }
+                // A shared conversion borrows only the receiver's backing
+                // bytes. Mutable views (entries, get_mut) borrow the receiver
+                // storage itself and are never static.
+                if let Some(false) = views::collection_return_loan(
+                    self.hir,
+                    &self.expr_types,
+                    base,
+                    method,
+                    self.expr_types.get(&expr.id),
+                ) {
                     return self.is_static_view_expr(base);
                 }
                 let Some(mid) = views::resolve_method_def(
@@ -8647,13 +8977,7 @@ impl<'a> Checker<'a> {
                         .get(&base.id)
                         .is_some_and(|t| views::contains_return_view_in(self.hir, t))
                         || self.is_static_view_expr(base))
-                    && args.iter().all(|a| {
-                        !self
-                            .expr_types
-                            .get(&a.value.id)
-                            .is_some_and(|t| views::contains_return_view_in(self.hir, t))
-                            || self.is_static_view_expr(&a.value)
-                    })
+                    && args.iter().all(|a| static_elem(&a.value))
             }
             HirExprKind::Block(b) => b.tail.as_deref().is_some_and(|t| self.is_static_view_expr(t)),
             HirExprKind::If { then_branch, else_branch, .. } => {
@@ -8663,6 +8987,36 @@ impl<'a> Checker<'a> {
             HirExprKind::Match { arms, .. } => {
                 !arms.is_empty() && arms.iter().all(|a| self.is_static_view_expr(&a.body))
             }
+            HirExprKind::Loop(body) => {
+                let mut saw = false;
+                let mut all = true;
+                views::for_each_loop_break_block(body, &mut |value| {
+                    saw = true;
+                    if !self.is_static_view_expr(value) {
+                        all = false;
+                    }
+                });
+                saw && all
+            }
+            HirExprKind::Break(Some(value)) => self.is_static_view_expr(value),
+            HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+                es.iter().all(&static_elem)
+            }
+            HirExprKind::ArrayRepeat { value, .. } => static_elem(value),
+            HirExprKind::MapLit(entries) => entries
+                .iter()
+                .all(|(k, v)| static_elem(k) && static_elem(v)),
+            HirExprKind::StructLit { fields, rest, .. } => {
+                fields.iter().all(|(_, e, _)| static_elem(e))
+                    && rest.as_deref().map_or(true, static_elem)
+            }
+            HirExprKind::EnumShorthand { args, .. } => args.as_ref().map_or(true, |args| {
+                args.iter().all(|a| static_elem(&a.value))
+            }),
+            HirExprKind::Provide { body, .. } => body
+                .tail
+                .as_deref()
+                .is_some_and(|t| self.is_static_view_expr(t)),
             _ => false,
         }
     }
@@ -8779,6 +9133,20 @@ impl<'a> Checker<'a> {
                 _ => {}
             },
             HirExprKind::MethodCall { base, method, args, .. } => {
+                if matches!(
+                    views::collection_return_loan(
+                        self.hir,
+                        &self.expr_types,
+                        base,
+                        method,
+                        self.expr_types.get(&expr.id),
+                    ),
+                    Some(true)
+                ) {
+                    if let Some(place) = views::place_path_from_expr(base) {
+                        add(place);
+                    }
+                }
                 let sig = views::resolve_method_def(self.hir, base, method, expr.id, &self.expr_types, &self.call_trait_ids)
                     .and_then(|mid| self.fn_sigs.get(&mid));
                 if let Some(sig) = sig {
@@ -8801,9 +9169,24 @@ impl<'a> Checker<'a> {
                     self.collect_view_sources(tail, sources);
                 }
             }
+            HirExprKind::Loop(body) => {
+                let mut values = Vec::new();
+                views::for_each_loop_break_block(body, &mut |value| values.push(value));
+                for value in values {
+                    self.collect_view_sources(value, sources);
+                }
+            }
+            HirExprKind::Break(Some(value)) => self.collect_view_sources(value, sources),
             HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
                 for e in elems {
                     self.collect_view_sources(e, sources);
+                }
+            }
+            HirExprKind::ArrayRepeat { value, .. } => self.collect_view_sources(value, sources),
+            HirExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.collect_view_sources(k, sources);
+                    self.collect_view_sources(v, sources);
                 }
             }
             HirExprKind::StructLit { fields, rest, .. } => {
@@ -8814,12 +9197,22 @@ impl<'a> Checker<'a> {
                     self.collect_view_sources(r, sources);
                 }
             }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for arg in args {
+                    self.collect_view_sources(&arg.value, sources);
+                }
+            }
             HirExprKind::If { then_branch, else_branch, .. } => {
                 if let Some(tail) = &then_branch.tail {
                     self.collect_view_sources(tail, sources);
                 }
                 if let Some(other) = else_branch {
                     self.collect_view_sources(other, sources);
+                }
+            }
+            HirExprKind::Provide { body, .. } => {
+                if let Some(tail) = &body.tail {
+                    self.collect_view_sources(tail, sources);
                 }
             }
             _ => {}
@@ -9005,6 +9398,35 @@ impl<'a> Checker<'a> {
         self.walk_closure_block(body, &mut live, true);
     }
 
+    fn closure_capture_aliases_access(
+        &self,
+        accessed: LocalId,
+        captured: LocalId,
+        access_is_mut: bool,
+    ) -> bool {
+        if accessed == captured {
+            return true;
+        }
+        let holder = self
+            .local_types
+            .get(&captured)
+            .map(|ty| self.tctx.resolve(ty))
+            .is_some_and(|ty| match ty {
+                Ty::View(inner) | Ty::MutView(inner) => matches!(
+                    self.tctx.resolve(&inner),
+                    Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::Table(_) | Ty::Columns(_)
+                ),
+                Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::Table(_) | Ty::Columns(_) => true,
+                _ => false,
+            });
+        if holder && !access_is_mut {
+            // Reading a source while a closure mutates a container that holds
+            // view descriptors does not touch the source bytes.
+            return false;
+        }
+        self.views_alias(accessed, captured)
+    }
+
     fn check_local_against_live_closures(
         &mut self,
         lid: LocalId,
@@ -9021,7 +9443,10 @@ impl<'a> Checker<'a> {
             let Some((caps, mut_caps)) = self.closure_captures.get(&clid) else {
                 continue;
             };
-            if let Some(&(_, cap_span)) = mut_caps.iter().find(|(c, _)| self.views_alias(lid, *c)) {
+            if let Some(&(_, cap_span)) = mut_caps
+                .iter()
+                .find(|(c, _)| self.closure_capture_aliases_access(lid, *c, is_mut))
+            {
                 let cname = self.hir.local(clid).map(|l| l.name.as_str()).unwrap_or("closure");
                 let vname = self.hir.local(lid).map(|l| l.name.as_str()).unwrap_or("?");
                 self.diagnostics.push(
@@ -9127,7 +9552,8 @@ impl<'a> Checker<'a> {
                 res: Resolution::Local(lid),
             } if segments.len() == 1 => {
                 if emit {
-                    let is_mut = self.mut_access_exprs.contains(&expr.id);
+                    let is_mut = self.mut_access_exprs.contains(&expr.id)
+                        || self.move_access_exprs.contains(&expr.id);
                     self.check_local_against_live_closures(*lid, expr.span, is_mut, live);
                 }
                 if self.closure_captures.contains_key(lid) {
@@ -9169,7 +9595,10 @@ impl<'a> Checker<'a> {
                 for a in args.iter().rev() {
                     self.walk_closure_expr(&a.value, live, emit);
                 }
-                if emit && self.mut_access_exprs.contains(&base.id) {
+                if emit
+                    && (self.mut_access_exprs.contains(&base.id)
+                        || self.move_access_exprs.contains(&base.id))
+                {
                     if let Some(root) = self.place_root_local(base) {
                         self.check_local_against_live_closures(root, base.span, true, live);
                     }
@@ -10702,7 +11131,7 @@ fn collect_block_mut_free_locals(
     }
 }
 
-fn collect_expr_mut_free_locals(
+pub(super) fn collect_expr_mut_free_locals(
     expr: &HirExpr,
     bound: &HashSet<LocalId>,
     out: &mut Vec<(LocalId, Span)>,
