@@ -12,6 +12,7 @@ mod compute;
 mod context;
 mod db_rpc;
 mod debugging;
+mod entry_contract;
 mod dev_host;
 mod source_watch;
 mod test_plan;
@@ -55,7 +56,11 @@ fn main() {
         println!("{report}");
         0
     };
-    let res = match cmd {
+    let prechecked = entry_contract::precheck(&cmd);
+    let res = if let Some(res) = prechecked {
+        res
+    } else {
+        match cmd {
         Command::KeepCase { path, expect, out, reduce_with } =>
             portable_case::keep(&path, &expect, &out, reduce_with.as_deref()),
         Command::KeepSource { path, out, limit } => portable_case::source::export(&path, &out, limit),
@@ -528,6 +533,7 @@ fn main() {
             };
             v05_cli::cmd_keep_slimerun(input, sims, &name, out.as_deref(), json)
         }
+    }
     };
 
     match res {

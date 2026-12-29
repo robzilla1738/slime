@@ -41,6 +41,6 @@ pub use iface::{
     PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,
 };
 pub use lockfile::{verify_lockfile, verify_lockfile_for_target, LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
-pub use manifest::{BinTarget, DepSource, DepSpec, Edition, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
+pub use manifest::{BinTarget, DepSource, DepSpec, Edition, EntryKind, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
 pub use toml::{parse_toml, TomlValue};
 pub use upgrade::{compare_upgrade, compare_upgrade_with_repin, ConsumerImpact, ContractChange, UpgradeReport};
