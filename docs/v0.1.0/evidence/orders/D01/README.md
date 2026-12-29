@@ -372,10 +372,106 @@ The same Mac built `cdc18ee3c36aed33e01f7665327025b71faa9d04` in a
 clean detached checkout using Rust 1.100.1 and LLVM 23.1.8. The release
 compiler was 32,885,376 bytes, SHA-256
 `0cfe8af606a147b7ae5e75696c922fbaada05bb405f715bfd7c1bbace62efe52`.
-This command uses an isolated output directory in that checkout.
+Run the command in that checkout with an isolated output directory.
 
 ```sh
 CARGO_TARGET_DIR="$PWD/target/d01/cdc18ee3" cargo build --jobs 2 --locked --offline --release -p slime-cli --bin slime
 wc -c target/d01/cdc18ee3/release/slime
 shasum -a 256 target/d01/cdc18ee3/release/slime
 ```
+
+## Quiet Mac comparison before compiler hookup
+
+At `38743359` the new standard library unstable sort passed ten alternating
+pairs with the Rust standard library's unstable sort. The median for
+5,000,000 unsigned integers was **47.491 ms Slime / 44.648646 ms Rust**,
+a ratio of **1.06366×**, below 1.2×. Each program generated the same
+32-bit input for the pair's seed. Timers exclude construction and checking.
+All full sorted-order checks and result fingerprints agreed. The first
+trial ran Slime first. Every pair after that reversed the prior order.
+The compiler implementation of stable sorting and indexed erase had yet
+to change at this revision. Final qualification repeats both sorts.
+
+| Seed | Slime ms | Rust ms | Ratio |
+| ---: | ---: | ---: | ---: |
+| 506161 | 46.875000 | 44.648417 | 1.0499 |
+| 506162 | 47.335000 | 44.556875 | 1.0624 |
+| 506163 | 47.755000 | 44.648875 | 1.0696 |
+| 506164 | 46.730000 | 44.562000 | 1.0487 |
+| 506165 | 46.478000 | 44.460875 | 1.0454 |
+| 506166 | 46.726000 | 44.434792 | 1.0516 |
+| 506167 | 47.647000 | 48.603166 | 0.9803 |
+| 506168 | 47.720000 | 45.726458 | 1.0436 |
+| 506169 | 47.989000 | 46.022542 | 1.0427 |
+| 506170 | 48.123000 | 46.013458 | 1.0458 |
+
+```sh
+cargo build --locked --offline -p slime-cli --bin slime
+target/debug/slime build tools/tests/d01_growth.slime --release --out target/d01/now
+rustc -C opt-level=3 -C overflow-checks=on tools/tests/d01_rust.rs -o target/d01/rust-ref
+python3 -B - <<'PY'
+from pathlib import Path
+import hashlib, runpy
+runner=runpy.run_path('tools/tests/d01_growth.py')
+slime=Path('target/d01/now/d01_growth')
+rust=Path('target/d01/rust-ref')
+for binary in (slime, rust):
+    print(binary, hashlib.sha256(binary.read_bytes()).hexdigest())
+medians=runner['compare'](slime,rust,"unstable",runner["N"],10)
+print(medians,medians['slime']/medians['rust'])
+assert medians["slime"]*5 <= medians["rust"]*6
+PY
+python3 -B tools/tests/d01_inventory.py --trials 10 --out target/d01/quiet-baseline
+```
+
+The 166 operations and three drain variants exposed the original seven
+growth defects. Fitted powers after normalization for stable sorting were
+1.842 for Vec, 1.828 for Slice and 1.847 for Array. The powers for
+ordered and swap removal were 2.006 and 1.976 on Map, 1.993 and 1.983 on
+Set. All 18 range and iterator cases passed.
+
+| Drain shape | 5k ns | 10k ns | 20k ns | 40k ns | Batch repeats | Fitted power |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Contiguous | 11,000 | 18,000 | 37,000 | 74,500 | 1 | 0.932 |
+| Stepped | 67,500 | 127,500 | 259,000 | 584,000 | 3 | 1.036 |
+| Reversed | 11,000 | 21,000 | 43,000 | 85,500 | 3 | 0.991 |
+| Descending step | 61,000 | 120,000 | 249,500 | 573,500 | 3 | 1.075 |
+
+Three further measurements required a harness correction. The small
+Array.copy_from batch reported 500 ns at the first size and a fitted
+power of 1.292. One size each of columns.into_table and columns.set
+reported zero. In focused checks columns.try_push also varied between
+1.247 and 1.306 when only the last row was read. At `01fde8ad` the test
+checks all affected rows outside the timer and increases the short
+batches to 512 repeats. Sizes, trial count, growth formulas and tolerance
+are unchanged. The eight affected cases all passed with ten trials
+and fitted powers between −0.061 and 1.031. The full inventory will use
+these checks for every run.
+
+```sh
+python3 -B tools/tests/d01_inventory.py --trials 10 --out target/d01/quiet-resolution-final --only Array.copy_from Slice.copy_from columns.into_table table.into_columns columns.set columns.push columns.try_push table.try_insert
+```
+
+## Ordered index model
+
+At `aaef1c01` the private erase helper matched a dense vector after every
+one of 150,000 insertions, updates, misses and removals. One distribution
+sends all keys to bucket 126 of 128, the next uses seven overlapping
+clusters, and the last disperses the keys. The test checks every live
+bucket path, cached hash, logical order and inverse, and the 25% threshold.
+The 63-key limit isolates deletion from growth. Separate end-to-end tests
+include growth.
+
+```sh
+python3 -B tools/tests/d01_index.py
+```
+
+| Record | SHA-256 |
+| --- | --- |
+| Slime native benchmark | `f15c2a93fb0c7fc695a104d658fbc93dbf8f5afcccb95ae136d6d1f57a81275d` |
+| Rust native benchmark | `1d3069d6af095c70c4e9c47db086e560726a4ccf26a81d84b5bb8b2946dcac0e` |
+| Ten unstable pairs | `a5b31681369457290f0f1896abf0330b2cffff977eaee6933776e9e73782ff51` |
+| Original inventory | `8db5e10ec842d7177d781c444c44591aec4d79c039645266d3ee9b4df8d144c5` |
+| Initial precision probe | `622036b1f12ac2a1b712568d033dc07ab29d99b4e6480234249b9dc234349365` |
+| Revised eight cases | `80641dbe241e58fc937c7f25bd15696de78bb2bc14759a71145b270a9e6b5841` |
+| Index control | `30e62eecd9d4a62ff621bbd2c83e0c36190f729c5d90c6ebc0f129835777199e` |
