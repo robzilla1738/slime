@@ -12,6 +12,7 @@ import check_exam
 import check_isolation
 import freeze_lib
 import score
+import stage
 sys.path.insert(0, str(freeze_lib.ROOT))
 from hidden import oracles
 
@@ -101,6 +102,29 @@ class ContractTests(unittest.TestCase):
 
 
 class ChallengeTest(unittest.TestCase):
+    def test_native_rss_must_be_measured_and_within_limit(self):
+        for peak in (None, 0, -1, 16385):
+            self.assertFalse(score.valid_rss(peak, 16), peak)
+        self.assertTrue(score.valid_rss(16384, 16))
+
+    def test_reused_solver_workspace_cannot_carry_an_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "T001"
+            stage.stage_one("T001", out)
+            old = out / "src/main.slime"
+            old.write_text("previous attempt")
+            with self.assertRaises(FileExistsError):
+                stage.stage_one("T001", out)
+            self.assertEqual(old.read_text(), "previous attempt")
+
+    def test_task_selection_must_be_nonempty_and_unique(self):
+        tasks = [{"id": "T001"}, {"id": "T002"}]
+        self.assertEqual(score.select_tasks(tasks, None), tasks)
+        self.assertEqual(score.select_tasks(tasks, "T002"), tasks[1:])
+        for request in ("", "T001,", "T003", "T001,T001"):
+            with self.assertRaises(ValueError):
+                score.select_tasks(tasks, request)
+
     def test_private_payload_is_excluded_from_the_public_tree(self):
         self.assertFalse((freeze_lib.ROOT / "hidden/challenge").exists())
         self.assertTrue((freeze_lib.ROOT / "CHALLENGE.json").is_file())
