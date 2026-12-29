@@ -856,3 +856,32 @@ pub fn exercise(descending: u32) -> u32 {
         0,
     );
 }
+
+#[test]
+fn isolated_standard_modules_can_call_builtin_collection_helpers() {
+    let parsed = slime_syntax::parse(
+        slime_diagnostics::FileId(0),
+        r#"
+pub fn run() -> u32 {
+    let mut v = [2u32, 3u32, 1u32]
+    v.sort_by(|a, b| a > b)
+    let mut keys: Set<u32> = Set.new()
+    for item in v { assert keys.insert(item) }
+    assert keys.swap_remove(2u32)
+    let mut result = 0u32
+    for k in keys { result = result * 10u32 + k }
+    result
+}
+"#,
+    );
+    assert!(!parsed.diagnostics.has_errors());
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors());
+    let checked = slime_check::check_module(&hir);
+    assert!(!checked.diagnostics.has_errors());
+    let mut mir =
+        slime_lower::lower_to_mir("isolated", &hir, &checked).expect("lower standard calls");
+    verify_all(&mut mir).expect("verify standard calls");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(31)));
+}
