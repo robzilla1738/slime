@@ -29,16 +29,16 @@ class Case:
     def source(self, index):
         return f"""
 fn test_{index}(n: usize) uses {{Clock, Console}} {{
-    let mut total = 0u64
+    let mut elapsed_ns = 0u64
     let mut sink = 17u64
     for round in 0usize..{self.repeats}usize {{
         {self.setup}
         let start = Clock.now_ns()
         {self.op}
-        total += Clock.now_ns() - start
+        elapsed_ns += Clock.now_ns() - start
         {self.verify}
     }}
-    println(total)
+    println(elapsed_ns)
     println(sink)
 }}
 """
