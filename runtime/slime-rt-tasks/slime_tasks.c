@@ -46,6 +46,9 @@ extern void slime_runtime_record_tls_flush(void);
 /* Portable mutex/cond/thread wrapper (POSIX pthreads + Win32). */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 
 typedef CRITICAL_SECTION st_mutex_t;
@@ -317,7 +320,63 @@ struct slime_task_pool_t {
     void *hook_ctx;
 };
 
-#if !defined(_WIN32) && (defined(__aarch64__) || defined(__x86_64__))
+#if defined(_WIN32)
+#define ST_HAS_FIBERS 1
+
+struct st_fiber_t {
+    void *handle;
+    void *worker_fiber;
+    slime_task_id_t tid;
+    slime_task_pool_t *pool;
+    slime_task_frame_t *frame;
+    slime_task_step_fn step;
+    void *task_ctx;
+    slime_task_poll_t result;
+    const char *internal_wait;
+    bool done;
+};
+
+static _Thread_local st_fiber_t *st_cur_fiber = NULL;
+
+static st_fiber_t *st_get_cur_fiber(void) { return st_cur_fiber; }
+
+static VOID WINAPI st_fiber_trampoline(void *arg) {
+    st_fiber_t *f = (st_fiber_t *)arg;
+    for (;;) {
+        f->result = f->step(f->frame, f->task_ctx);
+        f->done = true;
+        SwitchToFiber(f->worker_fiber);
+    }
+}
+
+static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
+    st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
+    if (!f) {
+        f = (st_fiber_t *)calloc(1, sizeof(st_fiber_t));
+        if (!f) return NULL;
+        f->handle = CreateFiberEx(0, 256u * 1024u, FIBER_FLAG_FLOAT_SWITCH, st_fiber_trampoline, f);
+        if (!f->handle) {
+            free(f);
+            return NULL;
+        }
+    }
+    f->done = false;
+    f->result = SLIME_POLL_COMPLETED;
+    return f;
+}
+
+static void st_fiber_free(st_fiber_t *f) {
+    if (!f) return;
+    DeleteFiber(f->handle);
+    free(f);
+}
+
+static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
+    st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
+    st_fiber_free(old);
+}
+
+#elif defined(__aarch64__) || defined(__x86_64__)
 #define ST_HAS_FIBERS 1
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
@@ -492,6 +551,16 @@ static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
 }
 #else
 #define ST_HAS_FIBERS 0
+#endif
+
+#if ST_HAS_FIBERS
+static void st_fiber_yield(st_fiber_t *f) {
+#if defined(_WIN32)
+    SwitchToFiber(f->worker_fiber);
+#else
+    st_fiber_swap(&f->ctx, &f->worker_ctx);
+#endif
+}
 #endif
 
 typedef struct st_worker_arg_t {
@@ -1106,7 +1175,7 @@ static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **lis
             st_mutex_unlock(&pool->mu);
             if (cancel_children) cancel_scope_tasks(pool, scope);
             fib->internal_wait = list == &scope->joiners ? "scope join" : "scope admission";
-            st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+            st_fiber_yield(fib);
             fib->internal_wait = NULL;
             st_mutex_lock(&pool->mu);
         }
@@ -1233,6 +1302,27 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
             if (f) {
                 st_fiber_t *prev = st_cur_fiber;
                 st_cur_fiber = f;
+#if defined(_WIN32)
+                bool converted = !IsThreadAFiber();
+                if (converted && !ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)) {
+                    st_cur_fiber = prev;
+                    poll = SLIME_POLL_TRAPPED;
+                } else {
+                    f->worker_fiber = GetCurrentFiber();
+                    SwitchToFiber(f->handle);
+                    st_cur_fiber = prev;
+                    if (converted) ConvertFiberToThread();
+                    if (f->done) {
+                        poll = f->result;
+                        st_mutex_lock(&pool->mu);
+                        e->fiber = NULL;
+                        st_mutex_unlock(&pool->mu);
+                        st_fiber_release(&pool->queues[widx], f);
+                    } else {
+                        poll = SLIME_POLL_PENDING;
+                    }
+                }
+#else
                 st_fiber_swap(&f->worker_ctx, &f->ctx);
                 st_cur_fiber = prev;
                 if (f->done) {
@@ -1244,6 +1334,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 } else {
                     poll = SLIME_POLL_PENDING;
                 }
+#endif
             }
         }
     } else
@@ -3484,7 +3575,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 }
                 st_mutex_unlock(&chan->mu);
                 fib->internal_wait = node.has_deadline ? NULL : "Chan.recv_wait";
-                st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+                st_fiber_yield(fib);
                 fib->internal_wait = NULL;
                 st_mutex_lock(&chan->mu);
             }
@@ -3660,7 +3751,7 @@ int slime_chan_send_wait_blocking(
                 }
                 st_mutex_unlock(&chan->mu);
                 fib->internal_wait = node.has_deadline ? NULL : "Chan.send_wait";
-                st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+                st_fiber_yield(fib);
                 fib->internal_wait = NULL;
                 st_mutex_lock(&chan->mu);
             }
@@ -4066,7 +4157,7 @@ slime_task_id_t slime_lock_acquire_blocking(slime_lock_t *lock) {
             if (result == ST_LOCK_ACQUIRED) return fib->tid;
             if (result == ST_LOCK_FAILED) return 0;
             fib->internal_wait = "Lock.acquire";
-            st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+            st_fiber_yield(fib);
             fib->internal_wait = NULL;
         }
         /* Retirement removes this task from the FIFO before join returns. */
