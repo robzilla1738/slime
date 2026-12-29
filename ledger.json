@@ -121,6 +121,21 @@
     "crates/slime-lsp/tests/lsp_e2e.rs"
    ]
   },
+  "R14": {
+   "agent": "nix",
+   "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
+   "since": "2026-12-29T05:04:52Z",
+   "until": "2026-12-29T17:04:52Z",
+   "writes": [
+    "contracts/v007_ops.toml",
+    "crates/slime-cli/tests/builtins_table_verify.rs",
+    "crates/slime-cli/tests/city_diagnostics.rs",
+    "crates/slime-cli/tests/contracts_v007_sync.rs",
+    "crates/slime-cli/tests/ticket27_net_wait.rs",
+    "crates/slime-llvm/tests",
+    "crates/slime-lower/tests/print_parity.rs"
+   ]
+  },
   "R15": {
    "agent": "pine",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
