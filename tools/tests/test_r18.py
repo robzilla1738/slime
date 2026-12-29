@@ -4,6 +4,7 @@ import copy
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -46,6 +47,13 @@ class Performance(unittest.TestCase):
             other["targets"][name]["cache_bytes"] = 0
             self.assertTrue(perf.compare_against_baseline(other, ref, 15, 25))
             self.assertTrue(perf.compare_against_baseline(other, other, 15, 25))
+
+    def test_cache_metadata_does_not_count_as_a_native_unit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder)
+            (cache / "metadata").write_bytes(b"index")
+            with self.assertRaisesRegex(ValueError, "missing native units"):
+                perf.cache_ledger(cache)
 
     def test_shop_threshold(self):
         ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())

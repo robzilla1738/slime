@@ -119,6 +119,8 @@ def cache_ledger(cache: Path) -> dict:
             row["dependencies"] = group
             slots.append(row)
             by_group[group] = by_group.get(group, 0) + stored
+    if not any(row.get("object_bytes", 0) for row in slots):
+        raise ValueError("Shop cache is missing native units")
     if sum(by_group.values()) != dir_size_bytes(cache):
         raise ValueError("cache changed during accounting")
     return {"bytes_by_dependency_group": by_group, "slots": slots}
@@ -209,7 +211,7 @@ def invalid_metrics(report: dict, side: str) -> list[str]:
             errors.append(f"{side} {label}: missing or invalid metric")
         elif label.endswith("_bytes") and type(value) is not int:
             errors.append(f"{side} {label}: expected whole bytes")
-        elif value == 0 and not label.endswith(".cache_bytes"):
+        elif value == 0 and label != "hello.cache_bytes":
             errors.append(f"{side} {label}: empty measurement")
 
     validate("compiler_bytes", report.get("compiler_bytes"))
