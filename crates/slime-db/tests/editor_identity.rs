@@ -1,0 +1,369 @@
+#![allow(clippy::unwrap_used, missing_docs)]
+
+//! Differential editor checks for R13: relocation, std-module isolation and
+//! stale-query freedom under mixed move/delete/rename/paste edit scripts.
+
+use slime_db::SlimeDb;
+use slime_diagnostics::FileId;
+use slime_pkg::TargetKind;
+use slime_vm::{Value, Vm};
+
+const PATH: &str = "editor_identity.slime";
+
+fn compare_queries(warm: &SlimeDb, clean: &SlimeDb, id: FileId, text: &str) {
+    for off in 0..=text.len() as u32 {
+        assert_eq!(warm.hover(id, off), clean.hover(id, off), "hover at {off} in:\n{text}");
+        assert_eq!(
+            warm.goto_definition(id, off),
+            clean.goto_definition(id, off),
+            "definition at {off} in:\n{text}"
+        );
+        assert_eq!(
+            warm.references(id, off),
+            clean.references(id, off),
+            "references at {off} in:\n{text}"
+        );
+        assert_eq!(
+            warm.completions(id, off),
+            clean.completions(id, off),
+            "completions at {off} in:\n{text}"
+        );
+    }
+}
+
+fn compare_anchor_queries(warm: &SlimeDb, clean: &SlimeDb, id: FileId, text: &str) {
+    let mut offsets = Vec::new();
+    for needle in ["count", "rows", "row", "alpha", "beta", "Rgba", "pasted", "retain_mut", "{}"] {
+        if let Some((i, _)) = text.match_indices(needle).next() {
+            offsets.push(i as u32);
+            offsets.push((i + needle.len().saturating_sub(1)) as u32);
+        }
+    }
+    for off in (0..text.len() as u32).step_by(89) {
+        offsets.push(off);
+    }
+    offsets.push(text.len() as u32);
+    offsets.sort_unstable();
+    offsets.dedup();
+    for off in offsets {
+        assert_eq!(warm.hover(id, off), clean.hover(id, off), "hover at {off}");
+        assert_eq!(
+            warm.goto_definition(id, off),
+            clean.goto_definition(id, off),
+            "definition at {off}"
+        );
+        assert_eq!(
+            warm.references(id, off),
+            clean.references(id, off),
+            "references at {off}"
+        );
+        assert_eq!(warm.completions(id, off), clean.completions(id, off), "completions at {off}");
+    }
+}
+fn compare_index(warm: &SlimeDb, clean: &SlimeDb, id: FileId, text: &str) {
+    let a = warm.file_index(id).expect("warm index");
+    let b = clean.file_index(id).expect("clean index");
+    assert_eq!(a.symbols, b.symbols, "symbols in:\n{text}");
+    assert_eq!(a.hovers, b.hovers, "hovers in:\n{text}");
+    assert_eq!(a.occurrences, b.occurrences, "occurrences in:\n{text}");
+    assert_eq!(a.scopes, b.scopes, "scopes in:\n{text}");
+    assert_eq!(a.deps, b.deps, "deps in:\n{text}");
+    assert_eq!(a.rev_deps, b.rev_deps, "rev_deps in:\n{text}");
+    assert_eq!(a.proj_deps, b.proj_deps, "proj_deps in:\n{text}");
+    assert_eq!(a.rev_proj_deps, b.rev_proj_deps, "rev_proj_deps in:\n{text}");
+    assert_eq!(a.tests, b.tests, "tests in:\n{text}");
+    assert_eq!(a.struct_fields, b.struct_fields, "struct_fields in:\n{text}");
+    assert_eq!(a.type_methods, b.type_methods, "type_methods in:\n{text}");
+}
+
+fn compare_result(db: &SlimeDb, id: FileId) -> Option<i64> {
+    let module = db.verified_mir(id)?;
+    match Vm::new(module).call_by_name("count", vec![]).ok()? {
+        Value::U64(v) => Some(v as i64),
+        Value::U32(v) => Some(v as i64),
+        Value::I64(v) => Some(v),
+        Value::I32(v) => Some(i64::from(v)),
+        _ => None,
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const BLOCKS: &[&str] = &[
+    "use std.color.{Rgba}\n",
+    "@copy pub struct Row { pub n: u32 }\n",
+    "fn alpha() -> u32 { 7u32 }\n",
+    "fn beta() -> u32 { 3u32 }\n",
+    "fn count() -> usize {\n    let mut rows = table.<Row>.with_capacity(2u32)\n    let _ = rows.insert(Row { n: 1u32 })\n    rows.retain_mut(|mut row| row.n > 0u32)\n    rows.len()\n}\n",
+    "test \"counts\" { assert count() == 1usize }\n",
+    "// moved pasted declaration café 🍵\nfn pasted(x: u32) -> u32 { x + alpha() + beta() }\n",
+];
+
+fn render(blocks: &[String]) -> String {
+    blocks.concat()
+}
+
+fn run_trial(edits: usize, seed: u64, query_every: usize) {
+    let mut rng = Rng(seed);
+    let mut blocks: Vec<String> = BLOCKS.iter().map(|s| (*s).to_owned()).collect();
+    let mut warm = SlimeDb::new();
+    let mut text = render(&blocks);
+    let mut target = TargetKind::Native;
+    let first = warm.set_file_for_target(PATH, &text, target);
+    let id = first.file;
+    for step in 0..edits {
+        let before = text.clone();
+        let kind = step % 11;
+        match kind {
+            0 | 1 => {
+                if blocks.len() > 1 {
+                    let from = rng.below(blocks.len());
+                    let item = blocks.remove(from);
+                    let to = rng.below(blocks.len() + 1);
+                    blocks.insert(to, item);
+                }
+            }
+            2 => {
+                if blocks.len() > 1 {
+                    let at = rng.below(blocks.len());
+                    blocks.remove(at);
+                }
+            }
+            3 => {
+                let from = rng.below(BLOCKS.len());
+                let to = rng.below(blocks.len() + 1);
+                blocks.insert(to, BLOCKS[from].to_owned());
+            }
+            4 => {
+                let at = rng.below(blocks.len());
+                if let Some(block) = blocks.get_mut(at) {
+                    let names = ["alpha", "beta", "Row", "count", "row", "rows", "pasted", "n"];
+                    let from = names[rng.below(names.len())];
+                    let to = names[rng.below(names.len())];
+                    if block.contains(from) {
+                        *block = block.replacen(from, to, 1);
+                    }
+                }
+            }
+            5 => {
+                let fragments = [
+                    "fn broken( {",
+                    "/* comment spanning declarations",
+                    "}",
+                    "let = ;",
+                    "fn pasted2() -> i32 { 1 }",
+                    "// 🍃 paste\n",
+                ];
+                let frag = fragments[rng.below(fragments.len())];
+                let at = rng.below(blocks.len());
+                if let Some(block) = blocks.get_mut(at) {
+                    let at = block.find('\n').map_or(block.len(), |n| n + 1);
+                    block.insert_str(at, frag);
+                }
+            }
+            6 => {
+                let at = rng.below(blocks.len());
+                if let Some(block) = blocks.get_mut(at) {
+                    *block = block.replace("1u32", "2u32").replace("2u32", "1u32");
+                    if *block == before && step % 2 == 0 {
+                        block.push_str("// note\n");
+                    }
+                }
+            }
+            7 => {
+                let missing = BLOCKS[rng.below(BLOCKS.len())].to_owned();
+                if !blocks.contains(&missing) {
+                    blocks.push(missing);
+                } else {
+                    let at = rng.below(blocks.len());
+                    blocks.remove(at);
+                }
+            }
+            8 => {
+                let at = rng.below(blocks.len());
+                blocks[at] = blocks[at].replace("> 0u32", ">= 0u32");
+            }
+            9 => {
+                let at = rng.below(blocks.len());
+                blocks[at] = BLOCKS[rng.below(BLOCKS.len())].to_owned();
+            }
+            _ => {
+                let len = blocks.len();
+                if rng.below(2) == 0 && len > 2 {
+                    let at = rng.below(len);
+                    blocks.swap(0, at);
+                } else {
+                    let at = rng.below(len);
+                    if let Some(block) = blocks.get_mut(at) {
+                        *block = block.replacen("fn ", "fn  ", 1);
+                    }
+                }
+            }
+        }
+        text = render(&blocks);
+        if text == before {
+            let at = rng.below(blocks.len());
+            blocks[at].push_str(&format!("// step {step}\n"));
+            text = render(&blocks);
+        }
+        if step % 211 == 210 {
+            target = match target {
+                TargetKind::Native => TargetKind::Web,
+                TargetKind::Web => TargetKind::Native,
+            };
+        }
+        let report = warm.set_file_for_target(PATH, &text, target);
+        let mut clean = SlimeDb::new();
+        let cold_report = clean.set_file_for_target(PATH, &text, target);
+        assert_eq!(
+            warm.diagnostics_json(id),
+            clean.diagnostics_json(cold_report.file),
+            "step {step} (kind {kind}) diagnostics:\n{text}"
+        );
+        assert_eq!(
+            warm.diagnostics(id),
+            clean.diagnostics(cold_report.file),
+            "step {step} (kind {kind}) diagnostics list"
+        );
+        compare_index(&warm, &clean, id, &text);
+        assert_eq!(
+            warm.verified_mir(id).map(|m| &m.functions),
+            clean.verified_mir(cold_report.file).map(|m| &m.functions),
+            "step {step} (kind {kind}) MIR"
+        );
+        assert_eq!(
+            compare_result(&warm, id),
+            compare_result(&clean, cold_report.file),
+            "step {step} (kind {kind}) output"
+        );
+        if step % query_every == 0 {
+            compare_queries(&warm, &clean, id, &text);
+        } else {
+            compare_anchor_queries(&warm, &clean, id, &text);
+        }
+        assert!(report.revision > 0);
+    }
+}
+
+#[test]
+fn mixed_edits_match_clean_database() {
+    run_trial(120, 0x9e37_79b9_7f4a_7c15, 8);
+}
+
+#[test]
+fn std_module_declarations_do_not_shadow_user_navigation() {
+    let source = "use std.color.{Rgba}\n\
+@copy pub struct Boxed { pub n: u32 }\n\
+fn read(b: Boxed) -> u32 { b.n }\n\
+fn tint(c: Rgba) -> f32 { c.r }\n\
+fn shade(c: Rgba) -> Rgba { Rgba { r: c.r, g: c.g, b: c.b, a: c.a } }\n";
+    let mut warm = SlimeDb::new();
+    let id = warm.set_file("std_isolation.slime", source).file;
+    let mut clean = SlimeDb::new();
+    let expected = clean.set_file("std_isolation.slime", source).file;
+    assert_eq!(warm.diagnostics_json(id), clean.diagnostics_json(expected));
+    compare_index(&warm, &clean, id, source);
+    let idx = warm.file_index(id).unwrap();
+    let names: Vec<&str> = idx.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"Boxed") && names.contains(&"tint"));
+    assert!(!names.iter().any(|n| *n == "Rgba" || *n == "Hsva" || n.starts_with("std__")));
+    assert!(idx.hovers.iter().all(|h| h.span.end as usize <= source.len()));
+    assert!(idx.occurrences.iter().all(|o| o.span.end as usize <= source.len()));
+    let field_dot = (source.find("b.n").unwrap() + 2) as u32;
+    let comps = warm.completions(id, field_dot);
+    assert!(comps.iter().any(|c| c.label == "n"), "{comps:?}");
+    let mut cold = SlimeDb::new();
+    let cold_id = cold.set_file("std_isolation.slime", source).file;
+    assert_eq!(comps, cold.completions(cold_id, field_dot));
+    assert!(comps.iter().any(|c| c.label == "n"));
+}
+
+#[test]
+fn moved_generated_callback_queries_match_fresh_and_keep_table_completion() {
+    let prefix = "@copy pub struct Row { pub n: u32 }\n";
+    let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\n\
+let _ = rows.insert(Row { n: 1u32 })\n\
+rows.retain_mut(|mut row| row.n > 0u32)\n\
+rows.len() }\n";
+    let moves = [
+        format!("{prefix}fn alpha() -> u32 {{ 7u32 }}\nfn beta() -> u32 {{ 3u32 }}\n{tail}"),
+        format!("{prefix}fn beta() -> u32 {{ 3u32 }}\nfn alpha() -> u32 {{ 7u32 }}\n{tail}"),
+        format!("fn alpha() -> u32 {{ 7u32 }}\n{tail}{prefix}fn beta() -> u32 {{ 3u32 }}\n"),
+        format!("{tail}{prefix}fn alpha() -> u32 {{ 7u32 }}\nfn beta() -> u32 {{ 3u32 }}\n"),
+        format!("{prefix}fn beta() -> u32 {{ 3u32 }}\nfn alpha() -> u32 {{ 7u32 }}\n{tail}"),
+    ];
+    let mut warm = SlimeDb::new();
+    for (step, source) in moves.iter().enumerate() {
+        let report = warm.set_file("callback_move.slime", source);
+        let mut clean = SlimeDb::new();
+        let cold = clean.set_file("callback_move.slime", source);
+        assert_eq!(report.file, cold.file);
+        assert_eq!(warm.diagnostics_json(report.file), clean.diagnostics_json(cold.file), "step {step}");
+        compare_index(&warm, &clean, report.file, source);
+        compare_queries(&warm, &clean, report.file, source);
+        let warm_mir = warm.verified_mir(report.file).unwrap();
+        let cold_mir = clean.verified_mir(cold.file).unwrap();
+        assert_eq!(warm_mir.functions, cold_mir.functions, "step {step} MIR");
+        let run = |module| Vm::new(module).call_by_name("count", vec![]).unwrap();
+        assert_eq!(run(warm_mir), run(cold_mir));
+        for needle in ["rows.retain_mut", "row.n > 0u32", "rows.insert"] {
+            let off = source.rfind(needle).unwrap() as u32 + 1;
+            assert_eq!(warm.goto_definition(report.file, off), clean.goto_definition(cold.file, off));
+            assert_eq!(warm.hover(report.file, off), clean.hover(cold.file, off));
+            assert_eq!(warm.references(report.file, off), clean.references(cold.file, off));
+        }
+        // Query table member completions on a dotted copy after the move.
+        let dotted = source.replacen("rows.len()", "rows..len()", 1);
+        let dot_off = dotted.find("rows..len()").unwrap() as u32 + "rows".len() as u32 + 1;
+        let dotted_warm = warm.set_file("callback_dot.slime", &dotted).file;
+        let dotted_clean = clean.set_file("callback_dot.slime", &dotted).file;
+        let completions = warm.completions(dotted_warm, dot_off);
+        assert_eq!(completions, clean.completions(dotted_clean, dot_off), "step {step}");
+        assert!(completions.iter().any(|c| c.label == "retain_mut"), "{completions:?}");
+    }
+}
+
+#[test]
+fn warning_diagnostics_track_trivia_and_moves_like_clean_build() {
+    let base = "struct Row { n: u32 }\nfn show(line: i32) { println(\"{line}\") }\nfn main() { show(1) }\n";
+    let mut warm = SlimeDb::new();
+    let id = warm.set_file("warnings.slime", base).file;
+    let variants = [
+        format!("// 🍃 first\n{base}"),
+        format!("// plain\n// 🍃 first\n{base}"),
+        base.replace("struct Row { n: u32 }\nfn show(line: i32) { println(\"{line}\") }\nfn main() { show(1) }\n",
+            "fn show(line: i32) { println(\"{line}\") }\nstruct Row { n: u32 }\nfn main() { show(1) }\n"),
+        format!("// trailing\n{}", base.replace("show(1)", "show(2)")),
+    ];
+    for (step, source) in variants.iter().enumerate() {
+        let report = warm.set_file("warnings.slime", source);
+        let mut clean = SlimeDb::new();
+        let cold = clean.set_file("warnings.slime", source);
+        assert_eq!(warm.diagnostics_json(id), clean.diagnostics_json(cold.file), "step {step}");
+        assert_eq!(warm.diagnostics(id), clean.diagnostics(cold.file), "step {step} list");
+        compare_index(&warm, &clean, id, source);
+        assert_eq!(
+            warm.verified_mir(id).map(|m| &m.functions),
+            clean.verified_mir(cold.file).map(|m| &m.functions),
+            "step {step} MIR"
+        );
+        let _ = report;
+    }
+}
+
+#[test]
+#[ignore = "R13 10,000 mixed edit differential trial"]
+fn mixed_edits_10k() {
+    run_trial(10_000, 0x1234_5678_9abc_def0, 500);
+}
