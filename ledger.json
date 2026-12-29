@@ -212,6 +212,23 @@
   }
  },
  "active": {
+  "D01": {
+   "agent": "elmwood",
+   "branch": "v0.1.0/work/D01-fix-sorting-and-removal-that-slow-to-a-c",
+   "since": "2026-12-29T15:50:20Z",
+   "until": "2026-12-30T03:50:20Z",
+   "writes": [
+    "crates/slime-lower/tests/d01_collections.rs",
+    "docs/v0.1.0/evidence/orders/D01",
+    "packages/stream_parser/slime.lock",
+    "std/collections.slime",
+    "std/map.slime",
+    "std/set.slime",
+    "tools/tests/d01_growth.py",
+    "tools/tests/d01_growth.slime",
+    "tools/tests/d01_rust.rs"
+   ]
+  },
   "H03": {
    "agent": "larch",
    "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
