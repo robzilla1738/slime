@@ -375,7 +375,7 @@ fn bit_list_f64() -> Vec<u64> {
         "1e-7", "-1e-7", "1e-6", "-1e-6", "0.001", "19.995", "1e18", "1e20", "-1e20", "1e21",
         "1e300",
     ] {
-        let x: f64 = text.parse().unwrap();
+        let x: f64 = text.parse().expect("valid f64 edge literal");
         let bits = x.to_bits();
         if !vals.contains(&bits) {
             vals.push(bits);
@@ -426,14 +426,14 @@ fn bit_list_f32() -> Vec<u32> {
     for text in [
         "1e-7", "-1e-7", "1e-6", "0.001", "19.995", "3.14", "1e20", "1e21", "1e37",
     ] {
-        let x: f32 = text.parse().unwrap();
+        let x: f32 = text.parse().expect("valid f32 edge literal");
         let bits = x.to_bits();
         if !vals.contains(&bits) {
             vals.push(bits);
         }
     }
     for exp in [-126i64, -23, -1, 0, 1, 2, 23, 127] {
-        let bits = (((exp + 127) as u32) << 23) as u32;
+        let bits = ((exp + 127) as u32) << 23;
         if !vals.contains(&bits) {
             vals.push(bits);
         }

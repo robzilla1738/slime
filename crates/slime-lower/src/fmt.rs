@@ -148,13 +148,13 @@ impl<'a> MirLowerCtx<'a> {
         bc: &mut BodyCtx,
         value: Operand,
         ty: Type,
-        is_f64: bool,
         spec: FormatSpec,
         sink: &mut ByteSink,
         span: MirSpan,
     ) {
         // Split off the sign bit before formatting so -0 keeps its sign and
         // the padding goes between the sign and digits. NaNs ignore their sign.
+        let is_f64 = ty == Type::F64;
         let (bits, word, mask, inf, from_bits) = if is_f64 {
             (
                 emit_cast(bc, CastKind::F64ToBits, value, Type::U64, span),
@@ -203,7 +203,7 @@ impl<'a> MirLowerCtx<'a> {
         let mut align = |bc: &mut BodyCtx, layout| {
             sink.emit_aligned(
                 bc, Some(sign), &Place::local(slice), Operand::copy_local(len),
-                layout, FormatAlign::Right, span,
+                layout, span,
             );
         };
         if !spec.zero_pad {
@@ -714,7 +714,6 @@ impl ByteSink {
         body_view: &Place,
         body_chars: Operand,
         spec: FormatSpec,
-        default_align: FormatAlign,
         span: MirSpan,
     ) {
         let pad = if let Some(width) = spec.width {
@@ -755,7 +754,8 @@ impl ByteSink {
             Operand::Const(ConstValue::U32(0))
         };
 
-        let align = spec.align.unwrap_or(default_align);
+        // Numeric fields carry a sign slot even for unsigned values.
+        let align = spec.align.unwrap_or(if sign.is_some() { FormatAlign::Right } else { FormatAlign::Left });
         if spec.zero_pad {
             if let Some(s) = sign {
                 self.emit_sign_byte(bc, s, span);
@@ -1464,7 +1464,7 @@ impl MirLowerCtx<'_> {
                     bc.jumps(d_bb);
                     bc.cur_block = d_bb;
                     let sl = Self::subslice_fmt_buf(bc, buf, pos, span);
-                    sink.emit_aligned(bc, None, &Place::local(sl), Operand::copy_local(pos), spec, FormatAlign::Left, span);
+                    sink.emit_aligned(bc, None, &Place::local(sl), Operand::copy_local(pos), spec, span);
                     return;
                 }
                 let t_bb = bc.func.add_block();
@@ -1575,7 +1575,7 @@ impl MirLowerCtx<'_> {
                     span,
                 });
                 if spec.has_layout() {
-                    sink.emit_aligned(bc, None, &Place::local(sl), Operand::Const(ConstValue::U32(1)), spec, FormatAlign::Left, span);
+                    sink.emit_aligned(bc, None, &Place::local(sl), Operand::Const(ConstValue::U32(1)), spec, span);
                 } else {
                     sink.push_slice(bc, &Place::local(sl), span);
                 }
@@ -1583,7 +1583,7 @@ impl MirLowerCtx<'_> {
             Ty::Str => {
                 if spec.has_layout() {
                     let chars = Self::count_utf8_chars(bc, place, span);
-                    sink.emit_aligned(bc, None, place, chars, spec, FormatAlign::Left, span);
+                    sink.emit_aligned(bc, None, place, chars, spec, span);
                 } else {
                     sink.push_slice(bc, place, span);
                 }
@@ -1596,7 +1596,7 @@ impl MirLowerCtx<'_> {
                 let view = self.buffer_view(bc, p, false, span);
                 if spec.has_layout() {
                     let chars = Self::count_utf8_chars(bc, &Place::local(view), span);
-                    sink.emit_aligned(bc, None, &Place::local(view), chars, spec, FormatAlign::Left, span);
+                    sink.emit_aligned(bc, None, &Place::local(view), chars, spec, span);
                 } else {
                     sink.push_slice(bc, &Place::local(view), span);
                 }
@@ -1669,7 +1669,7 @@ impl MirLowerCtx<'_> {
                         tmp_sink.push_unsigned(bc, val, spec.radix, is_64, span);
                     }
                     let sl = Self::subslice_fmt_buf(bc, buf, pos, span);
-                    sink.emit_aligned(bc, Some(sign), &Place::local(sl), Operand::copy_local(pos), spec, FormatAlign::Right, span);
+                    sink.emit_aligned(bc, Some(sign), &Place::local(sl), Operand::copy_local(pos), spec, span);
                     return;
                 }
                 if it.is_signed() {
@@ -1690,7 +1690,6 @@ impl MirLowerCtx<'_> {
                         bc,
                         Operand::Copy(place.clone()),
                         if is_f64 { Type::F64 } else { Type::F32 },
-                        is_f64,
                         spec,
                         sink,
                         span,
