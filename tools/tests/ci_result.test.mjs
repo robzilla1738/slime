@@ -18,6 +18,7 @@ const expectedJobs = [
 function runScript(args, options = {}) {
   const baseEnv = { ...process.env };
   delete baseEnv.NODE_TEST_CONTEXT;
+  delete baseEnv.NEEDS_JSON;
   const env = {
     ...baseEnv,
     GITHUB_SHA: commit,
@@ -247,6 +248,59 @@ test('gate rejects a success job that recorded no steps or all-zero counts', () 
   assert.ok(job, 'job with no recorded steps must be red');
   assert.ok(job.reasons.join(' ').includes('no recorded steps'), job.reasons.join(' '));
   rmSync(fixture.dir, { recursive: true, force: true });
+});
+
+test('a passing command cannot replace the required tests or gates', (t) => {
+  const baseline = join(root, 'docs/v0.1.0/baseline.json');
+  const fixture = writeRun();
+  t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+  const commands = ['windows-installer-verify', 'wasm-determinism'];
+  const jobs = expectedJobs.map((id) => jobResult(id));
+  for (const job of jobs) {
+    job.counts.tests_passed = commands.includes(job.job_id) ? 0 : 2000;
+    job.counts.gates_passed = job.job_id === 'linux' ? 25 : 0;
+    job.steps[0].label = job.job_id === 'linux' ? 'ci-suite' : 'suite';
+    writeFileSync(join(fixture.results, job.job_id + '.json'), JSON.stringify(job));
+  }
+  fixture.baseline = baseline;
+  assert.equal(runGate(fixture).proc.status, 0);
+  for (const job of jobs) {
+    job.counts.tests_passed = 0;
+    job.counts.gates_passed = 0;
+    writeFileSync(join(fixture.results, job.job_id + '.json'), JSON.stringify(job));
+  }
+  const { proc, result } = runGate(fixture);
+  assert.equal(proc.status, 1);
+  assert.deepEqual(result.red_jobs.map(job => job.id), expectedJobs.filter(id => !commands.includes(id)));
+  const linux = result.red_jobs.find(job => job.id === 'linux');
+  assert.match(linux.reasons.join(' '), /tests_passed/);
+  assert.match(linux.reasons.join(' '), /gates_passed/);
+});
+
+test('malformed, empty or incomplete GitHub needs block promotion and still produce a report', (t) => {
+  const fixture = writeRun();
+  t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+  for (const raw of ['{', '', 'null', '[]', '{}', '{"linux":{}}']) {
+    const { proc, result } = runGate(fixture, [], { env: { NEEDS_JSON: raw } });
+    assert.equal(proc.status, 1, raw);
+    assert.equal(result.green, false);
+    assert.match(result.red_jobs[0].reasons.join(' '), /NEEDS_JSON/);
+  }
+});
+
+test('GitHub matrix results apply to each matching child job', (t) => {
+  const fixture = writeRun();
+  t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+  const needs = Object.fromEntries(['linux', 'macos', 'wasm-determinism', 'windows-msvc',
+    'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check']
+    .map(id => [id, { result: 'success' }]));
+  const gate = () => runGate(fixture, [], { env: { NEEDS_JSON: JSON.stringify(needs) } });
+  assert.equal(gate().proc.status, 0);
+  needs.macos.result = 'cancelled';
+  assert.deepEqual(gate().result.red_jobs.map(job => job.id), ['macos-arm64', 'macos-intel']);
+  needs.macos.result = 'success';
+  delete needs.linux;
+  assert.deepEqual(gate().result.red_jobs.map(job => job.id), ['linux']);
 });
 
 test('record parses real tools/ci.sh indented gate summary lines', () => {
