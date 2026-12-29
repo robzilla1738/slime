@@ -207,8 +207,15 @@ void __slime_trap(int32_t code) {
 }
 extern int32_t run_cases(void);
 extern void failing_call(void);
+extern void missing_line(void);
+extern void split_codepoint(void);
 int main(int argc, char **argv) {
-    if (argc > 1) { failing_call(); return 98; }
+    if (argc > 1) {
+        if (*argv[1] == 'i') missing_line();
+        else if (*argv[1] == 'r') split_codepoint();
+        else failing_call();
+        return 98;
+    }
     for (int i = 0; i < 3; ++i) {
         int32_t result = run_cases();
         if (result) return result;
@@ -223,6 +230,12 @@ fn matrix_native_instrumented() {
     let mut source = matrix();
     source.push_str(
         r#"
+pub fn missing_line() {
+    let copy = String.from("one").lines()[8usize].to_string()
+}
+pub fn split_codepoint() {
+    let copy = String.from("猫é").as_str()[2usize..5usize].to_string()
+}
 pub fn failing_call() {
     let saved = String.from(" 猫é ").trim()
     if text(saved) {
@@ -264,7 +277,7 @@ pub fn failing_call() {
         .output()
         .expect("clang");
     assert!(build.status.success(), "{build:?}");
-    for (args, expected) in [(vec!["trap"], 105), (vec![], 0)] {
+    for (args, expected) in [(vec!["trap"], 105), (vec!["index"], 103), (vec!["range"], 103), (vec![], 0)] {
         let run = Command::new(dir.join("matrix"))
             .args(args)
             .env("ASAN_OPTIONS", "halt_on_error=1")
@@ -272,10 +285,10 @@ pub fn failing_call() {
             .output()
             .expect("native harness");
         assert_eq!(run.status.code(), Some(expected), "{run:?}");
-        let diagnostic: &[u8] = if expected == 105 {
-            b"trap Panic (5): file#0\n"
-        } else {
-            b""
+        let diagnostic: &[u8] = match expected {
+            105 => b"trap Panic (5): file#0\n",
+            103 => b"trap OutOfBounds (3): file#0\n",
+            _ => b"",
         };
         assert_eq!(run.stderr, diagnostic, "{run:?}");
     }
