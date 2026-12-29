@@ -542,10 +542,49 @@ static void test_empty_wait_set(void) {
     slime_net_v1_destroy(net);
 }
 
+static unsigned wait_calls;
+
+static int count_waits(int fd, short events, uint64_t deadline, short *revents) {
+    (void)fd; (void)events; (void)deadline; (void)revents;
+    return ++wait_calls > 2 ? -1 : 1;
+}
+
+/* Reusing a reactor must neither forget an earlier listener nor spin on
+ * a readable socket that is no longer part of the caller's wait set. */
+static void test_switch_interest(void) {
+    uint64_t a, b, stream;
+    slime_sockaddr_t addr_a, addr_b = {{127, 0, 0, 1}, 0};
+    slime_net_v1_t *net = make_loopback(&a, &addr_a);
+    assert(slime_net_v1_tcp_listen(net, addr_b, &b, &addr_b) == SLIME_IO_OK);
+    uint32_t kind;
+    for (int i = 0; i < 3; i++) {
+        queue_visitor(net, i == 1 ? addr_b : addr_a);
+        assert(slime_net_v1_wait(net, i == 1 ? b : a, NULL, 0, NULL, 0,
+            &kind, &stream, NULL, 0, NULL, NULL) == SLIME_IO_OK);
+        assert(kind == SLIME_WAIT_VISITOR);
+        if (i != 2) assert(slime_net_v1_tcp_close(net, stream) == SLIME_IO_OK);
+    }
+    size_t count;
+    uint64_t ready;
+    assert(slime_net_v1_wait(net, 0, &stream, 1, NULL, slime_monotonic_now_ns() + 1000000000ULL,
+        &kind, NULL, &ready, 1, &count, NULL) == SLIME_IO_OK);
+    assert(kind == SLIME_WAIT_READY && count == 1 && ready == 0);
+    slime_net_v1_set_wait_hook(count_waits);
+    assert(slime_net_v1_wait(net, 0, NULL, 0, NULL, slime_monotonic_now_ns() + 10000000ULL,
+        &kind, NULL, NULL, 0, NULL, NULL) == SLIME_IO_OK);
+    assert(kind == SLIME_WAIT_TIME_UP);
+    slime_net_v1_set_wait_hook(slime_task_wait_fd);
+    assert(slime_net_v1_tcp_close(net, stream) == SLIME_IO_OK);
+    assert(slime_net_v1_listener_close(net, a) == SLIME_IO_OK);
+    assert(slime_net_v1_listener_close(net, b) == SLIME_IO_OK);
+    slime_net_v1_destroy(net);
+}
+
 int main(void) {
     alarm(30);
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
     slime_net_v1_set_wait_many_hook(slime_task_wait_fds);
+    test_switch_interest();
     if (test_wait_returns_worker() != 0) return 1;
     if (test_channel_message_wakes() != 0) return 1;
     if (test_cancel_wakes() != 0) return 1;
