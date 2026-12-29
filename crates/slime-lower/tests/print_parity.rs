@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use slime_check::PointerWidth;
 use slime_cranelift::{JitOptions, LiveSession};
 use slime_diagnostics::SourceMap;
-use slime_llvm::{compile_native, compile_wasm, emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
+use slime_llvm::{compile_native, compile_wasm, emit_module, emit_module_with_trap_sources, CodegenOptions, OptLevel, Target};
 use slime_lower::{compile_to_mir_for_target, verify_mir, BuildProfile};
 use slime_vm::Vm;
 
@@ -455,7 +455,7 @@ int main(int argc, char **argv) {
     let add = compile_checked(add_src, PointerWidth::W32);
     let mut sources = SourceMap::new();
     sources.add_file("print_test", add_src);
-    let emitted = slime_llvm::emit::emit_module_with_trap_sources(&add, &opts, None, Some(&sources))
+    let emitted = emit_module_with_trap_sources(&add, &opts, None, Some(&sources))
         .expect("emit checked add");
     assert!(!emitted.llvm_ir.contains("__slime_print"), "unexpected print helper");
     assert!(!emitted.llvm_ir.contains(".slime.p."), "unexpected print payload");
