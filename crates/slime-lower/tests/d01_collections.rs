@@ -175,3 +175,114 @@ pub fn run() -> u32 {
     );
     assert_eq!(jit.drop_count(), drops);
 }
+
+const DROP_CONTROL: &str = r#"
+@export
+pub fn exercise(early: u32) -> u32 {
+    let mut values: Vec<String> = Vec.with_capacity(3usize)
+    values.push(String.from("aa"))
+    values.push(String.from("bb"))
+    values.push(String.from("cc"))
+    let part = values.drain(1usize..2usize)
+    assert values.len() == 2usize && values[0usize].as_str() == "aa" && values[1usize].as_str() == "cc"
+    assert part.len() == 1usize && part[0usize].as_str() == "bb"
+    if early != 0u32 { return 7u32 }
+    let Some(row) = values.pop() else { return 3u32 }
+    assert row.as_str() == "cc"
+    9u32
+}
+"#;
+
+#[test]
+fn drain_drops_three_strings_and_both_buffers_on_early_and_normal_exit() {
+    use slime_check::PointerWidth;
+    use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+    use slime_lower::{compile_to_mir_for_target, BuildProfile};
+    use std::{path::PathBuf, process::Command};
+
+    let module = compile(DROP_CONTROL);
+    let mut vm = Vm::new(&module);
+    let mut jit = LiveSession::new(module.clone(), JitOptions::default()).expect("jit");
+    for (early, expected) in [(1, 7), (0, 9)] {
+        let before = (vm.drop_count, jit.drop_count());
+        let args = vec![Value::U32(early)];
+        assert_eq!(
+            vm.call_by_name("exercise", args.clone()),
+            Ok(Value::U32(expected))
+        );
+        assert_eq!(
+            jit.call_by_name("exercise", args).unwrap(),
+            Value::U32(expected)
+        );
+        assert_eq!(
+            (vm.drop_count - before.0, jit.drop_count() - before.1),
+            (5, 5)
+        );
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/d01")
+        .join(format!("drops-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (target, width) in [
+        (Target::Native, PointerWidth::W64),
+        (Target::Wasm32, PointerWidth::W32),
+    ] {
+        let mut m =
+            compile_to_mir_for_target("drops", DROP_CONTROL, BuildProfile::Release, width).unwrap();
+        verify_all(&mut m).unwrap();
+        let options = CodegenOptions {
+            target,
+            opt_level: OptLevel::O3,
+            wasm_exports: vec!["probe".into()],
+            ..Default::default()
+        };
+        let emitted = emit_module(&m, &options).unwrap();
+        // Count non-null releases, retaining the actual allocator and every free.
+        // Both vectors were preallocated, so no buffer growth releases occur.
+        let mut ir = emitted
+            .llvm_ir
+            .replace("call void @__slime_free(", "call void @count_free(");
+        ir.push_str(
+            r#"
+@drop_total = internal global i32 0
+define internal void @count_free(ptr %p) {
+  %live = icmp ne ptr %p, null
+  %increment = zext i1 %live to i32
+  %old = load i32, ptr @drop_total
+  %now = add i32 %old, %increment
+  store i32 %now, ptr @drop_total
+  call void @__slime_free(ptr %p)
+  ret void
+}
+define i32 @probe(i32 %early) {
+  store i32 0, ptr @drop_total
+  %flag = call i32 @exercise(i32 %early)
+  %total = load i32, ptr @drop_total
+  %base = mul i32 %total, 100
+  %answer = add i32 %base, %flag
+  ret i32 %answer
+}
+"#,
+        );
+        let output = if target == Target::Native {
+            let driver = "#include <stdio.h>\nextern int probe(int); int main(void){printf(\"%d \",probe(1));printf(\"%d\",probe(0));}";
+            let bin = compile_native(&ir, &dir.join("probe"), &options, Some(driver)).unwrap();
+            Command::new(bin.path).output().unwrap()
+        } else {
+            let bin = compile_wasm(&ir, &dir.join("probe.wasm"), &options).unwrap();
+            Command::new("node").arg("-e").arg("const {probe}=new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;console.log(probe(1),probe(0))")
+                .arg(bin.path).output().unwrap()
+        };
+        assert!(
+            output.status.success(),
+            "{target:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "507 509",
+            "{target:?}"
+        );
+    }
+}

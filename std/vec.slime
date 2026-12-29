@@ -129,22 +129,31 @@ impl<T> Vec<T> {
         out
     }
 
+    /// O(n) for a nonempty range. The result owns the removed rows in
+    /// their original order. Out-of-range positions contribute no rows.
     pub fn drain(mut self, range: Range<usize>) -> Vec<T> {
+        let n = self.len()
         let mut start = 0usize
         let mut count = 0usize
         for i in range {
-            if count == 0usize {
-                start = i
-            }
+            if i >= n { break }
+            if count == 0usize { start = i }
             count += 1usize
         }
         let mut out: Vec<T> = Vec.with_capacity(count)
-        let mut i = 0usize
-        while i < count {
-            if let Some(v) = self.remove(start) {
-                out.push(v)
-            }
-            i += 1usize
+        if count == 0usize { return out }
+
+        // [prefix, removed, tail] -> [prefix, reverse(tail), reverse(removed)].
+        // Restore the tail, then pop the reversed rows directly into out.
+        for i in 0usize..(n - start) / 2usize {
+            self.swap(start + i, n - 1usize - i)
+        }
+        let end = n - count
+        for i in 0usize..(end - start) / 2usize {
+            self.swap(start + i, end - 1usize - i)
+        }
+        for i in 0usize..count {
+            if let Some(row) = self.pop() { out.push(row) }
         }
         out
     }
