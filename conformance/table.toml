@@ -6235,7 +6235,7 @@ name = "f32.to_string(self) -> String"
 contract_key = "builtin.f32.to_string.method"
 contract_ref = "contracts/v007_ops.toml#builtins.f32.to_string.method"
 spec = ["01#3.1"]
-description = "Formats the floating-point value as an owned String using default 2-decimal formatting (matching format strings)."
+description = "Returns an owned String using the same shortest round-trip formatting as default interpolation."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__f32.to_string.method.slime"
 status = "works"
@@ -6256,7 +6256,7 @@ name = "f64.to_string(self) -> String"
 contract_key = "builtin.f64.to_string.method"
 contract_ref = "contracts/v007_ops.toml#builtins.f64.to_string.method"
 spec = ["01#3.1"]
-description = "Formats the floating-point value as an owned String using default 2-decimal formatting (matching format strings)."
+description = "Returns an owned String using the same shortest round-trip formatting as default interpolation."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__f64.to_string.method.slime"
 status = "works"

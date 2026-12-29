@@ -4193,7 +4193,7 @@ Contract: `contracts/v007_ops.toml#builtins.usize.to_string.method`.
 
 ### `library.builtin.f32.to_string.method` — f32.to_string(self) -> String
 
-Formats the floating-point value as an owned String using default 2-decimal formatting (matching format strings).
+Returns an owned String using the same shortest round-trip formatting as default interpolation.
 
 Spec: `01#3.1`.
 Contract: `contracts/v007_ops.toml#builtins.f32.to_string.method`.
@@ -4207,7 +4207,7 @@ Contract: `contracts/v007_ops.toml#builtins.f32.to_string.method`.
 
 ### `library.builtin.f64.to_string.method` — f64.to_string(self) -> String
 
-Formats the floating-point value as an owned String using default 2-decimal formatting (matching format strings).
+Returns an owned String using the same shortest round-trip formatting as default interpolation.
 
 Spec: `01#3.1`.
 Contract: `contracts/v007_ops.toml#builtins.f64.to_string.method`.

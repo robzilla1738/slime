@@ -1,4 +1,4 @@
 pub fn main() {
-    assert (1.5f64).to_string().as_str() == "1.50"
-    assert (2.5f32).to_string().as_str() == "2.50"
+    assert (1.5f64).to_string().as_str() == "1.5"
+    assert (2.5f32).to_string().as_str() == "2.5"
 }
