@@ -21,6 +21,12 @@
    "since": "2026-12-29T05:14:19Z",
    "until": "2026-12-29T17:14:19Z"
   },
+  "E07": {
+   "agent": "clover",
+   "branch": "v0.1.0/work/E07-can-ten-thousand-futures-run-in-one-go",
+   "since": "2026-12-29T05:22:05Z",
+   "until": "2026-12-29T17:22:05Z"
+  },
   "F01": {
    "agent": "vale",
    "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
