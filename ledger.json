@@ -24,6 +24,12 @@
    "branch": "v0.1.0/work/R11-make-number-display-portable",
    "since": "2026-12-29T04:41:43Z",
    "until": "2026-12-29T16:41:43Z"
+  },
+  "R13": {
+   "agent": "flint",
+   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
+   "since": "2026-12-29T04:41:56Z",
+   "until": "2026-12-29T16:41:56Z"
   }
  },
  "held": {},
