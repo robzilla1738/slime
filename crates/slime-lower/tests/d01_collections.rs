@@ -653,7 +653,9 @@ pub fn run() {
     )
     .expect("standard helper imports");
     for (module, function) in [("collections", "stable_order"), ("map", "erase_index")] {
-        let helper = hir.embedded_fn(module, function).expect("standalone helper");
+        let helper = hir
+            .embedded_fn(module, function)
+            .expect("standalone helper");
         assert!(helper.from_std);
         let id = helper.def_id;
         // The package linker mangles symbols before constructing HIR.

@@ -158,3 +158,67 @@ patterns and iter. R18 owns the corrections. Repeat after integration.
 cargo test --locked --offline -p slime-lower --test r04_sort_reborrows --test collections --test t06_collections_parity -- --test-threads=1
 cargo clippy --locked --offline -p slime-lower --test d01_collections --test d01_forwarding --no-deps -- -D warnings
 ```
+
+## Additional behavior controls
+
+The new `patterns` workload at `d0d81c5b` checked 25,592 tagged payload
+sequences, including sizes on either side of power-of-two boundaries,
+few-key and many-key inputs, and reverse order. Each sorted row must
+match its original key at its original index. The output must have the
+same length, with strictly increasing source indices on ties. Together
+those checks establish permutation and stability without a hash collision
+assumption. All passed on the incumbent insertion sort.
+
+At `c8ee4a16` the checker accepted both a named function comparator and
+a function selected at runtime. The old lowering silently skipped these
+calls. The named function case trapped on the unsorted input. The runtime
+selection returned 2 where the oracle expected 7. The user-defined names
+control passed. At `c6676887` mutable copy-value iteration over a wrapped
+probe cluster passed on all four engines. It deletes the first logical
+row, mixes ordinary and swap removal, and checks both continue and break.
+
+```sh
+cargo build --locked --offline -p slime-cli --bin slime
+target/debug/slime build tools/tests/d01_growth.slime --release --out target/d01/payloads
+target/d01/payloads/d01_growth patterns
+cargo test --locked --offline -p slime-lower --test d01_collections -- comparator_ builtin_sort_helpers --test-threads=1
+cargo test --locked --offline -p slime-lower --test d01_collections wrapped_cluster
+```
+
+## Index implementation
+
+At `36cf46f1` the private `std.map` helper tests a cluster crossing the
+end of the index, preserves logical order across dense payload swaps and
+compacts the order once a quarter is empty. Dense owners stay in their
+original typed buffers. Each hash slot uses three 32-bit words instead of
+one. The first stores a bucket's dense row. The second stores a logical
+position's dense row, or zero for a hole. The final word uses the lower
+half for inverse positions and the upper half for cached hashes, since
+the index holds at most half as many rows as slots. Each erase walks
+only the affected probe cluster and locates the moved tail through its
+own probe path. Worst-case hash collisions still cost linear time.
+Compaction is amortized over the removals that created the holes.
+
+The four standard library tests passed. The regenerated parser lock
+passed offline, including the immutable stale-hash control.
+CLI SHA-256 was
+`f363ba6bf7f6f0ea5c359a420ae447d2ca0d137649ebd8538292cb2324fc8e6b`.
+At `285df0c2` helper resolution passed a source identity
+control for both standard symbol spellings and the missing-helper case.
+These results cover the helper before its compiler call sites change.
+
+```sh
+cargo test --locked --offline -p slime-stdlib --test stdlib_check
+cargo build --locked --offline -p slime-cli --bin slime
+target/debug/slime build packages/stream_parser --offline --lib --target web --out target/d01/parser
+target/debug/slime check packages/stream_parser --offline --locked
+SLIME="$PWD/target/debug/slime" python3 -B tools/dist/tests/test_r10_standard_lock.py
+cargo test --locked --offline -p slime-lower --test d01_collections standard_helpers
+```
+
+| Diagnostic record | SHA-256 |
+| --- | --- |
+| Payload count | `37d2670c8019185d78ed6d925a2a6ffce20595136f6ec05fabf6fdd86eb739f5` |
+| Named and selected failures | `3e7fcc8eace2513b263c92a334103316e41e52283eb08a833b9026428ed13b0e` |
+| Wrapped probe cluster | `278073f76adbb621e5a37ad558296260ff8786c2288d4efbdad76cb6662b635b` |
+| Bundled standard library | `69f55e8faa8b3c529a3e0cfb2aaa5d3b5c396eeae954c753dc9b9d8b43759489` |
