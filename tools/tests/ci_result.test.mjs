@@ -12,8 +12,10 @@ const commit = '1111111111111111111111111111111111111111';
 const expectedJobs = ['linux', 'macos-arm64', 'macos-intel', 'windows-msvc'];
 
 function runScript(args, options = {}) {
+  const baseEnv = { ...process.env };
+  delete baseEnv.NODE_TEST_CONTEXT;
   const env = {
-    ...process.env,
+    ...baseEnv,
     GITHUB_SHA: commit,
     TESTED_COMMIT: commit,
     GITHUB_RUN_ID: '123',
@@ -262,6 +264,37 @@ test('run wrapper captures step logs and exit codes; record parses counts and sk
     process.execPath, '-e', 'process.exit(3)',
   ], { env: { TESTED_COMMIT: head, GITHUB_SHA: head } });
   assert.equal(failing.status, 3);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('run wrapper parses node TAP pass, fail and skip counts and names', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slime-ci-tap-test-'));
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim();
+  const testFile = join(dir, 'sample.test.mjs');
+  writeFileSync(testFile, [
+    "import { test } from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "test('tap pass', () => assert.equal(1, 1));",
+    "test('tap skip', { skip: 'needs hardware' }, () => assert.equal(1, 2));",
+  ].join('\n'));
+  const run = runScript([
+    'run', '--dir', dir, '--job', 'tap', '--label', 'tests', '--',
+    process.execPath, '--test', '--test-reporter=tap', testFile,
+  ], { env: { TESTED_COMMIT: head, GITHUB_SHA: head } });
+  assert.equal(run.status, 0, run.stderr);
+  const out = join(dir, 'tap.json');
+  const record = runScript([
+    'record', '--dir', dir, '--job', 'tap', '--name', 'TAP probe', '--out', out,
+  ], { env: { TESTED_COMMIT: head, GITHUB_SHA: head, JOB_STATUS: 'success' } });
+  assert.equal(record.status, 0, record.stderr);
+  const result = JSON.parse(readFileSync(out, 'utf8'));
+  assert.equal(result.counts.node_passed, 1);
+  assert.equal(result.counts.node_skipped, 1);
+  assert.equal(result.counts.tests_passed, 1);
+  assert.equal(result.counts.tests_ignored, 1);
+  assert.equal(result.skipped.length, 1);
+  assert.equal(result.skipped[0].name, 'tap skip');
+  assert.equal(result.skipped[0].reason, 'needs hardware');
   rmSync(dir, { recursive: true, force: true });
 });
 

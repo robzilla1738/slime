@@ -31,9 +31,26 @@ test('CI triggers on v*/integration and release/** and runs Linux, both macOS ar
   matches(ci, /'full' \|\| 'smoke'/);
 });
 
+test('CI push branch filters match every v*/integration and release/** branch, not work branches', () => {
+  const ci = read('.github/workflows/ci.yml');
+  const pushBlock = ci.slice(ci.indexOf('  push:'), ci.indexOf('  pull_request:'));
+  const patterns = [...pushBlock.matchAll(/^\s+-\s+'?([^'\n]+)'?\s*$/gm)].map((match) => match[1].trim());
+  assert.ok(patterns.length > 0);
+  const regexFor = (pattern) => new RegExp(`^${pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '\u0000')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\u0000/g, '.*')}$`);
+  const matches = (branch) => patterns.some((pattern) => regexFor(pattern).test(branch));
+  for (const branch of ['v0.1.0/integration', 'v9.9/integration', 'release/0.1.0', 'release/v1/candidate']) {
+    assert.ok(matches(branch), `${branch} must trigger CI`);
+  }
+  assert.ok(!matches('v0.1.0/work/R01-freeze-the-candidate-and-wire-ci'));
+});
+
 test('every CI job reports its commit and exit status and the promotion gate covers every job', () => {
   const ci = read('.github/workflows/ci.yml');
-  const jobs = ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify'];
+  const jobs = ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check'];
   for (const job of jobs) {
     const block = jobBlock(ci, job);
     assert.match(block, /ci_result\.mjs record --job/, `${job} must record its result`);
@@ -42,10 +59,10 @@ test('every CI job reports its commit and exit status and the promotion gate cov
   const promotion = jobBlock(ci, 'promotion');
   assert.match(promotion, /if: always\(\)/);
   assert.match(promotion, /ci_result\.mjs gate/);
-  for (const job of ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify']) {
+  for (const job of ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check']) {
     assert.match(promotion, new RegExp(`needs: \\[[^\\]]*${job}`), `promotion must depend on ${job}`);
   }
-  for (const id of ['linux', 'macos-arm64', 'macos-intel', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify']) {
+  for (const id of ['linux', 'macos-arm64', 'macos-intel', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check-linux', 'ci-self-check-macos-arm64', 'ci-self-check-macos-intel', 'ci-self-check-windows']) {
     assert.match(promotion, new RegExp(`--expected-jobs [^\\n]*${id}`), `promotion must expect ${id}`);
   }
   assert.match(promotion, /ci-result-/);
@@ -69,7 +86,7 @@ test('the baseline record keeps the requested scorecard rows, budgets, provenanc
   assert.ok(existsSync(path), 'baseline.json must be committed');
   const baseline = JSON.parse(readFileSync(path, 'utf8'));
   assert.equal(baseline.base.commit, 'be386d0b9dade3ce6c16d885163c08ee14a66008');
-  assert.ok(baseline.base.source_snapshot.startsWith('cdc18ee3'));
+  assert.ok(baseline.source_snapshot.commit.startsWith('cdc18ee3'));
   assert.ok(Array.isArray(baseline.provenance) && baseline.provenance.length >= 4);
   assert.ok(baseline.tool_versions.local.rustc.includes('1.99.1'));
   assert.ok(baseline.runner_versions.ubuntu);
@@ -82,7 +99,7 @@ test('the baseline record keeps the requested scorecard rows, budgets, provenanc
     assert.ok(row.required.length > 20);
   }
   assert.ok(baseline.release_budgets.length > 0);
-  assert.ok(baseline.original_results.length > 0);
+  assert.ok(Object.keys(baseline.original_results).length > 0);
   assert.ok(baseline.ci.expected_jobs.includes('macos-intel'));
   assert.ok(baseline.ci.expected_jobs.includes('linux'));
   assert.ok(baseline.ci.expected_jobs.includes('windows-msvc'));
