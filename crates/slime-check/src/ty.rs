@@ -1142,10 +1142,19 @@ impl TypeCtx {
         }
     }
 
+    // Concrete inputs belong to the caller. Only an inference variable needs
+    // an owned snapshot because recursion can update the substitution table.
+    fn unification_input<'a>(&self, ty: &'a Ty) -> std::borrow::Cow<'a, Ty> {
+        match ty {
+            Ty::Infer(_) => std::borrow::Cow::Owned(self.resolve(ty)),
+            _ => std::borrow::Cow::Borrowed(ty),
+        }
+    }
+
     /// Attempts to unify `a` and `b`, returning `true` on success.
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
-        let a = self.resolve(a);
-        let b = self.resolve(b);
+        let a = &*self.unification_input(a);
+        let b = &*self.unification_input(b);
 
         if a == b {
             return true;
@@ -1157,42 +1166,42 @@ impl TypeCtx {
         }
 
         match (a, b) {
-            (Ty::Infer(va), Ty::Infer(vb)) => self.merge(va, vb),
-            (Ty::Infer(v), other) | (other, Ty::Infer(v)) => self.bind(v, other),
+            (Ty::Infer(va), Ty::Infer(vb)) => self.merge(*va, *vb),
+            (Ty::Infer(v), other) | (other, Ty::Infer(v)) => self.bind(*v, other.clone()),
             (Ty::Named(da, aa), Ty::Named(db, ab)) if da == db && aa.len() == ab.len() => {
                 aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
             }
-            (Ty::Option(a), Ty::Option(b)) => self.unify(&a, &b),
-            (Ty::Result(a1, a2), Ty::Result(b1, b2)) => self.unify(&a1, &b1) && self.unify(&a2, &b2),
-            (Ty::VecList(a), Ty::VecList(b)) => self.unify(&a, &b),
-            (Ty::Table(a), Ty::Table(b)) => self.unify(&a, &b),
-            (Ty::Columns(a), Ty::Columns(b)) => self.unify(&a, &b),
+            (Ty::Option(a), Ty::Option(b)) => self.unify(a, b),
+            (Ty::Result(a1, a2), Ty::Result(b1, b2)) => self.unify(a1, b1) && self.unify(a2, b2),
+            (Ty::VecList(a), Ty::VecList(b)) => self.unify(a, b),
+            (Ty::Table(a), Ty::Table(b)) => self.unify(a, b),
+            (Ty::Columns(a), Ty::Columns(b)) => self.unify(a, b),
             (
                 Ty::ColumnsView { elem: ea, fields: fa },
                 Ty::ColumnsView { elem: eb, fields: fb },
-            ) if fa == fb => self.unify(&ea, &eb),
-            (Ty::Id(a), Ty::Id(b)) => self.unify(&a, &b),
-            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(&k1, &k2) && self.unify(&v1, &v2),
+            ) if fa == fb => self.unify(ea, eb),
+            (Ty::Id(a), Ty::Id(b)) => self.unify(a, b),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
             (Ty::MapEntry(k1, v1), Ty::MapEntry(k2, v2)) => {
-                self.unify(&k1, &k2) && self.unify(&v1, &v2)
+                self.unify(k1, k2) && self.unify(v1, v2)
             }
-            (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
-            (Ty::Owned(a), Ty::Owned(b)) => self.unify(&a, &b),
-            (Ty::Shared(a), Ty::Shared(b)) => self.unify(&a, &b),
-            (Ty::Box(a), Ty::Box(b)) => self.unify(&a, &b),
-            (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(&a, &b),
-            (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(&a, &b),
-            (Ty::Secret(a), Ty::Secret(b)) => self.unify(&a, &b),
-            (Ty::Chan(a), Ty::Chan(b)) => self.unify(&a, &b),
-            (Ty::RecvState(a), Ty::RecvState(b)) => self.unify(&a, &b),
-            (Ty::SendOwnedResult(a), Ty::SendOwnedResult(b)) => self.unify(&a, &b),
-            (Ty::RecvWaitResult(a), Ty::RecvWaitResult(b)) => self.unify(&a, &b),
-            (Ty::SendWaitResult(a), Ty::SendWaitResult(b)) => self.unify(&a, &b),
-            (Ty::WaitEvent(a), Ty::WaitEvent(b)) => self.unify(&a, &b),
-            (Ty::Lock(a), Ty::Lock(b)) => self.unify(&a, &b),
+            (Ty::Set(a), Ty::Set(b)) => self.unify(a, b),
+            (Ty::Owned(a), Ty::Owned(b)) => self.unify(a, b),
+            (Ty::Shared(a), Ty::Shared(b)) => self.unify(a, b),
+            (Ty::Box(a), Ty::Box(b)) => self.unify(a, b),
+            (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(a, b),
+            (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(a, b),
+            (Ty::Secret(a), Ty::Secret(b)) => self.unify(a, b),
+            (Ty::Chan(a), Ty::Chan(b)) => self.unify(a, b),
+            (Ty::RecvState(a), Ty::RecvState(b)) => self.unify(a, b),
+            (Ty::SendOwnedResult(a), Ty::SendOwnedResult(b)) => self.unify(a, b),
+            (Ty::RecvWaitResult(a), Ty::RecvWaitResult(b)) => self.unify(a, b),
+            (Ty::SendWaitResult(a), Ty::SendWaitResult(b)) => self.unify(a, b),
+            (Ty::WaitEvent(a), Ty::WaitEvent(b)) => self.unify(a, b),
+            (Ty::Lock(a), Ty::Lock(b)) => self.unify(a, b),
             (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
-            (Ty::Iter(a), Ty::Iter(b)) => self.unify(&a, &b),
+            (Ty::Iter(a), Ty::Iter(b)) => self.unify(a, b),
             (
                 Ty::Closure { kind: ka, params: pa, ret: ra },
                 Ty::Closure { kind: kb, params: pb, ret: rb },
@@ -1200,18 +1209,18 @@ impl TypeCtx {
                 pa.iter()
                     .zip(pb.iter())
                     .all(|((_, ta), (_, tb))| self.unify(ta, tb))
-                    && self.unify(&ra, &rb)
+                    && self.unify(ra, rb)
             }
-            (Ty::Tape(a), Ty::Tape(b)) => self.unify(&a, &b),
-            (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(&w1, &w2) && self.unify(&i1, &i2),
+            (Ty::Tape(a), Ty::Tape(b)) => self.unify(a, b),
+            (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(w1, w2) && self.unify(i1, i2),
             (Ty::Branch(w1, i1, p1), Ty::Branch(w2, i2, p2)) => {
-                self.unify(&w1, &w2) && self.unify(&i1, &i2) && self.unify(&p1, &p2)
+                self.unify(w1, w2) && self.unify(i1, i2) && self.unify(p1, p2)
             }
-            (Ty::DiffWitness(a), Ty::DiffWitness(b)) => self.unify(&a, &b),
-            (Ty::Range(a), Ty::Range(b)) => self.unify(&a, &b),
-            (Ty::Slice(a), Ty::Slice(b)) => self.unify(&a, &b),
-            (Ty::View(a), Ty::View(b)) => self.unify(&a, &b),
-            (Ty::MutView(a), Ty::MutView(b)) => self.unify(&a, &b),
+            (Ty::DiffWitness(a), Ty::DiffWitness(b)) => self.unify(a, b),
+            (Ty::Range(a), Ty::Range(b)) => self.unify(a, b),
+            (Ty::Slice(a), Ty::Slice(b)) => self.unify(a, b),
+            (Ty::View(a), Ty::View(b)) => self.unify(a, b),
+            (Ty::MutView(a), Ty::MutView(b)) => self.unify(a, b),
             (Ty::Array(a, la), Ty::Array(b, lb)) => {
                 let len_ok = match (la, lb) {
                     (None, _) | (_, None) => true,
@@ -1220,29 +1229,29 @@ impl TypeCtx {
                     (Some(ConstLen::Expr(ea)), Some(ConstLen::Expr(eb))) => ea == eb,
                     (Some(ConstLen::Expr(expr)), Some(ConstLen::Value(n)))
                     | (Some(ConstLen::Value(n)), Some(ConstLen::Expr(expr))) => {
-                        matches!(self.eval_const_expr_in_ctx(&expr), ConstLen::Value(k) if k == n)
+                        matches!(self.eval_const_expr_in_ctx(expr), ConstLen::Value(k) if k == *n)
                     }
                     (Some(ConstLen::Infer(v)), Some(ConstLen::Expr(expr)))
                     | (Some(ConstLen::Expr(expr)), Some(ConstLen::Infer(v))) => {
-                        match self.eval_const_expr_in_ctx(&expr) {
-                            ConstLen::Value(n) => self.unify(&Ty::Infer(v), &Ty::ConstVal(n)),
+                        match self.eval_const_expr_in_ctx(expr) {
+                            ConstLen::Value(n) => self.unify(&Ty::Infer(*v), &Ty::ConstVal(n)),
                             _ => true,
                         }
                     }
                     (Some(ConstLen::Infer(v)), Some(ConstLen::Value(n)))
                     | (Some(ConstLen::Value(n)), Some(ConstLen::Infer(v))) => {
-                        self.unify(&Ty::Infer(v), &Ty::ConstVal(n))
+                        self.unify(&Ty::Infer(*v), &Ty::ConstVal(*n))
                     }
                     (Some(ConstLen::Infer(va)), Some(ConstLen::Infer(vb))) => {
-                        self.unify(&Ty::Infer(va), &Ty::Infer(vb))
+                        self.unify(&Ty::Infer(*va), &Ty::Infer(*vb))
                     }
                     (Some(ConstLen::Infer(v)), Some(ConstLen::Param(i, name)))
                     | (Some(ConstLen::Param(i, name)), Some(ConstLen::Infer(v))) => {
-                        self.unify(&Ty::Infer(v), &Ty::TypeParam(i, name))
+                        self.unify(&Ty::Infer(*v), &Ty::TypeParam(*i, name.clone()))
                     }
                     _ => false,
                 };
-                len_ok && self.unify(&a, &b)
+                len_ok && self.unify(a, b)
             }
             (Ty::Tuple(aa), Ty::Tuple(ab)) if aa.len() == ab.len() => {
                 aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
@@ -1251,7 +1260,7 @@ impl TypeCtx {
                 Ty::Fn { params: pa, ret: ra, needs: na },
                 Ty::Fn { params: pb, ret: rb, needs: nb },
             ) => na.iter().all(|cap| nb.contains(cap)) && nb.iter().all(|cap| na.contains(cap))
-                && self.unify_signature(&pa, &ra, &pb, &rb),
+                && self.unify_signature(pa, ra, pb, rb),
             _ => false,
         }
     }
@@ -1271,59 +1280,59 @@ impl TypeCtx {
     /// Unifies `actual` against `expected`, allowing `[T; N]` / `Vec<T>` -> `[T]` slice view
     /// coercion on non-escaping read/mut parameters.
     pub fn unify_coerce(&mut self, actual: &Ty, expected: &Ty) -> bool {
-        let a = self.resolve(actual);
-        let e = self.resolve(expected);
+        let a = &*self.unification_input(actual);
+        let e = &*self.unification_input(expected);
         // A callback may need fewer capabilities than its caller provides.
         if let (
             Ty::Fn { params: pa, ret: ra, needs: required },
             Ty::Fn { params: pb, ret: rb, needs: provided },
-        ) = (&a, &e) {
+        ) = (a, e) {
             return required.iter().all(|cap| provided.contains(cap))
                 && self.unify_signature(pa, ra, pb, rb);
         }
-        if let (Ty::Array(elem_a, _), Ty::Slice(elem_e)) = (&a, &e) {
+        if let (Ty::Array(elem_a, _), Ty::Slice(elem_e)) = (a, e) {
             return self.unify(elem_a, elem_e);
         }
-        if let (Ty::VecList(elem_a), Ty::Slice(elem_e)) = (&a, &e) {
+        if let (Ty::VecList(elem_a), Ty::Slice(elem_e)) = (a, e) {
             return self.unify(elem_a, elem_e);
         }
-        if let (Ty::String, Ty::Str) = (&a, &e) {
+        if let (Ty::String, Ty::Str) = (a, e) {
             return true;
         }
-        if let (Ty::View(inner) | Ty::MutView(inner), Ty::Str) = (&a, &e) {
+        if let (Ty::View(inner) | Ty::MutView(inner), Ty::Str) = (a, e) {
             if self.resolve(inner) == Ty::String {
                 return true;
             }
         }
         // Prevent mutability escalation (`view T` -> `mut T`).
-        if matches!((&a, &e), (Ty::View(_), Ty::MutView(_))) {
+        if matches!((a, e), (Ty::View(_), Ty::MutView(_))) {
             return false;
         }
-        if let (Ty::MutView(inner_a), Ty::View(inner_e)) = (&a, &e) {
+        if let (Ty::MutView(inner_a), Ty::View(inner_e)) = (a, e) {
             return self.unify(inner_a, inner_e);
         }
-        if let Ty::View(inner_e) = &e {
-            if !matches!(&a, Ty::View(_) | Ty::MutView(_)) {
-                return self.unify(&a, inner_e);
+        if let Ty::View(inner_e) = e {
+            if !matches!(a, Ty::View(_) | Ty::MutView(_)) {
+                return self.unify(a, inner_e);
             }
         }
-        if let Ty::MutView(inner_e) = &e {
-            if !matches!(&a, Ty::View(_) | Ty::MutView(_)) {
-                return self.unify(&a, inner_e);
+        if let Ty::MutView(inner_e) = e {
+            if !matches!(a, Ty::View(_) | Ty::MutView(_)) {
+                return self.unify(a, inner_e);
             }
         }
-        if let (Ty::Option(oa), Ty::Option(oe)) = (&a, &e) {
+        if let (Ty::Option(oa), Ty::Option(oe)) = (a, e) {
             return self.unify_coerce(oa, oe);
         }
-        if let (Ty::Result(oa, ea), Ty::Result(oe, ee)) = (&a, &e) {
+        if let (Ty::Result(oa, ea), Ty::Result(oe, ee)) = (a, e) {
             return self.unify_coerce(oa, oe) && self.unify_coerce(ea, ee);
         }
-        if let (Ty::Tuple(ta), Ty::Tuple(te)) = (&a, &e) {
+        if let (Ty::Tuple(ta), Ty::Tuple(te)) = (a, e) {
             if ta.len() == te.len() {
                 return ta.iter().zip(te.iter()).all(|(x, y)| self.unify_coerce(x, y));
             }
         }
-        self.unify(&a, &e)
+        self.unify(a, e)
     }
 
     fn eval_const_expr_in_ctx(&self, expr: &slime_hir::ConstLenExpr) -> ConstLen {
