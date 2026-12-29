@@ -46,7 +46,7 @@ hashes, direct dependency checksums and lockfile hashes are in
 | `git status --short --branch` | 0 | Clean tree at start |
 | `python3 docs/v0.1.0/swarm.py verify --source "$PWD"` | 0 | 177 orders, 45 gates, 28 inherited tickets |
 | `cargo build --locked --release -p slime-cli` | 0 | 238 s; compiler SHA-256 `f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284` |
-| `python3 -B docs/v0.1.0/evidence/0.0.10/check.py "$PWD/target/release/slime" "$PWD"` | 1 (expected) | 7 PASS / 13 FAIL: ownership, HTTP, sort, decimal, JIT and clipboard failures reproduced |
+| `python3 -B docs/v0.1.0/evidence/0.0.10/check.py "$PWD/target/release/slime" "$PWD"` | 1 (expected) | 7 PASS / 12 FAIL: ownership, HTTP, sort, decimal, JIT and clipboard failures reproduced |
 | `SLIME_ENFORCE_TIMING=0 cargo test --locked --workspace --no-fail-fast` | 101 | 992 s; 1,336 passed, 21 failed, 10 ignored across 280 suites, matching the audit totals; every failed name and 11 ignored names/reasons (including Linux-only `cache_peak`) recorded |
 | `cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml` | 0 | 58 s; 10 passed, 0 failed, 0 ignored |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | 101 | 14 s; `slime-mir` reports 3 errors (needless lifetimes / needless range loop) |

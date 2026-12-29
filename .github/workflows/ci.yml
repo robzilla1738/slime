@@ -24,9 +24,9 @@ env:
     ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) || startsWith(github.event.head_commit.message, 'release: ')))) && 'full' || 'smoke' }}
 
 concurrency:
-  # Every push to an integration or release line keeps its own complete result.
-  group: ci-${{ github.workflow }}-${{ (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')))) && github.sha || github.ref }}
-  cancel-in-progress: ${{ !(github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')))) }}
+  # Every commit keeps its own complete result; never cancel a run mid-flight.
+  group: ci-${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   linux:
@@ -598,6 +598,7 @@ jobs:
     name: Cross-OS deterministic .wasm SHA-256 check
     runs-on: ubuntu-latest
     needs: [linux, macos]
+    if: always()
     steps:
       - uses: actions/checkout@v4
         with:
@@ -609,10 +610,12 @@ jobs:
       - name: Verify checked-out commit
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: wasm-linux
           path: wasm-linux
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: wasm-macos
           path: wasm-macos
@@ -956,7 +959,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
-            gcc-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
@@ -1110,6 +1113,7 @@ jobs:
   windows-installer-verify:
     name: Windows clean-machine install, launch, and uninstall
     needs: desktop-package
+    if: always()
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -1127,6 +1131,10 @@ jobs:
         with:
           name: windows-desktop-installers
           path: ${{ runner.temp }}/win-installers
+      - name: Verify installer artifacts are present
+        shell: bash
+        run: |
+          node tools/ci_result.mjs run --job windows-installer-verify --label installer-artifacts -- node -e "const fs=require('fs'), path=require('path'); for (const name of ['notes-0.1.0-amd64-setup.exe','dispatch-0.1.0-amd64-setup.exe']) { const file=path.join(process.env.RUNNER_TEMP,'win-installers',name); if (!fs.existsSync(file)) { console.error('missing '+file); process.exit(1); } }"
       - name: Verify silent NSIS install, launch, and uninstall (Notes + Dispatch)
         shell: pwsh
         run: |

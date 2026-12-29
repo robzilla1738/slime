@@ -20,7 +20,7 @@
   "provenance": [
     {
       "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
-      "date": "2026-12-26",
+      "date": "2026-12-28",
       "subject": "chore(apps): refresh slime.lock hashes for notes and dispatch_viewer after Ticket 28 polish",
       "role": "frozen 0.0.9 comparison snapshot; must stay untouched"
     },

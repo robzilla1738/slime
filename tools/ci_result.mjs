@@ -195,7 +195,7 @@ function parseLogs(logDir) {
     for (const match of text.matchAll(/^ℹ (tests|pass|fail|skipped) (\d+)$/gm)) {
       recordNodeCount(match[1], match[2]);
     }
-    for (const match of text.matchAll(/^\[(PASS|FAIL)\] (.+)$/gm)) {
+    for (const match of text.matchAll(/^[ \t]*\[(PASS|FAIL)\][ \t]+(.+)$/gm)) {
       if (match[1] === 'PASS') {
         gatesPassed += 1;
       } else {
@@ -512,6 +512,20 @@ function gate(flags) {
       if (Array.isArray(result.red_steps) && result.red_steps.length > 0) {
         reasons.push(`red steps: ${result.red_steps.map((step) => `${step.label}(${step.exit_code})`).join(', ')}`);
       }
+      const steps = Array.isArray(result.steps) ? result.steps : null;
+      if (!steps || steps.length < 1 || counts.steps_recorded < 1) {
+        reasons.push('no recorded steps');
+      } else if (steps.some((step) => !step || typeof step.label !== 'string' || typeof step.exit_code !== 'number')) {
+        reasons.push('invalid recorded steps');
+      } else {
+        const passedSteps = steps.filter((step) => step.exit_code === 0 && !step.signal).length;
+        const failedSteps = steps.length - passedSteps;
+        if (counts.steps_recorded !== steps.length || counts.steps_passed !== passedSteps || counts.steps_failed !== failedSteps) {
+          reasons.push(`step counts do not match recorded steps (recorded=${counts.steps_recorded}/${counts.steps_passed}/${counts.steps_failed}, actual=${steps.length}/${passedSteps}/${failedSteps})`);
+        }
+        if (status === 'success' && passedSteps < 1) reasons.push('no passed steps');
+      }
+      if (counts.steps_failed > 0) reasons.push(`failed steps: ${counts.steps_failed}`);
       totals.tests_passed += counts.tests_passed;
       totals.tests_failed += counts.tests_failed;
       totals.tests_ignored += counts.tests_ignored;

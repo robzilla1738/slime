@@ -76,7 +76,7 @@ lengths are recorded in `baseline.json`.
 | `git status --short --branch` | 0 | Clean tree at start |
 | `python3 docs/v0.1.0/swarm.py verify --source "$PWD"` | 0 | Valid plan: 177 orders, 45 gates, 28 inherited tickets |
 | `cargo build --locked --release -p slime-cli` | 0 | Release compiler built in 238 s |
-| `python3 -B docs/v0.1.0/evidence/0.0.10/check.py "$PWD/target/release/slime" "$PWD"` | 1 (expected) | 7 PASS, 13 FAIL: known ownership, HTTP, sort, decimal, JIT, and clipboard failures reproduced |
+| `python3 -B docs/v0.1.0/evidence/0.0.10/check.py "$PWD/target/release/slime" "$PWD"` | 1 (expected) | 7 PASS, 12 FAIL: known ownership, HTTP, sort, decimal, JIT, and clipboard failures reproduced |
 | `SLIME_ENFORCE_TIMING=0 cargo test --locked --workspace --no-fail-fast` | 101 | 1,336 passed, 21 failed, 10 ignored across 280 suites (exact same totals as the audit); 21 failed test names and 11 named ignored reasons recorded in `baseline.json` |
 | `cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml` | 0 | 10 passed, 0 failed, 0 ignored |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | 101 | Strict clippy remains red: `slime-mir` reports 3 errors (needless lifetimes / needless range loop); owned by R18 |
