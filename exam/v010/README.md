@@ -29,7 +29,8 @@ outputs, and limits on time, memory, binary/source/output size:
   the process on VM, JIT and standalone native release runs.
 - `memory_mib`: 16 MiB (tools, kernels, device drivers), 32 MiB (games,
   servers), 64 MiB (apps, data jobs, models), measured as peak RSS of the
-  standalone native executable. The 64 MiB cap preserves the stricter A08 cap.
+  standalone native executable. An absent or zero measurement fails grading.
+  The 64 MiB cap preserves the stricter A08 cap.
 - `binary_bytes`: 300,000 B for tools (stricter than the inherited
   standalone native target) and 1,000,000 B (`< 1,000,000 B` decimal) for all
   other categories, preserving the inherited A15 standalone limit.
@@ -81,7 +82,7 @@ exam/v010/
 
 Anyone can verify the public tree and its commitment to the sealed cases
 with `python3 -B exam/v010/tools/verify_freeze.py`. Use `stage.py` from the
-grader checkout to export a public workspace. Provide the solver only that
+grader checkout to export a public workspace into a new directory. Provide the solver only that
 workspace and the language documentation.
 
 On the grading host set `SLIME_EXAM_PRIVATE` to the external bundle directory

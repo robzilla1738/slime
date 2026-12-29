@@ -205,6 +205,22 @@ def load_case_list(task_id: str, task: dict) -> list[dict]:
     return public + hidden
 
 
+def valid_rss(peak_kib: int | None, limit_mib: int) -> bool:
+    return peak_kib is not None and 0 < peak_kib <= limit_mib * 1024
+
+
+def select_tasks(tasks: list[dict], request: str | None) -> list[dict]:
+    if request is None:
+        return tasks
+    ids = [item.strip() for item in request.split(",")]
+    if not all(ids) or len(ids) != len(set(ids)):
+        raise ValueError("select one or more distinct task IDs")
+    selected = [task for task in tasks if task["id"] in ids]
+    if len(selected) != len(ids):
+        raise ValueError("unknown task ID")
+    return selected
+
+
 def score_task(task: dict, answer_dir: Path, slime: Path, backends: list[str], host_meta: dict) -> dict:
     tid = str(task["id"])
     caps = list(task.get("capabilities") or [])
@@ -320,7 +336,6 @@ def score_task(task: dict, answer_dir: Path, slime: Path, backends: list[str], h
         expected_exit = int(case.get("expected_exit", 0))
         output_limit = limits.get("stdout_bytes")
         time_limit = float(limits.get("time_ms", 2000))
-        mem_limit_kib = limits.get("memory_mib")
         for backend in backends:
             with tempfile.TemporaryDirectory(prefix=f"slime_exam_run_{tid}_") as td:
                 root = Path(td)
@@ -371,9 +386,7 @@ def score_task(task: dict, answer_dir: Path, slime: Path, backends: list[str], h
                     and (output_limit is None or res["stdout_bytes"] <= int(output_limit))
                     and not file_errors
                 )
-                mem_ok = True
-                if backend == "native" and mem_limit_kib is not None and res["peak_rss_kib"] is not None:
-                    mem_ok = res["peak_rss_kib"] <= int(mem_limit_kib) * 1024
+                mem_ok = backend != "native" or valid_rss(res["peak_rss_kib"], limits["memory_mib"])
                 ok = ok and mem_ok
                 entry_res = {
                     "ok": ok,
@@ -453,7 +466,7 @@ def main() -> int:
     parser.add_argument("--slime", default="target/release/slime")
     parser.add_argument("--compiler-commit", help="revision used to build the selected compiler")
     parser.add_argument("--answer-dir", default=str(EXAM_ROOT / "reference"))
-    parser.add_argument("--only", default="", help="comma-separated task IDs")
+    parser.add_argument("--only", help="comma-separated task IDs")
     parser.add_argument("--backends", default="vm,jit,native")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
@@ -474,13 +487,12 @@ def main() -> int:
         if b not in BACKENDS:
             print(f"unknown backend {b}", file=sys.stderr)
             return 2
-    only = {x.strip() for x in args.only.split(",") if x.strip()}
     task_files = sorted(TASKS_DIR.glob("*.json"))
     tasks = [json.loads(p.read_text(encoding="utf-8")) for p in task_files]
-    if only:
-        tasks = [t for t in tasks if str(t["id"]) in only]
-        if len(tasks) != len(only):
-            parser.error("unknown task ID")
+    try:
+        tasks = select_tasks(tasks, args.only)
+    except ValueError as exc:
+        parser.error(str(exc))
     host_meta = compiler_identity(slime)
     if args.compiler_commit:
         host_meta["exam_commit"] = host_meta["git_commit"]

@@ -75,10 +75,10 @@ def stage_one(task_id: str, out_dir: Path) -> None:
         raise SystemExit(f"unknown task {task_id}")
     task_path = matches[0]
     task = json.loads(task_path.read_text(encoding="utf-8"))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True)
     (out_dir / "TASK.md").write_text(render_task(task), encoding="utf-8")
     (out_dir / "slime.toml").write_text(MANIFEST, encoding="utf-8")
-    (out_dir / "src").mkdir(exist_ok=True)
+    (out_dir / "src").mkdir()
     (out_dir / "src" / ".keep").write_text(PLACEHOLDER, encoding="utf-8")
 
 
@@ -87,7 +87,10 @@ def main() -> int:
     parser.add_argument("--task", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
-    stage_one(args.task, Path(args.out))
+    try:
+        stage_one(args.task, Path(args.out))
+    except FileExistsError:
+        parser.error("stage into a new directory")
     print(f"staged {args.task} -> {args.out}")
     return 0
 
