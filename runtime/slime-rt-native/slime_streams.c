@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * POSIX OS stream, bounded line-reader, atomic temp-file, and peak-RSS helper.
  * Strict C11 + POSIX.1-2008 (`-std=c11 -Wall -Wextra -Werror -pedantic`).

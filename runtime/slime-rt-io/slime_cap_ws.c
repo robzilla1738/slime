@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 RFC 6455 WebSocket capability bridge wrapping `slime_ws_v1_*`
  * (`libslime_net_ffi.a`). Uses generational handle IDs for decoded frames and

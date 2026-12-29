@@ -96,7 +96,9 @@ impl FsCap for OsFs {
     }
 
     fn sync(&mut self, path: &str) -> IoResult<()> {
-        let f = File::open(path).map_err(map_io_err)?;
+        // FlushFileBuffers requires a write-capable handle on Windows; on Unix
+        // fsync on a read-only descriptor is valid, so open read-write there too.
+        let f = OpenOptions::new().read(true).write(true).open(path).map_err(map_io_err)?;
         f.sync_all().map_err(map_io_err)
     }
 
@@ -402,8 +404,22 @@ impl FsHandleCap for RootedOsFs {
 
     fn sync_dir(&mut self, path: &str) -> IoResult<()> {
         let (resolved, _) = self.resolve(path, false)?;
-        let dir = File::open(resolved).map_err(map_io_err)?;
-        dir.sync_all().map_err(map_io_err)
+        #[cfg(windows)]
+        {
+            // Windows opens directories through backup semantics, which safe
+            // std::fs does not expose; NTFS journals directory updates itself,
+            // so validate the directory target and report success.
+            let meta = fs::metadata(&resolved).map_err(map_io_err)?;
+            if !meta.is_dir() {
+                return Err(IoError::new(IoErrorKind::InvalidInput, "not a directory"));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = File::open(resolved).map_err(map_io_err)?;
+            dir.sync_all().map_err(map_io_err)
+        }
     }
 
     fn remove_rooted(&mut self, path: &str) -> IoResult<()> {

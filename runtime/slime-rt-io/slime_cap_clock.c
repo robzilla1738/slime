@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 Clock capability bridge matching `contracts/v007_ops.toml`.
  * Pure POSIX monotonic (`CLOCK_MONOTONIC`) + wall clock (`gettimeofday`).

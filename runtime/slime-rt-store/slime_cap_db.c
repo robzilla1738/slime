@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 grant-enforced Db capability bridge wrapping `slime_store_v1_*`.
  * Ambient database access is DENIED by default unless `SLIME_GRANT_DB` matches

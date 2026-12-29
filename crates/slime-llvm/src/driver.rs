@@ -47,13 +47,17 @@ fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathBuf> {
 }
 
 fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
-    const LIB: &str = "libslime_net_ffi.a";
+    let lib_name = if cfg!(target_os = "windows") {
+        "slime_net_ffi.lib"
+    } else {
+        "libslime_net_ffi.a"
+    };
     let exe = std::env::current_exe().map_err(|e| {
         CodegenError::new(format!("cannot locate the running Slime compiler: {e}"))
     })?;
     let data = exe.parent().and_then(Path::parent).map(|prefix| prefix.join("share/slime"));
     if option_env!("SLIME_PACKAGED").is_some() || data.as_ref().is_some_and(|path| path.is_dir()) {
-        return data.map(|dir| dir.join("lib").join(LIB)).filter(|path| path.is_file()).ok_or_else(|| {
+        return data.map(|dir| dir.join("lib").join(lib_name)).filter(|path| path.is_file()).ok_or_else(|| {
             CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
         });
     }
@@ -77,7 +81,7 @@ fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
         .open(target.join(".slime-ffi.lock"))
         .map_err(staging_error)?;
     guard.lock().map_err(staging_error)?;
-    let lib = target.join("release").join(LIB);
+    let lib = target.join("release").join(lib_name);
     let out = Command::new("cargo")
         .current_dir(&root)
         .args(["build", "--offline", "--locked", "--release", "--target-dir"])
@@ -90,7 +94,7 @@ fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    let private = staging.join(LIB);
+    let private = staging.join(lib_name);
     fs::copy(lib, &private).map_err(staging_error)?;
     Ok(private)
 }
@@ -374,7 +378,46 @@ pub fn compile_native_with_units(
     fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
+    let windows_target = is_windows_triple(&options.native_triple);
+    let mut compat_include: Option<PathBuf> = None;
+    if windows_target {
+        let compat_dir = tmp.join("win32-compat");
+        fs::create_dir_all(compat_dir.join("sys"))
+            .and_then(|_| fs::create_dir_all(compat_dir.join("netinet")))
+            .and_then(|_| fs::create_dir_all(compat_dir.join("arpa")))
+            .map_err(|e| CodegenError::new(format!("failed to create win32-compat dir: {e}")))?;
+        let stage = |name: &str, content: &str| -> Result<(), CodegenError> {
+            fs::write(compat_dir.join(name), content)
+                .map_err(|e| CodegenError::new(format!("failed to stage win32-compat/{name}: {e}")))
+        };
+        stage("slime_win32.h", include_str!("../../../runtime/win32-compat/slime_win32.h"))?;
+        let shadow = "#include \"slime_win32.h\"\n";
+        for name in [
+            "pthread.h", "unistd.h", "dirent.h", "poll.h", "netdb.h", "strings.h", "spawn.h",
+            "arpa/inet.h", "netinet/in.h", "netinet/tcp.h", "sys/socket.h", "sys/file.h",
+            "sys/time.h", "sys/wait.h", "sys/resource.h",
+        ] {
+            stage(name, shadow)?;
+        }
+        compat_include = Some(compat_dir);
+    }
     let mut shim = String::new();
+    if windows_target {
+        // Windows C runtime stdio defaults to text mode and rewrites newlines.
+        // Set the standard streams to binary before any generated or harness
+        // code runs so native output stays byte-identical to VM/JIT/Wasm.
+        shim.push_str(
+            "#if defined(_WIN32)\n\
+             #include <io.h>\n\
+             #include <fcntl.h>\n\
+             static void __attribute__((constructor)) __slime_binary_stdio_ctor(void) {\n\
+               (void)_setmode(_fileno(stdin), _O_BINARY);\n\
+               (void)_setmode(_fileno(stdout), _O_BINARY);\n\
+               (void)_setmode(_fileno(stderr), _O_BINARY);\n\
+             }\n\
+             #endif\n",
+        );
+    }
     let uses_trap_site = options.trap_mode == TrapMode::TrapSite
         || llvm_ir.contains("@__slime_trap_site(");
     if uses_trap_site {
@@ -608,6 +651,17 @@ pub fn compile_native_with_units(
     }
     let is_win = is_windows_triple(triple);
     let is_msvc = is_win && triple.contains("msvc");
+    if is_win {
+        cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
+        if let Some(dir) = &compat_include {
+            cap_cflags.push(format!("-I{}", dir.display()));
+        }
+        if uses_cap_tls {
+            cap_cflags.push("-DSLIME_USE_SCHANNEL".to_owned());
+            cap_link_args.push("-lsecur32".to_owned());
+            cap_link_args.push("-lcrypt32".to_owned());
+        }
+    }
     let uses_threads = uses_tasks
         || uses_cap_db
         || uses_cap_tls
@@ -750,6 +804,11 @@ pub fn compile_native_with_units(
         }
         let lib_path = ensure_net_ffi_staticlib(&tmp)?;
         cap_link_args.push(lib_path.display().to_string());
+        if is_win {
+            for lib in ["ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"] {
+                cap_link_args.push(format!("-l{lib}"));
+            }
+        }
     }
     let rt_rec_c_path = tmp.join("slime_runtime_record.c");
     if record_enabled {

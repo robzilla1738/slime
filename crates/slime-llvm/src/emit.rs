@@ -310,8 +310,7 @@ fn emit_module_inner(
     let record_files = record_files.filter(|_| options.target == Target::Native);
     let trap_sources = trap_sources.or(sources);
     let emit_trap_reports = options.target == Target::Native
-        && options.trap_mode == TrapMode::TrapCode
-        && !options.native_triple.contains("windows");
+        && options.trap_mode == TrapMode::TrapCode;
     let mut trap_msgs = TrapMsgs::default();
     let mut explicit_roots: Vec<_> = options
         .wasm_exports

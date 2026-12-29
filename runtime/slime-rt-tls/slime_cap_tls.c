@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 TLS capability bridge wrapping `slime_tls_*` (OpenSSL).
  * Uses generational logical handle IDs for TlsServerCtx, TlsClientCtx, and TlsStream.
