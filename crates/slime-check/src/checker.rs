@@ -3005,7 +3005,7 @@ impl<'a> Checker<'a> {
                 Literal::Bool(_) => Ty::Bool,
             },
             HirExprKind::Path { segments, res } => {
-                self.check_path_res(expr.id, segments, res, expr.span)
+                self.check_path_res(expr.id, segments, res, expr.span, expected)
             }
             HirExprKind::EnumShorthand { name, args } => {
                 self.check_enum_shorthand(name, args.as_deref(), expected, expr.span)
@@ -3806,7 +3806,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_path_res(&mut self, id: HirId, segments: &[String], res: &Resolution, span: Span) -> Ty {
+    fn check_path_res(
+        &mut self,
+        id: HirId,
+        segments: &[String],
+        res: &Resolution,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
         match res {
             Resolution::Local(lid) => {
                 if let Some((_, split)) = self.split_owners.iter().find(|(owner, _)| owner == lid) {
@@ -3950,7 +3957,12 @@ impl<'a> Checker<'a> {
                         self.gpu_error(span, "GPU types and operations cannot be used as values");
                         Ty::Error
                     }
-                    BuiltinSym::None => Ty::Option(Box::new(self.tctx.fresh(InferKind::General))),
+                    // A broken sibling branch may have type Error and supply no
+                    // constraints. The expected Option still determines None.
+                    BuiltinSym::None => match expected.map(|ty| self.tctx.resolve(ty)) {
+                        Some(option @ Ty::Option(_)) => option,
+                        _ => Ty::Option(Box::new(self.tctx.fresh(InferKind::General))),
+                    },
                     BuiltinSym::Some => {
                         let t = self.tctx.fresh(InferKind::General);
                         Ty::Fn {
