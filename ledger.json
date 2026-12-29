@@ -122,7 +122,13 @@
    "agent": "dawn",
    "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
    "since": "2026-12-29T04:41:50Z",
-   "until": "2026-12-29T16:41:50Z"
+   "until": "2026-12-29T18:33:41Z",
+   "writes": [
+    "crates/slime-llvm/src/native_memory.rs",
+    "crates/slime-lower/src/mir_lower.rs",
+    "crates/slime-lower/src/text.rs",
+    "docs/spec/02-memory-and-tables.md"
+   ]
   },
   "R08": {
    "agent": "iris",
