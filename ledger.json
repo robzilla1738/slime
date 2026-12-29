@@ -230,7 +230,7 @@
    "agent": "r19_prep",
    "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
    "since": "2026-12-29T17:34:24Z",
-   "until": "2026-12-30T17:41:39Z",
+   "until": "2026-12-30T17:44:30Z",
    "writes": [
     ".github/workflows/ci.yml",
     "HANDOFF.md",
@@ -238,6 +238,7 @@
     "crates/slime-cli/tests/v02_e2e.rs",
     "crates/slime-hir/src/lower.rs",
     "crates/slime-hir/tests",
+    "crates/slime-llvm/src/driver.rs",
     "docs/v0.1.0/CURRENT-STATE.md",
     "docs/v0.1.0/START-HERE.md",
     "docs/v0.1.0/baseline.json",
