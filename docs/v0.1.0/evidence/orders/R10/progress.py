@@ -47,11 +47,14 @@ def process(binary, args, workers, database=None, cpus=()):
 
 
 @contextmanager
-def server(binary, workers, cpus=()):
+def server(binary, workers, cpus=(), mode=None):
     with socket.socket() as probe:
         probe.bind((LOCAL, 0))
         port = probe.getsockname()[1]
-    with process(binary, [f"{LOCAL}:{port}"], workers, cpus=cpus) as child:
+    args = [f"{LOCAL}:{port}"]
+    if mode:
+        args.append(mode)
+    with process(binary, args, workers, cpus=cpus) as child:
         until = monotonic() + 5
         while child.poll() is None and monotonic() < until:
             try:
@@ -125,6 +128,29 @@ def slow_handlers(port):
         require(3 <= monotonic() - start + 0.005, "slow handlers returned early")
 
 
+def first_byte_deadline(port):
+    with connect(port) as client:
+        sleep(0.06)
+        start = monotonic()
+        client.sendall(b"P")
+        reply(client, 504)
+        elapsed = (monotonic() - start) * 1000
+        require(elapsed >= DEADLINE_MS - 1, f"idle consumed upload budget: {elapsed:.2f} ms")
+        print(f"deadline from first byte={elapsed:.2f} ms after 60 ms of idle", flush=True)
+
+
+def shared_handler(port):
+    # Another connection must be able to signal a waiting handler through
+    # state retained by a non-Copy App even with one worker.
+    for _ in range(50):
+        with connect(port) as waiting, connect(port) as signal:
+            waiting.sendall(request("/wait"))
+            signal.sendall(request("/signal"))
+            require(reply(signal, 200) == b"/signal", "signal not delivered")
+            require(reply(waiting, 200) == b"/wait", "shared handler starved")
+    print("shared channel handoffs=50 workers=1", flush=True)
+
+
 def admission(port):
     # Hold a full admission window open. A socket past the limit must get
     # explicit backpressure and the window must recover after disconnects.
@@ -189,6 +215,10 @@ def upload_boundaries(port):
             peer.sendall(bytes([byte]))
         require(reply(peer, 504) and peer.recv(1) == b"", "trickle timeout")
         require((monotonic() - start) * 1000 < 2 * DEADLINE_MS, "upload deadline restarted")
+    partial_uploads(port, orders=True)
+
+
+def partial_uploads(port, orders):
     latencies = []
     for keep in (False, True):
         packet = request("/import", b'{"req_id":"2","csv":"2,7"}', keep)
@@ -203,7 +233,8 @@ def upload_boundaries(port):
                 for stop, s, before in pending:
                     try:
                         body = reply(s, 504)
-                        require(b"deadline" in body and s.recv(1) == b"", "invalid or repeated reply")
+                        require(not orders or b"deadline" in body, "missing deadline")
+                        require(s.recv(1) == b"", "invalid or repeated reply")
                         latencies.append((monotonic() - before) * 1000)
                     except Exception as error:
                         raise AssertionError(f"keep={keep} stopped after {stop} bytes") from error
@@ -238,6 +269,17 @@ def main():
     args.directory.mkdir(parents=True)
     failures = []
     try:
+        with server(args.server, 1, mode="automatic") as port:
+            first_byte_deadline(port)
+            shared_handler(port)
+            partial_uploads(port, orders=False)
+            with connect(port) as client:
+                client.sendall(b"GET / HTTP/1.1\r\n")
+                reply(client, 408)
+        with server(args.server, 1, mode="custom") as port:
+            with connect(port) as client:
+                client.sendall(request("/partial", b"hello")[:-1])
+                reply(client, 408)
         with server(args.server, 4) as port:
             with closing(HTTPConnection(LOCAL, port, timeout=2)) as client:
                 fast(client, "/control")

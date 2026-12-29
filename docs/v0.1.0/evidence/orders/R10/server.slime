@@ -1,12 +1,18 @@
 // Test routes exercise the public handler interface, including real CPU work.
 use std.http.{serve, default_server_options, HttpHandler, HttpServerReq, HttpServerResp}
 
-@copy
-struct App {}
+struct App { mailbox: Chan<u32> }
 
 impl HttpHandler for App {
     fn handle(self, req: HttpServerReq) -> HttpServerResp uses { Clock, Net } {
         let path = req.path.as_str()
+        if path == "/signal" { let _ = self.mailbox.try_send_owned(37u32) }
+        if path == "/wait" {
+            match self.mailbox.recv_wait(Clock.deadline_after_ns(1000000000u64)) {
+                RecvWaitResult.Item(v) => { assert(v == 37u32) }
+                _ => { assert(false) }
+            }
+        }
         if (path == "/slow" || path == "/block") && req.body.len() == 2usize {
             let port = req.body[0usize].to_u32() * 256u32 + req.body[1usize].to_u32()
             let dl = Clock.deadline_after_ns(1000000000u64)
@@ -54,8 +60,17 @@ pub fn main() -> i32 uses { Process, Net, Http, Clock } {
     opts.read_timeout_ms = 3000u64
     opts.write_timeout_ms = 1000u64
     opts.idle_timeout_ms = 5000u64
-    match serve(addr.as_str(), opts, App {}) {
+    if Process.arg_count() > 2u32 {
+        opts.read_timeout_ms = 150u64
+        let mode = Process.arg(2u32)
+        if mode == "custom" { opts.timeout_status = 408u32 }
+    }
+    let mailbox: Chan<u32> = Chan.bounded(1usize)
+    let app = App { mailbox }
+    let status = match serve(addr.as_str(), opts, app) {
         Ok(_) => 0i32,
         Err(_) => 1i32,
     }
+    app.mailbox.close()
+    status
 }

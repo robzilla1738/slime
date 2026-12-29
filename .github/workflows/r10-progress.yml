@@ -43,6 +43,9 @@ jobs:
           docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
             -e HOME=/tmp slime-r10 python3 -B docs/v0.1.0/evidence/orders/R10/progress.py \
               target/r10/server target/r10/main target/r10/receipts
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -e HOME=/tmp slime-r10 python3 -B docs/v0.1.0/evidence/orders/R10/review_pipeline.py \
+              target/release/slime
       - name: Compare pinned latency and sustained useful throughput
         if: '!cancelled()'
         run: |
