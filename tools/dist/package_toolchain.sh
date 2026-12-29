@@ -60,19 +60,11 @@ root="${work}/${name}"
 data="${root}/share/slime"
 mkdir -p "${root}/bin" "${data}/runtime" "${data}/skills/slime"
 
-install -m 755 "$compiler" "${root}/bin/slime"
-if [ "$(uname -s)" = "Darwin" ]; then
-  /usr/bin/strip -x "${root}/bin/slime"
-  /usr/bin/codesign --force --sign - "${root}/bin/slime" >/dev/null 2>&1 || true
-else
-  strip "${root}/bin/slime"
-fi
-
+out_dir="${work}/out"
+bash tools/dist/stage-compiler.sh "$compiler" "$root" "$out_dir" "${SOURCE_DATE_EPOCH:-0}"
 bash tools/dist/stage-runtime.sh "$data"
 [ -f LICENSE ] && cp LICENSE "${root}/LICENSE"
 
-out_dir="${work}/out"
-mkdir -p "$out_dir"
 tarball="${out_dir}/${name}.tar.gz"
 encoder=
 if [[ "$profile" == compact && "$target" == linux-x86_64 ]]; then
@@ -174,7 +166,8 @@ fi
 
 if [ -n "$dist_out" ]; then
   archive="${name}.tar.gz"
-  mkdir -p "$dist_out"
+  mkdir -p "$dist_out/symbols"
+  cp "$out_dir/symbols/$archive" "$out_dir/symbols/$archive.sha256" "$dist_out/symbols/"
   cp "$tarball" "$tarball.sha256" "$dist_out/"
   echo "RETAINED: $dist_out/$archive and $archive.sha256"
 fi

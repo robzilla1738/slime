@@ -159,7 +159,8 @@ def run(slime, report_path=None, case=CASE):
                          and handles["complete"] and handles["opened"] == handles["closed"] > 0)
             opened = report["ownership"]["opened"]
             if type(opened) is not int or opened <= 0:
-                raise RuntimeError("No measured handle count")
+                raise RuntimeError(f"No measured handle count on {kind} "
+                                   f"({report.get('error_code')}): {report.get('detail')}")
             within_budget = opened <= budget
             if kind != "broken" and within_budget != (kind == "fixed"):
                 raise RuntimeError(f"Unexpected handle count for {kind}: {opened}")
