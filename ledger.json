@@ -288,7 +288,16 @@
   }
  },
  "held": {},
- "provisional": {},
+ "provisional": {
+  "R02": {
+   "at": "2026-12-29T05:58:44Z",
+   "author": "onyx",
+   "commit": "8889c095f22571a8025ff405a6217a222bb55322",
+   "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
+   "open": "the original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately",
+   "reviewer": "garnet"
+  }
+ },
  "review": {
   "E06": {
    "agent": "juniper",
@@ -325,17 +334,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/H05/README.md",
    "since": "2026-12-29T05:03:44Z",
    "submitted": "2026-12-29T05:52:26Z"
-  },
-  "R02": {
-   "agent": "onyx",
-   "branch": "v0.1.0/work/R02-capture-the-failure-corpus",
-   "commit": "fb965ddf275394060c5ef2b8f359743ae4251647",
-   "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
-   "since": "2026-12-29T05:06:24Z",
-   "submitted": "2026-12-29T05:22:55Z",
-   "writes": [
-    "bench/v010/failure-corpus"
-   ]
   },
   "R06": {
    "agent": "ember",
