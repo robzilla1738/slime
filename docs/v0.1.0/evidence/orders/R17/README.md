@@ -3,8 +3,8 @@
 - **Agent:** jade
 - **Work branch:** `v0.1.0/work/R17-eliminate-silent-language-errors`
 - **Base branch:** `v0.1.0/integration`
-- **Implementation commit:** `a058712c55d00b779fd3b96a35bd36e0f32e3855`
-- **Evidence commit:** the follow-up commit containing this file (branch head)
+- **Implementation commits:** `a058712c55d00b779fd3b96a35bd36e0f32e3855` (initial), `d79a0004e467ec9ef957f867bbd0e098296ff202` (review fixes)
+- **Evidence commits:** `bf3497f0cec02fb3e0736389bb92fa40cf6e9290` and the follow-up commit containing this file (branch head)
 - **Host:** macOS ARM64 (`Darwin arm64`), Rust 1.99.1, LLVM/Clang 23.1.8, Node v25.6.1, Python 3.14.6
 
 ## What changed
@@ -25,6 +25,46 @@
     - Library packages (`[lib]`, `src/lib.slime`, `lib.slime`, or `--lib`) need no `main` and pass `check`, `test`, and library `build`.
     - Test targets (`[[test]]`, standalone test files, or an implicit test-only entry) need no `main`.
     - Standalone source `check` remains a library/module check; a standalone native executable `build` still requires `main`.
+
+## Review fix (returned by dune, commit `d79a0004`)
+
+- **Shared compile/watch entry contract (`crates/slime-pkg/src/compile.rs`)**
+  - Added `EntryContract` and `EntryFacts` in `slime-pkg`, read from the lowered root graph (HIR symbols/tests, MIR `main`, interop exports, graph root manifest/kind, `src/cli_main.c`).
+  - `compile_package_with_sources` and `compile_package_tracking_calls` enforce `EntryContract::CheckOrTest` on the shared dev/check/test/watch path from lowered facts. This covers one-shot and resident `check`, `test`, `test --watch`, `run`, and other dev compile callers without relying on a one-shot top-level CLI precheck.
+  - Inline and file modules now count for app-adapter exports and test-only entries; `src/cli_main.c` is exempt for check/test as well as build. Explicit `[[bin]]` packages with non-app `@export` symbols (existing `apps/slime_importer`) remain valid native ABI artifacts so `v02_e2e` keeps passing.
+- **Package and remaining CLI contracts (`crates/slime-cli/src/package.rs`, `crates/slime-cli/src/entry_contract.rs`)**
+  - `slime package` validates before creating its output directory or calling `build_for_package`, so a missing-main package produces no `.app`, `.deb`, or `.build/.../binary`.
+  - One-shot `run` and native `build` still require the stricter contract (`run` needs `main`; native executable build also rejects implicit test-only entries and app-adapter-only non-window builds). Their checks use the same `EntryFacts` and fall back to the lowered release graph, so inline/file module cases cannot be false-rejected.
+- **Formatter block-then-line layout (`crates/slime-syntax/src/format.rs`)**
+  - Hoist all line comments from a joined token before inline block comments, so `restore_comments` no longer returns `None` for `/* block */ // line` layouts. `slime fmt --check` now reports noncanonical source, `slime fmt` rewrites it, both comments remain once, and formatting stays idempotent and behavior-preserving.
+
+### Review reproduction before and after
+
+Before `d79a0004` on the submitted `bf3497f0`:
+
+- Missing-main package (`src/main.slime` = `pub fn helper() -> i32 { 42 }`): `slime package . --format app --out pkout` exited 0, packaged a 282,662 B `.app`, and `pkout/.build/t03pkg/t03pkg` exited 0 after one-shot `slime check .` rejected E0201.
+- `printf 'check\n' | slime check . --watch --stdin --json` emitted `"ok":true,"diagnostics":[]` (two check events).
+- Inline-mod app adapter: `slime check .` failed E0201 while `slime build . --target native --window --release` succeeded.
+- Inline-mod test-only `src/main.slime`: `slime check .` and `slime test .` both failed E0201.
+- `src/cli_main.c` host package: `slime check .` failed E0201.
+- `/* block */ // line` minus layout: `slime fmt --check --json` reported `"changed":0`, `slime fmt --json` changed 0 bytes, and the file stayed noncanonical.
+- Added failing tests first: `cargo test -p slime-syntax --test ticket03_minus_formatter` → 4 passed, 1 failed; `cargo test -p slime-cli --test ticket03_no_silent_programs` → 10 passed, 7 failed (the five cases above plus package/watch-test and inline-mod test cases).
+
+After `d79a0004`:
+
+- `slime package . --format app --out pkout` → exit 1, `error: missing \`main\` in executable entry ...`, no output directory or artifact created.
+- `printf 'check\n' | slime check . --watch --stdin --json` → two `"event":"error"` events with `"code":"E0201"` and `missing \`main\`` diagnostics, no `"ok":true`.
+- Inline-mod app adapter `check` and `build --target native --window --release` both succeed; inline-mod test-only `check`/`test` succeed and `test` runs `inline module test`; `src/cli_main.c` package `check` and `test` succeed.
+- `slime fmt --check` rejects the noncanonical block-then-line source, `slime fmt` rewrites it idempotently, both comments appear once, and VM behavior stays `7,7,7,7\n0`.
+- `cargo test -p slime-syntax --test ticket03_minus_formatter` → **5 passed, 0 failed**, repeated 3 times.
+- `cargo test -p slime-cli --test ticket03_no_silent_programs` → **18 passed, 0 failed**, repeated 3 times (`6.41 s`, `5.95 s`, `6.83 s`).
+- `cargo test -p slime-syntax` → **28 passed, 0 failed**.
+- `cargo test -p slime-cli --test watch_stdin --test ticket28_package --test cli_e2e --test t26_compiler_ergonomics --test ticket19_diagnostics_and_fuzz --test fix_cli --test ticket04_editions --test ticket16_loop_any_list --test ticket17_multifile_abi --test ticket23_c_interop --no-fail-fast` → all passed (`5 + 4 + 18 + 6 + 6 + 4 + 3 + 3 + 4 + 5`).
+- `cargo test -p slime-cli --test v02_e2e v02_multipackage_order_policy_four_clients_and_locked_offline` → passed (explicit `[[bin]]` native ABI artifact compatibility preserved); full selected run also passed `agent_kit_e2e`, `ticket13_context_builtins`, `ticket18_language_gaps`, `ticket20_net_security`, `behavior_diff`, `v05_cli_unify_e2e`, `package_assets`, `watch_repair`, `large_projects`, `map_explain_e2e`. `city_diagnostics::contextual_hints_are_consistent` remains the known baseline failure from the audit.
+- Manual watch incremental check: start watch on a package with `main`, edit the file to `pub fn helper()`, send `check`: generation 3 reports `"event":"error"` with E0201 missing main from the shared tracking compile path.
+- `cargo test -p slime-pkg --no-fail-fast` → all passed except the environment-only `t23_pkg_trust` author-guard test.
+- `cargo clippy --locked --no-deps -p slime-syntax -p slime-pkg --all-targets -- -D warnings -A clippy::unwrap_used` → clean; `cargo clippy --locked --no-deps -p slime-cli --bin slime -- -D warnings -A clippy::unwrap_used -A clippy::cloned_ref_to_slice_refs` → clean (all-targets still hits baseline test/doc lints in `fix_http_run_and_empty_replies.rs` and `cap_providers.rs`).
+- `bash tools/check_docs_codeblocks.sh` → **OK: verified 71 slime code blocks**.
 
 ## Proof: expected vs observed
 
@@ -62,7 +102,10 @@
 ### Coverage of the proof requirements
 
 - Minus with whitespace, indentation, line/block comments, parentheses, and match arms: exercised on **VM, JIT, and native** in `minus_layouts_run_or_report_actionable_errors` (`7,7,7,7,7,7,7,7,-5,7\n0`). Ambiguous discarded leading-minus forms fail with actionable `E0101` diagnostics naming the previous line and `-`.
-- Format twice and compare behavior: `formatting_minus_with_comments_twice_preserves_behavior` runs the original on VM, runs `slime fmt` then `slime fmt --check`, runs the formatted file, and compares exact stdout (`7,7,7\n0`). Parser tests also compare canonical AST before/after formatting across 15 comment/parenthesis layouts.
+- Format twice and compare behavior: `formatting_minus_with_comments_twice_preserves_behavior` runs the original on VM, asserts the noncanonical block-then-line layout is rejected by `fmt --check`, runs `slime fmt` then `slime fmt --check`, asserts the file actually changed with each comment preserved once, runs the formatted file, and compares exact stdout (`7,7,7,7\n0`). Parser tests also compare canonical AST before/after formatting across minus/comment/parenthesis layouts.
+- Package command: `package_command_rejects_missing_main_and_never_packages_empty_binary` verifies exit failure, missing-main diagnostic, and no `.build` binary or package artifact.
+- Watch paths: `watch_check_rejects_missing_main_like_one_shot` runs `printf 'check\n' | slime check . --watch --stdin --json` and requires error events with E0201 diagnostics and no `"ok":true`; `watch_test_rejects_missing_main_like_one_shot` requires the watch test path to emit the missing-entry error event instead of running zero tests.
+- Inline/file module and exemption cases: `inline_mod_app_adapter_checks_and_builds_window`, `inline_mod_test_only_entry_checks_and_runs_tests`, `cli_main_host_exempts_executable_entry_check`, and `lowered_graph_covers_file_module_exports_and_tests` verify valid entries are not falsely rejected while test-only executable builds still fail with no binary.
 - Missing main in an executable: `missing_main_executable_is_rejected_with_no_empty_binary` verifies `check`, `build`, `run`, and `test` fail with a `main`/`executable` message and that neither `out/t03` nor a standalone executable exists.
 - Valid libraries: `valid_library_is_accepted_without_main` verifies `check`, `test`, and `build --lib` succeed; implicit `src/lib.slime` is also checked and built as a library. `valid_library` also verifies an executable build of that library is rejected with no artifact.
 - Test entry contracts: `explicit_test_target_without_main_is_accepted_by_check_and_test` verifies a `[[test]]`-only package passes `check`/`test` and rejects executable `build`.
@@ -72,31 +115,36 @@
 
 | Failure | Cause | Fixing commit | Before → after |
 | --- | --- | --- | --- |
-| `slime-syntax/tests/ticket03_minus_formatter` (4 tests) | Match-arm continuation ignored, return binary merge, comment formatting split expressions, no discarded-minus diagnostic | `a058712c` | 0/4 → 4/4 (3 runs) |
+| `slime-syntax/tests/ticket03_minus_formatter` (5 tests) | Match-arm continuation ignored, return binary merge, comment formatting split expressions, no discarded-minus diagnostic, block-then-line restore_comments fallback | `a058712c`, `d79a0004` | 0/4 → 4/4 → 5/5 (3 runs) |
 | `ticket03_no_silent_programs::minus_layouts_run_or_report_actionable_errors` | Match-arm parser rejected indented leading `-`; ambiguous discarded minus silent | `a058712c` | fail → pass |
 | `ticket03_no_silent_programs::formatting_minus_with_comments_twice_preserves_behavior` | Formatter hoisted returns; comments inserted mid-line split expressions | `a058712c` | fail → pass |
 | `ticket03_no_silent_programs::missing_main_executable_is_rejected_with_no_empty_binary` | No executable-entry contract in check/run/test/build | `a058712c` | fail → pass |
 | `ticket03_no_silent_programs::valid_library_is_accepted_without_main` | Native executable build synthesized empty `main` for library packages | `a058712c` | fail → pass |
 | `ticket03_no_silent_programs::explicit_test_target_without_main_is_accepted_by_check_and_test` | Manifest ignored `[[test]]` when resolving the primary entry | `a058712c` | fail → pass |
 | `ticket03_no_silent_programs::app_adapter_package_without_main_checks_and_tests_but_does_not_build_empty_native_binary` | Native non-window build synthesized empty `main` for app adapter packages | `a058712c` | fail → pass |
-| `main_result_return::ticket21_main_result_http_error_shape_and_minimal_binary` | Known baseline `E0409` in `std/http.slime:1459` (R06) | not R17 | baseline fail, unchanged |
+| `ticket03_no_silent_programs::package_command_rejects_missing_main_and_never_packages_empty_binary` | `slime package`/`build_for_package` bypassed entry validation | `d79a0004` | 10/17 → pass (18/18 total) |
+| `ticket03_no_silent_programs::watch_check_rejects_missing_main_like_one_shot`, `watch_test_rejects_missing_main_like_one_shot` | Watch compile paths bypassed the entry contract | `d79a0004` | fail → pass |
+| `ticket03_no_silent_programs::inline_mod_app_adapter_checks_and_builds_window`, `inline_mod_test_only_entry_checks_and_runs_tests`, `cli_main_host_exempts_executable_entry_check`, `lowered_graph_covers_file_module_exports_and_tests` | Top-level AST scan ignored modules and the cli_main exemption | `d79a0004` | fail → pass |
+| `ticket03_no_silent_programs::formatting_minus_with_comments_twice_preserves_behavior` block-then-line case | `restore_comments` returned `None` after an inline block comment advanced past the line start | `d79a0004` | fail → pass |
+| `main_result_return::ticket21_main_result_http_error_shape_and_minimal_binary`, `city_diagnostics::contextual_hints_are_consistent`, `fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent` | Known baseline failures from the 0.0.10 audit (HTTP E0409 / outdated assertion / fixture) | not R17 | baseline fail, unchanged |
 | `slime-pkg/tests/t23_pkg_trust::add_package_from_pinned_git_repo_and_signed_static_registry` | Test fixture commits as `Slime CI`, rejected by the host global author-guard hook | not R17 (environment) | baseline environment fail, unchanged |
 
 No existing test was skipped, ignored, weakened, or deleted; no expectation was loosened. No new failing tests remain in the R17 suites.
 
 ## Costs
 
-- Implementation: 8 files changed, +1,142 / -13 lines (including ~670 lines of new regression tests; implementation is ~470 lines across parser, formatter, and entry contract).
-- Time: focused CLI suite ~4–5 s per run; syntax suite <0.2 s after build; docs codeblocks ~1 min; no runtime benchmark regression expected (the entry check parses one entry module before CLI commands; parser/formatter changes are constant-time per line).
+- Implementation: 8 files changed, +1,142 / -13 lines in `a058712c`; review fix +807 / -184 across 7 files in `d79a0004` (including ~355 lines of new regression tests).
+- Time: focused CLI suite ~6–7 s per run; syntax suite <0.2 s after build; docs codeblocks ~1 min; no runtime benchmark regression expected (the shared check reads already-lowered `EntryFacts`; parser/formatter changes are constant-time per line).
 - Binary size: no target artifact changes were made; no performance override was used.
 
 ## What is still not true / open checks
 
 - **Linux x86-64 not run here** (host is macOS ARM64). The order asks for three repeats on each system where failures appeared; the three repeats above are on macOS ARM64. R19 must run the full suite nine times on Linux and macOS.
-- **Full workspace suite not run** in this order; baseline `main_result_return` HTTP failures (R06), baseline clippy failures in other crates, and the environment-only `t23_pkg_trust` author-guard failure remain outside R17.
-- Entry prechecks cover one-shot `check`, `run`, `test`, and `build`; `slime package`/watch paths were not separately changed, and `run` on a standalone source file still keeps its existing 0-arg function fallback for compatibility.
+- **Full workspace suite not run** in this order; baseline `main_result_return` HTTP failures (R06), baseline clippy failures in other crates, `city_diagnostics::contextual_hints_are_consistent`, the baseline `fix::tests` failure, and the environment-only `t23_pkg_trust` author-guard failure remain outside R17.
+- Shared dev `compile_package_with_sources` validation covers dev/check/test/watch compile callers; direct API callers compiling with `BuildProfile::Release` skip that automatic check. CLI `build`/`package` validate their stricter executable contract before building, and release compilation of libraries/web targets stays permissive.
+- Explicit `[[bin]]` packages with non-app `@export` symbols and no `main` (existing `apps/slime_importer`) remain accepted as native ABI artifacts to preserve `v02_e2e`; its native output still links the existing harness main.
 - `[[test]]` primary entry support uses the first declared test target as the package entry when no bin/lib entry exists; compiling multiple separate `[[test]]` target files together remains an existing limitation.
-- App-adapter detection in the precheck scans the entry module's top-level exports; exports defined only in a linked submodule are not scanned by the precheck.
-- No GPU/Wasm-specific format changes; parser/formatter changes are engine-independent, and VM/JIT/native were compared directly.
+- `run` on a standalone source file still keeps its existing 0-arg function fallback for compatibility.
+- No GPU/Wasm-specific format changes; parser/formatter changes are engine-independent, and VM/JIT/native were compared directly. Wasm builds were exercised through `cli_e2e`/`v02_e2e`.
 
 Reproducible evidence path: `docs/v0.1.0/evidence/orders/R17/README.md`.
