@@ -515,6 +515,7 @@ class FunctionChecker:
             nb.holder_loan = loan
             b.loans.append(loan)
             self.loans.append(loan)
+            self.events.append(Event(e.nid, "shared_borrow", b))
             self.bind_scoped(nb)
             ty = self.check_expr(e.body, depth, consuming=consuming)
             self.scopes.pop()
@@ -544,6 +545,7 @@ class FunctionChecker:
             nb.holder_loan = loan
             b.loans.append(loan)
             self.loans.append(loan)
+            self.events.append(Event(e.nid, "mut_borrow", b, exclude_holder=nb))
             self.bind_scoped(nb)
             ty = self.check_expr(e.body, depth, consuming=consuming)
             self.scopes.pop()
@@ -865,6 +867,14 @@ class FunctionChecker:
                 if ev.binding is not b:
                     continue
                 for s, end, kind, holder, _ in intervals:
+                    if ev.end is not None and ev.pos < s <= ev.end and (
+                        ev.kind == "mut_borrow" or kind == LOAN_MVIEW
+                    ):
+                        self.error(
+                            C_LOAN_CONFLICT,
+                            f"a {kind} loan on {b.name} starts during a call borrow",
+                            s,
+                        )
                     if s <= ev.pos <= end:
                         if ev.kind == "mutate":
                             if ev.exclude_holder is holder:
@@ -882,6 +892,8 @@ class FunctionChecker:
                                 ev.pos,
                             )
                         elif ev.kind == "mut_borrow":
+                            if ev.exclude_holder is holder:
+                                continue
                             self.error(
                                 C_LOAN_CONFLICT,
                                 f"{b.name} is mutably borrowed while a {kind} loan is live",
