@@ -253,9 +253,11 @@
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
    "since": "2026-12-29T13:01:04Z",
-   "until": "2026-12-30T01:03:59Z",
+   "until": "2026-12-30T01:04:12Z",
    "writes": [
     "bench/v009/everyday/run_exam.py",
+    "crates/slime-io/tests/ticket20_net_security.rs",
+    "crates/slime-syntax/src/fmt_spec.rs",
     "tools/ci_everyday.py",
     "tools/ci_perf_guard.py",
     "tools/tests/test_r18.py"
