@@ -105,6 +105,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
    "reviewer": "spruce"
   },
+  "R04": {
+   "at": "2026-12-29T12:58:56Z",
+   "author": "cypress",
+   "commit": "c65cc0943b50317d72b009aceb873e70dee7e313",
+   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
+   "reviewer": "larch"
+  },
   "R07": {
    "at": "2026-12-29T05:13:14Z",
    "author": "amber",
@@ -278,23 +285,6 @@
   }
  },
  "review": {
-  "R04": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
-   "commit": "2768dbcaca7f16ac4fd0b55cd73740c6086e983e",
-   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
-   "returned": "Merge queue e9 hit 5.20x debug ownership scaling, investigate liveness and move-state scaling before re-review.",
-   "since": "2026-12-29T12:03:13Z",
-   "submitted": "2026-12-29T12:44:38Z",
-   "writes": [
-    "crates/slime-check/src/views.rs",
-    "crates/slime-lower/tests/r04_generated.rs",
-    "crates/slime-lower/tests/r04_sort_reborrows.rs",
-    "crates/slime-mir/src/move_states.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/tests/passes.rs"
-   ]
-  },
   "R13": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
