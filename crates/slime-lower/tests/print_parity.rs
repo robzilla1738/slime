@@ -422,7 +422,7 @@ extern int id(int a);
 int main(int argc, char **argv) {
     // Match the checked binary's CRT/libc members on Windows so the size
     // comparison measures only the trap-reporting code and data it adds.
-    if (argc > 7 && strcmp(argv[1], "") == 0) {
+    if (argc > 7 && strcmp(argv[1], "overflow") == 0) {
 #if defined(_WIN32)
         return (int)_write(2, "", 0);
 #else
