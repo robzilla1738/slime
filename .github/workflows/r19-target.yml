@@ -7,7 +7,7 @@ permissions:
 jobs:
   run:
     runs-on: windows-latest
-    timeout-minutes: 7
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

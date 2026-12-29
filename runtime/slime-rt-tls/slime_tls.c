@@ -14,7 +14,7 @@
 #include <string.h>
 #if defined(_WIN32)
 #include <stdio.h>
-#define DBG_TLS(...) fprintf(stderr, "[tlsdbg] " __VA_ARGS__)
+#define DBG_TLS(...) do { fprintf(stderr, "[tlsdbg] " __VA_ARGS__); fflush(stderr); } while (0)
 #else
 #define DBG_TLS(...) ((void)0)
 #endif
