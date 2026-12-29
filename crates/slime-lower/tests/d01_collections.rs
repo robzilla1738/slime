@@ -666,3 +666,56 @@ pub fn run() {
         assert!(hir.embedded_fn(module, function).is_none());
     }
 }
+
+const STEPPED_DRAIN: &str = r#"
+@export
+pub fn exercise(reverse: u32) -> u32 {
+    let mut values: Vec<String> = Vec.with_capacity(6usize)
+    for s in ["aa", "bb", "cc", "dd", "ee", "ff"] { values.push(String.from(s)) }
+    let positions = if reverse == 1u32 {
+        (0usize..100usize).rev().step_by(2usize)
+    } else {
+        (1usize..=19usize).step_by(2usize)
+    }
+    let part = values.drain(positions)
+    assert part.len() == 3usize && values.len() == 3usize
+    assert values[0usize].as_str() == "aa" && values[1usize].as_str() == "cc"
+    assert values[2usize].as_str() == "ee" && part[1usize].as_str() == "dd"
+    if reverse == 1u32 {
+        assert part[0usize].as_str() == "ff" && part[2usize].as_str() == "bb"
+        return 7u32
+    }
+    assert part[0usize].as_str() == "bb" && part[2usize].as_str() == "ff"
+    9u32
+}
+"#;
+
+#[test]
+fn stepped_drain_returns_range_order_and_releases_all_owners() {
+    // Six strings, their source and destination, and one index buffer.
+    check_drops("stepped", STEPPED_DRAIN, 9);
+}
+
+const REVERSED_DRAIN: &str = r#"
+@export
+pub fn exercise(clipped: u32) -> u32 {
+    let mut values: Vec<String> = Vec.with_capacity(6usize)
+    for s in ["aa", "bb", "cc", "dd", "ee", "ff"] { values.push(String.from(s)) }
+    let end = if clipped == 1u32 { 100usize } else { 5usize }
+    let part = values.drain((1usize..end).rev())
+    assert values[0usize].as_str() == "aa"
+    if clipped == 1u32 {
+        assert values.len() == 1usize && part.len() == 5usize
+        assert part[0usize].as_str() == "ff" && part[4usize].as_str() == "bb"
+        return 7u32
+    }
+    assert values.len() == 2usize && values[1usize].as_str() == "ff"
+    assert part.len() == 4usize && part[0usize].as_str() == "ee" && part[3usize].as_str() == "bb"
+    9u32
+}
+"#;
+
+#[test]
+fn reverse_drain_clips_before_walking_the_range_and_keeps_two_buffers() {
+    check_drops("reversed", REVERSED_DRAIN, 8);
+}

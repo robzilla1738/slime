@@ -59,6 +59,24 @@ sink += removed[0usize].to_u64()
 """, repeats=1, sizes=(5000, 10000, 20000, 40000))
 
 
+def drain_variants():
+    for name, selected, retained, removed in [
+        ("stepped", "(1usize..n + 100usize).step_by(2usize)", "2usize * i", "2usize * i + 1usize"),
+        ("reversed", "(n / 2usize..n + 100usize).rev()", "i", "n - 1usize - i"),
+        ("descending step", "(0usize..n + 100usize).rev().step_by(2usize)",
+         "2usize * i", "n - 1usize - 2usize * i"),
+    ]:
+        check = f"""
+assert v.len() == n / 2usize && removed.len() == n / 2usize
+for i in 0usize..n / 2usize {{
+    assert v[i] == ({retained}).to_u32() && removed[i] == ({removed}).to_u32()
+}}
+sink += removed[0usize].to_u64()
+"""
+        yield Case(f"Vec.drain ({name})", VECTOR, f"let removed = v.drain({selected})",
+                   check, repeats=3, sizes=DRAIN.sizes)
+
+
 def read(name, setup, expression, curve="constant"):
     # A fixed batch of queries covers every index at each size. Including
     # the iteration number keeps a zero answer from erasing the loop.
@@ -457,6 +475,8 @@ def main():
     selected = [c for c in entries if not args.only or c.name in args.only]
     if not selected or (args.only and len(selected) != len(set(args.only))):
         parser.error("missing requested collection method")
+    if not args.only or DRAIN.name in args.only:
+        selected.extend(drain_variants())
     failures = []
     print(args.cli, hashlib.sha256(args.cli.read_bytes()).hexdigest(), flush=True)
     for i in range(0, len(selected), 10):
