@@ -10,7 +10,7 @@
   "file_count": 812,
   "files": {
     "CHALLENGE.json": "972d66500fc2bc12bceba56191a0744102d76819b36caab2bf698d4284945bdf",
-    "README.md": "35101d541f586875cb6f3a91e22fc06668d9c790812f62d89a944de3ea631a38",
+    "README.md": "d11dce406785ad22248b49e5b3fa577738ef4c3cd1310ad45c84c854f246b866",
     "hidden/T001.json": "3cdc2bb4baf04fee035f09c2510a3572c4ffb753e4133c37edbb7f3d07698825",
     "hidden/T002.json": "7d194db2d61991fcbd7e71f17f134d3b16ab8b46fca20344cc11cc6f27a5b82c",
     "hidden/T003.json": "c4b8cd56b1d70acd4a488e1be9c45ba90019a538f70fa77e543e258eba6e3ed8",
@@ -817,12 +817,12 @@
     "tools/check_isolation.py": "412baac2999adcb01e5d6a03f6dcd069777c7bfa65477fe4ce96ca100a5314b8",
     "tools/freeze.py": "06d273073ef08babc33cac2889cad8ce8b5c81a2340092c551cf6d683629e35e",
     "tools/freeze_lib.py": "f1ea499d7b15652d2bee05c7f95f5f8dd15f3062bd9e60c868aa0403373fc98e",
-    "tools/score.py": "4d8791a9e1c17d0227daf06086b338cf8298efb813be60862465c2590488f47e",
-    "tools/stage.py": "7b973904e398a6141e387343bec4d439f28facc6c5fed502ed37c6a1f265075d",
-    "tools/test_challenge.py": "11a6aa18a4292881fb12aba8c9dfb24fa761576eb840ae8a3652af38a6f85ca0",
+    "tools/score.py": "9d1289df367ad6d4f95968a156976bf97bd4c2771c146d0576aca8d92aee4c97",
+    "tools/stage.py": "94ebaf9733cd84ea387347e51cda3dadcde90689d41fe719fdf32709ead30e3f",
+    "tools/test_challenge.py": "2acc72c3575c6a7bea297b71f6732b0666b07750715afa62cc06ea40763503a7",
     "tools/verify_freeze.py": "b136702d23f9f21cec704c1d2fceb335c3078c53e57b58673d6bdfb73a3a4239"
   },
-  "frozen_utc": "2026-12-29T13:11:53Z",
-  "root_sha256": "1832642bd4b8c26b3c0eda4d8da20e96734fe5855a9ccaf831f586339aaaf065",
+  "frozen_utc": "2026-12-29T13:15:02Z",
+  "root_sha256": "f566b34dc9eefb86643d1cb731d559e5caa4feb45e734cde92b413dd89b4204b",
   "schema": "slime-final-exam-freeze-v1"
 }
