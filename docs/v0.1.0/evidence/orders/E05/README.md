@@ -4,8 +4,11 @@
 - **Agent:** xena
 - **Base branch:** `v0.1.0/next`
 - **Work branch:** `v0.1.0/work/E05-can-a-machine-prove-the-ownership-rules`
-- **Code/experiment revision measured:** `d066bd4d35e1ee06e5cae750981c73449ce229a6`
-  (includes initial experiment commit `4987f13fa0a52932cdbd5ed42437cbd4a7d96399`)
+- **Code/experiment revision measured:** `b3466a9fa00a12691afe2e86aba11d2c544ccf63`
+  (includes initial experiment `4987f13fa0a52932cdbd5ed42437cbd4a7d96399`,
+  original evidence `d066bd4d35e1ee06e5cae750981c73449ce229a6`, failing
+  regression tests `669b10accbb9663599969685ddebfc06e9bd3ba2`, and the
+  fail-closed translation / Lean loan fix)
 - **Evidence path:** `docs/v0.1.0/evidence/orders/E05/README.md`
 - **Machine:** macOS ARM64 (`Darwin 27.3.0`, macOS 27.3, arm64)
 - **Tool versions:** rustc 1.99.1, cargo 1.99.1, Homebrew clang 23.1.8,
@@ -19,18 +22,30 @@
 ## Decision
 
 **Yes for the studied core: moves, one shared view kind, generation-tagged
-sources and view storage can be written in Lean 4 and proved.** The proof
-builds from clean with no assumed steps (8 theorems, clean build, final audit
-reports only the standard Lean axioms). The experiment does **not** make the
-full C02 target true: branches, loops, mutable views, collections with owned
-children, closures, tasks and races remain outside this proof core, and no
-extracted checker exists yet.
+sources, active loans and view storage can be written in Lean 4 and proved.**
+The proof builds from clean with no assumed steps (18 theorem declarations,
+clean build, final audit reports only the standard Lean axioms). Checked
+steps add/remove loans to match view bindings, moves bump the owner's
+generation, `LoansMatch` is proved initial and invariant over every accepted
+statement and whole program, and `move_blocked_by_live_view` plus the proved
+and evaluated example `[.alloc 1 1, .borrow 2 1, .move 1 3, .readVar 2] = none`
+close the reviewer finding. The experiment does **not** make the full C02
+target true: branches, loops, mutable views, collections with owned children,
+closures, tasks and races remain outside this proof core, and no extracted
+checker exists yet.
 
 The experiment also proves the rules bite today. A labelled reconstruction of
 43 unsafe programs that the current Slime checker accepts (43/43) is refused by
 the independent Core Slime model (43/43) and produces a concrete stale-view
 fault in the model's memory interpreter (43/43). All 43 paired valid twins are
-accepted by both the Slime checker and the model.
+accepted by both the Slime checker and the model. Translation is fail-closed
+for the two returned findings too: reviewer case `n13` with an interpolated
+stale view is accepted by the real checker (exit 0, failing control) and is
+now refused by the model with `E05_STALE_VIEW`; `pick(o.as_str())` followed by
+mutation and a read is refused by both the real checker (E0409/E0404) and the
+model (`E05_STALE_VIEW`), while the valid twin that reads before mutation
+passes both. Unknown helpers and unsupported format specs raise
+`TranslationError`.
 
 **The historical 43 originals are not present.** `R02`'s inventory records
 zero original cases present in the repository, reachable history or the
@@ -50,28 +65,36 @@ and from the historical 43 misses.
 
 ## What changed
 
-All experiment writes are under `experiments/v010/e05/` (98 files, 5,629
-inserted lines) plus this evidence and its raw results:
+All experiment writes are under `experiments/v010/e05/` (103 files, 6,389
+inserted lines relative to the starting base) plus this evidence and its raw
+results:
 
 | Path | Purpose |
 | --- | --- |
-| `experiments/v010/e05/OwnershipCore.lean` | Lean 4 core (360 lines): `Memory` (`live`, `gen`), `Binding` (`unbound`/`owned`/`view` with `(region, generation)` sources), container `stored` sources, ghost `Loan`s, `staticGuard`, `checkStmt`, `execStmt`, 28 definitions and 8 theorems. |
-| `lakefile.lean`, `lean-toolchain`, `lake-manifest.json`, `verify_lean.sh` | Lean 4.33.1 build with no packages; `verify_lean.sh` fails closed if no toolchain, discovers an already-installed Lean 4.33.1 under `~/.elan/toolchains` without downloading/installing, forbids escape-hatch tokens, runs `lake clean && lake build`, and audits axioms of all 8 theorems. |
+| `experiments/v010/e05/OwnershipCore.lean` | Lean 4 core (636 lines): `Memory` (`live`, `gen`), `Binding` (`unbound`/`owned`/`view` with `(region, generation)` sources), container `stored` sources, ghost `Loan`s, `setLoanFor`/`adjustLoans` per checked step, `staticGuard`, `checkStmt`, `execStmt`, 31 definitions and 18 theorems; `init` starts empty. Moves/free bump generation; loan invariant is proved. |
+| `lakefile.lean`, `lean-toolchain`, `lake-manifest.json`, `verify_lean.sh` | Lean 4.33.1 build with no packages; `verify_lean.sh` fails closed if no toolchain, discovers an already-installed Lean 4.33.1 under `~/.elan/toolchains` without downloading/installing, forbids escape-hatch tokens, runs `lake clean && lake build`, audits axioms of all 18 theorem declarations, and evaluates the move+live-view regression to require rejection. |
 | `model/core_model.py` | Independent executable model sharing no code with Slime: static Core checker, concrete memory interpreter, rule mutants, bounded enumerator. |
-| `model/translate.py` | Parses actual fixture `.slime` source for the experiment subset and lowers it to Core statements; unsupported constructs raise `TranslationError`. |
-| `model/run_e05.py` | Reproducible harness for tooling/Lean probe, real checker, model, concrete interpreter, mutant controls, bounded enumeration and results. |
+| `model/translate.py` | Parses actual fixture `.slime` source for the experiment subset and lowers it to Core statements; parses/interpolates format strings and preserves/ rejects view-returning helpers. Unsupported constructs, format specs, unknown helpers and unbindable returns raise `TranslationError` (fail closed). |
+| `model/test_e05_regressions.py`, `tests/fixtures/` | Six regression tests and four check-only fixtures for n13 interpolation, helper-return views (fresh/stale/valid), unknown helpers and unsupported format specs. |
+| `model/run_e05.py` | Reproducible harness for tooling/Lean probe, real checker, model, concrete interpreter, translator regressions, mutant controls, bounded enumeration and results. |
 | `tools/make_corpus.py` | Committed generator for the 43 reconstructed unsafe fixtures and 43 valid twins. |
 | `programs/manifest.json`, `programs/unsafe/`, `programs/valid/` | 86 check-only `.slime` fixtures and manifest. |
-| `docs/v0.1.0/evidence/orders/E05/results/` | Raw results (44 KiB, all committed; no large logs outside Git). |
+| `docs/v0.1.0/evidence/orders/E05/results/` | Raw results (56 KiB, 9 files, all committed; no large logs outside Git). |
 
-The 8 proved theorems are `checkStmt_sound`, `checkProgram_sound`,
-`stale_read_rejected`, `storeView_extends`, `no_loan_means_no_view`,
-`move_blocked_by_loan`, `mutate_blocked_by_loan`, `free_blocked_by_loan`.
-Together they state that a step admitted by the static guard and operational
-step executes without fault, stale view reads are refused, storing a view
-extends the receiver's stored sources, and moving/mutating/freeing an owner is
-blocked while an active loan mentions its region (with matching loans implying
-no live view binding mentions the region).
+The 18 audited theorem declarations are `checkStmt_sound`,
+`checkProgram_sound`, `stale_read_rejected`, `storeView_extends`,
+`mem_setLoanFor_self`, `mem_setLoanFor_of_ne`, `loansMatch_set`,
+`loansMatch_set_two`, `loansMatch_init`, `checkStmt_loansMatch`,
+`checkProgram_loansMatch`, `move_bumps_gen`, `move_blocked_by_loan`,
+`move_blocked_by_live_view`, `mutate_blocked_by_loan`,
+`free_blocked_by_loan`, `no_loan_means_no_view` and
+`example_move_with_view_rejected`. Together they state that accepted steps
+execute operationally, stale view reads are refused, storing a view extends
+the receiver's stored sources, loans track view bindings initially and after
+every accepted step/program, moves bump generation, moving/mutating/freeing an
+owner is blocked while an active loan touches its region, a live view binding
+blocks moving its owner, and the concrete move+view regression returns
+`none`.
 
 ## Exact commands and results
 
@@ -84,28 +107,35 @@ and in `results/tooling.txt`.
 cargo build --locked --release -p slime-cli
 sh experiments/v010/e05/verify_lean.sh
 python3 experiments/v010/e05/tools/make_corpus.py
+python3 experiments/v010/e05/model/test_e05_regressions.py
 /usr/bin/time -l python3 experiments/v010/e05/model/run_e05.py \
   --slime "$SLIME" --max-len 8
 ```
 
 Expected:
 
-- Lean proof builds from clean with zero forbidden tokens and the audit reports
-  8/8 theorems using only standard Lean axioms.
+- Lean proof builds from clean with zero forbidden tokens, the audit reports
+  18/18 theorem declarations using only standard Lean axioms, and the
+  move+live-view evaluation reports REJECTED.
 - All 86 fixture files are accepted by the current Slime checker (this is the
   failing control for the 43 unsafe ones; the 43 valid twins are the passing
   control).
 - The model refuses all 43 unsafe, each concrete run faults; the model accepts
   all 43 valid and each concrete run succeeds.
+- Translator regressions: 6/6 unit tests pass; n13's real checker accepts
+  (failing control) while the model rejects `E05_STALE_VIEW`; helper-return
+  cases agree with the real checker rejection; the valid helper-return twin
+  passes both.
 - Mutant and bounded-check controls behave as recorded below.
 
 Observed (raw files in `docs/v0.1.0/evidence/orders/E05/results/`):
 
-- **Lean proof:** `verify_lean.sh` exit 0; `Built OwnershipCore (2.5s)`,
+- **Lean proof:** `verify_lean.sh` exit 0; `Built OwnershipCore (1.9s)`,
   `Build completed successfully (3 jobs).`,
-  `PASS: axiom audit verified 8/8 theorems (only standard Lean axioms).`
+  `PASS: axiom audit verified 18/18 theorems (only standard Lean axioms).`,
+  `PASS: Lean rejects move with live view and stale view read (REJECTED).`
   Forbidden-token matches: 0. `lean_verify.txt` SHA-256
-  `183ae3383ef624ca5dfe43007fcc269bc8f4b9356f021c2524c5dcdaebd89077`.
+  `2554aa63044b369b6bc12b1b9e52e159277c01e223e7d46afce12790c7f146cd`.
   [`results/lean_verify.txt`](results/lean_verify.txt).
 - **Real Slime checker (check only, never run):** 43/43 unsafe accepted with
   exit 0 and `0 errors, 0 warnings`; 43/43 valid twins accepted with exit 0.
@@ -117,6 +147,17 @@ Observed (raw files in `docs/v0.1.0/evidence/orders/E05/results/`):
   0 false accepts or rejects.
   [`results/model.tsv`](results/model.tsv) SHA-256
   `6bc11b87f89d806b5260105396ee9ef4bef7d192d1a5dbb975a9838a29ce7f53`.
+- **Translator regressions (4 real/model cases, 6 unit tests):** unit tests
+  exit 0, 6 passed.
+  - `n13_interpolated_view`: real checker exit 0 (accepted, the failing
+    control); model rejected `E05_STALE_VIEW`; concrete interpreter faulted.
+  - `helper_return_view` and `helper_return_interp`: real checker exit 1
+    (E0409/E0404); model rejected `E05_STALE_VIEW`; concrete faulted.
+  - `helper_return_valid`: real checker exit 0; model accepted; concrete ok.
+  [`results/regressions.tsv`](results/regressions.tsv) SHA-256
+  `675774e87c6ede832991e6565bfeb18b7d5f056643a360ea8f51549bd92f1756`;
+  [`results/regressions.txt`](results/regressions.txt) SHA-256
+  `ba414f87c3a7a3f49476adea218082b84525b9d5009331cdb658e5f5cdc3bc97`.
 - **Failing controls (mutant models dropping one rule):**
   - `no_store_transfer`: accepts 36/43 unsafe (the 33 `Vec` storage cases
     plus 3 map-entry cases that keep their split view in a `Vec`; 7 still
@@ -139,40 +180,48 @@ Observed (raw files in `docs/v0.1.0/evidence/orders/E05/results/`):
   `ba4d61d184fa30bd37e0e263012869f1981f4a477fb57edf0fe26d019670b8fa`.
 - **Tooling/staging summary:**
   [`results/tooling.txt`](results/tooling.txt) SHA-256
-  `0c3f5fe0b103a5ae18353e47fefa065fc889b383f6d5c7f6724927296744e6c4`;
+  `89de98fff6abf546f0ceffd9cf2d35e25db0ad60a2378096adb82d2afaa8d39e`;
   [`results/summary.json`](results/summary.json) SHA-256
-  `c511cd7409fc94834b559b24fd48c5ab62b6bee4eb219b3f68902a44b8622a8c`.
+  `6479c23915983a6d3383b5b02b388b58bdf441fcb0b28b10d3937514fd79a70e`.
   Fixtures together SHA-256
   `7c06646ef03c3d97bb07c98c64690c653df0565061e4a838b3819e20169af2e5`.
 
 ### Failing and passing controls
 
 - **Failing control 1 (current Slime checker):** all 43 reconstructed unsafe
-  programs pass `$SLIME check` with exit 0 and no diagnostics. The fixture
-  source is never executed; only `check` is run.
+  programs pass `$SLIME check` with exit 0 and no diagnostics, and the new
+  `n13` interpolated unsafe case also passes the current checker with exit 0.
+  The fixture source is never executed; only `check` is run.
 - **Failing control 2 (mutants):** disabling the storage-transfer rule accepts
   36/43 unsafe; disabling mutation invalidation accepts 28/43 unsafe.
 - **Passing control 1 (Lean build):** clean `lake clean && lake build` with
-  no escape hatches; 8/8 axiom audit only standard Lean axioms.
+  no escape hatches; 18/18 axiom audit only standard Lean axioms; the
+  move+live-view evaluation rejects (`none`).
 - **Passing control 2 (valid twins):** 43/43 valid twins pass the Slime
   checker, pass the model, and succeed in the concrete interpreter; all
-  mutants reject 0 valid twins.
+  mutants reject 0 valid twins; the valid helper-return twin passes both
+  real checker and model.
 - **Passing control 3 (bounded exhaustion):** no accepted sequential core
   program among 63,090 accepted has a concrete stale-view fault.
+- **Passing control 4 (translator agreement):** the model rejects n13 and
+  the observed stale helper-return cases with `E05_STALE_VIEW` and concrete
+  faults, while agreeing with the real checker on the valid helper-return
+  twin; unknown helpers and unsupported format specs fail closed with
+  `TranslationError`.
 
 ## Costs
 
-- Harness wall time: 21.01 s real, 4.71 s user, 1.80 s sys (`/usr/bin/time -l`,
-  includes the Lean clean build and 86 Slime `check` invocations; bounded
-  enumeration is ~11 s and ran inside this total). Peak memory footprint
-  50,561,528 B; maximum resident set size 697,761,792 B (largest child included,
-  corroborated by the Lean build step; the bounded Python run alone has a
-  ~10 MB footprint).
-- Lean clean build: 2.5 s in the final run; 360-line proof source; 28
-  definitions, 8 theorems.
+- Harness wall time: 12.36 s real, 5.33 s user, 1.84 s sys
+  (`/usr/bin/time -l`, includes the Lean clean build, 86 Slime `check`
+  invocations, four regression checker invocations and bounded enumeration;
+  bounded Python alone has a ~10 MB footprint). Peak memory footprint
+  52,249,080 B; maximum resident set size 698,908,672 B (largest child
+  included, corroborated by the Lean build step).
+- Lean clean build: 1.9 s in the final run; 636-line proof source; 31
+  definitions, 18 theorems.
 - Fixture corpus: 43 pairs (86 `.slime` files) generated from
-  `tools/make_corpus.py`; results directory 44 KiB, 7 files, all small and
-  committed; no logs outside Git.
+  `tools/make_corpus.py` plus four regression `.slime` fixtures; results
+  directory 56 KiB, 9 files, all small and committed; no logs outside Git.
 - Production compiler/runtime/size/performance cost: **0 bytes / 0%**; no
   production file was touched and no guarded program or binary changed.
 - Focused build of the Slime CLI was performed once for this experiment; no
@@ -218,7 +267,11 @@ Observed (raw files in `docs/v0.1.0/evidence/orders/E05/results/`):
    views, containers with owned children, closures, tasks, races and the full
    shipped language are not proved here. The Python model covers the fixture
    subset including branches/loops/helpers/storage, but it is not extracted
-   from or formally linked to the Lean proof; C02 owns that.
+   from or formally linked to the Lean proof; C02 owns that. The translator is
+   intentionally constrained and now fails closed on unknown helpers,
+   unsupported format specs, unsupported helper return types and malformed
+   interpolations rather than dropping safety; it is not the full Slime parser
+   and does not support every interpolation/helper form.
 4. **Lean toolchain is preinstalled locally, not on `PATH`, and not provisioned
    in CI.** `verify_lean.sh` discovers it under `~/.elan/toolchains`; no Lean
    install or download was done (owner approval would be required for an
@@ -229,5 +282,6 @@ Observed (raw files in `docs/v0.1.0/evidence/orders/E05/results/`):
 6. **Check-only property:** every unsafe fixture was only passed to
    `$SLIME check`; none was executed by Slime. The concrete faults come from
    the independent Core model interpreter, not from running Slime programs.
-7. **Independent review not yet performed.** The PR is draft and this order
-   awaits an independent reviewer.
+7. **Independent re-review pending.** The draft PR has been updated with
+   fixes for the returned findings and awaits the independent reviewer's
+   recheck.

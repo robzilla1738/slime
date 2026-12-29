@@ -1,5 +1,5 @@
 E05 tooling probe
-git_head=d066bd4d35e1ee06e5cae750981c73449ce229a6
+git_head=b3466a9fa00a12691afe2e86aba11d2c544ccf63
 platform=macOS-27.3-arm64-arm-64bit-Mach-O
 machine=arm64
 uname=Darwin 27.3.0 Darwin Kernel Version 27.3.0: Sat Nov 14 17:11:08 PST 2026; root:xnu-13432.61.2~6/RELEASE_ARM64_T6000 arm64
@@ -20,11 +20,12 @@ brew_lean=exit=1
 verify_lean_exit=0
 verify_lean_stdout=lean_version=Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)
 lake_version=Lake version 5.0.0-src+819816b (Lean version 4.33.1)
-✔ [2/3] Built OwnershipCore (2.5s)
+✔ [2/3] Built OwnershipCore (1.9s)
 Build completed successfully (3 jobs).
-PASS: axiom audit verified 8/8 theorems (only standard Lean axioms).
+PASS: axiom audit verified 18/18 theorems (only standard Lean axioms).
+PASS: Lean rejects move with live view and stale view read (REJECTED).
 verify_lean_stderr=
-lean_source_lines=360
-lean_theorems=8
-lean_definitions=28
+lean_source_lines=636
+lean_theorems=18
+lean_definitions=31
 lean_forbidden_matches=0

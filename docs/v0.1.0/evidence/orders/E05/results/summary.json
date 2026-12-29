@@ -17,16 +17,16 @@
   },
   "fixtures_count": 86,
   "fixtures_sha256": "7c06646ef03c3d97bb07c98c64690c653df0565061e4a838b3819e20169af2e5",
-  "git_head": "d066bd4d35e1ee06e5cae750981c73449ce229a6",
+  "git_head": "b3466a9fa00a12691afe2e86aba11d2c544ccf63",
   "lean": {
-    "definitions": 28,
+    "definitions": 31,
     "forbidden_escape_hatches": [],
-    "lines": 360,
+    "lines": 636,
     "machine_checked": true,
-    "theorems": 8,
+    "theorems": 18,
     "verify_lean_exit": 0,
     "verify_lean_stderr": "",
-    "verify_lean_stdout": "lean_version=Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)\nlake_version=Lake version 5.0.0-src+819816b (Lean version 4.33.1)\n\u2714 [2/3] Built OwnershipCore (2.5s)\nBuild completed successfully (3 jobs).\nPASS: axiom audit verified 8/8 theorems (only standard Lean axioms).\n"
+    "verify_lean_stdout": "lean_version=Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)\nlake_version=Lake version 5.0.0-src+819816b (Lean version 4.33.1)\n\u2714 [2/3] Built OwnershipCore (1.9s)\nBuild completed successfully (3 jobs).\nPASS: axiom audit verified 18/18 theorems (only standard Lean axioms).\nPASS: Lean rejects move with live view and stale view read (REJECTED).\n"
   },
   "model": {
     "unsafe_accepted_by_mistake": 0,
@@ -90,6 +90,61 @@
       "valid_rejected": 0
     }
   ],
+  "regression_cases": [
+    {
+      "concrete_ok": false,
+      "expected_model_code": "E05_STALE_VIEW",
+      "expected_real_accepted": true,
+      "id": "n13_interpolated_view",
+      "model_accepted": false,
+      "model_code": "E05_STALE_VIEW",
+      "ok": true,
+      "real_accepted": true,
+      "real_exit": 0,
+      "translation_error": ""
+    },
+    {
+      "concrete_ok": false,
+      "expected_model_code": "E05_STALE_VIEW",
+      "expected_real_accepted": false,
+      "id": "helper_return_view",
+      "model_accepted": false,
+      "model_code": "E05_STALE_VIEW",
+      "ok": true,
+      "real_accepted": false,
+      "real_exit": 1,
+      "translation_error": ""
+    },
+    {
+      "concrete_ok": false,
+      "expected_model_code": "E05_STALE_VIEW",
+      "expected_real_accepted": false,
+      "id": "helper_return_interp",
+      "model_accepted": false,
+      "model_code": "E05_STALE_VIEW",
+      "ok": true,
+      "real_accepted": false,
+      "real_exit": 1,
+      "translation_error": ""
+    },
+    {
+      "concrete_ok": true,
+      "expected_model_code": "",
+      "expected_real_accepted": true,
+      "id": "helper_return_valid",
+      "model_accepted": true,
+      "model_code": "",
+      "ok": true,
+      "real_accepted": true,
+      "real_exit": 0,
+      "translation_error": ""
+    }
+  ],
+  "regressions": {
+    "all_ok": true,
+    "cases": 4,
+    "unit_test_exit": 0
+  },
   "schema": "slime-e05-results/1",
   "slime_binary_bytes": 32828496,
   "slime_binary_sha256": "b8b2cd589728787feab59da7f2aeb1184c3108163287a2497d0a84dd0b52272b"
