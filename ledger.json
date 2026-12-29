@@ -137,6 +137,31 @@
     "tools/tests/ci_wiring.test.mjs"
    ]
   },
+  "R08": {
+   "agent": "iris",
+   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
+   "commit": "80308b6a78220186b8f32d7bed313c21fd7612f1",
+   "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
+   "returned": "Independent review at 80308b6a: cancelling one of two Net.wait fibers sharing the channel and listener leaves the other timed out with 42 queued, both cancellation orders. Overlapping wait sets report only the last matching POLLIN, 0,0,1 instead of 0,1,1. Original test_channel_race_parked alarmed twice. Health and 10,006 receipts succeeded at 1/2/4/default. Recheck physical CPU pinning and idle-load p99 qualification.",
+   "since": "2026-12-29T04:43:24Z",
+   "submitted": "2026-12-29T07:33:31Z",
+   "until": "2026-12-29T23:57:41Z",
+   "writes": [
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/commands.rs",
+    "crates/slime-cranelift/src/conc.rs",
+    "crates/slime-cranelift/src/net_wait.rs",
+    "crates/slime-io/src/lib.rs",
+    "crates/slime-io/src/os.rs",
+    "crates/slime-llvm/src/conc.rs",
+    "crates/slime-tasks/src/scheduler.rs",
+    "crates/slime-vm/src/caps.rs",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-tasks/slime_tasks.c",
+    "runtime/slime-rt-tasks/slime_tasks.h",
+    "std/http.slime"
+   ]
+  },
   "R11": {
    "agent": "larch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
@@ -222,29 +247,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
    "since": "2026-12-29T05:14:19Z",
    "submitted": "2026-12-29T06:34:27Z"
-  },
-  "R08": {
-   "agent": "iris",
-   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
-   "commit": "80308b6a78220186b8f32d7bed313c21fd7612f1",
-   "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
-   "since": "2026-12-29T04:43:24Z",
-   "submitted": "2026-12-29T07:33:31Z",
-   "writes": [
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/commands.rs",
-    "crates/slime-cranelift/src/conc.rs",
-    "crates/slime-cranelift/src/net_wait.rs",
-    "crates/slime-io/src/lib.rs",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-llvm/src/conc.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-vm/src/caps.rs",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-tasks/slime_tasks.c",
-    "runtime/slime-rt-tasks/slime_tasks.h",
-    "std/http.slime"
-   ]
   },
   "R13": {
    "agent": "flint",
