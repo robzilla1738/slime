@@ -9,10 +9,11 @@ fn program() -> slime_mir::Module {
     let source = r#"
 pub fn group(fail: bool) -> u64 {
     let n = AtomicU64.new(0u64)
+    let inc = 1u64
     tasks(max: 3u32, running: 1u32) {
         spawn { if fail { return 1i32 } }
-        spawn { let _ = n.fetch_add(2u64) }
-        spawn { let _ = n.fetch_add(3u64) }
+        spawn { let _ = n.fetch_add(inc + 1u64) }
+        spawn { let _ = n.fetch_add(inc + 2u64) }
     }
     n.load()
 }
