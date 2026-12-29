@@ -455,7 +455,8 @@ int main(int argc, char **argv) {
     let add = compile_checked(add_src, PointerWidth::W32);
     let mut sources = SourceMap::new();
     sources.add_file("print_test", add_src);
-    let emitted = emit_module_with_sources(&add, &opts, Some(&sources)).expect("emit checked add");
+    let emitted = slime_llvm::emit::emit_module_with_trap_sources(&add, &opts, None, Some(&sources))
+        .expect("emit checked add");
     assert!(!emitted.llvm_ir.contains("__slime_print"), "unexpected print helper");
     assert!(!emitted.llvm_ir.contains(".slime.p."), "unexpected print payload");
     assert!(emitted.llvm_ir.contains("define internal void @__slime_trap_report"));
@@ -463,10 +464,8 @@ int main(int argc, char **argv) {
     assert!(emitted.llvm_ir.contains("@.slime.trap.0"));
     let write_symbol = if cfg!(target_os = "windows") {
         assert!(
-            emitted
-                .llvm_ir
-                .contains("declare dllimport i32 @_write(i32, ptr, i32)"),
-            "Windows trap reporter must route through the imported UCRT _write"
+            emitted.llvm_ir.contains("declare i32 @_write(i32, ptr, i32)"),
+            "Windows trap reporter must route through UCRT _write"
         );
         assert!(
             emitted
