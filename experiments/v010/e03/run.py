@@ -509,8 +509,11 @@ def main() -> None:
         capture_step(slime, work, binaries)
         runs_step(work, binaries, args.mode, args.pairs, args.cells)
         decision_step()
-        import verify
-        verify.main()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("e03_verify", HERE / "verify.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.main()
 
 
 if __name__ == "__main__":
