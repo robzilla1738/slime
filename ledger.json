@@ -49,12 +49,6 @@
    "since": "2026-12-29T05:22:09Z",
    "until": "2026-12-29T17:22:09Z"
   },
-  "E03": {
-   "agent": "umber",
-   "branch": "v0.1.0/work/E03-can-recording-cost-under-two-percent",
-   "since": "2026-12-29T05:14:11Z",
-   "until": "2026-12-29T17:14:11Z"
-  },
   "E04": {
    "agent": "thistle",
    "branch": "v0.1.0/work/E04-can-every-edit-be-answered-in-ten-millis",
@@ -292,6 +286,14 @@
   }
  },
  "review": {
+  "E03": {
+   "agent": "umber",
+   "branch": "v0.1.0/work/E03-can-recording-cost-under-two-percent",
+   "commit": "47a1438ac1cdb47274b8882bf2b037041c9213ab",
+   "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
+   "since": "2026-12-29T05:14:11Z",
+   "submitted": "2026-12-29T06:07:46Z"
+  },
   "E09": {
    "agent": "ivy",
    "branch": "v0.1.0/work/E09-can-rust-become-readable-slime",
