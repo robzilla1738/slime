@@ -28,6 +28,7 @@
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use cranelift_jit::JITModule;
 use slime_mir::{FuncId, Span, TrapCode, TrapOperandKind};
@@ -666,7 +667,7 @@ pub(crate) fn with_u32_slice<R>(ptr: *const u32, len: usize, f: impl FnOnce(&[u3
 /// When `guard_id` is `Some`, allocates 16-byte leading and trailing guard canaries
 /// around the logical prefix so trampoline overruns/underflows are caught deterministically.
 pub struct AlignedBuf {
-    words: Box<[u64]>,
+    words: Arc<Vec<u64>>,
     data_off: usize,
     byte_len: usize,
     guard_id: Option<u64>,
@@ -686,7 +687,7 @@ impl AlignedBuf {
         words.try_reserve_exact(n).ok()?;
         words.resize(n, 0);
         let mut buf = Self {
-            words: words.into_boxed_slice(),
+            words: Arc::new(words),
             data_off,
             byte_len,
             guard_id,
@@ -710,7 +711,7 @@ impl AlignedBuf {
         let total = data_off + byte_len + trailing;
         let word_count = total.max(1).div_ceil(std::mem::size_of::<u64>());
         let mut buf = Self {
-            words: vec![0u64; word_count].into_boxed_slice(),
+            words: Arc::new(vec![0u64; word_count]),
             data_off,
             byte_len,
             guard_id,
@@ -737,7 +738,9 @@ impl AlignedBuf {
     }
 
     fn raw_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = self.words.as_mut_ptr().cast::<u8>();
+        // Copy-on-write keeps shared scope snapshots intact if the owning host
+        // mutates a buffer while a child still holds an earlier view.
+        let ptr = Arc::make_mut(&mut self.words).as_mut_ptr().cast::<u8>();
         let len = self.words.len() * std::mem::size_of::<u64>();
         // SAFETY: `self.words` is an initialized `Box<[u64]>` exclusively borrowed by `&mut self`.
         unsafe { slice::from_raw_parts_mut(ptr, len) }
@@ -788,11 +791,23 @@ impl AlignedBuf {
 
     /// Returns a mutable byte view over the initialized logical prefix.
     pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `self.words` holds `data_off + byte_len <= words.len() * 8`
+        // Copy-on-write keeps shared scope snapshots intact if the owning host
+        // mutates a buffer while a child still holds an earlier view.
+        let data_off = self.data_off;
+        let byte_len = self.byte_len;
+        let ptr = Arc::make_mut(&mut self.words).as_mut_ptr().cast::<u8>();
+        // SAFETY: the COW vector holds `data_off + byte_len <= words.len() * 8`
         // initialized bytes, exclusively borrowed by `&mut self`.
-        unsafe {
-            let ptr = self.words.as_mut_ptr().cast::<u8>().add(self.data_off);
-            slice::from_raw_parts_mut(ptr, self.byte_len)
+        unsafe { slice::from_raw_parts_mut(ptr.add(data_off), byte_len) }
+    }
+
+    /// Shares this buffer's storage copy-on-write with a scoped task snapshot.
+    pub(crate) fn shared_clone(&self) -> Self {
+        Self {
+            words: Arc::clone(&self.words),
+            data_off: self.data_off,
+            byte_len: self.byte_len,
+            guard_id: self.guard_id,
         }
     }
 
@@ -808,8 +823,10 @@ impl AlignedBuf {
 
     /// Returns the stable, 8-byte aligned raw pointer to this buffer's logical storage.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
-        // SAFETY: `self.data_off` is `0` or `16` (<= backing allocation byte length).
-        unsafe { self.words.as_mut_ptr().cast::<u8>().add(self.data_off) }
+        let data_off = self.data_off;
+        let ptr = Arc::make_mut(&mut self.words).as_mut_ptr().cast::<u8>();
+        // SAFETY: `data_off` is `0` or `16` (<= backing allocation byte length).
+        unsafe { ptr.add(data_off) }
     }
 }
 

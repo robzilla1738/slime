@@ -699,6 +699,31 @@ impl TaskPool {
             .sum()
     }
 
+    /// True when every unfinished task other than `exclude` is parked and at least one is parked.
+    pub fn all_nonterminal_tasks_parked_except(&self, exclude: Option<TaskId>) -> bool {
+        let mut parked = 0usize;
+        for shard in &self.shared.tasks {
+            let tasks = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, entry) in tasks.iter() {
+                let excluded = exclude.is_some_and(|task| task.0 == id);
+                match entry.status {
+                    TaskStatus::Parked => {
+                        if !excluded {
+                            parked += 1;
+                        }
+                    }
+                    TaskStatus::Ready => {
+                        if !excluded {
+                            return false;
+                        }
+                    }
+                    TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Trapped => {}
+                }
+            }
+        }
+        parked > 0
+    }
+
     /// Number of currently parked tasks across the pool.
     pub fn parked_count(&self) -> usize {
         self.shared

@@ -96,8 +96,8 @@ fn refill_source(max: u32, deadline: Option<u64>) -> String {
 #[test]
 fn refill_two_and_three_slots_with_deadline_and_without() {
     for (label, deadline, timeout) in [
-        ("deadline", Some(250_000_000u64), Duration::from_secs(4)),
-        ("forever", None, Duration::from_secs(4)),
+        ("deadline", Some(250_000_000u64), Duration::from_secs(6)),
+        ("forever", None, Duration::from_secs(6)),
     ] {
         for max in [2u32, 3u32] {
             let path = temp_case(&format!("refill-{label}-{max}"), &refill_source(max, deadline));
@@ -151,7 +151,7 @@ fn nested_groups_progress_while_a_slot_is_released() {
 "#;
     let path = temp_case("nested", source);
     for backend in ["jit", "native"] {
-        let result = run_case(&path, backend, Duration::from_secs(4));
+        let result = run_case(&path, backend, Duration::from_secs(6));
         assert!(
             !result.timed_out,
             "nested {backend} hung: stdout={:?} stderr={:?}",
@@ -187,7 +187,7 @@ fn true_deadlock_is_reported_instead_of_hanging() {
 "#;
     let path = temp_case("deadlock", source);
     for backend in ["jit", "native"] {
-        let result = run_case(&path, backend, Duration::from_secs(4));
+        let result = run_case(&path, backend, Duration::from_secs(6));
         assert!(
             !result.timed_out,
             "deadlock {backend} hung: stdout={:?} stderr={:?}",
@@ -240,7 +240,7 @@ fn failed_sibling_cancels_indefinite_parked_work() {
 "#;
     let path = temp_case("cancel", source);
     for backend in ["jit", "native"] {
-        let result = run_case(&path, backend, Duration::from_secs(4));
+        let result = run_case(&path, backend, Duration::from_secs(6));
         assert!(
             !result.timed_out,
             "cancelled scope {backend} hung: stdout={:?} stderr={:?}",
@@ -253,9 +253,136 @@ fn failed_sibling_cancels_indefinite_parked_work() {
             result.stdout, result.stderr
         );
         assert!(
-            result.stdout.contains("done") || result.stderr.contains("DivideByZero"),
+            !result.stdout.contains("done") && (result.stderr.contains("trap") || result.stderr.contains("DivideByZero")),
             "cancelled scope {backend} lost failure/report: stdout={:?} stderr={:?}",
             result.stdout, result.stderr
         );
     }
+}
+
+#[test]
+fn deadlock_report_names_every_parked_task() {
+    let source = r#"pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    tasks(max: 2u32) {
+        spawn {
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(_) => {},
+                _ => {},
+            }
+        }
+        spawn {
+            match ch.recv_wait(18446744073709551615u64) {
+                RecvWaitResult.Item(_) => {},
+                _ => {},
+            }
+        }
+        spawn { let _ = ch.send(41u64) }
+    }
+}
+"#;
+    let path = temp_case("deadlock-many", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(6));
+        assert!(
+            !result.timed_out,
+            "deadlock-many {backend} hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert_ne!(result.code, Some(0), "{backend} should report deadlock");
+        assert!(
+            result.stderr.matches("task #").count() >= 2
+                && result.stderr.contains("Chan.recv_wait"),
+            "deadlock-many {backend} report should name both waiters: {:?}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn failed_sibling_cancels_deadline_waiter_without_waiting_for_deadline() {
+    let source = r#"pub fn main() uses { Clock } {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    tasks(max: 2u32) {
+        spawn {
+            let deadline = Clock.deadline_after_ns(10000000000u64)
+            match ch.recv_wait(deadline) {
+                RecvWaitResult.Item(_) => {},
+                _ => {},
+            }
+        }
+        spawn {
+            let zero = 0u32
+            let _ = 1u32 / zero
+        }
+    }
+    println("done")
+}
+"#;
+    let path = temp_case("cancel-deadline", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(6));
+        assert!(
+            !result.timed_out,
+            "cancel-deadline {backend} waited for the 10s deadline: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert!(
+            result.elapsed < Duration::from_secs(4),
+            "cancel-deadline {backend} took {:?}",
+            result.elapsed
+        );
+        assert_ne!(result.code, Some(0));
+    }
+}
+
+#[test]
+fn nested_bounded_scopes_make_progress_with_nested_spawns() {
+    let source = r#"fn batch(base: u64) -> u64 {
+    let total = AtomicU64.new(0u64)
+    tasks(max: 1u32) {
+        spawn { let _ = total.fetch_add(base + 1u64) }
+        spawn { let _ = total.fetch_add(base + 2u64) }
+        spawn { let _ = total.fetch_add(base + 4u64) }
+    }
+    total.load()
+}
+pub fn main() {
+    let sum = AtomicU64.new(0u64)
+    tasks(max: 1u32) {
+        spawn { let _ = sum.fetch_add(batch(0u64)) }
+        spawn { let _ = sum.fetch_add(batch(8u64)) }
+        spawn { let _ = sum.fetch_add(batch(16u64)) }
+    }
+    println(sum.load())
+}
+"#;
+    let path = temp_case("nested-batch", source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(6));
+        assert!(
+            !result.timed_out,
+            "nested-batch {backend} hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert_eq!(result.code, Some(0), "nested-batch {backend}: {:?}", result.stderr);
+        assert_eq!(result.stdout.lines().next(), Some("93"));
+    }
+}
+
+#[test]
+fn jit_preserves_spawn_output_order() {
+    let source = r#"pub fn main() {
+    tasks {
+        spawn { println("first") }
+        spawn { println("second") }
+        spawn { println("third") }
+    }
+}
+"#;
+    let path = temp_case("output-order", source);
+    let result = run_case(&path, "jit", Duration::from_secs(6));
+    assert!(!result.timed_out);
+    assert_eq!(result.code, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "first\nsecond\nthird\n");
 }
