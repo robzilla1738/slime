@@ -1561,18 +1561,10 @@ slime_io_err_t slime_net_v1_wait(
     }
     pthread_mutex_unlock(&net->reactor_mu);
 
-    uint32_t stack_idxs[128];
-    uint32_t stack_vecs[128];
-    uint32_t *reg_idxs = (conn_count <= 128u) ? stack_idxs : (uint32_t *)malloc(conn_count * sizeof(uint32_t));
-    uint32_t *reg_vecs = (conn_count <= 128u) ? stack_vecs : (uint32_t *)malloc(conn_count * sizeof(uint32_t));
-    size_t reg_n = 0;
-    if (!reg_idxs || !reg_vecs) {
-        if (reg_idxs != stack_idxs) free(reg_idxs);
-        if (reg_vecs != stack_vecs) free(reg_vecs);
-        if (chan_active) chan->wake_disarm(chan->chan);
-        atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
-        return SLIME_IO_ERR_OTHER;
-    }
+    /* A stream slot's lifetime (used/fd/gen/watched) is stable while net->mu
+     * is held; close/accept/connect all serialize on it. Stable idle streams
+     * take only this one lock, no allocation, and no per-stream mutex. */
+    pthread_mutex_lock(&net->mu);
     for (size_t i = 0; i < conn_count; i++) {
         uint64_t h = conns[i];
         if (!slime_handle_valid(h)) continue;
@@ -1580,7 +1572,6 @@ slime_io_err_t slime_net_v1_wait(
         if (slot > net->max_conns) continue;
         uint32_t idx = slot - 1u;
         net_slot_t *s = &net->streams[idx];
-        pthread_mutex_lock(&s->mu);
         if (s->used && !s->exhausted && s->gen == slime_handle_gen(h) && s->fd >= 0) {
             uint8_t want = SLIME_EV_READ
                 | (atomic_load_explicit(&s->want_write, memory_order_relaxed) ? SLIME_EV_WRITE : 0);
@@ -1593,23 +1584,11 @@ slime_io_err_t slime_net_v1_wait(
                 s->watched_fd = fd;
                 s->watched_events = want;
             }
-            reg_idxs[reg_n] = idx;
-            reg_vecs[reg_n] = (uint32_t)i;
-            reg_n++;
-        }
-        pthread_mutex_unlock(&s->mu);
-    }
-    if (reg_n > 0) {
-        pthread_mutex_lock(&net->reactor_mu);
-        for (size_t k = 0; k < reg_n; k++) {
-            uint32_t idx = reg_idxs[k];
-            net->slot_to_vec[idx] = reg_vecs[k];
+            net->slot_to_vec[idx] = (uint32_t)i;
             net->slot_wait_gen[idx] = wait_gen;
         }
-        pthread_mutex_unlock(&net->reactor_mu);
     }
-    if (reg_idxs != stack_idxs) free(reg_idxs);
-    if (reg_vecs != stack_vecs) free(reg_vecs);
+    pthread_mutex_unlock(&net->mu);
 
     slime_io_err_t rc = SLIME_IO_OK;
     for (;;) {
