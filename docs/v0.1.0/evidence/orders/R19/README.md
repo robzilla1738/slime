@@ -113,14 +113,18 @@ test ran without completion for more than 20 minutes. The run was cancelled
 after its partial log was preserved. The failures exposed C11 atomics hidden
 from Windows compilation, Unix `-fPIC` passed to MSVC, path serialization and
 repository source-guard assumptions, and missing native Windows SDL support.
-The atomic header and platform flag repairs are in this R19 branch; the
-channel liveness and remaining test portability repairs are tracked as
-separate R19 work. A cancelled probe cannot qualify or excuse a case.
+The atomic header and platform flag repairs are in this R19 branch. The
+Windows path/JSON repair `75b9cb26` and channel fiber repair `145e71b1`
+are also committed. Their hosted Windows behavior remains unverified. A
+cancelled probe cannot qualify or excuse a case.
 After the `-fPIC` repair, native library archiving still calls `ar` from
 `crates/slime-cli/src/native_output.rs` on Windows. The Windows CI tool setup
 installs LLVM's `llvm-ar`; whether an `ar` alias is present and handles COFF
 archives correctly remains **unproven**. The new Windows SDL and CLAP native
-paths also have no hosted execution result yet.
+paths also have no hosted execution result yet. This is a handoff candidate,
+not an R19 acceptance: zero failures and zero unexplained skips in nine
+full-suite runs, plus the same-SHA sustained/fault/installer gates, have
+not been demonstrated.
 
 At the recorded snapshot, the Mac full diagnostic on `bb127579` passed the
 unfiltered 100,000-edit R13 attack and 1,094 other cases. It exposed the raw
