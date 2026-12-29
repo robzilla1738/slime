@@ -51,6 +51,16 @@
   }
  },
  "active": {
+  "E03": {
+   "agent": "umber",
+   "branch": "v0.1.0/work/E03-can-recording-cost-under-two-percent",
+   "commit": "47a1438ac1cdb47274b8882bf2b037041c9213ab",
+   "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
+   "returned": "verify.py accepts tampered raw artifacts: popping the clients=4 cell from runs.json (decision still reports retained_throughput['4']=0.7705), zeroing per_event.json raw_ns, setting runs arm samples_ns to 1, or changing build SHA fields all still exit 0. Repro: copy results to /tmp/e03, delete runs.json cells[1], set verify.RESULTS=/tmp/e03, call verify.main() -> rc 0. verify.py never recomputes per_event medians/means from raw_ns, never checks runs arm mean/median against samples_ns, does not require the full 1:32:300,4:64:500 cell set/keys, and does not cross-check build hashes/commit across artifacts; README also says it recomputes the model from raw microbenchmark numbers when predicted_ns uses replay unit_event trials. Core model arithmetic reproduces (bench, synthetic replay trial 4.1% error, controls pass), but tighten verify.py raw consistency checks and add tamper controls.",
+   "since": "2026-12-29T05:14:11Z",
+   "submitted": "2026-12-29T06:07:46Z",
+   "until": "2026-12-29T18:17:24Z"
+  },
   "E04": {
    "agent": "thistle",
    "branch": "v0.1.0/work/E04-can-every-edit-be-answered-in-ten-millis",
@@ -273,14 +283,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E02/README.md",
    "since": "2026-12-29T05:22:09Z",
    "submitted": "2026-12-29T06:08:51Z"
-  },
-  "E03": {
-   "agent": "umber",
-   "branch": "v0.1.0/work/E03-can-recording-cost-under-two-percent",
-   "commit": "47a1438ac1cdb47274b8882bf2b037041c9213ab",
-   "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
-   "since": "2026-12-29T05:14:11Z",
-   "submitted": "2026-12-29T06:07:46Z"
   },
   "E05": {
    "agent": "xena",
