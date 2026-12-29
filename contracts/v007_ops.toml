@@ -3506,6 +3506,7 @@ doc = "Returns true when key is present in the map."
 [[builtins]]
 receiver = "Map"
 method = "remove"
+std_mod = "map"
 kind = "method"
 signature = "Map<K, V>.remove(mut self, key: K) -> Option<V>"
 params = ["K"]
@@ -3518,6 +3519,7 @@ doc = "Removes key and returns its value, preserving order."
 [[builtins]]
 receiver = "Map"
 method = "swap_remove"
+std_mod = "map"
 kind = "method"
 signature = "Map<K, V>.swap_remove(mut self, key: K) -> Option<V>"
 params = ["K"]
@@ -3657,6 +3659,7 @@ doc = "Inserts value; returns true if it was newly added."
 [[builtins]]
 receiver = "Set"
 method = "remove"
+std_mod = "map"
 kind = "method"
 signature = "Set<K>.remove(mut self, value: K) -> bool"
 params = ["K"]
@@ -3669,6 +3672,7 @@ doc = "Removes value; returns true if it was present."
 [[builtins]]
 receiver = "Set"
 method = "swap_remove"
+std_mod = "map"
 kind = "method"
 signature = "Set<K>.swap_remove(mut self, value: K) -> bool"
 params = ["K"]
