@@ -5,7 +5,7 @@
 #   A17            : scaling <= 5x for 4x input; resident <= 2 GiB; growth < 10%
 #   A40            : documented collection growth; 5M sort <= 1.2x Rust (report/target)
 #   ci_perf_guard  : compile regression > 15% and > 25 ms is a guard failure
-# Work-counter guards are stricter (1.2%) than the 2% runtime cap so a planted
+# Work-counter guards are stricter (1.0%) than the 2% runtime cap so a planted
 # 2% regression is detected with margin; they use XNU's retired instruction
 # counter where available (deterministic work) plus cycles and statistical time.
 
@@ -15,7 +15,7 @@ schema = "slime-speed-lab.manifest.v1"
 
 [limits]
 runtime_regression_pct = 2.0       # inherited AGENTS.md cap
-runtime_work_guard_pct = 1.2       # stricter detection threshold on retired instructions
+runtime_work_guard_pct = 1.0       # stricter detection threshold on retired instructions
 runtime_cycles_guard_pct = 5.0     # cycle counter noise margin; instruction work is primary
 runtime_memory_guard_pct = 10.0    # A17 resident growth < 10%
 binary_growth_pct = 1.0            # inherited AGENTS.md

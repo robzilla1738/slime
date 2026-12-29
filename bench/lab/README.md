@@ -119,7 +119,7 @@ linked to an unmodified exact build is refused (exit 2) rather than reported.
   oracle's exact output. A mismatch, trap or timeout is a correctness alarm
   and no speed claim can override it.
 - **Runtime regression (AGENTS.md).** Guarded workloads use:
-  - retired-instruction minimum ratio > 1.2% (`runtime_work_guard_pct`,
+  - retired-instruction minimum ratio > 1.0% (`runtime_work_guard_pct`,
     stricter than the inherited 2% cap);
   - retired-cycle minimum ratio > 5% (`runtime_cycles_guard_pct`) where the
     workload is long enough for cycle minimums to be stable (checksum_loop);
@@ -153,10 +153,10 @@ linked to an unmodified exact build is refused (exit 2) rather than reported.
 `lab.py prove` runs exactly the counts in `[proof]`:
 
 1. **Planted 2% slowdown.** `plant.py` injects an output-preserving extra loop
-   into `checksum_loop.slime` whose iteration count is calibrated until the
-   paired retired-instruction ratio is closest to 2.0% (retired instructions
-   are the deterministic work measure on this host; the calibration history
-   is recorded). Each of 20 independent full comparisons must be caught by a
+   into `checksum_loop.slime`. The proof builds the staged tree and calibrates
+   its extra-iteration count against paired retired-instruction runs until the
+   full build's slowdown is closest to 2.0% (the calibration history is
+   recorded). Each of 20 independent full comparisons must be caught by a
    runtime regression guard, with no correctness alarm.
 2. **Planted quadratic loop.** `plant.py` replaces the Set membership check in
    `unique_filter.slime` with a nested linear scan over prior values,

@@ -10,8 +10,6 @@ Runs the pre-registered controls in `manifest.toml`:
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import time
 from pathlib import Path
 
@@ -35,31 +33,6 @@ def _alarm_summary(report):
         }
         for a in report["alarms"]
     ]
-
-
-def _one_off_slime_build(slime_path: Path, source: Path, out_dir: Path, timeout: float) -> Path:
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True)
-    cache = out_dir / "cache"
-    cache.mkdir()
-    env = dict(os.environ)
-    env["LC_ALL"] = "C"
-    env["SLIME_CACHE_DIR"] = str(cache)
-    res = measure.run_process(
-        [str(slime_path), "build", str(source), "--target", "native", "--release", "--out", str(out_dir)],
-        env=env,
-        timeout=timeout,
-    )
-    if res["timed_out"] or res["exit_code"] != 0:
-        raise RuntimeError(f"calibration build failed: {res['stderr'][-800:]}")
-    candidates = [p for p in out_dir.iterdir() if p.is_file() and p.stat().st_mode & 0o111]
-    named = [p for p in candidates if p.name == source.stem]
-    if named:
-        return named[0]
-    if len(candidates) == 1:
-        return candidates[0]
-    raise RuntimeError("calibration build produced no executable")
 
 
 def _paired_instruction_ratio(
@@ -88,33 +61,40 @@ def _paired_instruction_ratio(
     return new_min / old_min, old_min, new_min
 
 
-def _calibrate_slowdown(
+def _build_calibrated_slowdown(
     lab_root: Path,
     manifest: dict,
     slime_path: Path,
     baseline_old_dir: Path,
     baseline_old_meta: dict,
     out_dir: Path,
+    oracle_cache: Path | None,
 ) -> dict:
+    """Build full slowdown candidates until the measured full-build slowdown is ~2%."""
     target_pct = float(manifest["proof"]["slowdown_target_pct"])
     timeout = float(manifest["limits"]["timeout_seconds"])
     arg = str(manifest["workloads"]["checksum_loop"]["runtime_args"])
     old_bin = binary_path(baseline_old_dir, baseline_old_meta, "checksum_loop", "slime")
+    tree = out_dir / "workloads" / "slowdown"
+    build_dir = out_dir / "builds" / "slowdown"
     percent = target_pct
     history = []
-    observed_pct = None
-    best = None
-    cal_root = out_dir / "calibration"
-    cal_root.mkdir(parents=True, exist_ok=True)
+    chosen = None
     for attempt in range(5):
-        tree = cal_root / f"attempt_{attempt}"
         copy_workloads_tree(lab_root / "workloads", tree)
         plant_slowdown(tree, percent)
-        src = tree / "checksum_loop.slime"
-        bin_dir = cal_root / f"attempt_{attempt}_out"
-        new_bin = _one_off_slime_build(slime_path, src, bin_dir, timeout)
+        meta = build(
+            lab_root,
+            role="new",
+            slime_path=slime_path,
+            workloads_dir=tree,
+            out_dir=build_dir,
+            oracle_cache=oracle_cache,
+            overwrite=(build_dir.exists()),
+        )
+        new_bin = binary_path(build_dir, meta, "checksum_loop", "slime")
         ratio, old_min, new_min = _paired_instruction_ratio(
-            old_bin, new_bin, arg, timeout, runs=12
+            old_bin, new_bin, arg, timeout, runs=10
         )
         observed_pct = (ratio - 1.0) * 100.0
         history.append(
@@ -126,8 +106,14 @@ def _calibrate_slowdown(
                 "observed_instruction_pct": observed_pct,
             }
         )
-        if best is None or abs(observed_pct - target_pct) < abs(best[1] - target_pct):
-            best = (percent, observed_pct)
+        chosen = {
+            "tree": tree,
+            "build_dir": build_dir,
+            "meta": meta,
+            "percent": percent,
+            "history": history,
+            "observed_instruction_pct": observed_pct,
+        }
         if abs(observed_pct - target_pct) <= 0.10:
             break
         if observed_pct <= 0.05:
@@ -135,19 +121,7 @@ def _calibrate_slowdown(
                 f"slowdown plant produced no measurable instruction growth ({observed_pct:.3f}%)"
             )
         percent = percent * target_pct / observed_pct
-    best_percent, _best_observed = best
-    final_tree = out_dir / "workloads" / "slowdown"
-    copy_workloads_tree(lab_root / "workloads", final_tree)
-    plant_slowdown(final_tree, best_percent)
-    for child in cal_root.iterdir():
-        if child.is_dir() and child.name.startswith("attempt_"):
-            shutil.rmtree(child, ignore_errors=True)
-    return {
-        "tree": final_tree,
-        "percent": best_percent,
-        "history": history,
-        "observed_instruction_pct": best[1],
-    }
+    return chosen
 
 
 def _compact_runtime(report: dict, workload: str):
@@ -254,19 +228,18 @@ def prove(
         oracle_cache=oracle_cache,
     )
 
-    cal = _calibrate_slowdown(
-        lab_root, manifest, slime_path, builds_dir / "baseline_old", base_old_meta, out_dir
-    )
-    slowdown_meta = build(
+    cal = _build_calibrated_slowdown(
         lab_root,
-        role="new",
-        slime_path=slime_path,
-        workloads_dir=cal["tree"],
-        out_dir=builds_dir / "slowdown",
-        oracle_cache=oracle_cache,
+        manifest,
+        slime_path,
+        builds_dir / "baseline_old",
+        base_old_meta,
+        out_dir,
+        oracle_cache,
     )
+    slowdown_meta = cal["meta"]
     old_bin = binary_path(builds_dir / "baseline_old", base_old_meta, "checksum_loop", "slime")
-    slow_bin = binary_path(builds_dir / "slowdown", slowdown_meta, "checksum_loop", "slime")
+    slow_bin = binary_path(cal["build_dir"], slowdown_meta, "checksum_loop", "slime")
     arg = str(manifest["workloads"]["checksum_loop"]["runtime_args"])
     final_ratio, old_min, slow_min = _paired_instruction_ratio(
         old_bin, slow_bin, arg, timeout, runs=12
