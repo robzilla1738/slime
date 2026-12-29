@@ -863,6 +863,10 @@ name = "slime-diagnostics"
 version = "0.0.10"
 
 [[package]]
+name = "slime-fuzz"
+version = "0.0.10"
+
+[[package]]
 name = "slime-gpu"
 version = "0.0.10"
 dependencies = [
