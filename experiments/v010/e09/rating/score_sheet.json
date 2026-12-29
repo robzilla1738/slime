@@ -1,0 +1,30 @@
+{
+  "reader": null,
+  "date": null,
+  "sample_source": "rating/packet.md",
+  "rows": [
+    {"n": 1, "file": "ast.rs", "name": "as_ident", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 2, "file": "ast.rs", "name": "as_str", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 3, "file": "ast.rs", "name": "as_str", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 4, "file": "ast.rs", "name": "as_str", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 5, "file": "ast.rs", "name": "binding_power", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 6, "file": "fmt_spec.rs", "name": "parse", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 7, "file": "fmt_spec.rs", "name": "parse_align", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 8, "file": "lexer.rs", "name": "eat", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 9, "file": "lexer.rs", "name": "is_ident_start", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 10, "file": "lexer.rs", "name": "peek_second", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 11, "file": "lexer.rs", "name": "rest", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 12, "file": "lexer.rs", "name": "scan_block_comment", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 13, "file": "lexer.rs", "name": "scan_char", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 14, "file": "lexer.rs", "name": "scan_numeric_suffix", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 15, "file": "lexer.rs", "name": "scan_radix_int", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 16, "file": "lexer.rs", "name": "scan_trivia", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 17, "file": "lexer.rs", "name": "try_scan_raw_string", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 18, "file": "token.rs", "name": "ends_stmt", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 19, "file": "token.rs", "name": "is_comment", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null},
+    {"n": 20, "file": "token.rs", "name": "prefix", "names": null, "clarity": null, "idiomatic": null, "artifacts": null, "worth_keeping": null}
+  ],
+  "overall": null,
+  "reason": null,
+  "open": "Builder sessions may not spawn independent subagents; an independent reviewer/reader must fill this sheet."
+}
