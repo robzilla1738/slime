@@ -277,58 +277,17 @@
    "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
    "open": "a Mac with a keyboard and a second input language for the last paste and typing check",
    "reviewer": "thyme"
+  },
+  "R18": {
+   "at": "2026-12-29T17:01:05Z",
+   "author": "cypress",
+   "commit": "12132d7a1b1a55da2cf303fe7ca25978e54cc4a9",
+   "evidence": "docs/v0.1.0/evidence/orders/R18/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
+   "reviewer": "r19_prep",
+   "second": "r18_second_review"
   }
  },
- "review": {
-  "R18": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
-   "commit": "6d7ec5ed5e675ecbdbf389950191c236c77a178f",
-   "evidence": "docs/v0.1.0/evidence/orders/R18/README.md",
-   "since": "2026-12-29T14:08:33Z",
-   "submitted": "2026-12-29T16:59:16Z",
-   "writes": [
-    ".github/workflows/r18-performance.yml",
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-app/src/shell.rs",
-    "crates/slime-check/Cargo.toml",
-    "crates/slime-check/src/builtin_table.rs",
-    "crates/slime-check/src/ty.rs",
-    "crates/slime-check/tests/r18_input_context.rs",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/commands.rs",
-    "crates/slime-cli/src/native_reuse/units.rs",
-    "crates/slime-cli/tests/fix_http_run_and_empty_replies.rs",
-    "crates/slime-cli/tests/t26_compiler_ergonomics.rs",
-    "crates/slime-cli/tests/ticket18_language_gaps.rs",
-    "crates/slime-cli/tests/ticket19_diagnostics_and_fuzz.rs",
-    "crates/slime-cli/tests/ticket20_net_security.rs",
-    "crates/slime-cli/tests/ticket21_http.rs",
-    "crates/slime-cli/tests/ticket27_net_wait.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/tests/r18_highlight.rs",
-    "crates/slime-io/tests/ticket20_net_security.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-llvm/src/driver/runtime_objects.rs",
-    "crates/slime-lower/src/collections.rs",
-    "crates/slime-lower/src/iter.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/src/patterns.rs",
-    "crates/slime-lower/tests/r18_short_circuit.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/tests/passes.rs",
-    "crates/slime-syntax/src/fmt_spec.rs",
-    "crates/slime-wasm/Cargo.lock",
-    "docs/v0.1.0/evidence/orders/R18",
-    "tools/ci.sh",
-    "tools/ci_everyday.py",
-    "tools/ci_perf_guard.py",
-    "tools/measure_native_ladder.sh",
-    "tools/native_ladder/slime_window_x11.c",
-    "tools/native_ladder/slime_window_x11.h",
-    "tools/tests/test_r18.py"
-   ]
-  }
- }
+ "review": {}
 }
