@@ -67,6 +67,17 @@
    "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
    "since": "2026-12-29T04:41:56Z",
    "until": "2026-12-29T16:41:56Z"
+  },
+  "R17": {
+   "agent": "jade",
+   "branch": "v0.1.0/work/R17-eliminate-silent-language-errors",
+   "since": "2026-12-29T04:44:49Z",
+   "until": "2026-12-29T16:44:49Z",
+   "writes": [
+    "crates/slime-cli/tests/ticket03_no_silent_programs.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-syntax/src"
+   ]
   }
  },
  "held": {},
