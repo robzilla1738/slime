@@ -180,24 +180,29 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict], source_root=No
     mapped_library = 0
     seen_ids = set()
     checked_features = []
+    checked_library = []
     if source_root is not None:
         from h04_features import check_row
+        from h04_library import check_library
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             continue
         rid = row["id"]
         seen_ids.add(rid)
         covered = bool(mapping.get(rid))
-        if source_root is not None and row.get("kind") == "feature":
+        if source_root is not None:
             covered = False
             if rid not in info["malformed_rows"]:
                 try:
-                    check_row(row, source_root)
-                except (ValueError, OSError) as exc:
+                    if row.get("kind") == "feature":
+                        check_row(row, source_root)
+                        checked_features.append(rid)
+                        covered = True
+                    elif check_library(row, source_root):
+                        checked_library.append(rid)
+                        covered = True
+                except (ValueError, OSError, SyntaxError) as exc:
                     map_errors.append(f"{rid}: {exc}")
-                else:
-                    checked_features.append(rid)
-                    covered = True
         if covered:
             mapped += 1
             if row.get("kind") == "feature":
@@ -234,6 +239,7 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict], source_root=No
         "unmapped_library_rows": len(unmapped_library),
         "mapped_feature_rows": mapped_feature,
         "checked_feature_sources": checked_features,
+        "checked_library_sources": checked_library,
         "mapped_library_rows": mapped_library,
         "unmapped_feature_sample": unmapped_feature[:12],
         "unmapped_library_sample": unmapped_library[:6],
