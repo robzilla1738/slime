@@ -243,7 +243,14 @@
    "returned": "Author must fetch and merge newest next into H03 before submission under updated handoff rule",
    "since": "2026-12-29T12:33:28Z",
    "submitted": "2026-12-29T15:07:42Z",
-   "until": "2026-12-30T03:10:18Z"
+   "until": "2026-12-30T04:40:29Z",
+   "writes": [
+    "crates/slime-check/src/views.rs",
+    "crates/slime-check/tests/call_scalar_last_use.rs",
+    "crates/slime-check/tests/call_scalar_place.rs",
+    "docs/v0.1.0/evidence/orders/H03",
+    "formal/semantics"
+   ]
   },
   "R18": {
    "agent": "cypress",
