@@ -400,3 +400,54 @@ fn one_running_permit_is_released_by_parked_children() {
         }
     }
 }
+
+#[test]
+fn both_task_bounds_are_checked_even_when_the_other_one_is_valid() {
+    for limits in [
+        "running: 0u32",
+        "max: 2u32, running: -1",
+        "running: 1u32, max: 0u64",
+        "max: 3u32, running: false",
+        "running: 1u32, max: true",
+    ] {
+        let source = format!("pub fn main() {{ tasks({limits}) {{ spawn {{ println(42) }} }} }}");
+        let path = temp_case("bounds", &source);
+        let check = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .arg("check")
+            .arg(path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        let stdout = String::from_utf8_lossy(&check.stdout);
+        assert!(!check.status.success(), "accepted {limits}");
+        assert!(stderr.contains("E0424") || stdout.contains("E0424"), "{limits}: {stderr} {stdout}");
+        let bad = if limits.starts_with("running: 1u32,") { "max:" } else { "running:" };
+        assert!(stderr.contains(&format!("tasks({bad}")) || stdout.contains(&format!("tasks({bad}")),
+            "{limits}: {stderr} {stdout}");
+    }
+}
+
+#[test]
+fn running_does_not_override_live_bound_or_consume_its_high_bit() {
+    for limits in [
+        "max: 1u32, running: 4u32",
+        "running: 4u32, max: 1u32",
+        "max: 1u32, running: 9223372036854775808u64",
+    ] {
+        let source = refill_source(2, None).replace("max: 2u32", limits);
+        let path = temp_case("bounded-deadlock", &source);
+        for backend in ["jit", "native"] {
+            let result = run_case(&path, backend, Duration::from_secs(8));
+            assert!(!result.timed_out, "{limits} {backend}");
+            assert_ne!(result.code, Some(0));
+            assert!(result.stderr.contains("recv_wait"), "{limits} {backend}: {}", result.stderr);
+        }
+    }
+    let source = refill_source(2, None).replace("max: 2u32", "max: 9223372036854775808u64");
+    let path = temp_case("high-bit", &source);
+    for backend in ["jit", "native"] {
+        let result = run_case(&path, backend, Duration::from_secs(8));
+        assert_eq!(result.code, Some(0), "{backend}: {}", result.stderr);
+        assert_eq!(result.stdout.trim(), "42");
+    }
+}
