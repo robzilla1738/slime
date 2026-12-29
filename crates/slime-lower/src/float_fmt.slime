@@ -1,0 +1,704 @@
+//! Shared shortest-round-trip and fixed-precision float formatting.
+//!
+//! Written once in Slime and lowered to MIR, so VM, Cranelift JIT, LLVM native
+//! and freestanding wasm all execute the same integer arithmetic.  The public
+//! entry points write ASCII bytes into `out` and return the byte length:
+//!
+//!   __slime_float_fmt_f64(out, value)      shortest round-trip
+//!   __slime_float_fmt_f32(out, value)      shortest round-trip
+//!   __slime_float_fmt_f64_fixed(out, v, n) fixed `n` digits after the point
+//!   __slime_float_fmt_f32_fixed(out, v, n)
+//!
+//! Policy: any NaN is `NaN`; infinities are `Inf`/`-Inf`; signed zero keeps its
+//! sign (`0`/`-0`, or `-0.00...` with precision).  Shortest digits use decimal
+//! notation for decimal exponents -6..=20 and `e` notation outside, with a
+//! lowercase `e`, a `-` only for negative exponents, no `+`, no trailing zeros.
+//! Fixed precision rounds the exact binary value to nearest, ties to even.
+
+const LIMBS: usize = 48
+const BASE_U64: u64 = 1000000000u64
+const OUT_BYTES: usize = 336
+
+fn __slime_float_fmt_from_u64(mut a: [u32; LIMBS], value: u64) -> u32 {
+    let mut v = value
+    let mut n = 0u32
+    while v > 0u64 {
+        a[n.to_usize()] = (v % BASE_U64).to_u32()
+        v = v / BASE_U64
+        n += 1u32
+    }
+    n
+}
+
+fn __slime_float_fmt_copy(mut dst: [u32; LIMBS], mut src: [u32; LIMBS], n: u32) {
+    let mut i = 0u32
+    while i < n {
+        dst[i.to_usize()] = src[i.to_usize()]
+        i += 1u32
+    }
+}
+
+fn __slime_float_fmt_mul_small(mut a: [u32; LIMBS], n: u32, factor: u64) -> u32 {
+    if n == 0u32 || factor == 1u64 {
+        return n
+    }
+    let mut carry = 0u64
+    let mut i = 0u32
+    while i < n {
+        let v = a[i.to_usize()].to_u64() * factor + carry
+        a[i.to_usize()] = (v % BASE_U64).to_u32()
+        carry = v / BASE_U64
+        i += 1u32
+    }
+    let mut out_n = n
+    while carry > 0u64 {
+        a[out_n.to_usize()] = (carry % BASE_U64).to_u32()
+        out_n += 1u32
+        carry = carry / BASE_U64
+    }
+    out_n
+}
+
+fn __slime_float_fmt_mul_pow2(mut a: [u32; LIMBS], n: u32, exponent: u32) -> u32 {
+    let mut out_n = n
+    let mut e = exponent
+    while e >= 29u32 {
+        out_n = __slime_float_fmt_mul_small(mut a, out_n, 536870912u64)
+        e -= 29u32
+    }
+    if e > 0u32 {
+        let factor = 1u64 << e
+        out_n = __slime_float_fmt_mul_small(mut a, out_n, factor)
+    }
+    out_n
+}
+
+fn __slime_float_fmt_mul_pow10(mut a: [u32; LIMBS], n: u32, exponent: u32) -> u32 {
+    let mut out_n = n
+    let mut e = exponent
+    while e >= 9u32 {
+        out_n = __slime_float_fmt_mul_small(mut a, out_n, BASE_U64)
+        e -= 9u32
+    }
+    let mut factor = 1u64
+    while e > 0u32 {
+        factor = factor * 10u64
+        e -= 1u32
+    }
+    if factor > 1u64 {
+        out_n = __slime_float_fmt_mul_small(mut a, out_n, factor)
+    }
+    out_n
+}
+
+fn __slime_float_fmt_cmp(mut a: [u32; LIMBS], na: u32, mut b: [u32; LIMBS], nb: u32) -> i32 {
+    if na != nb {
+        if na < nb {
+            return -1i32
+        }
+        return 1i32
+    }
+    let mut i = na
+    while i > 0u32 {
+        i -= 1u32
+        let x = a[i.to_usize()]
+        let y = b[i.to_usize()]
+        if x != y {
+            if x < y {
+                return -1i32
+            }
+            return 1i32
+        }
+    }
+    0i32
+}
+
+fn __slime_float_fmt_add(mut out: [u32; LIMBS], mut a: [u32; LIMBS], na: u32, mut b: [u32; LIMBS], nb: u32) -> u32 {
+    let n = if na >= nb { na } else { nb }
+    let mut carry = 0u64
+    let mut i = 0u32
+    while i < n {
+        let mut x = 0u64
+        if i < na {
+            x = a[i.to_usize()].to_u64()
+        }
+        let mut y = 0u64
+        if i < nb {
+            y = b[i.to_usize()].to_u64()
+        }
+        let v = x + y + carry
+        out[i.to_usize()] = (v % BASE_U64).to_u32()
+        carry = v / BASE_U64
+        i += 1u32
+    }
+    if carry > 0u64 {
+        out[n.to_usize()] = carry.to_u32()
+        return n + 1u32
+    }
+    n
+}
+
+fn __slime_float_fmt_sub_assign(mut a: [u32; LIMBS], na: u32, mut b: [u32; LIMBS], nb: u32) -> u32 {
+    let mut borrow = 0i64
+    let mut i = 0u32
+    while i < na {
+        let mut y = 0i64
+        if i < nb {
+            y = b[i.to_usize()].to_i64()
+        }
+        let mut v = a[i.to_usize()].to_i64() - y - borrow
+        if v < 0i64 {
+            v += 1000000000i64
+            borrow = 1i64
+        } else {
+            borrow = 0i64
+        }
+        a[i.to_usize()] = v.to_u32()
+        i += 1u32
+    }
+    let mut n = na
+    while n > 0u32 && a[(n - 1u32).to_usize()] == 0u32 {
+        n -= 1u32
+    }
+    n
+}
+
+fn __slime_float_fmt_add_one(mut a: [u32; LIMBS], n: u32) -> u32 {
+    if n == 0u32 {
+        a[0usize] = 1u32
+        return 1u32
+    }
+    let mut i = 0u32
+    let mut carry = 1u64
+    while i < n && carry > 0u64 {
+        let v = a[i.to_usize()].to_u64() + carry
+        if v >= BASE_U64 {
+            a[i.to_usize()] = (v - BASE_U64).to_u32()
+            carry = 1u64
+        } else {
+            a[i.to_usize()] = v.to_u32()
+            carry = 0u64
+        }
+        i += 1u32
+    }
+    if carry > 0u64 {
+        a[n.to_usize()] = 1u32
+        return n + 1u32
+    }
+    n
+}
+
+// Returns (new_n << 32) | remainder.
+fn __slime_float_fmt_div_small(mut a: [u32; LIMBS], n: u32, divisor: u64) -> u64 {
+    let mut rem = 0u64
+    let mut i = n
+    while i > 0u32 {
+        i -= 1u32
+        let v = rem * BASE_U64 + a[i.to_usize()].to_u64()
+        a[i.to_usize()] = (v / divisor).to_u32()
+        rem = v % divisor
+    }
+    let mut nn = n
+    while nn > 0u32 && a[(nn - 1u32).to_usize()] == 0u32 {
+        nn -= 1u32
+    }
+    (nn.to_u64() << 32u32) | rem
+}
+
+// Returns (new_n << 32) | remainder_bit.
+fn __slime_float_fmt_div2(mut a: [u32; LIMBS], n: u32) -> u64 {
+    let mut rem = 0u64
+    let mut i = n
+    while i > 0u32 {
+        i -= 1u32
+        let v = rem * BASE_U64 + a[i.to_usize()].to_u64()
+        a[i.to_usize()] = (v / 2u64).to_u32()
+        rem = v % 2u64
+    }
+    let mut nn = n
+    while nn > 0u32 && a[(nn - 1u32).to_usize()] == 0u32 {
+        nn -= 1u32
+    }
+    (nn.to_u64() << 32u32) | rem
+}
+
+fn __slime_float_fmt_masked_bits(bits: u64, is_f64: bool) -> u64 {
+    if is_f64 {
+        return bits
+    }
+    bits & 4294967295u64
+}
+
+fn __slime_float_fmt_sign(bits: u64, is_f64: bool) -> bool {
+    let b = __slime_float_fmt_masked_bits(bits, is_f64)
+    if is_f64 {
+        return (b >> 63u32) != 0u64
+    }
+    (b >> 31u32) != 0u64
+}
+
+fn __slime_float_fmt_ebits(bits: u64, is_f64: bool) -> u32 {
+    let b = __slime_float_fmt_masked_bits(bits, is_f64)
+    if is_f64 {
+        return ((b >> 52u32) & 2047u64).to_u32()
+    }
+    ((b >> 23u32) & 255u64).to_u32()
+}
+
+fn __slime_float_fmt_frac(bits: u64, is_f64: bool) -> u64 {
+    let b = __slime_float_fmt_masked_bits(bits, is_f64)
+    if is_f64 {
+        return b & 4503599627370495u64
+    }
+    b & 8388607u64
+}
+
+fn __slime_float_fmt_mantissa(frac: u64, ebits: u32, is_f64: bool) -> u64 {
+    if ebits == 0u32 {
+        return frac
+    }
+    if is_f64 {
+        return (1u64 << 52u32) | frac
+    }
+    (1u64 << 23u32) | frac
+}
+
+fn __slime_float_fmt_exponent(ebits: u32, is_f64: bool) -> i32 {
+    if is_f64 {
+        if ebits == 0u32 {
+            return -1074i32
+        }
+        return ebits.to_i32() - 1075i32
+    }
+    if ebits == 0u32 {
+        return -149i32
+    }
+    ebits.to_i32() - 150i32
+}
+
+fn __slime_float_fmt_write_u32_dec(mut out: [u32; OUT_BYTES], pos: u32, value: u32) -> u32 {
+    let mut p = pos
+    if value == 0u32 {
+        out[p.to_usize()] = 48u32
+        return p + 1u32
+    }
+    let mut scale = 1u32
+    while value / scale >= 10u32 {
+        scale = scale * 10u32
+    }
+    let mut v = value
+    while scale > 0u32 {
+        let digit = (v / scale) % 10u32
+        out[p.to_usize()] = digit + 48u32
+        p += 1u32
+        v = v % scale
+        scale = scale / 10u32
+    }
+    p
+}
+
+fn __slime_float_fmt_short(mut out: [u32; OUT_BYTES], bits_in: u64, is_f64: bool) -> u32 {
+    let bits = __slime_float_fmt_masked_bits(bits_in, is_f64)
+    let neg = __slime_float_fmt_sign(bits, is_f64)
+    let ebits = __slime_float_fmt_ebits(bits, is_f64)
+    let frac = __slime_float_fmt_frac(bits, is_f64)
+    let ebits_max = if is_f64 { 2047u32 } else { 255u32 }
+    if ebits == ebits_max {
+        if frac != 0u64 {
+            out[0usize] = 78u32
+            out[1usize] = 97u32
+            out[2usize] = 78u32
+            return 3u32
+        }
+        let mut pos = 0u32
+        if neg {
+            out[0usize] = 45u32
+            pos = 1u32
+        }
+        out[pos.to_usize()] = 73u32
+        out[(pos + 1u32).to_usize()] = 110u32
+        out[(pos + 2u32).to_usize()] = 102u32
+        return pos + 3u32
+    }
+    if ebits == 0u32 && frac == 0u64 {
+        if neg {
+            out[0usize] = 45u32
+            out[1usize] = 48u32
+            return 2u32
+        }
+        out[0usize] = 48u32
+        return 1u32
+    }
+
+    let m = __slime_float_fmt_mantissa(frac, ebits, is_f64)
+    let e = __slime_float_fmt_exponent(ebits, is_f64)
+    let is_pow2 = frac == 0u64 && ebits > 1u32
+
+    let mut r = [0u32; LIMBS]
+    let mut s = [0u32; LIMBS]
+    let mut mp = [0u32; LIMBS]
+    let mut mm = [0u32; LIMBS]
+    let mut sum = [0u32; LIMBS]
+    let mut s10 = [0u32; LIMBS]
+    let mut n_r = 0u32
+    let mut n_s = 0u32
+    let mut n_mp = 0u32
+    let mut n_mm = 0u32
+
+    if e >= 0i32 {
+        n_r = __slime_float_fmt_from_u64(mut r, m)
+        if is_pow2 {
+            n_r = __slime_float_fmt_mul_pow2(mut r, n_r, (e + 2i32).to_u32())
+            s[0usize] = 4u32
+            n_s = 1u32
+            n_mp = __slime_float_fmt_from_u64(mut mp, 1u64)
+            n_mp = __slime_float_fmt_mul_pow2(mut mp, n_mp, (e + 1i32).to_u32())
+            n_mm = __slime_float_fmt_from_u64(mut mm, 1u64)
+            n_mm = __slime_float_fmt_mul_pow2(mut mm, n_mm, e.to_u32())
+        } else {
+            n_r = __slime_float_fmt_mul_pow2(mut r, n_r, (e + 1i32).to_u32())
+            s[0usize] = 2u32
+            n_s = 1u32
+            n_mp = __slime_float_fmt_from_u64(mut mp, 1u64)
+            n_mp = __slime_float_fmt_mul_pow2(mut mp, n_mp, e.to_u32())
+            __slime_float_fmt_copy(mut mm, mut mp, n_mp)
+            n_mm = n_mp
+        }
+    } else {
+        let e2 = (-e).to_u32()
+        if is_pow2 {
+            n_r = __slime_float_fmt_from_u64(mut r, m)
+            n_r = __slime_float_fmt_mul_pow2(mut r, n_r, 2u32)
+            s[0usize] = 1u32
+            n_s = 1u32
+            n_s = __slime_float_fmt_mul_pow2(mut s, n_s, e2 + 2u32)
+            n_mp = __slime_float_fmt_from_u64(mut mp, 2u64)
+            n_mm = __slime_float_fmt_from_u64(mut mm, 1u64)
+        } else {
+            n_r = __slime_float_fmt_from_u64(mut r, m)
+            n_r = __slime_float_fmt_mul_pow2(mut r, n_r, 1u32)
+            s[0usize] = 1u32
+            n_s = 1u32
+            n_s = __slime_float_fmt_mul_pow2(mut s, n_s, e2 + 1u32)
+            n_mp = __slime_float_fmt_from_u64(mut mp, 1u64)
+            n_mm = __slime_float_fmt_from_u64(mut mm, 1u64)
+        }
+    }
+
+    let mut msb = 0i32
+    let mut tmp = m
+    while tmp > 1u64 {
+        tmp = tmp >> 1u32
+        msb += 1i32
+    }
+    let b = msb + e
+    let prod = b.to_i64() * 30103i64
+    let mut p64 = prod / 100000i64
+    if prod % 100000i64 != 0i64 && b < 0i32 {
+        p64 -= 1i64
+    }
+    let mut p = p64.to_i32()
+    if p >= 0i32 {
+        n_s = __slime_float_fmt_mul_pow10(mut s, n_s, p.to_u32())
+    } else {
+        let pe = (-p).to_u32()
+        n_r = __slime_float_fmt_mul_pow10(mut r, n_r, pe)
+        n_mp = __slime_float_fmt_mul_pow10(mut mp, n_mp, pe)
+        n_mm = __slime_float_fmt_mul_pow10(mut mm, n_mm, pe)
+    }
+
+    let mut adjusted = false
+    while !adjusted {
+        __slime_float_fmt_copy(mut s10, mut s, n_s)
+        let n_s10 = __slime_float_fmt_mul_small(mut s10, n_s, 10u64)
+        if __slime_float_fmt_cmp(mut r, n_r, mut s10, n_s10) >= 0i32 {
+            __slime_float_fmt_copy(mut s, mut s10, n_s10)
+            n_s = n_s10
+            p += 1i32
+        } else if __slime_float_fmt_cmp(mut r, n_r, mut s, n_s) < 0i32 {
+            n_r = __slime_float_fmt_mul_small(mut r, n_r, 10u64)
+            n_mp = __slime_float_fmt_mul_small(mut mp, n_mp, 10u64)
+            n_mm = __slime_float_fmt_mul_small(mut mm, n_mm, 10u64)
+            p -= 1i32
+        } else {
+            adjusted = true
+        }
+    }
+
+    let even_m = (m % 2u64) == 0u64
+    let mut digs = [0u32; 32]
+    let mut count = 0u32
+    let mut finished = false
+    while !finished && count < 32u32 {
+        let mut q = 0u32
+        while __slime_float_fmt_cmp(mut r, n_r, mut s, n_s) >= 0i32 {
+            n_r = __slime_float_fmt_sub_assign(mut r, n_r, mut s, n_s)
+            q += 1u32
+        }
+        let cmp_mm = __slime_float_fmt_cmp(mut r, n_r, mut mm, n_mm)
+        let mut low = false
+        if even_m {
+            low = cmp_mm <= 0i32
+        } else {
+            low = cmp_mm < 0i32
+        }
+        let n_sum = __slime_float_fmt_add(mut sum, mut r, n_r, mut mp, n_mp)
+        let cmp_hi = __slime_float_fmt_cmp(mut sum, n_sum, mut s, n_s)
+        let mut high = false
+        if even_m {
+            high = cmp_hi >= 0i32
+        } else {
+            high = cmp_hi > 0i32
+        }
+        if !low && !high {
+            digs[count.to_usize()] = q
+            count += 1u32
+            n_r = __slime_float_fmt_mul_small(mut r, n_r, 10u64)
+            n_mp = __slime_float_fmt_mul_small(mut mp, n_mp, 10u64)
+            n_mm = __slime_float_fmt_mul_small(mut mm, n_mm, 10u64)
+            continue
+        }
+        let mut up = false
+        if high && !low {
+            up = true
+        } else if high && low {
+            __slime_float_fmt_copy(mut s10, mut r, n_r)
+            let n_2r = __slime_float_fmt_mul_small(mut s10, n_r, 2u64)
+            let c2 = __slime_float_fmt_cmp(mut s10, n_2r, mut s, n_s)
+            if c2 > 0i32 {
+                up = true
+            } else if c2 == 0i32 && (q % 2u32) == 1u32 {
+                up = true
+            }
+        }
+        digs[count.to_usize()] = q
+        count += 1u32
+        if up {
+            let mut i = count
+            let mut carrying = true
+            while carrying {
+                if i == 0u32 {
+                    let mut j = count
+                    while j > 0u32 {
+                        digs[j.to_usize()] = digs[(j - 1u32).to_usize()]
+                        j -= 1u32
+                    }
+                    digs[0usize] = 1u32
+                    count += 1u32
+                    p += 1i32
+                    carrying = false
+                } else {
+                    i -= 1u32
+                    let nv = digs[i.to_usize()] + 1u32
+                    if nv < 10u32 {
+                        digs[i.to_usize()] = nv
+                        carrying = false
+                    } else {
+                        digs[i.to_usize()] = 0u32
+                    }
+                }
+            }
+        }
+        while count > 1u32 && digs[(count - 1u32).to_usize()] == 0u32 {
+            count -= 1u32
+        }
+        finished = true
+    }
+
+    let mut pos = 0u32
+    if neg {
+        out[0usize] = 45u32
+        pos = 1u32
+    }
+    if p >= -6i32 && p <= 20i32 {
+        if p >= 0i32 {
+            let point = (p + 1i32).to_u32()
+            if count <= point {
+                let mut i = 0u32
+                while i < count {
+                    out[pos.to_usize()] = digs[i.to_usize()] + 48u32
+                    pos += 1u32
+                    i += 1u32
+                }
+                let mut z = count
+                while z < point {
+                    out[pos.to_usize()] = 48u32
+                    pos += 1u32
+                    z += 1u32
+                }
+            } else {
+                let mut i = 0u32
+                while i < count {
+                    if i == point {
+                        out[pos.to_usize()] = 46u32
+                        pos += 1u32
+                    }
+                    out[pos.to_usize()] = digs[i.to_usize()] + 48u32
+                    pos += 1u32
+                    i += 1u32
+                }
+            }
+        } else {
+            out[pos.to_usize()] = 48u32
+            out[(pos + 1u32).to_usize()] = 46u32
+            pos += 2u32
+            let mut z = 0u32
+            while z < (-p - 1i32).to_u32() {
+                out[pos.to_usize()] = 48u32
+                pos += 1u32
+                z += 1u32
+            }
+            let mut i = 0u32
+            while i < count {
+                out[pos.to_usize()] = digs[i.to_usize()] + 48u32
+                pos += 1u32
+                i += 1u32
+            }
+        }
+    } else {
+        out[pos.to_usize()] = digs[0usize] + 48u32
+        pos += 1u32
+        if count > 1u32 {
+            out[pos.to_usize()] = 46u32
+            pos += 1u32
+            let mut i = 1u32
+            while i < count {
+                out[pos.to_usize()] = digs[i.to_usize()] + 48u32
+                pos += 1u32
+                i += 1u32
+            }
+        }
+        out[pos.to_usize()] = 101u32
+        pos += 1u32
+        let mut mag = p
+        if p < 0i32 {
+            out[pos.to_usize()] = 45u32
+            pos += 1u32
+            mag = -p
+        }
+        pos = __slime_float_fmt_write_u32_dec(mut out, pos, mag.to_u32())
+    }
+    pos
+}
+
+fn __slime_float_fmt_fixed(mut out: [u32; OUT_BYTES], bits_in: u64, is_f64: bool, prec: u32) -> u32 {
+    let bits = __slime_float_fmt_masked_bits(bits_in, is_f64)
+    let neg = __slime_float_fmt_sign(bits, is_f64)
+    let ebits = __slime_float_fmt_ebits(bits, is_f64)
+    let frac = __slime_float_fmt_frac(bits, is_f64)
+    let ebits_max = if is_f64 { 2047u32 } else { 255u32 }
+    if ebits == ebits_max {
+        if frac != 0u64 {
+            out[0usize] = 78u32
+            out[1usize] = 97u32
+            out[2usize] = 78u32
+            return 3u32
+        }
+        let mut pos = 0u32
+        if neg {
+            out[0usize] = 45u32
+            pos = 1u32
+        }
+        out[pos.to_usize()] = 73u32
+        out[(pos + 1u32).to_usize()] = 110u32
+        out[(pos + 2u32).to_usize()] = 102u32
+        return pos + 3u32
+    }
+
+    let m = __slime_float_fmt_mantissa(frac, ebits, is_f64)
+    let e = __slime_float_fmt_exponent(ebits, is_f64)
+    let mut a = [0u32; LIMBS]
+    let mut n_a = __slime_float_fmt_from_u64(mut a, m)
+    let mut pow5 = 1u64
+    let mut pi = 0u32
+    while pi < prec {
+        pow5 = pow5 * 5u64
+        pi += 1u32
+    }
+    n_a = __slime_float_fmt_mul_small(mut a, n_a, pow5)
+    let e2 = e + prec.to_i32()
+    if e2 >= 0i32 {
+        n_a = __slime_float_fmt_mul_pow2(mut a, n_a, e2.to_u32())
+    } else {
+        let k = (-e2).to_u32()
+        let mut half = 0u32
+        let mut sticky = false
+        let mut i = 0u32
+        while i < k && n_a != 0u32 {
+            let packed = __slime_float_fmt_div2(mut a, n_a)
+            n_a = (packed >> 32u32).to_u32()
+            let bit = (packed & 1u64).to_u32()
+            if i == k - 1u32 {
+                half = bit
+            } else if bit == 1u32 {
+                sticky = true
+            }
+            i += 1u32
+            if n_a == 0u32 && i < k {
+                i = k
+            }
+        }
+        if half == 1u32 {
+            let odd = n_a != 0u32 && (a[0usize] & 1u32) == 1u32
+            if sticky || odd {
+                n_a = __slime_float_fmt_add_one(mut a, n_a)
+            }
+        }
+    }
+
+    let mut ndig = 1u32
+    if n_a > 0u32 {
+        let mut top = a[(n_a - 1u32).to_usize()]
+        let mut top_digits = 0u32
+        while top > 0u32 {
+            top = top / 10u32
+            top_digits += 1u32
+        }
+        ndig = (n_a - 1u32) * 9u32 + top_digits
+    }
+    let min_digits = prec + 1u32
+    let total = if ndig > min_digits { ndig } else { min_digits }
+    let split = total - prec
+    let mut sign_len = 0u32
+    if neg {
+        out[0usize] = 45u32
+        sign_len = 1u32
+    }
+    let mut j = 0u32
+    while j < total {
+        let mut digit = 0u32
+        if j < ndig {
+            let packed = __slime_float_fmt_div_small(mut a, n_a, 10u64)
+            n_a = (packed >> 32u32).to_u32()
+            digit = (packed & 4294967295u64).to_u32()
+        }
+        let digits_idx = total - 1u32 - j
+        let mut out_idx = sign_len + digits_idx
+        if prec > 0u32 && digits_idx >= split {
+            out_idx += 1u32
+        }
+        out[out_idx.to_usize()] = digit + 48u32
+        j += 1u32
+    }
+    if prec > 0u32 {
+        out[(sign_len + split).to_usize()] = 46u32
+        return sign_len + total + 1u32
+    }
+    sign_len + total
+}
+
+pub fn __slime_float_fmt_f64(mut out: [u32; OUT_BYTES], value: f64) -> u32 {
+    __slime_float_fmt_short(mut out, value.to_bits(), true)
+}
+
+pub fn __slime_float_fmt_f32(mut out: [u32; OUT_BYTES], value: f32) -> u32 {
+    __slime_float_fmt_short(mut out, value.to_bits().to_u64(), false)
+}
+
+pub fn __slime_float_fmt_f64_fixed(mut out: [u32; OUT_BYTES], value: f64, prec: u32) -> u32 {
+    __slime_float_fmt_fixed(mut out, value.to_bits(), true, prec)
+}
+
+pub fn __slime_float_fmt_f32_fixed(mut out: [u32; OUT_BYTES], value: f32, prec: u32) -> u32 {
+    __slime_float_fmt_fixed(mut out, value.to_bits().to_u64(), false, prec)
+}

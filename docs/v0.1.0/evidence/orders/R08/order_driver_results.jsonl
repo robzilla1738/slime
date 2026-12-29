@@ -1,0 +1,4 @@
+{"workers":"1","elapsedMs":2695,"acknowledged":10000,"receipts":10006,"orders":10006,"totalCents":10210,"sixOrders":6,"health":200,"integrity":"ok","restartExit":0,"stopExit":0}
+{"workers":"2","elapsedMs":2620,"acknowledged":10000,"receipts":10006,"orders":10006,"totalCents":10210,"sixOrders":6,"health":200,"integrity":"ok","restartExit":0,"stopExit":0}
+{"workers":"4","elapsedMs":2414,"acknowledged":10000,"receipts":10006,"orders":10006,"totalCents":10210,"sixOrders":6,"health":200,"integrity":"ok","restartExit":0,"stopExit":0}
+{"workers":"default","elapsedMs":2449,"acknowledged":10000,"receipts":10006,"orders":10006,"totalCents":10210,"sixOrders":6,"health":200,"integrity":"ok","restartExit":0,"stopExit":0}

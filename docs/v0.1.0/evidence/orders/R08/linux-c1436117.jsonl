@@ -1,0 +1,29 @@
+{"workers": "1", "elapsedMs": 2451, "acknowledged": 10000, "receipts": 10006, "orders": 10006, "totalCents": 10210, "sixOrders": 6, "health": 200, "integrity": "ok", "restartExit": 0, "stopExit": 0, "cpus": [0]}
+{"workers": "2", "elapsedMs": 2342, "acknowledged": 10000, "receipts": 10006, "orders": 10006, "totalCents": 10210, "sixOrders": 6, "health": 200, "integrity": "ok", "restartExit": 0, "stopExit": 0, "cpus": [0, 1]}
+{"workers": "4", "elapsedMs": 2787, "acknowledged": 10000, "receipts": 10006, "orders": 10006, "totalCents": 10210, "sixOrders": 6, "health": 200, "integrity": "ok", "restartExit": 0, "stopExit": 0, "cpus": [0, 1, 2, 3]}
+{"workers": "default", "elapsedMs": 2785, "acknowledged": 10000, "receipts": 10006, "orders": 10006, "totalCents": 10210, "sixOrders": 6, "health": 200, "integrity": "ok", "restartExit": 0, "stopExit": 0, "cpus": [0, 1, 2, 3]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.164, "p50": 0.225, "p95": 0.285, "p99": 0.4, "max": 4.721, "loadavg": [3.28, 2.76, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.157, "p50": 0.184, "p95": 0.247, "p99": 0.353, "max": 5.805, "loadavg": [3.1, 2.74, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.161, "p50": 0.222, "p95": 0.265, "p99": 0.397, "max": 3.605, "loadavg": [3.1, 2.74, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.158, "p50": 0.221, "p95": 0.301, "p99": 0.482, "max": 3.192, "loadavg": [3.09, 2.74, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.155, "p50": 0.221, "p95": 0.286, "p99": 0.384, "max": 5.108, "loadavg": [3.09, 2.74, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.196, "p50": 0.226, "p95": 0.277, "p99": 0.378, "max": 6.21, "loadavg": [2.84, 2.69, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.166, "p50": 0.216, "p95": 0.256, "p99": 0.329, "max": 3.531, "loadavg": [2.84, 2.69, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.154, "p50": 0.175, "p95": 0.285, "p99": 0.387, "max": 3.582, "loadavg": [2.77, 2.68, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.159, "p50": 0.175, "p95": 0.254, "p99": 0.397, "max": 3.573, "loadavg": [2.77, 2.68, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.161, "p50": 0.219, "p95": 0.264, "p99": 0.409, "max": 3.695, "loadavg": [2.71, 2.67, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.159, "p50": 0.176, "p95": 0.239, "p99": 0.35, "max": 5.13, "loadavg": [2.71, 2.67, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.157, "p50": 0.173, "p95": 0.247, "p99": 0.432, "max": 4.521, "loadavg": [2.71, 2.67, 1.24], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.148, "p50": 0.206, "p95": 0.258, "p99": 0.414, "max": 2.923, "loadavg": [2.49, 2.63, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.159, "p50": 0.225, "p95": 0.266, "p99": 0.349, "max": 4.879, "loadavg": [2.49, 2.63, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.204, "p50": 0.226, "p95": 0.278, "p99": 0.339, "max": 3.187, "loadavg": [2.29, 2.58, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.157, "p50": 0.173, "p95": 0.248, "p99": 0.393, "max": 2.897, "loadavg": [2.29, 2.58, 1.23], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.157, "p50": 0.181, "p95": 0.25, "p99": 0.39, "max": 3.583, "loadavg": [2.11, 2.54, 1.22], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.157, "p50": 0.177, "p95": 0.238, "p99": 0.355, "max": 3.007, "loadavg": [2.11, 2.54, 1.22], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 1000, "workers": "1", "n": 5000, "min": 0.171, "p50": 0.226, "p95": 0.263, "p99": 0.348, "max": 4.967, "loadavg": [1.94, 2.5, 1.21], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"idle": 0, "workers": "1", "n": 5000, "min": 0.205, "p50": 0.225, "p95": 0.287, "p99": 0.412, "max": 4.717, "loadavg": [1.94, 2.5, 1.21], "exit": 0, "signal": null, "stderr": "", "cpus": [0]}
+{"paired_p99_ratios": [0.8825, 0.8236514522821577, 0.984375, 0.8501291989664083, 1.030226700251889, 0.8101851851851851, 0.8429951690821256, 0.8625954198473282, 0.9102564102564101, 0.8446601941747572], "median": 0.8563623094068682}
+{"workers": "1", "idle": 1000, "slow": 32, "resets": 10000, "fast": 116242, "completed": [29307, 26412, 30693, 29830], "elapsedMs": 15007, "cpus": [0]}
+{"workers": "2", "idle": 1000, "slow": 32, "resets": 10000, "fast": 157890, "completed": [27221, 34292, 51791, 44586], "elapsedMs": 15006, "cpus": [0, 1]}
+{"workers": "4", "idle": 1000, "slow": 32, "resets": 10000, "fast": 144842, "completed": [29717, 43906, 36091, 35128], "elapsedMs": 15007, "cpus": [0, 1, 2, 3]}
+{"workers": "default", "idle": 1000, "slow": 32, "resets": 10000, "fast": 147726, "completed": [33470, 42301, 32274, 39681], "elapsedMs": 15006, "cpus": [0, 1, 2, 3]}

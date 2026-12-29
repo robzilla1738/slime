@@ -778,3 +778,136 @@ fn code_action_returns_machine_applicable_quickfixes() {
         );
     }
 }
+
+#[test]
+fn moved_generated_callback_queries_match_clean_lsp_server() {
+    let original = "@copy pub struct Row { pub n: u32 }\nfn alpha() -> u32 { 7u32 }\nfn beta() -> u32 { 3u32 }\nfn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\nlet _ = rows.insert(Row { n: 1u32 })\nrows.retain_mut(|mut row| row.n > 0u32)\nrows.len() }\ntest \"counts\" { assert count() == 1usize }\n";
+    let moved = "@copy pub struct Row { pub n: u32 }\nfn beta() -> u32 { 3u32 }\nfn alpha() -> u32 { 7u32 }\nfn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\nlet _ = rows.insert(Row { n: 1u32 })\nrows.retain_mut(|mut row| row.n > 0u32)\nrows.len() }\ntest \"counts\" { assert count() == 1usize }\n";
+    let uri = "file:///moved_callback.slime";
+    let init = |srv: &mut LspServer| {
+        let _ = srv.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("id", JsonValue::Number(1.0)),
+                ("method", JsonValue::String("initialize".to_string())),
+                ("params", obj([])),
+            ])
+            .to_json_string(),
+        );
+    };
+    let open = |srv: &mut LspServer, text: &str, version: i32| -> Vec<JsonValue> {
+        srv.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("method", JsonValue::String("textDocument/didOpen".to_string())),
+                (
+                    "params",
+                    obj([(
+                        "textDocument",
+                        obj([
+                            ("uri", JsonValue::String(uri.to_string())),
+                            ("version", JsonValue::Number(f64::from(version))),
+                            ("text", JsonValue::String(text.to_string())),
+                        ]),
+                    )]),
+                ),
+            ])
+            .to_json_string(),
+        )
+        .0
+    };
+    let change = |srv: &mut LspServer, text: &str, version: i32| -> Vec<JsonValue> {
+        let (out, _) = srv.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("method", JsonValue::String("textDocument/didChange".to_string())),
+                (
+                    "params",
+                    obj([
+                        (
+                            "textDocument",
+                            obj([
+                                ("uri", JsonValue::String(uri.to_string())),
+                                ("version", JsonValue::Number(f64::from(version))),
+                            ]),
+                        ),
+                        (
+                            "contentChanges",
+                            JsonValue::Array(vec![obj([(
+                                "text",
+                                JsonValue::String(text.to_string()),
+                            )])]),
+                        ),
+                    ]),
+                ),
+            ])
+            .to_json_string(),
+        );
+        out
+    };
+    let request = |srv: &mut LspServer, id: u64, method: &str, text: &str, offset: usize| -> Vec<JsonValue> {
+        let (line, character) = offset_to_lsp_pos(text, offset);
+        srv.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("id", JsonValue::Number(id as f64)),
+                ("method", JsonValue::String(method.to_string())),
+                (
+                    "params",
+                    obj([
+                        ("textDocument", obj([("uri", JsonValue::String(uri.to_string()))])),
+                        (
+                            "position",
+                            obj([
+                                ("line", JsonValue::Number(line as f64)),
+                                ("character", JsonValue::Number(character as f64)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+            .to_json_string(),
+        )
+        .0
+    };
+
+    let mut warm = LspServer::new();
+    init(&mut warm);
+    open(&mut warm, original, 1);
+    let changed = change(&mut warm, moved, 2);
+    let mut clean = LspServer::new();
+    init(&mut clean);
+    let opened = open(&mut clean, moved, 2);
+    assert_eq!(changed, opened, "moved diagnostics match clean open");
+    for (id, method) in [
+        (10u64, "textDocument/hover"),
+        (11, "textDocument/definition"),
+        (12, "textDocument/references"),
+    ] {
+        for needle in ["rows.retain_mut", "row.n > 0u32", "alpha", "beta", "count"] {
+            let off = moved.find(needle).unwrap();
+            assert_eq!(
+                request(&mut warm, id, method, moved, off),
+                request(&mut clean, id, method, moved, off),
+                "{method} at {needle}"
+            );
+        }
+    }
+    let dotted = moved.replace("rows.len()", "rows..len()");
+    let warm_changed = change(&mut warm, &dotted, 3);
+    let clean_changed = change(&mut clean, &dotted, 3);
+    assert_eq!(warm_changed, clean_changed);
+    let dot_off = dotted.find("rows..len()").unwrap() + "rows".len() + 1;
+    let warm_comp = request(&mut warm, 20, "textDocument/completion", &dotted, dot_off);
+    let clean_comp = request(&mut clean, 20, "textDocument/completion", &dotted, dot_off);
+    assert_eq!(warm_comp, clean_comp);
+    let labels: Vec<&str> = warm_comp[0]
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.get("label").and_then(JsonValue::as_str))
+        .collect();
+    assert!(labels.contains(&"retain_mut"), "{labels:?}");
+}

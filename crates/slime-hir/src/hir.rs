@@ -639,6 +639,12 @@ pub struct DefInfo {
     pub span: Span,
     /// Deterministic content hash (span-independent).
     pub hash: DefHash,
+    /// True when this definition was lowered from an embedded `std/` module.
+    ///
+    /// This records the declaration's real source identity at lowering time so
+    /// user declarations that happen to occupy the same offsets or names are
+    /// never mistaken for standard-library definitions.
+    pub from_std: bool,
 }
 
 /// Kind of definition registered in [`HirModule`].
@@ -753,6 +759,16 @@ pub struct TraitMethodCandidate {
 }
 
 impl HirModule {
+    /// Whether `id` belongs to an embedded standard-library module loaded into this module.
+    ///
+    /// Embedded `std/` modules reuse the importing file's [`slime_diagnostics::FileId`], so their
+    /// byte spans overlap the user's own source offsets. Navigation and editor queries must skip
+    /// those definitions and entries instead of treating them as user declarations.
+    pub fn is_std_def(&self, id: DefId) -> bool {
+        self.def(id).is_some_and(|info| info.from_std)
+            || self.fns.get(&id).is_some_and(|function| function.from_std)
+    }
+
     /// Whether an unqualified identifier resolves to a constant at this literal.
     pub fn constant_in_scope(&self, span: Span, name: &str) -> bool {
         self.constant_scopes.symbol(span, name)

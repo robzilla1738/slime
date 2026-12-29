@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (20 gates).
+# Unified Slime CI / verification ratchet script (22 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -21,6 +21,8 @@
 #   18. Owned index verification and repeated cleanup
 #   19. Streaming JSON across chunk boundaries
 #   20. Compiler-verified code blocks in skills/slime/SKILL.md and docs/spec/*.md
+#   21. Exact-commit CI result gate and workflow wiring regression tests
+#   22. Release-mode mixed and repository-wide editor differential tests
 set -u
 
 RUNTIME_ONLY=0
@@ -45,6 +47,84 @@ cd "$ROOT" || exit 1
 PASS=0
 FAIL=0
 RESULTS=()
+
+# Never discard or alter changes that were already in the worktree. Snapshot every
+# tracked/untracked change before the check and verify it is byte-identical at exit.
+WORKTREE_GUARD_DIR=""
+worktree_snapshot() {
+  python3 - "$1" <<'PY'
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+raw = subprocess.run(
+    ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    capture_output=True, check=True,
+).stdout
+parts = raw.split(b"\0")
+entries = []
+i = 0
+while i < len(parts):
+    item = parts[i]
+    if not item:
+        i += 1
+        continue
+    code = item[:2].decode("utf-8", "replace")
+    path = item[3:].decode("utf-8", "replace")
+    if code[0] in ("R", "C"):
+        old = parts[i + 1].decode("utf-8", "replace")
+        i += 1
+        entries.append((code, f"{old} -> {path}", path, old))
+    else:
+        entries.append((code, path, path, None))
+    i += 1
+
+def digest(rel):
+    path = Path(rel)
+    if path.is_symlink():
+        return "symlink:" + str(path.readlink())
+    if path.is_file():
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    if path.exists():
+        return "other"
+    return "missing"
+
+lines = []
+for code, label, path, old in sorted(entries, key=lambda row: row[1]):
+    line = f"{code}\t{label}\t{digest(path)}"
+    if old:
+        line += f"\told={digest(old)}"
+    lines.append(line)
+out.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+PY
+}
+
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  WORKTREE_GUARD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/slime-ci-worktree.XXXXXX")" || exit 1
+  if ! worktree_snapshot "$WORKTREE_GUARD_DIR/before.txt"; then
+    echo "ERROR: cannot snapshot the worktree before checks" >&2
+    rm -rf "$WORKTREE_GUARD_DIR"
+    exit 1
+  fi
+  finish() {
+    rc=$?
+    if [ -n "$WORKTREE_GUARD_DIR" ] && [ -d "$WORKTREE_GUARD_DIR" ]; then
+      if ! worktree_snapshot "$WORKTREE_GUARD_DIR/after.txt"; then
+        echo "ERROR: cannot verify the worktree after checks" >&2
+        [ "$rc" -eq 0 ] && rc=1
+      elif ! cmp -s "$WORKTREE_GUARD_DIR/before.txt" "$WORKTREE_GUARD_DIR/after.txt"; then
+        echo "ERROR: worktree changed during checks; existing changes were not preserved:" >&2
+        diff -u "$WORKTREE_GUARD_DIR/before.txt" "$WORKTREE_GUARD_DIR/after.txt" | sed -n '1,80p' >&2 || true
+        [ "$rc" -eq 0 ] && rc=1
+      fi
+      rm -rf "$WORKTREE_GUARD_DIR"
+    fi
+    exit "$rc"
+  }
+  trap finish EXIT
+fi
 
 run_step() {
   local label="$1"
@@ -273,6 +353,9 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
     # Separate wall-clock steal-sensitive timing budgets into tools/perf_gate.sh (release mode).
     run_step "rust workspace: cargo test --workspace --no-fail-fast" \
       env SLIME_ENFORCE_TIMING=0 cargo test --workspace --no-fail-fast
+    run_step "editor navigation: 10,000 mixed edits and 100,000 repository edits" \
+      env -u R13_ATTACK_FILES -u R13_ATTACK_EDITS -u R13_ATTACK_SEED \
+      cargo test --locked --release -p slime-db --test editor_identity --test r13_repo_attack -- --nocapture
     run_step "rust workspace: cargo clippy --workspace --all-targets -- -D warnings" \
       cargo clippy --workspace --all-targets -- -D warnings
   fi
@@ -286,6 +369,8 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
   run_step "streaming JSON: WebAssembly split inputs" node packages/stream_parser/check.mjs
   run_step "benchmarks: provenance, statistics and evaluator" node bench/test_harness.mjs
   run_step "docs: tools/check_docs_codeblocks.sh" ./tools/check_docs_codeblocks.sh
+  run_step "ci: exact-commit result gate and workflow wiring" \
+    node --test --test-reporter=tap tools/tests/*.test.mjs
 
   # Detect and verify any standalone [workspace] crates not yet joined into root Cargo.toml.
   for manifest in crates/*/Cargo.toml; do

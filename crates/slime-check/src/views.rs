@@ -2148,7 +2148,13 @@ impl<'a> LoanAnalyzer<'a> {
             Loan {
                 slot: 0,
                 owner: place.root,
-                fields: Vec::new(),
+                // Keep the collection's field path. A borrow of an element
+                // covers its storage, including operations that can move it,
+                // but does not borrow sibling collections of the same owner.
+                fields: place.projs.iter().map_while(|proj| match proj {
+                    PlaceProj::Field(name) => Some(name.clone()),
+                    PlaceProj::Index(_) | PlaceProj::Range { .. } => None,
+                }).collect(),
                 mutable,
                 origin,
             },

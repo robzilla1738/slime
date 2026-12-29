@@ -1,0 +1,764 @@
+{
+  "schema": 1,
+  "recorded_on": "2026-12-29",
+  "base": {
+    "commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+    "branch": "v0.1.0/integration",
+    "worktree_branch_during_commands": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+    "starting_tree": "clean"
+  },
+  "source_snapshot": {
+    "commit": "cdc18ee3c36aed33e01f7665327025b71faa9d04",
+    "branch": "v0.0.10/integration",
+    "note": "v0.1.0 starts from cdc18ee3; be386d0b adds only the v0.1.0 plan, scorecard, swarm and CI trigger changes"
+  },
+  "comparison_baseline": {
+    "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+    "branch": "v0.0.9/integration",
+    "note": "keep frozen and untouched as the comparison build"
+  },
+  "provenance": [
+    {
+      "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+      "date": "2026-12-28",
+      "subject": "chore(apps): refresh slime.lock hashes for notes and dispatch_viewer after Ticket 28 polish",
+      "role": "frozen 0.0.9 comparison snapshot; must stay untouched"
+    },
+    {
+      "commit": "aaa8c0a7ab58b37430a651a8f1fcd15991f80634",
+      "date": "2026-12-28",
+      "subject": "Scale scoped tasks and network waits for Slime 0.0.10",
+      "role": "previous fix: scheduler and network wait scaling"
+    },
+    {
+      "commit": "ce3e5b732d225f8097e89c7b11e369e923cd082f",
+      "date": "2026-12-28",
+      "subject": "Complete the 0.0.10 development toolchain from the 0.0.9 integration snapshot",
+      "role": "previous fix: 0.0.10 toolchain and runtime baseline"
+    },
+    {
+      "commit": "8a355dd6a4b15ddf00e624c189879a71a59dd175",
+      "date": "2026-12-28",
+      "subject": "Strengthen 0.0.10 desktop, ownership, and everyday workflows",
+      "role": "previous fix: desktop, ownership and everyday workflows"
+    },
+    {
+      "commit": "cdc18ee3c36aed33e01f7665327025b71faa9d04",
+      "date": "2026-12-28",
+      "subject": "Reject moves of owners with live views into collection rows",
+      "role": "v0.1.0 source snapshot; previous fix: stored-view ownership"
+    },
+    {
+      "commit": "b3fee0b9bc607ede1394233a4f6fd5f518bcc5fc",
+      "date": "2026-12-29",
+      "subject": "Plan v0.1.0 and set the repository up for many agents",
+      "role": "v0.1.0 plan, scorecard, evidence and CI branch trigger"
+    },
+    {
+      "commit": "b61558b0b638538e83df37c3837b5e9ac82e73bf",
+      "date": "2026-12-29",
+      "subject": "Fix the plan after an independent review",
+      "role": "v0.1.0 plan review fixes"
+    },
+    {
+      "commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "date": "2026-12-29",
+      "subject": "Say which order measures the time from save to running",
+      "role": "actual v0.1.0/integration base for R01"
+    }
+  ],
+  "tool_versions": {
+    "os": "macOS 27.3 (build 26C60) arm64",
+    "local": {
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "clang": "Homebrew clang version 23.1.8 (target arm64-apple-darwin27.3.0)",
+      "llc": "Homebrew LLVM version 23.1.8",
+      "wasm-ld": "Homebrew LLD 23.1.8",
+      "node": "v25.6.1",
+      "python3": "Python 3.14.6",
+      "cmake": "cmake version 4.3.1",
+      "git": "git version 2.53.0"
+    },
+    "captured_at_ci_runtime": "Each ci-job-*.json records rustc, cargo, clang, llc, wasm-ld, node, python, git, cmake, runner OS/arch/name and ImageOS/ImageVersion for the exact build."
+  },
+  "runner_versions": {
+    "ubuntu": "ubuntu-24.04",
+    "linux": "ubuntu-24.04",
+    "macos_arm64": "macos-latest (macOS 15 ARM64 hosted image)",
+    "macos_intel": "macos-15-intel (macOS 15 Intel x86_64 hosted image)",
+    "windows": "windows-latest",
+    "wasm_determinism": "ubuntu-latest",
+    "qualification": "ubuntu-24.04",
+    "promotion_gate": "ubuntu-24.04",
+    "note": "Workflow labels are frozen here; the actual ImageOS/ImageVersion and tool versions of every run are recorded in that run's job result files and ci-result-<commit> artifact."
+  },
+  "dependency_hashes": {
+    "Cargo.lock": "b5fb315bb18d55e5ea7460b6ab82d3dfd8cfa603be0e1c253ecc68b368539f45",
+    "apps/lens/web/package-lock.json": "f51d4ef5c07ce0c1669d54b42936428465f73089f00239e6ebcdf8526204832e",
+    "apps/order_service/slime_server/Cargo.lock": "4f3865d873561d8af62ddfb50c91dc1761defa2c36e189e8588fbd0f5c927671",
+    "crates/slime-net/ffi/Cargo.lock": "5277550a3fa102fa1216609cd4d9025efe8243a1d74eddc71fc2b9a0552934a4",
+    "crates/slime-wasm/Cargo.lock": "f174731c7806839bb27f6691f3232ecc8ea4392d40a5477ea1b75506dc6a0aaf",
+    "experiments/record/Cargo.lock": "9646ca71a34d3442bc14a3a4bba53c255e2507432ab62313af8f4e1a817bd57c",
+    "tools/compute-runtime/package-lock.json": "2d8208c0c96c9b579ba0bf826c2b79cd17c02ce6f0e9c7e27ae63f532df71913"
+  },
+  "direct_dependencies": [
+    {
+      "name": "blake3",
+      "version": "1.8.9",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+    },
+    {
+      "name": "cranelift-codegen",
+      "version": "0.139.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "0b4ac76ca4f9f2490e2c21855fe855d93c6a94c65ef9e89aaa00b3b6a14d3f01"
+    },
+    {
+      "name": "cranelift-frontend",
+      "version": "0.139.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "2e6912c61878c4298bda67149dd01b3227ae8cc4596e14a86f35584d8a42c778"
+    },
+    {
+      "name": "cranelift-jit",
+      "version": "0.139.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "c83a8aa88e5a7a455b03b1c4629475e5ba9a647df2b25876c75cedf8fd5194c8"
+    },
+    {
+      "name": "cranelift-module",
+      "version": "0.139.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1762e90612b4e984e50f5923da4caea01ae140c0b0c091ca565276da63d8b816"
+    },
+    {
+      "name": "cranelift-native",
+      "version": "0.139.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "baad8a2ab6033ff0f92f5bbbb1f6de8654f9608864c9a5c848b4d7dfb5b0e409"
+    },
+    {
+      "name": "flate2",
+      "version": "1.1.11",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+    },
+    {
+      "name": "gimli",
+      "version": "0.33.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
+    },
+    {
+      "name": "libc",
+      "version": "0.2.192",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+    },
+    {
+      "name": "naga",
+      "version": "24.0.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "e380993072e52eef724eddfcde0ed013b0c023c3f0417336ed041aa9f076994e"
+    },
+    {
+      "name": "nix",
+      "version": "0.32.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+    },
+    {
+      "name": "notify",
+      "version": "8.2.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
+    },
+    {
+      "name": "rustix",
+      "version": "1.1.7",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+    },
+    {
+      "name": "semver",
+      "version": "1.0.28",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+    },
+    {
+      "name": "sha2",
+      "version": "0.10.9",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+    },
+    {
+      "name": "spirv",
+      "version": "0.3.0+sdk-1.3.268.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "eda41003dc44290527a59b13432d4a0379379fa074b70174882adfbdfd917844"
+    }
+  ],
+  "direct_dependencies_note": "External crates.io packages declared by workspace crates; versions and checksums match Cargo.lock at the base commit. Workspace-internal path crates are part of the source commit.",
+  "release_budgets": [
+    {
+      "id": "inherited-agents-speed",
+      "source": "AGENTS.md",
+      "limit": "No guarded program may slow by more than 2%."
+    },
+    {
+      "id": "inherited-agents-binary",
+      "source": "AGENTS.md",
+      "limit": "No guarded binary may grow by more than 1%."
+    },
+    {
+      "id": "inherited-ticket-07",
+      "source": "docs/v0.1.0/SCORECARD.md earlier commitments",
+      "limit": "Reproduce the earlier qualification locally and record all missing evidence."
+    },
+    {
+      "id": "inherited-ci-perf-guard",
+      "source": "tools/ci_perf_guard.py and tools/ci_perf_baseline.json",
+      "limit": "Existing guard fails on more than 15% growth or 25 ms timing delta; the stricter 2% speed and 1% binary limits above win.",
+      "inherited_baseline": {
+        "compiler_bytes": 40722312,
+        "targets": {
+          "dispatch": {
+            "binary_bytes": 394776,
+            "cache_bytes": 65760,
+            "check_ms": 15.34,
+            "release_build_ms": 1513.47
+          },
+          "hello": {
+            "binary_bytes": 14568,
+            "cache_bytes": 0,
+            "check_ms": 3.58,
+            "release_build_ms": 138.39
+          },
+          "order_service": {
+            "binary_bytes": 792432,
+            "cache_bytes": 502008,
+            "check_ms": 178.07,
+            "release_build_ms": 12157.56
+          },
+          "shop": {
+            "binary_bytes": 411168,
+            "cache_bytes": 98280,
+            "check_ms": 21.01,
+            "release_build_ms": 1620.08
+          }
+        }
+      }
+    },
+    {
+      "id": "spec-artifacts",
+      "source": "docs/spec/05-interop-and-budgets.md",
+      "limit": "Core compute/parser/DSP .wasm < 35,000 B raw; TypeScript + Wasm library < 50,000 B gzipped; standalone native or WebGPU/WASM app < 1,000,000 B raw; Linux importer reference 14,520 B stripped under its historical recipe."
+    },
+    {
+      "id": "scorecard-a16",
+      "source": "docs/v0.1.0/SCORECARD.md A16",
+      "limit": "Per primary host: native toolchain < 15 MiB; offline SDK < 10,000,000 B; Shop and order service growth <= 2% over locked references; Shop cache growth <= 15%; Dispatch browser <= 1 MiB gzip excluding its disclosed dataset; fully provisioned native download <= 5 MiB.",
+      "inherited_measurement": "Audit measured the Mac offline SDK at 10,361,714 compressed bytes, so at least 361,715 bytes must be saved; tools/dist/pack_archive.py rejects >= 10,000,000 B."
+    },
+    {
+      "id": "scorecard-a08",
+      "source": "docs/v0.1.0/SCORECARD.md A08",
+      "limit": "Full download <= 5 MiB; peak tree RSS <= 64 MiB; durable p95 cold, warm and retry <= 50, 5 and 2 ms; separate TLS cost; verify acknowledged rows after faults and overload."
+    },
+    {
+      "id": "scorecard-a17",
+      "source": "docs/v0.1.0/SCORECARD.md A17",
+      "limit": "100k-line F100 warm p95: comment save <= 20 ms, private diagnostics <= 30 ms, signature with 10-50 callers <= 150 ms, private edit through tests <= 250 ms, fresh CLI with warm daemon <= 100 ms; resident <= 2 GiB and growth < 10% across 10,000 edits; ownership fixture <= 0.5 s and scaling <= 5x for 4x input."
+    },
+    {
+      "id": "inherited-a05-a06-a13",
+      "source": "docs/v0.1.0/SCORECARD.md required rows",
+      "limit": "Keep the exact required limits recorded in scorecard_rows for A05, A06 and A13; where two limits differ the stricter one wins."
+    }
+  ],
+  "scorecard_rows": [
+    {
+      "id": "A01",
+      "metric": "Correctness",
+      "required": "Zero known unresolved defects, wrong results, unexpected traps, data loss, hangs, leaks, incorrect diagnostics or flaky required checks. Account for every historical failure and skip.",
+      "moonshot": "A new compiler defect arrives with a minimized executable regression and an independent verdict.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "local:workspace_tests",
+        "local:check_py",
+        "audit:workspace.txt",
+        "audit:recheck.txt"
+      ]
+    },
+    {
+      "id": "A02",
+      "metric": "Ownership",
+      "required": "Reject all 1,167 historical invalid cases for the right reason. Accept each paired legal case. Preserve the 144 paired move controls. Validate 100,000 generated edits against the independent place model.",
+      "moonshot": "A library writer can implement a zero-copy streaming parser, arena and graph editor without checker exceptions, runtime loan tables or lifetime parameters.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "local:workspace_tests",
+        "audit:recheck.txt",
+        "audit:README.md"
+      ]
+    },
+    {
+      "id": "A04",
+      "metric": "Everyday use",
+      "required": "142/142 inherited operations with output tests. 40/40 sealed valid everyday tasks on the first unedited run across VM, JIT and native. Keep earlier reconstructions and originals separate. Report invalid tasks unchanged with expected diagnostics.",
+      "moonshot": "40/40 independent unseen equivalents, original owner-approved tasks restored, no compiler-specific edits or unsafe workarounds.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "audit:everyday.txt",
+        "audit:README.md"
+      ]
+    },
+    {
+      "id": "A05",
+      "metric": "Task progress",
+      "required": "One worker passes 6/6 orders and 10,000 acknowledged purchases. Test 1, 2, 4 and all available workers. Repeat 100,000 nested groups, 200,000 channel items and 40,000 reset or early-close connections. Exact counts and clean shutdown.",
+      "moonshot": "Repeat under simultaneous CPU and device load with bounded queue delay and cancellation latency within one configured service deadline.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "audit:README.md",
+        "audit:workspace.txt"
+      ]
+    },
+    {
+      "id": "A06",
+      "metric": "High fan-out",
+      "required": "Retain the existing model limit below 200 MiB for 100,000 parked tasks. Also park 100,000 real native task bodies on channels using \u22648 KiB incremental RSS per parked task. Complete a separate 500,000-task trial. Verify 256 and 4,095 real TCP readers with prompt unrelated probes, no leaks and stable memory after join.",
+      "moonshot": "\u22642 KiB incremental RSS per native parked task. One million suspended tasks and 100,000 live sockets on provisioned hosts. No unexplained 256-reader drain regression.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "audit:README.md",
+        "bench/v010/README.md"
+      ]
+    },
+    {
+      "id": "A08",
+      "metric": "Shop and storage",
+      "required": "Full download \u22645 MiB, peak tree RSS \u226464 MiB. Durable p95 cold, warm and retry \u226450, 5 and 2 ms. Verify acknowledged rows after faults and overload. Separate TLS cost.",
+      "moonshot": "\u226420, 2 and 1 ms. \u2264200 KiB stripped gzip executable and \u22648 MiB RSS on the small fixture.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "audit:README.md",
+        "audit:workspace.txt"
+      ]
+    },
+    {
+      "id": "A13",
+      "metric": "Interactive applications",
+      "required": "Orbit at 100,003 particles, offline HTML \u226450,000 gzip bytes and 64 KiB input replay. Notes loses zero edits and preserves dirty state. Target p95 key-to-paint \u226450 ms at ordinary typing rates and drain \u2264100 ms after a 1,000-key burst at 1 ms per key.",
+      "moonshot": "Orbit steady p95 \u22644 ms. Notes p95 \u226416.67 ms with composition, accessibility, selections and undo enabled.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "audit:README.md",
+        "audit:workspace.txt"
+      ]
+    },
+    {
+      "id": "A16",
+      "metric": "Installation and growth",
+      "required": "Per primary host, native toolchain <15 MiB and offline SDK <10,000,000 B. Shop and order service growth \u22642% over locked references, Shop cache growth \u226415%. Dispatch browser \u22641 MiB gzip excluding its disclosed dataset, fully provisioned native download \u22645 MiB.",
+      "moonshot": "Both kits <10,000,000 B. Dispatch browser \u2264256 KiB gzip, native service \u2264512 KiB gzip and CPU-only service \u226416 MiB RSS. Count the full dependency tree.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "audit:README.md",
+        "tools/ci_perf_baseline.json"
+      ]
+    },
+    {
+      "id": "A17",
+      "metric": "Compiler feedback",
+      "required": "100k-line F100 warm p95 in ms. Comment save \u226420, private diagnostics \u226430, signature with 10\u201350 callers \u2264150, private edit through tests \u2264250, fresh CLI with warm daemon \u2264100. Resident \u22642 GiB and growth <10% across 10,000 edits. Ownership fixture \u22640.5 s, scaling \u22645\u00d7 for 4\u00d7 input.",
+      "moonshot": "5, 5, 30, 100 and 30 ms respectively. Hold the original F100 response budgets on one million lines with measured fanout.",
+      "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+      "build_compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+      "measurement_links": [
+        "local:workspace_tests",
+        "audit:workspace.txt",
+        "audit:README.md"
+      ]
+    }
+  ],
+  "original_results": {
+    "local_baseline_commands": [
+      {
+        "command": "git rev-parse HEAD",
+        "expected": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "exit_code": 0,
+        "duration_seconds": 0,
+        "log_sha256": "ba25dcd0d4b943c05621ea56a3153bcaa111bc9aaef82d4e66d91b9d24f5ff0a",
+        "log_bytes": 41,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "output": "be386d0b9dade3ce6c16d885163c08ee14a66008"
+      },
+      {
+        "command": "git status --short --branch",
+        "expected": "clean starting tree on the work branch",
+        "exit_code": 0,
+        "duration_seconds": 0,
+        "log_sha256": "44f5df89b8f928f9c8683b68eb9388a120e4c065f6d81b8c06d508ef7d942769",
+        "log_bytes": 52,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "output": "## v0.1.0/work/R01-freeze-the-candidate-and-wire-ci"
+      },
+      {
+        "command": "python3 docs/v0.1.0/swarm.py verify --source \"$PWD\"",
+        "expected": "exit 0; valid plan",
+        "exit_code": 0,
+        "duration_seconds": 1,
+        "log_sha256": "7aa684f98d6b208d9877da8baa80d8ceda602324925d7c3a2ca9448436732f9a",
+        "log_bytes": 193,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "summary": [
+          "Valid plan with 177 work orders, 45 gates and 28 inherited tickets.",
+          "427 source items traced, none left over.",
+          "0 accepted, 11 active in v0.1.0/ledger at 3c18967c90c1. Review evidence separately."
+        ]
+      },
+      {
+        "command": "cargo build --locked --release -p slime-cli",
+        "expected": "exit 0; candidate compiler built",
+        "exit_code": 0,
+        "duration_seconds": 238,
+        "log_sha256": "3f4476bbe2ce651aac2bed9e8d5e717f204eac595fd6cf18eec5d2b2c660b712",
+        "log_bytes": 5148,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008"
+      },
+      {
+        "command": "python3 -B docs/v0.1.0/evidence/0.0.10/check.py \"$PWD/target/release/slime\" \"$PWD\"",
+        "expected": "exit 1 expected on starting commit; known failures preserved",
+        "exit_code": 1,
+        "duration_seconds": 15,
+        "log_sha256": "8d3dc91fba8e44985ec3cd9b14395114fb83195cca7cc17ba15257f75c83aa53",
+        "log_bytes": 1216,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "passed": 7,
+        "failed": 12,
+        "failures": [
+          "FAIL reject entry ok: check-only/entry.slime (0 errors, 0 warnings)",
+          "FAIL reject insert ok: check-only/insert.slime (0 errors, 0 warnings)",
+          "FAIL reject loop ok: check-only/loop.slime (0 errors, 0 warnings)",
+          "FAIL HTTP import error[E0409]: borrowed view of non-Copy Vec element cannot outlive the expression",
+          "FAIL nested sort error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)",
+          "FAIL team sort error[E_ALIAS_CONFLICT]: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to this temporary expression)",
+          "FAIL vm decimal display 0.00 | Inf | 20.00 | 19.995",
+          "FAIL jit decimal display 0.00 | Inf | 20.00 | 19.995",
+          "FAIL native decimal display 0.00 | Inf | 20.00 | 19.995000000000001",
+          "FAIL jit refill 1",
+          "FAIL jit forever 10-second timeout",
+          "FAIL headless clipboard sent=4095 received=4095 status=0 exact=1 | sent=4096 received=4095 status=0 exact=0 | sent=4097 received=4095 status=0 exact=0"
+        ]
+      },
+      {
+        "command": "SLIME_ENFORCE_TIMING=0 cargo test --locked --workspace --no-fail-fast",
+        "expected": "known failures preserved; every skip named",
+        "exit_code": 101,
+        "duration_seconds": 992,
+        "log_sha256": "38785658b905fa823ea4bd57027ea939f3470e8a0e701b9000b52007c35ed7ca",
+        "log_bytes": 192369,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "totals": {
+          "passed": 1336,
+          "failed": 21,
+          "ignored": 10,
+          "measured": 0,
+          "filtered": 0,
+          "suites": 280
+        },
+        "failed_tests": [
+          "add_package_from_pinned_git_repo_and_signed_static_registry",
+          "all_std_modules_parse_format_roundtrip_and_type_check",
+          "contextual_hints_are_consistent",
+          "every_builtin_example_runs_on_every_claimed_target",
+          "execute_all_bundled_tests",
+          "fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent",
+          "full_lsp_session_over_stdio_framing_on_golden_examples",
+          "http_client_framing_redirects_and_3backend_parity",
+          "http_client_get_post_limits_grants_and_tls_verification",
+          "https_tls_eof_large_body_downgrade_and_3backend_parity",
+          "moved_declaration_relowers_generated_table_callback",
+          "semantic_queries_on_golden_particle_arena_and_landing_flight",
+          "slime_forall_http_fuzz_and_1m_native_parse_never_crash_or_hang",
+          "slow_response_reader_does_not_head_of_line_block",
+          "specialization_costs_follow_reuse_reachability_and_linked_bodies",
+          "t06_repo_400loc_parity_and_native_lookup_benchmark",
+          "t18_asin_acos_four_backend_bit_exact_and_fast_math_and_zero_bytes",
+          "ticket21_main_result_http_error_shape_and_minimal_binary",
+          "twenty_line_http_server_holds_1000_open_conns_with_slow_client_isolation",
+          "unused_print_emits_zero_helpers_or_imports",
+          "v05_std_modules_check_clean_and_pass_tests_zero_alloc"
+        ],
+        "ignored_tests": [
+          [
+            "differential_trial",
+            "1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC"
+          ],
+          [
+            "editor_cache_memory",
+            "isolated editor cache memory observation"
+          ],
+          [
+            "large_edit_smoke",
+            "focused large-file index and diagnostic comparison"
+          ],
+          [
+            "live_https_sites_vm_jit_native_parity",
+            "requires outbound internet"
+          ],
+          [
+            "multi_pkg_differential_trial_100k",
+            "1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace"
+          ],
+          [
+            "multi_pkg_warm_loop_100k",
+            "100,000-LOC 4-package incremental latency and RSS plateau benchmark"
+          ],
+          [
+            "single_file_100k_targets",
+            "single-file 100k sig/field_add/variant_add latency benchmark"
+          ],
+          [
+            "stage_profile",
+            "release-mode stage profile"
+          ],
+          [
+            "w2_columns_bench_emit_and_run",
+            "benchmark runner; invoke explicitly with -- --ignored --nocapture"
+          ],
+          [
+            "warm_loop_targets",
+            "focused warm-loop latency breakdown"
+          ]
+        ]
+      },
+      {
+        "command": "cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml",
+        "expected": "Wasm crate tests",
+        "exit_code": 0,
+        "duration_seconds": 58,
+        "log_sha256": "83a4c25fa860941b6dbdf496967680c8fc3d3df89dbbdd29793d0996072eee9a",
+        "log_bytes": 3364,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "passed": 10,
+        "failed": 0,
+        "ignored": 0,
+        "suites": 2
+      },
+      {
+        "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+        "expected": "strict clippy baseline",
+        "exit_code": 101,
+        "duration_seconds": 14,
+        "log_sha256": "2f4b9dc508d1d914cb4bcbd61e7d6ed603b66b06f0c29d88cd23c3af317d997e",
+        "log_bytes": 2847,
+        "build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+        "tail": [
+          "     |               ^^^^^^^^^^^^^",
+          "     |",
+          "     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_range_loop",
+          "     = note: `-D clippy::needless-range-loop` implied by `-D warnings`",
+          "     = help: to override `-D warnings` add `#[allow(clippy::needless_range_loop)]`",
+          "help: consider using an iterator and enumerate()",
+          "     |",
+          "1182 -     for fi in 0..func_count {",
+          "1182 +     for (fi, <item>) in already_verified.iter().enumerate().take(func_count) {",
+          "     |",
+          "error: could not compile `slime-mir` (lib) due to 3 previous errors",
+          "warning: build failed, waiting for other jobs to finish..."
+        ]
+      }
+    ],
+    "compiler_sha256": "f963b42892e953d00f87da399231cf757da37e487e8b187495eef50245437284",
+    "compiler_path": "target/release/slime",
+    "compiler_build_commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+    "local_check_summary": {
+      "passed": 7,
+      "failed": 12
+    },
+    "audit_0_0_10": {
+      "source_commit": "cdc18ee3c36aed33e01f7665327025b71faa9d04",
+      "check_py_recheck": {
+        "passed": 7,
+        "failed": 12,
+        "file": "docs/v0.1.0/evidence/0.0.10/recheck.txt"
+      },
+      "mac_workspace_audit": {
+        "totals_line": "TOTAL                   1336 passed  21 failed  10 ignored",
+        "passed": 1336,
+        "failed": 21,
+        "ignored": 10,
+        "file": "docs/v0.1.0/evidence/0.0.10/workspace.txt",
+        "failed_tests": [
+          "slime-cli src/main.rs  fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent",
+          "slime-cli tests/builtins_table_verify.rs  every_builtin_example_runs_on_every_claimed_target",
+          "slime-cli tests/city_diagnostics.rs  contextual_hints_are_consistent",
+          "slime-cli tests/fix_http_run_and_empty_replies.rs  http_client_framing_redirects_and_3backend_parity",
+          "slime-cli tests/fix_http_run_and_empty_replies.rs  https_tls_eof_large_body_downgrade_and_3backend_parity",
+          "slime-cli tests/main_result_return.rs  ticket21_main_result_http_error_shape_and_minimal_binary",
+          "slime-cli tests/specializations.rs  specialization_costs_follow_reuse_reachability_and_linked_bodies",
+          "slime-cli tests/ticket21_http.rs  twenty_line_http_server_holds_1000_open_conns_with_slow_client_isolation",
+          "slime-cli tests/ticket21_http.rs  slow_response_reader_does_not_head_of_line_block",
+          "slime-cli tests/ticket21_http.rs  slime_forall_http_fuzz_and_1m_native_parse_never_crash_or_hang",
+          "slime-cli tests/ticket21_http.rs  http_client_get_post_limits_grants_and_tls_verification",
+          "slime-db tests/db_suite.rs  moved_declaration_relowers_generated_table_callback",
+          "slime-db tests/db_suite.rs  semantic_queries_on_golden_particle_arena_and_landing_flight",
+          "slime-llvm tests/t18_asin_acos_parity.rs  t18_asin_acos_four_backend_bit_exact_and_fast_math_and_zero_bytes",
+          "slime-lower tests/print_parity.rs  unused_print_emits_zero_helpers_or_imports",
+          "slime-lower tests/t06_repo_bench.rs  t06_repo_400loc_parity_and_native_lookup_benchmark",
+          "slime-lsp tests/lsp_e2e.rs  full_lsp_session_over_stdio_framing_on_golden_examples",
+          "slime-mir tests/passes.rs  ownership_check_scales_near_linearly_4x_size_within_5x_time",
+          "slime-stdlib tests/stdlib_check.rs  all_std_modules_parse_format_roundtrip_and_type_check",
+          "slime-stdlib tests/stdlib_check.rs  execute_all_bundled_tests",
+          "slime-stdlib tests/v05_stdlib.rs  v05_std_modules_check_clean_and_pass_tests_zero_alloc"
+        ]
+      },
+      "everyday_exam": {
+        "score": "30/40 unchanged across VM, JIT and native; 31 passed checking",
+        "file": "docs/v0.1.0/evidence/0.0.10/everyday.txt"
+      },
+      "linux_review": {
+        "tickets": "16 of 28 passed, 10 unfinished, 2 failed",
+        "programs": "12 of 257 test programs failing",
+        "file": "docs/v0.1.0/evidence/0.0.10/README.md"
+      },
+      "evidence_hashes": {
+        "README.md": "ed171fa8a533f76457de05f4b01f1253c9828a67bd27cd6ba5d03dc232c4bf9a",
+        "recheck.txt": "8d3dc91fba8e44985ec3cd9b14395114fb83195cca7cc17ba15257f75c83aa53",
+        "workspace.txt": "521b729a5f50a16ed6d33229485e1d491d18a7fe977ab6c18078eed2fb108963",
+        "everyday.txt": "34550d16f00708b7599c45fb0fca4410e5a067ab284a826b01b5b732beb2e4bb"
+      }
+    }
+  },
+  "ci": {
+    "workflow": ".github/workflows/ci.yml",
+    "trigger_branches": [
+      "v*/integration",
+      "release/**"
+    ],
+    "full_campaign_events": [
+      "workflow_dispatch",
+      "push to v*/integration or release/**",
+      "push with release: commit message"
+    ],
+    "platforms": {
+      "linux": "ubuntu-24.04",
+      "macos_arm64": "macos-latest",
+      "macos_intel": "macos-15-intel (LLVM/Clang/LLD 23.1.7 from conda-forge; Homebrew no longer provides Intel macOS LLVM 23 bottles)",
+      "windows": "windows-latest"
+    },
+    "expected_jobs": [
+      "linux",
+      "macos-arm64",
+      "macos-intel",
+      "wasm-determinism",
+      "windows-msvc",
+      "cross-targets",
+      "desktop-package",
+      "windows-installer-verify",
+      "ci-self-check-linux",
+      "ci-self-check-macos-arm64",
+      "ci-self-check-macos-intel",
+      "ci-self-check-windows"
+    ],
+    "minimum_counts": {
+      "linux": { "tests_passed": 1420, "gates_passed": 23 },
+      "macos-arm64": { "tests_passed": 1367, "steps_passed": 2 },
+      "macos-intel": { "tests_passed": 1366, "steps_passed": 2 },
+      "windows-msvc": { "tests_passed": 4 },
+      "cross-targets": { "tests_passed": 6 },
+      "desktop-package": { "tests_passed": 6 },
+      "ci-self-check-linux": { "tests_passed": 24 },
+      "ci-self-check-macos-arm64": { "tests_passed": 24 },
+      "ci-self-check-macos-intel": { "tests_passed": 24 },
+      "ci-self-check-windows": { "tests_passed": 24 }
+    },
+    "expected_skips": [
+      {
+        "name": "cache_peak",
+        "reason": "run separately for an isolated Linux process memory high-water mark"
+      },
+      {
+        "name": "differential_trial",
+        "reason": "1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC"
+      },
+      {
+        "name": "editor_cache_memory",
+        "reason": "isolated editor cache memory observation"
+      },
+      {
+        "name": "large_edit_smoke",
+        "reason": "focused large-file index and diagnostic comparison"
+      },
+      {
+        "name": "live_https_sites_vm_jit_native_parity",
+        "reason": "requires outbound internet"
+      },
+      {
+        "name": "multi_pkg_differential_trial_100k",
+        "reason": "1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace"
+      },
+      {
+        "name": "multi_pkg_warm_loop_100k",
+        "reason": "100,000-LOC 4-package incremental latency and RSS plateau benchmark"
+      },
+      {
+        "name": "single_file_100k_targets",
+        "reason": "single-file 100k sig/field_add/variant_add latency benchmark"
+      },
+      {
+        "name": "stage_profile",
+        "reason": "release-mode stage profile"
+      },
+      {
+        "name": "w2_columns_bench_emit_and_run",
+        "reason": "benchmark runner; invoke explicitly with -- --ignored --nocapture"
+      },
+      {
+        "name": "warm_loop_targets",
+        "reason": "focused warm-loop latency breakdown"
+      }
+    ],
+    "expected_skips_note": "Named expected ignored tests with their exact source reasons; any other skipped test, unnamed ignored test, skipped job or missing job blocks promotion.",
+    "promotion_gate": {
+      "job": "promotion",
+      "check_context": "CI result (promotion gate)",
+      "result_artifact": "ci-result-<commit>",
+      "result_file": "ci-result.json",
+      "blocks_on": [
+        "failed job",
+        "missing result",
+        "stale commit",
+        "unexpected skip",
+        "skipped/cancelled job",
+        "failed tests or gates",
+        "missing counts",
+        "dependency hash mismatch"
+      ]
+    },
+    "manual_linux_qualification": {
+      "workflow": ".github/workflows/qualify-linux.yml",
+      "dispatch_input": "candidate (exact commit SHA, must equal checked-out ref)",
+      "publishes_release": false,
+      "result_artifact": "linux-qualification-result-<commit>"
+    },
+    "concurrency": "cancel-in-progress: false; group ci-${{ github.workflow }}-${{ github.sha }}; every commit keeps a complete result",
+    "dependent_jobs": [
+      "wasm-determinism",
+      "windows-installer-verify"
+    ],
+    "dependent_jobs_note": "Both use if: always(), tolerate missing downloaded artifacts, and still record and upload their own red/green result."
+  }
+}

@@ -359,6 +359,29 @@ fn moved_declaration_relowers_generated_table_callback() {
     let mut cold = SlimeDb::new();
     let reference = cold.set_file("callback.slime", &edited);
     assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    let warm_index = db.file_index(updated.file).unwrap();
+    let fresh_index = cold.file_index(reference.file).unwrap();
+    assert_eq!(warm_index.symbols, fresh_index.symbols);
+    assert_eq!(warm_index.hovers, fresh_index.hovers);
+    assert_eq!(warm_index.occurrences, fresh_index.occurrences);
+    assert_eq!(warm_index.scopes, fresh_index.scopes);
+    assert_eq!(warm_index.deps, fresh_index.deps);
+    for needle in ["rows.retain_mut", "row.n > 0u32", "rows.insert", "alpha", "beta", "count"] {
+        let off = find_offset(&edited, needle);
+        assert_eq!(db.goto_definition(updated.file, off), cold.goto_definition(reference.file, off), "{needle}");
+        assert_eq!(db.hover(updated.file, off), cold.hover(reference.file, off), "{needle}");
+        assert_eq!(db.references(updated.file, off), cold.references(reference.file, off), "{needle}");
+    }
+    let dotted = edited.replace("rows.len()", "rows..len()");
+    let dot_off = find_offset(&dotted, "rows..len()") + "rows".len() as u32 + 1;
+    let dotted_warm = db.set_file("callback_dot.slime", &dotted).file;
+    let dotted_clean = cold.set_file("callback_dot.slime", &dotted).file;
+    let warm_completions = db.completions(dotted_warm, dot_off);
+    assert_eq!(warm_completions, cold.completions(dotted_clean, dot_off));
+    assert!(
+        warm_completions.iter().any(|c| c.label == "retain_mut"),
+        "expected retain_mut completion after move, got {warm_completions:?}"
+    );
     let warm = db.verified_mir(updated.file).unwrap();
     let fresh = cold.verified_mir(reference.file).unwrap();
     assert_eq!(warm.functions, fresh.functions);
