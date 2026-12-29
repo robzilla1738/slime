@@ -1,0 +1,16 @@
+pub fn main() uses { Clock } {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let n = AtomicU64.new(0u64)
+    let deadline = Clock.deadline_after_ns(1000000000u64)
+    tasks(max: 2u32) {
+        spawn {
+            match ch.recv_wait(deadline) {
+                RecvWaitResult.Item(v) => { let _ = n.fetch_add(v) },
+                _ => {},
+            }
+        }
+        spawn { let _ = n.fetch_add(1u64) }
+        spawn { let _ = ch.send(41u64) }
+    }
+    println(n.load())
+}

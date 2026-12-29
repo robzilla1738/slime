@@ -1,0 +1,35 @@
+{
+  "frozen_manifest_sha256": "f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088",
+  "original_16": {
+    "expected": 16,
+    "present": 0,
+    "status": "not_scored_external_people_check"
+  },
+  "sets": {
+    "new_24": {
+      "failed_ids": [
+        "33_roman_numerals",
+        "37_bracket_matcher",
+        "38_mini_template",
+        "39_http_loopback",
+        "40_zlib_roundtrip"
+      ],
+      "first_try_all3": 19,
+      "first_try_check": 20,
+      "total": 24
+    },
+    "reconstructed_original_16": {
+      "failed_ids": [
+        "03_dates",
+        "04_environment",
+        "07_web_page",
+        "10_sqlite",
+        "12_threads"
+      ],
+      "first_try_all3": 11,
+      "first_try_check": 11,
+      "total": 16
+    }
+  },
+  "slime_sha256": "46dfcbfff2048cab34e9bdd8e7dd60f150d88ff68286583e51d8973b0ba44406"
+}

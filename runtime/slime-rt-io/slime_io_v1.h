@@ -86,6 +86,13 @@ void slime_net_v1_destroy(slime_net_v1_t *net);
  * Return: 0 ready, -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
 typedef int (*slime_net_wait_fn)(int fd, short events, uint64_t deadline_ns, short *out_revents);
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook);
+/* Optional cooperative multi-descriptor wait hook used by Net.wait when the
+ * shared reactor cannot park the calling task. Return: 0 ready (out_revents
+ * filled), -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
+typedef int (*slime_net_wait_many_fn)(const int *fds, const short *events,
+                                      short *out_revents, size_t count,
+                                      uint64_t deadline_ns);
+void slime_net_v1_set_wait_many_hook(slime_net_wait_many_fn hook);
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net);
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net);
 

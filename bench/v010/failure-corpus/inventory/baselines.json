@@ -1,0 +1,41 @@
+{
+  "schema": "slime-v010-baselines/1",
+  "v0.0.9/integration@4df2efce": {
+    "commit": "4df2efce6a3bf2460334b7be55e4fafe5d6c7248",
+    "branch": "v0.0.9/integration",
+    "role": "Preserved 0.0.9 reference snapshot; comparison baseline.",
+    "built_for_this_order": true,
+    "notes": "Built in an isolated source/target directory for R02 baseline proof. Compiler behavior is the 0.0.9 snapshot.",
+    "slime_sha256": "a8d040134b1f852127be07c3445fff560745eed36d83aa5641775b61c5f85aa8",
+    "slime_version": "slime 0.0.8 (0.0.9 snapshot)",
+    "observation_file": "inventory/baseline_4df2efce.json",
+    "build_time": "7m 30s"
+  },
+  "v0.0.10/integration@cdc18ee3": {
+    "commit": "cdc18ee3c36aed33e01f7665327025b71faa9d04",
+    "branch": "v0.0.10/integration",
+    "role": "Reference snapshot named by the v0.1.0 plan and the 0.0.10 audit.",
+    "built_for_this_order": false,
+    "compiler_identical_to": "v0.1.0/integration@be386d0b",
+    "notes": "No files under crates/, runtime/, std/, apps/, bench/ or packages/ differ between cdc18ee3 and be386d0b; the later commit only adds docs/v0.1.0, workflow and repository-instruction files."
+  },
+  "v0.1.0/integration@be386d0b": {
+    "commit": "be386d0b9dade3ce6c16d885163c08ee14a66008",
+    "branch": "v0.1.0/integration",
+    "role": "Starting baseline for repair orders R01-R18.",
+    "built_for_this_order": true,
+    "compiler_identical_to": "v0.0.10/integration@cdc18ee3",
+    "notes": "Compiler source is identical to cdc18ee3; observations recorded for this build apply to both.",
+    "slime_sha256": "46dfcbfff2048cab34e9bdd8e7dd60f150d88ff68286583e51d8973b0ba44406",
+    "slime_version": "slime 0.0.10",
+    "observation_file": "inventory/baseline_be386d0b.json",
+    "build_time": "8m 07s"
+  },
+  "v0.0.10/8a355dd6": {
+    "commit": "8a355dd6a4b15ddf00e624c189879a71a59dd175",
+    "branch": "v0.0.10/integration history",
+    "role": "Earlier 0.0.10 development candidate referenced by the audit for some Linux checks.",
+    "built_for_this_order": false,
+    "notes": "Historical context only; not built for R02. The audit records that move.slime was accepted before cdc18ee3 closed owner moves with live views."
+  }
+}

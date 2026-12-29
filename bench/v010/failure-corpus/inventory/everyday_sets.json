@@ -1,0 +1,497 @@
+{
+  "schema": "slime-v010-everyday-inventory/1",
+  "frozen_exam_root": "bench/v009/everyday",
+  "frozen_manifest_sha256": "f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088",
+  "sets": {
+    "original_16": {
+      "source_label": "original_16",
+      "status": "missing_external_people_check",
+      "present": 0,
+      "expected": 16,
+      "description": "Original owner-authored everyday tasks. Not present in the repository or Boat snapshots; listed by source, never silently replaced by reconstructions or generated tasks.",
+      "entries": []
+    },
+    "reconstructed_original_16": {
+      "source_label": "original_16_reconstructed",
+      "description": "Reconstructed first drafts of the 16 original prompts; authored from public docs. Not the originals.",
+      "entries": [
+        {
+          "id": "01_calculator",
+          "source": "original_16_reconstructed",
+          "category": "arithmetic",
+          "prompt": "Write a calculator that evaluates integer +, -, *, / expressions and reports division by zero.",
+          "path": "orig/01_calculator/main.slime",
+          "kind": "file",
+          "expected_stdout": "42\n42\n42\n42\ndiv_zero\n",
+          "sha256": "2a3e6b68004ce192e4c4aadf089a9740a887e194bcfcca73d9a5d499598f00a9"
+        },
+        {
+          "id": "02_config_reader",
+          "source": "original_16_reconstructed",
+          "category": "fs_parsing",
+          "prompt": "Read a key=value config.ini file from a granted directory, ignoring comments, and print host, port, and mode.",
+          "path": "orig/02_config_reader",
+          "kind": "pkg",
+          "fs_files": {
+            "config.ini": "# sample config\nhost = example.org\nport = 9000\nmode = prod\n"
+          },
+          "expected_stdout": "host=example.org port=9000 mode=prod\n",
+          "sha256": "f65b395e20900a8314c6f1624caff1fad0b69e75b45ce57aa9ed6b259168d4bf"
+        },
+        {
+          "id": "03_dates",
+          "source": "original_16_reconstructed",
+          "category": "dates",
+          "prompt": "Implement leap years, days in month, adding days across month/year boundaries, and day-of-year.",
+          "path": "orig/03_dates",
+          "kind": "pkg",
+          "expected_stdout": "leap2024=true leap1900=false leap2000=true\nd2=2024-3-1 doy=61\nd3=2027-1-4 doy=4\n",
+          "sha256": "8b89f1d936754235fde0638529eb5bd96d5c8e6d398247725af76830d1bba27e"
+        },
+        {
+          "id": "04_environment",
+          "source": "original_16_reconstructed",
+          "category": "env",
+          "prompt": "Read environment variables SLIME_EXAM_APP and SLIME_EXAM_MISSING with fallback defaults.",
+          "path": "orig/04_environment/main.slime",
+          "kind": "file",
+          "env": {
+            "SLIME_EXAM_APP": "slime_cli"
+          },
+          "expected_stdout": "app=slime_cli\nmissing=fallback\n",
+          "sha256": "fd74be3713ecf7e3a5490f6726ac9c7b7a3bc3a917ddbb17c91200cf5f1d8984"
+        },
+        {
+          "id": "05_web_request",
+          "source": "original_16_reconstructed",
+          "category": "http_client",
+          "prompt": "Make an HTTP GET request to http://127.0.0.1:18765/hello and print the response body.",
+          "path": "orig/05_web_request/main.slime",
+          "kind": "file",
+          "grant_net": "loopback",
+          "http_fixture": {
+            "port": 18765,
+            "body": "hello from server\n"
+          },
+          "expected_stdout": "hello from server\n",
+          "sha256": "813c426d73effc215f16d72b6cf541731e81f9467918b4018390d61054b4979c"
+        },
+        {
+          "id": "06_guessing_game",
+          "source": "original_16_reconstructed",
+          "category": "control_flow",
+          "prompt": "Run a number guessing game against a secret value using a sequence of guesses and report attempts.",
+          "path": "orig/06_guessing_game",
+          "kind": "pkg",
+          "expected_stdout": "guess 50: too high\nguess 25: too low\nguess 40: too high\nguess 35: too low\nguess 37: correct in 5 tries\n",
+          "sha256": "e55d0fe55129d9156580eed4e1676f5d17122ef61c91fa4fa73d2aa0555897c5"
+        },
+        {
+          "id": "07_web_page",
+          "source": "original_16_reconstructed",
+          "category": "http_server",
+          "prompt": "Serve an HTML page over loopback HTTP and fetch it to verify the response body.",
+          "path": "orig/07_web_page",
+          "kind": "pkg",
+          "grant_net": "loopback",
+          "expected_stdout": "<!doctype html><html><head><title>Slime</title></head><body><h1>Hello, world!</h1></body></html>\n",
+          "sha256": "0fbb17f7ddfeaf03bb5402714248e29325c4be5d685506a484ef1f424217cb9f"
+        },
+        {
+          "id": "08_primes",
+          "source": "original_16_reconstructed",
+          "category": "math",
+          "prompt": "Count and sum all prime numbers below 50.",
+          "path": "orig/08_primes/main.slime",
+          "kind": "file",
+          "expected_stdout": "count=15\nsum=328\n",
+          "sha256": "b4a95c430d88b9926076816625530f2497bfa782594769220d5ca23bbfd33b1c"
+        },
+        {
+          "id": "09_shapes",
+          "source": "original_16_reconstructed",
+          "category": "multi_file",
+          "prompt": "Multi-file geometry package computing area and perimeter of Circle, Rect, and RightTri.",
+          "path": "orig/09_shapes",
+          "kind": "pkg",
+          "expected_stdout": "area=28.27 perim=18.85\narea=20.00 perim=18.00\narea=6.00 perim=12.00\ntotal_area=54.27 total_perim=48.85\n",
+          "sha256": "52c69dcc91c94fed0a3a0ef6f9aa55b65ad6055538a35beab09d7ea353a21c56"
+        },
+        {
+          "id": "10_sqlite",
+          "source": "original_16_reconstructed",
+          "category": "sqlite",
+          "prompt": "Open an in-memory SQLite database, create a table, insert a row, and query it back.",
+          "path": "orig/10_sqlite",
+          "kind": "pkg",
+          "grant_db": ":memory:",
+          "expected_stdout": "1:bolt:12\n",
+          "sha256": "5b36dbd36e237910e8b55438b14299a6106cb18dc688c8a41d172b9af134f8b9"
+        },
+        {
+          "id": "11_stack",
+          "source": "original_16_reconstructed",
+          "category": "generics",
+          "prompt": "Implement a generic Stack<T> constructed with Stack.<i32>.new() and test push/pop/len.",
+          "path": "orig/11_stack/main.slime",
+          "kind": "file",
+          "expected_stdout": "3\n30\n20\n10\n0\n",
+          "sha256": "375949b7984204f03e95870766a2b6507fa45c433156440e38dff8ea45aba7f1"
+        },
+        {
+          "id": "12_threads",
+          "source": "original_16_reconstructed",
+          "category": "concurrency",
+          "prompt": "Spawn tasks inside a loop to sum squares 1..=8 atomically.",
+          "path": "orig/12_threads/main.slime",
+          "kind": "file",
+          "expected_stdout": "204\n",
+          "sha256": "1273a5d763485514d70e2be563e85b95dfd71d418e8e82df574e48af29d4740d"
+        },
+        {
+          "id": "13_todo_list",
+          "source": "original_16_reconstructed",
+          "category": "lists",
+          "prompt": "Manage a to-do list of owned items: add, mark done, remove, and print remaining items.",
+          "path": "orig/13_todo_list",
+          "kind": "pkg",
+          "expected_stdout": "[x] write tests\n[ ] ship release\nopen=1 total=2\n",
+          "sha256": "04e0c80fb4ebadc6588890afe79656bab5e5dbc51818df6486713ea7ae355e93"
+        },
+        {
+          "id": "14_tree",
+          "source": "original_16_reconstructed",
+          "category": "recursive_types",
+          "prompt": "Build a binary tree using Box<Tree> and compute the sum of all node values.",
+          "path": "orig/14_tree/main.slime",
+          "kind": "file",
+          "expected_stdout": "27\n",
+          "sha256": "2d1dd65cad7eff94ce6667d324fe3a330d74fd01d8bb99fb02827d2dd7268aed"
+        },
+        {
+          "id": "15_word_count",
+          "source": "original_16_reconstructed",
+          "category": "fs_text",
+          "prompt": "Read sample.txt from a granted directory and report line count, word count, unique words, and occurrences of 'the'.",
+          "path": "orig/15_word_count",
+          "kind": "pkg",
+          "fs_files": {
+            "sample.txt": "the quick brown fox\njumps over the lazy dog\n"
+          },
+          "expected_stdout": "lines=2 words=9 unique=8 the=2\n",
+          "sha256": "98a82718482c36bcc51aaf97ccab5d789c3dadd5697487f5a386f33076eb9eeb"
+        },
+        {
+          "id": "16_fizzbuzz",
+          "source": "original_16_reconstructed",
+          "category": "control_flow",
+          "prompt": "Print FizzBuzz for integers 1 through 20.",
+          "path": "orig/16_fizzbuzz/main.slime",
+          "kind": "file",
+          "expected_stdout": "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n16\n17\nFizz\n19\nBuzz\n",
+          "sha256": "c4f2f329d12e3d57862583e91ad50f509721d2df03f129a24769ce19d48f39df"
+        }
+      ]
+    },
+    "new_24": {
+      "source_label": "new_24",
+      "description": "24 new everyday tasks 17-40 authored with the frozen exam.",
+      "entries": [
+        {
+          "id": "17_unit_converter",
+          "source": "new_24",
+          "category": "enums",
+          "prompt": "Convert temperatures (C/F/K) and distances (Km/Mi) with typed enums and exhaustive match.",
+          "path": "orig/17_unit_converter/main.slime",
+          "kind": "file",
+          "expected_stdout": "212\n27315\n621\n805\n",
+          "sha256": "6dfe26471263d0665873f8c408c7b8182f12054452834c3b07dd8580854534d8"
+        },
+        {
+          "id": "18_shopping_cart",
+          "source": "new_24",
+          "category": "lists",
+          "prompt": "Compute line totals, subtotal, 10% bulk discount, 8% tax, and final total for a Vec<CartItem>.",
+          "path": "orig/18_shopping_cart",
+          "kind": "pkg",
+          "expected_stdout": "apples: 4 x 125 = 500\nbread: 2 x 350 = 700\ncoffee: 1 x 1200 = 1200\nsubtotal=2400 discount=240 tax=173 total=2333\n",
+          "sha256": "00781d38766cb62f9d997664316a5002e3db67c3490cfec49be6ec29101a44ba"
+        },
+        {
+          "id": "19_grade_stats",
+          "source": "new_24",
+          "category": "maps_sorting",
+          "prompt": "Sort exam scores and print count, min, max, mean, median, and letter-grade histogram.",
+          "path": "orig/19_grade_stats",
+          "kind": "pkg",
+          "expected_stdout": "count=8 min=55 max=95 avg=78.12 median=80.0\nA:2\nB:2\nC:2\nD:1\nF:1\n",
+          "sha256": "4b383deabdf3d674e46c20c8152298ca58eed1963de9acee3d948cb86311d381"
+        },
+        {
+          "id": "20_unique_tags",
+          "source": "new_24",
+          "category": "sets_sorting",
+          "prompt": "Normalize, deduplicate with Set<String>, and sort a list of tags, reporting unique and duplicate counts.",
+          "path": "orig/20_unique_tags/main.slime",
+          "kind": "file",
+          "expected_stdout": "unique=5\ndups=4\nc\ngo\nrust\nslime\nzig\n",
+          "sha256": "f02fed6ceb7ea02952d1fb222422069d60a048f8f9123fbf69296f9b21757dd5"
+        },
+        {
+          "id": "21_kv_store",
+          "source": "new_24",
+          "category": "maps_option",
+          "prompt": "Process PUT/GET/DEL/COUNT commands against an in-memory Map<String, String>.",
+          "path": "orig/21_kv_store/main.slime",
+          "kind": "file",
+          "expected_stdout": "OK\nOK\nlocalhost\nMISS\nOK\n127.0.0.1\nDELETED\nMISS\n1\n",
+          "sha256": "c84379bffcac5d1e11d3f614e64ffeeb81ad6e958537db3804ea189a38d7fb13"
+        },
+        {
+          "id": "22_log_analyzer",
+          "source": "new_24",
+          "category": "logs_maps",
+          "prompt": "Parse structured log lines, count INFO/WARN/ERROR, compute avg/max latency, and list error services.",
+          "path": "orig/22_log_analyzer",
+          "kind": "pkg",
+          "expected_stdout": "INFO=3 WARN=1 ERROR=2 avg_ms=105 max_ms=320\nerror_service=db\nerror_service=auth\n",
+          "sha256": "9cc43fa1f3a264671281d2ce81d7bb22e0add35f7db4377c2af17df6c3a7bb07"
+        },
+        {
+          "id": "23_csv_summary",
+          "source": "new_24",
+          "category": "csv",
+          "prompt": "Parse CSV sales rows, aggregate revenue per item in a map, and report the top seller and grand total.",
+          "path": "orig/23_csv_summary",
+          "kind": "pkg",
+          "expected_stdout": "pen=2250\nnotebook=3600\neraser=600\ntop=notebook total=6450\n",
+          "sha256": "0719707112ea6a074065833deac6adcefe6f9b5fbd033bc492bde6c1ec045ebd"
+        },
+        {
+          "id": "24_json_api_parse",
+          "source": "new_24",
+          "category": "json",
+          "prompt": "Decode a JSON API user object into a typed struct using std.serde and print its fields.",
+          "path": "orig/24_json_api_parse",
+          "kind": "pkg",
+          "expected_stdout": "id=42 name=Ada active=true score=98.5\n",
+          "sha256": "0e4d054d41c362baa335308010b3ae0608d350d78f6a9c3268e02ac8f2543301"
+        },
+        {
+          "id": "25_json_roundtrip",
+          "source": "new_24",
+          "category": "json",
+          "prompt": "Encode a config struct to JSON and decode it back, verifying field equality.",
+          "path": "orig/25_json_roundtrip",
+          "kind": "pkg",
+          "expected_stdout": "json={\"name\":\"worker\",\"port\":8080,\"retries\":3,\"enabled\":true}\nmatch=true\n",
+          "sha256": "e0a748d9df8cbd769fde0bb79c0696cd0d119040763ea5c1489ee4afa4fb58dd"
+        },
+        {
+          "id": "26_iter_pipeline",
+          "source": "new_24",
+          "category": "iterators",
+          "prompt": "Use iter().filter().map().fold() to sum squares of positive even numbers and count positives.",
+          "path": "orig/26_iter_pipeline/main.slime",
+          "kind": "file",
+          "expected_stdout": "156\n6\n",
+          "sha256": "52eef34ae52eed3484edebf4485cd3a21a93487d23f98520d51a38a8d25ddbca"
+        },
+        {
+          "id": "27_result_chain",
+          "source": "new_24",
+          "category": "result_try",
+          "prompt": "Validate host, port, and timeout using Result<T, ConfigErr> and postfix ?.",
+          "path": "orig/27_result_chain/main.slime",
+          "kind": "file",
+          "expected_stdout": "ok:example.com:443:5000\nerr:empty_host\nerr:bad_port\nerr:timeout_range\n",
+          "sha256": "f6f30257962fec7ed3acfbaaafec28c06d0fc91af38274112caf6dd98049d3ad"
+        },
+        {
+          "id": "28_multi_file_ledger",
+          "source": "new_24",
+          "category": "multi_file",
+          "prompt": "Multi-file ledger tracking deposits and transfers with overdraft Result errors.",
+          "path": "orig/28_multi_file_ledger",
+          "kind": "pkg",
+          "expected_stdout": "t1=ok t2=insufficient alice=400 bob=450\n",
+          "sha256": "d2436e32e15ae253a0f6380f870e5299872b2b257dc4051854494f4fba2c45fd"
+        },
+        {
+          "id": "29_matrix_math",
+          "source": "new_24",
+          "category": "math",
+          "prompt": "Multiply two 3x3 integer matrices, transpose the first, and compute determinants.",
+          "path": "orig/29_matrix_math/main.slime",
+          "kind": "file",
+          "expected_stdout": "1\n26\n26\n4\n11\n5\n2\n",
+          "sha256": "afae7bafce7c15c90b5941ae092684e006baa8493dd80c917acf81336011d60c"
+        },
+        {
+          "id": "30_seeded_shuffle",
+          "source": "new_24",
+          "category": "random_math",
+          "prompt": "Use std.math.Rng(42) to simulate 60 die rolls and Fisher-Yates shuffle 0..10.",
+          "path": "orig/30_seeded_shuffle/main.slime",
+          "kind": "file",
+          "expected_stdout": "1:15\n2:12\n3:10\n4:10\n5:8\n6:5\n0\n6\n4\n1\n7\n",
+          "sha256": "76a64492ec19a43c44bb1719f6baf8fc3cfeb97c686835adf8f59fbfa471b15d"
+        },
+        {
+          "id": "31_rle_compress",
+          "source": "new_24",
+          "category": "text",
+          "prompt": "Run-length encode and decode an ASCII string and verify lossless compression.",
+          "path": "orig/31_rle_compress/main.slime",
+          "kind": "file",
+          "expected_stdout": "4A3B2C1D2A6E\nAAAABBBCCDAAEEEEEE\ntrue\ntrue\n",
+          "sha256": "23fc146c30ead350925463d068f50e3e0abf66b1c754913c6065c2535a62ef56"
+        },
+        {
+          "id": "32_palindrome_anagram",
+          "source": "new_24",
+          "category": "text",
+          "prompt": "Check palindromes (ignoring case/punctuation) and anagrams on sample pairs.",
+          "path": "orig/32_palindrome_anagram/main.slime",
+          "kind": "file",
+          "expected_stdout": "true\nfalse\ntrue\ntrue\nfalse\n",
+          "sha256": "cedf4d57e98901d9eb59f779c544465a5ac4d6bd0399a00f3bb9570e5603ba88"
+        },
+        {
+          "id": "33_roman_numerals",
+          "source": "new_24",
+          "category": "text",
+          "prompt": "Convert integers to Roman numerals and back, checking roundtrip equality.",
+          "path": "orig/33_roman_numerals/main.slime",
+          "kind": "file",
+          "expected_stdout": "IV=4\nIX=9\nXLII=42\nMCMXCIV=1994\nMMXXVI=2026\n",
+          "sha256": "f3561c73bd295a534327ddf02b9c047df25abd9003818c3b9d1580f5327d3a0a"
+        },
+        {
+          "id": "34_cli_flag_parser",
+          "source": "new_24",
+          "category": "cli_args",
+          "prompt": "Parse key=val CLI flags into a typed struct using std.cli.parse_flags.",
+          "path": "orig/34_cli_flag_parser",
+          "kind": "pkg",
+          "expected_stdout": "host=0.0.0.0 port=8443 workers=4 verbose=true\n",
+          "sha256": "66d6254ab93feb0595de8e995bfd84c4785ff5173bdd1fedf250b37954d93649"
+        },
+        {
+          "id": "35_binary_search_contacts",
+          "source": "new_24",
+          "category": "sorting_search",
+          "prompt": "Binary search a sorted Vec<Contact> by name and print phone numbers or not_found.",
+          "path": "orig/35_binary_search_contacts/main.slime",
+          "kind": "file",
+          "expected_stdout": "carol:555-0103\neve:not_found\nalice:555-0101\n",
+          "sha256": "25db60768a0aa2836ccbd88b0eb3e1eca4859c00fab97e5fa2c0f07e6df41606"
+        },
+        {
+          "id": "36_interval_merge",
+          "source": "new_24",
+          "category": "sorting_lists",
+          "prompt": "Sort and merge overlapping [start, end) intervals and print merged ranges and total covered length.",
+          "path": "orig/36_interval_merge/main.slime",
+          "kind": "file",
+          "expected_stdout": "1-6\n8-12\n15-18\ncovered=12\n",
+          "sha256": "e8feb2cf13f273674fa6c8df041b4ec421fa84a05bc9b9eeff672bfc503aa00f"
+        },
+        {
+          "id": "37_bracket_matcher",
+          "source": "new_24",
+          "category": "lists_result",
+          "prompt": "Validate balanced (), [], {} brackets and report mismatch or unclosed byte index.",
+          "path": "orig/37_bracket_matcher/main.slime",
+          "kind": "file",
+          "expected_stdout": "ok\nmismatch:2\nunclosed:0\nok\n",
+          "sha256": "23a042fc4a763ca497eb9678bf91b90091734ed370a837fbd6d2bb82405b3ce3"
+        },
+        {
+          "id": "38_mini_template",
+          "source": "new_24",
+          "category": "text_maps",
+          "prompt": "Render {{key}} template placeholders from a Map<String, String> and report missing keys.",
+          "path": "orig/38_mini_template/main.slime",
+          "kind": "file",
+          "expected_stdout": "Hello Ada, you have 3 items.\nmissing:missing\n",
+          "sha256": "b4898c3ebb35368f7c66bb25df399e362c3b42ae754996b9fd2338c84cb45c23"
+        },
+        {
+          "id": "39_http_loopback",
+          "source": "new_24",
+          "category": "http_json",
+          "prompt": "Run a loopback HTTP JSON server and client concurrently using tasks and print the JSON body.",
+          "path": "orig/39_http_loopback",
+          "kind": "pkg",
+          "grant_net": "loopback",
+          "expected_stdout": "{\"ok\":true}\n",
+          "sha256": "17eec99801a69692d7944da42e3d974024c11937fafde1eee35ae31ec6f21e0f"
+        },
+        {
+          "id": "40_zlib_roundtrip",
+          "source": "new_24",
+          "category": "c_ffi",
+          "prompt": "Compress and decompress text via C zlib (trusted package with links = [\"z\"]) and verify roundtrip.",
+          "path": "orig/40_zlib_roundtrip",
+          "kind": "pkg",
+          "expected_stdout": "rc1=0 rc2=0 smaller=true same=true\n",
+          "sha256": "abb922274f47a9709a13194a5008bcf0468be1abe7f488c7b853deed9bcb024d"
+        }
+      ]
+    }
+  },
+  "set_counts": {
+    "reconstructed_original_16": 16,
+    "new_24": 24
+  },
+  "missing_original_tasks": {
+    "status": "missing_external_people_check",
+    "source": "Original 16 owner-authored everyday tasks (slime-v009/everyday originals)",
+    "expected": 16,
+    "present": 0,
+    "note": "bench/v009/everyday/README.md states the original files were not present on disk or in Boat snapshots. Entries 01-16 are reconstructions and are kept in their own set; they are not substituted for the originals. Earlier reported original score was 3/16 on an earlier build; rerun only if originals become available.",
+    "cannot_be_replaced_by": "reconstructed or generated tasks; rebuilt sets are scored separately"
+  },
+  "included_superseded_results": {
+    "baseline_ab8914e5.json": {
+      "path": "bench/v009/everyday/baseline_ab8914e5.json",
+      "sha256": "d36a81fe47f0fbb2b56c4ffd30507e83c01d5cd00602aa0316d534ba1663ad2a",
+      "summary": {
+        "total": 40,
+        "first_try_check": 15,
+        "first_try_vm": 13,
+        "first_try_jit": 13,
+        "first_try_native": 13,
+        "first_try_all3": 13,
+        "one_fix_all3": 14
+      },
+      "note": "Superseded exam-authoring baseline; preserved unchanged, not the v0.1.0 baseline."
+    }
+  },
+  "recorded_cdc18ee3_results": {
+    "source": "docs/v0.1.0/evidence/0.0.10/everyday.txt",
+    "sha256": "34550d16f00708b7599c45fb0fca4410e5a067ab284a826b01b5b732beb2e4bb",
+    "summary": {
+      "total": 40,
+      "check": 31,
+      "vm": 30,
+      "jit": 30,
+      "native": 30,
+      "first_try_all3": 30,
+      "one_fix_all3": 31
+    },
+    "note": "Recorded audit result on cdc18ee3 for the frozen 40-program corpus. The 30/40 result belongs to this corpus; reconstructions are not counted as originals."
+  },
+  "literature_baseline_note": "HANDOFF.md records 26/40 at the v0.0.9 snapshot 4df2efce; R01 owns re-running the baseline build. R02 records the source without replacing any task.",
+  "frozen_files": {
+    "manifest.json": "f0a90bab0a0b77ab254d1c79c61f4abd6e384de7a0ff96080c71cc192b086088",
+    "run_exam.py": "17648b9bc0d10a1ae9deec414f647e877563dc80e2d3bb5006338d26d51d4cf7",
+    "README.md": "6017022d94b0d2e243916e1ccbb7f4372963e88a65ad2bcff609bde436796352",
+    "baseline_ab8914e5.json": "d36a81fe47f0fbb2b56c4ffd30507e83c01d5cd00602aa0316d534ba1663ad2a"
+  },
+  "invalid_tasks": {
+    "present": 0,
+    "note": "The frozen 40-program manifest contains 40 valid tasks and no invalid tasks. Any historical invalid everyday inputs would belong to the missing original set and are listed by source, not invented or silently replaced."
+  }
+}

@@ -784,6 +784,18 @@ impl NetHandleCap for OsNet {
             self.stream_handles.live_count(),
         )
     }
+
+    #[cfg(unix)]
+    fn poll_fd_listener(&self, listener: ListenerHandle) -> Option<i32> {
+        use std::os::unix::io::AsRawFd;
+        self.listener_handles.get(listener.0).ok().map(|l| l.as_raw_fd())
+    }
+
+    #[cfg(unix)]
+    fn poll_fd_stream(&self, stream: StreamHandle, _write: bool) -> Option<i32> {
+        use std::os::unix::io::AsRawFd;
+        self.stream_handles.get(stream.0).ok().map(|e| e.stream.as_raw_fd())
+    }
 }
 
 impl NetCap for OsNet {

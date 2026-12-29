@@ -1,0 +1,12 @@
+struct Revision { author: String, bytes: i32 }
+
+pub fn main() {
+    let mut revisions: Vec<Revision> = Vec.new()
+    revisions.push(Revision { author: String.from("c"), bytes: 30 })
+    revisions.push(Revision { author: String.from("a"), bytes: 10 })
+    revisions.push(Revision { author: String.from("b"), bytes: 20 })
+    revisions.sort_by(|a, b| a.bytes < b.bytes)
+    for r in revisions {
+        println("{r.author} {r.bytes}")
+    }
+}

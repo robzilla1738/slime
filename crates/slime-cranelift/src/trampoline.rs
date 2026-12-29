@@ -23,7 +23,18 @@
 //! | 14 | `DynamicLib` (`dlopen`/`dlsym`/`dlclose`) | Loads OS shared libraries and resolves raw C function pointers for Cranelift JIT `extern "c"` calls | Valid null-terminated library/symbol paths; handle stays alive as long as any resolved pointer is invoked; caller supplies matching C ABI signature. | `trampoline.rs` | `Drop` calls `dlclose(handle)`. | `tests/t13_dlopen_ffi.rs` |
 //! | 15 | `fiber::TaskFiber` | Heap-pinned `Box<TaskFiber>` with `mmap`/`mprotect`/`munmap` 256 KiB guard-paged stack + `global_asm!` register swap (`aarch64`/`x86_64`); explicit `FiberHandle` on `JitHostState` (zero TLS) | Exclusively owned by one `TaskPool` entry at a time; never caches thread-locals across `yield_pending`; never holds mutex guards across swap; x86_64 enters with `rsp % 16 == 8`. | `conc.rs` (`run_tasks_on_pool`) | `Drop` calls `munmap`. | `chan_v007_wait_progress_and_non_scalar_payloads` |
 //! | 16 | `build_extern_c_thunks` | Compiles C-ABI Cranelift thunks invoking `dlsym`'d pointers for `slime-vm` `ExternCRegistry` | Caller guarantees `addr` matches `ext`'s C ABI signature and keeps backing `DynamicLib` alive for the closure lifetime; `Arc<OwnedJitModule>` pins RX pages until last closure drops. | `trampoline.rs` | `OwnedJitModule::drop` frees RX pages. | `ticket23_c_interop` |
+//! | 17 | `poll_descriptors` | POSIX poll | The slice is exclusively borrowed through the call. No pointer is retained. | `net_wait.rs` | Slice borrow ends on return | `ticket27_net_wait` |
 #![allow(unsafe_code)]
+
+#[cfg(unix)]
+pub(crate) fn poll_descriptors(fds: &mut [libc::pollfd], timeout_ms: i32) -> std::io::Result<()> {
+    let count = libc::nfds_t::try_from(fds.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: fds is writable for exactly count entries until poll returns.
+    if unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -1219,8 +1230,6 @@ pub(crate) mod allocation_probe;
 /// Releases the fixed `TaskPool` worker thread immediately without spawning extra OS threads
 /// or reading `thread_local!` state across migrations.
 pub(crate) mod fiber {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use slime_tasks::TaskId;
 
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -1228,6 +1237,8 @@ pub(crate) mod fiber {
         use super::*;
         use std::ffi::c_void;
         use std::ptr;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
 
         const PROT_NONE: i32 = 0;
         const PROT_READ: i32 = 1;
