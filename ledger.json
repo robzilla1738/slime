@@ -171,23 +171,6 @@
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
   },
-  "R13": {
-   "agent": "flint",
-   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
-   "since": "2026-12-29T04:41:56Z",
-   "until": "2026-12-29T17:33:43Z",
-   "writes": [
-    "crates/slime-db/src/codelens.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/fix_ctx.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/index/relocate.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-db/tests/db_suite.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-lsp/tests/lsp_e2e.rs"
-   ]
-  },
   "R14": {
    "agent": "nix",
    "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
@@ -309,6 +292,25 @@
     "crates/slime-mir/src/verify.rs",
     "crates/slime-vm/src/vm.rs",
     "docs/spec/01-grammar-and-types.md"
+   ]
+  },
+  "R13": {
+   "agent": "flint",
+   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
+   "commit": "da7f905a4287bb658ff4b19353e330601989bfaf",
+   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
+   "since": "2026-12-29T04:41:56Z",
+   "submitted": "2026-12-29T06:49:56Z",
+   "writes": [
+    "crates/slime-db/src/codelens.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/src/fix_ctx.rs",
+    "crates/slime-db/src/index.rs",
+    "crates/slime-db/src/index/relocate.rs",
+    "crates/slime-db/src/patch.rs",
+    "crates/slime-db/tests/db_suite.rs",
+    "crates/slime-hir/src/hir.rs",
+    "crates/slime-lsp/tests/lsp_e2e.rs"
    ]
   },
   "R15": {
