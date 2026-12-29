@@ -133,6 +133,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
    "reviewer": "cypress"
   },
+  "R13": {
+   "at": "2026-12-29T13:18:46Z",
+   "author": "elmwood",
+   "commit": "0c2c873e20756085b4eca404fb8464be3f2fd500",
+   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
+   "reviewer": "cypress"
+  },
   "R14": {
    "at": "2026-12-29T07:23:28Z",
    "author": "nix",
@@ -330,33 +337,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "R13": {
-   "agent": "elmwood",
-   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
-   "commit": "c2f2d9231777ac23335851e543da9b7e00734db1",
-   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
-   "since": "2026-12-29T13:05:49Z",
-   "submitted": "2026-12-29T13:12:40Z",
-   "writes": [
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-db/src/codelens.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/fix_ctx.rs",
-    "crates/slime-db/src/hash.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/index/relative.rs",
-    "crates/slime-db/src/index/relocate.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-db/tests/db_suite.rs",
-    "crates/slime-db/tests/editor_identity.rs",
-    "crates/slime-db/tests/r13_repo_attack.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-lower/src/collections.rs",
-    "crates/slime-lsp/tests/lsp_e2e.rs",
-    "tools/ci.sh"
-   ]
-  }
- }
+ "review": {}
 }
