@@ -207,28 +207,6 @@
     "docs/spec/01-grammar-and-types.md"
    ]
   },
-  "R13": {
-   "agent": "flint",
-   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
-   "commit": "da7f905a4287bb658ff4b19353e330601989bfaf",
-   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
-   "returned": "Two failing new adversarial cases (repro tests in reviewer worktree crates/slime-db/tests/papaya_r13_review.rs). (1) Regression introduced by R13: HirModule::is_std_def's (span.start,span.end,name) heuristic hides legitimate user non-fn declarations when the same byte span/name matches a declaration in a loaded embedded std module. Repro: user file whose prefix is verbatim std/color.slime through '@copy pub struct Rgba { ... }' (identical offsets) followed by 'use std.color.{palette_neon}' and 'fn main() { let c = palette_neon(0u32)\\n let _ = c.r }'. On branch, document_symbols=['main'] and Rgba hover/references are gone; on base be386d0b, Rgba is indexed and test user_declaration_copied_at_std_module_offsets_is_still_indexed passes. (2) Moving a function that contains a nested block fn still loses tail navigation: start warm with 'fn outer(i: u32) -> u32 { let mut v = i\\n fn probe_a(x: u32) -> u32 { x + 1u32 }\\n probe_a(v) }\\nfn other() -> u32 { 4u32 }\\n' then set_file to the same with 'fn other' first. warm.file_index hovers lacks the tail entries Span(108..118) label 'expr' and Span(116..117) label 'v' that a fresh SlimeDb has; diagnostics/MIR match but warm!=fresh FileIndex (hovers/occurrences). Overlapping shifts outer(__slime_local nesting) make lookup/failed_shifts attribute tail spans to the inner shift and drop them while outer stays kept/reindexed only inner. Test moving_function_with_nested_block_fn_keeps_tail_navigation fails on branch (and on base, so inherited within R13's move scope). Reruns otherwise pass: db 39+8+2+7+1, lsp 6/3/5, clippy scoped, warm <30ms guard, 10k mixed edits (72.86s), 100k repo attack (930 files, 267.60s), failing base panic relocate.rs:225 reproduced.",
-   "since": "2026-12-29T04:41:56Z",
-   "submitted": "2026-12-29T06:49:56Z",
-   "until": "2026-12-29T19:15:15Z",
-   "writes": [
-    "crates/slime-db/src/codelens.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/fix_ctx.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/index/relocate.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-db/tests/db_suite.rs",
-    "crates/slime-hir/src/hir.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-lsp/tests/lsp_e2e.rs"
-   ]
-  },
   "R15": {
    "agent": "pine",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
@@ -322,6 +300,27 @@
    "returned": "Named-argument reordering bypasses helper return provenance in storage_place_paths. slime check accepts (0 errors, exit 0) `fn pick(tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer { outer.get_mut(0usize).unwrap() } fn bad() { let mut s = String.from(\"alpha\"); let mut outer: Vec<Vec<str>> = Vec.new(); outer.push([\"static\"]); pick(outer: mut outer, tag: 1)[0usize] = s.as_str(); s.clear(); println(outer[0][0]) }`, while the same call with positional or param-order labels `pick(tag: 1, outer: mut outer)` is refused with E0404. The same bypass occurs on a helper method `k.pick(outer: mut outer, tag: 1)[0usize] = s.as_str()`. After `s.clear(); s.push_str(\"omega omega omega omega omega omega omega omega\")`, the accepted program runs on VM/JIT/native with stale/corrupt output (VM prints `omega`, JIT/native garbage). storage_place_paths Call/MethodCall branch indexes sig.return_loans by positional arg index i and ignores HirCallArg.label, unlike signature_storage_effects which maps labels to parameter slots, so reordered labeled args resolve the borrowed param to the integer literal (no place) and record nothing. All prior exact repros are now refused and slime-check tests/clippy pass.",
    "since": "2026-12-29T04:41:59Z",
    "submitted": "2026-12-29T07:14:07Z"
+  },
+  "R13": {
+   "agent": "flint",
+   "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
+   "commit": "59bfab3d4a03359b9b46e5a3827b6a3012b98b94",
+   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
+   "returned": "Two failing new adversarial cases (repro tests in reviewer worktree crates/slime-db/tests/papaya_r13_review.rs). (1) Regression introduced by R13: HirModule::is_std_def's (span.start,span.end,name) heuristic hides legitimate user non-fn declarations when the same byte span/name matches a declaration in a loaded embedded std module. Repro: user file whose prefix is verbatim std/color.slime through '@copy pub struct Rgba { ... }' (identical offsets) followed by 'use std.color.{palette_neon}' and 'fn main() { let c = palette_neon(0u32)\\n let _ = c.r }'. On branch, document_symbols=['main'] and Rgba hover/references are gone; on base be386d0b, Rgba is indexed and test user_declaration_copied_at_std_module_offsets_is_still_indexed passes. (2) Moving a function that contains a nested block fn still loses tail navigation: start warm with 'fn outer(i: u32) -> u32 { let mut v = i\\n fn probe_a(x: u32) -> u32 { x + 1u32 }\\n probe_a(v) }\\nfn other() -> u32 { 4u32 }\\n' then set_file to the same with 'fn other' first. warm.file_index hovers lacks the tail entries Span(108..118) label 'expr' and Span(116..117) label 'v' that a fresh SlimeDb has; diagnostics/MIR match but warm!=fresh FileIndex (hovers/occurrences). Overlapping shifts outer(__slime_local nesting) make lookup/failed_shifts attribute tail spans to the inner shift and drop them while outer stays kept/reindexed only inner. Test moving_function_with_nested_block_fn_keeps_tail_navigation fails on branch (and on base, so inherited within R13's move scope). Reruns otherwise pass: db 39+8+2+7+1, lsp 6/3/5, clippy scoped, warm <30ms guard, 10k mixed edits (72.86s), 100k repo attack (930 files, 267.60s), failing base panic relocate.rs:225 reproduced.",
+   "since": "2026-12-29T04:41:56Z",
+   "submitted": "2026-12-29T07:26:18Z",
+   "writes": [
+    "crates/slime-db/src/codelens.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/src/fix_ctx.rs",
+    "crates/slime-db/src/index.rs",
+    "crates/slime-db/src/index/relocate.rs",
+    "crates/slime-db/src/patch.rs",
+    "crates/slime-db/tests/db_suite.rs",
+    "crates/slime-hir/src/hir.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-lsp/tests/lsp_e2e.rs"
+   ]
   },
   "R16": {
    "agent": "fern",
