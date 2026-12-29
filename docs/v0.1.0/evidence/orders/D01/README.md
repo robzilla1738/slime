@@ -1,0 +1,160 @@
+# D01 collection growth and ownership
+
+The order starts at integration `95ee5e14`. The builder is `elmwood`.
+A01 covers results and traps, A02 covers owners and loans, and A40 covers
+operation growth and the five-million-element sort comparison.
+
+## Before the compiler changes
+
+The diagnostic machine ran macOS 27.3.1 on Apple silicon with Rust 1.100.1,
+Homebrew LLVM 23.1.8, Node 26.15.1 and Python 3.15.3. These are diagnostic
+timings under shared load. Keep the qualification run separate.
+
+The first regression commit `81bb523f` exercises an in-place comparator
+with a mutable capture, equal-key records and an independent stable-order
+check. At 1,025 records the old sort made 283,201 calls against a limit
+of 90,200. The separate buffered sort was missing. A collision-heavy
+ordered map and set passed before any changes. CLI SHA-256 was
+`73ca38d78e9932fda7ef65d8ebb522f466baccdac7956e171073305ffd235c18`.
+
+Run at the first regression commit. Both test commands should fail there.
+
+```sh
+cargo build --locked --offline -p slime-cli --bin slime
+cargo test --locked --offline -p slime-lower --test d01_collections -- --test-threads=1
+target/debug/slime build tools/tests/d01_growth.slime --release --out target/d01/before
+rustc -C opt-level=3 -C overflow-checks=on tools/tests/d01_rust.rs -o target/d01/rust-ref
+python3 -B tools/tests/d01_growth.py target/d01/before/d01_growth target/d01/rust-ref --runs 3 --growth-only
+```
+
+| Median operation time in ms | 5k | 10k | 20k | 40k |
+| --- | ---: | ---: | ---: | ---: |
+| Stable sort | 1.513 | 6.012 | 24.205 | 96.420 |
+| Unstable sort | 0.102 | 0.221 | 0.470 | 1.008 |
+| Remove every map entry | 15.143 | 71.614 | 265.380 | 1,060.043 |
+| Remove every set entry | 11.424 | 56.168 | 229.642 | 845.438 |
+
+At `3c211cb8` the same captured comparator ran directly, but forwarding
+it through another helper failed MIR verification with `E_COPY_NON_COPY`
+on the mutable capture. The nested helper needs a reborrow.
+
+```sh
+cargo test --locked --offline -p slime-lower --test d01_forwarding
+```
+
+## Library changes
+
+`3d1a3267` replaced heapsort as the primary unstable sort with pattern-defeating
+quicksort. It uses a cyclic partition, removes duplicate pivots, perturbs poor
+splits, recurses into the smaller side, and falls back to heapsort after a
+logarithmic budget. The 8- and 16-row compare-exchange networks are checked
+against all 65,792 binary inputs at `26b7f4df`. The buffered stable sort uses
+one scratch vector. Transitive use in allocation-free code gives the expected
+`E_ALLOC_IN_NO_ALLOC`.
+
+`45783442` adds private block-merge helpers to the standard library. The
+first occurrence of each selected key provides a tag or scratch row.
+Restoring those rows before merging the prefix preserves the order of
+ties. With few distinct keys the block size grows so rotations stay
+bounded by a linear amount per level. Existing sort contract names and
+examples remain unchanged.
+
+## Vector range removal
+
+At `44a2cf15` extracting the middle half repeatedly shifted the remaining
+rows. `7f0174a5` reverses the affected suffix and restores its surviving
+tail. Popping the reversed removed rows into the destination returns them
+in their original order. This needs one destination allocation and
+constant extra space. A range extending past the end still returns
+only the rows present.
+
+Run the inventory command before and after the change. It verifies every
+retained and removed value at each size. Then run the ownership and lock
+checks at `7f0174a5`.
+
+```sh
+cargo build --locked --offline -p slime-cli --bin slime
+python3 -B tools/tests/d01_inventory.py --only Vec.drain
+cargo test --locked --offline -p slime-lower --test d01_collections drain_
+cargo test --locked --offline -p slime-stdlib --test stdlib_check
+target/debug/slime build packages/stream_parser --offline --lib --target web --out target/d01/parser
+target/debug/slime check packages/stream_parser --offline --locked
+SLIME="$PWD/target/debug/slime" python3 -B tools/dist/tests/test_r10_standard_lock.py
+```
+
+| Seven-trial median in µs | 5k | 10k | 20k | 40k | Fitted exponent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 231 | 949 | 3,792 | 15,665 | 2.025 |
+| After | 4 | 6 | 12 | 23 | 0.857 |
+
+Early and normal returns each released three strings and both preallocated
+vectors on VM, JIT, native and Wasm. The release LLVM harness counts
+non-null frees before forwarding each free to the original allocator.
+The tests compare string views to avoid allocating temporary strings in
+the assertions. All four standard library checks passed. The regenerated
+stream parser lock passed offline, and a further standard library edit
+was rejected with `E0221` while leaving the lock immutable.
+
+## Full inventory controls
+
+At `da0136e5` the inventory checks one case per contract method for
+Vec, Array, Slice, Map, MapEntry, Set, table and columns, plus all public
+functions and methods in std.collections. Its 148 entries must match the
+published names exactly. Each uses four sizes. Setup and output checks
+are outside each timer. Indexed readers use 32,768 operations at each
+size. A linear batch of constant-cost inserts is expected to take
+linear time. A complete heap drain has an n log n bound. The fixed-capacity
+queue and heap use 2, 4, 8 and 16 entries.
+
+The diagnostic run fits the log-log regression of median elapsed time,
+dividing out the log factor first where applicable. The allowed excess
+in the fitted exponent is 0.25. The separate 1.2× Rust limit is exact.
+The pre-fix run found seven misses among 148 operations. No timer was
+below resolution in this run.
+
+| Operation | Fitted exponent | Expected upper exponent after normalization |
+| --- | ---: | ---: |
+| Vec.sort_by | 1.917 | 1 |
+| Slice.sort_by | 1.891 | 1 |
+| Array.sort_by | 1.777 | 1 |
+| Map.remove | 2.023 | 1 |
+| Map.swap_remove | 1.999 | 1 |
+| Set.remove | 1.997 | 1 |
+| Set.swap_remove | 2.000 | 1 |
+
+```sh
+cargo build --locked --offline -p slime-cli --bin slime
+python3 -B tools/tests/d01_inventory.py --trials 7
+cargo test --locked --offline -p slime-lower --test d01_collections --test d01_forwarding --no-fail-fast
+```
+
+The reference controls exercise 800 mixed map and set operations against
+an independent ordered vector, colliding integer keys, Unicode text keys,
+entry reinsertion and clear. Across four engines, sorting 193 distinguishable
+rows released 194 owners. Mutable iteration above and below the 25% hole
+threshold released 35 strings and all three map buffers.
+
+## Local evidence hashes
+
+| Diagnostic record | SHA-256 |
+| --- | --- |
+| Original regression tests | `6a71ee33a3f012173c71658f0b581decc1addd63ebb09871772e0dd35ef7b45a` |
+| Original growth trial | `2c1adbf1d4efe9bb217c6170d87038d5abcd0692984c6f2c840a2152f899887a` |
+| Mutable forwarding failure | `efae80a3bb82da931dcedf009ece06b4b9b58121a68acaa193f14037d1bac40c` |
+| Original drain | `e2b30d9dfc2a1fbead4ec94406226bbfd52c6ecb76ff0528245c0f6b83a63137` |
+| Fixed drain | `8af55e110be7b6cb286ee007f85241080d7e840765ad5f21f4127b2035bc6057` |
+| Drain return paths | `bd16cf8b781067f372e9b4913d082dc4177a24e490eeb2255724a426859c2080` |
+| Standard library | `8553d28929f30af32b3ac22f0a478b33c03307f71f733daf2b59d803ea0941a7` |
+| 148 pre-fix measurements | `64b92582d76731a3bcfa0073b4b48548be0515b3db71ec5064b4eea22cdfa348` |
+
+## Inherited controls
+
+At `26b7f4df` all eight collections tests, six R04 reborrow tests and
+two T06 parity tests passed, including the sanitizer run. Strict Clippy
+on the same base stopped in five inherited functions in collections,
+patterns and iter. R18 owns the corrections. Repeat after integration.
+
+```sh
+cargo test --locked --offline -p slime-lower --test r04_sort_reborrows --test collections --test t06_collections_parity -- --test-threads=1
+cargo clippy --locked --offline -p slime-lower --test d01_collections --test d01_forwarding --no-deps -- -D warnings
+```
