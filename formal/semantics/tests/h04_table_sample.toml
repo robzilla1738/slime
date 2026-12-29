@@ -1,0 +1,42 @@
+# Minimal fixture matching H04's conformance/table.toml schema, used to test
+# the H04 bridge parser without depending on H04's branch.
+schema = "slime-conformance-table/1"
+backends = ["vm", "jit", "native", "wasm"]
+
+[[rows]]
+id = "feature.ownership_move_copy"
+kind = "feature"
+name = "Move by default and opt-in @copy"
+spec = ["02#1.1"]
+description = "Fixture row mapped to Core Slime."
+[rows.cells.vm]
+program = "sample.slime"
+status = "works"
+[rows.cells.jit]
+program = "sample.slime"
+status = "works"
+[rows.cells.native]
+program = "sample.slime"
+status = "works"
+[rows.cells.wasm]
+program = "sample.slime"
+status = "works"
+
+[[rows]]
+id = "library.op.1"
+kind = "library"
+name = "Fixture library operation"
+spec = []
+description = "Fixture row intentionally unmapped in this snapshot."
+[rows.cells.vm]
+program = "sample.slime"
+status = "works"
+[rows.cells.jit]
+program = "sample.slime"
+status = "works"
+[rows.cells.native]
+program = "sample.slime"
+status = "works"
+[rows.cells.wasm]
+program = "sample.slime"
+status = "works"

@@ -110,12 +110,18 @@ Strings and generic collections are outside Core Slime v1.
 - A function's transitive effects are its direct `clock` uses plus the
   transitive effects of called functions, including calls inside `tasks`.
 - A private function without `(uses ...)` has its effects inferred (legal in
-  Slime and Core Slime).  If a function gives `(uses ...)`, all transitive
-  effects must be listed (`C0302`, Slime effect mismatch).  A **public**
-  function (other than the provider-wrapped `probe` entry) must list all
-  transitive effects (`C0301`, Slime `E0315`).
-- `probe` is translated with `with { Clock.Fixed(0.25f32) } { ... }`, so the
-  provider satisfies Clock for the entry and every private path it reaches.
+  Slime and Core Slime).  If a function gives `(uses ...)`—including the
+  explicit empty `(uses)`—all transitive effects must be listed (`C0302`).
+  A **public** function (other than the provider-wrapped `probe` entry) must
+  list all transitive effects (`C0301`, Slime `E0315`).
+- Translation keeps an explicit `uses` clause verbatim, including
+  `uses { }`, and emits functions that carry any explicit `uses` clause as
+  `pub fn`.  Slime enforces explicit declarations at public boundaries, so
+  both `C0301` and `C0302` surface as `E0315` instead of being silently
+  inferred.  `probe` receives the deterministic
+  `with { Clock.Fixed(0.25f32) } { ... }` wrapper whenever any function uses
+  `Clock` literally or declares `(uses Clock)`, so declared-only effects
+  still have a provider.
 
 ### R6 — Checked arithmetic and traps
 
@@ -135,12 +141,20 @@ Strings and generic collections are outside Core Slime v1.
 - `(tasks [(max N)] (spawn e)*)` evaluates each child expression (which must
   produce `Int`), joins all children, and returns the checked-32-bit sum of
   child results.  `max N` must be at least 1 (`C0402`, Slime `E0424`).
-- Children may read outer scalars, views and immutable owners.  They may not
-  move or mutate an outer binding, `mview` an outer owner, pass an outer owner
-  as `mut`/`take`, or capture an outer `MView` (`C0401`; Slime
-  `E0421`/`E0409`).  A parent mutation after the join sees all child uses as
-  finished, so a view whose last use is inside a child may be followed by
-  parent mutation.
+- Children may read outer scalars, views and outer `Buf` owners (immutable or
+  read-only during the tasks scope), including child `len`/`get`, a `view`
+  created inside the child, and passing an outer `Buf` to a read-only helper.
+  They may not move or mutate an outer binding, `mview` an outer owner, pass
+  an outer owner as `mut`/`take`, or capture an outer `MView` (`C0401`;
+  Slime `E0421`/`E0409`).  A parent mutation after the join sees all child
+  uses as finished, so a view whose last use is inside a child may be
+  followed by parent mutation.
+- In translated Slime, every outer `Buf` binding that children only read is
+  bound to a shared slice alias before the `tasks` statement
+  (`let __core_cap_N_bid: [i32] = v.as_slice()`), and child references use
+  that alias.  Slime therefore never captures an owned `Vec` directly across
+  the task scope.  Read-only `Buf` parameters translate as `[i32]` slices so
+  captured aliases can be passed to read helpers without type mismatch.
 - A trap in any child stops remaining children, joins the scope, and is
   reported as `TaskPanic` (`Panic` on Slime).  The deterministic reference
   model evaluates children in spawn order; accepted generated programs use
@@ -159,7 +173,7 @@ The Core checker (`core_check.py`) emits stable categories:
 | `C0101` | unknown name or function | `E0211`/`E0301` |
 | `C0102` | wrong argument count | `E0301` |
 | `C0103` | mutation through immutable or non-`mut` place | `E0405`, `E0406` |
-| `C0104` | ownership form error (missing move, moved borrowed value, temporary view) | `E0401`/`E0407`/`E_MOVE_OUT_OF_BORROW` |
+| `C0104` | ownership form error (missing move, moved borrowed value, temporary view) | `E0401`/`E0407`/`E_MOVE_OUT_OF_BORROW`; moving a read `Buf` parameter slice is `E0301` |
 | `C0105` | bad signature | `E0301` |
 | `C0201` | use of moved value | `E0407` |
 | `C0202` | overlapping loan / mutation or move while loan live | `E0404`, `E0409`, `E_ALIAS_CONFLICT` |
@@ -192,7 +206,7 @@ is a resource guard, not a language feature.
 | `View`/`MView` | `[i32]` |
 | `fn f(take x: Buf)` | `fn f(take x: Vec<i32>)` |
 | `fn f(mut x: Buf)` | `fn f(mut x: Vec<i32>)` |
-| `fn f(x: Buf)` read | `fn f(x: Vec<i32>)` |
+| `fn f(x: Buf)` read | `fn f(x: [i32])` (slice view; callers may pass `Vec<i32>`) |
 | `movable local` | `let [mut] x: Vec<i32> = ...` |
 | `(view x)` | `x.as_slice()` |
 | `(mview x)` | `x.as_mut_slice()` (no type annotation: the compiler's mutable-slice annotation quirk is avoided) |
@@ -202,8 +216,11 @@ is a resource guard, not a language feature.
 | `(len v)` | `v.len().to_i32()` |
 | `(clock)` | `__core_clock_tick()` (`uses { Clock }`, returns 7 under `Clock.Fixed(0.25f32)`) |
 | `(tasks ...)` | `Chan<i32>` bounded by child count; `tasks { spawn { send } }`; join; `recv` each; checked sum |
-| `probe` | `@export("probe") pub fn probe() -> i32`, Clock provider wrapped when needed |
-| public function with `(uses Clock)` | `pub fn ... -> i32 uses { Clock }` |
+| `probe` | `@export("probe") pub fn probe() -> i32`, Clock provider wrapped when any Clock use or declared `uses Clock` exists |
+| function with explicit `(uses ...)`, including `(uses)` | `pub fn ... uses { ... }` or `uses { }` (enforces `C0302` as E0315) |
+| outer `Buf` read in a task child | `let __core_cap_N_bid: [i32] = v.as_slice()` before `tasks`; child references use the alias |
+| read helper call on an outer `Buf` in a child | pass the `[i32]` capture alias to `fn f(x: [i32])` |
+| `(move b)` on a read `Buf` parameter (invalid) | conversion to `Vec<i32>`, rejected as E0301 (`C0104`) |
 | Task batch | one module with `__core_case_N` functions and an FNV-style i64 hash probe |
 
 `__core_idx` triggers a real Slime `OutOfBounds` trap for negative or too-large

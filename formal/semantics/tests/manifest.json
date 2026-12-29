@@ -169,6 +169,14 @@
         "effects",
         "clock"
       ]
+    },
+    "tasks_outer_mutate": {
+      "status": "ok",
+      "value": 8,
+      "tags": [
+        "tasks",
+        "loans"
+      ]
     }
   },
   "reject": {
@@ -313,7 +321,8 @@
       ],
       "slime_codes": [
         "E_MOVE_OUT_OF_BORROW",
-        "E0407"
+        "E0407",
+        "E0301"
       ],
       "tags": [
         "moves",

@@ -507,6 +507,64 @@ def _reject_chunk(args):
     return {"start": start, "count": count, "ok": ok, "codes": dict(codes), "variants": dict(variants), "mismatches": mismatches}
 
 
+def _unique_chunk(args):
+    start, count = args
+    from generate import generate
+    from core_ast import render_program
+
+    digests = []
+    for seed in range(start, start + count):
+        g = generate(seed)
+        src = render_program(g.program).encode("utf-8")
+        digests.append(hashlib.blake2b(src, digest_size=16).digest())
+    return digests
+
+
+def run_uniqueness(count: int, workers: int, seed_start: int = 0):
+    workers = max(1, workers)
+    chunk_size = max(500, min(10000, (count + workers * 4 - 1) // (workers * 4)))
+    jobs = []
+    s = seed_start
+    end = seed_start + count
+    while s < end:
+        n = min(chunk_size, end - s)
+        jobs.append((s, n))
+        s += n
+    t0 = time.perf_counter()
+    if workers == 1:
+        results = map(_unique_chunk, jobs)
+        pool = None
+    else:
+        pool = mp.Pool(workers)
+        results = pool.imap_unordered(_unique_chunk, jobs)
+    seen = set()
+    dups = 0
+    total = 0
+    try:
+        for chunk in results:
+            for d in chunk:
+                total += 1
+                if d in seen:
+                    dups += 1
+                else:
+                    seen.add(d)
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
+    return {
+        "command": "uniqueness",
+        "count": count,
+        "seed_start": seed_start,
+        "workers": workers,
+        "rendered": total,
+        "unique": len(seen),
+        "duplicates": dups,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "ok": dups == 0 and total == count,
+    }
+
+
 def run_reject_core_suite(count: int, workers: int):
     jobs = []
     s = 0
@@ -668,6 +726,143 @@ def run_generated_backends(
     for b in totals:
         totals[b]["elapsed_s"] = round(totals[b]["elapsed_s"], 3)
     return rows, failures, totals
+
+
+def _bulk_backend_worker(args):
+    slime, backend, seed_start, seed_end, batch_size, out_dir, tag = args
+    from generate import generate
+    from slime_translate import translate_batch, batch_digest
+
+    progs = []
+    vals = []
+    batches = 0
+    cases = 0
+    failures = []
+    scanned = 0
+
+    def flush():
+        nonlocal batches, cases, progs, vals
+        if not progs:
+            return
+        expected = batch_digest(vals)
+        name = f"bulk_{tag}_{batches:05d}"
+        path = os.path.join(out_dir, name + ".slime")
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(translate_batch(progs))
+            if backend == "wasm":
+                bdir = os.path.join(out_dir, name + "_w")
+                shutil.rmtree(bdir, ignore_errors=True)
+                cp, _, _ = run_cmd(
+                    [slime, "build", path, "--target", "web", "--lib", "--release", "--out", bdir],
+                    timeout=600,
+                )
+                actual = None
+                if cp.returncode == 0:
+                    wasm = os.path.join(bdir, name + ".wasm")
+                    ncp, _, _ = run_cmd(["node", os.path.join(HERE, "wasm_probe.mjs"), wasm], timeout=180)
+                    try:
+                        actual = json.loads(ncp.stdout).get("result")
+                    except Exception:
+                        actual = None
+                else:
+                    failures.append({"batch": name, "error": cp.stderr[:200]})
+                shutil.rmtree(bdir, ignore_errors=True)
+            else:
+                cp, _, _ = run_cmd(
+                    [slime, "run", path, "--no-record", "--backend", backend, "--fn", "probe", "--json"],
+                    timeout=600,
+                )
+                actual = None
+                if cp.returncode == 0:
+                    try:
+                        actual = json.loads(cp.stdout).get("result")
+                    except Exception:
+                        actual = None
+                else:
+                    failures.append({"batch": name, "error": cp.stderr[:200]})
+            if actual != expected and not any(f.get("batch") == name for f in failures):
+                failures.append({"batch": name, "expected": expected, "actual": actual})
+            batches += 1
+            cases += len(progs)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            progs = []
+            vals = []
+
+    for seed in range(seed_start, seed_end):
+        g = generate(seed)
+        scanned += 1
+        if g.expected.get("status") != "ok":
+            continue
+        progs.append(g.program)
+        vals.append(g.expected["value"])
+        if len(progs) >= batch_size:
+            flush()
+    flush()
+    return {
+        "tag": tag,
+        "seed_start": seed_start,
+        "seed_end": seed_end,
+        "scanned": scanned,
+        "cases": cases,
+        "batches": batches,
+        "failures": failures[:10],
+    }
+
+
+def cmd_bulk_backend(args):
+    out_dir = os.path.abspath(args.out)
+    os.makedirs(out_dir, exist_ok=True)
+    total_seeds = args.seed_end - args.seed_start
+    workers = max(1, min(args.workers, total_seeds))
+    ranges = []
+    for i in range(workers):
+        s = args.seed_start + (total_seeds * i) // workers
+        e = args.seed_start + (total_seeds * (i + 1)) // workers
+        if s < e:
+            ranges.append((args.slime, args.backend, s, e, args.batch_size, out_dir, i))
+    t0 = time.perf_counter()
+    if workers == 1:
+        results = [_bulk_backend_worker(ranges[0])]
+    else:
+        with mp.Pool(workers) as pool:
+            results = pool.map(_bulk_backend_worker, ranges)
+    failures = []
+    cases = 0
+    batches = 0
+    scanned = 0
+    for r in results:
+        cases += r["cases"]
+        batches += r["batches"]
+        scanned += r["scanned"]
+        failures.extend(r["failures"])
+    report = {
+        "command": "bulk-backend",
+        "backend": args.backend,
+        "seed_start": args.seed_start,
+        "seed_end": args.seed_end,
+        "scanned_programs": scanned,
+        "value_programs": cases,
+        "batches": batches,
+        "batch_size": args.batch_size,
+        "workers": workers,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "failures": failures[:20],
+        "binary_sha256": sha256_file(args.slime),
+        "ok": not failures and cases > 0,
+    }
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+    print(json.dumps({k: v for k, v in report.items() if k != "failures"}))
+    if failures:
+        for f in failures[:5]:
+            print("FAIL", json.dumps(f)[:500], file=sys.stderr)
+    return 0 if report["ok"] else 1
 
 
 def select_trap_programs(per_kind: int):
@@ -959,9 +1154,25 @@ def cmd_controls(args):
     return 0 if not failures else 1
 
 
+def cmd_uniqueness(args):
+    res = run_uniqueness(args.count, args.workers, args.seed_start)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(res, fh, indent=2)
+    print(json.dumps(res))
+    return 0 if res["ok"] else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Core Slime differential harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("uniqueness")
+    p.add_argument("--count", type=int, default=20000)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--seed-start", type=int, default=0)
+    p.add_argument("--json-out")
+    p.set_defaults(func=cmd_uniqueness)
 
     p = sub.add_parser("hand")
     p.add_argument("--slime", default="")
@@ -985,6 +1196,17 @@ def main(argv=None):
     p.add_argument("--reject-slime-samples", type=int, default=0)
     p.add_argument("--json-out")
     p.set_defaults(func=cmd_generated)
+
+    p = sub.add_parser("bulk-backend")
+    p.add_argument("--slime", required=True)
+    p.add_argument("--backend", choices=["vm", "jit", "native", "wasm"], required=True)
+    p.add_argument("--seed-start", type=int, default=0)
+    p.add_argument("--seed-end", type=int, required=True)
+    p.add_argument("--batch-size", type=int, default=1000)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--out", required=True)
+    p.add_argument("--json-out")
+    p.set_defaults(func=cmd_bulk_backend)
 
     p = sub.add_parser("controls")
     p.add_argument("--json-out")

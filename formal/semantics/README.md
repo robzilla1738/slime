@@ -18,7 +18,8 @@ differential proof harness for H03.
 | [lean/Eval.lean](lean/Eval.lean) | Lean 4 executable operational semantics |
 | [lean_bridge.py](lean_bridge.py) | Runs a corpus through Lean's evaluator and compares results |
 | [features.json](features.json) | Core Slime feature rows for the H04 feature table |
-| [h04_bridge.py](h04_bridge.py) | Validates feature rows and maps H04 rows when `conformance/` exists |
+| [h04_map.json](h04_map.json) | Explicit H04 row → Core Slime row mapping (incomplete until H04 is accepted) |
+| [h04_bridge.py](h04_bridge.py) | Parses `conformance/table.toml` (`slime-conformance-table/1`), maps rows, reports unmapped rows honestly |
 | [run_proof.sh](run_proof.sh) | Reproducible full proof command sequence |
 | [tests/hand](tests/hand) | Hand-written Core Slime value and trap programs |
 | [tests/reject](tests/reject) | Hand-written planted-error programs |
@@ -48,6 +49,12 @@ python3 formal/semantics/generate.py --seed 0 --family views
 `Eval.lean` to `.olean` files in its `--work-dir` (ignored by git) and runs
 the generated corpus.  No Mathlib or extra Lean package is required.
 
+For large backend runs, `runner.py bulk-backend` partitions a seed range
+across worker processes, batches every non-trapping value program into a
+Slime module with the hash probe, runs the selected backend, and deletes the
+temporary source.  `runner.py uniqueness` hashes rendered ASTs for a seed
+range.
+
 ## Design boundaries
 
 - Core Slime is a small language, not a parser-compatible subset of Slime.
@@ -66,15 +73,19 @@ the generated corpus.  No Mathlib or extra Lean package is required.
 Exact results are in `docs/v0.1.0/evidence/orders/H03/README.md`.  Known
 limits at this revision:
 
-- The H04 feature table (`conformance/`) is a parallel order and was not
-  present on the base branch, so the H04 row-by-row mapping check is ready
-  (`h04_bridge.py`) but has no H04 rows to read yet.  The 24 Core Slime
-  feature rows are validated.
+- The H04 feature table (`conformance/table.toml`, schema
+  `slime-conformance-table/1`) is a parallel order that is still in rework at
+  the base revision.  `h04_bridge.py` parses that exact TOML schema when
+  present (or via `--table`), maps rows through `h04_map.json`, and never
+  reports completion while the table is absent or has unmapped rows.  The
+  25 Core Slime feature rows are validated; the H04 row-by-row mapping stays
+  open until H04 is accepted.
 - One million generated programs were compared against the independent
-  oracle through the Core interpreter.  Backend batch runs execute a
-  stratified generated subset through VM, JIT, native and Wasm; running one
-  million distinct programs through native/Wasm compilation is limited by
-  per-batch compiler time and is recorded honestly in the evidence.
+  oracle through the Core interpreter; every generated AST is unique because
+  each carries its seed literal in a zero-add wrapper.  Non-trapping value
+  programs are also batched through VM across a much larger seed range; JIT,
+  native and Wasm run stratified generated batches plus all hand/trap
+  fixtures, with the compiler-time bottleneck measured and recorded.
 - The generated task model is sequential/deterministic with order-independent
   sums; blocking channel waits, scheduler races and full interleaving proofs
   are outside Core Slime v1 (S01 owns the full task contract).

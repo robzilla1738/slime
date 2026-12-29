@@ -1,21 +1,25 @@
-"""Inventory Core Slime coverage and bridge to H04's feature table when present.
+"""Inventory Core Slime coverage and bridge to H04's conformance table.
 
-H04 owns conformance/ and keeps one row per language feature and library
-operation.  H03 owns Core Slime under formal/semantics/.  This audit:
+H04 owns conformance/ and keeps conformance/table.toml (schema
+slime-conformance-table/1): one [[rows]] entry per language feature or
+library operation with cells per backend.  H03 owns Core Slime under
+formal/semantics/.  This audit:
   1. validates formal/semantics/features.json fixtures, tags and rules;
-  2. checks every fixture referenced actually exists;
-  3. if an H04 row table exists under conformance/ (JSON with a rows list),
-     requires each H04 row to name a Core Slime row or one of its generator
-     tags, and reports unmapped rows.
+  2. parses conformance/table.toml (TOML, official schema) or a --table
+     override;
+  3. looks up every H04 row in h04_map.json and reports exact mapped,
+     unmapped and malformed rows;
+  4. never reports completion when the table is absent, malformed or has
+     unmapped rows.
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import sys
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -49,78 +53,200 @@ def validate_features(path: str):
     return data, errors
 
 
-def find_h04_tables() -> list[str]:
-    conformance = os.path.join(ROOT, "conformance")
-    if not os.path.isdir(conformance):
-        return []
-    found = []
-    for pattern in ("**/*.json", "**/*.toml"):
-        for path in glob.glob(os.path.join(conformance, pattern), recursive=True):
-            found.append(path)
-    return sorted(found)
+def rel_label(path: str) -> str:
+    try:
+        rel = os.path.relpath(path, ROOT)
+        if not rel.startswith(".."):
+            return rel
+    except ValueError:
+        pass
+    return "external-snapshot"
 
 
-def h04_row_mapping(tables: list[str], rows: list[dict]):
-    """Best-effort adapter for JSON tables; report clearly if absent."""
-    if not tables:
-        return {"present": False, "rows": 0, "mapped": 0, "unmapped": [], "note": "conformance/ absent at this revision"}
-    known_ids = {r["id"] for r in rows}
-    known_tags = {t for r in rows for t in r.get("generator_tags", [])}
-    total = 0
+def load_h04_table(path: str):
+    """Parse H04's official conformance/table.toml schema."""
+    info = {
+        "present": True,
+        "table": rel_label(path),
+        "schema": None,
+        "backends": [],
+        "rows": 0,
+        "feature_rows": 0,
+        "library_rows": 0,
+        "cells": 0,
+        "parse_error": None,
+        "malformed_rows": [],
+    }
+    if not os.path.exists(path):
+        info["present"] = False
+        info["parse_error"] = f"missing {rel_label(path)}"
+        return None, info
+    try:
+        with open(path, "rb") as fh:
+            doc = tomllib.load(fh)
+    except Exception as exc:
+        info["parse_error"] = f"TOML parse failed: {exc}"
+        return None, info
+    info["schema"] = doc.get("schema")
+    backends = doc.get("backends")
+    info["backends"] = backends if isinstance(backends, list) else []
+    if info["schema"] != "slime-conformance-table/1":
+        info["parse_error"] = f"unexpected schema {info['schema']!r}"
+    rows = doc.get("rows")
+    if not isinstance(rows, list):
+        info["parse_error"] = (info["parse_error"] or "") + "; missing [[rows]] list"
+        return None, info
+    info["rows"] = len(rows)
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            info["malformed_rows"].append("<no id>")
+            continue
+        kind = row.get("kind")
+        if kind == "feature":
+            info["feature_rows"] += 1
+        elif kind == "library":
+            info["library_rows"] += 1
+        cells = row.get("cells")
+        if isinstance(cells, dict):
+            info["cells"] += len(cells)
+    return rows, info
+
+
+def h04_mapping(rows, info, map_path: str, core_rows: list[dict]):
+    core_ids = {r["id"] for r in core_rows}
+    core_tags = {t for r in core_rows for t in r.get("generator_tags", [])}
+    mapping_doc = json.load(open(map_path, encoding="utf-8"))
+    mapping = mapping_doc.get("mappings", {})
+    map_errors = []
+    for key, targets in mapping.items():
+        for target in targets:
+            if target not in core_ids and target not in core_tags:
+                map_errors.append(f"map {key}: unknown core target {target}")
+    if rows is None:
+        info.update({
+            "mapped_rows": 0,
+            "unmapped_rows": 0,
+            "unmapped_feature_rows": 0,
+            "unmapped_library_rows": 0,
+            "mapped_feature_rows": 0,
+            "mapped_library_rows": 0,
+            "unmapped_feature_sample": [],
+            "unmapped_library_sample": [],
+            "map_errors": map_errors,
+            "stale_map_keys": [],
+            "status": "waiting_for_H04_table",
+            "complete": False,
+        })
+        return info
     mapped = 0
-    unmapped = []
-    for path in tables:
-        if not path.endswith(".json"):
+    unmapped_feature = []
+    unmapped_library = []
+    mapped_feature = 0
+    mapped_library = 0
+    seen_ids = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             continue
-        try:
-            obj = json.load(open(path, encoding="utf-8"))
-        except Exception:
-            continue
-        raw_rows = obj.get("rows") if isinstance(obj, dict) else obj if isinstance(obj, list) else None
-        if not isinstance(raw_rows, list):
-            continue
-        for item in raw_rows:
-            if not isinstance(item, dict):
-                continue
-            if not any(k in item for k in ("feature", "name", "id")):
-                continue
-            total += 1
-            refs = set()
-            for key in ("core_row", "core", "core_ids", "tags", "core_tags"):
-                val = item.get(key)
-                if isinstance(val, str):
-                    refs.add(val)
-                elif isinstance(val, list):
-                    refs.update(str(v) for v in val)
-            if refs & (known_ids | known_tags):
-                mapped += 1
+        rid = row["id"]
+        seen_ids.add(rid)
+        targets = mapping.get(rid)
+        if targets:
+            mapped += 1
+            if row.get("kind") == "feature":
+                mapped_feature += 1
+            elif row.get("kind") == "library":
+                mapped_library += 1
+        else:
+            if row.get("kind") == "feature":
+                unmapped_feature.append(rid)
             else:
-                unmapped.append({"table": os.path.relpath(path, ROOT), "row": item.get("id") or item.get("name")})
-    return {"present": True, "rows": total, "mapped": mapped, "unmapped": unmapped}
+                unmapped_library.append(rid)
+    stale_map_keys = [key for key in mapping if key not in seen_ids]
+    total = info["rows"]
+    unmapped = len(unmapped_feature) + len(unmapped_library)
+    malformed = len(info.get("malformed_rows", []))
+    complete = (
+        info["parse_error"] is None
+        and malformed == 0
+        and total > 0
+        and unmapped == 0
+        and not map_errors
+        and not stale_map_keys
+    )
+    if info["parse_error"] is not None or malformed:
+        status = "invalid_table"
+    elif complete:
+        status = "complete"
+    else:
+        status = "incomplete_unmapped_rows"
+    info.update({
+        "mapped_rows": mapped,
+        "unmapped_rows": unmapped,
+        "unmapped_feature_rows": len(unmapped_feature),
+        "unmapped_library_rows": len(unmapped_library),
+        "mapped_feature_rows": mapped_feature,
+        "mapped_library_rows": mapped_library,
+        "unmapped_feature_sample": unmapped_feature[:12],
+        "unmapped_library_sample": unmapped_library[:6],
+        "map_errors": map_errors,
+        "stale_map_keys": stale_map_keys,
+        "status": status,
+        "complete": complete,
+    })
+    return info
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Audit Core Slime feature coverage and H04 bridge")
     parser.add_argument("--features", default=os.path.join(HERE, "features.json"))
+    parser.add_argument("--map", default=os.path.join(HERE, "h04_map.json"))
+    parser.add_argument("--table", default=os.path.join(ROOT, "conformance", "table.toml"))
     parser.add_argument("--json-out")
+    parser.add_argument("--strict", action="store_true", help="exit nonzero unless H04 mapping is complete")
     args = parser.parse_args(argv)
     data, errors = validate_features(args.features)
     rows = data.get("rows", [])
-    h04 = h04_row_mapping(find_h04_tables(), rows)
-    ok = not errors and (not h04["present"] or not h04["unmapped"])
+    h04_rows, h04_info = load_h04_table(args.table)
+    h04 = h04_mapping(h04_rows, h04_info, args.map, rows)
+    fixture_ok = not errors
+    table_valid = (not h04["present"]) or (
+        h04.get("parse_error") is None and not h04.get("malformed_rows")
+    )
+    complete = fixture_ok and h04["present"] and table_valid and bool(h04.get("complete"))
+    blocking = []
+    if errors:
+        blocking.append("feature fixture validation errors")
+    if not h04["present"]:
+        blocking.append("conformance/table.toml is absent on this revision; H04 is not accepted yet")
+    elif h04.get("parse_error"):
+        blocking.append(f"H04 table invalid: {h04['parse_error']}")
+    elif not h04.get("complete"):
+        blocking.append(
+            f"{h04['unmapped_rows']} H04 rows have no Core Slime mapping "
+            f"({h04['unmapped_feature_rows']} features, {h04['unmapped_library_rows']} library rows)"
+        )
+    if h04.get("map_errors"):
+        blocking.append("h04_map.json errors")
+    if h04.get("stale_map_keys"):
+        blocking.append(f"{len(h04['stale_map_keys'])} stale h04_map.json keys absent from H04 table")
     report = {
-        "schema": data.get("schema"),
+        "schema": "core-slime-h04-bridge-v2",
         "core_rows": len(rows),
         "core_rules": len(data.get("rules", [])),
         "fixture_errors": errors,
         "h04": h04,
-        "ok": ok,
+        "fixtures_ok": fixture_ok,
+        "complete": complete,
+        "blocking": blocking,
+        "status": "complete" if complete else ("waiting_for_H04" if not h04["present"] else "incomplete"),
     }
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=2)
     print(json.dumps(report))
-    return 0 if ok else 1
+    if args.strict:
+        return 0 if complete else 1
+    return 0 if fixture_ok and table_valid else 1
 
 
 if __name__ == "__main__":

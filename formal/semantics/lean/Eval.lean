@@ -90,18 +90,17 @@ def readContainer (st : State) (v : Val) : Except TrapKind Buf :=
           else .error TrapKind.staleView
   | _ => .error TrapKind.typeError
 
-def popOutcome (st : State) (o : Outcome) : Outcome :=
-  let st' := popScope st
-  match o with
-  | Outcome.ok v _ => Outcome.ok v st'
-  | Outcome.trap k _ => Outcome.trap k st'
-
 def valIsInt : Val → Option Int
   | Val.int n => some n
   | _ => none
 
 def intToIndex (n : Int) : Option Nat :=
   if 0 ≤ n then some (Int.toNat n) else none
+
+def popOutcome (o : Outcome) : Outcome :=
+  match o with
+  | Outcome.ok v st => Outcome.ok v (popScope st)
+  | Outcome.trap k st => Outcome.trap k (popScope st)
 
 mutual
 
@@ -138,7 +137,7 @@ partial def evalExpr (prog : Program) (st : State) (e : Expr) : Outcome :=
             let cell := Cell.value v mutable owns (owns && mutable && isBuf)
             let st2 := { st1 with vars := (x, cell) :: st1.vars }
             let res := evalExpr prog st2 body
-            popOutcome st2 res
+            popOutcome res
   | Expr.ifE cond thenE elseE =>
       match evalExpr prog st cond with
       | Outcome.trap k st1 => Outcome.trap k st1

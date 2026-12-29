@@ -67,6 +67,7 @@ class Emitter:
         self.sigs = {}
         self.call_types = {}
         self.var_types = {}
+        self.capture_aliases: list[dict[int, str]] = []
 
     def scan(self, program: Program):
         def walk(e):
@@ -113,6 +114,8 @@ class Emitter:
 
         for f in program.funcs:
             walk(f.body)
+            if f.uses is not None and "Clock" in f.uses:
+                self.need_clock = True
 
     def indent(self, text: str, spaces: int) -> str:
         pad = " " * spaces
@@ -168,15 +171,26 @@ class Emitter:
                     prefix = "mut "
                 elif p.mode == "take":
                     prefix = "take "
-                params.append(f"{prefix}{p.name}: {slime_type(p.ty)}")
+                pty = slime_type(p.ty)
+                if p.mode == "read" and p.ty == "Buf":
+                    # Read-only Buf parameters become slice views so a child
+                    # task can pass a parent view without capturing a Vec.
+                    pty = "[i32]"
+                params.append(f"{prefix}{p.name}: {pty}")
             params_s = ", ".join(params)
-            pub = "pub " if f.public else ""
+            # A Core function with an explicit uses clause (including the
+            # empty row) is emitted pub so Slime enforces the same declared
+            # boundary rule with E0315 instead of silently inferring.
+            pub = "pub " if (f.public or f.uses is not None) else ""
             ret = slime_type(f.ret)
             header = f"{pub}fn {f.name}({params_s}) -> {ret}"
             if f.ret == "View" and f.from_param:
                 header += f" from {f.from_param}"
-            if f.uses:
-                header += " uses { " + ", ".join(f.uses) + " }"
+            if f.uses is not None:
+                if f.uses:
+                    header += " uses { " + ", ".join(f.uses) + " }"
+                else:
+                    header += " uses { }"
             attrs = ""
         body = self.emit_expr(f.body, 4)
         if f.name == "probe" and self.need_clock and self.wrap_clock:
@@ -236,6 +250,102 @@ class Emitter:
         walk(e)
         return found[0]
 
+    def _alias_name(self, node: Expr) -> str | None:
+        if isinstance(node, Var) and node.binding is not None:
+            bid = node.binding.bid
+            for mapping in reversed(self.capture_aliases):
+                if bid in mapping:
+                    return mapping[bid]
+        return None
+
+    def _is_slice_var(self, node: Expr) -> bool:
+        if not isinstance(node, Var):
+            return False
+        if self._alias_name(node) is not None:
+            return True
+        b = node.binding
+        if b is None:
+            return False
+        return b.ty in ("View", "MView") or (b.ty == "Buf" and b.mode == "read")
+
+    def _collect_task_captures(self, tasks: Tasks):
+        """Outer Buf bindings read (never moved or mutated) inside spawns."""
+        candidates: dict[int, object] = {}
+        unsafe: set[int] = set()
+        active: set[int] = set()
+        for mapping in self.capture_aliases:
+            active.update(mapping.keys())
+
+        def note(node: Expr, safe: bool):
+            if not isinstance(node, Var):
+                return
+            b = node.binding
+            if b is None or b.ty != "Buf":
+                return
+            if b.def_nid >= tasks.nid:
+                return  # declared inside this tasks expression
+            if b.bid in active:
+                return  # already substituted by an outer tasks scope
+            if safe:
+                candidates.setdefault(b.bid, b)
+            else:
+                unsafe.add(b.bid)
+
+        def walk(e: Expr, safe: bool = True):
+            if isinstance(e, Var):
+                note(e, safe)
+            elif isinstance(e, Do):
+                for x in e.exprs:
+                    walk(x, True)
+            elif isinstance(e, Let):
+                walk(e.init, safe)
+                walk(e.body, safe)
+            elif isinstance(e, If):
+                walk(e.cond, True)
+                walk(e.then, safe)
+                walk(e.els, safe)
+            elif isinstance(e, Assert):
+                walk(e.cond, True)
+            elif isinstance(e, BinOp):
+                walk(e.left, True)
+                walk(e.right, True)
+            elif isinstance(e, Len):
+                walk(e.target, True)
+            elif isinstance(e, Get):
+                walk(e.target, True)
+                walk(e.index, True)
+            elif isinstance(e, Set):
+                walk(e.target, False)
+                walk(e.index, True)
+                walk(e.value, True)
+            elif isinstance(e, Push):
+                walk(e.target, False)
+                walk(e.value, True)
+            elif isinstance(e, Clear):
+                walk(e.target, False)
+            elif isinstance(e, View):
+                walk(e.target, True)
+            elif isinstance(e, MView):
+                walk(e.target, False)
+            elif isinstance(e, Move):
+                walk(e.target, False)
+            elif isinstance(e, Call):
+                sig = self.sigs.get(e.name)
+                for idx, arg in enumerate(e.args):
+                    param_mode = (
+                        sig.params[idx].mode
+                        if sig is not None and idx < len(sig.params)
+                        else "mut"
+                    )
+                    walk(arg, param_mode == "read")
+            elif isinstance(e, Tasks):
+                for sp in e.spawns:
+                    walk(sp.body, True)
+
+        for sp in tasks.spawns:
+            walk(sp.body, True)
+        return [b for bid, b in candidates.items() if bid not in unsafe]
+
     # Expressions return Slime code; blocks include their own braces and the
     # first line is at the caller's requested indentation.
     def emit_expr(self, e: Expr, indent: int) -> str:
@@ -245,7 +355,8 @@ class Emitter:
         if isinstance(e, BoolLit):
             return f"{pad}{'true' if e.value else 'false'}"
         if isinstance(e, Var):
-            return f"{pad}{e.name}"
+            alias = self._alias_name(e)
+            return f"{pad}{alias if alias is not None else e.name}"
         if isinstance(e, Do):
             return self.emit_do(e, indent)
         if isinstance(e, Let):
@@ -274,7 +385,7 @@ class Emitter:
         if isinstance(e, Get):
             if not isinstance(e.target, Var):
                 raise ValueError("Get target must be a variable")
-            t = e.target.name
+            t = self.emit_expr(e.target, 0)
             idx = self.emit_expr(e.index, 0)
             return f"{pad}{t}[__core_idx({t}.len(), {idx})]"
         if isinstance(e, Set):
@@ -287,7 +398,10 @@ class Emitter:
             target = self.emit_expr(e.target, 0)
             return self.emit_action_block(f"{target}.clear()", indent)
         if isinstance(e, View):
-            return f"{pad}{self.emit_expr(e.target, 0)}.as_slice()"
+            target = self.emit_expr(e.target, 0)
+            if self._is_slice_var(e.target):
+                return f"{pad}{target}"
+            return f"{pad}{target}.as_slice()"
         if isinstance(e, MView):
             return f"{pad}{self.emit_expr(e.target, 0)}.as_mut_slice()"
         if isinstance(e, Move):
@@ -311,7 +425,7 @@ class Emitter:
     def emit_set_line(self, e: Set, indent: int) -> str:
         if not isinstance(e.target, Var):
             raise ValueError("Set target must be a variable")
-        t = e.target.name
+        t = self.emit_expr(e.target, 0)
         idx = self.emit_expr(e.index, 0)
         val = self.emit_expr(e.value, 0)
         return f"{' ' * indent}{t}[__core_idx({t}.len(), {idx})] = {val}"
@@ -426,20 +540,29 @@ class Emitter:
         n = len(e.spawns)
         if n == 0:
             return f"{pad}{{\n{' ' * (indent + 4)}0i32\n{pad}}}"
-        inner = []
-        inner.append(f"let __core_ch: Chan<i32> = Chan.bounded({n}usize)")
+        captures = self._collect_task_captures(e)
+        alias_map: dict[int, str] = {}
+        inner = [f"let __core_ch: Chan<i32> = Chan.bounded({n}usize)"]
+        for b in captures:
+            alias = f"__core_cap_{e.nid}_{b.bid}"
+            alias_map[b.bid] = alias
+            inner.append(f"let {alias}: [i32] = {b.name}.as_slice()")
         head = "tasks {"
         if e.limit is not None:
             head = f"tasks(max: {e.limit}u32) {{"
         inner.append(head)
-        for sp in e.spawns:
-            body = self.emit_expr(sp.body, 0)
-            inner.append(
-                "    spawn {\n"
-                f"        let __core_v = {body.lstrip()}\n"
-                "        let _ = __core_ch.send(__core_v)\n"
-                "    }"
-            )
+        self.capture_aliases.append(alias_map)
+        try:
+            for sp in e.spawns:
+                body = self.emit_expr(sp.body, 0)
+                inner.append(
+                    "    spawn {\n"
+                    f"        let __core_v = {body.lstrip()}\n"
+                    "        let _ = __core_ch.send(__core_v)\n"
+                    "    }"
+                )
+        finally:
+            self.capture_aliases.pop()
         inner.append("}")
         inner.append("__core_ch.close()")
         for i in range(n):

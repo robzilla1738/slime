@@ -138,6 +138,25 @@ def mk_probe(body: Expr, helpers: list[Func] | None = None, public_probe: bool =
     return prog
 
 
+def wrap_unique(g: Generated, seed: int) -> Generated:
+    """Make every seed's AST unique with a seed literal that adds zero.
+
+    The original probe body runs first in the zero-add expression and keeps
+    its exact trap order.
+    """
+    if not (0 <= seed <= INT_MAX):
+        raise ValueError(f"generator seed out of i32 range: {seed}")
+    program = g.program
+    probe = next((f for f in program.funcs if f.name == "probe"), None)
+    if probe is None:
+        raise ValueError("generated program has no probe")
+    zero = BinOp("sub", Var("__core_seed"), Var("__core_seed"))
+    wrapped = BinOp("add", probe.body, zero)
+    probe.body = Let("__core_seed", False, IntLit(seed), wrapped)
+    assign_nids(program)
+    return g
+
+
 def buf_with(vals: list[int], cont: Expr, name: str = "v", mutable: bool = True) -> Expr:
     body = cont
     for v in reversed(vals):
@@ -452,6 +471,22 @@ def gen_effects(seed: int, rng: random.Random) -> Generated:
     chain = f"h_chain_{seed}"
     c1 = rng.randint(1, 9)
     c2 = rng.randint(1, 9)
+    if rng.random() < 0.3:
+        # No Clock expression appears in this program; only the declared
+        # `uses Clock` row exists, so the translator's Clock provider must
+        # be driven by declared uses as well as literal clock operations.
+        decl = f"h_decl_{seed}"
+        helpers = [
+            Func(decl, [], "Int", add(lit(c1), lit(c2)), ["Clock"], False, None)
+        ]
+        return Generated(
+            seed,
+            "effects",
+            ("effects", "clock", "declared_uses"),
+            mk_probe(call(decl), helpers),
+            {"status": "ok", "value": c1 + c2},
+            "explicit uses Clock with no literal Clock node",
+        )
     helpers = [
         Func(ticker, [], "Int", add(clock(), lit(c1)), None, False, None),
         Func(public, [], "Int", add(clock(), lit(c2)), ["Clock"], True, None),
@@ -498,11 +533,7 @@ def gen_effects(seed: int, rng: random.Random) -> Generated:
 
 def gen_tasks(seed: int, rng: random.Random) -> Generated:
     helpers: list[Func] = []
-    use_view = rng.random() < 0.65
-    vals = [rng.randint(-20, 20) for _ in range(rng.randint(1, 4))]
-    model = list(vals)
-    outer = [("k0", False, lit(rng.randint(-10, 10)))]
-    k0_val = outer[0][2].value
+    mode = rng.choices(["plain", "view", "outer_buf"], weights=[30, 35, 35])[0]
     nspawn = rng.randint(1, 4)
     limit = rng.choice([None, None, 1, 2, 3])
     bodies: list[Expr] = []
@@ -513,47 +544,121 @@ def gen_tasks(seed: int, rng: random.Random) -> Generated:
         Func(pure_name, [], "Int", add(lit(pure_const), lit(seed % 7)), None, False, None)
     )
     pure_val = pure_const + (seed % 7)
-    for i in range(nspawn):
-        choice = rng.randrange(4 if use_view else 2)
-        if choice == 0:
-            v = rng.randint(-20, 20)
-            bodies.append(lit(v))
-            expected += v
-        elif choice == 1:
-            bodies.append(add(var("k0"), lit(i)))
-            expected += k0_val + i
-        elif choice == 2:
-            idx = rng.randrange(len(model))
-            bodies.append(add(Get(var("w"), IntLit(idx)), var("k0")))
-            expected += model[idx] + k0_val
-        else:
-            bodies.append(add(call(pure_name), len_(var("w"))))
-            expected += pure_val + len(model)
-    tasks_expr = Tasks(limit, [Spawn(e) for e in bodies])
-    post_mutate = use_view and rng.random() < 0.7
-    if post_mutate:
-        newval = rng.randint(-20, 20)
-        model.append(newval)
-        expected += len(model)
-        tail = Let(
-            "sum",
+    k0_val = rng.randint(-10, 10)
+    outer = [("k0", False, lit(k0_val))]
+    vals = [rng.randint(-20, 20) for _ in range(rng.randint(1, 4))]
+    model = list(vals)
+    read_helper = f"h_rd_{seed}"
+    helpers.append(
+        Func(
+            read_helper,
+            [Param("b", "Buf", "read")],
+            "Int",
+            add(len_(var("b")), Get(var("b"), IntLit(0))),
+            None,
             False,
-            tasks_expr,
-            Do([Push(var("v"), IntLit(newval)), add(var("sum"), len_(var("v")))]),
+            None,
         )
-    else:
-        tail = Let("sum", False, tasks_expr, var("sum"))
-    if use_view:
+    )
+    read_value = len(model) + model[0]
+    if mode == "view":
+        w = True
+        for i in range(nspawn):
+            choice = rng.randrange(4)
+            if choice == 0:
+                v = rng.randint(-20, 20)
+                bodies.append(lit(v))
+                expected += v
+            elif choice == 1:
+                bodies.append(add(var("k0"), lit(i)))
+                expected += k0_val + i
+            elif choice == 2:
+                idx = rng.randrange(len(model))
+                bodies.append(add(Get(var("w"), IntLit(idx)), var("k0")))
+                expected += model[idx] + k0_val
+            else:
+                bodies.append(add(call(pure_name), len_(var("w"))))
+                expected += pure_val + len(model)
+        tasks_expr = Tasks(limit, [Spawn(e) for e in bodies])
+        post_mutate = rng.random() < 0.7
+        if post_mutate:
+            newval = rng.randint(-20, 20)
+            model.append(newval)
+            expected += len(model)
+            tail = Let(
+                "sum",
+                False,
+                tasks_expr,
+                Do([Push(var("v"), IntLit(newval)), add(var("sum"), len_(var("v")))]),
+            )
+        else:
+            tail = Let("sum", False, tasks_expr, var("sum"))
         tail = Let("w", False, View(var("v")), tail)
-        tail = buf_with(vals, tail)
-    body = wrap_lets(outer, tail)
+        body = wrap_lets(outer, buf_with(vals, tail))
+        tags = ("tasks", "views", "loans") if post_mutate else ("tasks", "views")
+        desc = "scoped spawn children joined before the parent reuses a borrowed view"
+    elif mode == "outer_buf":
+        mk = f"h_mk_{seed}"
+        push_body = Move(var("m"))
+        for v in reversed(vals):
+            push_body = Do([Push(var("m"), IntLit(v)), push_body])
+        helpers.append(
+            Func(
+                mk,
+                [],
+                "Buf",
+                Let("m", True, BufNew(), push_body),
+                None,
+                False,
+                None,
+            )
+        )
+        for i in range(nspawn):
+            choice = rng.randrange(5)
+            if choice == 0:
+                bodies.append(len_(var("v")))
+                expected += len(model)
+            elif choice == 1:
+                idx = rng.randrange(len(model))
+                bodies.append(Get(var("v"), IntLit(idx)))
+                expected += model[idx]
+            elif choice == 2:
+                idx = rng.randrange(len(model))
+                bodies.append(
+                    Let("s", False, View(var("v")), Get(var("s"), IntLit(idx)))
+                )
+                expected += model[idx]
+            elif choice == 3:
+                bodies.append(call(read_helper, var("v")))
+                expected += read_value
+            else:
+                bodies.append(add(len_(var("v")), var("k0")))
+                expected += len(model) + k0_val
+        tasks_expr = Tasks(limit, [Spawn(e) for e in bodies])
+        tail = Let("sum", False, tasks_expr, var("sum"))
+        body = wrap_lets(outer, Let("v", False, call(mk), tail))
+        tags = ("tasks", "loans")
+        desc = "children read an outer immutable Buf owner directly, via views, and through read helpers"
+    else:
+        for i in range(nspawn):
+            choice = rng.randrange(2)
+            if choice == 0:
+                v = rng.randint(-20, 20)
+                bodies.append(lit(v))
+                expected += v
+            else:
+                bodies.append(add(var("k0"), lit(i)))
+                expected += k0_val + i
+        body = wrap_lets(outer, Tasks(limit, [Spawn(e) for e in bodies]))
+        tags = ("tasks", "tasks_only")
+        desc = "plain scoped spawn children with scalar captures"
     return Generated(
         seed,
         "tasks",
-        ("tasks", "loans" if use_view else "tasks_only"),
+        tags,
         mk_probe(body, helpers),
         {"status": "ok", "value": expected},
-        "scoped spawn children joined before the parent reuses a borrowed owner",
+        desc,
     )
 
 
@@ -710,7 +815,8 @@ REJECT_VARIANTS = [
     ("task_mutate_outer", ["C0401"], ["E0421", "E0409"]),
     ("view_escape", ["C0203"], ["E0409"]),
     ("tasks_max_zero", ["C0402"], ["E0424"]),
-    ("move_borrowed_param", ["C0104"], ["E_MOVE_OUT_OF_BORROW", "E0407"]),
+    ("move_borrowed_param", ["C0104"], ["E_MOVE_OUT_OF_BORROW", "E0407", "E0301"]),
+    ("underdeclared_uses", ["C0302"], ["E0315"]),
 ]
 
 
@@ -925,6 +1031,22 @@ def gen_reject(seed: int, rng: random.Random) -> Generated:
         return Generated(seed, "reject", ("reject", variant), mk_probe(body, [helper]),
                          {"status": "reject", "core_codes": core_codes, "slime_codes": slime_codes},
                          "moves a read-only borrowed Buf parameter")
+    elif variant == "underdeclared_uses":
+        tk = f"h_rj_tk2_{hi}"
+        hh = f"h_rj_h2_{hi}"
+        helpers = [
+            Func(tk, [], "Int", clock(), None, False, None),
+            Func(hh, [], "Int", call(tk), [], False, None),
+        ]
+        body = call(hh)
+        return Generated(
+            seed,
+            "reject",
+            ("reject", variant),
+            mk_probe(body, helpers),
+            {"status": "reject", "core_codes": core_codes, "slime_codes": slime_codes},
+            "private explicit empty uses clause misses transitive Clock",
+        )
     else:
         raise AssertionError(variant)
     return Generated(
@@ -969,25 +1091,27 @@ def generate_accept(seed: int, family: Optional[str] = None) -> Generated:
     if family is None:
         family = choose_family(rng)
     if family == "pure":
-        return gen_pure(seed, rng)
-    if family == "moves":
-        return gen_moves(seed, rng)
-    if family == "views":
-        return gen_views(seed, rng)
-    if family == "effects":
-        return gen_effects(seed, rng)
-    if family == "tasks":
-        return gen_tasks(seed, rng)
-    if family == "mixed":
-        return gen_mixed(seed, rng)
-    if family == "trap":
-        return gen_trap(seed, rng)
-    raise ValueError(f"unknown family {family}")
+        g = gen_pure(seed, rng)
+    elif family == "moves":
+        g = gen_moves(seed, rng)
+    elif family == "views":
+        g = gen_views(seed, rng)
+    elif family == "effects":
+        g = gen_effects(seed, rng)
+    elif family == "tasks":
+        g = gen_tasks(seed, rng)
+    elif family == "mixed":
+        g = gen_mixed(seed, rng)
+    elif family == "trap":
+        g = gen_trap(seed, rng)
+    else:
+        raise ValueError(f"unknown family {family}")
+    return wrap_unique(g, seed)
 
 
 def generate_reject(seed: int) -> Generated:
     rng = make_rng(seed ^ 0xA5A5A5A5)
-    return gen_reject(seed, rng)
+    return wrap_unique(gen_reject(seed, rng), seed)
 
 
 def generate(seed: int, mode: str = "accept", family: Optional[str] = None) -> Generated:

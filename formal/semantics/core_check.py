@@ -262,7 +262,7 @@ class FunctionChecker:
             if ty is not None and ty != f.ret:
                 self.error(C_TYPE, f"return type mismatch: expected {f.ret}, got {ty}", f.body.nid)
             if f.ret == "Buf" and ty == "Buf":
-                if not isinstance(f.body, (Move, Call, BufNew)):
+                if not self.produces_owned(f.body):
                     self.error(C_OWNERSHIP_FORM, "returned Buf must be moved or freshly constructed", f.body.nid)
         self.scopes.pop()
         self.post_checks()
@@ -270,6 +270,21 @@ class FunctionChecker:
 
     def next_def_nid(self) -> int:
         return 0
+
+    def produces_owned(self, e: Expr) -> bool:
+        """True when expression evaluation yields a freshly owned or moved Buf."""
+        if isinstance(e, (Move, BufNew)):
+            return True
+        if isinstance(e, Call):
+            sig = self.chk.sigs.get(e.name)
+            return sig is not None and sig.ret == "Buf"
+        if isinstance(e, Let):
+            return self.produces_owned(e.body)
+        if isinstance(e, Do):
+            return bool(e.exprs) and self.produces_owned(e.exprs[-1])
+        if isinstance(e, If):
+            return self.produces_owned(e.then) and self.produces_owned(e.els)
+        return False
 
     # ------------------------------------------------------------------ expr
 
@@ -522,7 +537,7 @@ class FunctionChecker:
         if ty is None:
             return None
         if ty == "Buf":
-            if not isinstance(init, (Call, BufNew)):
+            if not self.produces_owned(init):
                 self.error(C_OWNERSHIP_FORM, "Buf binding needs a move or fresh value", init.nid)
                 return None
             nb = self.new_binding(
