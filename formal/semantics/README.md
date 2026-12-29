@@ -56,9 +56,12 @@ For large backend runs, `runner.py bulk-backend` partitions a seed
 range across worker processes and batches every non-trapping value program.
 The Slime module compares each i32 result against the independently supplied
 oracle value. A zero aggregate requires all 32 bits to match in every case.
-`runner.py uniqueness` hashes rendered ASTs. `campaign.py` checks that the
-interpreter and uniqueness audit cover the same range and reconciles the
-number of non-traps with contiguous checkpoints from all four backends.
+`runner.py uniqueness` hashes rendered ASTs after removing the trace-only
+seed wrapper. It counts distinct nontrapping bodies separately from traps.
+`campaign.py` requires at least one million distinct nontrapping bodies,
+checks that the interpreter and diversity audit cover the same range, and
+reconciles the non-trap count with contiguous checkpoints from all four
+backends.
 
 ## Design boundaries
 
@@ -80,10 +83,11 @@ limits at this revision:
 
 - [Conformance reductions](CONFORMANCE.md) describes each class of H04
   observation, the H07 task projection and the boundaries of both.
-- Every generated AST carries its seed literal in a zero-add wrapper.
-  This gives syntactic uniqueness. Programs can still compute the same
-  value. Bulk comparisons cover non-trapping programs. The hand and trap
-  suites exercise traps separately.
+- Every generated AST carries a seed literal in a zero-add wrapper for
+  tracing. The diversity audit removes it before hashing, so repeated
+  generated bodies count as duplicates. Different bodies can still compute
+  the same value. Bulk comparisons cover non-trapping programs; the hand
+  and trap suites exercise traps separately.
 - The generated task model is sequential/deterministic with order-independent
   sums; blocking channel waits, scheduler races and full interleaving proofs
   are outside Core Slime v1 (S01 owns the full task contract).

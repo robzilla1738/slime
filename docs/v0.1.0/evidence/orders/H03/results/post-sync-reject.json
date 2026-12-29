@@ -1,0 +1,52 @@
+{
+  "command": "generated",
+  "binary_sha256": null,
+  "backends": [
+    "vm",
+    "jit",
+    "native",
+    "wasm"
+  ],
+  "reject_core": {
+    "count": 10000,
+    "checked_ok": 10000,
+    "codes": {
+      "C0201": 1054,
+      "C0202": 2634,
+      "C0103": 1578,
+      "C0301": 526,
+      "C0401": 1052,
+      "C0203": 526,
+      "C0402": 526,
+      "C0104": 526,
+      "C0302": 526,
+      "C0303": 1052
+    },
+    "variants": {
+      "move_use": 527,
+      "double_move": 527,
+      "borrow_move": 527,
+      "mutate_live_view": 527,
+      "clear_live_view": 527,
+      "mview_overlap": 527,
+      "not_mutable_push": 526,
+      "not_mutable_set": 526,
+      "not_mutable_call": 526,
+      "missing_effect": 526,
+      "task_move_outer": 526,
+      "task_mutate_outer": 526,
+      "view_escape": 526,
+      "tasks_max_zero": 526,
+      "move_borrowed_param": 526,
+      "underdeclared_uses": 526,
+      "read_owner_mview": 526,
+      "unsupported_fs": 526,
+      "unsupported_fs_probe": 526
+    },
+    "mismatches": [],
+    "elapsed_s": 0.156,
+    "ok": true
+  },
+  "ok": true,
+  "failure_count": 0
+}

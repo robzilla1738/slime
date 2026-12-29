@@ -2,9 +2,79 @@
 
 [Call argument loan review and compiler repair](call-loans.md) records the
 independent controls added after H04 landed. The complete generated proof
-must be rerun after the integration-to-next sync.
+was rerun after the integration-to-next sync.
+[Canonical diversity audit](canonical-diversity.md) corrects the earlier
+wrapper-only uniqueness claim. The canonical audit found 1,033,009 distinct
+nontrapping bodies among 1,034,302 value executions.
 
-## Current handoff, 2026-12-29
+## Post-sync qualification, 2026-12-29
+
+**Result: pass.** This is the result to use for H03 review. The compiler
+was built from `ff8d94cf` after H04 and the R10/R15 integration sync;
+its release binary SHA-256 is
+`51935733325ac309f024263bd29abbeb86b693c8738e59e5b842bbbd4182268f`.
+The canonical audit and campaign verifier were corrected at `5a8c1795`.
+Those changes touched only `formal/semantics/` and did not change the
+generated programs, backend comparison, or compiler source. The first
+wrapper-only uniqueness line in the long run log was superseded by a full
+canonical audit over the same seed range before campaign reconciliation.
+
+The Apple M5 Max host used macOS 27.3.1, Rust 1.100.1, LLVM/Clang/LLD
+23.1.8, Node 24.24.0, Python 3.15.3, and Lean 4.33.1. Exact reports are
+in [results](results), with their bytes checked by
+[`post-sync-SHA256SUMS`](results/post-sync-SHA256SUMS). The deterministic
+archive [`post-sync-blocks.tar.gz`](results/post-sync-blocks.tar.gz)
+contains all 440 raw block reports; the campaign JSON records their
+canonical aggregate hash
+`f1bc49a499ecdb33bb7c21cf6a37e4120204bdc2566a4e0522cb7d1fb8d1cb0f`.
+
+| Gate | Observed |
+| --- | --- |
+| H04 | 1,048 mapped rows; 70 features, 75 executable checks; 978 library projections, none unmapped |
+| H07 | 32 generated projections, 160 backend/check rows, no failures |
+| Hand and controls | 29 Core cases, 52 rejects, 226 rows; 8/8 controls |
+| Generator | 1,100,000 oracle/interpreter agreements; 10,000 Core rejects; 1,000 value samples per engine, 40 isolated trap rows, 10,000 compiler rejects |
+| Diversity | 1,034,302 value executions, **1,033,009 distinct canonical nontrapping bodies**; 46,669 repeated bodies counted across values and traps |
+| Full backend | 1,034,302 exact i32 values on each of VM, JIT, native and Wasm; 110 contiguous blocks per engine, no mismatch |
+| Lean | 1,029/1,029 evaluator agreements, no failure |
+
+The full backend run used ten bulk workers. Summed worker seconds were
+413.480 VM, 2,687.824 JIT, 3,872.448 native, and 13,055.074 Wasm.
+Each of VM/JIT/native compiled 1,100 batches; Wasm compiled 2,090.
+The four-engine campaign used 1,100,000 seeds, of which 65,698 were
+dynamic traps excluded from value bulk. Forty isolated trap rows checked
+kind and occurrence. The strict H04
+map, compiler SHA, canonical audit, block partitions, value counts and
+per-block zero-XOR results are enforced by the reproducible commands below.
+
+```sh
+export PATH="/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+export SLIME="$PWD/target/release/slime"
+export H03_FUZZ=/Users/rcourson/Documents/Vibe/slime-v100-alder-h07/target/release/slime-fuzz
+export LEAN="$PWD/target/h03/lean-4.33.1-darwin_aarch64/bin/lean"
+export LEAN_NUM_THREADS=1 H04_ROOT="$PWD" H03_BULK_WORKERS=10
+export OUT="$PWD/target/h03/post-sync-full-10"
+CARGO_BUILD_JOBS=2 cargo build --offline --locked --release -p slime-cli
+nice -n 12 bash formal/semantics/run_proof.sh
+python3 -B formal/semantics/runner.py uniqueness --count 1100000 \
+  --workers 2 --json-out "$OUT/uniqueness.json"
+python3 -B formal/semantics/campaign.py --blocks "$OUT/blocks" \
+  --interpreter "$OUT/interp.json" --unique "$OUT/uniqueness.json" \
+  --slime "$SLIME" --json-out "$OUT/campaign.json"
+(cd docs/v0.1.0/evidence/orders/H03/results && shasum -a 256 -c post-sync-SHA256SUMS)
+```
+
+The first full run began before the canonical verifier correction and
+continued through its unchanged backend generator. The canonical audit
+was rerun after the fix, then the campaign verified the completed blocks.
+The independent review's controls and findings are described in
+[`call-loans.md`](call-loans.md) and
+[`canonical-diversity.md`](canonical-diversity.md). The boundaries of
+Core Slime and the still open C02 progress/preservation proof are stated
+below. H03 does not claim full language semantics beyond its documented
+subset.
+
+## Historical handoff before the post-sync result
 
 **Submitted for independent review.** The returned H03 revision now
 rejects owner reads during a live exclusive view, propagates declared
@@ -30,7 +100,8 @@ sign-bit change, so it does not count toward the H03 target.
 ### Exact agreement
 
 The interpreter and independent generator oracle agreed on all
-1,100,000 distinct rendered programs in seeds 0 through 1,099,999.
+1,100,000 seed executions from 0 through 1,099,999. The later canonical
+audit above gives the distinct-body counts.
 The 65,698 dynamic traps were excluded from the value campaign.
 All **1,034,302 non-trapping programs** then matched on each of VM,
 JIT, native and release WebAssembly. Each generated program is called
@@ -235,13 +306,15 @@ input) and remaining H04 rows mapped before the H03 "every H04 row
 translates to Core Slime" finished-when check can pass.  The parser,
 schema validation, mapping table and explicit failure report are ready.
 
-### 5. Generator uniqueness
+### 5. Historical wrapper-only uniqueness claim
 
-Every generated program (accept and reject) now has a unique AST wrapper:
+Every generated program (accept and reject) has an AST wrapper:
 `(let __core_seed <seed> (add <probe-body> (sub __core_seed __core_seed)))`.
-The seed literal is unique for seeds `0..1,100,000`, so distinct seeds
-cannot produce equal ASTs; the original probe body still runs first, so
-trap order and values are unchanged.
+The seed literal is unique for seeds `0..1,100,000`, so a hash of the
+wrapped program cannot detect repeated generated bodies. The original
+probe body still runs first, preserving trap order and values. The
+following old result is retained as a failing control. The canonical
+audit above supersedes its diversity claim.
 
 - `results/uniqueness.json`: 1,100,000/1,100,000 rendered ASTs have unique
   SHA-256-based blake2b digests, **0 duplicates**, 56.805 s on 6 workers.
