@@ -20,6 +20,7 @@
 #include <direct.h>
 #include <io.h>
 #include <windows.h>
+#include <shellapi.h>
 #define slime_getcwd _getcwd
 #else
 #include <unistd.h>
@@ -35,13 +36,56 @@ static void on_shutdown_signal(int sig) {
     s_shutdown_requested = 1;
 }
 
+#if defined(_WIN32)
+static void win_parse_utf8_args(void) {
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv || wargc <= 0) {
+        return;
+    }
+    char **argv = (char **)calloc((size_t)wargc + 1u, sizeof(char *));
+    if (!argv) {
+        LocalFree(wargv);
+        return;
+    }
+    int ok = 1;
+    for (int i = 0; i < wargc; i++) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
+        if (need <= 0) { ok = 0; break; }
+        char *u = (char *)malloc((size_t)need);
+        if (!u || WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u, need, NULL, NULL) <= 0) {
+            free(u);
+            ok = 0;
+            break;
+        }
+        argv[i] = u;
+    }
+    LocalFree(wargv);
+    if (!ok) {
+        for (int i = 0; i < wargc; i++) free(argv[i]);
+        free(argv);
+        return;
+    }
+    s_argc = wargc;
+    s_argv = argv;
+}
+#endif
+
 void slime_cap_process_init(int argc, char **argv) {
 #ifdef SLIME_BINARY_STDIO
     /* Avoid getline consuming data intended for a later binary read. */
     setvbuf(stdin, NULL, _IONBF, 0);
 #endif
+#if defined(_WIN32)
+    win_parse_utf8_args();
+    if (!s_argv) {
+        s_argc = (argc > 0) ? argc : 0;
+        s_argv = argv;
+    }
+#else
     s_argc = (argc > 0) ? argc : 0;
     s_argv = argv;
+#endif
 }
 
 uint32_t slime_cap_process_arg_count(void) {

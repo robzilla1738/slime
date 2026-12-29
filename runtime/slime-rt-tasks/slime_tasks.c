@@ -5110,14 +5110,104 @@ static int task_wait_fds_win(const int *fds, const short *events, short *out_rev
         st_fiber_yield(fib);
     }
 }
+typedef struct st_win_fd_wait_t {
+    slime_task_pool_t *pool;
+    slime_task_id_t tid;
+    SOCKET sock;
+    WSAEVENT event;
+    _Atomic int ready;
+    _Atomic int revents;
+} st_win_fd_wait_t;
+
+static VOID CALLBACK st_win_fd_wait_cb(PVOID ctx, BOOLEAN timed_out) {
+    st_win_fd_wait_t *w = (st_win_fd_wait_t *)ctx;
+    if (timed_out) {
+        atomic_store_explicit(&w->ready, 2, memory_order_release);
+    } else {
+        WSANETWORKEVENTS ne;
+        memset(&ne, 0, sizeof(ne));
+        int rev = 0;
+        if (WSAEnumNetworkEvents(w->sock, w->event, &ne) == 0) {
+            if (ne.lNetworkEvents & (FD_READ | FD_ACCEPT | FD_CLOSE)) rev |= POLLIN;
+            if (ne.lNetworkEvents & (FD_WRITE | FD_CONNECT)) rev |= POLLOUT;
+            if (ne.lNetworkEvents & FD_CLOSE) rev |= POLLHUP;
+            for (size_t bit = 0; bit < sizeof(ne.iErrorCode) / sizeof(ne.iErrorCode[0]); bit++) {
+                if (ne.iErrorCode[bit] != 0) rev |= POLLERR;
+            }
+        }
+        atomic_store_explicit(&w->revents, rev, memory_order_relaxed);
+        atomic_store_explicit(&w->ready, 1, memory_order_release);
+    }
+    wake_task(w->pool, w->tid);
+}
+
+static int task_wait_fd_win(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (deadline_ns == 0) return 1;
+    if (fib->frame->cancelled) return -2;
+    uint64_t now = slime_monotonic_now_ns();
+    if (deadline_ns != UINT64_MAX && now >= deadline_ns) return -2;
+    if (fd < 0 || !(events & (POLLIN | POLLOUT))) {
+        errno = fd < 0 ? EBADF : EINVAL;
+        return -1;
+    }
+    SOCKET sock = (SOCKET)(intptr_t)fd;
+    WSAEVENT event = WSACreateEvent();
+    if (event == WSA_INVALID_EVENT) return -1;
+    long mask = 0;
+    if (events & POLLIN) mask |= FD_READ | FD_ACCEPT | FD_CLOSE;
+    if (events & POLLOUT) mask |= FD_WRITE | FD_CONNECT | FD_CLOSE;
+    if (WSAEventSelect(sock, event, mask) == SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        errno = (e == WSAENOTSOCK) ? EBADF : EINVAL;
+        WSACloseEvent(event);
+        return -1;
+    }
+    st_win_fd_wait_t wait;
+    memset(&wait, 0, sizeof(wait));
+    wait.pool = fib->pool;
+    wait.tid = fib->tid;
+    wait.sock = sock;
+    wait.event = event;
+    atomic_init(&wait.ready, 0);
+    atomic_init(&wait.revents, 0);
+    DWORD timeout_ms = INFINITE;
+    if (deadline_ns != UINT64_MAX) {
+        uint64_t rem = deadline_ns - now;
+        uint64_t ms = (rem + 999999ULL) / 1000000ULL;
+        timeout_ms = (ms > 0x7fffffffULL) ? 0x7fffffffUL : (DWORD)ms;
+    }
+    HANDLE wait_handle = NULL;
+    if (!RegisterWaitForSingleObject(
+            &wait_handle, event, st_win_fd_wait_cb, &wait, timeout_ms, WT_EXECUTEONLYONCE)) {
+        (void)WSAEventSelect(sock, NULL, 0);
+        WSACloseEvent(event);
+        return -1;
+    }
+    while (atomic_load_explicit(&wait.ready, memory_order_acquire) == 0 &&
+           !fib->frame->cancelled) {
+        st_fiber_yield(fib);
+    }
+    (void)UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE);
+    st_mutex_lock(&fib->pool->mu);
+    st_task_entry_t *e = slot_get_locked(fib->pool, fib->tid);
+    if (e && e->status == ST_RUNNING) e->woken = 0;
+    st_mutex_unlock(&fib->pool->mu);
+    (void)WSAEventSelect(sock, NULL, 0);
+    WSACloseEvent(event);
+    if (fib->frame->cancelled) return -2;
+    int status = atomic_load_explicit(&wait.ready, memory_order_acquire);
+    if (status == 2) return -2;
+    if (status == 1) {
+        if (out_revents) *out_revents = (short)atomic_load_explicit(&wait.revents, memory_order_relaxed);
+        return 0;
+    }
+    return -1;
+}
+
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
-    int fds[1] = { fd };
-    short evs[1] = { events };
-    short rev[1] = { 0 };
-    if (!out_revents) return -1;
-    int rc = task_wait_fds_win(fds, evs, rev, 1, deadline_ns);
-    if (rc == 0) *out_revents = rev[0];
-    return rc;
+    return task_wait_fd_win(fd, events, deadline_ns, out_revents);
 }
 int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
                         size_t count, uint64_t deadline_ns) {
