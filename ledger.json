@@ -136,33 +136,6 @@
     "crates/slime-pkg/src/linked_source.rs"
    ]
   },
-  "R08": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
-   "since": "2026-12-29T11:58:14Z",
-   "until": "2026-12-30T00:14:50Z",
-   "writes": [
-    ".github/workflows/r08-progress.yml",
-    "apps/order_service/slime_native/src/main.slime",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/commands.rs",
-    "crates/slime-cranelift/Cargo.toml",
-    "crates/slime-cranelift/src/conc.rs",
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/net_wait.rs",
-    "crates/slime-cranelift/src/trampoline.rs",
-    "crates/slime-io/src/lib.rs",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-llvm/src/conc.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-vm/src/caps.rs",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-tasks/slime_tasks.c",
-    "runtime/slime-rt-tasks/slime_tasks.h",
-    "runtime/slime-rt-tasks/test_slime_tasks_io.c",
-    "std/http.slime"
-   ]
-  },
   "R11": {
    "agent": "larch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
@@ -279,6 +252,35 @@
     "crates/slime-mir/src/move_states.rs",
     "crates/slime-mir/src/ownership.rs",
     "crates/slime-mir/tests/passes.rs"
+   ]
+  },
+  "R08": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
+   "commit": "056f2164362a8c6757e5c54113d0332f71958800",
+   "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
+   "since": "2026-12-29T11:58:14Z",
+   "submitted": "2026-12-29T12:18:56Z",
+   "writes": [
+    ".github/workflows/r08-progress.yml",
+    "apps/order_service/slime_native/src/main.slime",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/commands.rs",
+    "crates/slime-cranelift/Cargo.toml",
+    "crates/slime-cranelift/src/conc.rs",
+    "crates/slime-cranelift/src/lib.rs",
+    "crates/slime-cranelift/src/net_wait.rs",
+    "crates/slime-cranelift/src/trampoline.rs",
+    "crates/slime-io/src/lib.rs",
+    "crates/slime-io/src/os.rs",
+    "crates/slime-llvm/src/conc.rs",
+    "crates/slime-tasks/src/scheduler.rs",
+    "crates/slime-vm/src/caps.rs",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-tasks/slime_tasks.c",
+    "runtime/slime-rt-tasks/slime_tasks.h",
+    "runtime/slime-rt-tasks/test_slime_tasks_io.c",
+    "std/http.slime"
    ]
   }
  }
