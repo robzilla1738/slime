@@ -3460,9 +3460,15 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                     cmd.arg(flag);
                 }
-                cmd.arg(if req.release || req.opt.is_some() || req.debug { opt.as_flag() } else { "-O2" })
-                    .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
-                    .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
+                let host_windows = slime_llvm::driver::is_windows_triple(&opts.native_triple);
+                cmd.arg(if req.release || req.opt.is_some() || req.debug { opt.as_flag() } else { "-O2" });
+                if host_windows {
+                    cmd.args(["-D_CRT_SECURE_NO_WARNINGS", "-I"])
+                        .arg(rt_dir.join("win32-compat"));
+                } else {
+                    cmd.args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]);
+                }
+                cmd.arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
                     .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()));
                 let cr_dir = out_dir.join(".slime_cr_tmp");
                 let _ = fs::create_dir_all(&cr_dir);
@@ -3491,8 +3497,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 cmd.args(["-x", "c"])
                     .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                     .arg(rt_dir.join("slime-rt-native/slime_streams.c"))
-                    .arg(&cli_main_path)
-                    .arg("-lm");
+                    .arg(&cli_main_path);
+                if host_windows {
+                    cmd.args(["-lpsapi", "-lws2_32"]);
+                } else {
+                    cmd.arg("-lm");
+                }
                 for lib in &pkg_links {
                     cmd.arg(format!("-l{lib}"));
                 }
