@@ -121,20 +121,6 @@
   }
  },
  "active": {
-  "R05": {
-   "agent": "dawn",
-   "branch": "v0.1.0/work/R05-keep-temporary-text-alive",
-   "since": "2026-12-29T04:41:50Z",
-   "until": "2026-12-29T23:42:50Z",
-   "writes": [
-    "crates/slime-llvm/src/native_memory.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/src/t10.rs",
-    "crates/slime-lower/src/t12.rs",
-    "crates/slime-lower/src/text.rs",
-    "docs/spec/02-memory-and-tables.md"
-   ]
-  },
   "R11": {
    "agent": "birch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
