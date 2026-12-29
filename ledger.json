@@ -235,23 +235,6 @@
     "tools/tests/d01_rust.rs"
    ]
   },
-  "H03": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
-   "commit": "f74f2d5afaed97122b96391e2bd43bb23613db46",
-   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
-   "returned": "Author must fetch and merge newest next into H03 before submission under updated handoff rule",
-   "since": "2026-12-29T12:33:28Z",
-   "submitted": "2026-12-29T15:07:42Z",
-   "until": "2026-12-30T04:40:29Z",
-   "writes": [
-    "crates/slime-check/src/views.rs",
-    "crates/slime-check/tests/call_scalar_last_use.rs",
-    "crates/slime-check/tests/call_scalar_place.rs",
-    "docs/v0.1.0/evidence/orders/H03",
-    "formal/semantics"
-   ]
-  },
   "R18": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R18-make-diagnostics-and-speed-checks-enforc",
@@ -333,5 +316,22 @@
    "reviewer": "thyme"
   }
  },
- "review": {}
+ "review": {
+  "H03": {
+   "agent": "larch",
+   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
+   "commit": "e2ea1c673d66342c67fbd5b44752babe5c51f121",
+   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
+   "returned": "Author must fetch and merge newest next into H03 before submission under updated handoff rule",
+   "since": "2026-12-29T12:33:28Z",
+   "submitted": "2026-12-29T16:40:32Z",
+   "writes": [
+    "crates/slime-check/src/views.rs",
+    "crates/slime-check/tests/call_scalar_last_use.rs",
+    "crates/slime-check/tests/call_scalar_place.rs",
+    "docs/v0.1.0/evidence/orders/H03",
+    "formal/semantics"
+   ]
+  }
+ }
 }
