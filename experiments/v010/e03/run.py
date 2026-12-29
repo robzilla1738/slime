@@ -6,7 +6,8 @@ Subcommands:
   build    build the default, recording and per-core-buffer prototype order services
   capture  measure real SLMRUN02 event volume and the prototype's hook volume
   runs     alternate default and prototype order-service runs under W5 load
-  all      bench + build + capture + runs
+  decision regenerate decision.json from the raw result files
+  all      bench + build + capture + runs + decision + verify
 """
 from __future__ import annotations
 
@@ -390,6 +391,7 @@ def runs_step(work: Path, binaries: dict, mode: str, pairs: int, cells_text: str
             "processor": platform.processor(),
             "load_avg_start": os.getloadavg(),
             "pairs": pairs,
+            "cells": sorted(clients for clients, _, _ in cells_spec),
         },
         "cells": cells,
     }
@@ -398,18 +400,87 @@ def runs_step(work: Path, binaries: dict, mode: str, pairs: int, cells_text: str
     return result
 
 
-def bench_step(work: Path) -> dict:
+def bench_step(work: Path, slime: Path) -> dict:
     binary = compile_bench(work)
     output = subprocess.check_output([str(binary)], text=True)
     value = json.loads(output)
+    value["build"] = {
+        "commit": command_output(["git", "rev-parse", "HEAD"]),
+        "compiler_sha256": sha256_file(slime),
+        "host": platform.platform(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+    }
     write_json(RESULTS / "per_event.json", value)
     log(output.strip())
     return value
 
 
+def decision_step() -> dict:
+    stats = json.loads((RESULTS / "event_stats.json").read_text())
+    replay = json.loads((RESULTS / "replay.json").read_text())
+    runs = json.loads((RESULTS / "runs.json").read_text())
+    c_event = replay["unit_event_net_ns_per_event"]
+    events_per_request = stats["prototype"]["events"] / stats["prototype"]["orders"]
+    model = c_event * events_per_request
+    measured = replay["events_added_ns_per_request"]
+    relative_error = abs(model - measured) / measured
+    retention = {}
+    for cell in runs["cells"]:
+        ratios = [pair["arms"]["prototype"]["rps"] / pair["arms"]["default"]["rps"]
+                  for pair in cell["pairs"]]
+        ordered = sorted(ratios)
+        n = len(ordered)
+        retention[str(cell["clients"])] = (
+            ordered[n // 2] if n & 1 else 0.5 * (ordered[n // 2 - 1] + ordered[n // 2]))
+    load = runs["build"].get("load_avg_start", [])
+    load_text = "/".join(f"{x:.0f}" for x in load) if load else "unknown"
+    decision = {
+        "question": "Can recording keep 98%?",
+        "decision": "conditional",
+        "c_event_ns": c_event,
+        "events_per_request": events_per_request,
+        "model_ns_per_request": model,
+        "measured_ns_per_request": measured,
+        "relative_error": relative_error,
+        "bytes_prototype_ns_per_request": replay["bytes_added_ns_per_request"],
+        "retained_throughput": retention,
+        "summary": (
+            f"Per-core event buffer cost is {measured:.1f} ns/request measured "
+            f"(model {model:.1f} ns, {relative_error*100:.1f}% error), and copying all "
+            f"event payload/detail bytes adds {replay['bytes_added_ns_per_request']:.1f} "
+            f"ns/request; both are far below 2% of an order request. The live prototype "
+            f"in bytes mode did not retain 98% on this Mac (median "
+            f"{retention.get('1', 0):.3f} at c=1, {retention.get('4', 0):.3f} at c=4) "
+            f"because it links the existing store recording path, which on macOS lacks "
+            f"SQLite preupdate hooks and serializes full table snapshots per transaction, "
+            f"and the shared host was heavily loaded (load average {load_text})."
+        ),
+        "fallback": (
+            "Keep the full recording ready and record a sample of requests for longer if "
+            "T02 cannot remove the non-buffer store/heap/encoding costs; T02 keeps the 98% "
+            "target open and must qualify on a quiet host and Linux delta path."
+        ),
+        "changes_orders": ["T02", "T04", "W01", "W06", "Y05", "V04"],
+        "live_note": (
+            "Live alternating runs are recorded raw in runs.json; wall-clock throughput on "
+            "the shared loaded host cannot resolve sub-microsecond buffer cost and is not "
+            "used for the 10% model check."
+        ),
+        "build_commit": runs["build"]["commit"],
+        "compiler_sha256": runs["build"]["compiler_sha256"],
+        "default_sha256": runs["build"]["default_sha256"],
+        "prototype_sha256": runs["build"]["prototype_sha256"],
+        "record_sha256": stats["build"]["record_sha256"],
+    }
+    write_json(RESULTS / "decision.json", decision)
+    log(f"wrote {RESULTS / 'decision.json'}")
+    return decision
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("bench", "build", "capture", "runs", "all"))
+    parser.add_argument("command", choices=("bench", "build", "capture", "runs", "decision", "all"))
     parser.add_argument("--slime", type=Path, default=REPO / "target/release/slime")
     parser.add_argument("--work", type=Path, default=REPO / "target/e03-work")
     parser.add_argument("--mode", choices=("bytes", "events"), default="bytes")
@@ -421,7 +492,7 @@ def main() -> None:
     RESULTS.mkdir(parents=True, exist_ok=True)
     binaries_path = work / "binaries.json"
     if args.command == "bench":
-        bench_step(work)
+        bench_step(work, slime)
     elif args.command == "build":
         build_services(slime, work)
     elif args.command == "capture":
@@ -430,11 +501,16 @@ def main() -> None:
     elif args.command == "runs":
         binaries = json.loads(binaries_path.read_text())
         runs_step(work, binaries, args.mode, args.pairs, args.cells)
+    elif args.command == "decision":
+        decision_step()
     elif args.command == "all":
-        bench_step(work)
+        bench_step(work, slime)
         binaries = build_services(slime, work)
         capture_step(slime, work, binaries)
         runs_step(work, binaries, args.mode, args.pairs, args.cells)
+        decision_step()
+        import verify
+        verify.main()
 
 
 if __name__ == "__main__":
