@@ -163,7 +163,13 @@
    "agent": "ginkgo",
    "branch": "v0.1.0/work/R12-make-text-editing-lossless",
    "since": "2026-12-29T05:24:16Z",
-   "until": "2026-12-29T17:24:16Z"
+   "until": "2026-12-29T17:43:52Z",
+   "writes": [
+    "apps/notes/slime.lock",
+    "apps/notes/src",
+    "runtime/slime-rt-desktop",
+    "std/ui.slime"
+   ]
   },
   "R13": {
    "agent": "flint",
