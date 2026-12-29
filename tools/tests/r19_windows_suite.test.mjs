@@ -36,5 +36,7 @@ test('the promotion gate requires every platform full-suite receipt', () => {
 test('Slime sources and the standard package keep LF bytes on Windows', () => {
   const attributes = readFileSync(fileURLToPath(new URL('../../.gitattributes', import.meta.url)), 'utf8');
   assert.match(attributes, /^\*\.slime text eol=lf$/m);
+  assert.match(attributes, /^slime\.toml text eol=lf$/m);
+  assert.match(attributes, /^slime\.lock text eol=lf$/m);
   assert.match(attributes, /^std\/\*\* text eol=lf$/m);
 });

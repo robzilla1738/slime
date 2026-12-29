@@ -1,2 +1,4 @@
 *.slime text eol=lf
+slime.toml text eol=lf
+slime.lock text eol=lf
 std/** text eol=lf
