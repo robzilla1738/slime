@@ -195,12 +195,105 @@ pub fn exercise(early: u32) -> u32 {
 
 #[test]
 fn drain_drops_three_strings_and_both_buffers_on_early_and_normal_exit() {
+    check_drops("drain", DROP_CONTROL, 5);
+}
+
+const OWNED_SORT: &str = r#"
+struct Row { key: u32, seq: u32, note: String }
+
+@no_alloc
+fn order(mut rows: Vec<Row>) -> u32 {
+    let mut count = 0u32
+    rows.sort_by(|a,b| {
+        count += 1u32
+        a.key < b.key
+    })
+    count
+}
+
+@export
+pub fn exercise(early: u32) -> u32 {
+    let mut rows: Vec<Row> = Vec.with_capacity(193usize)
+    let distinct = if early == 1u32 { 13u32 } else { 74u32 }
+    for i in 0u32..193u32 {
+        rows.push(Row { key: (i * 31u32 + 11u32) % distinct, seq: i, note: String.from("ab") })
+    }
+    let calls = order(mut rows)
+    assert calls > 0u32
+    assert rows.len() == 193usize
+    let mut prior = 0u32
+    let mut seq = 0u32
+    for i in 0usize..rows.len() {
+        let k = rows[i].key
+        let j = rows[i].seq
+        assert j < 193u32 && k == (j * 31u32 + 11u32) % distinct
+        assert i == 0usize || prior < k || (prior == k && seq < j)
+        assert rows[i].note.as_str() == "ab"
+        prior = k
+        seq = j
+    }
+    if early == 1u32 { return 7u32 }
+    9u32
+}
+"#;
+
+#[test]
+fn captured_sort_moves_each_equal_key_payload_once_on_all_backends() {
+    // 193 owned names and one vector. Both a low-cardinality fallback
+    // and an input with enough distinct keys for internal scratch.
+    check_drops("sort", OWNED_SORT, 194);
+}
+
+const OWNED_MAP: &str = r#"
+struct Row { rank: u32, name: String }
+@export
+pub fn exercise(early: u32) -> u32 {
+    let mut map: Map<u32, Row> = Map.with_capacity(64usize)
+    for i in 1u32..36u32 {
+        map.insert(i, Row { rank: i, name: String.from("ok") })
+    }
+    let stride = if early == 1u32 { 4u32 } else { 3u32 }
+    for i in 1u32..36u32 {
+        if i % stride == 0u32 {
+            let Some(old) = map.remove(i) else { return 1u32 }
+            assert old.rank == i && old.name.as_str() == "ok"
+            assert !map.contains_key(i)
+        }
+    }
+    let mut next = 1u32
+    for key, mut row in map {
+        if next % stride == 0u32 { next += 1u32 }
+        assert key == next && row.rank == next
+        row.rank += 100u32
+        next += 1u32
+    }
+    assert next == 36u32
+    for i in 1u32..36u32 {
+        if i % stride != 0u32 {
+            match map.get(i) {
+                Some(row) => { assert row.rank == i + 100u32 && row.name.as_str() == "ok" }
+                None => { return 2u32 }
+            }
+        }
+    }
+    if early == 1u32 { return 7u32 }
+    9u32
+}
+"#;
+
+#[test]
+fn ordered_removal_preserves_owned_rows_across_compaction_on_all_backends() {
+    // Thirty-five strings plus the value, key and index buffers.
+    check_drops("map", OWNED_MAP, 38);
+}
+
+fn check_drops(name: &str, source: &str, count: u64) {
     use slime_check::PointerWidth;
     use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
     use slime_lower::{compile_to_mir_for_target, BuildProfile};
     use std::{path::PathBuf, process::Command};
 
-    let module = compile(DROP_CONTROL);
+    let module = compile(source);
     let mut vm = Vm::new(&module);
     let mut jit = LiveSession::new(module.clone(), JitOptions::default()).expect("jit");
     for (early, expected) in [(1, 7), (0, 9)] {
@@ -216,20 +309,19 @@ fn drain_drops_three_strings_and_both_buffers_on_early_and_normal_exit() {
         );
         assert_eq!(
             (vm.drop_count - before.0, jit.drop_count() - before.1),
-            (5, 5)
+            (count, count)
         );
     }
 
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/d01")
-        .join(format!("drops-{}", std::process::id()));
+        .join(format!("drops-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (target, width) in [
         (Target::Native, PointerWidth::W64),
         (Target::Wasm32, PointerWidth::W32),
     ] {
-        let mut m =
-            compile_to_mir_for_target("drops", DROP_CONTROL, BuildProfile::Release, width).unwrap();
+        let mut m = compile_to_mir_for_target(name, source, BuildProfile::Release, width).unwrap();
         verify_all(&mut m).unwrap();
         let options = CodegenOptions {
             target,
@@ -239,7 +331,7 @@ fn drain_drops_three_strings_and_both_buffers_on_early_and_normal_exit() {
         };
         let emitted = emit_module(&m, &options).unwrap();
         // Count non-null releases, retaining the actual allocator and every free.
-        // Both vectors were preallocated, so no buffer growth releases occur.
+        // The fixtures preallocate every buffer to exclude growth releases.
         let mut ir = emitted
             .llvm_ir
             .replace("call void @__slime_free(", "call void @count_free(");
@@ -281,8 +373,164 @@ define i32 @probe(i32 %early) {
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
-            "507 509",
+            format!("{} {}", count * 100 + 7, count * 100 + 9),
             "{target:?}"
         );
     }
+}
+
+#[test]
+fn ordered_text_keys_handle_erase_reinsert_swap_and_clear() {
+    let module = compile(
+        r#"
+pub fn run() -> u32 {
+    let mut m: Map<String, u32> = Map.new()
+    let mut s: Set<String> = Set.new()
+    let keys = ["a","b","č","δ","e","猫","g","h","i","j","k","l","m","n","o","p","q","r","s","t"]
+    for i in 0usize..keys.len() {
+        m.insert(String.from(keys[i]),i.to_u32())
+        assert s.insert(String.from(keys[i]))
+    }
+    // Physical and logical tails differ after an ordered removal.
+    assert m.remove("č") == Some(2u32)
+    assert s.remove("č")
+    assert m.remove("s") == Some(18u32)
+    assert s.remove("s")
+    assert m.swap_remove("a") == Some(0u32)
+    assert s.swap_remove("a")
+    assert m.swap_remove("猫") == Some(5u32)
+    assert s.swap_remove("猫")
+    let _ = m.entry("č").or_insert(2u32)
+    assert s.insert(String.from("č"))
+    assert !s.insert(String.from("δ"))
+    let order = [19u32,1u32,3u32,4u32,17u32,6u32,7u32,8u32,9u32,10u32,
+                 11u32,12u32,13u32,14u32,15u32,16u32,2u32]
+    let mut i = 0usize
+    for key, value in m {
+        assert value == order[i]
+        assert key.as_str() == keys[value.to_usize()]
+        i += 1usize
+    }
+    assert i == order.len()
+    i = 0usize
+    for key in s {
+        assert key.as_str() == keys[order[i].to_usize()]
+        assert m.get(key.as_str()) == Some(order[i])
+        i += 1usize
+    }
+    assert i == order.len()
+    m.clear()
+    s.clear()
+    m.insert(String.from("new"), 42u32)
+    assert s.insert(String.from("new"))
+    assert m.len() == 1usize && s.len() == 1usize
+    let mut seen = 0u32
+    for key in s {
+        assert key.as_str() == "new"
+        seen += m.get(key.as_str()).unwrap()
+    }
+    seen
+}
+"#,
+    );
+    let mut vm = Vm::new(&module);
+    assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(42)));
+    let mut jit = LiveSession::new(module, JitOptions::default()).expect("jit");
+    assert_eq!(jit.call_by_name("run", vec![]).unwrap(), Value::U32(42));
+}
+
+#[test]
+fn ordered_indexes_match_a_dense_reference_through_growth_and_compaction() {
+    // Fold every intermediate sequence, including all misses and duplicate
+    // inserts. The oracle never uses a hash table or slot arithmetic.
+    let mut oracle: Vec<u32> = Vec::new();
+    let mut seed = 76235u32;
+    let mut fingerprint = 1u64;
+    for _ in 0..800 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let key = seed % 67;
+        let position = oracle.iter().position(|&old| old == key);
+        match (seed >> 29, position) {
+            (0..=3, None) => oracle.push(key),
+            (4..=5, Some(i)) => {
+                oracle.remove(i);
+            }
+            (6..=7, Some(i)) => {
+                oracle.swap_remove(i);
+            }
+            _ => {}
+        }
+        fingerprint = fingerprint
+            .wrapping_mul(65537)
+            .wrapping_add(oracle.len() as u64);
+        for &k in &oracle {
+            fingerprint = fingerprint.wrapping_mul(65537).wrapping_add(u64::from(k));
+        }
+    }
+    let module = compile(
+        r#"
+pub fn run() -> u64 {
+    let mut seed = 76235u32
+    let mut hash = 1u64
+    let mut m: Map<u32,u32> = Map.with_capacity(0usize)
+    let mut s: Set<u32> = Set.with_capacity(0usize)
+    for step in 0u32..800u32 {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let key = seed % 67u32
+        let op = seed >> 29u32
+        if op < 4u32 {
+            let existed = m.contains_key(key)
+            m.insert(key,key)
+            assert s.insert(key) != existed
+        } else if op < 6u32 {
+            let old = m.remove(key)
+            assert s.remove(key) == old.is_some()
+        } else {
+            let old = m.swap_remove(key)
+            assert s.swap_remove(key) == old.is_some()
+        }
+        assert m.len() == s.len()
+        hash = hash.wrapping_mul(65537u64).wrapping_add(m.len().to_u64())
+        let mut other = hash
+        for k,v in m {
+            assert k == v && m.get(k) == Some(v)
+            hash = hash.wrapping_mul(65537u64).wrapping_add(k.to_u64())
+        }
+        for k in s {
+            other = other.wrapping_mul(65537u64).wrapping_add(k.to_u64())
+        }
+        assert hash == other
+    }
+    hash
+}
+"#,
+    );
+    let mut jit = LiveSession::new(module, JitOptions::default()).expect("jit");
+    assert_eq!(
+        jit.call_by_name("run", vec![]).unwrap(),
+        Value::U64(fingerprint)
+    );
+}
+
+#[test]
+fn buffered_sort_is_rejected_transitively_in_no_alloc_code() {
+    let mut module = compile_to_mir(
+        "buffered",
+        r#"
+use std.collections.{sort_buffered_by}
+fn sort(mut rows: [i32]) {
+    sort_buffered_by(mut rows, |a,b| a < b)
+}
+@no_alloc
+pub fn run(mut rows: [i32]) {
+    sort(mut rows)
+}
+"#,
+    )
+    .expect("lower");
+    let errors = verify_all(&mut module).expect_err("scratch vector must count");
+    assert!(
+        errors.iter().any(|d| d.code == "E_ALLOC_IN_NO_ALLOC"),
+        "{errors:?}"
+    );
 }
