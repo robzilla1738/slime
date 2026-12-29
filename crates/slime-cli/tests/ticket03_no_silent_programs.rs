@@ -962,6 +962,160 @@ fn cli_main_host_exempts_executable_entry_check() {
 }
 
 #[test]
+fn export_only_bin_without_main_is_rejected_consistently() {
+    let dir = pkg_files(
+        "export_only_bin",
+        "[package]\nname = \"abin\"\nedition = \"0.5\"\n\n[[bin]]\nname = \"abin\"\npath = \"src/main.slime\"\n",
+        &[("src/main.slime", "@export(\"abi_fn\")\npub fn foo(x: i32) -> i32 { x + 1 }\n")],
+    );
+    assert_missing_executable_rejected(&dir, "abin");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_only_implicit_entry_is_rejected_consistently() {
+    let dir = pkg_files(
+        "export_only_implicit",
+        "[package]\nname = \"aimp\"\nedition = \"0.5\"\n",
+        &[("src/main.slime", "@export(\"abi_fn\")\npub fn foo(x: i32) -> i32 { x + 1 }\n")],
+    );
+    assert_missing_executable_rejected(&dir, "aimp");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_missing_executable_rejected(dir: &PathBuf, name: &str) {
+    let check = Command::new(slime_bin())
+        .current_dir(dir)
+        .args(["check", "."])
+        .output()
+        .expect("slime check");
+    let check_err = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        !check.status.success(),
+        "check accepted export-only executable:\n{check_err}"
+    );
+    assert!(
+        check_err.contains("main") && check_err.contains("executable"),
+        "check diagnostic must name missing executable main:\n{check_err}"
+    );
+    let test = Command::new(slime_bin())
+        .current_dir(dir)
+        .args(["test", ".", "--no-record"])
+        .output()
+        .expect("slime test");
+    assert!(
+        !test.status.success(),
+        "test accepted export-only executable:\n{}",
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let run = Command::new(slime_bin())
+        .current_dir(dir)
+        .args(["run", ".", "--no-record"])
+        .output()
+        .expect("slime run");
+    assert!(
+        !run.status.success(),
+        "run accepted export-only executable:\n{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let build = Command::new(slime_bin())
+        .current_dir(dir)
+        .args(["build", ".", "--target", "native", "--release", "--out", "out"])
+        .output()
+        .expect("slime build");
+    let build_err = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        !build.status.success(),
+        "build accepted export-only executable:\n{build_err}"
+    );
+    assert!(
+        build_err.contains("main") && build_err.contains("executable"),
+        "build diagnostic must name missing executable main:\n{build_err}"
+    );
+    assert!(!dir.join("out").join(name).exists(), "build wrote a binary for an export-only entry");
+    let format = if cfg!(target_os = "macos") { "app" } else { "deb" };
+    let package = Command::new(slime_bin())
+        .current_dir(dir)
+        .args(["package", ".", "--format", format, "--out", "pkout"])
+        .output()
+        .expect("slime package");
+    let package_err = String::from_utf8_lossy(&package.stderr);
+    assert!(
+        !package.status.success(),
+        "package accepted export-only executable:\n{package_err}"
+    );
+    assert!(
+        package_err.contains("main") && package_err.contains("executable"),
+        "package diagnostic must name missing executable main:\n{package_err}"
+    );
+    assert!(
+        !dir.join("pkout/.build").join(name).join(name).exists(),
+        "package command wrote a binary for an export-only entry"
+    );
+}
+
+#[test]
+fn slime_importer_app_has_real_main_and_non_empty_native_binary() {
+    use slime_lsp::json::{parse_json, JsonValue};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("apps/slime_importer")
+        .canonicalize()
+        .expect("importer path");
+    let check = Command::new(slime_bin())
+        .args(["check"])
+        .arg(&root)
+        .output()
+        .expect("slime check importer");
+    assert!(
+        check.status.success(),
+        "importer check failed:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let out = std::env::temp_dir().join(format!("slime-t03-importer-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out);
+    let build = Command::new(slime_bin())
+        .args(["build", "--locked", "--offline"])
+        .arg(&root)
+        .args(["--target", "native", "--release", "--out"])
+        .arg(&out)
+        .output()
+        .expect("slime build importer");
+    let build_err = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "importer build failed:\n{build_err}");
+    let bin = out.join("slime_importer");
+    assert!(bin.is_file(), "importer binary missing");
+    let size = Command::new(slime_bin())
+        .args(["size"])
+        .arg(&bin)
+        .arg("--json")
+        .output()
+        .expect("slime size importer");
+    assert!(
+        size.status.success(),
+        "size failed:\n{}",
+        String::from_utf8_lossy(&size.stderr)
+    );
+    let text = String::from_utf8_lossy(&size.stdout);
+    let parsed = parse_json(&text).expect("size json");
+    let code_bytes = parsed
+        .get("code_bytes")
+        .and_then(JsonValue::as_u64)
+        .expect("code_bytes field");
+    assert!(
+        code_bytes > 100,
+        "importer native binary has no executable main code ({code_bytes} B):\n{text}"
+    );
+    let run = Command::new(&bin).output().expect("run importer");
+    assert!(
+        run.status.success(),
+        "importer binary failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
 fn lowered_graph_covers_file_module_exports_and_tests() {
     let app_dir = pkg_files(
         "file_mod_app",

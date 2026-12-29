@@ -43,7 +43,7 @@ fn scan_items(
                 if top_level && f.name.name == "main" {
                     facts.has_main = true;
                 }
-                check_app_exports(item, f, facts, app_init, app_step);
+                check_app_exports(item, f, app_init, app_step);
             }
             ItemKind::Test(_) => facts.has_tests = true,
             ItemKind::Mod(module) => {
@@ -59,7 +59,6 @@ fn scan_items(
 fn check_app_exports(
     item: &Item,
     f: &slime_syntax::ast::FnItem,
-    facts: &mut EntryFacts,
     app_init: &mut bool,
     app_step: &mut bool,
 ) {
@@ -78,9 +77,6 @@ fn check_app_exports(
         } else if symbol == "slime_app_step" {
             *app_step = true;
         }
-        if !symbol.starts_with("slime_app_") {
-            facts.has_native_exports = true;
-        }
     }
 }
 
@@ -98,7 +94,6 @@ fn resolve_entry(file: &str) -> Option<Info> {
             has_main: false,
             has_tests: false,
             has_app_exports: false,
-            has_native_exports: false,
             has_cli_main: pkg_dir.join("src/cli_main.c").is_file(),
         };
         let (mut app_init, mut app_step) = (false, false);
@@ -132,7 +127,6 @@ fn resolve_entry(file: &str) -> Option<Info> {
         has_main: false,
         has_tests: false,
         has_app_exports: false,
-        has_native_exports: false,
         has_cli_main: false,
     };
     let (mut app_init, mut app_step) = (false, false);

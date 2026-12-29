@@ -84,9 +84,6 @@ pub struct EntryFacts {
     pub has_tests: bool,
     /// Both `slime_app_init` and `slime_app_step` are exported.
     pub has_app_exports: bool,
-    /// At least one explicit non-app-adapter `@export` symbol exists (a native
-    /// ABI-bearing artifact such as `apps/slime_importer`).
-    pub has_native_exports: bool,
     /// `src/cli_main.c` exists in the package root.
     pub has_cli_main: bool,
 }
@@ -100,21 +97,13 @@ impl EntryFacts {
                 self.kind != EntryKind::Executable
                     || self.has_main
                     || self.has_app_exports
-                    || self.has_native_exports
                     || self.has_cli_main
                     || (!self.explicit_bin && self.has_tests)
             }
             EntryContract::Run => self.has_main,
-            EntryContract::Executable => {
-                self.has_main
-                    || self.has_cli_main
-                    || (self.explicit_bin && self.has_native_exports)
-            }
+            EntryContract::Executable => self.has_main || self.has_cli_main,
             EntryContract::ExecutableOrApp => {
-                self.has_main
-                    || self.has_app_exports
-                    || self.has_cli_main
-                    || (self.explicit_bin && self.has_native_exports)
+                self.has_main || self.has_app_exports || self.has_cli_main
             }
         }
     }
@@ -214,7 +203,6 @@ impl CompiledPackage {
                 has_main: false,
                 has_tests: false,
                 has_app_exports: false,
-                has_native_exports: false,
                 has_cli_main: false,
             };
         };
@@ -233,11 +221,6 @@ impl CompiledPackage {
             has_main,
             has_tests: !self.hir.tests.is_empty(),
             has_app_exports: has_export("slime_app_init") && has_export("slime_app_step"),
-            has_native_exports: self
-                .interop
-                .functions
-                .iter()
-                .any(|f| !f.export_symbol.starts_with("slime_app_")),
             has_cli_main: root.root.join("src/cli_main.c").is_file(),
         }
     }
