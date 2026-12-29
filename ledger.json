@@ -190,6 +190,18 @@
    "since": "2026-12-29T12:33:28Z",
    "until": "2026-12-30T00:33:28Z"
   },
+  "R10": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/R10-preserve-progress-under-slow-http-client",
+   "since": "2026-12-29T13:59:09Z",
+   "until": "2026-12-30T01:59:09Z",
+   "writes": [
+    ".github/workflows/r10-progress.yml",
+    "apps/order_service/slime_native/src/main.slime",
+    "docs/v0.1.0/evidence/orders/R10",
+    "std/http.slime"
+   ]
+  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
