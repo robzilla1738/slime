@@ -1,0 +1,90 @@
+"""Regression controls for the required performance and everyday gates."""
+
+import copy
+import json
+import sys
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import ci_perf_guard as perf
+
+
+class Performance(unittest.TestCase):
+    def test_complete_finite_results_required_on_both_sides(self):
+        ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
+        compare = lambda a, b: perf.compare_against_baseline(a, b, 15, 25)
+        self.assertEqual(compare(ref, ref), [])
+        for key in ("cache_bytes", "binary_bytes", "check_ms", "release_build_ms"):
+            for value in (None, float("nan"), float("inf"), -1, False):
+                with self.subTest(key=key, value=value):
+                    other = copy.deepcopy(ref)
+                    if value is None:
+                        del other["targets"]["shop"][key]
+                    else:
+                        other["targets"]["shop"][key] = value
+                    self.assertTrue(compare(ref, other))
+                    self.assertTrue(compare(other, ref))
+        other = copy.deepcopy(ref)
+        del other["targets"]["shop"]
+        self.assertTrue(compare(ref, other))
+        self.assertTrue(compare(other, ref))
+        self.assertTrue(compare(other, other))
+
+    def test_shop_threshold(self):
+        ref = json.loads((TOOLS / "ci_perf_baseline.json").read_bytes())
+        new = copy.deepcopy(ref)
+        new["targets"]["shop"]["cache_bytes"] = 113022
+        self.assertFalse(perf.compare_against_baseline(new, ref, 15, 25))
+        new["targets"]["shop"]["cache_bytes"] += 1
+        self.assertTrue(perf.compare_against_baseline(new, ref, 15, 25))
+
+
+class Everyday(unittest.TestCase):
+    def setUp(self):
+        import ci_everyday
+        self.guard = ci_everyday
+        self.cases = ci_everyday.load_cases()
+        self.results = []
+        for key, case in self.cases.items():
+            passed = case["status"] == "PASS"
+            attempt = {
+                "check": {"returncode": 0, "timed_out": False},
+                "runs": {b: {"returncode": 0, "timed_out": False, "stdout": case["expected_stdout"]}
+                         for b in ("vm", "jit", "native")},
+            }
+            first = copy.deepcopy(attempt)
+            if not passed:
+                first["check"]["returncode"] = 1
+            self.results.append({"id": key, "sha256": case["sha256"], "source": case["source"],
+                                 "first_try": first, "one_fix": None if passed else attempt})
+
+    def test_changed_answer_and_hash(self):
+        score = self.guard.score(self.cases, self.results, repairs=True)
+        self.assertEqual(score["first_try_all3"], 30)
+        self.assertEqual(score["one_fix_all3"], 40)
+        for backend in ("vm", "jit", "native"):
+            changed = copy.deepcopy(self.results)
+            changed[0]["first_try"]["runs"][backend]["stdout"] += " "
+            with self.assertRaisesRegex(ValueError, "01_calculator"):
+                self.guard.score(self.cases, changed, repairs=True)
+        self.results[0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "01_calculator"):
+            self.guard.score(self.cases, self.results, repairs=True)
+
+    def test_distinguishes_skips_from_repair_regressions(self):
+        for row in self.results:
+            row["one_fix"] = None
+        result = self.guard.score(self.cases, self.results, repairs=False)
+        self.assertIsNone(result["one_fix_all3"])
+        with self.assertRaisesRegex(ValueError, "03_dates"):
+            self.guard.score(self.cases, self.results, repairs=True)
+        with self.assertRaises(ValueError):
+            self.guard.score(self.cases, self.results[:-1], repairs=False)
+        with self.assertRaises(ValueError):
+            self.guard.score(self.cases, self.results + self.results[:1], repairs=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
