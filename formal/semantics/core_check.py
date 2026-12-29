@@ -89,6 +89,7 @@ class Event:
     kind: str  # mutate | mut_borrow | shared_borrow | move
     binding: "Binding"
     exclude_holder: Optional["Binding"] = None
+    end: Optional[int] = None
 
 
 @dataclass
@@ -744,6 +745,7 @@ class FunctionChecker:
                 f"call to view-returning {e.name} must be a let initializer",
                 e.nid,
             )
+        call_end = expr_max_nid(e)
         for param, arg in zip(sig.params, e.args):
             if param.mode == "read":
                 if param.ty == "Buf":
@@ -758,7 +760,7 @@ class FunctionChecker:
                         self.error(C_TYPE, f"argument to {e.name} must be Buf", arg.nid)
                     if isinstance(arg, Var) and arg.binding is not None:
                         b = arg.binding
-                        self.events.append(Event(e.nid, "shared_borrow", b))
+                        self.events.append(Event(arg.nid, "shared_borrow", b, end=call_end))
                 else:
                     ty = self.check_expr(arg, depth, consuming=False)
                     if ty is not None and ty != param.ty:
@@ -769,6 +771,10 @@ class FunctionChecker:
                         )
                     if param.ty == "View" and not isinstance(arg, Var):
                         self.error(C_OWNERSHIP_FORM, "View argument must be a variable", arg.nid)
+                    elif param.ty == "View" and isinstance(arg, Var) and arg.binding is not None:
+                        # The callee can use the view until it returns, even
+                        # when this argument is followed by another one.
+                        arg.binding.uses.append(call_end)
             elif param.mode == "mut":
                 if not isinstance(arg, Var):
                     self.error(C_OWNERSHIP_FORM, "mut argument must be a variable", arg.nid)
@@ -785,7 +791,7 @@ class FunctionChecker:
                     self.error(C_TASK_CAPTURE, "a task cannot mutably borrow an outer owner", e.nid)
                 if not (b.mutable and b.writable):
                     self.error(C_NOT_MUTABLE, f"mut argument {b.name} is not a mutable Buf", arg.nid)
-                self.events.append(Event(e.nid, "mut_borrow", b))
+                self.events.append(Event(arg.nid, "mut_borrow", b, end=call_end))
             elif param.mode == "take":
                 ty = self.check_expr(arg, depth, consuming=True)
                 if isinstance(arg, Var):
@@ -817,6 +823,23 @@ class FunctionChecker:
             for u in sorted(set(b.uses)):
                 if moves[0] < u:
                     self.error(C_USE_AFTER_MOVE, f"{b.name} is used after it was moved", u)
+        # Call borrows begin when their argument is evaluated and remain
+        # active through the last argument. Compare them with sibling and
+        # nested argument accesses, which need no named view holder.
+        for loan in self.events:
+            if loan.end is None:
+                continue
+            for access in self.events:
+                if access is loan or access.binding is not loan.binding:
+                    continue
+                if not loan.pos <= access.pos <= loan.end:
+                    continue
+                if loan.kind == "mut_borrow" or access.kind in ("mut_borrow", "mutate", "move"):
+                    self.error(
+                        C_LOAN_CONFLICT,
+                        f"{loan.binding.name} has conflicting accesses in one call",
+                        access.pos,
+                    )
         # Loan exclusivity and move/mutation conflicts.
         for b in self.bindings:
             intervals = []
