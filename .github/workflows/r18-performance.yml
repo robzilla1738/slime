@@ -1,0 +1,52 @@
+name: Linux performance comparison
+on:
+  pull_request:
+    branches: ['v0.1.0/integration']
+    paths:
+      - '.github/workflows/r18-performance.yml'
+      - 'tools/ci_perf_guard.py'
+      - 'crates/slime-cli/src/native_reuse/units.rs'
+      - 'docs/v0.1.0/evidence/orders/R18/pairs.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 8a355dd6a4b15ddf00e624c189879a71a59dd175
+          path: target/audit
+          persist-credentials: false
+      - name: Build both compilers with the pinned Rust and LLVM toolchains
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git -C target/audit rev-parse HEAD
+          docker build -t slime-qualification bench/v007/linux_x86_64
+          mkdir "$RUNNER_TEMP/cargo"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo -e HOME=/tmp \
+            slime-qualification bash -ec '
+              rustc --version
+              clang --version
+              lscpu
+              for dir in target/audit .; do
+                (cd "$dir"
+                 cargo build --locked --release -p slime-cli
+                 cargo test --locked --release -p slime-mir --test passes --no-run)
+              done
+            '
+      - name: Alternate ten pairs on the idle runner with networking disabled
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo -e HOME=/tmp \
+            slime-qualification python3 -B docs/v0.1.0/evidence/orders/R18/pairs.py target/audit
