@@ -466,13 +466,19 @@ int main(int argc, char **argv) {
             emitted.llvm_ir.contains("declare i32 @_write(i32, ptr, i32)"),
             "Windows trap reporter must route through UCRT _write"
         );
+        assert!(
+            emitted
+                .llvm_ir
+                .contains("define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len)"),
+            "Windows trap reporter must define the signed i64 _write wrapper"
+        );
         "__slime_write"
     } else {
+        assert!(emitted
+            .llvm_ir
+            .contains("declare i64 @write(i32, ptr, i64)"));
         "write"
     };
-    assert!(emitted
-        .llvm_ir
-        .contains(&format!("declare i64 @{write_symbol}(i32, ptr, i64)")));
     assert_eq!(
         emitted
             .llvm_ir
