@@ -319,3 +319,63 @@ SLIME="$PWD/target/debug/slime" python3 -B tools/dist/tests/test_r10_standard_lo
 | Four std checks | `1075aba5f7f96d8289058f35423f82afaac9e7c5b1aea4de3e7dad390d12d3ce` |
 | Seven range and storage controls | `d2b8cb081a7da1f88d5f0f2db88c80b6ebcf0c93dee538faa8c2882c14685d33` |
 | Parser rebuild | `8667ab289fa707f64fa705008bf56773f78f3a88d6bda453c552f8e9cf4e6349` |
+
+## Archived and linked packages
+
+At `f6ef87ff` all 62 archived projects passed their offline checks with
+their intended lockfiles. The specialization test passed both web builds
+of the parser. Combined log SHA-256 was
+`ab90c8e78e9647b00476a0b25d629a4a78806b199f50c76e1c543508e7b3ca16`.
+
+```sh
+cargo test --jobs 1 --locked --offline -p slime-cli --test reproducible_locks --test specializations -- --test-threads=1
+```
+
+A standalone package with an explicit collections import passed checking
+but trapped at the comparison with the sorted copy on line 11. The prior
+equal-key control passed. This exercises the package linker's standard
+symbol spelling with the named comparator that the old lowering ignored.
+
+```sh
+mkdir -p target/d01/linked/src
+cat >target/d01/linked/slime.toml <<'TOML'
+[package]
+name = "linked_sort"
+version = "0.1.0"
+edition = "0.5"
+TOML
+cat >target/d01/linked/src/main.slime <<'SLIME'
+use std.collections.{sort_unstable}
+fn less(a: u32, b: u32) -> bool { a < b }
+pub fn main() {
+    let mut rows = [33u32, 14u32, 42u32, 17u32, 32u32]
+    rows.sort_by(|a,b| a / 10u32 < b / 10u32)
+    assert rows[0usize] == 14u32 && rows[1usize] == 17u32
+    assert rows[2usize] == 33u32 && rows[3usize] == 32u32
+    let mut mirror = rows
+    sort_unstable(mut mirror)
+    rows.sort_by(less)
+    for i in 0usize..rows.len() { assert rows[i] == mirror[i] }
+    let mut h: Map<u32,u32> = Map.new()
+    for v in rows { h.insert(v,v) }
+    assert h.remove(17u32) == Some(17u32) && h.len() == 4usize
+    assert h.keys()[2usize] == 33u32
+}
+SLIME
+target/debug/slime check target/d01/linked --offline
+target/debug/slime run target/d01/linked
+```
+
+## Frozen compiler
+
+The same Mac built `cdc18ee3c36aed33e01f7665327025b71faa9d04` in a
+clean detached checkout using Rust 1.100.1 and LLVM 23.1.8. The release
+compiler was 32,885,376 bytes, SHA-256
+`0cfe8af606a147b7ae5e75696c922fbaada05bb405f715bfd7c1bbace62efe52`.
+This command uses an isolated output directory in that checkout.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target/d01/cdc18ee3" cargo build --jobs 2 --locked --offline --release -p slime-cli --bin slime
+wc -c target/d01/cdc18ee3/release/slime
+shasum -a 256 target/d01/cdc18ee3/release/slime
+```
