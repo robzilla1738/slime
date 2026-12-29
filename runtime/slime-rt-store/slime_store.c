@@ -46,26 +46,33 @@ static bool test_fault_serial(_Atomic uint32_t *serial, _Atomic uint32_t *fail_a
     uint32_t n = atomic_fetch_add(serial, 1u) + 1u;
     return fail != 0u && n == fail;
 }
+#endif
 
-static void *test_fault_malloc(size_t size) {
+/* Allocation helpers avoid redefining standard allocation macro names, so a
+ * translation unit that includes this file can interpose them itself (for
+ * example snapshot_capacity.c defines realloc before including slime_store.c).
+ * The calls below still expand through any interposition macro from the
+ * including translation unit. */
+static void *slime_store_malloc(size_t size) {
+#ifdef SLIME_STORE_FAULT_INJECT
     if (test_fault_serial(&g_test_alloc_serial, &g_test_alloc_fail_at)) return NULL;
+#endif
     return malloc(size);
 }
 
-static void *test_fault_calloc(size_t count, size_t size) {
+static void *slime_store_calloc(size_t count, size_t size) {
+#ifdef SLIME_STORE_FAULT_INJECT
     if (test_fault_serial(&g_test_alloc_serial, &g_test_alloc_fail_at)) return NULL;
+#endif
     return calloc(count, size);
 }
 
-static void *test_fault_realloc(void *ptr, size_t size) {
+static void *slime_store_realloc(void *ptr, size_t size) {
+#ifdef SLIME_STORE_FAULT_INJECT
     if (test_fault_serial(&g_test_alloc_serial, &g_test_alloc_fail_at)) return NULL;
+#endif
     return realloc(ptr, size);
 }
-
-#define malloc(size) test_fault_malloc(size)
-#define calloc(count, size) test_fault_calloc((count), (size))
-#define realloc(ptr, size) test_fault_realloc((ptr), (size))
-#endif
 
 /* ============================================================================
  * Shared CRC32C and SLMF WAL framing (v0.0.6 compatible)
@@ -261,7 +268,7 @@ struct slime_sqlite_stmt {
 
 int slime_sqlite_open(const char *path, slime_sqlite_db_t **out_db) {
     if (!path || !out_db) return SLIME_SQL_ERR_INVALID;
-    slime_sqlite_db_t *db = (slime_sqlite_db_t *)calloc(1, sizeof(*db));
+    slime_sqlite_db_t *db = (slime_sqlite_db_t *)slime_store_calloc(1, sizeof(*db));
     if (!db) return SLIME_SQL_ERR;
     if (sqlite3_open(path, &db->raw) != SQLITE_OK) {
         if (db->raw) sqlite3_close(db->raw);
@@ -295,7 +302,7 @@ int slime_sqlite_exec(slime_sqlite_db_t *db, const char *sql) {
 
 int slime_sqlite_prepare(slime_sqlite_db_t *db, const char *sql, slime_sqlite_stmt_t **out_stmt) {
     if (!db || !db->raw || !sql || !out_stmt) return SLIME_SQL_ERR_INVALID;
-    slime_sqlite_stmt_t *stmt = (slime_sqlite_stmt_t *)calloc(1, sizeof(*stmt));
+    slime_sqlite_stmt_t *stmt = (slime_sqlite_stmt_t *)slime_store_calloc(1, sizeof(*stmt));
     if (!stmt) return SLIME_SQL_ERR;
     if (sqlite3_prepare_v2(db->raw, sql, -1, &stmt->raw, NULL) != SQLITE_OK) {
         free(stmt);
@@ -672,7 +679,7 @@ static int handle_alloc(handle_kind_t kind, void *ptr, slime_store_handle_t *out
             g_last_trap_code = SLIME_STORE_TRAP_GENERATION_EXHAUSTED;
             return SLIME_DB_ERR_OTHER;
         }
-        handle_slot_t *grown = (handle_slot_t *)realloc(g_slots, (size_t)new_cap * sizeof(handle_slot_t));
+        handle_slot_t *grown = (handle_slot_t *)slime_store_realloc(g_slots, (size_t)new_cap * sizeof(handle_slot_t));
         if (!grown) {
             pthread_mutex_unlock(&g_handles_mu);
             return SLIME_DB_ERR_OTHER;
@@ -1151,7 +1158,7 @@ static bool buf_reserve(byte_buf_t *b, size_t extra) {
 #ifdef SLIME_STORE_RECORDING
     if (b->limit && next > b->limit) next = b->limit;
 #endif
-    uint8_t *p = (uint8_t *)realloc(b->data, next);
+    uint8_t *p = (uint8_t *)slime_store_realloc(b->data, next);
     if (!p) return false;
     b->data = p;
     b->cap = next;
@@ -1203,13 +1210,13 @@ static bool str_list_add_unique(str_list_t *list, const char *s) {
     if (str_list_contains(list, s)) return true;
     if (list->count == list->cap) {
         size_t next = list->cap == 0u ? 4u : list->cap * 2u;
-        char **grown = (char **)realloc(list->items, next * sizeof(char *));
+        char **grown = (char **)slime_store_realloc(list->items, next * sizeof(char *));
         if (!grown) return false;
         list->items = grown;
         list->cap = next;
     }
     size_t n = strlen(s);
-    char *copy = (char *)malloc(n + 1u);
+    char *copy = (char *)slime_store_malloc(n + 1u);
     if (!copy) return false;
     memcpy(copy, s, n + 1u);
     list->items[list->count++] = copy;
@@ -1857,7 +1864,7 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
         record_scan_t *scan = find_scan_idx(&conn->queries, table, &sidx);
         if (scan) {
             tx->captured_mask |= (uint8_t)(1u << sidx);
-            char *copy = (char *)malloc(ddl_len + 1u);
+            char *copy = (char *)slime_store_malloc(ddl_len + 1u);
             if (copy) {
                 memcpy(copy, ddl, ddl_len);
                 copy[ddl_len] = '\0';
@@ -2387,7 +2394,7 @@ int slime_store_v1_open(const char *path, uint64_t busy_deadline_ns, slime_store
     if (!path || path[0] == '\0' || !out_conn) return SLIME_DB_ERR_INVALID_SQL;
     *out_conn = SLIME_STORE_HANDLE_INVALID;
 
-    v1_conn_t *conn = (v1_conn_t *)calloc(1, sizeof(*conn));
+    v1_conn_t *conn = (v1_conn_t *)slime_store_calloc(1, sizeof(*conn));
     if (!conn) return SLIME_DB_ERR_OTHER;
     if (pthread_mutex_init(&conn->mu, NULL) != 0) {
         free(conn);
@@ -2847,7 +2854,7 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
         return rc;
     }
 
-    v1_stmt_t *stmt = (v1_stmt_t *)calloc(1, sizeof(*stmt));
+    v1_stmt_t *stmt = (v1_stmt_t *)slime_store_calloc(1, sizeof(*stmt));
     if (!stmt) {
         set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
         pthread_mutex_unlock(&conn->mu);
@@ -3318,7 +3325,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     rc = query_sqlite_column_count(conn, stmt->raw, &col_count);
     if (rc != SLIME_DB_OK) goto cleanup;
 
-    res = (v1_rows_t *)calloc(1u, sizeof(*res));
+    res = (v1_rows_t *)slime_store_calloc(1u, sizeof(*res));
     if (!res) {
         rc = SLIME_DB_ERR_OTHER;
         set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
@@ -3346,7 +3353,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
             }
         }
         if (!match) {
-            meta = (v1_col_meta_t *)calloc(1u, sizeof(*meta));
+            meta = (v1_col_meta_t *)slime_store_calloc(1u, sizeof(*meta));
             if (!meta) {
                 rc = SLIME_DB_ERR_OTHER;
                 set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
@@ -3355,8 +3362,8 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
             meta_owned = true;
             atomic_init(&meta->refs, 1u);
             meta->col_count = col_count;
-            meta->names = (char **)calloc(col_count, sizeof(char *));
-            meta->lens = (size_t *)calloc(col_count, sizeof(size_t));
+            meta->names = (char **)slime_store_calloc(col_count, sizeof(char *));
+            meta->lens = (size_t *)slime_store_calloc(col_count, sizeof(size_t));
             if (!meta->names || !meta->lens) {
                 rc = SLIME_DB_ERR_OTHER;
                 set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
@@ -3367,7 +3374,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
                 rc = query_sqlite_column_name(conn, stmt->raw, c, &name);
                 if (rc != SLIME_DB_OK) goto cleanup;
                 size_t n = strlen(name);
-                meta->names[c] = (char *)malloc(n + 1u);
+                meta->names[c] = (char *)slime_store_malloc(n + 1u);
                 if (!meta->names[c]) {
                     rc = SLIME_DB_ERR_OTHER;
                     set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
@@ -3408,10 +3415,10 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
                 uint32_t next_cap = res->row_cap <= 1u ? 16u : res->row_cap * 2u;
                 owned_cell_t **grown = NULL;
                 if (res->rows == res->inline_rows) {
-                    grown = (owned_cell_t **)malloc((size_t)next_cap * sizeof(owned_cell_t *));
+                    grown = (owned_cell_t **)slime_store_malloc((size_t)next_cap * sizeof(owned_cell_t *));
                     if (grown) grown[0] = res->inline_rows[0];
                 } else {
-                    grown = (owned_cell_t **)realloc(res->rows, (size_t)next_cap * sizeof(owned_cell_t *));
+                    grown = (owned_cell_t **)slime_store_realloc(res->rows, (size_t)next_cap * sizeof(owned_cell_t *));
                 }
                 if (!grown) {
                     rc = SLIME_DB_ERR_OTHER;
@@ -3423,7 +3430,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
             }
             row = NULL;
             if (col_count > 0u) {
-                row = (owned_cell_t *)malloc((size_t)col_count * sizeof(*row));
+                row = (owned_cell_t *)slime_store_malloc((size_t)col_count * sizeof(*row));
                 if (!row) {
                     rc = SLIME_DB_ERR_OTHER;
                     set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
@@ -3472,7 +3479,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
                     set_conn_err(conn, rc, SQLITE_TOOBIG, "result byte limit exceeded");
                     break;
                 }
-                uint8_t *copy = (uint8_t *)malloc(len + 1u);
+                uint8_t *copy = (uint8_t *)slime_store_malloc(len + 1u);
                 if (!copy) {
                     rc = SLIME_DB_ERR_OTHER;
                     set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
@@ -3771,7 +3778,7 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
     schema_rc = query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
 #endif
 
-    v1_tx_t *tx = (v1_tx_t *)calloc(1, sizeof(*tx));
+    v1_tx_t *tx = (v1_tx_t *)slime_store_calloc(1, sizeof(*tx));
     if (!tx) {
         exec_pragma_checked(conn, "ROLLBACK;");
         set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
@@ -4223,7 +4230,7 @@ static int jparse_value(jparser_t *p, byte_buf_t *out) {
                 if (rc != SLIME_DB_OK) { free(key.data); free(val.data); break; }
                 if (count == cap) {
                     size_t next = cap == 0u ? 8u : cap * 2u;
-                    jmember_t *grown = (jmember_t *)realloc(members, next * sizeof(jmember_t));
+                    jmember_t *grown = (jmember_t *)slime_store_realloc(members, next * sizeof(jmember_t));
                     if (!grown) { free(key.data); free(val.data); rc = SLIME_DB_ERR_OTHER; break; }
                     members = grown;
                     cap = next;
