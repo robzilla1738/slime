@@ -1,6 +1,8 @@
 # H04 · Keep one table of what works where
 
-## Review follow-up
+See [receiver coverage and concurrent SQLite startup](receivers.md) for the latest changes and measurements.
+
+## Earlier review follow-up
 
 I resumed dahlia's unsent fix `16b2a6cb` after rowan returned the
 previous submission in ledger commit `a79be5e0`. The table schema and
