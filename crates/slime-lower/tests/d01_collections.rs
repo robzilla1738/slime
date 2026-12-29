@@ -819,3 +819,32 @@ pub fn exercise(descending: u32) -> u32 {
         1,
     );
 }
+
+#[test]
+fn natural_integer_sort_respects_binding_direction_and_side_effects() {
+    check_drops(
+        "integer",
+        r#"
+@no_alloc
+pub fn exercise(descending: u32) -> u32 {
+    let mut values = [9, -7, 3, -2, 0, 3, -8]
+    values.sort_by(|x, y| x < x)
+    assert values[0usize] == 9 && values[6usize] == -8
+    values.sort_by(|x, y| x < y)
+    let expected = [-8, -7, -2, 0, 3, 3, 9]
+    for i in 0usize..values.len() { assert values[i] == expected[i] }
+    values.sort_by(|x, y| y < x)
+    for i in 0usize..values.len() { assert values[i] == expected[6usize - i] }
+    if descending == 1u32 { return (0 - values[5usize]).to_u32() }
+    let mut calls = 0u32
+    values.sort_by(|x, y| {
+        calls += 1u32
+        x < y
+    })
+    assert calls > 0u32
+    values[6usize].to_u32()
+}
+"#,
+        0,
+    );
+}
