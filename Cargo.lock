@@ -792,6 +792,7 @@ name = "slime-cli"
 version = "0.0.10"
 dependencies = [
  "blake3",
+ "flate2",
  "gimli",
  "nix",
  "notify",

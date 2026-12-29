@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zlib
 
 
 OVERRIDE_RE = re.compile(
@@ -80,6 +81,47 @@ def measure_check_ms(slime: Path, target: Path, runs: int = 3) -> float:
             )
         best = min(best, elapsed_ms)
     return round(best, 2)
+
+
+def cache_ledger(cache: Path) -> dict:
+    """Count each physical slot once, naming all dependencies sharing it."""
+    slots = []
+    by_group = {}
+    with tempfile.TemporaryDirectory(prefix="slime-cache-ledger-") as folder:
+        for path in sorted(p for p in cache.rglob("*") if p.is_file()):
+            stored = path.stat().st_size
+            row = {"slot": path.name, "bytes": stored}
+            group = "other"
+            if path.name.startswith("unit") and "llvm-units-v2" in path.parts:
+                raw = path.read_bytes()
+                data = zlib.decompress(raw[36:]) if raw.startswith(b"SLZ1") else raw[32:]
+                obj = Path(folder) / "unit.o"
+                obj.write_bytes(data)
+                symbols = subprocess.check_output(
+                    ["llvm-nm", "--format=posix", "--defined-only", obj], text=True
+                )
+                owners = set()
+                for line in symbols.splitlines():
+                    fields = line.split()
+                    if len(fields) < 2 or fields[1] not in {"t", "T"}:
+                        continue
+                    name = fields[0].lstrip("_")
+                    if name.startswith("std__"):
+                        owners.add("std." + name.split("__")[1])
+                    elif name.startswith("pkg_"):
+                        owners.add(name.split("__")[0])
+                    elif name.startswith("slime_"):
+                        owners.add("runtime")
+                    elif not name.startswith(("ltmp", "$")):
+                        owners.add("application")
+                group = " + ".join(sorted(owners)) or "data"
+                row["object_bytes"] = len(data)
+            row["dependencies"] = group
+            slots.append(row)
+            by_group[group] = by_group.get(group, 0) + stored
+    if sum(by_group.values()) != dir_size_bytes(cache):
+        raise ValueError("cache changed during accounting")
+    return {"bytes_by_dependency_group": by_group, "slots": slots}
 
 
 def measure_release_build(
@@ -146,6 +188,8 @@ def collect_metrics(slime: Path, repo_root: Path) -> dict:
                 "cache_bytes": cache_bytes,
                 "binary_bytes": bin_bytes,
             }
+            if name == "shop":
+                results[name]["cache_ledger"] = cache_ledger(tmp_path / f"cache_{name}")
 
         return {
             "compiler_bytes": slime.stat().st_size,

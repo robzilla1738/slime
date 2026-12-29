@@ -2,11 +2,12 @@
 //! caching. Falls back to `llvm-split` (if present) or single-unit codegen when
 //! IR contains constructs our partitioner declines (e.g. DWARF debug metadata).
 use super::{BuildRequest, Key, Module, TargetCpu};
+use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression};
 use slime_llvm::{cgu, driver::NativeUnits, CodegenError};
 use std::env;
 use std::fs::{self, File};
 use std::hash::Hash;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -226,18 +227,27 @@ fn checksum(path: &Path, key: &blake3::Hash) -> io::Result<blake3::Hash> {
     Ok(hash.finalize())
 }
 
+// One stream per unit keeps independent hits and atomic replacement. No raw
+// copy lives beside the encoded bytes. The checksum still covers the object
+// passed to the linker, including the input and compiler identity.
+const FORMAT: &[u8; 4] = b"SLZ1";
 const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 
 fn restore(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     let mut file = File::open(path)?;
-    let mut expected = [0; 32];
-    file.read_exact(&mut expected)?;
-    let len = file.metadata()?.len();
-    if !(33..=MAX_OBJECT + 32).contains(&len) {
+    let mut format = [0; 4];
+    file.read_exact(&mut format)?;
+    if &format != FORMAT {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    io::copy(&mut file.take(MAX_OBJECT + 1), &mut File::create(object)?)?;
-    if checksum(object, key)?.as_bytes() != &expected {
+    let mut expected = [0; 32];
+    file.read_exact(&mut expected)?;
+    let mut decoder = ZlibDecoder::new(BufReader::new(file));
+    let len = io::copy(&mut decoder.by_ref().take(MAX_OBJECT + 1), &mut File::create(object)?)?;
+    if !(1..=MAX_OBJECT).contains(&len)
+        || decoder.total_in() + 36 != decoder.get_ref().get_ref().metadata()?.len()
+        || checksum(object, key)?.as_bytes() != &expected
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
@@ -250,8 +260,11 @@ fn store(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::create_new(&tmp)?;
     let result = (|| {
+        file.write_all(FORMAT)?;
         file.write_all(checksum(object, key)?.as_bytes())?;
-        io::copy(&mut File::open(object)?, &mut file)?;
+        let mut encoder = ZlibEncoder::new(file, Compression::fast());
+        io::copy(&mut File::open(object)?, &mut encoder)?;
+        encoder.finish()?;
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
