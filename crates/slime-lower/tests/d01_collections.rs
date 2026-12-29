@@ -856,3 +856,88 @@ pub fn exercise(descending: u32) -> u32 {
         0,
     );
 }
+
+#[test]
+fn isolated_standard_modules_can_call_builtin_collection_helpers() {
+    let parsed = slime_syntax::parse(
+        slime_diagnostics::FileId(0),
+        r#"
+pub fn run() -> u32 {
+    let mut v = [2u32, 3u32, 1u32]
+    v.sort_by(|a, b| a > b)
+    let mut keys: Set<u32> = Set.new()
+    for item in v { assert keys.insert(item) }
+    assert keys.swap_remove(2u32)
+    let mut result = 0u32
+    for k in keys { result = result * 10u32 + k }
+    result
+}
+"#,
+    );
+    assert!(!parsed.diagnostics.has_errors());
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors());
+    let checked = slime_check::check_module(&hir);
+    assert!(!checked.diagnostics.has_errors());
+    let mut mir =
+        slime_lower::lower_to_mir("isolated", &hir, &checked).expect("lower standard calls");
+    verify_all(&mut mir).expect("verify standard calls");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("run", vec![]), Ok(Value::U32(31)));
+}
+
+#[test]
+fn embedded_map_uses_its_own_index_helper_once() {
+    let identity = slime_hir::resolve_std_module("map", slime_diagnostics::FileId(0))
+        .expect("embedded map")
+        .module
+        .items[0]
+        .span
+        .file;
+    let source = concat!(
+        include_str!("../../../std/map.slime"),
+        r#"
+pub fn exercise() -> bool {
+    let mut keys: Set<u32> = Set.new()
+    assert keys.insert(4u32)
+    keys.remove(4u32)
+}
+"#
+    );
+    let parsed = slime_syntax::parse(identity, source);
+    assert!(!parsed.diagnostics.has_errors());
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+    assert_eq!(
+        hir.fns
+            .values()
+            .filter(|f| f.name.ends_with("erase_index"))
+            .count(),
+        1,
+        "the current module must not be loaded a second time"
+    );
+    let checked = slime_check::check_module(&hir);
+    assert!(!checked.diagnostics.has_errors());
+    let mut mir = slime_lower::lower_to_mir("map", &hir, &checked).expect("lower std.map");
+    verify_all(&mut mir).expect("verify map self use");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("exercise", vec![]), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn helper_dependencies_follow_the_contract_and_transitive_calls() {
+    use slime_diagnostics::builtins::{std_helper_modules_for_method, std_modules_for_method};
+    for method in ["remove", "swap_remove"] {
+        assert_eq!(std_helper_modules_for_method(method), &["map"]);
+    }
+    assert_eq!(std_helper_modules_for_method("sort_by"), &["collections"]);
+    assert_eq!(std_modules_for_method("keys"), &["map"]);
+    assert!(std_helper_modules_for_method("keys").is_empty());
+    // The root contains no method calls. The imported UI module removes
+    // entries from its undo stack, so method discovery also runs there.
+    let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), "use std.ui.{Rect}\n");
+    assert!(!parsed.diagnostics.has_errors());
+    let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), &parsed.module);
+    assert!(!hir.diagnostics.has_errors());
+    assert!(hir.embedded_fn("map", "erase_index").is_some());
+}

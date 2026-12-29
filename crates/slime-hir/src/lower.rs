@@ -1591,9 +1591,6 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        if self.is_std_source {
-            return;
-        }
         let file = module
             .items
             .first()
@@ -1604,11 +1601,19 @@ impl<'a> LowerCtx<'a> {
             if !seen_methods.insert(method.clone()) {
                 continue;
             }
-            for &mod_name in slime_diagnostics::builtins::std_modules_for_method(&method) {
-                // Explicit package imports are already part of the combined AST.
-                // Loading their implicit methods again would define each twice.
+            // A standalone standard module supplies its own inherent impls.
+            // Intrinsics also call private free functions during MIR lowering.
+            // Resolve their transitive contract dependencies in either mode.
+            let modules = if self.is_std_source {
+                slime_diagnostics::builtins::std_helper_modules_for_method(&method)
+            } else {
+                slime_diagnostics::builtins::std_modules_for_method(&method)
+            };
+            for &mod_name in modules {
+                // Package imports and the currently compiled embedded source
+                // are already present. Never import their inherent impls twice.
                 if crate::std_imports::embedded_file_id(mod_name)
-                    .is_some_and(|id| self.names.is_std_file(id))
+                    .is_some_and(|id| self.names.is_std_file(id) || (self.is_std_source && file == id))
                 {
                     continue;
                 }
