@@ -1,0 +1,4 @@
+pub fn main() {
+    let x: usize = 5usize
+    assert x.abs() == 5usize
+}

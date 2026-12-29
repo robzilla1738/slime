@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut s: Set<i32> = Set.new()
+    let _ = s.insert(1)
+    s.clear()
+    assert s.is_empty()
+}

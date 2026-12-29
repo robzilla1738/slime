@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (1.0f64).min(3.0f64) == 1.0f64
+}

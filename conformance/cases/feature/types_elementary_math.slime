@@ -1,0 +1,15 @@
+pub fn main() {
+    assert sqrt(9.0f32) == 3.0f32
+    assert abs(-3.0f32) == 3.0f32
+    assert floor(1.9f32) == 1.0f32 && ceil(1.1f32) == 2.0f32
+    assert pow(2.0f32, 3.0f32) == 8.0f32
+    assert exp2(3.0f32) == 8.0f32
+    assert log2(8.0f32) == 3.0f32
+    assert sign(-2.0f32) == -1.0f32
+    assert sin(0.0f32) == 0.0f32 && cos(0.0f32) == 1.0f32
+    assert tan(0.0f32) == 0.0f32
+    assert asin(0.0f32) == 0.0f32 && acos(1.0f32) == 0.0f32
+    assert atan(0.0f32) == 0.0f32 && atan2(0.0f32, 1.0f32) == 0.0f32
+    assert div_rn(1.0f32, 2.0f32) == 0.5f32
+    assert min(2.0f32, 3.0f32) == 2.0f32 && max(2.0f32, 3.0f32) == 3.0f32
+}

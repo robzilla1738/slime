@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = [4, 5]
+    assert a.get(1usize).unwrap() == 5
+}

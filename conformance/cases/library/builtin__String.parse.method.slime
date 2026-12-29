@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("42")
+    assert text.parse.<i32>().unwrap() == 42
+}

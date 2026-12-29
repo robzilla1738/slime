@@ -1,0 +1,8 @@
+use std.sim.{SimClock, SimSeed}
+pub fn main() {
+    let mut c = SimClock.new(1000u64)
+    assert c.advance() == 1000u64
+    assert c.tick == 1u64
+    let mut seed = SimSeed.from_u64(1u64)
+    assert seed.next_u64() != 0u64
+}

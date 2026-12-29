@@ -1,0 +1,2 @@
+@copy struct Row { v: i32 }
+pub fn main() { let c = columns.<Row>.new(); assert c.is_empty() }

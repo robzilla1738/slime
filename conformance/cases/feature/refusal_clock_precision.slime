@@ -1,0 +1,3 @@
+fn wrong_precision() -> f32 {
+    with { Clock.Fixed(dt: 0.125f64) } { Clock.delta_secs() }
+}

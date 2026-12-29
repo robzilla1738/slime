@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2.9f64).trunc_i64() == 2i64
+}

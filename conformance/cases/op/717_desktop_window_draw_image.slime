@@ -1,0 +1,9 @@
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match w.draw_image("x".as_bytes(), 1u32, 1u32, 0.0f32, 0.0f32, 1.0f32, 1.0f32) { Ok(_) => true, Err(_) => false }
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

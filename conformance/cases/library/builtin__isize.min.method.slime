@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (3isize).min(7isize) == 3isize
+}

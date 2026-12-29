@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Option<i32> = None
+    assert a.unwrap_or_else(|| 9) == 9
+}

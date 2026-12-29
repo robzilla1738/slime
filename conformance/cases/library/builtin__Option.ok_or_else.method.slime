@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Option<i32> = None
+    assert a.ok_or_else(|| 7).is_err()
+}

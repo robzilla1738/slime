@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("apple")
+    assert text.cmp("banana") < 0
+}

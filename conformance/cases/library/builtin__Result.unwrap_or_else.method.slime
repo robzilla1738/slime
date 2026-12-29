@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Result<i32, i32> = Err(3)
+    assert a.unwrap_or_else(|e| e + 10) == 13
+}

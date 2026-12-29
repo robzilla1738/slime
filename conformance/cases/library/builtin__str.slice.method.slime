@@ -1,0 +1,4 @@
+pub fn main() {
+    let s = "hello"
+    assert s.slice(StrSpan.new(1u32, 3u32)) == "ell"
+}

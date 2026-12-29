@@ -1,0 +1,5 @@
+@no_alloc
+fn mix_block(mut out: [f32]) {
+    let mut tmp: Vec<f32> = Vec.new()
+    tmp.push(out[0usize])
+}

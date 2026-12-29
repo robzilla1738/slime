@@ -1,0 +1,8 @@
+fn run() -> bool uses { Fs } {
+    assert match Fs.mkdir_p("x/y") { Ok(_) => true, Err(_) => false }
+    assert match Fs.exists("x/y") { Ok(v) => v, Err(_) => false }
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

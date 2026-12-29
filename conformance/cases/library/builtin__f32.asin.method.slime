@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0.0f32).asin() == 0.0f32
+}

@@ -1,0 +1,4 @@
+pub fn main() {
+    let mut a = [1, 2]
+    assert a.as_mut_slice().len() == 2usize
+}
