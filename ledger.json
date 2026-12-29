@@ -141,7 +141,7 @@
    "agent": "larch",
    "branch": "v0.1.0/work/R11-make-number-display-portable",
    "since": "2026-12-29T11:54:43Z",
-   "until": "2026-12-29T23:54:43Z",
+   "until": "2026-12-29T23:55:17Z",
    "writes": [
     "crates/slime-cranelift/src/imports.rs",
     "crates/slime-cranelift/src/lower.rs",
@@ -150,6 +150,8 @@
     "crates/slime-llvm/src/print.rs",
     "crates/slime-lower/src/float_fmt.slime",
     "crates/slime-lower/src/fmt.rs",
+    "crates/slime-lower/src/mir_lower.rs",
+    "crates/slime-lower/tests/r11_number_display.rs",
     "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
     "crates/slime-math",
     "crates/slime-mir/src/ir.rs",
