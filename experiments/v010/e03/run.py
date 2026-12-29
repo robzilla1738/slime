@@ -420,10 +420,21 @@ def decision_step() -> dict:
     stats = json.loads((RESULTS / "event_stats.json").read_text())
     replay = json.loads((RESULTS / "replay.json").read_text())
     runs = json.loads((RESULTS / "runs.json").read_text())
-    c_event = replay["unit_event_net_ns_per_event"]
-    events_per_request = stats["prototype"]["events"] / stats["prototype"]["orders"]
+    def median(values):
+        ordered = sorted(values)
+        n = len(ordered)
+        return ordered[n // 2] if n & 1 else 0.5 * (ordered[n // 2 - 1] + ordered[n // 2])
+    control = median(replay["control_ns_per_pass"])
+    events = median(replay["events_ns_per_pass"])
+    bytes_mode = median(replay["bytes_ns_per_pass"])
+    unit = median(replay["unit_event_ns_per_event"])
+    unit_control = median(replay["unit_control_ns_per_event"])
+    c_event = unit - unit_control
+    orders = stats["prototype"]["orders"]
+    events_per_request = stats["prototype"]["events"] / orders
     model = c_event * events_per_request
-    measured = replay["events_added_ns_per_request"]
+    measured = (events - control) / orders
+    measured_bytes = (bytes_mode - control) / orders
     relative_error = abs(model - measured) / measured
     retention = {}
     for cell in runs["cells"]:
@@ -443,12 +454,12 @@ def decision_step() -> dict:
         "model_ns_per_request": model,
         "measured_ns_per_request": measured,
         "relative_error": relative_error,
-        "bytes_prototype_ns_per_request": replay["bytes_added_ns_per_request"],
+        "bytes_prototype_ns_per_request": measured_bytes,
         "retained_throughput": retention,
         "summary": (
             f"Per-core event buffer cost is {measured:.1f} ns/request measured "
             f"(model {model:.1f} ns, {relative_error*100:.1f}% error), and copying all "
-            f"event payload/detail bytes adds {replay['bytes_added_ns_per_request']:.1f} "
+            f"event payload/detail bytes adds {measured_bytes:.1f} "
             f"ns/request; both are far below 2% of an order request. The live prototype "
             f"in bytes mode did not retain 98% on this Mac (median "
             f"{retention.get('1', 0):.3f} at c=1, {retention.get('4', 0):.3f} at c=4) "
