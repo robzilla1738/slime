@@ -1,7 +1,7 @@
 # R01 · Freeze the candidate and wire CI (review return round)
 
 - **Authors** — `hale`, then `cypress`
-- **Status** — revised after the second independent return by `moss`
+- **Status** — revised after the TAP skip report from `elmwood`
 - **Base branch:** `v0.1.0/integration` at `be386d0b9dade3ce6c16d885163c08ee14a66008`
 - **Work branch:** `v0.1.0/work/R01-freeze-the-candidate-and-wire-ci`
 - **Draft PR:** https://github.com/robzilla1738/slime/pull/9
@@ -256,3 +256,27 @@ bash tools/ci.sh --runtime-only   # on a dirty worktree; verify preservation
 gh run download 52469990622 --pattern 'ci-job-*' --dir target/r01/jobs
 node tools/ci_result.mjs gate --dir target/r01/jobs --baseline docs/v0.1.0/baseline.json --commit c583c735a2890044e2ef05175b2a1c6a0b03c96f --run-id 52469990622 --run-attempt 1 --out target/r01/replay.json
 ```
+
+## Nested and reasonless skips
+
+Independent test `062d8529a56211fe7d295e9e4e1ea347cc29d7d7` exercises the actual
+Node TAP producer, recorder and promotion gate. Running
+`node --test --test-reporter=tap tools/tests/ci_tap_skips.test.mjs` failed
+because neither of the two ignored tests was named. The gate stayed red.
+
+At `f3a770eb14123d4bf3025dee6d08f5c0cfbe1a54` both names and the one reason
+survive. The gate still rejects both skips. Each TAP occurrence is recorded,
+including repeated names in different suites. All four self-check job floors
+increase to 24. Replayed the normalized 12-job control above with 24 self-checks.
+All 12 passed. Zeroing only Linux's counts rejected it for both thresholds.
+
+On Apple silicon macOS, `node --test --test-reporter=tap tools/tests/*.test.mjs`
+passed 24 of 24 with no skips on both versions. The script grew 14 bytes.
+The earlier full local gate on `eb9898f6` exposed the inherited R06 executable
+fixture failure and specialization, database and benchmark failures.
+These results cover CI reporting only. Full qualification remains with R19.
+
+| Node | Elapsed | TAP SHA-256 |
+| --- | ---: | --- |
+| 24.24.0 | 2.444 s | 145fb29466ddb43b4a2c4b7060716555098e25360ae976b1f2e59f09f2f43bb1 |
+| 26.15.1 | 2.779 s | 20be3d2d3af8f91b3ff175e4d6bdb2a9e0acdb28af8f6b38be1d184493336b84 |
