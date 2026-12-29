@@ -160,8 +160,11 @@ def _validate_exam_manifest(register, manifest_path):
     expected_tasks = rules.get("task_count")
     require(isinstance(expected_tasks, int) and expected_tasks > 0,
             "INVALID_REGISTER", "exam rules need a frozen task count")
-    require(isinstance(manifest, dict) and isinstance(manifest.get("exam_id"), str)
-            and manifest["exam_id"], "INVALID_EXAM_MANIFEST", "exam manifest needs exam_id")
+    require(isinstance(manifest, dict) and manifest.get("schema") == "slime-exam-1",
+            "INVALID_EXAM_MANIFEST",
+            'exam manifest schema must be "slime-exam-1"')
+    require(isinstance(manifest.get("exam_id"), str) and manifest["exam_id"],
+            "INVALID_EXAM_MANIFEST", "exam manifest needs exam_id")
     tasks = manifest.get("tasks")
     require(isinstance(tasks, list) and len(tasks) == expected_tasks,
             "INVALID_EXAM_MANIFEST",
@@ -288,9 +291,51 @@ def verify_exam_binding(binding_path, register, repo_root, manifest_path, hidden
     return binding, manifest
 
 
+def _measurement_record(attempt, task_id):
+    """Find a per-task measurement record; no whole-attempt fallback is allowed."""
+    for container_key in ("measurements", "task_measurements", "metrics"):
+        container = attempt.get(container_key)
+        if isinstance(container, dict) and isinstance(container.get(task_id), dict):
+            return container[task_id]
+        if isinstance(container, list):
+            for entry in container:
+                if (isinstance(entry, dict)
+                        and entry.get("task_id", entry.get("id")) == task_id):
+                    return entry
+    for container_key in ("tasks", "results"):
+        container = attempt.get(container_key)
+        if isinstance(container, dict) and isinstance(container.get(task_id), dict):
+            return container[task_id]
+        if isinstance(container, list):
+            for entry in container:
+                if (isinstance(entry, dict)
+                        and entry.get("task_id", entry.get("id")) == task_id):
+                    return entry
+    outputs = attempt.get("outputs")
+    if isinstance(outputs, dict) and isinstance(outputs.get(task_id), dict):
+        return outputs[task_id]
+    return None
+
+
+def _measurement_values(record):
+    if not isinstance(record, dict):
+        return None
+    if not all(key in record for key in ("time_ms", "memory_bytes", "max_size_bytes")):
+        nested = record.get("limits")
+        if isinstance(nested, dict):
+            record = nested
+    values = {}
+    for key in ("time_ms", "memory_bytes", "max_size_bytes"):
+        value = record.get(key)
+        if not scorer.is_number(value) or value < 0:
+            return None
+        values[key] = value
+    return values
+
+
 def score_exam_attempt(binding_path, register, repo_root, manifest_path, hidden_dir,
                        workspaces, attempt):
-    """Score an answer bundle against hidden answers; a planted wrong answer fails."""
+    """Score an answer bundle against hidden answers and frozen per-task limits."""
     binding, manifest = verify_exam_binding(
         binding_path, register, repo_root, manifest_path, hidden_dir, workspaces)
     ws = _workspace_list(repo_root, workspaces)
@@ -306,10 +351,20 @@ def score_exam_attempt(binding_path, register, repo_root, manifest_path, hidden_
         observed = outputs.get(task_id)
         if not isinstance(observed, str):
             failed.append({"task_id": task_id, "reason": "missing_answer"})
-        elif observed != answers[task_id]:
+            continue
+        if observed != answers[task_id]:
             failed.append({"task_id": task_id, "reason": "wrong_answer"})
-        else:
-            passed += 1
+            continue
+        values = _measurement_values(_measurement_record(attempt, task_id))
+        if values is None:
+            failed.append({"task_id": task_id, "reason": "missing_measurement"})
+            continue
+        limits = task["limits"]
+        if any(values[key] > limits[key]
+               for key in ("time_ms", "memory_bytes", "max_size_bytes")):
+            failed.append({"task_id": task_id, "reason": "limit_exceeded"})
+            continue
+        passed += 1
     total = len(manifest["tasks"])
     return {
         "attempt_id": attempt["attempt_id"],

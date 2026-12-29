@@ -264,6 +264,8 @@ def verify_register_data(register, repo_root=ROOT):
                     "INVALID_REGISTER", f"workload {workload_id} needs a frozen input distribution")
             require(workload.get("measurement_boundary"), "INVALID_REGISTER",
                     f"workload {workload_id} needs measurement boundary")
+            require(is_number(workload.get("timeout_ms")) and workload["timeout_ms"] > 0,
+                    "MISSING_TIMEOUT", f"workload {workload_id} needs a positive timeout_ms")
             contract_path = _safe_repo_path(repo_root, workload["contract"])
             require(contract_path.is_file(), "REFERENCE_MISSING",
                     f"missing contract for {workload_id}")

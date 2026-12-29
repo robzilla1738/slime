@@ -47,10 +47,11 @@ kept immutable by SHA-256 in `reference_artifacts`.
   for comparative claims; 7,200-second endurance run with 20,000 receipts and
   <10% retained RSS growth.
 - **Timeout and missing-data policy.** Every scheduled attempt is retained in
-  raw records. Timeouts and failures remain in the denominator and cannot be
-  dropped or counted as successes. Missing observations, unpaired blocks,
-  missing families or unverified failures invalidate the affected claim. No
-  imputation and no extrapolation.
+  raw records. Each workload freezes its own `timeout_ms` value (for example
+  W1 900000, W2/W3/W4/W5/W10 120000, W6 300000). Timeouts and failures remain
+  in the denominator and cannot be dropped or counted as successes. Missing
+  observations, unpaired blocks, missing families or unverified failures
+  invalidate the affected claim. No imputation and no extrapolation.
 - **Reviewer independence.** `implementation_authors` and `assigned_reviewer`
   are distinct. Every claim names an author and an independent reviewer; the
   scorer and `swarm.py accept` reject self-review (`SELF_REVIEW`).
@@ -83,11 +84,23 @@ kept immutable by SHA-256 in `reference_artifacts`.
   with `schema: 1` and an `answers` mapping of every task ID to its exact
   expected stdout text.
 
+The manifest schema `"slime-exam-1"` is enforced: another schema is rejected
+with `INVALID_EXAM_MANIFEST` before any binding is written.
+
 The binding stores only hashes, never hidden test contents. H05 or the
 coordinator calls `custody.bind_exam(...)` once with the frozen manifest and
 hidden directory, writes `bench/evaluation/bindings/exam-v010.json`, and commits
 the binding. The register's exam slot then holds the exam hash. No answer may
 be scored before that step.
+
+An answer attempt supplies `outputs` (task ID to stdout text) and per-task
+measurements under `measurements` (task ID to a record with `time_ms`,
+`memory_bytes` and `max_size_bytes`; a list of records with `task_id` is also
+accepted). A task passes only when its output matches the hidden expected text
+and all three measurements are present, non-negative finite numbers within the
+frozen per-task limits. Missing measurements fail closed with
+`missing_measurement`; values above a frozen limit fail with `limit_exceeded`.
+An attempt without measurements can never be accepted.
 
 ## Commands
 

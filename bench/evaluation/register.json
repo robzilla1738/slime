@@ -297,7 +297,8 @@
         "contract_sha256": "9c20784a3039a8807e38c3e4ae21dd16e4a71eed1fddf732d61d31c9d664f508"
       },
       "measurement_boundary": "complete parse and decision through output checksum, including input decoding",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 120000
     },
     "W1_stream_log": {
       "family": "streaming_text",
@@ -312,7 +313,8 @@
         "contract_sha256": "4a87d812aef38ca48a264adad3a6bfd792c6b811d952bbc8be2c398d872530aa"
       },
       "measurement_boundary": "stream and filter complete 1 GiB JSONL log through output digest",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 900000
     },
     "W2_stable_filter": {
       "family": "filtering",
@@ -327,7 +329,8 @@
         "contract_sha256": "1d6a132b80a09e52dd2165dfcd71cfebe61442d917d477e5cf73a15c58bb7bcb"
       },
       "measurement_boundary": "predicate and in-place compaction through output checksum",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 120000
     },
     "W3_particles": {
       "family": "particles",
@@ -342,7 +345,8 @@
         "contract_sha256": "aa8cd4117de26a8efb69dec971ee07b07bfcbe5a7e653e2938e5b061bfe207c3"
       },
       "measurement_boundary": "combined update and checksum over 100,000 particles for 40 ticks",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 120000
     },
     "W6_graph_pq": {
       "family": "graph",
@@ -357,7 +361,8 @@
         "contract_sha256": "597e784aec401723b0a13c3c299b10f52852f5493554a9081606e730e18e2066"
       },
       "measurement_boundary": "build and traverse all five graph families through checksum",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 300000
     },
     "W10_dsp": {
       "family": "dsp",
@@ -372,7 +377,8 @@
         "contract_sha256": "4823e228bb93d730c2a346ba26d08c23584810ed71020b02b35b8de4c52b04ff"
       },
       "measurement_boundary": "real-time 48 kHz callback kernel through exact sample checksum",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 120000
     },
     "W5_service": {
       "family": "service",
@@ -387,7 +393,8 @@
         "contract_sha256": "bff9b425107b65989bc5fa949f59dd1759a23e3d6818ef6e7bf006d518e3dfaa"
       },
       "measurement_boundary": "fresh writes, reads and retries over 30-second steady runs with SQLite reopen verification",
-      "min_blocks": 30
+      "min_blocks": 30,
+      "timeout_ms": 120000
     }
   },
   "scorecard_rows": {
@@ -657,7 +664,8 @@
   "timeout_policy": {
     "timeouts_count_as_failures": true,
     "exclude_timeouts_allowed": false,
-    "policy": "Each workload uses its registered timeout. A timed-out attempt stays in the raw record as a failure, cannot be counted as success and invalidates a paired comparison claim until the policy marks the affected result blocked."
+    "policy": "Each workload uses its registered timeout. A timed-out attempt stays in the raw record as a failure, cannot be counted as success and invalidates a paired comparison claim until the policy marks the affected result blocked.",
+    "workload_timeout_field": "timeout_ms"
   },
   "holdout_custody": {
     "policy": "Hidden holdouts, reviewer draws and hidden exam tests stay outside every implementation workspace and repository checkout. Authors of measured changes never access them. Only commitments and tree hashes enter the register.",
@@ -715,7 +723,9 @@
           "time_ms",
           "memory_bytes",
           "max_size_bytes"
-        ]
+        ],
+        "measurement_rule": "each attempt must supply per-task measurements for time_ms, memory_bytes and max_size_bytes; missing, non-finite or negative measurements fail the task closed, and any measured value above a frozen task limit fails the task",
+        "missing_measurement_policy": "fail closed; an answer without all three per-task measurements cannot pass"
       },
       "thresholds": {
         "reference_score_required": 200,
@@ -724,7 +734,7 @@
       "rules_frozen_before_scoring": true,
       "first_score_policy": "refuse scoring until the H05 exam manifest hash joins the register; the binding is immutable; planted wrong answers fail"
     },
-    "rules_sha256": "a0cb0a9cfd7bc19456bcb80cbc9bcab8ab083d5213d7d6da40593951e6315dcd",
+    "rules_sha256": "50e2f4d74e3b7e6b7ab76c8df8a70e3a1dcaa1e59f21a40ecb284df9727e577b",
     "exam_manifest_sha256": null
   },
   "review": {

@@ -3,7 +3,7 @@
   "claim_type": "historical_recompute",
   "claim_id": "v010-parked-readers-macos-arm64",
   "register_id": "slime-v0.1.0-evaluation-1",
-  "register_sha256": "d1f85be6e8377043dbe3832fc05cc3f8ed6d700ac4785afd6150c86677615059",
+  "register_sha256": "bb26ac72050b47a93e83f7631fb29cee49947efd13ffd13e8ebd5771c517db3b",
   "source": {
     "raw_samples": "bench/v010/macos-arm64.json",
     "raw_samples_sha256": "02931175c8c0dc973fab1b54adf83b093e2754fd33bd7adc7f0b705870aa1170",
