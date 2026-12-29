@@ -1189,6 +1189,8 @@ struct BorrowedViewInfo {
     fields: Box<[view_fields::ViewField]>,
     // A conditional borrow can have more than one possible backing allocation.
     sources: Vec<PlacePath>,
+    // Backing containers this binding is a direct view/borrow alias of.
+    view_aliases: Vec<PlacePath>,
     // A simple inferred str binding can be split into an owner and its view.
     string_init: Option<Span>,
     col_fields: Option<Vec<String>>,
@@ -1203,6 +1205,11 @@ impl loan_flow::Join for BorrowedViewInfo {
         for source in &other.sources {
             if !self.sources.contains(source) {
                 self.sources.push(source.clone());
+            }
+        }
+        for alias in &other.view_aliases {
+            if !self.view_aliases.contains(alias) {
+                self.view_aliases.push(alias.clone());
             }
         }
         if self.col_fields != other.col_fields {
@@ -2693,6 +2700,10 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                    let alias_places = self.view_alias_places(init);
+                    if !alias_places.is_empty() {
+                        self.record_pattern_view_aliases(pattern, &alias_places, false);
+                    }
                 }
                 if let HirPatternKind::Binding { local, subpattern: None, .. } = &pattern.kind {
                     if matches!(view_ty, Ty::Named(..) | Ty::Array(..)) {
@@ -2841,9 +2852,11 @@ impl<'a> Checker<'a> {
                     self.view_loops.record(id, &[], value, &self.local_types);
                     let sources = self.binding_sources(id, value);
                     if !sources.is_empty() || self.is_static_view_expr(value) {
+                        let aliases = self.view_alias_places(value);
                         let prior = self.borrowed_views.get(&id).cloned().unwrap_or_default();
                         let mut next = BorrowedViewInfo {
                             sources,
+                            view_aliases: aliases,
                             ..BorrowedViewInfo::default()
                         };
                         if !prior.fields.is_empty() {
@@ -2853,6 +2866,7 @@ impl<'a> Checker<'a> {
                                 field.invalidated_at = None;
                             }
                             info.sources = next.sources.clone();
+                            info.view_aliases = next.view_aliases.clone();
                             info.invalidated_at = None;
                             next = info;
                             next.refresh_sources();
@@ -6730,6 +6744,7 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let sc_resolved = self.tctx.resolve(&sc_ty);
+        let scrutinee_aliases = self.view_alias_places(scrutinee);
         let indexed = matches!(scrutinee.kind, HirExprKind::Index { .. });
         if !indexed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
             self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
@@ -6768,7 +6783,7 @@ impl<'a> Checker<'a> {
                     // A nested view must be invalidated only by writes to its own half.
                     if !mutable {
                         self.shared_slices.insert(local);
-                        self.borrowed_views.insert(local, BorrowedViewInfo { fields: Box::default(), sources: vec![PlacePath::local(owner)], string_init: None, col_fields: None, invalidated_at: None });
+                        self.borrowed_views.insert(local, BorrowedViewInfo { fields: Box::default(), sources: vec![PlacePath::local(owner)], view_aliases: Vec::new(), string_init: None, col_fields: None, invalidated_at: None });
                     }
                 }
             } else if views::contains_return_view_in(self.hir, &self.tctx.zonk(&sc_resolved, false)) {
@@ -6789,6 +6804,9 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+            }
+            if !scrutinee_aliases.is_empty() {
+                self.record_pattern_view_aliases(&arm.pattern, &scrutinee_aliases, false);
             }
             if let Some(ref g) = arm.guard {
                 let gty = self.check_expr(g, Some(&Ty::Bool));
@@ -7025,6 +7043,20 @@ impl<'a> Checker<'a> {
         if !iter_sources.is_empty() || self.is_static_view_expr(iter_place) {
             for (_, pat) in binders {
                 self.record_borrowed_view_pattern(pat, &iter_sources, None);
+            }
+        }
+        let mut iter_aliases = views::storage_place_paths(
+            iter_place,
+            &self.expr_types,
+            &self.local_types,
+            &self.borrowed_views,
+        );
+        for place in &mut iter_aliases {
+            place.projs.push(PlaceProj::Index(None));
+        }
+        if !iter_aliases.is_empty() {
+            for (_, pat) in binders {
+                self.record_pattern_view_aliases(pat, &iter_aliases, true);
             }
         }
         self.loops.push(None);
@@ -8265,15 +8297,15 @@ impl<'a> Checker<'a> {
 
     /// Record the loans carried by values written into a storage receiver.
     fn record_stored_view_into(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
-        let Some(place) = views::storage_place_path(
+        let places = views::storage_place_paths(
             dest,
             &self.expr_types,
             &self.local_types,
             &self.borrowed_views,
-        ) else {
-            return;
-        };
-        self.record_stored_view_place(place, value, span);
+        );
+        for place in places {
+            self.record_stored_view_place(place, value, span);
+        }
     }
 
     fn record_stored_view_place(
@@ -8429,40 +8461,40 @@ impl<'a> Checker<'a> {
         if self.view_loops.active || self.closure_depth > 0 {
             return;
         }
-        let Some(place) = views::storage_place_path(
+        let places = views::storage_place_paths(
             dest,
             &self.expr_types,
             &self.local_types,
             &self.borrowed_views,
-        ) else {
-            return;
-        };
-        let root = place.root;
-        let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
-        if !views::type_stores_view_loans(self.hir, &root_ty) {
-            return;
-        }
-        let has_fields = self
-            .borrowed_views
-            .get(&root)
-            .is_some_and(|v| !v.fields.is_empty());
-        if has_fields {
-            let snapshot = self.borrowed_views[&root].clone();
-            self.view_branches.changing(root, &snapshot);
-            if let Some(view) = self.borrowed_views.get_mut(&root) {
-                for field in &mut view.fields {
-                    if view_fields::overlaps(&field.path, &place.projs) {
-                        field.sources.clear();
-                        field.invalidated_at = None;
-                    }
-                }
-                view.refresh_sources();
+        );
+        for place in places {
+            let root = place.root;
+            let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
+            if !views::type_stores_view_loans(self.hir, &root_ty) {
+                continue;
             }
-        } else {
-            let view = self.borrowed_views.entry(root).or_default();
-            self.view_branches.changing(root, view);
-            view.sources.clear();
-            view.invalidated_at = None;
+            let has_fields = self
+                .borrowed_views
+                .get(&root)
+                .is_some_and(|v| !v.fields.is_empty());
+            if has_fields {
+                let snapshot = self.borrowed_views[&root].clone();
+                self.view_branches.changing(root, &snapshot);
+                if let Some(view) = self.borrowed_views.get_mut(&root) {
+                    for field in &mut view.fields {
+                        if view_fields::overlaps(&field.path, &place.projs) {
+                            field.sources.clear();
+                            field.invalidated_at = None;
+                        }
+                    }
+                    view.refresh_sources();
+                }
+            } else {
+                let view = self.borrowed_views.entry(root).or_default();
+                self.view_branches.changing(root, view);
+                view.sources.clear();
+                view.invalidated_at = None;
+            }
         }
     }
 
@@ -8873,10 +8905,158 @@ impl<'a> Checker<'a> {
             }
             self.borrowed_views.insert(local, BorrowedViewInfo {
                 fields: Box::default(), sources: sources.to_vec(),
+                view_aliases: Vec::new(),
                 string_init: None,
                 col_fields: col_fields.map(<[String]>::to_vec),
                 invalidated_at: None,
             });
+        }
+    }
+
+    fn add_storage_alias_place(&self, place: PlacePath, out: &mut Vec<PlacePath>) {
+        let stores_views = self.local_types.get(&place.root).is_some_and(|ty| {
+            let ty = self.tctx.resolve(ty);
+            views::type_stores_view_loans(self.hir, &ty)
+        });
+        if stores_views && !out.contains(&place) {
+            out.push(place);
+        }
+    }
+
+    fn collect_view_alias_places(&self, expr: &HirExpr, out: &mut Vec<PlacePath>) {
+        for place in views::storage_place_paths(
+            expr,
+            &self.expr_types,
+            &self.local_types,
+            &self.borrowed_views,
+        ) {
+            self.add_storage_alias_place(place, out);
+        }
+        match &expr.kind {
+            HirExprKind::Call { callee, args, .. } => {
+                match &callee.kind {
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
+                        ..
+                    } => {
+                        if let Some(arg) = args.first() {
+                            self.collect_view_alias_places(&arg.value, out);
+                        }
+                    }
+                    HirExprKind::Path {
+                        res: Resolution::Def(did),
+                        ..
+                    } => {
+                        if let Some(sig) = self.fn_sigs.get(did) {
+                            for (i, arg) in args.iter().enumerate() {
+                                if sig.return_loans.borrows_param(i) {
+                                    for place in views::storage_place_paths(
+                                        &arg.value,
+                                        &self.expr_types,
+                                        &self.local_types,
+                                        &self.borrowed_views,
+                                    ) {
+                                        self.add_storage_alias_place(place, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            HirExprKind::MethodCall { base, method, args, .. } => {
+                let sig = views::resolve_method_def(
+                    self.hir,
+                    base,
+                    method,
+                    expr.id,
+                    &self.expr_types,
+                    &self.call_trait_ids,
+                )
+                .and_then(|mid| self.fn_sigs.get(&mid));
+                if let Some(sig) = sig {
+                    if !sig.return_loans.is_empty() {
+                        for (i, input) in
+                            std::iter::once(base.as_ref()).chain(args.iter().map(|a| &a.value)).enumerate()
+                        {
+                            if sig.return_loans.borrows_param(i) {
+                                for place in views::storage_place_paths(
+                                    input,
+                                    &self.expr_types,
+                                    &self.local_types,
+                                    &self.borrowed_views,
+                                ) {
+                                    self.add_storage_alias_place(place, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HirExprKind::Block(block) => {
+                if let Some(tail) = &block.tail {
+                    self.collect_view_alias_places(tail, out);
+                }
+            }
+            HirExprKind::If { then_branch, else_branch, .. } => {
+                if let Some(tail) = &then_branch.tail {
+                    self.collect_view_alias_places(tail, out);
+                }
+                if let Some(other) = else_branch {
+                    self.collect_view_alias_places(other, out);
+                }
+            }
+            HirExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.collect_view_alias_places(&arm.body, out);
+                }
+            }
+            HirExprKind::Try(base) | HirExprKind::TypeApply { expr: base, .. } => {
+                self.collect_view_alias_places(base, out);
+            }
+            _ => {}
+        }
+        for place in self.view_sources(expr) {
+            self.add_storage_alias_place(place, out);
+        }
+    }
+
+    fn view_alias_places(&self, expr: &HirExpr) -> Vec<PlacePath> {
+        let mut places = Vec::new();
+        self.collect_view_alias_places(expr, &mut places);
+        places
+    }
+
+    fn record_pattern_view_aliases(
+        &mut self,
+        pat: &HirPattern,
+        aliases: &[PlacePath],
+        require_storage: bool,
+    ) {
+        let mut locals = HashSet::new();
+        collect_pat_locals(pat, &mut locals);
+        for local in locals {
+            let ty = self
+                .local_types
+                .get(&local)
+                .cloned()
+                .unwrap_or(Ty::Error);
+            let ty = self.tctx.zonk(&ty, true);
+            let accepts_alias = if require_storage {
+                views::type_stores_view_loans(self.hir, &ty)
+            } else {
+                views::type_is_view_alias(&ty)
+            };
+            if !accepts_alias {
+                continue;
+            }
+            let info = self.borrowed_views.entry(local).or_default();
+            for alias in aliases {
+                if !info.view_aliases.contains(alias) {
+                    info.view_aliases.push(alias.clone());
+                }
+            }
         }
     }
 
@@ -9038,6 +9218,7 @@ impl<'a> Checker<'a> {
         }
         let next = BorrowedViewInfo {
             sources: self.binding_sources(id, value),
+            view_aliases: view.view_aliases.clone(),
             col_fields: view.col_fields.clone(),
             ..BorrowedViewInfo::default()
         };
@@ -9133,16 +9314,37 @@ impl<'a> Checker<'a> {
                 _ => {}
             },
             HirExprKind::MethodCall { base, method, args, .. } => {
-                if matches!(
-                    views::collection_return_loan(
-                        self.hir,
+                let mut added_alias_places = false;
+                if self
+                    .expr_types
+                    .get(&expr.id)
+                    .is_some_and(views::type_is_view_alias)
+                {
+                    let places = views::storage_place_paths(
+                        expr,
                         &self.expr_types,
-                        base,
-                        method,
-                        self.expr_types.get(&expr.id),
-                    ),
-                    Some(true)
-                ) {
+                        &self.local_types,
+                        &self.borrowed_views,
+                    );
+                    if !places.is_empty() {
+                        for place in places {
+                            add(place);
+                        }
+                        added_alias_places = true;
+                    }
+                }
+                if !added_alias_places
+                    && matches!(
+                        views::collection_return_loan(
+                            self.hir,
+                            &self.expr_types,
+                            base,
+                            method,
+                            self.expr_types.get(&expr.id),
+                        ),
+                        Some(true)
+                    )
+                {
                     if let Some(place) = views::place_path_from_expr(base) {
                         add(place);
                     }

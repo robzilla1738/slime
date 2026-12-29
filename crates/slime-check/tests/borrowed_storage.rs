@@ -1433,9 +1433,386 @@ fn good(flag: bool) {
     println(moved.len())
 }"#,
         ),
+        (
+            "match_get_mut_vec_nested_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    match outer.get_mut(0usize) {
+        Some(row) => { row.push(s.as_str()) }
+        None => {}
+    }
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "match_get_mut_vec_insert_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    match outer.get_mut(0usize) {
+        Some(row) => { row.insert(0usize, s.as_str()) }
+        None => {}
+    }
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "match_get_mut_map_insert_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Map<i32, str>> = Map.new()
+    outer.insert(1, Map.new())
+    match outer.get_mut(1) {
+        Some(row) => { row.insert(2, s.as_str()) }
+        None => {}
+    }
+    println(outer[1][2].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "match_get_mut_map_entry_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Map<i32, str>> = Map.new()
+    outer.insert(1, Map.new())
+    match outer.get_mut(1) {
+        Some(row) => { let _ = row.entry(2).or_insert(s.as_str()) }
+        None => {}
+    }
+    println(outer[1][2].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "match_get_mut_vec_index_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    match outer.get_mut(0usize) {
+        Some(row) => { row[0usize] = s.as_str() }
+        None => {}
+    }
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "match_get_mut_view_struct_last_use",
+            r#"
+view struct ViewHolder { text: str }
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<ViewHolder> = Vec.new()
+    outer.push(ViewHolder { text: "static" })
+    match outer.get_mut(0usize) {
+        Some(row) => { row.text = s.as_str() }
+        None => {}
+    }
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "if_let_mut_view_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    if let Some(row) = outer.get_mut(0usize) {
+        row.push(s.as_str())
+    }
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "let_else_mut_view_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    let Some(row) = outer.get_mut(0usize) else { return }
+    row.push(s.as_str())
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "unwrap_mut_view_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    let row = outer.get_mut(0usize).unwrap()
+    row.push(s.as_str())
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "for_mut_binder_nested_last_use",
+            r#"
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    for mut row in outer {
+        row.push(s.as_str())
+    }
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_returned_mut_view_last_use",
+            r#"
+fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    let row = borrow_row(mut outer)
+    row.push(s.as_str())
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "conditional_mut_view_last_use",
+            r#"
+fn good(flag: bool) {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    outer.push(Vec.new())
+    let row = if flag { outer.get_mut(0usize).unwrap() } else { outer.get_mut(1usize).unwrap() }
+    row.push(s.as_str())
+    println(outer[0][0].len())
+    println(outer[1][0].len())
+    s.clear()
+}"#,
+        ),
     ];
     for (label, body) in cases {
         let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
         assert_clean(label, &src);
+    }
+}
+
+#[test]
+fn nested_container_mutable_view_aliases_reject_owner_mutations() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "match_get_mut_vec_push",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    match outer.get_mut(0usize) {
+        Some(row) => { row.push(s.as_str()) }
+        None => {}
+    }
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "match_get_mut_vec_insert",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    match outer.get_mut(0usize) {
+        Some(row) => { row.insert(0usize, s.as_str()) }
+        None => {}
+    }
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "match_get_mut_map_insert",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Map<i32, str>> = Map.new()
+    outer.insert(1, Map.new())
+    match outer.get_mut(1) {
+        Some(row) => { row.insert(2, s.as_str()) }
+        None => {}
+    }
+    s.clear()
+    println(outer[1][2])
+}"#,
+        ),
+        (
+            "match_get_mut_map_entry",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Map<i32, str>> = Map.new()
+    outer.insert(1, Map.new())
+    match outer.get_mut(1) {
+        Some(row) => { let _ = row.entry(2).or_insert(s.as_str()) }
+        None => {}
+    }
+    s.clear()
+    println(outer[1][2])
+}"#,
+        ),
+        (
+            "match_get_mut_vec_index_assign",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    match outer.get_mut(0usize) {
+        Some(row) => { row[0usize] = s.as_str() }
+        None => {}
+    }
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "match_get_mut_view_struct_field",
+            r#"
+view struct ViewHolder { text: str }
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<ViewHolder> = Vec.new()
+    outer.push(ViewHolder { text: "static" })
+    match outer.get_mut(0usize) {
+        Some(row) => { row.text = s.as_str() }
+        None => {}
+    }
+    s.clear()
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "if_let_mut_view_push",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    if let Some(row) = outer.get_mut(0usize) {
+        row.push(s.as_str())
+    }
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "let_else_mut_view_push",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    let Some(row) = outer.get_mut(0usize) else { return }
+    row.push(s.as_str())
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "unwrap_mut_view_push",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    let row = outer.get_mut(0usize).unwrap()
+    row.push(s.as_str())
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "direct_get_mut_unwrap_push",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    outer.get_mut(0usize).unwrap().push(s.as_str())
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "for_mut_binder_nested_push",
+            r#"
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    for mut row in outer {
+        row.push(s.as_str())
+    }
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "helper_returned_mut_view_push",
+            r#"
+fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    let row = borrow_row(mut outer)
+    row.push(s.as_str())
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "conditional_mut_view_push",
+            r#"
+fn bad(flag: bool) {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    outer.push(Vec.new())
+    let row = if flag { outer.get_mut(0usize).unwrap() } else { outer.get_mut(1usize).unwrap() }
+    row.push(s.as_str())
+    s.clear()
+    println(outer[0][0])
+    println(outer[1][0])
+}"#,
+        ),
+    ];
+    for (label, body) in cases {
+        let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
+        assert_rejected(label, &src);
     }
 }

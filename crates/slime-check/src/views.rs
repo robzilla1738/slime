@@ -244,32 +244,95 @@ pub(super) fn place_path_from_expr(expr: &HirExpr) -> Option<PlacePath> {
     }
 }
 
-/// Resolve the storage destination for a store operation, following map-entry
-/// receivers back to the map they mutate.
-pub(super) fn storage_place_path(
+/// True when working through a value of this type mutates another container's
+/// storage (named view/mut-view/slice/entry alias, possibly wrapped in Option).
+pub(super) fn type_is_view_alias(ty: &Ty) -> bool {
+    match ty {
+        Ty::View(_) | Ty::MutView(_) | Ty::Slice(_) | Ty::MapEntry(..) => true,
+        Ty::Option(inner) => type_is_view_alias(inner),
+        Ty::Result(ok, err) => type_is_view_alias(ok) || type_is_view_alias(err),
+        _ => false,
+    }
+}
+
+fn expand_storage_place(
+    place: PlacePath,
+    local_types: &HashMap<LocalId, Ty>,
+    views: &HashMap<LocalId, BorrowedViewInfo>,
+    visited: &mut HashSet<LocalId>,
+    out: &mut Vec<PlacePath>,
+) {
+    if !out
+        .iter()
+        .any(|p| p.root == place.root && p.projs == place.projs)
+    {
+        out.push(place.clone());
+    }
+    let root = place.root;
+    let alias_sources = views
+        .get(&root)
+        .map(|view| view.view_aliases.clone())
+        .unwrap_or_default();
+    let _ = local_types;
+    if alias_sources.is_empty() || !visited.insert(root) {
+        return;
+    }
+    for source in alias_sources {
+        if source.root == root {
+            continue;
+        }
+        let mut backing = source;
+        backing.projs.extend(place.projs.iter().cloned());
+        expand_storage_place(backing, local_types, views, visited, out);
+    }
+    visited.remove(&root);
+}
+
+/// Resolve every storage destination a store operation writes through,
+/// including backing containers reached through mutable view/view-slice aliases
+/// and map-entry receivers.
+pub(super) fn storage_place_paths(
     expr: &HirExpr,
     expr_types: &crate::checker::HirIdMap<Ty>,
     local_types: &HashMap<LocalId, Ty>,
     views: &HashMap<LocalId, BorrowedViewInfo>,
-) -> Option<PlacePath> {
-    if let Some(mut place) = place_path_from_expr(expr) {
-        if matches!(local_types.get(&place.root), Some(Ty::MapEntry(..))) {
-            if let Some(source) = views.get(&place.root).and_then(|v| v.sources.first()) {
-                place = source.clone();
-            }
-        }
-        return Some(place);
+) -> Vec<PlacePath> {
+    if let Some(place) = place_path_from_expr(expr) {
+        let mut out = Vec::new();
+        expand_storage_place(place, local_types, views, &mut HashSet::new(), &mut out);
+        return out;
     }
-    if let HirExprKind::MethodCall { base, method, .. } = &expr.kind {
-        let result_is_entry = expr_types
+    if let HirExprKind::MethodCall {
+        base, method, args, ..
+    } = &expr.kind
+    {
+        let result_alias = expr_types
             .get(&expr.id)
-            .is_some_and(|t| matches!(t, Ty::MapEntry(..)));
-        // `m.entry(k).or_insert` has the entry call as its receiver.
-        if result_is_entry || method == "entry" || method == "or_insert" {
-            return storage_place_path(base, expr_types, local_types, views);
+            .is_some_and(type_is_view_alias);
+        if result_alias
+            || matches!(
+                method.as_str(),
+                "entry" | "or_insert" | "or_insert_with" | "as_mut_slice"
+            )
+        {
+            let mut places = storage_place_paths(base, expr_types, local_types, views);
+            let projection = match method.as_str() {
+                "get_mut" | "get" => args
+                    .first()
+                    .map(|arg| PlaceProj::from_index(&arg.value)),
+                "first_mut" | "first" => Some(PlaceProj::Index(Some(0))),
+                "last_mut" | "last" => Some(PlaceProj::Index(None)),
+                _ => None,
+            };
+            if let Some(projection) = projection {
+                for place in &mut places {
+                    place.projs.push(projection.clone());
+                }
+            }
+            return places;
         }
     }
-    None
+    Vec::new()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -371,6 +434,10 @@ pub(super) fn signature_storage_effects(
 
 /// Arguments written into the receiver's storage by built-in methods.
 pub(super) fn builtin_stored_args(receiver: &Ty, method: &str, arity: usize) -> Vec<usize> {
+    let receiver = match receiver {
+        Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+        other => other,
+    };
     let slots: &[usize] = match (receiver, method) {
         (Ty::VecList(_), "push") => &[0],
         (Ty::VecList(_), "insert") => &[1],
@@ -1817,6 +1884,34 @@ impl<'a> LoanAnalyzer<'a> {
         true
     }
 
+    fn add_alias_place_loan(
+        &self,
+        place: &PlacePath,
+        mutable: bool,
+        origin: Span,
+        out: &mut Vec<Loan>,
+    ) {
+        Self::push_loan(
+            out,
+            Loan {
+                slot: 0,
+                owner: place.root,
+                fields: Vec::new(),
+                mutable,
+                origin,
+            },
+        );
+        if let Some(existing) = self.loans_by_local.get(&place.root) {
+            for loan in existing {
+                let mut merged = loan.clone();
+                merged.slot = 0;
+                merged.mutable |= mutable;
+                merged.origin = origin;
+                Self::push_loan(out, merged);
+            }
+        }
+    }
+
     fn collect_expr_loans(&self, expr: &HirExpr, out: &mut Vec<Loan>, include_self_view: bool) {
         if self.projected_loans(expr, &[], out) {
             return;
@@ -2003,6 +2098,7 @@ impl<'a> LoanAnalyzer<'a> {
                     self.collect_expr_loans(base, out, false);
                     return;
                 }
+                let mut loans_from_sig = false;
                 if let Some(mid) = resolve_method_def(
                     self.hir,
                     base,
@@ -2013,6 +2109,7 @@ impl<'a> LoanAnalyzer<'a> {
                 ) {
                     if let Some(sig) = self.fn_sigs.get(&mid) {
                         if !sig.return_loans.is_empty() {
+                            loans_from_sig = true;
                             if sig.return_loans.borrows_param(0) {
                                 self.add_place_loan(
                                     base,
@@ -2033,35 +2130,85 @@ impl<'a> LoanAnalyzer<'a> {
                             }
                         }
                     }
-                } else if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
-                    && self.expr_types.get(&base.id).is_some_and(|base_ty| {
-                        let base_ty = match base_ty {
-                            Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
-                            other => other,
-                        };
-                        match base_ty {
-                            Ty::VecList(elem) | Ty::Table(elem) => {
-                                contains_return_view_in(self.hir, elem)
+                }
+                if !loans_from_sig {
+                    if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
+                        && self.expr_types.get(&base.id).is_some_and(|base_ty| {
+                            let base_ty = match base_ty {
+                                Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                                other => other,
+                            };
+                            match base_ty {
+                                Ty::VecList(elem) | Ty::Table(elem) => {
+                                    contains_return_view_in(self.hir, elem)
+                                }
+                                Ty::Map(_, elem) => contains_return_view_in(self.hir, elem),
+                                _ => false,
                             }
-                            Ty::Map(_, elem) => contains_return_view_in(self.hir, elem),
-                            _ => false,
+                        })
+                    {
+                        // The element has left the collection. Keep its backing
+                        // loans, without borrowing the vacated slot.
+                        self.collect_expr_loans(base, out, false);
+                    } else if self
+                        .expr_types
+                        .get(&expr.id)
+                        .is_some_and(type_is_view_alias)
+                    {
+                        let places = storage_place_paths(
+                            expr,
+                            self.expr_types,
+                            self.local_types,
+                            self.views,
+                        );
+                        if !places.is_empty() {
+                            let mutable = self
+                                .expr_types
+                                .get(&expr.id)
+                                .is_some_and(contains_mut_view)
+                                || matches!(
+                                    method.as_str(),
+                                    "as_mut_slice"
+                                        | "get_mut"
+                                        | "first_mut"
+                                        | "last_mut"
+                                        | "entry"
+                                        | "or_insert"
+                                        | "or_insert_with"
+                                );
+                            for place in places {
+                                self.add_alias_place_loan(
+                                    &place,
+                                    mutable,
+                                    expr.span,
+                                    out,
+                                );
+                            }
+                        } else if let Some(is_mut) = collection_return_loan(
+                            self.hir,
+                            self.expr_types,
+                            base,
+                            method,
+                            self.expr_types.get(&expr.id),
+                        ) {
+                            if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
+                                self.collect_expr_loans(base, out, include_self_view);
+                            } else {
+                                self.add_place_loan(base, is_mut, expr.span, out);
+                            }
                         }
-                    })
-                {
-                    // The element has left the collection. Keep its backing
-                    // loans, without borrowing the vacated slot.
-                    self.collect_expr_loans(base, out, false);
-                } else if let Some(is_mut) = collection_return_loan(
-                    self.hir,
-                    self.expr_types,
-                    base,
-                    method,
-                    self.expr_types.get(&expr.id),
-                ) {
-                    if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
-                        self.collect_expr_loans(base, out, include_self_view);
-                    } else {
-                        self.add_place_loan(base, is_mut, expr.span, out);
+                    } else if let Some(is_mut) = collection_return_loan(
+                        self.hir,
+                        self.expr_types,
+                        base,
+                        method,
+                        self.expr_types.get(&expr.id),
+                    ) {
+                        if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
+                            self.collect_expr_loans(base, out, include_self_view);
+                        } else {
+                            self.add_place_loan(base, is_mut, expr.span, out);
+                        }
                     }
                 }
             }
@@ -2345,12 +2492,10 @@ impl<'a> LoanAnalyzer<'a> {
     }
 
     fn record_stored_loans(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
-        let Some(place) =
-            storage_place_path(dest, self.expr_types, self.local_types, self.views)
-        else {
-            return;
-        };
-        self.record_stored_loans_place(place, value, span);
+        let places = storage_place_paths(dest, self.expr_types, self.local_types, self.views);
+        for place in places {
+            self.record_stored_loans_place(place, value, span);
+        }
     }
 
     fn record_stored_loans_place(&mut self, place: PlacePath, value: &HirExpr, span: Span) {
@@ -2430,39 +2575,41 @@ impl<'a> LoanAnalyzer<'a> {
         {
             return;
         }
-        let Some(place) =
-            storage_place_path(base, self.expr_types, self.local_types, self.views)
-        else {
-            return;
-        };
-        let root = place.root;
-        let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
-        if !type_stores_view_loans(self.hir, &root_ty) {
-            return;
+        let places = storage_place_paths(base, self.expr_types, self.local_types, self.views);
+        let mut previous = Vec::new();
+        for place in places {
+            let root = place.root;
+            let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
+            if !type_stores_view_loans(self.hir, &root_ty) {
+                continue;
+            }
+            let slots: Option<Vec<u32>> = self
+                .views
+                .get(&root)
+                .filter(|view| !view.fields.is_empty())
+                .map(|view| {
+                    view.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, field)| view_fields::overlaps(&field.path, &place.projs))
+                        .map(|(idx, _)| idx as u32 + 1)
+                        .collect()
+                });
+            let old = self.loans_by_local.get(&root).cloned().unwrap_or_default();
+            if old.is_empty() {
+                continue;
+            }
+            let entry = self.loans_by_local.get_mut(&root).expect("existing loans");
+            self.branches.changing(root, entry);
+            match &slots {
+                Some(slots) => entry.retain(|loan| !slots.contains(&loan.slot)),
+                None => entry.clear(),
+            }
+            previous.push((root, old));
         }
-        let slots: Option<Vec<u32>> = self
-            .views
-            .get(&root)
-            .filter(|view| !view.fields.is_empty())
-            .map(|view| {
-                view.fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, field)| view_fields::overlaps(&field.path, &place.projs))
-                    .map(|(idx, _)| idx as u32 + 1)
-                    .collect()
-            });
-        let old = self.loans_by_local.get(&root).cloned().unwrap_or_default();
-        if old.is_empty() {
-            return;
+        if !previous.is_empty() {
+            self.rewind.insert(expr_id, previous);
         }
-        let entry = self.loans_by_local.get_mut(&root).expect("existing loans");
-        self.branches.changing(root, entry);
-        match &slots {
-            Some(slots) => entry.retain(|loan| !slots.contains(&loan.slot)),
-            None => entry.clear(),
-        }
-        self.rewind.insert(expr_id, vec![(root, old)]);
     }
 
     fn apply_signature_storage(
