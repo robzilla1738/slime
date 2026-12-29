@@ -353,6 +353,14 @@ pub fn run_fixture_into(mut out: StreamSummary) -> u32 {
     }
 }
 
+/// Native CLI entry: runs the canonical Section 6 four-order fixture through the
+/// streaming summary and verifies the checked totals before exiting.
+pub fn main() {
+    let mut out = StreamSummary { records_total: 0u64, inserted: 0u64, unchanged: 0u64, rejected_negative: 0u64, review_conflicts: 0u64, policy_changes: 0u64, total_cents: 0i64, legacy_cents_delta: 0i64, last_cents_delta: 0i64, total_overflowed: 0u32, delta_overflowed: 0u32 }
+    assert run_fixture_into(mut out) == 1u32
+    assert out.total_cents == 500i64 && out.legacy_cents_delta == -25i64
+}
+
 /// Initializes an incremental UTF-8 stream validator.
 @no_alloc
 @export("slime_importer_utf8_init")

@@ -1456,8 +1456,7 @@ fn flush_http_out_slot(
     let total = out_bufs[slot].len()
     while out_offs[slot] < total {
         let off = out_offs[slot]
-        let slice = out_bufs[slot].as_slice()
-        match conns[ci].write(slice[off..total], 0u64) {
+        match conns[ci].write(out_bufs[slot].as_slice()[off..total], 0u64) {
             Ok(0usize) => { return true }
             Ok(n) => { out_offs[slot] = off + n }
             Err(e) => {

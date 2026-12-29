@@ -1,0 +1,13 @@
+struct R { name: String }
+pub fn main() {
+    let mut v: Vec<R> = Vec.new()
+    v.push(R { name: "alpha alpha alpha alpha alpha" })
+    let s = v[0].name.as_str()
+    println(s)
+    let mut w = v
+    w.clear()
+    let mut z: Vec<String> = Vec.new()
+    for i in 0..20 { z.push("omega omega omega omega {i}") }
+    println(w.len())
+    println(z.len())
+}

@@ -357,6 +357,14 @@ int slime_store_v1_barrier(
 );
 /* Test helper to exercise trap 12 (`GenerationExhausted`) on a handle slot. */
 int slime_store_v1_test_set_slot_gen(slime_store_handle_t handle, uint32_t next_gen);
+/* Deterministic result-row fault sweep controls. Zero disables a fault.
+ * Counters reset when arming a fault; reset_fault_counters disables all. */
+void slime_store_v1_test_reset_fault_counters(void);
+void slime_store_v1_test_fail_alloc_at(uint32_t call_index);
+void slime_store_v1_test_fail_sqlite_at(uint32_t call_index);
+void slime_store_v1_test_fail_next_handle_alloc(void);
+uint32_t slime_store_v1_test_alloc_count(void);
+uint32_t slime_store_v1_test_sqlite_count(void);
 #endif
 
 #ifdef __cplusplus
