@@ -222,10 +222,12 @@ extern int32_t run_cases(void);
 extern void failing_call(void);
 extern void missing_line(void);
 extern void split_codepoint(void);
+extern void missing_bytes(void);
 int main(int argc, char **argv) {
     if (argc > 1) {
         if (*argv[1] == 'i') missing_line();
         else if (*argv[1] == 'r') split_codepoint();
+        else if (*argv[1] == 'b') missing_bytes();
         else failing_call();
         return 98;
     }
@@ -245,6 +247,9 @@ fn matrix_native_instrumented() {
         r#"
 pub fn missing_line() {
     let copy = String.from("one").lines()[8usize].to_string()
+}
+pub fn missing_bytes() {
+    let n = String.from("a").bytes().slice(ByteSpan.new(0u32, 2u32)).len()
 }
 pub fn split_codepoint() {
     let copy = String.from("猫é").as_str()[2usize..5usize].to_string()
@@ -294,6 +299,7 @@ pub fn failing_call() {
         (vec!["trap"], 105),
         (vec!["index"], 103),
         (vec!["range"], 103),
+        (vec!["bytes"], 103),
         (vec![], 0),
     ] {
         let run = Command::new(dir.join("matrix"))
