@@ -128,6 +128,23 @@
   }
  },
  "active": {
+  "R04": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
+   "commit": "f67727909f6b3897d143e1dbbecb6f84627904b4",
+   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
+   "returned": "Independent 2a2c7880 disjoint first_mut and get_mut sibling collection edits incorrectly report E0404. Preserve projected fields in alias loans and reject overlapping twins.",
+   "since": "2026-12-29T12:03:13Z",
+   "submitted": "2026-12-29T12:13:42Z",
+   "until": "2026-12-30T00:21:53Z",
+   "writes": [
+    "crates/slime-lower/tests/r04_generated.rs",
+    "crates/slime-lower/tests/r04_sort_reborrows.rs",
+    "crates/slime-mir/src/move_states.rs",
+    "crates/slime-mir/src/ownership.rs",
+    "crates/slime-mir/tests/passes.rs"
+   ]
+  },
   "R06": {
    "agent": "cypress",
    "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
@@ -248,21 +265,6 @@
   }
  },
  "review": {
-  "R04": {
-   "agent": "cypress",
-   "branch": "v0.1.0/work/R04-repair-reborrows-and-overlapping-places",
-   "commit": "f67727909f6b3897d143e1dbbecb6f84627904b4",
-   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
-   "since": "2026-12-29T12:03:13Z",
-   "submitted": "2026-12-29T12:13:42Z",
-   "writes": [
-    "crates/slime-lower/tests/r04_generated.rs",
-    "crates/slime-lower/tests/r04_sort_reborrows.rs",
-    "crates/slime-mir/src/move_states.rs",
-    "crates/slime-mir/src/ownership.rs",
-    "crates/slime-mir/tests/passes.rs"
-   ]
-  },
   "R08": {
    "agent": "alder",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
