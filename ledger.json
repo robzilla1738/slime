@@ -194,7 +194,7 @@
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
    "since": "2026-12-29T11:54:44Z",
-   "until": "2026-12-29T23:57:53Z",
+   "until": "2026-12-30T00:12:17Z",
    "writes": [
     ".github/workflows/offline-kits.yml",
     "apps/life_of_jesus",
@@ -202,6 +202,7 @@
     "tools/dist/README.md",
     "tools/dist/build-compiler.sh",
     "tools/dist/check-examples.sh",
+    "tools/dist/check-kits.sh",
     "tools/dist/macos-kit.toml",
     "tools/dist/pack_archive.py",
     "tools/dist/package-kit.sh",
