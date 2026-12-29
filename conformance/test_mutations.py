@@ -82,7 +82,7 @@ def main() -> int:
         "conformance/cases/library/builtin__String.split.method.slime",
         lambda _s: (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if !true { assert s.split(",").len() == 3usize }\n'
             '}\n'
         ),
@@ -110,7 +110,7 @@ def main() -> int:
         "conformance/cases/library/builtin__String.split.method.slime",
         lambda _s: (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if s.len() > 0usize { assert s.split(",").len() == 3usize }\n'
             '}\n'
         ),
@@ -138,7 +138,7 @@ def main() -> int:
         "conformance/cases/library/builtin__String.split.method.slime",
         lambda _s: (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if 1i32 == 2i32 { assert s.split(",").len() == 3usize }\n'
             '}\n'
         ),
@@ -153,7 +153,7 @@ def main() -> int:
         "conformance/cases/library/builtin__String.split.method.slime",
         lambda _s: (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    return\n'
             '    assert s.split(",").len() == 3usize\n'
             '}\n'

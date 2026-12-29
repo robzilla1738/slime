@@ -78,7 +78,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if !true { assert s.split(",").len() == 3usize }\n'
             '}\n'
         )
@@ -89,7 +89,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if 1i32 == 2i32 { assert s.split(",").len() == 3usize }\n'
             '}\n'
         )
@@ -118,7 +118,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if s.len() > 0usize { assert s.split(",").len() == 3usize }\n'
             '}\n'
         )
@@ -129,7 +129,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    match s.len() > 0usize {\n'
             '        true => { assert s.split(",").len() == 3usize },\n'
             '        false => ()\n'
@@ -143,7 +143,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    if let Some(_x) = Some(1i32) { assert s.split(",").len() == 3usize }\n'
             '}\n'
         )
@@ -154,7 +154,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    match 1i32 {\n'
             '        1i32 => { assert s.split(",").len() == 3usize },\n'
             '        _ => ()\n'
@@ -168,7 +168,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'fn helper() -> bool {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    s.split(",").len() == 3usize\n'
             '}\n'
             'pub fn main() {\n'
@@ -182,7 +182,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'pub fn main() {\n'
-            '    let s = "a,b,c"\n'
+            '    let s = String.from("a,b,c")\n'
             '    return\n'
             '    assert s.split(",").len() == 3usize\n'
             '}\n'
@@ -193,7 +193,7 @@ class ConformanceGuards(unittest.TestCase):
     def test_helper_after_early_return_is_rejected(self):
         row = row_for("library.builtin.String.split.method")
         src = (
-            'fn helper() -> bool { "a,b,c".split(",").len() == 3usize }\n'
+            'fn helper() -> bool { String.from("a,b,c").split(",").len() == 3usize }\n'
             'pub fn main() {\n'
             '    return;\n'
             '    assert helper()\n'
@@ -206,7 +206,7 @@ class ConformanceGuards(unittest.TestCase):
         row = row_for("library.builtin.String.split.method")
         src = (
             'fn helper() -> usize {\n'
-            '    return "a,b,c".split(",").len()\n'
+            '    return String.from("a,b,c").split(",").len()\n'
             '}\n'
             'pub fn main() { assert helper() == 3usize }\n'
         )

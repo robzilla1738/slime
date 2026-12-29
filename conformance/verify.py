@@ -178,9 +178,12 @@ def _matching(text: str, start: int, open_ch: str, close_ch: str) -> int:
     return -1
 
 
-def function_bodies(clean: str) -> list[tuple[str, str]]:
-    """Return (name, body) for fn declarations in comment/string-free code."""
-    bodies: list[tuple[str, str]] = []
+Body = tuple[str, str, int]
+
+
+def function_bodies(clean: str) -> list[Body]:
+    """Return (name, body, character offset) for fn declarations in comment/string-free code."""
+    bodies: list[Body] = []
     for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*", clean):
         j = m.end()
         if j < len(clean) and clean[j] == "<":
@@ -218,13 +221,13 @@ def function_bodies(clean: str) -> list[tuple[str, str]]:
         end = _matching(clean, body_start, "{", "}")
         if end < 0:
             continue
-        bodies.append((m.group(1), clean[body_start + 1:end]))
+        bodies.append((m.group(1), clean[body_start + 1:end], body_start + 1))
     return bodies
 
 
-def reachable_bodies(bodies: list[tuple[str, str]]) -> str:
+def reachable_bodies(bodies: list[Body]) -> str:
     by_name: dict[str, list[str]] = {}
-    for name, body in bodies:
+    for name, body, _ in bodies:
         by_name.setdefault(name, []).append(body)
     if "main" not in by_name:
         return ""
@@ -652,15 +655,15 @@ def _contract_builtins() -> dict[str, dict]:
     return {library_key({"kind": "builtin", **b}): b for b in expanded_builtins(load_contract())}
 
 
-def reachable_pattern_matches(bodies: list[tuple[str, str]], pattern: re.Pattern):
-    """Return (body_text, match, gated) for reachable occurrences of pattern.
+def reachable_pattern_matches(bodies: list[Body], pattern: re.Pattern):
+    """Return the body, match, gate state and body offset of reachable calls.
 
     Calls made inside an if/while/for/match/else block propagate gated=True to
     callees, so moving the operation into a helper does not hide a gate.
     """
-    by_name: dict[str, list[str]] = {}
-    for name, body in bodies:
-        by_name.setdefault(name, []).append(body)
+    by_name: dict[str, list[tuple[str, int]]] = {}
+    for name, body, offset in bodies:
+        by_name.setdefault(name, []).append((body, offset))
     if "main" not in by_name:
         return []
     seen: set[tuple[str, bool]] = set()
@@ -672,7 +675,7 @@ def reachable_pattern_matches(bodies: list[tuple[str, str]], pattern: re.Pattern
         if (name, incoming_gated) in seen:
             continue
         seen.add((name, incoming_gated))
-        for body in by_name.get(name, []):
+        for body, offset in by_name.get(name, []):
             ranges = control_block_ranges(body)
             exit_at = first_top_level_exit(body)
 
@@ -680,7 +683,7 @@ def reachable_pattern_matches(bodies: list[tuple[str, str]], pattern: re.Pattern
                 return exit_at >= 0 and pos > exit_at
 
             for m in pattern.finditer(body):
-                out.append((body, m, incoming_gated or _is_gated(m.start(), ranges) or dead(m.start())))
+                out.append((body, m, incoming_gated or _is_gated(m.start(), ranges) or dead(m.start()), offset))
             for cm in call_re.finditer(body):
                 callee = cm.group(1)
                 if callee in by_name:
@@ -690,7 +693,46 @@ def reachable_pattern_matches(bodies: list[tuple[str, str]], pattern: re.Pattern
     return out
 
 
-def source_issues(row: dict, source: str) -> list[str]:
+ReceiverFacts = dict[int, tuple[str, str]]
+
+
+@lru_cache(maxsize=32)
+def checked_calls(sources: tuple[str, ...]) -> dict[str, ReceiverFacts]:
+    """Check a batch once. Rust records byte offsets, Python uses character offsets."""
+    if any("\0" in src for src in sources):
+        raise ValueError("NUL byte in conformance program")
+    result = subprocess.run(
+        ["cargo", "run", "--offline", "--quiet", "--locked", "-p", "slime-check",
+         "--example", "conformance_receivers"],
+        cwd=ROOT, check=True, input="\0".join(sources), text=True, stdout=subprocess.PIPE,
+    )
+    facts: dict[str, ReceiverFacts] = {src: {} for src in sources}
+    for line in result.stdout.splitlines():
+        index, offset, method, receiver = line.split("\t")
+        source = sources[int(index)]
+        position = len(source.encode()[:int(offset)].decode())
+        facts[source][position] = method, receiver
+    return facts
+
+
+def receiver_issues(source: str, matches, method: str, receiver: str,
+                    facts: ReceiverFacts | None, arity: int | None = None) -> list[str]:
+    """Require the same reachable, unconditional call to satisfy every obligation."""
+    if facts is None:
+        facts = checked_calls((source,))[source]
+    actual = set()
+    for body, match, gated, offset in matches:
+        if gated or (arity is not None and _argument_count(body, match.end() - 1) != arity):
+            continue
+        fact = facts.get(offset + match.start("method"))
+        if fact == (method, receiver):
+            return []
+        if fact:
+            actual.add(fact[1])
+    return [f"expected unconditional `{receiver}.{method}` call, checked receivers {sorted(actual)}"]
+
+
+def source_issues(row: dict, source: str, facts: ReceiverFacts | None = None) -> list[str]:
     """Static guards against stub cells, gated calls and shadowed names."""
     issues: list[str] = []
     clean = strip_comments_and_strings(source)
@@ -701,7 +743,7 @@ def source_issues(row: dict, source: str) -> list[str]:
         if constant_scalar(header) is not None:
             issues.append(f"constant match scrutinee `{header}` creates a dead match arm")
     bodies = function_bodies(clean)
-    main_bodies = [body for name, body in bodies if name == "main"]
+    main_bodies = [body for name, body, _ in bodies if name == "main"]
     if main_bodies and not re.search(r"[A-Za-z0-9_]", main_bodies[0]):
         issues.append("empty main entry does not execute any operation")
     if row.get("kind") != "library":
@@ -713,7 +755,7 @@ def source_issues(row: dict, source: str) -> list[str]:
     if not reachable.strip():
         issues.append("empty reachable code does not execute the operation")
         return issues
-    defined_names = {name for name, _ in bodies}
+    defined_names = {name for name, _, _ in bodies}
     key = row.get("contract_key", "")
     method, kind, _ = expected_operation(row)
     if method is None:
@@ -734,7 +776,7 @@ def source_issues(row: dict, source: str) -> list[str]:
         expected_arity = len(op.get("args") or [])
         pattern = re.compile(
             r"\.\s*(?:<[^>{}()]*>\s*\.\s*)?"
-            + re.escape(method)
+            + "(?P<method>" + re.escape(method) + ")"
             + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\("
         )
         matches = reachable_pattern_matches(bodies, pattern)
@@ -744,7 +786,7 @@ def source_issues(row: dict, source: str) -> list[str]:
             )
             return issues
         arities = []
-        for body, m, _gated in matches:
+        for body, m, _gated, _ in matches:
             arity = _argument_count(body, m.end() - 1)
             if arity >= 0:
                 arities.append(arity)
@@ -753,11 +795,17 @@ def source_issues(row: dict, source: str) -> list[str]:
                 f"contract operation `{method}` expects {expected_arity} argument(s), "
                 f"found call arities {sorted(set(arities))}"
             )
-        if not any(not gated for _body, _m, gated in matches):
+        if not any(not gated for _body, _m, gated, _ in matches):
             issues.append(
                 f"tested operation `{method}` is gated behind conditional control flow; "
                 "it must run unconditionally"
             )
+        if not issues:
+            receiver = op["signature"].split(".")[0].split("<")[0]
+            # The Desktop contract spells its DesktopWindow handle "Window".
+            if op["cap"] == "Desktop" and receiver == "Window":
+                receiver = "DesktopWindow"
+            issues.extend(receiver_issues(source, matches, method, receiver, facts, expected_arity))
         return issues
     # Expanded built-in operation.
     b = _contract_builtins().get(key)
@@ -770,13 +818,13 @@ def source_issues(row: dict, source: str) -> list[str]:
     elif kind == "free":
         pattern = re.compile(
             r"(?<![A-Za-z0-9_.])"
-            + re.escape(method)
+            + "(?P<method>" + re.escape(method) + ")"
             + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\("
         )
     else:
         pattern = re.compile(
             r"\.\s*(?:<[^>{}()]*>\s*\.\s*)?"
-            + re.escape(method)
+            + "(?P<method>" + re.escape(method) + ")"
             + r"\s*(?:\.\s*<[^>{}()]*>\s*)?\("
         )
     matches = reachable_pattern_matches(bodies, pattern)
@@ -786,12 +834,15 @@ def source_issues(row: dict, source: str) -> list[str]:
             + ("" if kind == "free" or method in ("None", "Some", "Ok", "Err") else " as a method call")
         )
         return issues
-    if not any(not gated for _body, _m, gated in matches):
+    if not any(not gated for _body, _m, gated, _ in matches):
         issues.append(
             f"tested operation `{method}` is gated behind conditional control flow; "
             "it must run unconditionally"
         )
+    if not issues and kind in ("method", "handle", "static", "cap"):
+        issues.extend(receiver_issues(source, matches, method, b["receiver"], facts))
     return issues
+
 
 def validate(check_docs: bool = True) -> list[str]:
     """Return validation errors (empty means valid)."""
@@ -803,6 +854,14 @@ def validate(check_docs: bool = True) -> list[str]:
     if tuple(table.get("backends", ())) != BACKENDS:
         errors.append(f"backends must be {list(BACKENDS)}")
     rows = table.get("rows", [])
+    programs = {
+        ROOT / cell["program"]
+        for row in rows if row.get("kind") == "library"
+        for cell in row.get("cells", {}).values()
+        if cell.get("program", "").startswith("conformance/cases/")
+    }
+    sources = {path: path.read_text() for path in sorted(programs) if path.is_file()}
+    facts = checked_calls(tuple(dict.fromkeys(sources.values())))
     ids: set[str] = set()
     covered: set[str] = set()
     for row in rows:
@@ -833,8 +892,9 @@ def validate(check_docs: bool = True) -> list[str]:
                 errors.append(f"{rid}.{backend}: missing program {program}")
             elif program not in checked_programs:
                 checked_programs.add(program)
-                src = (ROOT / program).read_text()
-                for issue in source_issues(row, src):
+                path = ROOT / program
+                src = sources[path] if path in sources else path.read_text()
+                for issue in source_issues(row, src, facts.get(src)):
                     errors.append(f"{rid} [{program}]: {issue}")
     missing_rules = sorted(set(rules) - covered)
     if missing_rules:

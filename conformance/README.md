@@ -90,8 +90,14 @@ Validation also applies static source guards to every cell program:
   method operations must be called with the method-call form, not a bare local
   function (`text_width` cannot substitute for the contract's `measure_text`).
 
-`conformance/test_verify.py` contains 16 passing/failing controls for these
-guards (`python3 conformance/test_verify.py`). `conformance/test_mutations.py`
+The checker resolves each receiver type at the exact source location of the
+reachable method call. The same unconditional call must match the receiver,
+method and operation arity. A string literal exercising `str.len` therefore
+cannot cover `String.len`, even if another branch calls `String.len`.
+The Desktop contract calls its `DesktopWindow` handle `Window`.
+
+`conformance/test_verify.py` and `conformance/test_review_receiver.py`
+exercise these guards. `conformance/test_mutations.py`
 mutates real cell programs (an `assert false` after a real FsMeta/Process.arg
 operation, dead branch, conditional gate, local shadow) and requires the
 verifier to reject each mutation:
@@ -101,7 +107,9 @@ python3 conformance/test_mutations.py --slime target/release/slime
 ```
 
 `--row PATTERN` and `--kind feature|library` narrow a run for development.
-`--validate-only` checks the table without running a compiler.
+`--validate-only` checks the table and typed receivers without running backends.
+It runs the `slime-check` example `conformance_receivers` through Cargo in
+locked, offline mode. Build the CLI first to populate the dependency cache.
 
 When an intentional change moves cells, record the new observed statuses, gaps
 and regenerated docs with:
