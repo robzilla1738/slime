@@ -20,9 +20,9 @@
 
 ## Example
 
-File `src/main.slime`:
+File `src/main.slime` (source text used by the stub; `text` fence because it is not a runnable program):
 
-```slime
+```text
 fn main() {
     let listed = make_list()
     drop(listed)
