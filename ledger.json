@@ -153,9 +153,10 @@
    "agent": "alder",
    "branch": "v0.1.0/work/R08-guarantee-native-progress-with-one-worke",
    "since": "2026-12-29T11:58:14Z",
-   "until": "2026-12-29T23:59:14Z",
+   "until": "2026-12-30T00:04:42Z",
    "writes": [
     ".github/workflows/r08-progress.yml",
+    "apps/order_service/slime_native/src/main.slime",
     "crates/slime-cli/src/cap_providers.rs",
     "crates/slime-cli/src/commands.rs",
     "crates/slime-cranelift/src/conc.rs",
