@@ -1,0 +1,231 @@
+# R04 · Repair reborrows and overlapping places — evidence
+
+## Revision, host and tools
+
+- Order: R04, builder `maple`
+- Base: `be386d0b9dade3ce6c16d885163c08ee14a66008` (`v0.1.0/integration`)
+- Work branch: `v0.1.0/work/R04-repair-reborrows-and-overlapping-places`
+- Proof-test commit first: `a2b1bcdb` (failing tests added before the fix)
+- Implementation commit: `428a4377d447f43e04b809ce0eab969504da3a8a`
+- Host: macOS 27.3 on arm64 (Apple silicon), isolated worktree target directory outside the repository
+- Toolchain: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo 1.99.1 (5f94df478 2026-08-27)`, Homebrew Clang/LLVM/LLD 23.1.8, Node v25.6.1, Python 3.14.6
+- `tools/check_env.sh --verify` passes (all required checks, native and wasm smoke checks)
+- Build/test environment: `CARGO_BUILD_JOBS=2`, `SLIME_ENFORCE_TIMING=0`, isolated target directory on the scratch volume. The repository was not modified outside this order's branch.
+
+## What changed and why
+
+### MIR loan origins (`crates/slime-mir/src/ownership.rs`)
+
+Generated MIR for `sort_by` makes two shared borrows of elements through the same
+mutable slice view, then passes both to the comparator. The old checker copied
+every inherited root loan with the ancestor's `mutable` flag, so two shared
+reborrows through one exclusive view both looked like mutable writers of the
+owner. `FlowState::inherit_loans` now follows inherited origins to the root and
+records the new borrow's own mutability on every inherited obligation. The
+same provenance is carried through `Borrow`, `BufferView`, `TableGetMut` and
+`ColumnsProject`; call-result loan masks now
+distinguish a shared returned view from an exclusive returned view instead of
+treating an exclusive argument loan as mutable access through a shared result.
+
+Existing guarantees remain: disjoint fields/paths still pass, two live
+independent mutable reborrows conflict, owner writes/moves while a derived view
+is live conflict, and every owner stays live until the derived view's last use.
+
+### Loop `break` loan origins (`crates/slime-check/src/views.rs`, `checker.rs`)
+
+`views::for_each_loop_break_value` walks a loop body for `break` values that
+exit that loop, stopping at nested loops and closures. View-origin collection,
+static-view detection, mutable return-slot checks, view-result collection, and
+NLL loan collection now carry loans through those break values exactly as a
+plain move does. `fn first(o: str) -> str { let r = loop { break o } r }` and
+generated valid variants are accepted; views derived from an owned local still
+fail with `E0409`, and an unknown/unlisted `from` source is still rejected.
+
+### Tests added
+
+- `crates/slime-mir/tests/passes.rs`
+  - `shared_reborrows_through_exclusive_reference_authorize_sibling_arguments`
+    (failing before the fix; passing after)
+  - `independent_mutable_reborrows_and_owner_writes_still_conflict` (negative control)
+  - `table_get_mut_inherits_root_origin_through_a_borrowed_reference`
+  - `shared_call_result_does_not_inherit_exclusive_access_from_its_argument`
+- `crates/slime-lower/tests/r04_sort_reborrows.rs`
+  - supplied `sort.slime` and `sort-team.slime` pass check, lower and MIR verify
+  - direct indexing (static and dynamic index), `get_mut`, `first_mut`, mutable
+    iteration, nested map `get_mut` (`sort.slime` shape), disjoint helper fields,
+    loop-break borrowed text, and stable sort results on VM, Cranelift JIT and
+    native LLVM `-O3`
+  - stable sort output compared with an independent Rust stable-sort reference
+  - negative overlapping mutation, overlapping mutable slices, growth under a
+    shared view, and owner move while a view is live remain rejected
+- `crates/slime-lower/tests/r04_generated.rs`
+  - 200 deterministic valid variants (100 loop-break loan variants, 100 sort
+    field/ownership variants across direct index, `get_mut`, `first_mut`,
+    mutable iteration and nested map `get_mut`) all accepted with verified MIR
+  - 80 generated unsafe twins (40 owned-local loop-break escapes, 40 owner
+    move/shared-view or overlapping-slice controls) all rejected for `E0409`
+    / `E0404`
+
+## Proof first
+
+Proof commit: `a2b1bcdb`.
+
+Before the implementation fixes:
+
+- `cargo test --locked -p slime-mir --test passes shared_reborrows_through_exclusive_reference_authorize_sibling_arguments`
+  failed with `E_ALIAS_CONFLICT`: `call arguments 0 and 1 violate Law of
+  Exclusivity (overlapping mutable access to owner)`.
+- `cargo test --locked -p slime-lower --test t06_repo_bench`
+  failed at `reorder_revisions_by_bytes` with `E_ALIAS_CONFLICT`: `call arguments
+  0 and 1 violate Law of Exclusivity (overlapping mutable access to this
+  temporary expression)`.
+- The supplied `sort.slime`, `sort-team.slime` and the repository benchmark all
+  failed MIR verification with `E_ALIAS_CONFLICT` before the fix.
+- `fn first(o: str) -> str { let r = loop { break o } r }` failed check with
+  `E0409`: `borrowed view derived from local r cannot escape first`.
+- The passing negative control `independent_mutable_reborrows_and_owner_writes_still_conflict`
+  and the negative controls in `overlapping_mutation_and_owner_move_remain_illegal`
+  passed before and after the change.
+
+## Verification after the fix (implementation commit `428a4377`)
+
+Commands use the repository-relative workspace and the environment above.
+Observed results on implementation commit `428a4377`:
+
+```sh
+cargo test --locked -p slime-mir
+# 15 lib unit + 18 passes.rs + 2 semantics_matrix: 35 passed, 0 failed
+
+cargo test --locked -p slime-check
+# 121 passed across the crate's unit and integration tests, 0 failed
+
+cargo test --locked -p slime-lower --test r04_sort_reborrows --test r04_generated
+# r04_generated: 2 passed (200 valid variants accepted, 80 unsafe twins rejected)
+# r04_sort_reborrows: 5 passed (supplied sorts, all access forms, stable reference,
+#   loop-break text, and negative controls on VM/JIT/native)
+
+cargo test --locked -p slime-lower --test t06_repo_bench -- --nocapture
+# 1 passed; T06_REPO_BENCH loc=493 repo_checksum=2512
+
+cargo test --locked -p slime-lower --test lists_maps_closures
+# 3 passed, 0 failed (unchanged baseline assertions)
+
+cargo test --locked -p slime-lower --test t06_collections_parity
+# 2 passed, 0 failed (includes Wasm execution)
+
+cargo test --locked -p slime-lower --test borrow_cleanup --test slice_views \
+  --test expressive_v04 --test scoped_collections --test collections \
+  --test columns --test exchange --test task_borrow_failure --test generic_slices \
+  --test t05_views_parity --test typed_resources --test aggregate_drop \
+  --test ranges --test control_patterns --test t07_zero_copy_parity
+# all targets passed, 0 failed (96 tests plus 1 ignored benchmark in columns)
+
+cargo test --locked -p slime-cli --test owner_moves --test ticket16_loop_any_list
+# owner_moves: 3 passed; ticket16_loop_any_list: 3 passed
+
+cargo test --locked -p slime-mir --test passes ownership_check_scales_near_linearly
+# repeated isolated runs passed after the fix (last 3 runs: 0.09-0.11 s each;
+# initial runs while other agents were compiling exceeded the 5x timing gate)
+
+cargo test --locked -p slime-lower --test ticket04_differential_fuzz
+# 20 passed, 0 failed
+
+cargo test --locked -p slime-lower --test e2e --test t10_dyn_closures_shared_parity
+# e2e: 17 passed; t10_dyn_closures_shared_parity: 3 passed
+```
+
+The pre-fix proof commit fails the new tests as recorded above; the negative
+controls pass in both states.
+
+Supplied fixture CLI checks (files copied to a temporary directory, checked
+without executing the invalid fixture):
+
+```sh
+slime check sort.slime       # exit 0, 0 errors
+slime check sort-team.slime  # exit 0, 0 errors
+slime check first.slime      # exit 0, 0 errors (loop-break borrowed text)
+slime check move.slime       # exit 1, E0404 at :6:17
+slime run sort-team.slime --backend vm|jit|native --no-record     # prints bo on all three
+slime run first.slime --backend vm|jit|native --no-record         # prints 8 on all three
+```
+
+### Engine coverage
+
+- VM, Cranelift JIT and native LLVM `-O3`: new sort/reborrow tests in
+  `r04_sort_reborrows.rs` compare exact results against Rust references.
+- Wasm: the shared MIR verifier/ownership pass is exercised before lowering, and
+  `t06_collections_parity` runs its sort/collection program on CRANELIFT, native
+  and freestanding Wasm; that suite passed unchanged.
+- GPU: R04 changes are CPU ownership/checker rules and do not alter GPU
+  lowering or shader generation; no GPU test is claimed by this order.
+
+## Costs
+
+- Production change is localized to MIR loan origin propagation and checker
+  loop-origin traversal (6 files, 657 insertions / 42 deletions including all
+  new tests).
+- `ownership_check_scales_near_linearly_4x_size_within_5x_time` remains within
+  the existing 5× bound when run without competing host load; the shared build
+  host caused an isolated timing failure when several agents were compiling
+  concurrently, and repeated isolated reruns passed.
+- No compiled artifact size or package measurement is claimed by R04; A16 and
+  final release-size checks remain with their owning orders/R19.
+
+## Scorecard rows applicable to this order
+
+- **A01 Correctness:** targeted R04, MIR, lower and CLI suites pass on the
+  implementation commit; no new diagnostics tests fail.
+- **A02 Ownership:** valid supplied sorts, direct indexing, `get_mut`,
+  `first_mut`, mutable iteration, nested map `get_mut`, disjoint fields and
+  loop-break borrowed text pass; overlapping mutation, owner moves and generated
+  unsafe twins remain rejected. `owner_moves.rs` (144 paired cases) and the
+  existing ownership corpus tests pass unchanged. The full 1,167-case Linux
+  corpus referenced by R03 is not present in this base and is an open
+  cross-order check.
+- **A04 Everyday use:** `ticket16_loop_any_list.rs`, `t06_repo_bench.rs`,
+  `lists_maps_closures.rs` and `t06_collections_parity.rs` pass unchanged;
+  stable sorted contents match an independent reference across VM/JIT/native
+  and Wasm through the existing parity suite.
+- **A17 Compiler feedback:** ownership fixture/scaling test remains within its
+  existing 5× scaling gate on an isolated run; no new compiler responder
+  budget is claimed here.
+
+Rows A05, A06, A08, A13 and A16 are not specific to this MIR/reborrow change;
+their measurements remain with their owning orders and R19.
+
+## What is still not true / open checks
+
+- The full R03 1,167-case unsafe corpus is not available on this base; only the
+  144 paired `owner_moves.rs` cases, the slime-check tests and 80 generated
+  unsafe twins were rerun here.
+- R03 is an active concurrent claim on `crates/slime-check/src/{checker,views}.rs`
+  in the shared ledger; this branch contains the loop-break fix in those files
+  and cannot renew its claim until R03 releases them. If R03 lands first, its
+  loop-origin changes may cover the same case; otherwise this change needs the
+  path claim released before `swarm.py submit` can accept the diff.
+- Full workspace `bash tools/ci.sh`, strict workspace clippy and Linux/Windows
+  qualification were not run in this order; strict clippy has pre-existing base
+  failures in `slime-syntax`, `slime-mir/src/move_states.rs`, and
+  `slime-lower` unrelated to this change. `cargo clippy --no-deps` for the
+  changed crates reported no new warnings from this change once pre-existing
+  base lints are allowed.
+- Linux x86-64 execution and external A17/A16 measurements remain open.
+
+## Reproduction
+
+From a clean checkout of the work branch with the pinned toolchain:
+
+```sh
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-mir
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-check
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-lower --test r04_sort_reborrows --test r04_generated
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-lower --test t06_repo_bench -- --nocapture
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-lower --test lists_maps_closures
+SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-cli --test owner_moves --test ticket16_loop_any_list
+```
+
+For the supplied fixtures, copy `docs/v0.1.0/evidence/0.0.10/sort.slime`,
+`sort-team.slime` and `move.slime` into a temporary directory and run
+`slime check` on each: `sort.slime` and `sort-team.slime` exit 0;
+`move.slime` exits 1 with `E0404` at `:6:17`. Running `sort-team.slime` on
+`--backend vm`, `jit` and `native --no-record` prints `bo` on each backend.
