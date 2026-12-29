@@ -137,9 +137,10 @@ bash tools/dist/check-examples.sh dist/slime-*.tar.gz
 bash tools/dist/check-examples.sh dist/toolchain/slime-*.tar.gz
 ```
 
-The Offline Linux kits workflow repeats the lockfile regressions three
-times and builds both archives in a Linux x86-64 container with networking
-disabled after Cargo fetches the locked dependencies.
+The Offline kits workflow runs `bash tools/dist/check-kits.sh` on macOS
+ARM64 and Linux x86-64. It repeats the lockfile regressions three times
+and builds both archives with Cargo offline. The Linux container also
+disables networking after Cargo fetches the locked dependencies.
 
 ## Release qualification
 

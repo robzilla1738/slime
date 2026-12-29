@@ -1,4 +1,4 @@
-name: Offline Linux kits
+name: Offline kits
 
 on:
   pull_request:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  kits:
+  linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -37,17 +37,33 @@ jobs:
           git rev-parse HEAD
           docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
             -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo -e HOME=/tmp \
-            slime-qualification bash -euo pipefail -c '
-              python3 -B tools/dist/test_stage_compiler.py
-              for run in 1 2 3; do
-                cargo test --offline --locked -p slime-cli --test reproducible_locks --test specializations
-              done
-              bash tools/dist/package-kit.sh | tee target/offline-kit.log
-              python3 -B bench/v06/w8/check-kit.py "$(tail -1 target/offline-kit.log)"
-              SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify-compute
-              for kit in dist/slime-*.tar.gz dist/toolchain/slime-*.tar.gz; do
-                (cd "$(dirname "$kit")" && sha256sum -c "$(basename "$kit").sha256")
-                (cd "$(dirname "$kit")/symbols" && sha256sum -c "$(basename "$kit").sha256")
-                bash tools/dist/check-examples.sh "$kit"
-              done
-            '
+            slime-qualification bash tools/dist/check-kits.sh
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare the same Apple silicon toolchain as release qualification
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew install llvm@23 lld openssl@3 pkgconf
+          printf '%s\n' "$(brew --prefix openssl@3)/bin" "$(brew --prefix llvm@23)/bin" "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path crates/slime-net/ffi/Cargo.toml
+      - name: Verify both extracted kits on the merged revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD
+          bash tools/dist/check-kits.sh
