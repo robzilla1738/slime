@@ -230,7 +230,7 @@
    "agent": "r19_prep",
    "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
    "since": "2026-12-29T17:34:24Z",
-   "until": "2026-12-30T17:51:10Z",
+   "until": "2026-12-30T18:09:10Z",
    "writes": [
     ".gitattributes",
     ".github/workflows/ci.yml",
@@ -239,6 +239,7 @@
     "crates/slime-cli/src/ffi_links.rs",
     "crates/slime-cli/src/native_reuse/units.rs",
     "crates/slime-cli/src/package.rs",
+    "crates/slime-cli/tests/cartridges_e2e.rs",
     "crates/slime-cli/tests/cli_e2e.rs",
     "crates/slime-cli/tests/ticket20_net_security.rs",
     "crates/slime-cli/tests/ticket23_c_interop.rs",
