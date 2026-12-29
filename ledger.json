@@ -43,12 +43,6 @@
    "since": "2026-12-29T05:46:30Z",
    "until": "2026-12-29T17:46:30Z"
   },
-  "E02": {
-   "agent": "basil",
-   "branch": "v0.1.0/work/E02-can-multicore-runs-replay-from-lock-orde",
-   "since": "2026-12-29T05:22:09Z",
-   "until": "2026-12-29T17:22:09Z"
-  },
   "E04": {
    "agent": "thistle",
    "branch": "v0.1.0/work/E04-can-every-edit-be-answered-in-ten-millis",
@@ -286,6 +280,14 @@
   }
  },
  "review": {
+  "E02": {
+   "agent": "basil",
+   "branch": "v0.1.0/work/E02-can-multicore-runs-replay-from-lock-orde",
+   "commit": "bf4bd683e2bb64a51a8ec7e33ece03cbf744ec49",
+   "evidence": "docs/v0.1.0/evidence/orders/E02/README.md",
+   "since": "2026-12-29T05:22:09Z",
+   "submitted": "2026-12-29T06:08:51Z"
+  },
   "E03": {
    "agent": "umber",
    "branch": "v0.1.0/work/E03-can-recording-cost-under-two-percent",
