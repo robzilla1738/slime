@@ -6,6 +6,7 @@
 - **Work branch:** `v0.1.0/work/F01-write-the-dispatch-live-oracle-first`
 - **Implementation commit:** `f9aa46ff6911f55900fedc3386bb8d4d40ea4988`
 - **Proof-first commit (failing tests only):** `af07ac21`
+- **Review round 2 repair commits:** failing strict-type tests `c3c67bc1`; strict validation fix `046318fe99a0ec3bb729a6c60e6d6ff927fb0d3e`
 - **Evidence commit:** the commit containing this file (`swarm.py submit --commit HEAD`)
 
 ## What changed
@@ -52,9 +53,9 @@ file was changed.
 - Host: macOS 27.3 (Darwin 27.3.0 arm64), Apple silicon (`arm64`)
 - Python: 3.14.6
 - Rust: 1.99.1 (`rustc 1.99.1 (58cf8f9c3 2026-10-13)`), Node: v25.6.1
-- Build/test environment: `. /Users/robert/Code/slime/.swarm/env-ssd.sh`
-  (LLVM 23 on PATH, `CARGO_BUILD_JOBS=2`, `SLIME_ENFORCE_TIMING=0`,
-  `CARGO_TARGET_DIR=/Volumes/1TB/slime-swarm/targets/vale`)
+- Build/test environment: the repository swarm environment script selecting
+  the shared scratch build volume (`LLVM 23` first on `PATH`,
+  `CARGO_BUILD_JOBS=2`, `SLIME_ENFORCE_TIMING=0`).
 - No Rust build was needed for the new Python-only oracle/contract checks.
 
 ## Before: failing proof-first control
@@ -78,11 +79,14 @@ Command:
 python3 -B bench/v008/oracle/test_live_oracle.py -v
 ```
 
-Observed on `f9aa46ff` (implementation commit): exit 0, `Ran 18 tests`, `OK`
-(about 19 s elapsed, peak RSS ~32.9 MB). Log SHA-256 (temporary log, not in
-Git): `9e3a2666277c67d3b4144b682d22804ccb51544913be5fcd7fc9dbcd4ea1ba4e`.
+Observed on the round-2 repair tree (`c3c67bc1` tests + `046318fe` fix):
+exit 0, `Ran 21 tests`, `OK` (about 17 s elapsed, peak RSS ~33.8 MB). Log
+SHA-256 (temporary log, not in Git):
+`c974eaa4d9a976614ada94e222b959e74e39d9b41e44ccc31e182214413c9b5e`.
+The original round-1 run at `f9aa46ff` was exit 0 with 18 tests (log SHA-256
+`9e3a2666277c67d3b4144b682d22804ccb51544913be5fcd7fc9dbcd4ea1ba4e`).
 
-All 18 tests pass, including:
+All 21 tests pass, including:
 
 - `ContractTests`: contract constants match the oracle channels and examples
   follow contract formats.
@@ -104,6 +108,38 @@ All 18 tests pass, including:
   oracle/checker result verifies; AST inspection proves the oracle and receipt
   modules import only standard-library modules plus each other, and production
   files do not reference oracle/holdout files.
+- `StrictCanonicalTypeTests` (added in round 2): noncanonical floats/booleans
+  and malformed embedded fields are rejected in `check_selection` query/header/
+  result rows and `check_frame` query/selected_ids/frame fields/raster
+  (including explicit `raster: null`), and all format validators reject
+  non-integer numbers consistently.
+
+### Review round 2 repair (strict canonical field types)
+
+Reviewer `ivory` returned F01 because `check_selection` and `check_frame` used
+Python equality (`1.0 == 1`, `True == 1`) for embedded `query` and
+`selected_ids`. Proof-first failing tests were committed at `c3c67bc1`:
+
+```sh
+python3 -B bench/v008/oracle/test_live_oracle.py StrictCanonicalTypeTests -v
+```
+
+Before the fix (`c3c67bc1`): exit 1, `Ran 3 tests`, `FAILED (failures=15)`
+(floats/booleans in embedded query/selected_ids and explicit `raster: null`
+were accepted). Log SHA-256 (temporary): `ee86e53f870f4f611644e0fae51f935f324318f33f078992af7ec5a99983e061`.
+After `046318fe`: exit 0, `Ran 3 tests`, `OK` (log SHA-256 temporary:
+`9e65e238e777a5bfdb1b4bb0dcd9ee925a26fcceb3e3c4c8b5bcdadbfed4ba9e`).
+The reviewer's exact reproduction now prints `selection rejected: MALFORMED_RESULT`
+and `frame rejected: LOGICAL_FRAME_MISMATCH` instead of accepting both.
+
+The fix validates strict `type(value) is int` ranges before equality everywhere:
+strict query normalization in `check_selection` header, u64 generation/tick_seq
+range checks, result distance bound `0..2147352578` and u32 ID bounds; strict
+frame query, frame numeric/hex fields, `selected_ids` list length `0..8` with
+strict u32 elements, explicit null/non-object raster rejection, raster mode/
+profile string type guards; non-string object keys rejected in format helpers;
+trace value comparison keeps exact-type checks. No valid behavior or limit was
+weakened.
 
 ### Proof mutant matrix
 
@@ -134,7 +170,7 @@ lowered or removed.
 
 | Row | Applicability in F01 | Result / open part |
 | --- | --- | --- |
-| A01 Correctness | Applicable: independent oracle/checker correctness, malformed/failure behavior, no unresolved defects in this scope | 18/18 checks pass; no wrong result/trap in oracle scope; full compiler/runtime row remains with later orders |
+| A01 Correctness | Applicable: independent oracle/checker correctness, malformed/failure behavior, no unresolved defects in this scope | 21/21 checks pass; strict canonical field types enforced in round 2; no wrong result/trap in oracle scope; full compiler/runtime row remains with later orders |
 | A12 Dispatch Live | Applicable contract slice: exact top eight, tie/eligibility, durable ledger at every checkpoint, canonical frame format | Contract, exhaustive small-case validation and wrong-intermediate detection verified; 1,048,579 moving frames, p99 ≤16.67 ms, ≤64 B readback and physical GPU measurements remain for F02–F04/hardware |
 | A21 Portability and adoption | Applicable: portable Python reference with no production imports; formats shared across planned hosts | Local macOS arm64 Python 3.14 verified; other host installs/consumers remain later |
 | A24 Application breadth | Applicable: independent reference implementation separated from production package/server | Independent oracle + checker + fixtures exist; full second implementation/docs remain F02–F04 |
@@ -143,11 +179,11 @@ lowered or removed.
 ## Cost
 
 - New implementation/data footprint: `apps/dispatch/live` ~32 KiB,
-  `bench/v008/oracle/live_oracle.py` ~24 KiB, `live_receipt.py` ~16 KiB,
-  `test_live_oracle.py` ~40 KiB, holdouts ~64 KiB, public seeds ~4 KiB,
+  `bench/v008/oracle/live_oracle.py` ~22 KiB, `live_receipt.py` ~14 KiB,
+  `test_live_oracle.py` ~48 KiB, holdouts ~64 KiB, public seeds ~4 KiB,
   freeze script ~16 KiB (du on macOS).
-- Verification cost: ~19 s wall, ~3.5 s user CPU, peak RSS ~32.9 MB for the
-  18-test suite including recomputing the 1,048,579-point seed digest; no Rust
+- Verification cost: ~17 s wall, ~4.0 s user CPU, peak RSS ~33.8 MB for the
+  21-test suite including recomputing the 1,048,579-point seed digest; no Rust
   or network access used.
 
 ## What is still not true / open
