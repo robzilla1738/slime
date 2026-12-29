@@ -3,6 +3,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -17,12 +18,15 @@ SCALE = "ownership_check_scales_near_linearly_4x_size_within_5x_time"
 def trial(repo: Path) -> dict:
     scaling = subprocess.run(
         ["cargo", "test", "--offline", "--release", "--locked", "-p", "slime-mir",
-         "--test", "passes", SCALE, "--", "--exact", "--test-threads=1"],
+         "--test", "passes", SCALE, "--", "--exact", "--nocapture", "--test-threads=1"],
         cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     print(scaling.stdout, flush=True)
     if "running 1 test" not in scaling.stdout:
         raise RuntimeError("scaling check did not run")
+    timing = re.search(r"ownership scaling small_ns=(\d+) large_ns=(\d+) ratio=([\d.]+)", scaling.stdout)
+    if repo == ROOT and not timing:
+        raise RuntimeError("candidate did not report the measured scaling ratio")
     cli = repo / "target/release/slime"
     previous = Path.cwd()
     os.chdir(repo)
@@ -30,6 +34,10 @@ def trial(repo: Path) -> dict:
         result = guard.collect_metrics(cli, repo)
     finally:
         os.chdir(previous)
+    if timing:
+        result["small_ns"] = int(timing[1])
+        result["large_ns"] = int(timing[2])
+        result["ratio"] = float(timing[3])
     result["scaling_ok"] = scaling.returncode == 0
     return result
 
@@ -46,6 +54,9 @@ def main() -> None:
     failures = []
     for label, samples in rows.items():
         print(label, "scale passes", sum(row["scaling_ok"] for row in samples))
+        ratios = [row["ratio"] for row in samples if "ratio" in row]
+        if ratios:
+            print(label, "ratio", min(ratios), statistics.median(ratios), max(ratios))
         for name in guard.TARGETS:
             for key in guard.METRICS:
                 values = [row["targets"][name][key] for row in samples]
