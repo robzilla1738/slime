@@ -69,7 +69,10 @@ impl Window {
             span,
             ..
         } = self;
-        let len = (inclusive || is_utf8).then(|| slice_len(bc, &place, span));
+        // A byte span can outlive a temporary string just like a str.
+        // Byte spans need range checks but allow arbitrary byte boundaries.
+        let check_range = is_utf8 || bc.func.narrow_views.get(&destination.local) == Some(&8);
+        let len = (inclusive || check_range).then(|| slice_len(bc, &place, span));
         let mut end = end.unwrap_or_else(|| len.clone().unwrap_or_else(|| slice_len(bc, &place, span)));
         if inclusive {
             let len = len.as_ref().expect("len computed for inclusive");
@@ -93,8 +96,8 @@ impl Window {
                 span,
             );
         }
-        if is_utf8 {
-            let len = len.expect("len computed for utf8");
+        if check_range {
+            let len = len.clone().expect("length available for range check");
             let ordered = bc.value(
                 Type::Bool,
                 Rvalue::BinaryOp {
@@ -115,6 +118,9 @@ impl Window {
                 span,
             );
             require_bounds(bc, bounded, span);
+        }
+        if is_utf8 {
+            let len = len.expect("length available for UTF-8 check");
             for bound in [&start, &end] {
                 let at_end = bc.value(
                     Type::Bool,
