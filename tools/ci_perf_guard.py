@@ -16,7 +16,9 @@ Fails with exit 1 if any tracked metric grows by more than `--max-growth-pct`
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -151,21 +153,46 @@ def collect_metrics(slime: Path, repo_root: Path) -> dict:
         }
 
 
+METRICS = ("check_ms", "release_build_ms", "cache_bytes", "binary_bytes")
+TARGETS = ("hello", "dispatch", "shop", "order_service")
+
+
+def invalid_metrics(report: dict, side: str) -> list[str]:
+    errors = []
+
+    def validate(label: str, value: object) -> None:
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            errors.append(f"{side} {label}: missing or invalid metric")
+        elif label.endswith("_bytes") and type(value) is not int:
+            errors.append(f"{side} {label}: expected whole bytes")
+        elif value == 0 and not label.endswith(".cache_bytes"):
+            errors.append(f"{side} {label}: empty measurement")
+
+    validate("compiler_bytes", report.get("compiler_bytes"))
+    for name in TARGETS:
+        target = report.get("targets", {}).get(name, {})
+        for key in METRICS:
+            validate(f"{name}.{key}", target.get(key))
+    return errors
+
+
 def compare_against_baseline(
     current: dict,
     baseline: dict,
     max_growth_pct: float,
     min_timing_delta_ms: float,
 ) -> list[str]:
-    regressions = []
-    limit = 1.0 + max_growth_pct / 100.0
+    regressions = invalid_metrics(current, 'current') + invalid_metrics(baseline, 'baseline')
+    if regressions:
+        return regressions
+    limit = 1 + Decimal(str(max_growth_pct)) / 100
 
     def check_metric(label: str, cur: float, base: float, is_timing: bool) -> None:
         if base <= 0:
             if cur > 0 and not is_timing:
                 regressions.append(f"{label}: {base} -> {cur} (grew from zero)")
             return
-        if cur > base * limit:
+        if Decimal(str(cur)) > Decimal(str(base)) * limit:
             if is_timing and (cur - base) < min_timing_delta_ms:
                 return
             pct = ((cur - base) / base) * 100.0
@@ -177,7 +204,7 @@ def compare_against_baseline(
         if cur_metrics is None:
             regressions.append(f"{name}: missing from current run")
             continue
-        for key in ("check_ms", "release_build_ms", "cache_bytes", "binary_bytes"):
+        for key in METRICS:
             if key in base_metrics and key in cur_metrics:
                 check_metric(
                     f"{name}.{key}",
@@ -208,7 +235,18 @@ def main() -> int:
     if not slime.is_file():
         raise SystemExit(f"slime binary not found: {slime}")
 
+    if not args.baseline and (os.environ.get("CI") or not args.out):
+        parser.error("a baseline is required except for local measurement with --out")
+    baseline = None
+    if args.baseline:
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        errors = invalid_metrics(baseline, "baseline")
+        if errors:
+            parser.error("\n".join(errors))
     current = collect_metrics(slime, repo_root)
+    errors = invalid_metrics(current, "current")
+    if errors:
+        parser.error("\n".join(errors))
     rendered = json.dumps(current, indent=2, sort_keys=True) + "\n"
     if args.out:
         out_path = Path(args.out)
@@ -223,8 +261,7 @@ def main() -> int:
             failures.append(
                 f"hello.binary_bytes: {hello_bytes} > strict cap {args.max_hello_bytes}"
             )
-    if args.baseline:
-        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    if baseline is not None:
         failures.extend(
             compare_against_baseline(
                 current, baseline, args.max_growth_pct, args.min_timing_delta_ms
