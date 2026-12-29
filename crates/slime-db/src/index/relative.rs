@@ -229,7 +229,10 @@ impl Navigation {
         self.declarations.push(Declaration {
             id,
             base: span.start,
-            width: span.len(),
+            width: span
+                .end
+                .checked_sub(span.start)
+                .expect("ordered declaration range"),
             file: span.file,
             locals,
             rows: Arc::new(rows),
