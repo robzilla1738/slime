@@ -58,6 +58,7 @@ for example in examples/*.slime examples/*/slime.toml; do
   esac
   "$slime" build "$project" --offline --release "${target[@]}" --out "build/${project##*/}"
 done
+python3 -B "$repo/tools/dist/test_replay_peers.py" "$slime"
 bash "$repo/tools/dist/verify-dispatch.sh" "$slime"
 bash "$repo/tools/dist/check-upgrade.sh"
 bash "$repo/tools/dist/check-second-project.sh"

@@ -1740,6 +1740,7 @@ fn read_sqlite_snapshot(db_path: &Path) -> Result<MemDb, String> {
 
 mod cancellation;
 mod order;
+mod peers;
 mod heap;
 mod response;
 mod sites;
@@ -1748,7 +1749,7 @@ mod startup;
 
 fn send_http_request(
     interrupt: Option<&mut std::process::Child>,
-    port: u16,
+    endpoint: &peers::Loopback,
     ready: Option<std::net::TcpStream>,
     method: &str,
     path: &str,
@@ -1756,10 +1757,10 @@ fn send_http_request(
     body: &str,
 ) -> Result<(i64, String), String> {
     use std::io::{Read as _, Write as _};
-    let addr = format!("127.0.0.1:{port}");
+    let addr = endpoint.addr;
     let mut stream = match ready {
         Some(stream) => stream,
-        None => std::net::TcpStream::connect(&addr)
+        None => endpoint.connect(std::time::Duration::from_secs(5))
             .map_err(|e| format!("failed to connect to isolated candidate on {addr}: {e}"))?,
     };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -1788,11 +1789,11 @@ fn pick_free_port() -> Result<u16, String> {
         .map_err(|e| format!("failed to read local_addr: {e}"))
 }
 
-fn wait_port_ready(port: u16, child: &mut std::process::Child) -> Result<std::net::TcpStream, String> {
+fn wait_port_ready(endpoint: &peers::Loopback, child: &mut std::process::Child) -> Result<std::net::TcpStream, String> {
     use std::time::{Duration, Instant};
     let started = Instant::now();
     let deadline = started + Duration::from_secs(5);
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = endpoint.addr;
     let mut attempts = 0;
     let mut last = None;
     while Instant::now() < deadline {
@@ -1802,7 +1803,7 @@ fn wait_port_ready(port: u16, child: &mut std::process::Child) -> Result<std::ne
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { break; }
         attempts += 1;
-        match std::net::TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(50))) {
+        match endpoint.connect(remaining.min(Duration::from_millis(50))) {
             Ok(stream) => return Ok(stream),
             Err(err) => last = Some(err.kind()),
         }
@@ -2410,9 +2411,7 @@ fn prove_native_http_sql(
         cmd.env("PATH", path_env);
     }
     let lifecycle_path = work_dir.join("candidate.slimerun");
-    if needs_recording {
-        cmd.env("SLIME_RECORD_OUT", &lifecycle_path);
-    }
+    let endpoint = peers::Loopback::new(port, &mut cmd, needs_recording.then_some(&lifecycle_path))?;
     cmd.env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db_path)
         .current_dir(&cwd_dir)
@@ -2447,7 +2446,7 @@ fn prove_native_http_sql(
     };
     // Closing an empty readiness connection can cause a server to record a
     // spurious HTTP error. Send the first real request over this connection.
-    let mut ready = match wait_port_ready(port, &mut child.0) {
+    let mut ready = match wait_port_ready(&endpoint, &mut child.0) {
         Ok(stream) => Some(stream),
         Err(e) => {
             #[cfg(unix)]
@@ -2472,7 +2471,7 @@ fn prove_native_http_sql(
 
     for ((rid, method, path, body), check) in reqs.iter().zip(&plan) {
         let interrupt = (contract.half_close.as_ref() == Some(rid)).then_some(&mut child.0);
-        let (status, resp_body) = match send_http_request(interrupt, port, ready.take(), method, path, rid, body) {
+        let (status, resp_body) = match send_http_request(interrupt, &endpoint, ready.take(), method, path, rid, body) {
             Ok(x) => x,
             Err(e) => {
                 interruption = Some((rid.as_str(), "candidate_http_error", e));
@@ -2552,7 +2551,7 @@ fn prove_native_http_sql(
     }
 
     let rejected_probe_status = if let Some(p) = contract.validation_probe.as_ref().filter(|_| interruption.is_none()) {
-        match send_http_request(None, port, None, &p.method, &p.path, "probe_invalid", &p.body) {
+        match send_http_request(None, &endpoint, None, &p.method, &p.path, "probe_invalid", &p.body) {
             Ok((st, _)) => (!(400..500).contains(&st) || p.status.is_some_and(|want| want != st)).then_some(st),
             Err(e) => {
                 interruption = Some(("probe_invalid", "validation_probe_unavailable", e));
