@@ -1,6 +1,49 @@
 # R04 · Repair reborrows and overlapping places — evidence
 
-## Revision, host and tools
+## Resumed against the accepted R03 changes
+
+Cypress merged integration `93de8585` into the preserved R04 branch at
+`79bf8cd5`. The checker and view files now match integration byte for
+byte. R03 supplies the loop origins. The remaining production diff covers
+MIR ownership and move state. The former claim conflict is resolved.
+
+On macOS 27.3.1 arm64, Rust 1.100.1, Clang and LLD 23.1.8, Node 24.24.0,
+strict MIR Clippy flagged the boxed path map, an explicit lifetime and
+an indexed block loop. The regression at `e23feb3e` proved that moving
+an unrelated local duplicated the partial paths of a retained loan.
+`37cf402e1862a902a9500d2afd01d7fb66c72e8e` shares the sparse map across
+successors until mutation, retaining a single pointer in each word.
+The regression also verifies the original paths survive restoration in
+the successor. No diagnostic or lint suppression was added.
+
+I ran the following commands before and after the move-state change.
+
+```sh
+export CARGO_BUILD_JOBS=2 SLIME_ENFORCE_TIMING=0
+cargo clippy --locked --no-deps -p slime-mir --all-targets -- -D warnings
+cargo test --locked -p slime-mir -p slime-check --no-fail-fast
+cargo test --locked -p slime-lower --test r04_generated --test r04_sort_reborrows --test t06_repo_bench --test lists_maps_closures --no-fail-fast
+cargo test --locked -p slime-cli --test owner_moves --test ticket16_loop_any_list --test borrowed_storage --no-fail-fast
+```
+
+Strict MIR Clippy passed after the change. Before, 175 checker and MIR
+tests passed. After, 176 passed. All 11 lower and nine CLI tests passed
+on both builds. No tests were ignored in these runs. The suites include
+R03's borrowed storage, adversarial cases and 1,400 generated programs,
+R04's 200 valid variants and 80 invalid twins, both supplied sorts and the
+unchanged repository and collections tests. R02 still tracks the unavailable
+original historical inputs separately. The resumed host was shared, so
+these results make no timing qualification claim.
+
+Final test log SHA-256 hashes in command order after Clippy follow.
+
+```text
+d38ec43694990b2d526cc29f028fca0f37b46eb9b6cb83431d535d867ae54a85  check-after.log
+5279a84b46b3b5a809887c2e31291712e5bd4552f47a8f0b33d84a3738b20d65  lower-after.log
+aa86911726d393e30654256a3429890f8dd147517d38104a9f32a54f67ed310b  cli-after.log
+```
+
+## Original revision, host and tools
 
 - Order: R04, builder `maple`
 - Base: `be386d0b9dade3ce6c16d885163c08ee14a66008` (`v0.1.0/integration`)
@@ -199,22 +242,13 @@ and `first` prints `8` on VM, JIT and native).
 Rows A05, A06, A08, A13 and A16 are not specific to this MIR/reborrow change;
 their measurements remain with their owning orders and R19.
 
-## What is still not true / open checks
+## Limits at the original submission
 
 - The full R03 1,167-case unsafe corpus is not available on this base; only the
   144 paired `owner_moves.rs` cases, the slime-check tests and 80 generated
   unsafe twins were rerun here.
-- **Submission blocker (current):** R03 is an active concurrent claim on
-  `crates/slime-check/src/{checker,views}.rs` in the shared ledger. This branch
-  implements the loop-break fix in those files, but `swarm.py renew R04 --writes ...`
-  was refused with `overlap at R04: R03 holds crates/slime-check/src/checker.rs`,
-  and `swarm.py submit` was refused with `R04 doesn't hold
-  crates/slime-check/src/checker.rs, crates/slime-check/src/views.rs`. R03 is
-  currently in an active returned-review cycle and still owns those paths. A
-  temporary local merge of R03 commit `1e2b37d3` with this branch (taking R03's
-  checker/views files) passed `r04_generated` (200 valid + 80 unsafe) and
-  `r04_sort_reborrows` (5 tests), so the work is ready to submit as soon as
-  those paths are released or R03 is merged into the base.
+- R03 still held the checker and view files when the first submission
+  stopped. The resumed run above supersedes that conflict.
 - Full workspace `bash tools/ci.sh`, strict workspace clippy and Linux/Windows
   qualification were not run in this order; strict clippy has pre-existing base
   failures in `slime-syntax`, `slime-mir/src/move_states.rs`, and
