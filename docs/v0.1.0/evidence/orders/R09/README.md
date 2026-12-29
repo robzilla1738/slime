@@ -1,4 +1,48 @@
-# R09 — Admit the next JIT child immediately (blocked before full submission)
+# R09 · Live child admission and running permits
+
+Cypress resumed Cedar's branch. The earlier report below describes the initial JIT work. The native, syntax and lowering work listed there has since been implemented.
+
+## Scheduler and lifetime checks
+
+* In 5d1e1b24 the two limits became distinct throughout the compiler and runtimes. A parked child keeps its live slot and yields its running permit. The VM makes rolling choices among admitted children. The sequential Wasm path runs at most one child. Both support nonparking tasks. Neither executes parked channel programs, which retain the backend restriction E0426.
+* A generated six-child graph, four slots and mask 33504102220, exposed a false deadlock in the first JIT sweep. Commit db5ee9aa takes a coherent view of parked shards and rechecks the admission generation. A previous join's report also cannot leak into a later failure (c3b13c2f).
+* At b6b6e1d2 the VM cancellation control freed three of five allocations and the successful JIT control freed two of five. Commit 39b34ebd gives a pending capture its own discard path if execution never starts. The VM and JIT now balance captures on success and on failure. The VM schedule test sees 123, 132, 213 and 231, including both choices with the third child ahead of a live sibling.
+* The independent handshake and nested cancellation controls exposed a child waiting on admission inside an already cancelled parent. Commit 3b95b02b propagates cancellation through nested admission and joins. It preserves the underlying child trap separately from limit validation. Elmwood ran 71 probes at that revision on one and four workers, including the handshake, timer wakeups and nested waits. Result digest was 97d77c3d5499f6af0da957470b54ec91afec7f0ad2c3063cc6c3640e5fc09b6a.
+* At 68cd2feb the checker still accepted a negative second bound after a valid first one. The regression checks both orders, zero, negative and boolean arguments and the offending name. The four-engine test in c5268c09 also exercises mixed widths.
+
+## Graph proof at c5268c09
+
+For one to six tasks and each live width from one to six, graphs.py partitions directed dependency matrices by successive ready sets. It counts choices per row, explicitly including separate runs with and without self-loops. Once a row is ready, completing it only helps other tasks. The count of possible still-blocked rows excludes all subsets of the completed columns. Every round's completed set contains the previous set, so only the latest blocking constraint is needed. Rows never admitted have no constraints. The sum is checked against the full matrix count in each partition. At six slots there are 3,781,503 successful six-node graphs among 68,719,476,736 including self-loops. A separate reverse-order, one-at-a-time oracle checks each representative.
+
+Each parking engine ran 30,729 distinct representative cases after deduplication. This is exhaustive counting with execution by equivalence class. It does not execute every adjacency matrix or every interleaving. JIT used four workers and native rotates one, two and four. A completing graph must return all task bits. A deadlock must report a task and a receive wait. The native watchdog is eight seconds per invocation and the JIT sweep has a 900-second external watchdog. Both sweeps passed. The shared Mac had other builds active so elapsed time is not a speed qualification.
+
+Reproduce from the repository root with macOS arm64, Rust 1.100.1, LLVM and LLD 23.1.8, Python 3.15.3 and Node 24.24.0.
+
+```sh
+mkdir -p target/r09
+proof=docs/v0.1.0/evidence/orders/R09
+python3 -B "$proof/graphs.py" target/r09/graphs
+cargo build --locked -p slime-cli -p slime-lower --bins --examples
+SLIME_TASK_WORKERS=4 python3 -B "$proof/run.py" target/r09/graphs jit target/debug/examples/r09_graphs
+python3 -B "$proof/run.py" target/r09/graphs native target/debug/slime
+bash "$proof/runtime.sh"
+```
+
+The eight existing C suites and the live/running control with address and undefined-behavior sanitizers passed. The 100,000-task lifetime control with limit 64 reported 256 bytes after join in both worker configurations.
+
+| Local log | SHA-256 |
+| --- | --- |
+| Partition counts | 488cefb7f6a2f5909f0ac6f83e0c231488bdfc30d0596577b06833bc15524cb4 |
+| JIT execution | 0b21d0e69239742d71cc5e3a0fb30eac123ab72e1884a744f1c18b5af56db54a |
+| Native execution | 22b17373439b485641a9b2b862f265f8ce53ee2cccf1b556f9c9e4784a845a32 |
+| Runtime suites | f03a1c7017dd6eff98e3cdc35967c268f445cb213c2dc5a5be8ee2edd748d6f0 |
+| Invalid second limit accepted | c85a4b17eadc951e3138b7a1d094512fe1b2484704874b389bb1d0a61e7728a1 |
+| Pending captures before fix | 1b7f7bdb61d1d4e79e241a93e9387330326e59b92303de90ff3f08a5292c4ce2 |
+| Nested cancellation before fix | d1bf3a6cc54412cfafcd3482c25dfe252d6463c61b529ce812c171da563e6d27 |
+| Limit versus child trap before fix | a1a32f1c0c6436eee38d2507efd6f76514b00b79e934a3dc2ac60bf710ffb1af |
+
+## Original handoff
+
 
 **Agent:** cedar  
 **Base:** `v0.1.0/integration` at `be386d0b9dade3ce6c16d885163c08ee14a66008`  
