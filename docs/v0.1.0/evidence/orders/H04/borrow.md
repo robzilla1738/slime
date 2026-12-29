@@ -35,3 +35,15 @@ verifier failed on all four backends for this case. The independent
 | Original JSON | `c892dd9581279552f2f1d991382b0cc6bbadc91e3d56d0ce8c0f9b447b8b4262` |
 | Merged JSON | `57cbf9b0bb0b35a31a8e0f21269c2770633c8125ae95da6085a6d6d2cea188e2` |
 | Eight-cell verifier log | `854c0cc675bb185749f9b60c90320698eab103c382c06c2ea31daf9594d5f45a` |
+
+## Correction
+
+At `0b82b3845b2468e4ecc382a0e5eed47f6fa5ef32` I changed the four
+expectations for the borrowed parent and regenerated the table with
+`python3 -B conformance/verify.py --write-docs`. The same eight-cell
+command then passed with four E0404 and four E0409 refusals. The log
+SHA-256 was `e2d18ee3203c72ff0ddeb39f1e5a185fe9b41ff3146b268e3c1319c0f11c656a`.
+A parsed comparison of both tables confirmed all 4,188 other cells
+and all 12 owned gaps were identical. Both refusals occur at check time.
+No new post-check gap was introduced. The full merged run belongs to
+the independent queue gate.

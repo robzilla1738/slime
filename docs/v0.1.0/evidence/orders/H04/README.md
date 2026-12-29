@@ -1,6 +1,6 @@
 # H04 · Keep one table of what works where
 
-See [receiver coverage and concurrent SQLite startup](receivers.md) for the latest changes and measurements.
+See [the merged borrow diagnostic](borrow.md) for the latest four-cell correction and [receiver coverage and concurrent SQLite startup](receivers.md) for the earlier checks.
 
 ## Earlier review follow-up
 
