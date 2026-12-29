@@ -168,6 +168,31 @@
     "std/http.slime"
    ]
   },
+  "R11": {
+   "agent": "birch",
+   "branch": "v0.1.0/work/R11-make-number-display-portable",
+   "commit": "d356fea065031975b20ffaaf3a5821132e268d62",
+   "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
+   "returned": "Valid float layout formatting fails to compile when it is the first float format in a function. Repro: 'pub fn main() { println(\"{1.5f64:6.2}\") }' -> slime check exits nonzero with two E_USE_UNINIT: use of possibly uninitialized value this temporary expression at the interpolation. Cause: crates/slime-lower/src/fmt.rs emit_float_layout/emit_float_fmt_call initializes the shared formatter scratch array only in the is_nan branch, so the finite path uses it uninitialized (running unverified MIR traps 'write through uninit local'). The author contract test passes only because earlier {x:.N} printing in main initializes scratch in the entry block. Also: raised-bar attack is incomplete (evidence admits all 4.3B f32 and 1B random f64 were not run, no H07 generator, and no raw campaign log/hash recorded), and evidence contains personal path /Users/robert/Code/slime/.swarm/env.sh contrary to AGENTS.md.",
+   "since": "2026-12-29T04:41:43Z",
+   "submitted": "2026-12-29T06:33:37Z",
+   "until": "2026-12-29T19:09:08Z",
+   "writes": [
+    "crates/slime-cranelift/src/imports.rs",
+    "crates/slime-cranelift/src/lower.rs",
+    "crates/slime-cranelift/src/runtime.rs",
+    "crates/slime-llvm/src/emit.rs",
+    "crates/slime-llvm/src/print.rs",
+    "crates/slime-lower/src/float_fmt.slime",
+    "crates/slime-lower/src/fmt.rs",
+    "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
+    "crates/slime-math",
+    "crates/slime-mir/src/ir.rs",
+    "crates/slime-mir/src/verify.rs",
+    "crates/slime-vm/src/vm.rs",
+    "docs/spec/01-grammar-and-types.md"
+   ]
+  },
   "R15": {
    "agent": "pine",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
@@ -268,29 +293,6 @@
     "docs/v0.1.0/baseline.json",
     "tools/ci.sh",
     "tools/ci_result.mjs"
-   ]
-  },
-  "R11": {
-   "agent": "birch",
-   "branch": "v0.1.0/work/R11-make-number-display-portable",
-   "commit": "d356fea065031975b20ffaaf3a5821132e268d62",
-   "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
-   "since": "2026-12-29T04:41:43Z",
-   "submitted": "2026-12-29T06:33:37Z",
-   "writes": [
-    "crates/slime-cranelift/src/imports.rs",
-    "crates/slime-cranelift/src/lower.rs",
-    "crates/slime-cranelift/src/runtime.rs",
-    "crates/slime-llvm/src/emit.rs",
-    "crates/slime-llvm/src/print.rs",
-    "crates/slime-lower/src/float_fmt.slime",
-    "crates/slime-lower/src/fmt.rs",
-    "crates/slime-lower/tests/t10_dyn_closures_shared_parity.rs",
-    "crates/slime-math",
-    "crates/slime-mir/src/ir.rs",
-    "crates/slime-mir/src/verify.rs",
-    "crates/slime-vm/src/vm.rs",
-    "docs/spec/01-grammar-and-types.md"
    ]
   },
   "R13": {
