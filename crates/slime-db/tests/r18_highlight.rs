@@ -27,3 +27,15 @@ fn serde_reflection_fits_the_editor_worker() {
     let clean = fresh.set_file("receipt.slime", &edit).file;
     assert_eq!(db.diagnostics_json(file), fresh.diagnostics_json(clean));
 }
+
+#[test]
+fn nested_serde_instantiations_on_fresh_databases() {
+    let path = "crates/slime-cli/tests/fixtures/v06_serde.slime";
+    let source = include_str!("../../slime-cli/tests/fixtures/v06_serde.slime");
+    // Independent maps can visit generic declarations in different orders.
+    for _ in 0..12 {
+        let mut db = SlimeDb::new();
+        let file = db.set_file(path, source).file;
+        assert!(!db.diagnostics(file).iter().any(|d| d.is_error()));
+    }
+}
