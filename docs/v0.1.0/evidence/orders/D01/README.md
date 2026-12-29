@@ -698,3 +698,70 @@ target/debug/slime check packages/stream_parser --offline --locked
 SLIME="$PWD/target/debug/slime" python3 -B tools/dist/tests/test_r10_standard_lock.py
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 ```
+
+## Hosted Linux and independent review
+
+[PR 47](https://github.com/robzilla1738/slime/pull/47) ran the
+[strict Linux comparison](https://github.com/robzilla1738/slime/actions/runs/52572471604/job/162667883792)
+on source `924c8597791e06445f58d715e066c659a9c3ccf1`, the evidence-only
+child of `ddb3f559`. The pinned x86-64 Ubuntu runner reported AMD EPYC
+9V74, Rust 1.100.1 and Clang 23.1.8. Both release compilers were built
+on that runner. The comparison alternated ten pairs without networking.
+
+**D01 met its A40 targets. The R18 job remained red on two inherited
+frozen check timings.** These are the same two checks as in
+[R18](../R18/README.md). No limits changed. The paired verdict and
+frozen timing verdict remain separate. The same-runner audit uses the
+workflow's pinned `8a355dd6a4b15ddf00e624c189879a71a59dd175` checkout.
+The fixed reference comes from `tools/ci_perf_baseline.json`.
+
+| Median check ms | Frozen | Same-runner audit | D01 | Frozen result at +2% |
+| --- | ---: | ---: | ---: | --- |
+| Hello | 3.58 | 1.675 | 1.525 | pass |
+| Dispatch | 15.34 | 23.13 | 20.645 | fail, +34.6% |
+| Shop | 21.01 | 46.105 | 31.85 | fail, +51.6% |
+| Order service | 178.07 | 44.815 | 41.125 | pass |
+
+| Program | Frozen build ms | Paired audit ms | D01 build ms | Frozen bytes | D01 bytes | Frozen cache B | D01 cache B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hello | 138.39 | 113.69 | 109.365 | 14,568 | 4,816 | 0 | 0 |
+| Dispatch | 1,513.47 | 1,557.225 | 1,323.37 | 394,776 | 377,464 | 65,760 | 35,594 |
+| Shop | 1,620.08 | 1,696.615 | 1,421.07 | 411,168 | 414,872 | 98,280 | 55,198 |
+| Order service | 12,157.56 | 4,542.275 | 4,008.595 | 792,432 | 547,728 | 502,008 | 188,196 |
+
+All four application and cache sizes matched the R18 candidate exactly.
+The D01 compiler was 34,723,016 bytes against the frozen 40,722,312
+and paired audit 43,216,408. All size and cache limits passed.
+Ownership scaling ranged from 4.270049× to 4.501225× against 5×.
+[All ten pairs](hosted-924c8597.jsonl) retain the cache ledgers, raw
+values, CLI hashes and both verdicts in measured order.
+
+| Release compiler | SHA-256 |
+| --- | --- |
+| Audit | `80d42e779bfe3bc182348e50be1ea68cb0628352c24c9da8258dcb5e728742f3` |
+| D01 | `65d05414b13c8efecea4bea63156bbba4e9a21cdc5708b5a54d626bc21ee1285` |
+
+Follow the two checkout and build steps in the
+[fixed workflow](https://github.com/robzilla1738/slime/blob/924c8597791e06445f58d715e066c659a9c3ccf1/.github/workflows/r18-performance.yml).
+Run the comparison inside the same offline qualification container.
+
+```sh
+git rev-parse HEAD
+git -C target/audit rev-parse HEAD
+sha256sum target/audit/target/release/slime target/release/slime
+python3 -B docs/v0.1.0/evidence/orders/R18/pairs.py target/audit
+```
+
+At `ddb3f559`, all **61** targeted lower tests passed again with
+zero skips. The independent repeated-capture case passed on VM and JIT
+at reviewer commit `bd599e03`. The second reviewer passed 400 mixed
+Map/Set steps on VM, JIT, native and Wasm plus the regular source ID
+case at `7644e3c1`. The latter reproduced `E0316` before the explicit
+module identity fix. The reviewer files belong to their own branches.
+The separate [Linux full CI run](https://github.com/robzilla1738/slime/actions/runs/52572471653/job/162667885766)
+was still running at this evidence update.
+
+```sh
+cargo test --locked --offline -p slime-lower --test d01_collections --test d01_forwarding --test collections --test lists_maps_closures --test r04_disjoint_collections --test r04_sort_reborrows --test scoped_collections --test t06_collections_parity --test t06_repo_bench --test t10_dyn_closures_shared_parity --no-fail-fast -- --test-threads=1
+bash tools/ci.sh
+```
