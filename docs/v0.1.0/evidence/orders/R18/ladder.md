@@ -26,3 +26,18 @@ The event checks, frame hashes, memory accounting and ASan + UBSan passed.
 | --- | --- |
 | Missing input | d956e0b74bab026b01bbd508f46c7f3a8fc6d6442c10236f0c34c86af0d266dc |
 | Direct libX11 control | 33f8ea3cfc5bde7a3dba9ef42c9b5c3a15a36f5283b0c57e92e5e26dcec7ab9e |
+
+The benchmark now owns the two direct libX11 inputs in
+`tools/native_ladder/`. Both match the original Git blobs exactly
+(`abb794848d43f1320d365922a25f4fc2455a5cdd` and
+`eb06dcf67d050507d143957581afe65dacad6469`). No desktop or SDK paths
+select them. Linux runs the script directly. From another host with the
+project's existing local x86-64 Linux image, the same script runs in a
+network-disabled container with read-only source mounts.
+
+```sh
+SLIME_X11_IMAGE=slime-v007-linux-x86_64:local bash tools/measure_native_ladder.sh
+```
+
+The resulting log matched the direct libX11 control byte for byte. The
+script now also fails at the documented 1,000,000-byte ceiling.

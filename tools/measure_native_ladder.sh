@@ -16,6 +16,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
 
+# Ticket 05 measures the direct libX11 host, kept beside this benchmark
+# since the application runtime now uses SDL3. Other hosts may explicitly
+# supply a local Linux image. Run this same script without network access.
+if [[ "$(uname -s)" != Linux && -n "${SLIME_X11_IMAGE:-}" ]]; then
+  exec docker run --rm --pull never --platform linux/amd64 --network none \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$ROOT/tools:/work/tools:ro" -v "$ROOT/runtime:/work/runtime:ro" \
+    -w /work "$SLIME_X11_IMAGE" bash tools/measure_native_ladder.sh
+fi
+
 if ! command -v xvfb-run >/dev/null 2>&1; then
   echo "ERROR: xvfb-run not found (install xvfb)." >&2
   exit 1
@@ -148,13 +158,13 @@ int main(void) {
 }
 EOF
 
-CFLAGS=(-std=c11 -Oz -Wall -Wextra -Werror -pedantic -ffunction-sections -fdata-sections -Iruntime/slime-rt-native)
+CFLAGS=(-std=c11 -Oz -Wall -Wextra -Werror -pedantic -ffunction-sections -fdata-sections -Iruntime/slime-rt-native -Itools/native_ladder)
 LDFLAGS=(-Wl,--gc-sections)
 
 clang "${CFLAGS[@]}" "$TMP/01_startup.c" "${LDFLAGS[@]}" -o "$TMP/01_startup"
-clang "${CFLAGS[@]}" runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c runtime/slime-rt-native/slime_window_x11.c "$TMP/02_window.c" "${LDFLAGS[@]}" -lX11 -o "$TMP/02_window"
-clang "${CFLAGS[@]}" runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c runtime/slime-rt-native/slime_window_x11.c "$TMP/03_triangle.c" "${LDFLAGS[@]}" -lX11 -o "$TMP/03_triangle"
-clang "${CFLAGS[@]}" runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c runtime/slime-rt-native/slime_window_x11.c "$TMP/04_table_text.c" "${LDFLAGS[@]}" -lX11 -o "$TMP/04_table_text"
+clang "${CFLAGS[@]}" runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c tools/native_ladder/slime_window_x11.c "$TMP/02_window.c" "${LDFLAGS[@]}" -lX11 -o "$TMP/02_window"
+clang "${CFLAGS[@]}" runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c tools/native_ladder/slime_window_x11.c "$TMP/03_triangle.c" "${LDFLAGS[@]}" -lX11 -o "$TMP/03_triangle"
+clang "${CFLAGS[@]}" runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c tools/native_ladder/slime_window_x11.c "$TMP/04_table_text.c" "${LDFLAGS[@]}" -lX11 -o "$TMP/04_table_text"
 
 # Run live X11 execution tests under Xvfb.
 "$TMP/01_startup"
@@ -164,8 +174,8 @@ xvfb-run -a "$TMP/04_table_text"
 
 # ASan+UBSan verification on the full step-4 live X11 program.
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -Iruntime/slime-rt-native runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c \
-  runtime/slime-rt-native/slime_window_x11.c "$TMP/04_table_text.c" -lX11 -o "$TMP/04_asan"
+  -Iruntime/slime-rt-native -Itools/native_ladder runtime/slime-rt-c/slime_rt.c runtime/slime-rt-native/slime_native_host.c \
+  tools/native_ladder/slime_window_x11.c "$TMP/04_table_text.c" -lX11 -o "$TMP/04_asan"
 xvfb-run -a "$TMP/04_asan"
 
 # Strip copies for honest delivery size numbers.
@@ -186,6 +196,10 @@ for s in 01_startup 02_window 03_triangle 04_table_text; do
   cdelta=$((code - prev_code))
   printf "  %-14s %6d B raw | %6d B stripped (%+6d B) | text+data %5d B (%+5d B) | bss %4d B\n" \
     "$s" "$raw" "$strp" "$fdelta" "$code" "$cdelta" "$bss"
+  if (( strp >= 1000000 )); then
+    echo "ERROR: $s reached the 1,000,000 B delivery ceiling" >&2
+    exit 1
+  fi
   prev_file="$strp"
   prev_code="$code"
 done
