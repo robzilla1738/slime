@@ -114,3 +114,26 @@ fn live_item_still_protects_its_storage() {
         );
     }
 }
+
+#[test]
+fn indexed_field_view_cannot_outlive_backing_storage() {
+    let errors = compile_to_mir_for_target_with_edition(
+        "escaping_field",
+        r#"
+        fn bad() -> str {
+            let field = String.from("a| b ").as_str().split("|")[1usize].trim()
+            field
+        }"#,
+        BuildProfile::Dev,
+        PointerWidth::W64,
+        Edition::V05,
+    )
+    .expect_err("a borrowed field cannot escape a temporary buffer");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code.as_ref().map(|c| c.as_str()) == Some("E0409")
+                && e.message.contains("cannot escape")),
+        "{errors:?}"
+    );
+}

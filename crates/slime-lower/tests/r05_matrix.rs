@@ -13,6 +13,10 @@ const CASES: &[(&str, &str)] = &[
     (r#"String.from("  猫é").trim_start()"#, "text"),
     (r#"String.from("猫é  ").trim_end()"#, "text"),
     (r#"String.from("a|猫é||").split("|")[1usize]"#, "text"),
+    (
+        r#"String.from("a| 猫é |b").as_str().split("|")[1usize].trim()"#,
+        "text",
+    ),
     (r#"String.from("a\r\n猫é\n").lines()[1usize]"#, "text"),
     (r#"String.from("a猫éb").as_str()[1usize..6usize]"#, "text"),
     (r#"String.from("猫é").bytes()"#, "bytes_ok"),
