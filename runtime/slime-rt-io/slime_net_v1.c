@@ -1006,6 +1006,29 @@ slime_io_err_t slime_net_v1_tcp_local_addr(
     return SLIME_IO_OK;
 }
 
+#ifdef SLIME_STORE_RECORDING
+extern _Atomic uint8_t slime_record_enabled;
+extern int slime_runtime_record_replay_peer(uint16_t port);
+
+/* A native proof owns one IPv4 loopback listener. Other listeners and
+ * ordinary recorded runs accept clients exactly as production does. */
+static int replay_peer(int fd, const struct sockaddr_storage *peer) {
+    if (!atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) return 1;
+    const char *value = getenv("SLIME_REPLAY_LISTENER");
+    uint16_t port = 0;
+    if (!value || !parse_port_strict(value, strlen(value), 0, &port)) return 1;
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &len) != 0) return -1;
+    static const uint8_t loopback[4] = {127, 0, 0, 1};
+    slime_sockaddr_t addr = from_ss(&local);
+    if (local.ss_family != AF_INET || addr.port != port || memcmp(addr.ip, loopback, 4u)) return 1;
+    slime_sockaddr_t remote = from_ss(peer);
+    if (peer->ss_family != AF_INET || memcmp(remote.ip, loopback, 4u)) return 0;
+    return slime_runtime_record_replay_peer(remote.port);
+}
+#endif
+
 slime_io_err_t slime_net_v1_tcp_accept(
     slime_net_v1_t *net,
     uint64_t listener,
@@ -1029,6 +1052,20 @@ slime_io_err_t slime_net_v1_tcp_accept(
         struct sockaddr_storage ss;
         socklen_t slen = sizeof(ss);
         int fd = accept(lfd, (struct sockaddr *)&ss, &slen);
+        int e = fd < 0 ? errno : 0;
+#ifdef SLIME_STORE_RECORDING
+        if (fd >= 0) {
+            int allowed = replay_peer(fd, &ss);
+            if (allowed <= 0) {
+                close(fd);
+                if (allowed < 0) return SLIME_IO_ERR_IO;
+                /* Use the same bounded retry path as a peer that hung up
+                 * before accept. Never allocate or record a Slime handle. */
+                fd = -1;
+                e = ECONNABORTED;
+            }
+        }
+#endif
         if (fd >= 0) {
             int yes = 1;
             disable_sigpipe(fd);
@@ -1046,7 +1083,6 @@ slime_io_err_t slime_net_v1_tcp_accept(
             if (out_peer) *out_peer = from_ss(&ss);
             return SLIME_IO_OK;
         }
-        int e = errno;
         if (e == EINTR || e == ECONNABORTED
 #ifdef EPROTO
             || e == EPROTO
