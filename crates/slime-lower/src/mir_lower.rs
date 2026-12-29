@@ -4464,15 +4464,9 @@ impl<'a> MirLowerCtx<'a> {
                     return self.read_place_op(&bc.func, place);
                 }
                 let b_op = self.lower_expr(bc, base);
-                let b_ty = self.operand_ty(&bc.func, &b_op);
                 let i_op = self.lower_expr(bc, index);
                 let i_ty = self.operand_ty(&bc.func, &i_op);
-                let b_tmp = bc.new_temp(b_ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(b_tmp),
-                    rvalue: Rvalue::Use(b_op),
-                    span,
-                });
+                let owner = self.materialize_temporary(bc, base, b_op, span);
                 let i_tmp = bc.new_temp(i_ty, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(i_tmp),
@@ -4480,9 +4474,9 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 let storage = if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
-                    self.buffer_view(bc, Place::local(b_tmp), false, span)
-                } else { b_tmp };
-                self.read_place_op(&bc.func, Place::local(storage).index(i_tmp))
+                    Place::local(self.buffer_view(bc, owner, false, span))
+                } else { owner };
+                self.read_place_op(&bc.func, storage.index(i_tmp))
             }
             HirExprKind::Block(b) => self
                 .lower_block(bc, b)

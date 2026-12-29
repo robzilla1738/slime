@@ -239,24 +239,34 @@ impl MirLowerCtx<'_> {
     ) -> Place {
         self.place_for_access(bc, expr, mutable).unwrap_or_else(|| {
             let value = self.lower_expr(bc, expr);
-            let ty = self.operand_ty(&bc.func, &value);
-            if matches!(self.effective_expr_ty(expr), Some(Ty::String))
-                && matches!(ty, Type::Table(_))
-                && bc.cur_block != bc.func.entry_block
-            {
-                return self.conditional_buffer(bc, value, ty, span);
-            }
-            let tmp = bc.new_temp(ty, span);
-            // A projected slice has its own stride. Its container may hold
-            // descriptors, while the temporary points at packed UTF-8 bytes.
-            self.record_view_width(bc, tmp, expr);
-            bc.emit(Statement::Assign {
-                place: Place::local(tmp),
-                rvalue: Rvalue::Use(value),
-                span,
-            });
-            Place::local(tmp)
+            self.materialize_temporary(bc, expr, value, span)
         })
+    }
+
+    pub(super) fn materialize_temporary(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        value: Operand,
+        span: MirSpan,
+    ) -> Place {
+        let ty = self.operand_ty(&bc.func, &value);
+        if matches!(self.effective_expr_ty(expr), Some(Ty::String | Ty::VecList(_)))
+            && matches!(ty, Type::Table(_))
+            && bc.cur_block != bc.func.entry_block
+        {
+            return self.conditional_buffer(bc, value, ty, span);
+        }
+        let tmp = bc.new_temp(ty, span);
+        // A projected slice has its own stride. Its container may hold
+        // descriptors, while the temporary points at packed UTF-8 bytes.
+        self.record_view_width(bc, tmp, expr);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(value),
+            span,
+        });
+        Place::local(tmp)
     }
 
     // A slice can leave the branch that produced its buffer. Keep the
