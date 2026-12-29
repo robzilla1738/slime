@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url)), 'utf8');
+const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const windows = workflow.split('\n  windows-msvc:\n')[1]?.split('\n  cross-targets:\n')[0];
 const baseline = JSON.parse(readFileSync(fileURLToPath(new URL('../../docs/v0.1.0/baseline.json', import.meta.url)), 'utf8'));
 
