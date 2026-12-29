@@ -179,17 +179,16 @@ function parseLogs(logDir) {
     for (const match of text.matchAll(/^# (tests|pass|fail|skipped) (\d+)$/gm)) {
       recordNodeCount(match[1], match[2]);
     }
-    for (const match of text.matchAll(/^(?:ok|not ok) \d+ - (.+?) # SKIP (.*)$/gm)) {
-      const name = match[1].trim();
-      const reason = match[2].trim();
-      const key = `${label}\0${name}\0${reason}`;
-      if (!seenSkips.has(key)) {
-        seenSkips.add(key);
-        skipped.push({ name, reason, suite: label });
+    // Each TAP result represents a test, even when sibling suites reuse a name.
+    // Nested results are indented and a SKIP directive need not give a reason.
+    const tapResult = /^[ \t]*(ok|not ok) \d+ - (.+?)(?: (# SKIP)(?: (.*))?)?$/gm;
+    for (const match of text.matchAll(tapResult)) {
+      const name = match[2].trim();
+      if (match[3]) {
+        skipped.push({ name, reason: match[4]?.trim() ?? '', suite: label });
+      } else if (match[1] === 'not ok') {
+        failedTests.push({ name, suite: label });
       }
-    }
-    for (const match of text.matchAll(/^not ok \d+ - (.+?)(?: # SKIP .*)?$/gm)) {
-      if (!/ # SKIP /.test(match[0])) failedTests.push({ name: match[1].trim(), suite: label });
     }
     // Node's default spec reporter (when CI logs a node --test run without TAP).
     for (const match of text.matchAll(/^ℹ (tests|pass|fail|skipped) (\d+)$/gm)) {

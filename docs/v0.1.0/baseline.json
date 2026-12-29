@@ -680,10 +680,10 @@
       "windows-msvc": { "tests_passed": 4 },
       "cross-targets": { "tests_passed": 6 },
       "desktop-package": { "tests_passed": 6 },
-      "ci-self-check-linux": { "tests_passed": 23 },
-      "ci-self-check-macos-arm64": { "tests_passed": 23 },
-      "ci-self-check-macos-intel": { "tests_passed": 23 },
-      "ci-self-check-windows": { "tests_passed": 23 }
+      "ci-self-check-linux": { "tests_passed": 24 },
+      "ci-self-check-macos-arm64": { "tests_passed": 24 },
+      "ci-self-check-macos-intel": { "tests_passed": 24 },
+      "ci-self-check-windows": { "tests_passed": 24 }
     },
     "expected_skips": [
       {
