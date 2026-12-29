@@ -574,7 +574,7 @@ fn asan_ubsan_native_memory_safety_run() {
     let _ = fs::create_dir_all(&dir);
     let ll = dir.join("asan.ll");
     let shim = dir.join("asan.c");
-    let exe = dir.join("asan_bin");
+    let exe = dir.join(if cfg!(windows) { "asan_bin.exe" } else { "asan_bin" });
     fs::write(&ll, &emitted.llvm_ir).unwrap();
     fs::write(
         &shim,
@@ -584,17 +584,19 @@ fn asan_ubsan_native_memory_safety_run() {
          int main(void) { printf(\"%d\\n\", stress_table(200)); return 0; }\n",
     )
     .unwrap();
-    let build = Command::new("clang")
+    let mut build_cmd = Command::new("clang");
+    build_cmd
         .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
         .args(["-x", "ir"])
         .arg(&ll)
         .args(["-x", "c"])
         .arg(&shim)
         .arg("-o")
-        .arg(&exe)
-        .arg("-lm")
-        .output()
-        .unwrap();
+        .arg(&exe);
+    if !cfg!(windows) {
+        build_cmd.arg("-lm");
+    }
+    let build = build_cmd.output().unwrap();
     assert!(
         build.status.success(),
         "ASan+UBSan compile failed:\n{}",

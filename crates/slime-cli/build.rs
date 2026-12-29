@@ -1,3 +1,4 @@
+//! Platform-specific linker arguments for the Slime CLI and its test binaries.
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Match the 8 MiB main-thread stack available on Unix so recursive

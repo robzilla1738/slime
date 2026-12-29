@@ -1,8 +1,9 @@
 //! Verify actual Clang and LLD artifacts on any host with the Slime toolchain.
 use slime_interop::{build_byte_ledger, parse_elf_size, SizeReport};
+#[cfg(unix)]
+use std::fs;
 use std::{
     collections::BTreeMap,
-    fs,
     io::Write,
     process::{Command, Stdio},
 };
@@ -93,6 +94,7 @@ fn functions_keep_their_sections_and_count_weak_aliases_once() {
     }
 }
 
+#[cfg(unix)]
 fn run_ld_lld(dir: &std::path::Path, stripped: bool) {
     const CANDIDATES: &[&str] = &[
         "ld.lld",
@@ -121,6 +123,8 @@ fn run_ld_lld(dir: &std::path::Path, stripped: bool) {
     panic!("no ld.lld found (checked: {CANDIDATES:?})");
 }
 
+// The host `ld.lld` ELF linker is not installed by the Windows toolchain.
+#[cfg(unix)]
 #[test]
 fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
     let dir = std::env::temp_dir().join(format!("slime-elf-functions-{}", std::process::id()));

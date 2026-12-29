@@ -96,22 +96,19 @@ fn t18_fast_math_emits_fast_flags_only_when_annotated_and_tags_slimerun() {
     fs::create_dir_all(&dir).expect("mkdir");
     let ll = dir.join("t18.ll");
     let hc = dir.join("h.c");
-    let bin = dir.join("t18");
+    let bin = dir.join(if cfg!(windows) { "t18.exe" } else { "t18" });
     fs::write(&ll, &emitted.llvm_ir).expect("write ll");
     fs::write(
         &hc,
         "#include <math.h>\n#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\nvoid __slime_trap(int32_t c){ abort(); }\nextern double strict_kernel(double,double,double);\nextern double fast_kernel(double,double,double);\nint main(void){ double s=strict_kernel(1.5,2.0,3.0); double f=fast_kernel(1.5,2.0,3.0); return (fabs(s+1.5)<1e-12 && fabs(f+1.5)<1e-12)?0:1; }\n",
     )
     .expect("write hc");
-    let comp = Command::new("clang")
-        .args(["-O2"])
-        .arg(&ll)
-        .arg(&hc)
-        .arg("-lm")
-        .arg("-o")
-        .arg(&bin)
-        .output()
-        .expect("clang");
+    let mut comp_cmd = Command::new("clang");
+    comp_cmd.args(["-O2"]).arg(&ll).arg(&hc).arg("-o").arg(&bin);
+    if !cfg!(windows) {
+        comp_cmd.arg("-lm");
+    }
+    let comp = comp_cmd.output().expect("clang");
     assert!(comp.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&comp.stderr));
     let run = Command::new(&bin).output().expect("run");
     let _ = fs::remove_dir_all(&dir);

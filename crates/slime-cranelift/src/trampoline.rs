@@ -82,7 +82,7 @@ impl Drop for OwnedJitModule {
 /// pages remain valid until the last in-flight call drains and drops its `Arc`.
 pub struct PinnedCodeGen {
     _module: OwnedJitModule,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _extern_libs: Vec<DynamicLib>,
     pub(crate) literals: Vec<(usize, std::sync::Arc<[u8]>)>,
     /// Monotonic generation ID in which this bundle was compiled.
@@ -102,14 +102,14 @@ impl PinnedCodeGen {
         }).collect();
         Self {
             literals,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             _extern_libs: Vec::new(),
             _module: module,
             generation,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn with_extern_libs(mut self, libs: Vec<DynamicLib>) -> Self {
         self._extern_libs = libs;
         self
@@ -895,16 +895,16 @@ pub(crate) fn read_arg_bytes<R>(ptr: *const u8, len: usize, f: impl FnOnce(&[u8]
 }
 
 /// Dynamically loaded shared library handle for live Cranelift JIT `extern "c"` FFI calls.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct DynamicLib {
     handle: *mut std::ffi::c_void,
 }
 
-// SAFETY: A `dlopen` handle is never mutated after construction and is closed once on `Drop`.
-#[cfg(unix)]
+// SAFETY: A library handle is never mutated after construction and is closed once on `Drop`.
+#[cfg(any(unix, windows))]
 unsafe impl Send for DynamicLib {}
-// SAFETY: Shared references to `DynamicLib` perform read-only `dlsym` lookups.
-#[cfg(unix)]
+// SAFETY: Shared references to `DynamicLib` perform read-only symbol lookups.
+#[cfg(any(unix, windows))]
 unsafe impl Sync for DynamicLib {}
 
 #[cfg(unix)]
@@ -915,6 +915,16 @@ extern "C" {
         symbol: *const std::ffi::c_char,
     ) -> *mut std::ffi::c_void;
     fn dlclose(handle: *mut std::ffi::c_void) -> std::ffi::c_int;
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn LoadLibraryA(filename: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn GetProcAddress(
+        handle: *mut std::ffi::c_void,
+        symbol: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn FreeLibrary(handle: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(unix)]
@@ -942,6 +952,31 @@ impl DynamicLib {
     }
 }
 
+#[cfg(windows)]
+impl DynamicLib {
+    /// Open a DLL through the standard Windows library search path.
+    pub fn open(path: &str) -> Result<Self, String> {
+        let c_path = std::ffi::CString::new(path).map_err(|_| "library path contains NUL")?;
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { LoadLibraryA(c_path.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!("LoadLibrary failed for `{path}`"));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Resolve a C symbol address suitable for `JITBuilder::symbol` or direct invocation.
+    pub fn symbol_addr(&self, name: &str) -> Result<*const u8, String> {
+        let c_name = std::ffi::CString::new(name).map_err(|_| "symbol name contains NUL")?;
+        // SAFETY: `self.handle` is a live module handle; `c_name` is NUL-terminated.
+        let ptr = unsafe { GetProcAddress(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() {
+            return Err(format!("GetProcAddress failed for `{name}`"));
+        }
+        Ok(ptr.cast::<u8>())
+    }
+}
+
 #[cfg(unix)]
 impl Drop for DynamicLib {
     fn drop(&mut self) {
@@ -955,20 +990,33 @@ impl Drop for DynamicLib {
     }
 }
 
+#[cfg(windows)]
+impl Drop for DynamicLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `LoadLibraryA` and is freed once.
+            unsafe {
+                let _ = FreeLibrary(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
 /// Callback registered into `slime_vm::ExternCRegistry` for a dynamically loaded C symbol.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub type ExternCThunk = std::sync::Arc<
     dyn Fn(&[slime_vm::Value]) -> Result<slime_vm::Value, String> + Send + Sync,
 >;
 
 /// Wrapper keeping a finalized thunk `JITModule` shareable across `Send + Sync` VM callbacks.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PinnedThunkModule(#[allow(dead_code)] OwnedJitModule);
 // SAFETY: Finalized RX pages inside `JITModule` are immutable and never mutated after publication.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for PinnedThunkModule {}
 // SAFETY: See `PinnedCodeGen`: only immutable RX pages are invoked via `&PinnedThunkModule`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for PinnedThunkModule {}
 
 /// Compiles one Cranelift thunk per `(ExternFnDef, symbol_addr)` pair inside a single shared
@@ -976,7 +1024,7 @@ unsafe impl Sync for PinnedThunkModule {}
 ///
 /// Each returned closure retains an `Arc<DynamicLib>` clone of every backing library so the
 /// resolved symbol addresses remain valid for the entire lifetime of the callback.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn build_extern_c_thunks_from_libs(
     exts: &[&slime_mir::ExternFnDef],
     libs: &[std::sync::Arc<DynamicLib>],
@@ -1014,7 +1062,7 @@ pub fn build_extern_c_thunks_from_libs(
 /// # Safety
 /// Every `addr` must point to a live C function whose ABI matches `ext`, and the caller must
 /// keep the owning [`DynamicLib`] alive for as long as any returned callback can be invoked.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::type_complexity)]
 pub unsafe fn build_extern_c_thunks(
     entries: &[(&slime_mir::ExternFnDef, *const u8)],

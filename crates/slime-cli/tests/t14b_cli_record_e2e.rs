@@ -62,7 +62,7 @@ fn build_release_links_recorder_only_with_record_flag() {
         String::from_utf8_lossy(&st_off.stdout),
         String::from_utf8_lossy(&st_off.stderr)
     );
-    let bin_off = out_off.join("app");
+    let bin_off = out_off.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     assert!(bin_off.is_file(), "missing {}", bin_off.display());
 
     let st_on = Command::new(slime_bin())
@@ -84,7 +84,7 @@ fn build_release_links_recorder_only_with_record_flag() {
         String::from_utf8_lossy(&st_on.stdout),
         String::from_utf8_lossy(&st_on.stderr)
     );
-    let bin_on = out_on.join("app");
+    let bin_on = out_on.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     assert!(bin_on.is_file(), "missing {}", bin_on.display());
 
     // Default --release must contain zero recorder/checkpoint symbols.

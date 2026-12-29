@@ -1080,9 +1080,9 @@ pub fn cmd_run(
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
         }
         let links = crate::ffi_links::collect_trusted_links(&pkg.graph)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let libs = crate::ffi_links::preload_trusted_links_with_paths(&pkg.graph)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         let bytes = pkg.lockfile.to_toml().into_bytes();
         (Some(pkg.lockfile), pkg.mir, libs, links, bytes)
@@ -1219,7 +1219,7 @@ pub fn cmd_run(
             // `slime run` should not truncate real-world programs (e.g. large HTTP bodies)
             // at the unit-test default step budget; JIT and native have no step limit.
             vm.config.max_steps = u64::MAX;
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &_loaded_libs)?;
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
@@ -1336,11 +1336,11 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let mut mir_jit = mir.clone();
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let mir_jit = mir.clone();
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &_loaded_libs);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut session = LiveSession::new(mir_jit, jit_opts).map_err(|e| e.to_string())?;
@@ -1680,9 +1680,9 @@ pub(crate) struct TestProgram {
     pub(crate) pending_empty: Option<(u64, usize)>,
     ast_names: Vec<(String, Option<u64>)>,
     pub(crate) gpu: Option<slime_gpu::GpuModule>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _loaded_libs: Vec<(String, std::sync::Arc<slime_cranelift::trampoline::DynamicLib>)>,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     _loaded_libs: Vec<()>,
 }
 
@@ -1743,9 +1743,9 @@ fn compile_tests(
         if !pkg.graph.warnings.is_empty() {
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let libs = crate::ffi_links::preload_trusted_links_with_paths(&pkg.graph)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         if watch {
             inputs = crate::source_watch::Inputs::package(&pkg, locked)?;
@@ -1898,13 +1898,13 @@ fn run_tests(
     let jit = std::cell::LazyCell::new(|| {
         let start = Instant::now();
         let compiled = {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let mut mir_jit = mir.clone();
                 crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, _loaded_libs);
                 crate::jit_tests::compile(&mir_jit, &tests, jit_opts)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 crate::jit_tests::compile(mir, &tests, jit_opts)
             }
@@ -1972,7 +1972,7 @@ fn run_tests(
             let mut simulation = (sims > 0).then(|| crate::v05_cli::Exploration::new(sims));
             let msg = {
                 let mut vm = image.instantiate();
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, _loaded_libs)?;
                 vm.config.max_steps = max_steps;
                 if releases.is_some() || simulation.is_some() {

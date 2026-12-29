@@ -1,3 +1,6 @@
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
 /*
  * Minimal freestanding C / native runtime implementation for Slime.
  * Compiles cleanly with `-Wall -Wextra -Werror -pedantic -std=c11` in both

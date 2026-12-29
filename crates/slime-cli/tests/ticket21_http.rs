@@ -33,6 +33,12 @@ fn temp_dir(label: &str) -> PathBuf {
     d
 }
 
+fn slime_string(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
 fn write_pkg(dir: &Path, name: &str, main_src: &str) -> PathBuf {
     let pkg = dir.join(name);
     fs::create_dir_all(pkg.join("src")).expect("mkdir src");
@@ -59,7 +65,7 @@ fn build_native(pkg: &Path, out_dir: &Path, name: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    out_dir.join(name)
+    out_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn run_bin(bin: &Path, grant_net: Option<&str>) -> std::process::Output {
@@ -261,6 +267,8 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
     openssl_cmd(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "self.key", "-out", "self.pem"], &cert_dir);
 
     // Start 3 local TLS servers using Slime's own TlsServerCtx.
+    let good_pem_literal = slime_string(&cert_dir.join("good.pem"));
+    let good_key_literal = slime_string(&cert_dir.join("good.key"));
     let tls_srv_src = format!(
         r#"
 pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
@@ -301,14 +309,14 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
     0i32
 }}
 "#,
-        cert_dir.join("good.pem").display(),
-        cert_dir.join("good.key").display(),
+        good_pem_literal,
+        good_key_literal,
         "127.0.0.1:0",
     );
     let make_tls_srv = |name: &str, cert: &str, key: &str, addr: &str| {
         let src = tls_srv_src
-            .replace(&cert_dir.join("good.pem").display().to_string(), cert)
-            .replace(&cert_dir.join("good.key").display().to_string(), key)
+            .replace(&good_pem_literal, cert)
+            .replace(&good_key_literal, key)
             .replace("127.0.0.1:0", addr);
         let p = write_pkg(&dir, name, &src);
         build_native(&p, &dir.join("out"), name)
@@ -325,10 +333,10 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
         (child, p)
     };
 
-    let good_bin = make_tls_srv("tls_good", &cert_dir.join("good.pem").display().to_string(), &cert_dir.join("good.key").display().to_string(), "127.0.0.1:0");
-    let good6_bin = make_tls_srv("tls_good6", &cert_dir.join("good.pem").display().to_string(), &cert_dir.join("good.key").display().to_string(), "[::1]:0");
-    let wrong_bin = make_tls_srv("tls_wrong", &cert_dir.join("wrong.pem").display().to_string(), &cert_dir.join("wrong.key").display().to_string(), "127.0.0.1:0");
-    let self_bin = make_tls_srv("tls_self", &cert_dir.join("self.pem").display().to_string(), &cert_dir.join("self.key").display().to_string(), "127.0.0.1:0");
+    let good_bin = make_tls_srv("tls_good", &good_pem_literal, &good_key_literal, "127.0.0.1:0");
+    let good6_bin = make_tls_srv("tls_good6", &good_pem_literal, &good_key_literal, "[::1]:0");
+    let wrong_bin = make_tls_srv("tls_wrong", &slime_string(&cert_dir.join("wrong.pem")), &slime_string(&cert_dir.join("wrong.key")), "127.0.0.1:0");
+    let self_bin = make_tls_srv("tls_self", &slime_string(&cert_dir.join("self.pem")), &slime_string(&cert_dir.join("self.key")), "127.0.0.1:0");
 
     let slow_tls_srv_src = format!(
         r#"
@@ -388,8 +396,8 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
     0i32
 }}
 "#,
-        cert_dir.join("good.pem").display(),
-        cert_dir.join("good.key").display(),
+        slime_string(&cert_dir.join("good.pem")),
+        slime_string(&cert_dir.join("good.key")),
     );
     let slow_tls_pkg = write_pkg(&dir, "tls_slow", &slow_tls_srv_src);
     let slow_tls_bin = build_native(&slow_tls_pkg, &dir.join("out"), "tls_slow");
@@ -585,7 +593,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     0i32
 }}
 "#,
-        ca = cert_dir.join("ca.pem").display(),
+        ca = slime_string(&cert_dir.join("ca.pem")),
     );
     let cli_pkg = write_pkg(&dir, "http_cli", &client_src);
     let cli_bin = build_native(&cli_pkg, &dir.join("out"), "http_cli");

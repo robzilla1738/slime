@@ -6,6 +6,10 @@ fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
 }
 
+fn exe_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn pkg(label: &str, source: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("slime-t03-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -119,7 +123,7 @@ fn main() -> i32 uses { Clock } {
             "{label} build failed: {}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let bin = dir.join(if label == "release" { "rel/t03" } else { "dbg/t03" });
+        let bin = dir.join(if label == "release" { "rel" } else { "dbg" }).join(exe_name("t03"));
         let run = Command::new(&bin).output().expect("exec native trap binary");
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert_eq!(run.status.code(), Some(103), "{label} expected exit 103, got {:?}", run.status);
@@ -443,7 +447,7 @@ fn missing_main_executable_is_rejected_with_no_empty_binary() {
         build_err.contains("main") && build_err.contains("executable"),
         "build diagnostic must name the missing executable entry:\n{build_err}"
     );
-    assert!(!dir.join("out/t03").exists(), "build wrote an empty executable");
+    assert!(!dir.join("out").join(exe_name("t03")).exists(), "build wrote an empty executable");
 
     let run = Command::new(slime_bin())
         .current_dir(&dir)
@@ -489,7 +493,7 @@ fn missing_main_executable_is_rejected_with_no_empty_binary() {
     assert!(!build_file.status.success(), "standalone executable build accepted missing main");
     let build_file_err = String::from_utf8_lossy(&build_file.stderr);
     assert!(build_file_err.contains("main"), "{build_file_err}");
-    assert!(!standalone.join("out/helper").exists(), "standalone build wrote an empty binary");
+    assert!(!standalone.join("out").join(exe_name("helper")).exists(), "standalone build wrote an empty binary");
     let _ = fs::remove_dir_all(&standalone);
 }
 
@@ -675,7 +679,7 @@ test "app adapter step" {
         .expect("slime build");
     let stderr = String::from_utf8_lossy(&build.stderr);
     assert!(!build.status.success(), "native build without window/main produced empty binary:\n{stderr}");
-    assert!(!dir.join("out/t03app").exists(), "app adapter wrote an empty native binary");
+    assert!(!dir.join("out").join(exe_name("t03app")).exists(), "app adapter wrote an empty native binary");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -739,7 +743,7 @@ fn package_command_rejects_missing_main_and_never_packages_empty_binary() {
         "package diagnostic must name missing executable entry:\n{stderr}"
     );
     assert!(
-        !out.join(".build/t03pkg/t03pkg").exists(),
+        !out.join(".build/t03pkg").join(exe_name("t03pkg")).exists(),
         "package command wrote an empty binary"
     );
     assert!(
@@ -879,7 +883,7 @@ fn inline_mod_app_adapter_checks_and_builds_window() {
         "inline-mod app adapter window build failed:\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    assert!(dir.join("out/t03modapp").is_file());
+    assert!(dir.join("out").join(exe_name("t03modapp")).is_file());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -924,7 +928,7 @@ fn inline_mod_test_only_entry_checks_and_runs_tests() {
         .output()
         .expect("slime build");
     assert!(!build.status.success(), "test-only entry built as empty executable");
-    assert!(!dir.join("out/t03modtests").exists());
+    assert!(!dir.join("out").join(exe_name("t03modtests")).exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1032,7 +1036,7 @@ fn assert_missing_executable_rejected(dir: &PathBuf, name: &str) {
         build_err.contains("main") && build_err.contains("executable"),
         "build diagnostic must name missing executable main:\n{build_err}"
     );
-    assert!(!dir.join("out").join(name).exists(), "build wrote a binary for an export-only entry");
+    assert!(!dir.join("out").join(exe_name(name)).exists(), "build wrote a binary for an export-only entry");
     let format = if cfg!(target_os = "macos") { "app" } else { "deb" };
     let package = Command::new(slime_bin())
         .current_dir(dir)
@@ -1049,7 +1053,7 @@ fn assert_missing_executable_rejected(dir: &PathBuf, name: &str) {
         "package diagnostic must name missing executable main:\n{package_err}"
     );
     assert!(
-        !dir.join("pkout/.build").join(name).join(name).exists(),
+        !dir.join("pkout/.build").join(name).join(exe_name(name)).exists(),
         "package command wrote a binary for an export-only entry"
     );
 }
@@ -1083,7 +1087,7 @@ fn slime_importer_app_has_real_main_and_non_empty_native_binary() {
         .expect("slime build importer");
     let build_err = String::from_utf8_lossy(&build.stderr);
     assert!(build.status.success(), "importer build failed:\n{build_err}");
-    let bin = out.join("slime_importer");
+    let bin = out.join(exe_name("slime_importer"));
     assert!(bin.is_file(), "importer binary missing");
     let size = Command::new(slime_bin())
         .args(["size"])

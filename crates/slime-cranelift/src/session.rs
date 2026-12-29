@@ -471,9 +471,9 @@ impl LiveSession {
             .map_err(CraneliftError::Compile)?;
 
         let owner = new_jit_module_with_externs(isa.clone(), &module_arc)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let (mut owner, extern_libs) = owner;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let (mut owner, _extern_libs) = owner;
         let jit = owner.building();
         let mut literals = Vec::new();
@@ -509,7 +509,7 @@ impl LiveSession {
 
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let pinned = {
             let mut p = Arc::try_unwrap(pinned).unwrap_or_else(|_| unreachable!());
             p = p.with_extern_libs(extern_libs);
@@ -1771,7 +1771,7 @@ fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, CraneliftError
         .map_err(|e| CraneliftError::Compile(format!("ISA finish failed: {}", e)))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn new_jit_module_with_externs(
     isa: OwnedTargetIsa,
     module: &Module,
@@ -1823,14 +1823,14 @@ fn new_jit_module_with_externs(
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn new_jit_module_with_externs(
     isa: OwnedTargetIsa,
     module: &Module,
 ) -> Result<(OwnedJitModule, Vec<()>), CraneliftError> {
     if !module.extern_fns.is_empty() {
         return Err(CraneliftError::Compile(
-            "dynamic extern \"c\" loading in Cranelift JIT is currently Unix-only".into(),
+            "dynamic extern \"c\" loading in Cranelift JIT is not supported on this target".into(),
         ));
     }
     Ok((new_jit_module(isa), Vec::new()))

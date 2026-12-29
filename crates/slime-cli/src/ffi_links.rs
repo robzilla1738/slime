@@ -1,21 +1,21 @@
 //! Native `links = [...]` library resolution for `trusted = true` Slime packages (`T13b`).
 
 use std::collections::BTreeSet;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::process::Command as ProcessCommand;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use slime_cranelift::trampoline::DynamicLib;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use slime_mir::Module as MirModule;
 use slime_pkg::{verify_package_permissions, PackageGraph};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use slime_vm::Vm;
 
 /// LLVM-only native memory intrinsics (not resolved via `dlopen`/`dlsym`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn is_native_memory_intrinsic(sym: &str) -> bool {
     matches!(
         sym,
@@ -29,7 +29,7 @@ pub(crate) fn is_native_memory_intrinsic(sym: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn used_extern_ids(mir: &MirModule) -> HashSet<slime_mir::ExternFnId> {
     let mut used = HashSet::new();
     for f in &mir.functions {
@@ -45,7 +45,7 @@ fn used_extern_ids(mir: &MirModule) -> HashSet<slime_mir::ExternFnId> {
 
 /// Preloads declared dynamic libraries for `slime run` and `slime test`.
 /// Returns owned `(path, handle)` pairs that must stay alive for the duration of execution.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn preload_trusted_links_with_paths(
     graph: &PackageGraph,
 ) -> Result<Vec<(String, std::sync::Arc<DynamicLib>)>, String> {
@@ -60,7 +60,7 @@ pub(crate) fn preload_trusted_links_with_paths(
 
 /// Assigns `ext.library` on every referenced `extern "c"` declaration in `mir` found in `libs`
 /// so Cranelift JIT resolves it via `dlopen`/`dlsym`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn assign_mir_extern_libs(mir: &mut MirModule, libs: &[(String, std::sync::Arc<DynamicLib>)]) {
     let used = used_extern_ids(mir);
     for ext in &mut mir.extern_fns {
@@ -75,18 +75,18 @@ pub(crate) fn assign_mir_extern_libs(mir: &mut MirModule, libs: &[(String, std::
 
 /// Preloads declared dynamic libraries for `slime run` and `slime test`.
 /// Returns owned handles that must stay alive for the duration of execution.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn preload_trusted_links(graph: &PackageGraph) -> Result<Vec<()>, String> {
     let libs = collect_trusted_links(graph)?;
     if !libs.is_empty() {
-        return Err("dynamic library preloading is currently supported only on Unix targets".to_owned());
+        return Err("dynamic library preloading is not supported on this target".to_owned());
     }
     Ok(Vec::new())
 }
 
 /// Registers real C-ABI Cranelift thunks for every referenced `extern "c"` symbol into
 /// `vm.extern_c_mut()` (keeping both `slime-vm` and `slime-cli` free of `unsafe`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn register_mir_externs_for_vm(
     vm: &mut Vm<'_>,
     mir: &MirModule,
@@ -115,7 +115,7 @@ pub(crate) fn register_mir_externs_for_vm(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn open_dynamic_lib_with_path(name: &str) -> Result<(String, DynamicLib), String> {
     let candidates = platform_lib_candidates(name);
     let mut last_err = String::new();
@@ -163,6 +163,24 @@ fn pkg_config_lib_dirs(name: &str) -> Vec<String> {
         }
     }
     dirs
+}
+
+#[cfg(windows)]
+fn platform_lib_candidates(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if name.ends_with(".dll") || name.ends_with(".DLL") {
+        push(name.to_owned());
+    } else {
+        push(format!("{name}.dll"));
+        push(format!("lib{name}.dll"));
+        push(name.to_owned());
+    }
+    out
 }
 
 #[cfg(unix)]

@@ -41,7 +41,7 @@ fn build_native(pkg: &Path, name: &str, out_dir: &Path) -> PathBuf {
         .output()
         .expect("build native");
     assert!(out.status.success(), "build {name} failed: {out:?}");
-    let bin = out_dir.join(name);
+    let bin = out_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     assert!(bin.is_file(), "expected binary at {}", bin.display());
     bin
 }
@@ -621,9 +621,9 @@ fn gen_cert(dir: &Path, name: &str, ca_crt: &Path, ca_key: &Path, san: &str, exp
                  serial = $dir/serial\nprivate_key = {}\ncertificate = {}\n\
                  default_md = sha256\npolicy = loose\n\
                  [loose]\ncommonName = supplied\n",
-                ca_dir.display(),
-                ca_key.display(),
-                ca_crt.display()
+                ca_dir.display().to_string().replace('\\', "/"),
+                ca_key.display().to_string().replace('\\', "/"),
+                ca_crt.display().to_string().replace('\\', "/")
             ),
         )
         .expect("write test fixture");

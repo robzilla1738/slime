@@ -87,7 +87,8 @@ fn run_web_asteroids_node(wasm: &Path, desc: &Path, input_bits: u32, frames: u32
     let release_mjs = repo_root().join("runtime/slime-rt-web/slime_app_release.mjs");
     let script = format!(
         "import fs from 'node:fs';\n\
-         import {{ createSlimeReleaseApp }} from {:?};\n\
+         import {{ pathToFileURL }} from 'node:url';\n\
+         const {{ createSlimeReleaseApp }} = await import(pathToFileURL({:?}).href);\n\
          const wasm = fs.readFileSync({:?});\n\
          const desc = JSON.parse(fs.readFileSync({:?}, 'utf8'));\n\
          function makeCanvas(w, h) {{\n\

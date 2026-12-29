@@ -19,6 +19,19 @@ fn repo_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+fn file_uri(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let mut out = String::from("file://");
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn frame(val: &JsonValue) -> Vec<u8> {
     let mut buf = Vec::new();
     write_message(&mut buf, &val.to_json_string()).unwrap();
@@ -410,9 +423,9 @@ fn workspace_lsp_cross_package_overlays_and_navigation() {
     let client_src = "use policy.{score_fn}\npub fn main_fn() -> i32 { score_fn(7) }\n";
     fs::write(&client_path, client_src).unwrap();
 
-    let root_uri = format!("file://{}", fs::canonicalize(&dir).unwrap().to_string_lossy());
-    let policy_uri = format!("file://{}", fs::canonicalize(&policy_path).unwrap().to_string_lossy());
-    let client_uri = format!("file://{}", fs::canonicalize(&client_path).unwrap().to_string_lossy());
+    let root_uri = file_uri(&fs::canonicalize(&dir).unwrap());
+    let policy_uri = file_uri(&fs::canonicalize(&policy_path).unwrap());
+    let client_uri = file_uri(&fs::canonicalize(&client_path).unwrap());
 
     let mut srv = LspServer::new();
     let (init_out, _) = srv.handle_raw(

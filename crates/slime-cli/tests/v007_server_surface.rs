@@ -23,6 +23,10 @@ fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
 }
 
+fn exe_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn temp_dir(label: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "slime_srv_{label}_{}_{}",
@@ -54,7 +58,8 @@ fn stripped_gzip_bytes(bin: &Path, dir: &Path) -> (u64, u64) {
             .to_string_lossy()
     ));
     fs::copy(bin, &stripped).expect("copy bin");
-    let st = Command::new("/usr/bin/strip")
+    let strip_tool = if cfg!(windows) { "llvm-strip" } else { "/usr/bin/strip" };
+    let st = Command::new(strip_tool)
         .arg(&stripped)
         .output()
         .expect("strip");
@@ -261,7 +266,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let bin = out_dir.join("srv");
+    let bin = out_dir.join(exe_name("srv"));
 
     // Verify binary hygiene & stripped+gzip size (< 1 MiB).
     let (raw_sz, gz_sz) = stripped_gzip_bytes(&bin, &dir);
@@ -504,7 +509,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         "default build failed:\n{}",
         String::from_utf8_lossy(&b_def.stderr)
     );
-    let def_syms = nm_symbols(&def_out.join("rec_app"));
+    let def_syms = nm_symbols(&def_out.join(exe_name("rec_app")));
     for forbidden in [
         "slime_record_",
         "slime_runtime_record_",
@@ -536,7 +541,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         String::from_utf8_lossy(&b_rec.stderr)
     );
 
-    let run = Command::new(rec_out.join("rec_app"))
+    let run = Command::new(rec_out.join(exe_name("rec_app")))
         .env(
             "SLIME_TEST_DB_PATH",
             db_path.to_str().expect("UTF-8 test path"),
@@ -643,7 +648,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
 
     // mode = "failed" with success (ret 0) must emit NO archive file.
     let db_ok = dir.join("rec_ok.db");
-    let run_ok = Command::new(rec_out.join("rec_app"))
+    let run_ok = Command::new(rec_out.join(exe_name("rec_app")))
         .env(
             "SLIME_TEST_DB_PATH",
             db_ok.to_str().expect("UTF-8 test path"),
@@ -666,7 +671,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
 
     // mode = "failed" with failure (ret 1) must flush the redacted SLMRUN02 capture.
     let db_fail = dir.join("rec_fail.db");
-    let run_fail = Command::new(rec_out.join("rec_app"))
+    let run_fail = Command::new(rec_out.join(exe_name("rec_app")))
         .env(
             "SLIME_TEST_DB_PATH",
             db_fail.to_str().expect("UTF-8 test path"),
@@ -1025,7 +1030,7 @@ fn server_surface_tls_and_ws_echo() {
         );
     }
 
-    let mut srv = Command::new(srv_out.join("tlsws_srv"))
+    let mut srv = Command::new(srv_out.join(exe_name("tlsws_srv")))
         .env("SLIME_GRANT_NET", "loopback")
         .env("TLS_CERT1", &crt1)
         .env("TLS_KEY1", &key1)
@@ -1041,7 +1046,7 @@ fn server_surface_tls_and_ws_echo() {
     reader.read_line(&mut port_line).expect("read PORT");
     let port = port_line.trim().strip_prefix("PORT=").expect("PORT=");
 
-    let cli = Command::new(cli_out.join("tlsws_cli"))
+    let cli = Command::new(cli_out.join(exe_name("tlsws_cli")))
         .env("SLIME_GRANT_NET", "loopback")
         .env("TLS_CA_GOOD", &ca1)
         .env("TLS_CA_BAD", &ca2)
@@ -1259,7 +1264,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "pr build failed:\n{}",
         String::from_utf8_lossy(&b_pr.stderr)
     );
-    let r_pr = Command::new(pr_out.join("pr"))
+    let r_pr = Command::new(pr_out.join(exe_name("pr")))
         .env("SLIME_GRANT_NET", "loopback")
         .output()
         .expect("run pr");
@@ -1308,7 +1313,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "fi def failed:\n{}",
         String::from_utf8_lossy(&b_def.stderr)
     );
-    let def_syms = nm_symbols(&def_out.join("fi"));
+    let def_syms = nm_symbols(&def_out.join(exe_name("fi")));
     for forbidden in [
         "slime_cap_db_barrier",
         "slime_store_v1_barrier",
@@ -1339,7 +1344,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "fi on failed:\n{}",
         String::from_utf8_lossy(&b_fi.stderr)
     );
-    let fi_syms = nm_symbols(&fi_out.join("fi"));
+    let fi_syms = nm_symbols(&fi_out.join(exe_name("fi")));
     assert!(
         fi_syms.contains("slime_cap_db_barrier"),
         "expected slime_cap_db_barrier with --fault-inject"
@@ -1348,7 +1353,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         fi_syms.contains("slime_store_v1_barrier"),
         "expected slime_store_v1_barrier with --fault-inject"
     );
-    let r_fi = Command::new(fi_out.join("fi"))
+    let r_fi = Command::new(fi_out.join(exe_name("fi")))
         .env("SLIME_GRANT_DB", ":memory:")
         .output()
         .expect("run fi");

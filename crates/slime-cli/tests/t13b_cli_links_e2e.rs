@@ -208,9 +208,12 @@ fn trust_card_and_audit_surface_transitive_links() {
 fn trusted_links_preload_and_native_link_and_missing_lib_fails_loudly() {
     let tmp = TempDir::new("trusted_links_live");
     let ok_pkg = tmp.0.join("zlib_ok");
+    let system_lib = if cfg!(windows) { "kernel32" } else { "z" };
     write_pkg(
         &ok_pkg,
-        "[package]\nname = \"zlib_ok\"\nversion = \"0.1.0\"\ntrusted = true\nlinks = [\"z\"]\n",
+        &format!(
+            "[package]\nname = \"zlib_ok\"\nversion = \"0.1.0\"\ntrusted = true\nlinks = [\"{system_lib}\"]\n"
+        ),
         "pub fn main() -> i32 { 42 }\ntest \"ok\" { assert(main() == 42) }\n",
     );
 
@@ -242,7 +245,7 @@ fn trusted_links_preload_and_native_link_and_missing_lib_fails_loudly() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let bin_out = out_dir.join("zlib_ok");
+    let bin_out = out_dir.join(format!("zlib_ok{}", std::env::consts::EXE_SUFFIX));
     let exec = Command::new(&bin_out).output().expect("exec built binary");
     assert!(exec.status.success(), "built binary exited {}", exec.status);
 

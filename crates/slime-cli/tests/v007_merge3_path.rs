@@ -22,6 +22,10 @@ fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
 }
 
+fn exe_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn temp_dir(label: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "slime_merge3_{label}_{}_{}",
@@ -67,7 +71,7 @@ fn merge3_empty_and_cpu_binary_hygiene() {
         .output()
         .expect("build calc");
     assert!(build.status.success(), "build failed:\n{}", String::from_utf8_lossy(&build.stderr));
-    let bin = out_dir.join("calc");
+    let bin = out_dir.join(exe_name("calc"));
     let run = Command::new(&bin).output().expect("run calc");
     assert!(run.status.success(), "calc failed: {:?}", run.status);
 
@@ -180,7 +184,7 @@ fn merge3_standalone_native_tcp_server_fragmented_http_and_hygiene() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let bin = out_dir.join("http_once");
+    let bin = out_dir.join(exe_name("http_once"));
 
     // 1. Deny-by-default check: running without SLIME_GRANT_NET must refuse with PermissionDenied (13).
     let denied = Command::new(&bin)
@@ -469,8 +473,8 @@ fn merge3_native_db_wal_sigkill_durability() {
         );
     }
 
-    let writer_bin = out_dir.join("db_writer");
-    let reader_bin = out_dir.join("db_reader");
+    let writer_bin = out_dir.join(exe_name("db_writer"));
+    let reader_bin = out_dir.join(exe_name("db_reader"));
 
     // 1. Reader without SLIME_GRANT_DB must deny (PermissionDenied=18 -> 28).
     let denied = Command::new(&reader_bin)
