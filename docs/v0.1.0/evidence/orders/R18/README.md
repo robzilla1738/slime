@@ -89,3 +89,37 @@ cargo clippy --locked -p slime-lower -p slime-check --all-targets --no-deps -- -
 | Builtin examples | 17c871bf6301cdd7d7775f0dc2971b399496042f0ad4546c54808d9b48064397 |
 | Erased operands | 752a1e0883aee5f14aff927832669f3419d8f3fe92bbdf58bd1b16722d88e185 |
 | Repaired operands | a6f2a234ea15861a82f033e68f16d74fa976334ff02d9dac51b4445635e95846 |
+
+## Single-file cost and diagnostics
+
+For a single file `slime check` used the editor update pipeline and immediately
+discarded all of its state. At a953d259 the command still uses the editor's
+parser, HIR, checker, development MIR, GPU checks, verification, ordered
+diagnostics, fix suggestions and import checks. It avoids incremental
+fingerprints, navigation on clean files and future specialization tracking.
+The editor and watch paths still build the full index.
+
+```sh
+cargo test --locked -p slime-db --test r18_check_once --test r18_highlight --test editor_identity
+cargo clippy --locked -p slime-db --all-targets --no-deps -- -D warnings
+cargo build --release --locked -p slime-cli --bin slime
+target/release/slime check apps/slime_shop/server/main.slime
+```
+
+The 19 editor identity tests including 10,000 mixed edits, 18 paired
+comparisons and three debug worker tests passed. The Shop entry checked
+without warnings or errors. The locally built release CLI SHA-256 was
+`25cc01e63c0861f3f70ce5a885053932cbdd9b93c942122b8e356f09d8ecfb13`.
+The [independent review](review/single-file.md) adds 60 comparisons of
+complete diagnostics including spans and suggestions.
+
+| Local record | SHA-256 |
+| --- | --- |
+| Diagnostics and edits | 4c37e387786b7db7c3c148d9caa9e9301e19901effcd832c213d0b8c18de5e0d |
+| Strict database lint | 78f1047068262dbfef1eca0213209bd7c7533486f512d31349b55a0ba484ec68 |
+
+The full debug repository run at b2ad6a87 passed all 100,000 edits across
+1,161 files, seed `0x123456789abcdef0`, with the default worker stack. It
+took 391.13 s including comparisons with a clean database after each edit.
+The local log SHA-256 was
+`fa1adf77298980aca62f0dde1d09d57bbc69b9304eeba433c439a1ae7629dba6`.
