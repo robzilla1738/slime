@@ -11,7 +11,7 @@ Read [AGENTS.md](../../AGENTS.md) before anything else. It holds the rules on ne
 
 ## The coordinator's loop
 
-Run these from the repository root. Python 3.9 or newer and Git are enough.
+Run these from the repository root. Python 3.11 and Git 2.38 or newer are enough.
 
 ```sh
 python3 docs/v0.1.0/swarm.py verify
@@ -20,8 +20,8 @@ python3 docs/v0.1.0/swarm.py status
 python3 docs/v0.1.0/swarm.py batch     # orders that can run side by side now
 ```
 
-1. **Fill every free seat.** Start one agent for each order in `batch`, up to what the machine can build at once. Give reviewers seats too, about one for every two builders. A queue of unreviewed work blocks everything behind it.
-2. **Give each agent** a fixed name, its own clone or worktree and this line: "Read AGENTS.md, then claim an order with `swarm.py claim`, finish it and submit it."
+1. **Fill every free seat.** Start one agent for each order in `batch`, up to about one builder for every four processor cores and 15 GB of free disk for each. About 30 orders can run together at the start, so more agents than that would only wait. Give reviewers seats too, about one for every two builders. A queue of unreviewed work blocks everything behind it.
+2. **Give each agent** a fixed name, its own clone and this line: "Clone with `git clone -b v0.1.0/integration https://github.com/robzilla1738/slime`. Read AGENTS.md, then claim an order with `python3 docs/v0.1.0/swarm.py claim next`, finish it and submit it."
 3. **Send each submitted order to a reviewer** with a different name. The best reviewer has never seen the author's reasoning.
 4. **Merge one accepted change at a time** into the branch the tool names. Wait for its checks before the next.
 5. **Look at `status` after each merge.** Free claims that expired, reuse their branch, and hand out what just opened.
@@ -63,7 +63,7 @@ python3 docs/v0.1.0/swarm.py accept R05 --reviewer cedar --commit MERGED-COMMIT 
 python3 docs/v0.1.0/swarm.py return R05 --reviewer cedar --reason "native split() still traps on an empty string"
 ```
 
-`accept` refuses an author who reviews their own work and a commit that isn't in the base branch.
+`accept` refuses an author who reviews their own work, a commit that isn't in the base branch and a merge that holds anything beyond the submitted work and the reviewer's new test files.
 
 | Situation | What to do |
 | --- | --- |
