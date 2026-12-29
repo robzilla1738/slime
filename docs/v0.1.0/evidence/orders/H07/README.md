@@ -1,4 +1,169 @@
-# H07 evidence — typed whole-program generator and oracle
+# H07
+
+## Resumed by alder after the returned review
+
+The evidence in this section replaces the original submission's verdict,
+coverage count and mutation totals. The original notes are retained below
+for comparison.
+
+- Starting point `2a5c3263`, synchronized with `v0.1.0/next` through
+  `8e35f38afedb9060be002d34d64b4fb55da6c0bd`.
+- Compiler harness and instrumented build at
+  `6e89e97ffdd87233799b30cbc5b8e5650ac4aa1b`. Subsequent changes are
+  confined to the generator, tests and documentation. The final driver
+  at `facfd23e1bd4e39e57bf28eab372c8912cf89021` uses that same compiler
+  and an identical mutation catalog.
+- H04 input `16b2a6cbdc4600e6c3ed46fd271787ab3ae01d06:conformance/table.toml`,
+  SHA-256 `ad1c1aa8ec4880dc9ef7caca65e335b64b2d0474ec2da7ad34e0140f16774114`.
+- macOS 27.3.1 arm64, Rust 1.100.1, LLVM/clang/LLD 23.1.8, Node 26.15.1
+  and Python 3.15.3 on shared Apple silicon. One Cargo job for the
+  instrumented compiler. Wall times include other builds.
+
+### Controls and repairs
+
+At `1d41c6e3`, all 228 historical fault IDs were present but the ten
+passes had only 9 to 51 faults each. The new catalog retains all 228.
+The extra cases change operation selection, typed symbol resolution,
+diagnostic identity, scalar bits or Naga operators at the relevant pass.
+Each compile selects one mutation. The tool now patches a separate copy
+of tracked sources under `target/`, with a separate Cargo target directory.
+All original compiler and library sources stay untouched.
+
+The runner checks the generated programs on the instrumented compiler with
+no fault selected before proceeding. Two clean shader emissions must agree.
+Testing `--only F229` with an ordinary uninstrumented compiler at
+`f6772790` reported a miss and exited 2. A 48-case pilot with every
+representative detected still exited 2 because each group requires 200.
+The runner drains the child's stdout and stderr while it runs to avoid
+mistaking a full pipe for a timeout.
+
+Three controls at `de056bd0` exposed empty successful runs, including
+zero examples and an unknown extra. At `a21d0575` even a missing compiler
+could pass a source-only feature count when execution was requested.
+All four controls now pass. The previous smoke tests printed two skips
+and reported both as successes on a clean Cargo layout. `176d5f92`
+resolves the chosen compiler or builds the local CLI, and both tests now
+exercise it. At `37d70d58`, ordinary campaigns failed to save a reduced
+program after an oracle disagreement. The new test keeps the original
+and verifies reduction to the single offending section.
+
+### Reproduction
+
+Run in a clean checkout of this order with the H04 commit available locally.
+
+```sh
+export CARGO_BUILD_JOBS=1
+mkdir -p target/h07
+git show 16b2a6cbdc4600e6c3ed46fd271787ab3ae01d06:conformance/table.toml >target/h07/h04.toml
+python3 -B crates/slime-fuzz/tools/test_fault_catalog.py
+python3 -B crates/slime-fuzz/tools/fault_inject.py --repo . --release \
+  --catalog target/h07/mutations.json --copy-binary target/h07/slime
+cargo build --locked --release -p slime-fuzz
+export SLIME_FUZZ_CLI="$PWD/target/h07/slime"
+cargo test --locked -p slime-fuzz -- --nocapture
+cargo clippy --locked -p slime-fuzz --all-targets -- -D warnings
+fuzz=target/release/slime-fuzz
+"$fuzz" features --slime "$SLIME_FUZZ_CLI" --dir target/h07/accepted \
+  --table target/h07/h04.toml --seed 20261228
+"$fuzz" check --slime "$SLIME_FUZZ_CLI" --dir target/h07/ownership --mode ownership --count 11 --seed 42
+"$fuzz" check --slime "$SLIME_FUZZ_CLI" --dir target/h07/positives --count 4 --seed 42
+"$fuzz" check --slime "$SLIME_FUZZ_CLI" --dir target/h07/vm --count 128 --seed 79 --engines vm
+"$fuzz" generate --seed 42 --count 1 --out target/h07/example
+"$fuzz" shrink --slime "$SLIME_FUZZ_CLI" --file target/h07/example/positive_42.slime \
+  --seed 42 --id 42 --fault-id F229 --engines vm
+"$fuzz" faults --fault-bin "$SLIME_FUZZ_CLI" --catalog target/h07/mutations.json \
+  --dir "$PWD/target/h07/final" --seed 20261228 --report target/h07/final.json \
+  --tsv target/h07/final.tsv --timeout 20
+```
+
+At `facfd23e`, 21 Rust tests, two catalog tests and strict lint passed.
+Seed 20261228 verified 20 whole programs (positive, 18 refusals, one planned
+trap) and seven extras before counting source markers. H04 mapped **70/70**
+language features, 59 positive and 11 refusal rows. The 978 library rows
+are a separate H04 inventory. All have linked cases, 514 had lexical matches,
+and 12 H04 gap records remain. Lexical matches do not prove library behavior.
+
+F229 reduced a 57,108-byte program to 1,880 bytes in five attempts, removing
+25 sections. Clean VM replay of the reduced source printed
+`advanced=1073742834` with exit 0. F229 reproduced E0108 in the imported
+simulation library with exit 1. No planted change exists in that library.
+
+At `67113c01` on the same instrumented compiler with no mutation selected,
+all 11 ownership refusals matched in 280 ms. Four positives in 16.24 s matched
+their independent Rust oracles on VM, JIT, native, Wasm and the GPU simulator
+with shader builds. Another 128 VM checks passed in 6.76 s. The final
+driver changes only pass-specific probes.
+
+### Mutation results
+
+First full run at `67113c01` detected 2,942/2,966 (99.19%) in 217.2 s.
+Alongside the historical misses below, seven parser and seven HIR
+substitutions escaped the single boolean pair, and a text literal hid
+one owned-versus-borrowed substitution. At `facfd23e`, the operator probe
+checks every boolean input pair and RHS evaluation count. The text probe
+now passes an actual borrowed view. All 15 missed cases were caught in
+a targeted rerun before repeating the full matrix.
+
+Full repeat at `facfd23e` detected **2,957/2,966 (99.70%)** in
+223.4 s. The 228 unchanged historical entries alone scored
+219/228 (96.05%). No invocation timed out. Every result ID, path,
+source line, pass and description matched the catalog in order.
+
+| Pass | Caught | Planted | Rate |
+|---|---:|---:|---:|
+| syntax | 325 | 325 | 100.00% |
+| hir | 316 | 316 | 100.00% |
+| diagnostics | 219 | 219 | 100.00% |
+| checker | 251 | 251 | 100.00% |
+| lower | 331 | 339 | 97.64% |
+| mir | 297 | 298 | 99.66% |
+| vm | 318 | 318 | 100.00% |
+| cranelift | 308 | 308 | 100.00% |
+| llvm | 310 | 310 | 100.00% |
+| gpu | 282 | 282 | 100.00% |
+
+The nine surviving faults were F105–F112 in the generic binary lowering
+map and F142 in the public place-conflict helper. The generated scalar
+expressions take the specialized comparison and short-circuit paths.
+The ownership pass uses the index-aware conflict routine. The unchanged
+public helper mutation had no observable effect. All misses are included
+in the denominator.
+
+GPU operator probes measure changes to actual emitted WGSL or rejection
+during shader compilation. Their baseline comes from the same build with
+mutations off. This is a differential emission test alongside the simulator
+and four-format checks. One deliberately changed checker predicate (F082)
+caused the instrumented compiler to panic. Its control compiled cleanly.
+
+### Cost and scope
+
+The compiler build took 5m58s. The instrumented release binary is 33,245,584
+bytes. The separate release harness is 1,092,400 bytes and built in 5.57 s.
+Neither tool adds code to normal Slime binaries. Generated programs, compiler
+copies and full reports stay out of Git. SHA-256 values follow.
+
+| Artifact | SHA-256 |
+|---|---|
+| Instrumented CLI | 77e6717449061f00ca6aa8deaf1deee6666173c660ea9632c44fd728904236f3 |
+| Final harness | 36b430fd3f446fa9b7d1b6b16ccbb2dca54b55e10843b160457d1f1ff4e8e1e5 |
+| Mutation catalog | 54ca36c518a0c650dcd062adb992ee09c4110bc54c75fd5a236ceb20fc4dea31 |
+| Compiler build log | 9c7e626ba7c43199dab16230bd1fef2c5063b294fbac7c2c03b33a73e7e03bff |
+| Final Rust tests | 08a36399a05b7a96f2bc01b8427c548e9ab14bf543062a3101a012ab88d93204 |
+| Final executed feature mapping | 51ea5b84c865a59ea347493d20c471b02da0610d0c228c64a7faa159ae587977 |
+| First full report | c007ba9737cd8c45e45edc0299bc4fd40c88260de9b532f1d2dc51b81f2e7e21 |
+| Full repeat JSON | 56760c6cad2cc8561032d7817f81e2ded81be1b55a2c08b1115b08522b080e85 |
+| Full repeat TSV | fd1a1f4a077d85f2f64e83bb6da604378ccbadc212490ae305b63736869d8fbd |
+
+These tests cover the ten pass groups of the original campaign. They
+do not exercise each internal function or physical GPU hardware. H04
+owns library cells and T08 expands the campaign to language qualification
+volumes. The H07 target is separate from those gates. A dry run against
+`eceb68aa` on next matched every mutation descriptor except source line
+numbers. This record reports execution on the exact revision above.
+
+## Initial submission (historical)
+
+### H07 evidence — typed whole-program generator and oracle
 
 **Status:** submitted for independent review
 **Author/agent:** elm
@@ -53,7 +218,7 @@ library, contract, example or test was modified.
 - Homebrew LLVM/Clang 23.1.8, LLD 23.1.8
 - Node v25.6.1, Python 3.14.6
 - Commands were run under `.swarm/env-ssd.sh` (`CARGO_BUILD_JOBS=2`, target on
-  `/Volumes/1TB`, `SLIME_ENFORCE_TIMING=0`). The shared host was heavily loaded
+  an external volume, `SLIME_ENFORCE_TIMING=0`). The shared host was heavily loaded
   during measurement (load average roughly 100–170); wall times below include
   that contention and are not performance claims.
 
