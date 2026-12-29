@@ -187,27 +187,6 @@
     "runtime/slime-rt-tasks/slime_tasks.c",
     "runtime/slime-rt-tasks/slime_tasks.h"
    ]
-  },
-  "R14": {
-   "agent": "nix",
-   "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
-   "commit": "6696afe05d2de67e46e2f0a5cbab6361edb92204",
-   "evidence": "docs/v0.1.0/evidence/orders/R14/README.md",
-   "returned": "Merge result with f9400fcb (R17) is red: cargo test --locked -p slime-cli --test city_diagnostics contextual_hints_are_consistent fails 3/3 at city_diagnostics.rs:105. R17's missing-main enforcement makes `slime build case.slime` report `error: missing main in executable case.slime; add `fn main() -> i32 { 0 }`...` before the contextual hints for the two no-main fixtures (`static U: [i32; 3] = [1, 2, 3]` and `fn f(x: f32) -> i32 { i32(x) }`), so `text.contains(hint)` is false. Other R14 checks on the merged result passed: fix_cli, ticket27_net_wait, contracts_v007_sync, diagnostics+clippy, 3 rounds of fix/t18/print/r14_contracts, and 61 cli bin tests. Nothing was pushed; base was reset to f9400fcb. Reconcile city_diagnostics build/hint fixtures with R17 missing-main enforcement and resubmit.",
-   "since": "2026-12-29T05:04:52Z",
-   "submitted": "2026-12-29T06:27:29Z",
-   "until": "2026-12-29T18:46:45Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/tests/builtins_table_verify.rs",
-    "crates/slime-cli/tests/city_diagnostics.rs",
-    "crates/slime-cli/tests/contracts_v007_sync.rs",
-    "crates/slime-cli/tests/ticket27_net_wait.rs",
-    "crates/slime-diagnostics/src/fix.rs",
-    "crates/slime-llvm/tests",
-    "crates/slime-lower/tests/print_parity.rs"
-   ]
   }
  },
  "held": {},
@@ -310,6 +289,26 @@
     "crates/slime-db/tests/db_suite.rs",
     "crates/slime-hir/src/hir.rs",
     "crates/slime-lsp/tests/lsp_e2e.rs"
+   ]
+  },
+  "R14": {
+   "agent": "nix",
+   "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
+   "commit": "a872bd30789369ba60481f1e039d54e0c33ccd25",
+   "evidence": "docs/v0.1.0/evidence/orders/R14/README.md",
+   "returned": "Merge result with f9400fcb (R17) is red: cargo test --locked -p slime-cli --test city_diagnostics contextual_hints_are_consistent fails 3/3 at city_diagnostics.rs:105. R17's missing-main enforcement makes `slime build case.slime` report `error: missing main in executable case.slime; add `fn main() -> i32 { 0 }`...` before the contextual hints for the two no-main fixtures (`static U: [i32; 3] = [1, 2, 3]` and `fn f(x: f32) -> i32 { i32(x) }`), so `text.contains(hint)` is false. Other R14 checks on the merged result passed: fix_cli, ticket27_net_wait, contracts_v007_sync, diagnostics+clippy, 3 rounds of fix/t18/print/r14_contracts, and 61 cli bin tests. Nothing was pushed; base was reset to f9400fcb. Reconcile city_diagnostics build/hint fixtures with R17 missing-main enforcement and resubmit.",
+   "since": "2026-12-29T05:04:52Z",
+   "submitted": "2026-12-29T06:56:30Z",
+   "writes": [
+    "contracts/v007_ops.toml",
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/tests/builtins_table_verify.rs",
+    "crates/slime-cli/tests/city_diagnostics.rs",
+    "crates/slime-cli/tests/contracts_v007_sync.rs",
+    "crates/slime-cli/tests/ticket27_net_wait.rs",
+    "crates/slime-diagnostics/src/fix.rs",
+    "crates/slime-llvm/tests",
+    "crates/slime-lower/tests/print_parity.rs"
    ]
   },
   "R15": {
