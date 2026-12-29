@@ -19,7 +19,7 @@ fn usage() -> &'static str {
      \n\
      generate --seed N [--count K] [--mode positive|ownership|reject|trap] --out DIR\n\
      check --slime PATH --dir DIR [--engines vm,jit,native,wasm,gpu-oracle] [--count K]\n\
-     features [--count K] [--seed N] [--table conformance/table.toml]\n\
+     features [--count K] [--seed N] [--table conformance/table.toml] [--slime PATH --dir DIR]\n\
      extras --slime PATH --dir DIR [--only KEY] [--timeout S]\n\
      shrink --slime PATH --file SOURCE.slime [--seed N --id N --fault-id ID] [--engines vm] [--timeout S]\n\
      faults --fault-bin PATH --catalog PATH --dir DIR --seed N [--only ID] [--report JSON] [--tsv TSV]\n"
@@ -189,34 +189,56 @@ fn cmd_features(args: &[String]) -> Result<(), String> {
         .map_err(|_| "invalid --seed")?;
     let count = sample_count(args)?;
     let extras = extra_programs();
-    let mut positive_sources: Vec<String> = Vec::new();
-    let mut reject_results: Vec<(String, Vec<slime_fuzz::model::ExpectedDiagnostic>)> = Vec::new();
+    let mut examples = Vec::new();
     for i in 0..count {
-        let item_seed = seed.wrapping_add(i as u64);
-        let p = generate_positive(seed.wrapping_add(i as u64 * 7919), item_seed)?;
-        positive_sources.push(p.source);
-        let trap = generate_trap(seed.wrapping_add(i as u64 * 1049), item_seed)?;
-        positive_sources.push(trap.source);
-        let reject_kinds = slime_fuzz::generate::reject_template_count();
-        for kind in 0..reject_kinds {
-            let r = generate_reject(
-                seed.wrapping_add(kind as u64 * 7919),
-                seed.wrapping_add(kind as u64 + 10),
+        examples.push(sample("positive", seed, i)?);
+        examples.push(sample("trap", seed, i)?);
+        for kind in 0..slime_fuzz::generate::reject_template_count() {
+            examples.push(generate_reject(
+                seed.wrapping_add(i as u64).wrapping_add(kind as u64 * 7919),
+                seed.wrapping_add(i as u64 * 100)
+                    .wrapping_add(kind as u64 + 10),
                 kind,
-            )?;
-            if let Oracle::Reject { diagnostics, .. } = &r.oracle {
-                reject_results.push((r.source, diagnostics.clone()));
-            }
+            )?);
         }
     }
-    for extra in &extras {
-        positive_sources.push(extra.source.clone());
+    if let Some(path) = parse_flag(args, "--slime") {
+        let slime = fs::canonicalize(path).map_err(|e| format!("resolve --slime: {e}"))?;
+        let dir = PathBuf::from(parse_flag(args, "--dir").ok_or("missing --dir")?);
+        fs::create_dir_all(&dir).map_err(|e| format!("create --dir: {e}"))?;
+        let config = RunnerConfig::full(slime, dir.canonicalize().map_err(|e| e.to_string())?);
+        let summary = run_campaign(&config, &examples);
+        if !summary.failures.is_empty() {
+            return Err(format!(
+                "{} failed examples: {:?}",
+                summary.failures.len(),
+                summary.failures
+            ));
+        }
+        for extra in &extras {
+            let outcome = check_extra_program(&config, extra);
+            if !outcome.is_pass() {
+                return Err(format!("extra {}: {:?}", extra.key, outcome.verdict));
+            }
+        }
+        println!(
+            "verified {} oracle programs and {} extra programs",
+            summary.passed,
+            extras.len()
+        );
+    } else {
+        println!("source inventory only");
     }
-    let positive_refs: Vec<&str> = positive_sources.iter().map(String::as_str).collect();
-    let reject_refs: Vec<(&str, &[slime_fuzz::model::ExpectedDiagnostic])> = reject_results
-        .iter()
-        .map(|(source, diagnostics)| (source.as_str(), diagnostics.as_slice()))
-        .collect();
+    let mut positive_refs: Vec<&str> = extras.iter().map(|p| p.source.as_str()).collect();
+    let mut reject_refs = Vec::new();
+    for item in &examples {
+        match &item.oracle {
+            Oracle::Reject { diagnostics, .. } => {
+                reject_refs.push((item.source.as_str(), diagnostics.as_slice()))
+            }
+            _ => positive_refs.push(item.source.as_str()),
+        }
+    }
     let coverage = evaluate_coverage(&positive_refs, &reject_refs);
     let total = all_feature_keys().len();
     println!(
