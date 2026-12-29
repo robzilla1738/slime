@@ -1,0 +1,28 @@
+pub fn main() {
+    let total = AtomicU64.new(0u64)
+    let source: Chan<u64> = Chan.bounded(1usize)
+    let reply: Chan<u64> = Chan.bounded(1usize)
+    let never = 18446744073709551615u64
+    tasks(running: 1u32, max: 2u32) {
+        spawn {
+            match reply.recv_wait(never) {
+                RecvWaitResult.Item(v) => { let _ = total.fetch_add(v) },
+                _ => { assert false },
+            }
+        }
+        spawn { assert source.send(25u64) }
+        spawn {
+            tasks(max: 1u32, running: 1u32) {
+                spawn { let _ = total.fetch_add(7u64) }
+                spawn { let _ = total.fetch_add(10u64) }
+            }
+        }
+        spawn {
+            match source.recv_wait(never) {
+                RecvWaitResult.Item(v) => { assert reply.send(v) },
+                _ => { assert false },
+            }
+        }
+    }
+    println(total.load())
+}

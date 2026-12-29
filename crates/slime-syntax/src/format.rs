@@ -1210,19 +1210,17 @@ impl Formatter {
                 turbofish,
                 args,
             } => {
-                if turbofish.is_empty() && (args.len() == 1 || args.len() == 2) {
+                if turbofish.is_empty() && !args.is_empty() {
                     if let ExprKind::Path(p) = &callee.kind {
                         if p.segments.len() == 1 {
                             match p.segments[0].ident.name.as_str() {
                                 "__slime_tasks" => {
                                     if let ExprKind::Block(b) = &args[0].value.kind {
-                                        if let Some(lim) = args.get(1) {
-                                            self.out.push_str("tasks(max: ");
-                                            self.fmt_expr(&lim.value, ExprCtx::Normal);
-                                            self.out.push_str(") ");
-                                        } else {
-                                            self.out.push_str("tasks ");
+                                        self.out.push_str("tasks");
+                                        if args.len() > 1 {
+                                            self.fmt_call_args(&args[1..]);
                                         }
+                                        self.out.push(' ');
                                         self.fmt_block(b);
                                         if wrap { self.out.push(')'); }
                                         return;
