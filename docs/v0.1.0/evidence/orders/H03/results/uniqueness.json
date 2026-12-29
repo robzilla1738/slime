@@ -1,0 +1,11 @@
+{
+  "command": "uniqueness",
+  "count": 1100000,
+  "seed_start": 0,
+  "workers": 6,
+  "rendered": 1100000,
+  "unique": 1100000,
+  "duplicates": 0,
+  "elapsed_s": 56.805,
+  "ok": true
+}
