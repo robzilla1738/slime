@@ -396,16 +396,16 @@ for (let i = 0; i < N; i++) {{
 const amp = (2 / N) * Math.hypot(re, im);
 const thdnDb = 10 * Math.log10(Math.max(sumSq / N - 0.5 * amp * amp, 1e-18) / (0.5 * amp * amp));
 assert.ok(thdnDb < -70, `THD+N too high: ${{thdnDb}} dB`);
-fs.writeFileSync("{}", Buffer.from(p128.buffer));
+fs.writeFileSync(process.env.SLIME_PCM_REF, Buffer.from(p128.buffer));
 console.log(`NODE_WORKLET_OK:thdn=${{thdnDb.toFixed(2)}}dB`);
 "#,
-        wasm_ref_pcm.display()
     );
     let node_test_path = worklet_dir.join("_node_worklet_test.mjs");
     fs::write(&node_test_path, &node_script).expect("write node test script");
     let node_out = run_ok(
         Command::new("node")
             .current_dir(&worklet_dir)
+            .env("SLIME_PCM_REF", &wasm_ref_pcm)
             .arg(&node_test_path),
         "node web-worklet SPSC + DSP verification",
     );
@@ -424,7 +424,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {{ SlimeSpscRing }} from "./slime_worklet.mjs";
 import {{ SlimeDspCartridgeProcessor }} from "./dsp_cartridge.worklet.mjs";
-const rawRef = fs.readFileSync("{}");
+const rawRef = fs.readFileSync(process.env.SLIME_PCM_REF);
 const ref = new Float32Array(rawRef.buffer, rawRef.byteOffset, rawRef.byteLength / 4);
 const wasmBytes = fs.readFileSync("./dsp_cartridge.wasm");
 const ring = new SlimeSpscRing({{ capacity: 16, strideBytes: 16 }});
@@ -441,9 +441,9 @@ for (let i = 0; i < ref.length; i += 128) {{
 }}
 console.log("SIMD128_PARITY_OK");
 "#,
-                    wasm_ref_pcm.display()
                 ),
-            ]),
+            ])
+            .env("SLIME_PCM_REF", &wasm_ref_pcm),
         "node web-worklet simd128 parity",
     );
     assert!(simd_out.contains("SIMD128_PARITY_OK"), "{simd_out}");
@@ -846,13 +846,26 @@ fn verify_clap_in_c_host(root: &Path, clap_dir: &Path, clap_dso: &Path, wasm_ref
         &host_c,
         r#"
 #include <assert.h>
-#include <dlfcn.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+typedef HMODULE slime_dso_t;
+static slime_dso_t slime_dso_open(const char *path) { return LoadLibraryA(path); }
+static void *slime_dso_symbol(slime_dso_t lib, const char *name) { return (void *)GetProcAddress(lib, name); }
+static void slime_dso_close(slime_dso_t lib) { FreeLibrary(lib); }
+#else
+#include <dlfcn.h>
+typedef void *slime_dso_t;
+static slime_dso_t slime_dso_open(const char *path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+static void *slime_dso_symbol(slime_dso_t lib, const char *name) { return dlsym(lib, name); }
+static void slime_dso_close(slime_dso_t lib) { dlclose(lib); }
+#endif
 
 #include <clap/clap.h>
 #include "slime_clap_hotswap.h"
@@ -944,9 +957,9 @@ int main(int argc, char **argv) {
     assert(atomic_load(&g_alloc_count) > 0);
 #endif
 
-    void *lib = dlopen(dso_path, RTLD_LOCAL | RTLD_NOW);
+    slime_dso_t lib = slime_dso_open(dso_path);
     assert(lib != NULL);
-    const clap_plugin_entry_t *entry = (const clap_plugin_entry_t *)dlsym(lib, "clap_entry");
+    const clap_plugin_entry_t *entry = (const clap_plugin_entry_t *)slime_dso_symbol(lib, "clap_entry");
     assert(entry != NULL && clap_version_is_compatible(entry->clap_version));
     assert(entry->init(dso_path));
     assert(entry->init(dso_path)); /* CLAP 1.2 ref-counted re-init */
@@ -1124,7 +1137,7 @@ int main(int argc, char **argv) {
     plug->destroy(plug);
     entry->deinit();
     entry->deinit();
-    dlclose(lib);
+    slime_dso_close(lib);
     puts("CLAP_HOST_TEST_OK");
     return 0;
 }
@@ -1132,16 +1145,20 @@ int main(int argc, char **argv) {
     )
     .expect("write clap_host_test.c");
 
-    let host_bin = clap_dir.join("clap_host_test");
+    let host_bin = clap_dir.join(if cfg!(windows) { "clap_host_test.exe" } else { "clap_host_test" });
     let rt_clap = root.join("runtime/slime-rt-clap");
+    let mut compiler = Command::new("clang");
+    compiler
+        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", rt_clap.display()))
+        .arg(format!("-I{}", rt_clap.join("include").display()))
+        .arg(&host_c);
+    if !cfg!(windows) {
+        compiler.args(["-ldl", "-lm"]);
+    }
+    compiler.arg("-o").arg(&host_bin);
     run_ok(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
-            .arg(format!("-I{}", rt_clap.display()))
-            .arg(format!("-I{}", rt_clap.join("include").display()))
-            .arg(&host_c)
-            .args(["-ldl", "-lm", "-o"])
-            .arg(&host_bin),
+        &mut compiler,
         "compile C11 CLAP host test",
     );
     let out = run_ok(
