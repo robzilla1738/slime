@@ -1,5 +1,12 @@
 {
  "accepted": {
+  "E07": {
+   "at": "2026-12-29T05:45:14Z",
+   "author": "clover",
+   "commit": "b71417c030327348e55ed2d733eb75e1fa88218d",
+   "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
+   "reviewer": "kelp"
+  },
   "F01": {
    "at": "2026-12-29T05:41:11Z",
    "author": "vale",
@@ -257,14 +264,6 @@
  "held": {},
  "provisional": {},
  "review": {
-  "E07": {
-   "agent": "clover",
-   "branch": "v0.1.0/work/E07-can-ten-thousand-futures-run-in-one-go",
-   "commit": "b95f75e2828fadb6b65bcf97ae4ec6e195b282ac",
-   "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
-   "since": "2026-12-29T05:22:05Z",
-   "submitted": "2026-12-29T05:34:23Z"
-  },
   "H01": {
    "agent": "kestrel",
    "branch": "v0.1.0/work/H01-run-a-merge-queue-many-agents-can-share",
