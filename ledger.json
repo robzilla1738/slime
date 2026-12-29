@@ -7,6 +7,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
    "reviewer": "violet"
   },
+  "E05": {
+   "at": "2026-12-29T06:50:34Z",
+   "author": "xena",
+   "commit": "27ea7d4a820a98974b7ac7b254b000c09d418688",
+   "evidence": "docs/v0.1.0/evidence/orders/E05/README.md",
+   "reviewer": "cobalt"
+  },
   "E06": {
    "at": "2026-12-29T06:02:31Z",
    "author": "juniper",
@@ -244,15 +251,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
    "since": "2026-12-29T05:14:19Z",
    "submitted": "2026-12-29T06:34:27Z"
-  },
-  "E05": {
-   "agent": "xena",
-   "branch": "v0.1.0/work/E05-can-a-machine-prove-the-ownership-rules",
-   "commit": "6e05f43d5c670cc6119ce233394bbc6062d53bfd",
-   "evidence": "docs/v0.1.0/evidence/orders/E05/README.md",
-   "returned": "Two substantive failures after clean rerun. (1) translate.py silently treats interpolated Slime strings as static, so an unsafe stale-view program accepted today by the real checker is accepted by the model: `fn main(){let mut s=String.from(\"alpha beta alpha beta alpha beta\");let mut v:Vec<str>=Vec.new();v.insert(0usize,s.as_str());let x=v[0];s.clear();println(\"{x}\")}` -> `$SLIME check` exit 0 `ok ... (0 errors, 0 warnings)`; translate.py tokenizes `\"{x}\"` as one STR (line 32), emits final stmt `{\"op\":\"use\",\"expr\":{\"e\":\"static\"}}` (lines 247-256, 588-597, 1126-1127), and core_model check_program returns accepted=True plus run_concrete ok=True. This contradicts translate.py's documented fail-closed guarantee (\"Anything outside that subset raises TranslationError so an unsupported construct can never silently pass as accepted\") and means a stale-view program accepted today is accepted by the model. Scalar interpolation `{i}` in u34 must keep working, so parse interpolated expressions as uses or reject unsupported interpolation. Related: helper return values are dropped as scalar too (`fn pick(s:str)->str{s}; let x=pick(o.as_str()); o.clear(); println(x)` model accepted=True; real checker rejects E0409). (2) OwnershipCore.lean never creates or maintains `loans`: no Stmt adds/removes a Loan on borrow/borrowView/storeView, `move` does not bump `gen`, and `LoansMatch` is only a hypothesis, never preserved. From empty loans `checkProgram init [.alloc 1 1, .borrow 2 1, .move 1 3, .readVar 2]` returns some (Lean #eval true; env 2 is view [(1,0)], env 3 is owned 1, loans length 0) so the checker admits moving an owner while a view binding is live and then reads the view. Thus `move/mutate/free_blocked_by_loan` and `no_loan_means_no_view` are vacuous for reachable checker states and the core does not prove the stated move+view rule; connect loan creation/maintenance + prove the invariant (or invalidate/refuse on move) and rerun the 8-theorem audit.",
-   "since": "2026-12-29T05:46:42Z",
-   "submitted": "2026-12-29T06:46:23Z"
   },
   "H06": {
    "agent": "holly",
