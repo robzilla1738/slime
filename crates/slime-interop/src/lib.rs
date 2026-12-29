@@ -51,7 +51,8 @@ pub use bind::{
 pub use c_emit::{emit_c_header, emit_slime_c_header, validate_c_names, CEmitOptions};
 pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};
 pub use coff_size::{
-    is_coff_archive, is_coff_object, is_pe_executable, parse_coff_archive_size, parse_coff_size,
+    is_coff_archive, is_coff_object, is_pe_executable, parse_coff_archive_size,
+    parse_coff_function_symbols, parse_coff_size, CoffFunctionSymbol,
     parse_pe_size,
 };
 pub use cost_report::{

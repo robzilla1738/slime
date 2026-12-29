@@ -29,9 +29,16 @@ pub fn load_size_report(path: &Path) -> Result<SizeReport, String> {
         Ok(SizeReport::from_elf(label, &rep))
     } else if bytes.starts_with(&0xfeed_facfu32.to_le_bytes()) {
         parse_macho_size(label, &bytes).map_err(|e| format!("Mach-O size parse failed: {e}"))
+    } else if slime_interop::is_pe_executable(&bytes) {
+        slime_interop::parse_pe_size(label, &bytes).map_err(|e| format!("PE size parse failed: {e}"))
+    } else if slime_interop::is_coff_archive(&bytes) {
+        slime_interop::parse_coff_archive_size(label, &bytes)
+            .map_err(|e| format!("COFF archive size parse failed: {e}"))
+    } else if slime_interop::is_coff_object(&bytes) {
+        slime_interop::parse_coff_size(label, &bytes).map_err(|e| format!("COFF size parse failed: {e}"))
     } else {
         Err(format!(
-            "`{}` has an unsupported format (expected WebAssembly, ELF or thin 64-bit Mach-O)",
+            "`{}` has an unsupported format (expected WebAssembly, ELF, thin 64-bit Mach-O, PE, COFF object, or COFF archive)",
             path.display()
         ))
     }

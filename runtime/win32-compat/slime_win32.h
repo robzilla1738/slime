@@ -7,6 +7,9 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS 1
 #endif
+#ifndef _WINSOCK_DEPRECATED_NO_WARNINGS
+#define _WINSOCK_DEPRECATED_NO_WARNINGS 1
+#endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -43,6 +46,7 @@ typedef int pid_t;
 #define _MODE_T_DEFINED
 typedef int mode_t;
 #endif
+typedef long suseconds_t;
 typedef unsigned long nfds_t;
 
 #ifndef O_RDONLY
@@ -149,8 +153,11 @@ typedef unsigned long nfds_t;
 #ifndef S_ISDIR
 #define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
 #endif
+#ifndef S_IFLNK
+#define S_IFLNK 0xA000
+#endif
 #ifndef S_ISLNK
-#define S_ISLNK(m) 0
+#define S_ISLNK(m) (((m) & _S_IFMT) == S_IFLNK)
 #endif
 #ifndef S_ISCHR
 #define S_ISCHR(m) 0
@@ -536,7 +543,7 @@ static inline int slime_map_winerr(DWORD e) {
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return ENOENT;
     if (e == ERROR_ACCESS_DENIED) return EACCES;
     if (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS) return EEXIST;
-    if (e == ERROR_DIRECTORY || e == ERROR_NOT_A_DIRECTORY) return ENOTDIR;
+    if (e == ERROR_DIRECTORY || e == ERROR_PATH_NOT_FOUND) return ENOTDIR;
     if (e == ERROR_SHARING_VIOLATION) return EACCES;
     if (e == ERROR_DISK_FULL) return ENOSPC;
     return EIO;
@@ -743,7 +750,7 @@ static inline int slime_lstat(const char *path, struct stat *st) {
     if (rc == 0) {
         DWORD attrs = GetFileAttributesA(path);
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            st->st_mode = (short)((st->st_mode & ~_S_IFMT) | _S_IFLNK | 0777);
+            st->st_mode = (short)((st->st_mode & ~_S_IFMT) | S_IFLNK | 0777);
         }
     }
     return rc;
@@ -779,10 +786,13 @@ typedef struct slime_dir {
     struct dirent ent;
     int started;
     int done;
+    int fd;
+    char *path;
 } DIR;
 static inline DIR *slime_opendir(const char *path) {
     if (!path) { errno = EINVAL; return NULL; }
-    size_t n = strlen(path);
+    size_t n_orig = strlen(path);
+    size_t n = n_orig;
     char *pattern = (char *)malloc(n + 3);
     if (!pattern) { errno = ENOMEM; return NULL; }
     memcpy(pattern, path, n);
@@ -801,6 +811,12 @@ static inline DIR *slime_opendir(const char *path) {
     d->data = data;
     d->started = 0;
     d->done = 0;
+    d->fd = -1;
+    d->path = (char *)malloc(n_orig + 1);
+    if (d->path) {
+        memcpy(d->path, path, n_orig);
+        d->path[n_orig] = '\0';
+    }
     return d;
 }
 static inline struct dirent *slime_readdir(DIR *d) {
@@ -820,8 +836,45 @@ static inline struct dirent *slime_readdir(DIR *d) {
 static inline int slime_closedir(DIR *d) {
     if (!d) { errno = EINVAL; return -1; }
     FindClose(d->handle);
+    if (d->fd >= 0) _close(d->fd);
+    free(d->path);
     free(d);
     return 0;
+}
+static inline int slime_dirfd(DIR *d) {
+    if (!d) { errno = EINVAL; return -1; }
+    if (d->fd < 0) {
+        if (!d->path) { errno = EBADF; return -1; }
+        d->fd = slime_open_dir_handle(d->path, 1);
+    }
+    return d->fd;
+}
+static inline int slime_link(const char *oldpath, const char *newpath) {
+    if (!CreateHardLinkA(newpath, oldpath, NULL)) {
+        errno = slime_map_winerr(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+static inline char *slime_mkstemp(char *tmpl) {
+    if (!tmpl) { errno = EINVAL; return NULL; }
+    size_t n = strlen(tmpl);
+    if (n < 6 || strcmp(tmpl + n - 6, "XXXXXX") != 0) { errno = EINVAL; return NULL; }
+    static volatile LONG counter = 0;
+    for (int attempt = 0; attempt < 128; attempt++) {
+        LONG k = InterlockedIncrement(&counter);
+        unsigned long mix = (unsigned long)GetTickCount64() ^ ((unsigned long)GetCurrentProcessId() << 16)
+            ^ ((unsigned long)k * 2654435761UL);
+        static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+        for (int i = 0; i < 6; i++) {
+            tmpl[n - 6 + (size_t)i] = alphabet[(mix >> (i * 5)) % 36u];
+        }
+        int fd = _open(tmpl, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) return tmpl;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
 }
 static inline
 int slime_dirfd_path(int fd, char *path, size_t cap) {
@@ -978,6 +1031,10 @@ static inline int slime_inet_pton(int af, const char *src, void *dst) {
 #define opendir slime_opendir
 #define readdir slime_readdir
 #define closedir slime_closedir
+#define dirfd slime_dirfd
+#define link slime_link
+#define mkstemp slime_mkstemp
+#define fdopen _fdopen
 #define fdopendir slime_fdopendir
 #define localtime_r slime_localtime_r
 #define gmtime_r slime_gmtime_r

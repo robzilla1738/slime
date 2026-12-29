@@ -20,6 +20,15 @@ pub struct CompileArtifact {
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
 pub fn find_openssl_prefix() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(dir) = std::env::var_os("OPENSSL_DIR") {
+        candidates.push(PathBuf::from(dir).display().to_string());
+    }
+    if cfg!(target_os = "windows") {
+        for candidate in [r"C:\Program Files\OpenSSL", r"C:\OpenSSL-Win64", r"C:\OpenSSL"] {
+            candidates.push(candidate.to_owned());
+        }
+    }
     for candidate in [
         "/opt/homebrew/opt/openssl@4",
         "/opt/homebrew/opt/openssl",
@@ -28,12 +37,58 @@ pub fn find_openssl_prefix() -> Option<String> {
         "/usr/local/opt/openssl@3",
         "/usr",
     ] {
-        let hdr = Path::new(candidate).join("include/openssl/ssl.h");
+        candidates.push(candidate.to_owned());
+    }
+    for candidate in candidates {
+        let hdr = Path::new(&candidate).join("include/openssl/ssl.h");
         if hdr.exists() {
-            return Some(candidate.to_owned());
+            return Some(candidate);
         }
     }
     None
+}
+
+fn find_lib_recursive(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if names.iter().any(|name| file == *name) {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_lib_recursive(&sub, names, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn find_openssl_libs(prefix: &str) -> Option<(PathBuf, PathBuf)> {
+    let root = Path::new(prefix);
+    for libdir in [root.join("lib"), root.join("lib64")] {
+        if let Some(ssl) = find_lib_recursive(&libdir, &["libssl.lib", "ssl.lib"], 4) {
+            if let Some(crypto) = find_lib_recursive(&libdir, &["libcrypto.lib", "crypto.lib"], 4) {
+                return Some((ssl, crypto));
+            }
+        }
+    }
+    None
+}
+
+pub fn find_sqlite_dir() -> Option<PathBuf> {
+    let raw = std::env::var_os("SLIME_SQLITE_DIR")?;
+    let dir = PathBuf::from(raw);
+    dir.join("sqlite3.h").is_file().then_some(dir)
 }
 
 fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathBuf> {
@@ -408,6 +463,7 @@ pub fn compile_native_with_units(
         // code runs so native output stays byte-identical to VM/JIT/Wasm.
         shim.push_str(
             "#if defined(_WIN32)\n\
+             #include <stdio.h>\n\
              #include <io.h>\n\
              #include <fcntl.h>\n\
              static void __attribute__((constructor)) __slime_binary_stdio_ctor(void) {\n\
@@ -564,11 +620,27 @@ pub fn compile_native_with_units(
         }
         // An explicit archive makes Linux distribution size include SQLite
         // even when clang finds the host shared library first.
-        if let Some(archive) = std::env::var_os("SLIME_SQLITE_ARCHIVE") {
+        if let Some(dir) = find_sqlite_dir() {
+            cap_cflags.push(format!("-I{}", dir.display()));
+            let lib = dir.join(if cfg!(target_os = "windows") { "lib/sqlite3.lib" } else { "lib/libsqlite3.a" });
+            if lib.is_file() {
+                cap_link_args.push(lib.display().to_string());
+            } else if cfg!(target_os = "windows") {
+                return Err(CodegenError::new(format!(
+                    "SLIME_SQLITE_DIR has no lib/sqlite3.lib at {}",
+                    dir.display()
+                )));
+            } else {
+                cap_link_args.push("-lsqlite3".to_owned());
+            }
+        } else if let Some(archive) = std::env::var_os("SLIME_SQLITE_ARCHIVE") {
             let path = Path::new(&archive);
-            if !path.is_absolute() || !path.is_file() || path.extension().is_none_or(|e| e != "a") {
+            let is_lib = path
+                .extension()
+                .is_some_and(|e| e == "a" || e == "lib");
+            if !path.is_absolute() || !path.is_file() || !is_lib {
                 return Err(CodegenError::new(
-                    "SLIME_SQLITE_ARCHIVE must be an absolute path to a SQLite .a file",
+                    "SLIME_SQLITE_ARCHIVE must be an absolute path to a SQLite .a/.lib file",
                 ));
             }
             cap_link_args.push(archive.into_string().map_err(|_| {
@@ -656,7 +728,7 @@ pub fn compile_native_with_units(
         if let Some(dir) = &compat_include {
             cap_cflags.push(format!("-I{}", dir.display()));
         }
-        if uses_cap_tls {
+        if uses_cap_tls && find_openssl_prefix().is_none() {
             cap_cflags.push("-DSLIME_USE_SCHANNEL".to_owned());
             cap_link_args.push("-lsecur32".to_owned());
             cap_link_args.push("-lcrypt32".to_owned());
@@ -677,9 +749,21 @@ pub fn compile_native_with_units(
         if let Some(prefix) = find_openssl_prefix() {
             cap_cflags.push("-DSLIME_USE_OPENSSL".to_owned());
             cap_cflags.push(format!("-I{prefix}/include"));
-            cap_link_args.push(format!("-L{prefix}/lib"));
-            cap_link_args.push("-lssl".to_owned());
-            cap_link_args.push("-lcrypto".to_owned());
+            if is_win {
+                if let Some((ssl, crypto)) = find_openssl_libs(&prefix) {
+                    cap_link_args.push(ssl.display().to_string());
+                    cap_link_args.push(crypto.display().to_string());
+                } else {
+                    cap_cflags.retain(|flag| flag != "-DSLIME_USE_OPENSSL");
+                }
+                for lib in ["ws2_32", "crypt32", "advapi32", "user32", "bcrypt"] {
+                    cap_link_args.push(format!("-l{lib}"));
+                }
+            } else {
+                cap_link_args.push(format!("-L{prefix}/lib"));
+                cap_link_args.push("-lssl".to_owned());
+                cap_link_args.push("-lcrypto".to_owned());
+            }
         }
     }
     if uses_cap_desktop && !is_cross {

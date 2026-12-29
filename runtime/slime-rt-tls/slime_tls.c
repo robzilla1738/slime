@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
@@ -19,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
@@ -253,7 +256,7 @@ int slime_tls_tcp_loopback_echo_test(void) {
 #endif
 }
 
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
 /* Wire-encoded ALPN protocol list: length-prefixed "h2" then "http/1.1". */
 static const unsigned char SLIME_ALPN_SERVER[] = {
     2, 'h', '2',
@@ -629,7 +632,7 @@ cleanup:
 #endif /* SLIME_USE_OPENSSL && !_WIN32 */
 
 int slime_tls_openssl_loopback_https_test(void) {
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
     EVP_PKEY *pkey = NULL;
     X509 *cert = NULL;
     int rc = generate_ephemeral_cert(&pkey, &cert);
@@ -689,7 +692,7 @@ int slime_tls_openssl_loopback_https_test(void) {
 /* Production OpenSSL TLS 1.2/1.3 Server & Client API with Live Cert Rotate  */
 /* ========================================================================= */
 
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
 
 #include <errno.h>
 #include <openssl/bn.h>
@@ -767,10 +770,15 @@ static int select_dynamic_alpn(
 }
 
 static void set_sock_timeo(int fd, int optname, uint32_t timeout_ms) {
+#if defined(_WIN32)
+    DWORD ms = (DWORD)timeout_ms;
+    (void)setsockopt(fd, SOL_SOCKET, optname, (const void *)&ms, (socklen_t)sizeof(ms));
+#else
     struct timeval tv;
     tv.tv_sec = (time_t)(timeout_ms / 1000U);
     tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
     (void)setsockopt(fd, SOL_SOCKET, optname, &tv, (socklen_t)sizeof(tv));
+#endif
 }
 
 static void apply_socket_timeout(int fd, uint32_t timeout_ms) {
