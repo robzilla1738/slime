@@ -211,9 +211,10 @@
    "agent": "nix",
    "branch": "v0.1.0/work/R14-resolve-conflicting-language-and-codegen",
    "since": "2026-12-29T05:04:52Z",
-   "until": "2026-12-29T17:15:28Z",
+   "until": "2026-12-29T18:09:23Z",
    "writes": [
     "contracts/v007_ops.toml",
+    "crates/slime-cli/src/fix.rs",
     "crates/slime-cli/tests/builtins_table_verify.rs",
     "crates/slime-cli/tests/city_diagnostics.rs",
     "crates/slime-cli/tests/contracts_v007_sync.rs",
