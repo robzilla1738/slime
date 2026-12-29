@@ -1,6 +1,6 @@
 # Q01 evidence: Register independent evaluation
 
-**Status:** returned by reviewer harbor; findings fixed and resubmitted for independent review.
+**Status:** returned again by reviewer harbor; measurement-container bypass fixed and resubmitted for independent review.
 
 **Work branch:** `v0.1.0/work/Q01-register-independent-evaluation` (base `v0.1.0/next`).
 
@@ -13,6 +13,9 @@
 - `a2f0bd151eebbdee427538df6a33b05c18a17678` — first submission evidence (returned by reviewer harbor).
 - `310a3f8ea5ea7c562d525cddddd3ea85384a7c12` — failing tests for the three review findings (red control).
 - `a76e6eeed21284bd02192ca3e6c342e972b60664` — enforce exam schema, measurement limits and workload timeouts.
+- `ddd5cd6f54f587b1939d8e955662a7c70db16d34` — second submission evidence (returned by reviewer harbor).
+- `226b5b1614b334ef63ef317f626df668c3fbd088` — failing test for nested-limits/undocumented-container bypass (red control).
+- `ae3f8b553326af854d620ab835c6a3dbf6eb6f44` — accept only documented `measurements` records with explicit top-level values.
 - The evidence file is in this submitted commit; `git rev-parse HEAD` names it.
 
 ## Machine and tools
@@ -78,13 +81,19 @@ python3 -B bench/evaluation/test_scorer.py
 # 11 scorer tests passed (exit 0; ~2.1 s user time on the shared host)
 
 python3 -B bench/evaluation/test_custody.py
-# 4 custody tests passed (exit 0; ~0.11 s user time)
+# 5 custody tests passed (exit 0; ~0.11 s user time)
 
-# Review round red control at 310a3f8e:
+# First review round red control at 310a3f8e:
 #   test_workload_timeouts_are_frozen -> AssertionError: W4_order_policy
 #   test_exam_schema_is_enforced -> expected CustodyError INVALID_EXAM_MANIFEST
 #   test_exam_missing_and_over_limit_measurements_fail_closed -> got accepted=true 200/200
 # After a76e6eee all 15 tests pass, including the three new proof controls.
+
+# Second review round red control at 226b5b16:
+#   test_exam_only_documented_measurement_shape_is_accepted -> nested
+#   limits-only measurements returned accepted=true 200/200.
+# After ae3f8b55 all 16 tests pass: only the documented measurements container
+# with explicit top-level time_ms/memory_bytes/max_size_bytes is accepted.
 
 python3 -B bench/evaluation/scorer.py verify-register
 # verdict pass; register_sha256
@@ -119,6 +128,11 @@ python3 -B docs/v0.1.0/swarm.py verify
   and `missing_measurement`; all-over-limit measurements fail with score 0 and
   `limit_exceeded`; one task over its time limit scores 199/200 with that task
   rejected.
+- `test_exam_only_documented_measurement_shape_is_accepted`: the documented
+  in-limit `measurements` mapping scores 200/200; nested `limits` records,
+  missing/empty top-level fields with `limits` supplied, and undocumented
+  containers (`metrics`, `tasks`, `results`, `task_measurements`) all fail
+  closed with score 0 and `missing_measurement`.
 - `test_workload_timeouts_are_frozen`: every registered workload has a positive
   `timeout_ms`, and removing one raises `MISSING_TIMEOUT`.
 - `test_holdout_is_outside_implementation_workspace`: a clean workspace passes
@@ -157,6 +171,11 @@ python3 -B docs/v0.1.0/swarm.py verify
   `limit_exceeded`; one task at `time_ms=1001` over a `1000` limit yields
   `accepted=false`, score `199/200`, reason `limit_exceeded`; a register
   workload missing `timeout_ms` raises `MISSING_TIMEOUT`.
+- Second-round adversarial control: a `measurements` record containing only
+  `{"limits": {...}}`, records with missing/empty top-level fields plus nested
+  limits, and measurements hidden under `metrics`, `tasks`, `results` or
+  `task_measurements` all return `accepted=false`, score `0/200`, reason
+  `missing_measurement`.
 
 ## Cost
 
