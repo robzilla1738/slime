@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(5)
+    v.push(2)
+    assert v.max().unwrap() == 5
+}

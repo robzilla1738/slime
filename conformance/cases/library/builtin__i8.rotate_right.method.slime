@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2i8).rotate_right(1u32) == 1i8
+}

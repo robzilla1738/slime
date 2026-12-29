@@ -1,0 +1,3 @@
+pub fn main() {
+    assert max(3, 7) == 7
+}

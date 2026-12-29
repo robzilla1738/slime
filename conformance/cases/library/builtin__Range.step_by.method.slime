@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut s = 0
+    for i in (0..6).step_by(2) { s = s + i }
+    assert s == 6
+}

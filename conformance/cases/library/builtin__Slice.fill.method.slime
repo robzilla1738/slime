@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut values = [0, 0]
+    let mut a = values.as_mut_slice()
+    a.fill(7)
+    assert a[1] == 7
+}

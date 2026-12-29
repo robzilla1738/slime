@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("slime")
+    assert text.starts_with("sl")
+}

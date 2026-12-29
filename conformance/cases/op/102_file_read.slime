@@ -1,0 +1,13 @@
+fn run() -> bool uses { Fs } {
+    let f = match Fs.open("a.txt", 15u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match f.write("x".as_bytes()) { Ok(n) => n == 1usize, Err(_) => false }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    let r = match Fs.open("a.txt", 1u32) { Ok(v) => v, Err(_) => { return false } }
+    let mut buf = [0u8; 4]
+    assert match r.read(buf.as_mut_slice()) { Ok(n) => n == 1usize && buf[0] == 120u8, Err(_) => false }
+    assert match r.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (5usize).saturating_sub(2usize) == 3usize
+}

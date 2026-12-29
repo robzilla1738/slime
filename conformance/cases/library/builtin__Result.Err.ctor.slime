@@ -1,0 +1,4 @@
+pub fn main() {
+    let r: Result<i32, str> = Err("boom")
+    assert r.is_err()
+}

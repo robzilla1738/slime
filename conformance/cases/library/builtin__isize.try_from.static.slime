@@ -1,0 +1,3 @@
+pub fn main() {
+    assert isize.try_from(7).unwrap() == 7isize
+}

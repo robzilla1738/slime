@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (3usize).max(7usize) == 7usize
+}

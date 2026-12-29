@@ -1,0 +1,12 @@
+@copy
+struct MenuItem { id: u64 }
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    let items = [MenuItem { id: 1u64 }]
+    let _ = match w.menu_set(items) { Ok(_) => true, Err(_) => false }
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7isize).checked_rem(3isize).unwrap() == 1isize
+}

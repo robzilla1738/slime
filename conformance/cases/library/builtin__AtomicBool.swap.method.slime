@@ -1,0 +1,5 @@
+pub fn main() {
+    let b = AtomicBool.new(false)
+    assert !b.swap(true)
+    assert b.load()
+}

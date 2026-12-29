@@ -1,0 +1,1 @@
+pub fn main() uses { Http } { assert Http.encode_response(200u32, "OK", "text/plain", "", "ok".as_bytes(), false).is_ok() }

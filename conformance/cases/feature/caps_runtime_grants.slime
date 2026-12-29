@@ -1,0 +1,10 @@
+pub fn main() uses { Fs } {
+    match Fs.write_atomic("hello.txt", "hi".as_bytes()) {
+        Ok(_) => (),
+        Err(_) => { assert false },
+    }
+    match Fs.read_bytes("hello.txt") {
+        Ok(data) => { assert data.len() == 2usize && data[0] == 104u8 },
+        Err(_) => { assert false },
+    }
+}

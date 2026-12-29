@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0u64).wrapping_neg() == 0u64
+}

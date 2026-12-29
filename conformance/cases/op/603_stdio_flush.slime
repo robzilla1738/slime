@@ -1,0 +1,3 @@
+pub fn main() uses { Stdio } {
+    match Stdio.flush() { Ok(_) => (), Err(_) => { assert false } }
+}

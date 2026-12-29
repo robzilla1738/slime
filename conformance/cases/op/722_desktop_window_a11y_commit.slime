@@ -1,0 +1,12 @@
+@copy
+struct A11yNode { id: u64 }
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    let nodes = [A11yNode { id: 1u64 }]
+    assert match w.a11y_commit(nodes, 1u64) { Ok(_) => true, Err(_) => false }
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

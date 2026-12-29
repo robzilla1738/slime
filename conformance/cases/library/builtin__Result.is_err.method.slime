@@ -1,0 +1,6 @@
+pub fn main() {
+    let a: Result<i32, str> = Ok(1)
+    let b: Result<i32, str> = Err("no")
+    assert !a.is_err()
+    assert b.is_err()
+}

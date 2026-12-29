@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2i8).checked_add(3i8).unwrap() == 5i8
+}

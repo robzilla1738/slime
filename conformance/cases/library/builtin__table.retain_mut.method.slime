@@ -1,0 +1,2 @@
+@copy struct Row { v: i32 }
+pub fn main() { let mut t = table.<Row>.new(); let _ = t.insert(Row { v: 1 }); t.retain_mut(|mut r| r.v > 2); assert t.is_empty() }

@@ -1,0 +1,4 @@
+pub fn main() {
+    let x: f64 = 9.0f64
+    assert x.wrap_u8() == 9u8
+}

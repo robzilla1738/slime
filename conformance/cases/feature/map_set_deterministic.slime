@@ -1,0 +1,17 @@
+pub fn main() {
+    let mut m: Map<String, i32> = Map.new()
+    m.insert(String.from("b"), 2)
+    m.insert(String.from("a"), 1)
+    assert m.get("a") == Some(1)
+    assert m.get("missing") == None
+    let _ = m.entry(String.from("c")).or_insert(3)
+    let mut total = 0i32
+    let mut count = 0usize
+    for _k, v in m { total += v; count += 1usize }
+    assert count == 3usize && total == 6i32
+    let mut s: Set<i32> = Set.new()
+    assert s.insert(2) && s.insert(1) && !s.insert(2)
+    assert s.len() == 2usize
+    m.remove("b")
+    assert m.len() == 2usize
+}

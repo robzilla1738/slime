@@ -1,0 +1,2 @@
+@copy struct Row { a: i32, b: i32 }
+pub fn main() { let mut c = columns.<Row>.new(); c.push(Row { a: 1, b: 2 }); let p = c.project(a); assert p.len() == 1usize }

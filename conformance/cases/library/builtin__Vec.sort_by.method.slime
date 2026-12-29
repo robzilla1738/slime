@@ -1,0 +1,7 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(3)
+    v.push(1)
+    v.sort_by(|a, b| a < b)
+    assert v[0] == 1
+}

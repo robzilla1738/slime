@@ -1,0 +1,9 @@
+pub fn main() {
+    let ch: Chan<i32> = Chan.bounded(2usize)
+    let sent = ch.send(42i32)
+    assert sent
+    let code = ch.try_recv()
+    assert code == 1i32
+    ch.close()
+    assert ch.recv() == None
+}

@@ -1,0 +1,4 @@
+pub fn main() {
+    let mut parts = "a,b".split(",")
+    assert parts.next().unwrap() == "a"
+}
