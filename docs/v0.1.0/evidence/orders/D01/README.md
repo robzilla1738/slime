@@ -222,3 +222,57 @@ cargo test --locked --offline -p slime-lower --test d01_collections standard_hel
 | Named and selected failures | `3e7fcc8eace2513b263c92a334103316e41e52283eb08a833b9026428ed13b0e` |
 | Wrapped probe cluster | `278073f76adbb621e5a37ad558296260ff8786c2288d4efbdad76cb6662b635b` |
 | Bundled standard library | `69f55e8faa8b3c529a3e0cfb2aaa5d3b5c396eeae954c753dc9b9d8b43759489` |
+
+## Inventory boundary and table conformance
+
+At `399465ab` the inventory adds 16 iterator adaptors and consumers plus
+both range operations. Each lazy operation is consumed over the full
+sequence or its specified filtered subset. All 18 workloads returned
+their closed-form answers for a 16-element VM control. The executable
+inventory now has 166 cases. The original 148-case measurements above
+retain their original scope.
+
+[The table specification](../../../../spec/02-memory-and-tables.md#4-generational-tablet--idt)
+lists eight additional names absent from `contracts/v007_ops.toml`.
+None can produce an executable workload on the `36cf46f1` compiler.
+They remain a separate specification and conformance discrepancy.
+No time, passing growth result or inventory count is assigned to them.
+
+| Probe | Check result |
+| --- | --- |
+| len, remove | Accepted controls |
+| capacity, with_mut, for_each_pair_id_mut | E0310, method missing |
+| reserve, clear, retain_id_mut, pair_mut, stats | E0323, method unsupported |
+
+```sh
+cargo build --locked --offline -p slime-cli --bin slime
+python3 -B - <<'PY'
+from pathlib import Path
+import subprocess
+cases = {
+    "len": "assert t.len() == 2usize",
+    "remove": "let _ = t.remove(a); assert t.len() == 1usize",
+    "capacity": "assert t.capacity() >= 2usize",
+    "reserve": "t.reserve(4usize)",
+    "clear": "t.clear(); assert t.is_empty()",
+    "with_mut": "let _ = t.with_mut(a, |mut row| { row.x += 1 })",
+    "retain_id_mut": "t.retain_id_mut(|id,mut row| row.x == 1); assert t.len() == 1usize",
+    "pair_mut": "let _ = t.pair_mut(a,b,|mut r,mut s| { r.x += s.x; r.x })",
+    "for_each_pair_id_mut": "t.for_each_pair_id_mut(|ia,mut r,ib,mut s| { r.x += s.x })",
+    "stats": "assert t.stats().len == 2usize",
+}
+folder = Path("target/d01/table-spec")
+folder.mkdir(parents=True, exist_ok=True)
+for name, call in cases.items():
+    src = folder / (name + ".slime")
+    src.write_text("""@copy struct Row { x: i32 }
+pub fn main() {
+    let mut t = table.<Row>.with_capacity(2usize)
+    let a = t.insert(Row { x: 1 })
+    let b = t.insert(Row { x: 2 })
+    """ + call + "\n}\n")
+    result = subprocess.run(["target/debug/slime", "check", src],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(name, result.returncode, result.stdout.splitlines()[0])
+PY
+```
