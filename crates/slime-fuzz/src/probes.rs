@@ -79,18 +79,35 @@ pub(crate) fn operators(seed: u64) -> Result<Program, String> {
             sections.push(value_section(&name, &[], body, &name, i64::from(expected)));
         }
     }
-    for (op, expected) in [("&&", false), ("||", true)] {
-        let name = format!("op_{}", sections.len());
-        let body =
-            format!("fn {name}() -> i64 {{ if true {op} false {{ 1i64 }} else {{ 0i64 }} }}\n");
-        sections.push(value_section(&name, &[], body, &name, i64::from(expected)));
+    // A single true/false pair cannot distinguish, for instance, logical
+    // OR from inequality. Cover all four inputs and observe RHS evaluation.
+    for a in [true, false] {
+        for b in [true, false] {
+            for (op, result, runs_rhs) in [("&&", a && b, a), ("||", a || b, !a)] {
+                let name = format!("op_{}", sections.len());
+                let expected = i64::from(result) + 2 * i64::from(runs_rhs);
+                let body = format!(
+                    r#"fn {name}_rhs(mut calls: i64) -> bool {{
+    calls += 1i64
+    {b}
+}}
+fn {name}() -> i64 {{
+    let mut calls = 0i64
+    let answer = if {a} {op} {name}_rhs(mut calls) {{ 1i64 }} else {{ 0i64 }}
+    answer + calls * 2i64
+}}
+"#
+                );
+                sections.push(value_section(&name, &[], body, &name, expected));
+            }
+        }
     }
     render_program(902, seed, sections)
 }
 
 pub(crate) fn builtin_types(seed: u64) -> Result<Program, String> {
     let mut body = String::new();
-    let mut calls = String::new();
+    let mut calls = String::from("    let text = String.from(\"view\")\n");
     for (ty, value) in [
         ("i8", "1i8"),
         ("i16", "2i16"),
@@ -107,7 +124,7 @@ pub(crate) fn builtin_types(seed: u64) -> Result<Program, String> {
         ("f64", "2.25f64"),
         ("char", "'a'"),
         ("String", "String.from(\"test\")"),
-        ("str", "\"view\""),
+        ("str", "text.as_str()"),
     ] {
         body.push_str(&format!("fn receive_{ty}(x: {ty}) {{ let _ = x }}\n"));
         calls.push_str(&format!("    receive_{ty}({value})\n"));
