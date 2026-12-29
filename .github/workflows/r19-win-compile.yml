@@ -1,0 +1,79 @@
+name: R19 Windows compile check
+on:
+  push:
+    branches: ['v0.1.0/r19-windows-probe']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-c:
+    name: Compile C runtimes
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install LLVM
+        run: |
+          choco install -y llvm --version=23.1.3
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+      - name: Install SQLite and locate OpenSSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite-amalgamation-3550000.zip"
+          Invoke-WebRequest -Uri "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip" -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $sqlite = Join-Path $env:RUNNER_TEMP "sqlite-amalgamation-3550000"
+          Add-Content -Path $env:GITHUB_ENV -Value "SLIME_SQLITE_DIR=$sqlite"
+          if (-not (Test-Path "C:\Program Files\OpenSSL\include\openssl\ssl.h")) { throw "no OpenSSL" }
+          Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_DIR=C:\Program Files\OpenSSL"
+          Get-ChildItem -Recurse "C:\Program Files\OpenSSL\lib" -Include *.lib | Select-Object -ExpandProperty FullName
+      - name: Compile all runtime C files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force target/ccheck | Out-Null
+          $common = @("-std=c11", "-O2", "-D_CRT_SECURE_NO_WARNINGS", "-I", "runtime/win32-compat", "-I", "runtime/slime-rt-io", "-I", "runtime/slime-rt-c", "-I", "runtime/slime-rt-record", "-I", "runtime/slime-rt-store", "-I", "runtime/slime-rt-tasks", "-I", "runtime/slime-rt-tls", "-I", "runtime/slime-rt-desktop", "-I", "runtime/slime-rt-native", "-I", "runtime/slime-rt-checkpoint", "-I", "$env:SLIME_SQLITE_DIR", "-I", "C:\Program Files\OpenSSL\include")
+          $files = @(
+            "runtime/slime-rt-c/slime_rt.c",
+            "runtime/slime-rt-checkpoint/slime_checkpoint.c",
+            "runtime/slime-rt-record/slime_record.c",
+            "runtime/slime-rt-record/slime_runtime_record.c",
+            "runtime/slime-rt-tasks/slime_tasks.c",
+            "runtime/slime-rt-io/slime_io_v1.c",
+            "runtime/slime-rt-io/slime_cap_clock.c",
+            "runtime/slime-rt-io/slime_cap_fs.c",
+            "runtime/slime-rt-io/slime_cap_process.c",
+            "runtime/slime-rt-io/slime_cap_net.c",
+            "runtime/slime-rt-io/slime_net_v1.c",
+            "runtime/slime-rt-io/slime_cap_http.c",
+            "runtime/slime-rt-io/slime_cap_ws.c",
+            "runtime/slime-rt-io/slime_io.c",
+            "runtime/slime-rt-tls/slime_cap_tls.c",
+            "runtime/slime-rt-tls/slime_tls.c",
+            "runtime/slime-rt-store/slime_store.c",
+            "runtime/slime-rt-store/slime_cap_db.c",
+            "runtime/slime-rt-desktop/slime_cap_desktop.c",
+            "runtime/slime-rt-native/slime_streams.c",
+            "runtime/slime-rt-clap/slime_clap_shim.c"
+          )
+          $failed = @()
+          foreach ($f in $files) {
+            $out = "target/ccheck/" + [IO.Path]::GetFileNameWithoutExtension($f) + ".obj"
+            $extra = @()
+            if ($f -like "*slime_record.c" -or $f -like "*slime_runtime_record.c") { $extra = @("-DSLIME_RECORD_HEAP=1", "-DSLIME_COMPILER_VERSION=`"0.0.10`"") }
+            if ($f -like "*slime_cap_net.c" -or $f -like "*slime_cap_tls.c" -or $f -like "*slime_cap_http.c" -or $f -like "*slime_cap_ws.c") { $extra += @("-DSLIME_IO_NO_RECORD", "-DSLIME_HAS_TASKS") }
+            if ($f -like "*slime_tls.c" -or $f -like "*slime_cap_tls.c") { $extra += @("-DSLIME_USE_OPENSSL") }
+            if ($f -like "*slime_cap_db.c" -or $f -like "*slime_store.c") { $extra += @("-DSLIME_CAP_DB_ACTIVE") }
+            Write-Host "=== $f"
+            & clang @common @extra -c $f -o $out
+            if ($LASTEXITCODE -ne 0) { $failed += $f }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "FAILED: $($failed -join ', ')"
+            exit 1
+          }
