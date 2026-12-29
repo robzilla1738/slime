@@ -7,6 +7,12 @@
    "since": "2026-12-29T04:41:50Z",
    "until": "2026-12-29T16:41:50Z"
   },
+  "R06": {
+   "agent": "ember",
+   "branch": "v0.1.0/work/R06-restore-http-packages-and-accurate-diagn",
+   "since": "2026-12-29T04:41:53Z",
+   "until": "2026-12-29T16:41:53Z"
+  },
   "R07": {
    "agent": "amber",
    "branch": "v0.1.0/work/R07-make-failed-sqlite-rows-disposable",
