@@ -41,6 +41,10 @@
     {
       "id": "R10",
       "name": "Slime translation"
+    },
+    {
+      "id": "R11",
+      "name": "supported effect rows"
     }
   ],
   "rows": [
@@ -139,7 +143,8 @@
       "fixtures": [
         "views",
         "loans_shared",
-        "copy_view"
+        "copy_view",
+        "read_owner_shared_view"
       ],
       "generator_tags": [
         "views"
@@ -161,7 +166,8 @@
       ],
       "fixtures": [
         "views",
-        "mixed"
+        "mixed",
+        "mview_then_owner_read"
       ],
       "generator_tags": [
         "mviews"
@@ -184,7 +190,8 @@
       "fixtures": [
         "views",
         "loans_shared",
-        "returned_view"
+        "returned_view",
+        "mview_then_owner_read"
       ],
       "generator_tags": [
         "views",
@@ -596,6 +603,56 @@
       "generator_tags": [
         "reject",
         "underdeclared_uses"
+      ],
+      "slime_errors": [
+        "E0315"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.read_owner_mview",
+      "feature": "reading an owner directly while an exclusive MView loan is live is rejected",
+      "rules": [
+        "R3",
+        "R4",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/read_owner_mview_len",
+        "reject/read_owner_mview_get",
+        "reject/read_owner_nested_mview"
+      ],
+      "generator_tags": [
+        "reject",
+        "read_owner_mview"
+      ],
+      "slime_errors": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.unsupported_effect",
+      "feature": "explicit unsupported effect declarations such as Fs are rejected",
+      "rules": [
+        "R5",
+        "R8",
+        "R11"
+      ],
+      "fixtures": [
+        "reject/uses_fs_helper",
+        "reject/uses_fs_probe",
+        "reject/uses_fs_private"
+      ],
+      "generator_tags": [
+        "reject",
+        "unsupported_fs"
       ],
       "slime_errors": [
         "E0315"
