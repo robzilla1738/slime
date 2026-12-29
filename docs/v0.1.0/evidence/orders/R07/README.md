@@ -3,8 +3,10 @@
 **Agent:** amber  
 **Base:** `v0.1.0/integration` at `be386d0b9dade3ce6c16d885163c08ee14a66008`  
 **Work branch:** `v0.1.0/work/R07-make-failed-sqlite-rows-disposable`  
-**Code revision tested:** `e59778864b2f0039e2cd18246032f184812be0c4`  
-**Failing regression commit:** `32d86f590352fdf0cced1bf572bcc5d7fc320552`
+**Code revision tested:** `b6c7e83e8a1392bbdb640c5a88d4c5f1206b5690`  
+**Failing regression commit:** `32d86f590352fdf0cced1bf572bcc5d7fc320552`  
+**Original fix commit:** `e59778864b2f0039e2cd18246032f184812be0c4`  
+**Review fix commit:** `b6c7e83e8a1392bbdb640c5a88d4c5f1206b5690`
 
 ## Machine and tools
 
@@ -41,6 +43,41 @@
 
 `runtime/slime-rt-store/test_slime_store.c` adds the disposable-row regression
 test; `runtime/slime-rt-store/test_slime_store_faults.c` adds the fault sweeps.
+
+### Review fix (`b6c7e83e`)
+
+Independent review returned the submission because `slime_store.c` defined
+`malloc` / `calloc` / `realloc` macros, colliding with
+`bench/v008/cases/snapshot_capacity.c`'s own `#define realloc counted_realloc`
+before it includes `slime_store.c` (`-Werror,-Wmacro-redefined` at old
+`slime_store.c:67`). The store now routes its allocations through explicit
+static helpers `slime_store_malloc` / `slime_store_calloc` /
+`slime_store_realloc` (no standard-name macro definitions). The helper bodies
+still call the standard allocation functions, so an including translation
+unit's interposition macro continues to work; the fault-injection sweep still
+intercepts every store allocation through the helpers.
+
+The exact previously-failing command now compiles cleanly with
+`-Wall -Wextra -Werror` and runs:
+
+```sh
+tmp=$(mktemp -d)
+cc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+  -DSLIME_STORE_FAULT_INJECT -DSLIME_STORE_RECORDING \
+  -I runtime/slime-rt-store bench/v008/cases/snapshot_capacity.c \
+  -lsqlite3 -o "$tmp/snap"
+"$tmp/snap"
+```
+
+Observed (exit 0):
+
+```
+Verified fresh SQLite snapshot bytes, growth, fallback and limits.
+```
+
+The same snapshot case also passed under ASan+UBSan with
+`ASAN_OPTIONS=detect_leaks=1`. The adjacent bench `check-store` compile/run and
+all evidence commands below were rerun after the review fix and pass.
 
 ## Expected result
 
