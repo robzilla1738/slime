@@ -335,9 +335,10 @@ fn check_drops(name: &str, source: &str, count: u64) {
         let mut ir = emitted
             .llvm_ir
             .replace("call void @__slime_free(", "call void @count_free(");
-        ir.push_str(
-            r#"
-@drop_total = internal global i32 0
+        ir.push_str("\n@drop_total = internal global i32 0\n");
+        if ir.contains("call void @count_free(") {
+            ir.push_str(
+                r#"
 define internal void @count_free(ptr %p) {
   %live = icmp ne ptr %p, null
   %increment = zext i1 %live to i32
@@ -347,6 +348,11 @@ define internal void @count_free(ptr %p) {
   call void @__slime_free(ptr %p)
   ret void
 }
+"#,
+            );
+        }
+        ir.push_str(
+            r#"
 define i32 @probe(i32 %early) {
   store i32 0, ptr @drop_total
   %flag = call i32 @exercise(i32 %early)
@@ -532,5 +538,62 @@ pub fn run(mut rows: [i32]) {
     assert!(
         errors.iter().any(|d| d.code == "E_ALLOC_IN_NO_ALLOC"),
         "{errors:?}"
+    );
+}
+
+#[test]
+fn named_comparator_sorts_instead_of_silently_skipping_the_call() {
+    check_drops(
+        "named",
+        r#"
+fn ascending(a: i32, b: i32) -> bool { a < b }
+pub fn exercise(first: u32) -> u32 {
+    let mut rows = [9, 3, 4, 7, 2, 1]
+    rows.sort_by(ascending)
+    assert rows[0usize] == 1 && rows[3usize] == 4
+    if first == 1u32 { rows[4usize].to_u32() } else { rows[5usize].to_u32() }
+}
+"#,
+        0,
+    );
+}
+
+#[test]
+fn runtime_comparator_uses_the_selected_order() {
+    check_drops(
+        "selected",
+        r#"
+fn ascending(a: i32, b: i32) -> bool { a < b }
+fn descending(a: i32, b: i32) -> bool { a > b }
+pub fn exercise(first: u32) -> u32 {
+    let mut rows = [9, 3, 4, 7, 2, 1]
+    let compare = if first == 1u32 { ascending } else { descending }
+    rows.sort_by(compare)
+    if first == 1u32 { rows[4usize].to_u32() } else { rows[0usize].to_u32() }
+}
+"#,
+        0,
+    );
+}
+
+#[test]
+fn user_definitions_cannot_replace_builtin_sort_helpers() {
+    check_drops(
+        "builtin",
+        r#"
+fn std__collections__stable_order(n: usize, op: fn(usize, usize, bool) -> bool) { assert false }
+fn std__collections__sort_unstable<T: Ord>(mut items: [T]) { assert false }
+
+@no_alloc
+pub fn exercise(first: u32) -> u32 {
+    let mut v = [31, 12, 23, 14, 35, 19, 27]
+    v.sort_by(|a, b| a / 10 < b / 10)
+    assert v[0usize] == 12 && v[3usize] == 23
+    v.sort_by(|a, b| a < b)
+    assert v[0usize] == 12 && v[3usize] == 23
+    if first == 1u32 { v[4usize].to_u32() % 10u32 } else { v[2usize].to_u32() % 10u32 }
+}
+"#,
+        0,
     );
 }
