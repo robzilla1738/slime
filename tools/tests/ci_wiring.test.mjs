@@ -82,6 +82,37 @@ test('manual Linux qualification pins the candidate and does not publish a relea
   assert.ok(!/gh release|softprops\/action-gh-release|npm publish|cargo publish/.test(qualify));
 });
 
+test('CI runs are never cancelled and dependent jobs still report their commit and exit status', () => {
+  const ci = read('.github/workflows/ci.yml');
+  matches(ci, /cancel-in-progress: false/);
+  matches(ci, /group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.sha \}\}/);
+  matches(jobBlock(ci, 'desktop-package'), /g\+\+-mingw-w64-x86-64/);
+  const wasm = jobBlock(ci, 'wasm-determinism');
+  matches(wasm, /if: always\(\)/, 'wasm-determinism must run after failed dependencies');
+  matches(wasm, /continue-on-error: true/, 'wasm-determinism downloads must tolerate missing artifacts');
+  const installer = jobBlock(ci, 'windows-installer-verify');
+  matches(installer, /if: always\(\)/, 'windows-installer-verify must run after a failed desktop-package');
+  matches(installer, /continue-on-error: true/, 'installer downloads must tolerate missing artifacts');
+  for (const job of ['linux', 'macos', 'wasm-determinism', 'windows-msvc', 'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check']) {
+    matches(jobBlock(ci, job), /ci_result\.mjs run --job/, `${job} must record at least one real step`);
+  }
+});
+
+test('baseline and evidence record the true provenance date and check.py totals', () => {
+  const baseline = JSON.parse(read('docs/v0.1.0/baseline.json'));
+  const frozen = baseline.provenance.find((item) => item.commit.startsWith('4df2efce'));
+  assert.ok(frozen, 'frozen 0.0.9 snapshot must be in provenance');
+  assert.equal(frozen.date, '2026-12-28');
+  assert.deepEqual(baseline.original_results.local_check_summary, { passed: 7, failed: 12 });
+  const md = read('docs/v0.1.0/BASELINE.md');
+  matches(md, /7 PASS, 12 FAIL/);
+  assert.ok(!md.includes('2026-12-26'), 'BASELINE.md has the wrong frozen snapshot date');
+  assert.ok(!md.includes('13 FAIL'), 'BASELINE.md has the wrong check.py failure count');
+  const evidence = read('docs/v0.1.0/evidence/orders/R01/README.md');
+  assert.ok(!evidence.includes('2026-12-26'), 'R01 evidence has the wrong frozen snapshot date');
+  assert.ok(!evidence.includes('13 FAIL'), 'R01 evidence has the wrong check.py failure count');
+});
+
 test('the baseline record keeps the requested scorecard rows, budgets, provenance and CI expectations', () => {
   const path = join(root, 'docs/v0.1.0/baseline.json');
   assert.ok(existsSync(path), 'baseline.json must be committed');

@@ -9,7 +9,11 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const script = join(root, 'tools', 'ci_result.mjs');
 const commit = '1111111111111111111111111111111111111111';
-const expectedJobs = ['linux', 'macos-arm64', 'macos-intel', 'windows-msvc'];
+const expectedJobs = [
+  'linux', 'macos-arm64', 'macos-intel', 'wasm-determinism', 'windows-msvc', 'cross-targets',
+  'desktop-package', 'windows-installer-verify', 'ci-self-check-linux', 'ci-self-check-macos-arm64',
+  'ci-self-check-macos-intel', 'ci-self-check-windows',
+];
 
 function runScript(args, options = {}) {
   const baseEnv = { ...process.env };
@@ -224,6 +228,50 @@ test('gate blocks missing counts and mismatched dependency hashes', () => {
   assert.ok(result.red_jobs.find((job) => job.id === 'linux').reasons.join(' ').includes('counts'));
   assert.ok(result.red_jobs.find((job) => job.id === 'macos-arm64').reasons.join(' ').includes('dependency'));
   rmSync(fixture.dir, { recursive: true, force: true });
+});
+
+test('gate rejects a success job that recorded no steps or all-zero counts', () => {
+  const zeroCounts = {
+    tests_passed: 0, tests_failed: 0, tests_ignored: 0, tests_measured: 0, tests_filtered: 0,
+    skipped_tests: 0, node_tests: 0, node_passed: 0, node_failed: 0, node_skipped: 0,
+    gates_passed: 0, gates_failed: 0, steps_recorded: 0, steps_passed: 0, steps_failed: 0,
+    red_steps: 0,
+  };
+  const fixture = writeRun({
+    'windows-installer-verify': { counts: zeroCounts, steps: [], skipped: [] },
+  });
+  const { proc, result } = runGate(fixture);
+  assert.notEqual(proc.status, 0);
+  assert.equal(result.result, 'fail');
+  const job = result.red_jobs.find((item) => item.id === 'windows-installer-verify');
+  assert.ok(job, 'job with no recorded steps must be red');
+  assert.ok(job.reasons.join(' ').includes('no recorded steps'), job.reasons.join(' '));
+  rmSync(fixture.dir, { recursive: true, force: true });
+});
+
+test('record parses real tools/ci.sh indented gate summary lines', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slime-ci-gates-test-'));
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim();
+  const code = [
+    "console.log('=== Slime CI Summary (1 passed, 1 failed) ===');",
+    "console.log('  [PASS] toolchain: tools/check_env.sh --verify');",
+    "console.log('  [FAIL] runtime-native-x11: tools/measure_native_ladder.sh');",
+  ].join(' ');
+  const run = runScript([
+    'run', '--dir', dir, '--job', 'gates', '--label', 'ci-suite', '--',
+    process.execPath, '-e', code,
+  ], { env: { TESTED_COMMIT: head, GITHUB_SHA: head } });
+  assert.equal(run.status, 0, run.stderr);
+  const out = join(dir, 'gates.json');
+  const record = runScript([
+    'record', '--dir', dir, '--job', 'gates', '--name', 'Gates probe', '--out', out,
+  ], { env: { TESTED_COMMIT: head, GITHUB_SHA: head, JOB_STATUS: 'success' } });
+  assert.equal(record.status, 0, record.stderr);
+  const result = JSON.parse(readFileSync(out, 'utf8'));
+  assert.equal(result.counts.gates_passed, 1);
+  assert.equal(result.counts.gates_failed, 1);
+  assert.deepEqual(result.failed_gates, ['runtime-native-x11: tools/measure_native_ladder.sh']);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('run wrapper captures step logs and exit codes; record parses counts and skipped test names', () => {
