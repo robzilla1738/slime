@@ -1,12 +1,12 @@
-# R18 verification in progress
+# R18 verification and open limits
 
 ## Performance CI trigger review
 
 An independent review at `7df93a8a` found that the ten-pair Linux job
 ran for only four changed paths. Other compiler and runtime edits could
 change the measured binaries without starting the comparison. The workflow
-now runs on every pull request to `v0.1.0/integration`. The workflow passes
-`actionlint`. Hosted measurements on the final commit are required below.
+now runs on every pull request to and direct push on
+`v0.1.0/integration`. The workflow passes `actionlint`.
 
 ```sh
 actionlint .github/workflows/r18-performance.yml
@@ -34,11 +34,50 @@ four-CPU x86 Linux container, the same candidate compiler produced a
 binary with eight explicit units. The source change fixes the automatic
 partition ceiling at eight while limiting simultaneous object workers to
 available CPUs. This makes partitioning repeatable across build hosts and
-keeps small hosts bounded. The final hosted run must verify the actual
-binary size and all timing limits; the local size comparison is diagnostic.
+keeps small hosts bounded. The local size comparison is diagnostic; the
+hosted fixed-source result follows.
+
+The [ten-pair run on fixed compiler source `9b9a1b81`](https://github.com/robzilla1738/slime/actions/runs/52567035583)
+completed both pinned compiler builds and all 20 alternating trials. Its
+source SHA is `9b9a1b814ab4c9d182a21d68160911aea67a7d61`. The full
+[sample record](results/hosted-9b9a1b81.json) includes every trial and
+both verdicts; its SHA-256 is
+`a3633d2e84b5078427ffd5fba04baaa62f5a975c226856412378ecb61ee79b70`.
+The hosted log SHA-256 is
+`96252fa9f57411c7e0cc010d2c0d773cb6c7ce2f78536a0faf2bd68e25079aa8`.
+
+| Fixed-source measure | Observed | Result |
+| --- | ---: | --- |
+| Ownership scaling | 10/10 pass, median 4.458× | Under 5× |
+| Per-sample 15%/25% guard | 10/10 pass | Green |
+| Compiler binary | 34,673,472 B | Under frozen cap |
+| Shop cache | 55,198 B | Under frozen cap |
+| Shop executable | 414,872 B | Under 415,279.68 B cap |
+| Dispatch check median | 16.67 ms | **Misses** 15.6468 ms cap |
+| Shop check median | 25.205 ms | **Misses** 21.4302 ms cap |
+
+The same-host audit check medians were 18.625 ms for Dispatch and 37.28 ms
+for Shop. The candidate beat both; the paired-release verdict was empty.
+The frozen strict verdict retained exactly the two check-latency misses.
+They remain open without changing the 2% limit. The frozen baseline JSON
+was introduced at `8684357a` alongside different Shop and Dispatch source
+blobs from the current benchmark inputs (68 added/220 removed Shop lines
+and 7 added/28 removed Dispatch lines through `cdc18ee3`). The older
+pinned compiler also rejects the current Shop input with `E0409`, so the
+frozen numbers cannot be reproduced against today's Shop source with
+that compiler. This establishes a provenance mismatch; it does not
+establish when or where the frozen timings were collected.
 
 ```sh
 gh run view 52555948740 --log
+gh run view 52567035583 --log > target/r18-hosted-9b9a1b81.log
+shasum -a 256 target/r18-hosted-9b9a1b81.log \
+  docs/v0.1.0/evidence/orders/R18/results/hosted-9b9a1b81.json
+git diff --numstat 8684357a..cdc18ee3 -- \
+  apps/slime_shop/server/main.slime apps/dispatch/server/dispatch.slime
+git show 8684357a:apps/slime_shop/server/main.slime | shasum -a 256
+git show 8684357a:apps/dispatch/server/dispatch.slime | shasum -a 256
+shasum -a 256 apps/slime_shop/server/main.slime apps/dispatch/server/dispatch.slime
 cargo test --offline --locked -p slime-cli --test issue6 \
   codegen_units_auto_and_explicit_work_without_llvm_split -- --exact
 actionlint .github/workflows/r18-performance.yml
@@ -64,8 +103,8 @@ cargo test --offline --locked -p slime-db --test r18_check_once --test r18_highl
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 ```
 
-Hosted Linux size and timing qualification for this merged source remains
-pending. The frozen `cdc18ee3` size guard remains in force.
+The hosted Linux qualification for this merged source is recorded above.
+The frozen size and timing guards remain in force.
 
 The independent review then found a false red at an exact paired timing
 boundary. Ten alternating audit samples at 16.24/16.26 ms have a 16.25 ms
@@ -224,5 +263,5 @@ and `e51f4e1a72d5904dfd66e2e0f36e0fd2daef3155e0e62e3263771631efe8a60b`.
 
 At merged rehearsal 6037e7cf7245e718db3f3fa475b31b86fd53c780, the
 macOS R15 SDK packed to 8,396,399 bytes and passed offline package examples,
-Dispatch, rollback and second-project vendoring. Linux size and timing
-qualification on the latest compiler remains pending.
+Dispatch, rollback and second-project vendoring. The fixed-source Linux
+size and timing result, including two open frozen limits, is recorded above.

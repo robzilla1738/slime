@@ -1,5 +1,7 @@
 name: Linux performance comparison
 on:
+  push:
+    branches: ['v0.1.0/integration']
   pull_request:
     branches: ['v0.1.0/integration']
   workflow_dispatch:
