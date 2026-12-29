@@ -36,7 +36,7 @@
 
 #if defined(_MSC_VER)
 #define E06_NOINLINE __declspec(noinline)
-#define E06_ALIGN(n) __declspec(align(n))
+#define E06_ALIGN(n)
 #else
 #define E06_NOINLINE __attribute__((noinline))
 #define E06_ALIGN(n) __attribute__((aligned(n)))
