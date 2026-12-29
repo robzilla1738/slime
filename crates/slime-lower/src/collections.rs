@@ -233,6 +233,53 @@ fn pow2_cap(b: &mut BodyCtx, min_slots: Operand, s: MirSpan) -> Operand {
 // Values stay in insertion order across growth and updates.
 // For text keys or non-Copy payloads, keys live in a dedicated Buffer (`.2`) and
 // values live in a contiguous AoS Buffer (`.0`).
+// One allocation. The bucket and order lanes each hold one-based row IDs.
+// At half load the low and high halves of the last lane are disjoint:
+// inverse order grows forward, cached hashes grow backward. See std/map.slime.
+const BUCKET: u32 = 0;
+const ORDER: u32 = 1;
+const METADATA: u32 = 2;
+
+pub(super) fn slot_type() -> Type {
+    Type::Tuple(vec![Type::U32; 3])
+}
+
+fn empty_slot(b: &mut BodyCtx, s: MirSpan) -> Operand {
+    b.value(slot_type(), Rvalue::Aggregate {
+        kind: AggregateKind::Tuple, operands: vec![word(0); 3],
+    }, s)
+}
+
+fn slot_field(b: &mut BodyCtx, slots: LocalId, index: Operand, lane: u32, s: MirSpan) -> Place {
+    let i = b.value_local(index, Type::U32, s);
+    Place::local(slots).index(i).field(lane)
+}
+
+fn set_field(b: &mut BodyCtx, place: Place, value: Operand, span: MirSpan) {
+    b.emit(Statement::Assign { place, rvalue: Rvalue::Use(value), span });
+}
+
+pub(super) fn order_tail(b: &mut BodyCtx, slots: LocalId, s: MirSpan) -> LocalId {
+    let at = slot_field(b, slots, word(0), ORDER, s);
+    b.value_local(Operand::Copy(at), Type::U32, s)
+}
+
+pub(super) fn next_ordered_row(
+    b: &mut BodyCtx, slots: LocalId, index: LocalId, advance: BlockId, s: MirSpan,
+) -> LocalId {
+    let offset = b.word_op(BinOp::CheckedAdd, Operand::copy_local(index), word(1), s);
+    let entry = Operand::Copy(slot_field(b, slots, offset, ORDER, s));
+    let live = b.value(Type::Bool, Rvalue::BinaryOp {
+        op: BinOp::Ne, lhs: entry.clone(), rhs: word(0),
+    }, s);
+    let bind = b.func.add_block();
+    // A hole has no row to write back. Skip directly to the increment.
+    b.fork(live, bind, advance, s);
+    b.cur_block = bind;
+    let row = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+    b.value_local(row, Type::U32, s)
+}
+
 struct OrderedIndex {
     rows: Rows,
     slots: Rows,
@@ -255,7 +302,7 @@ impl OrderedIndex {
             if is_text_key || !ctx.module.is_type_copy(val_ty) {
                 return Self {
                     rows: Rows::new_buffer(ctx, val_ty.clone(), at.clone().field(0)),
-                    slots: Rows::new_buffer(ctx, Type::U32, at.clone().field(1)),
+                    slots: Rows::new_buffer(ctx, slot_type(), at.clone().field(1)),
                     keys: Some(Rows::new_buffer(ctx, key_ty.clone(), at.field(2))),
                     key_ty,
                     is_text_key,
@@ -265,7 +312,7 @@ impl OrderedIndex {
         let rows_elem = if is_text_key || fields.len() == 1 { key_ty.clone() } else { elem };
         Self {
             rows: Rows::new_buffer(ctx, rows_elem, at.clone().field(0)),
-            slots: Rows::new_buffer(ctx, Type::U32, at.field(1)),
+            slots: Rows::new_buffer(ctx, slot_type(), at.field(1)),
             keys: None,
             key_ty,
             is_text_key,
@@ -369,7 +416,7 @@ impl OrderedIndex {
         b: &mut BodyCtx,
         view: &Place,
         s: MirSpan,
-    ) -> (Operand, Operand) {
+    ) -> (Operand, Operand, Operand) {
         let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
         let keys_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
         let cap = self.slots.len(b, s);
@@ -377,7 +424,7 @@ impl OrderedIndex {
         let hash = Self::hash_str(b, view.clone(), s);
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
-        let init = b.word_op(BinOp::BitAnd, hash, mask.clone(), s);
+        let init = b.word_op(BinOp::BitAnd, hash.clone(), mask.clone(), s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
             rvalue: Rvalue::Use(init),
@@ -390,7 +437,7 @@ impl OrderedIndex {
         let entry_local = b.new_temp(Type::U32, s);
         b.jumps(head);
         b.cur_block = head;
-        let entry_val = Operand::Copy(Place::local(slots_view).index(pos));
+        let entry_val = Operand::Copy(Place::local(slots_view).index(pos).field(BUCKET));
         b.emit(Statement::Assign {
             place: Place::local(entry_local),
             rvalue: Rvalue::Use(entry_val),
@@ -428,16 +475,15 @@ impl OrderedIndex {
         });
         b.jumps(head);
         b.cur_block = done;
-        (slot, Operand::copy_local(entry_local))
+        (slot, Operand::copy_local(entry_local), hash)
     }
 
-    fn probe_empty_slot(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, hash: Operand, s: MirSpan) -> Operand {
-        let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
+    fn probe_empty_slot(&self, b: &mut BodyCtx, slots_view: LocalId, hash: Operand, s: MirSpan) -> Operand {
         let cap = self.slots.len(b, s);
         let mask = b.word_op(BinOp::CheckedSub, cap, word(1), s);
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
-        let init = b.word_op(BinOp::BitAnd, hash, mask.clone(), s);
+        let init = b.word_op(BinOp::BitAnd, hash.clone(), mask.clone(), s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
             rvalue: Rvalue::Use(init),
@@ -448,7 +494,7 @@ impl OrderedIndex {
         let done = b.func.add_block();
         b.jumps(head);
         b.cur_block = head;
-        let entry = Operand::Copy(Place::local(slots_view).index(pos));
+        let entry = Operand::Copy(Place::local(slots_view).index(pos).field(BUCKET));
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -472,31 +518,7 @@ impl OrderedIndex {
         slot
     }
 
-    fn reindex_str(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
-        b.dense_loop(n, s, |b, i| {
-            self.slots.set(b, Operand::copy_local(i), word(0), s)
-        });
-        let keys_at = self.key_rows().at.clone();
-        let len = self.key_rows().len(b, s);
-        b.dense_loop(len, s, |b, i| {
-            let keys_view = ctx.buffer_view(b, keys_at.clone(), false, s);
-            let kv = ctx.buffer_view(b, Place::local(keys_view).index(i), false, s);
-            let h = Self::hash_str(b, Place::local(kv), s);
-            let slot = self.probe_empty_slot(ctx, b, h, s);
-            let entry = b.word_op(BinOp::CheckedAdd, Operand::copy_local(i), word(1), s);
-            self.slots.set(b, slot, entry, s);
-        });
-    }
-
-    fn reindex_any(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
-        if self.is_text_key {
-            self.reindex_str(ctx, b, n, s);
-        } else {
-            self.reindex(ctx, b, n, s);
-        }
-    }
-
-    fn probe(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, key: Operand, s: MirSpan) -> (Operand, Operand) {
+    fn probe(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, key: Operand, s: MirSpan) -> (Operand, Operand, Operand) {
         let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
         let key_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
         let cap = self.slots.len(b, s);
@@ -504,7 +526,7 @@ impl OrderedIndex {
         let hash = self.hash(b, key.clone(), s);
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
-        let init = b.word_op(BinOp::BitAnd, hash, mask.clone(), s);
+        let init = b.word_op(BinOp::BitAnd, hash.clone(), mask.clone(), s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
             rvalue: Rvalue::Use(init),
@@ -517,7 +539,7 @@ impl OrderedIndex {
         let entry_local = b.new_temp(Type::U32, s);
         b.jumps(head);
         b.cur_block = head;
-        let entry_val = Operand::Copy(Place::local(slots_view).index(pos));
+        let entry_val = Operand::Copy(Place::local(slots_view).index(pos).field(BUCKET));
         b.emit(Statement::Assign {
             place: Place::local(entry_local),
             rvalue: Rvalue::Use(entry_val),
@@ -566,26 +588,46 @@ impl OrderedIndex {
         });
         b.jumps(head);
         b.cur_block = done;
-        (slot, Operand::copy_local(entry_local))
+        (slot, Operand::copy_local(entry_local), hash)
     }
 
-    fn reindex(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
-        b.dense_loop(n, s, |b, i| {
-            self.slots.set(b, Operand::copy_local(i), word(0), s)
+    fn append_index(
+        &self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, slot: Operand, n: Operand, hash: Operand, s: MirSpan,
+    ) {
+        let slots = ctx.buffer_view(b, self.slots.at.clone(), true, s);
+        let cap = self.slots.len(b, s);
+        let tail = slot_field(b, slots, word(0), ORDER, s);
+        let next = b.word_op(BinOp::CheckedAdd, Operand::Copy(tail.clone()), word(1), s);
+        let inverse = b.word_op(BinOp::CheckedSub, n.clone(), word(1), s);
+        let cached = b.word_op(BinOp::CheckedSub, cap, n.clone(), s);
+        let bucket = slot_field(b, slots, slot, BUCKET, s);
+        let order = slot_field(b, slots, next.clone(), ORDER, s);
+        let position = slot_field(b, slots, inverse, METADATA, s);
+        let hash_slot = slot_field(b, slots, cached, METADATA, s);
+        set_field(b, bucket, n.clone(), s);
+        set_field(b, tail, next.clone(), s);
+        set_field(b, order, n.clone(), s);
+        set_field(b, position, next, s);
+        set_field(b, hash_slot, hash, s);
+        self.maybe_grow_and_reindex(ctx, b, n, s);
+    }
+
+    fn erase_index(&self, ctx: &mut MirLowerCtx<'_>, b: &mut BodyCtx, slot: Operand, unordered: bool, s: MirSpan) {
+        let Some(id) = ctx.hir.embedded_fn("map", "erase_index").and_then(|f| ctx.lookup_func(&f.def_id)) else {
+            ctx.unsupported_value(s, "missing standard ordered index deletion");
+            return;
+        };
+        let n = self.rows.len(b, s);
+        let slots = ctx.buffer_view(b, self.slots.at.clone(), true, s);
+        let param_ty = ctx.module.functions[id.index()].locals[0].ty.clone();
+        let loan = b.new_temp(param_ty, s);
+        b.emit(Statement::Assign {
+            place: Place::local(loan),
+            rvalue: Rvalue::Borrow { mutable: true, place: Place::local(slots) },
+            span: s,
         });
-        let len = self.key_rows().len(b, s);
-        let key_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
-        b.dense_loop(len, s, |b, i| {
-            let row_key = if self.keys.is_some() || !matches!(self.rows.elem, Type::Tuple(_)) {
-                Operand::Copy(Place::local(key_view).index(i))
-            } else {
-                Operand::Copy(Place::local(key_view).index(i).field(0))
-            };
-            let h = self.hash(b, row_key, s);
-            let slot = self.probe_empty_slot(ctx, b, h, s);
-            let entry = b.word_op(BinOp::CheckedAdd, Operand::copy_local(i), word(1), s);
-            self.slots.set(b, slot, entry, s);
-        });
+        let args = vec![Operand::move_local(loan), slot, n, Operand::Const(ConstValue::Bool(unordered))];
+        ctx.emit_direct_call(b, id, args, s);
     }
 
     fn maybe_grow_and_reindex(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
@@ -597,7 +639,7 @@ impl OrderedIndex {
             Type::Bool,
             Rvalue::BinaryOp {
                 op: BinOp::Ge,
-                lhs: n,
+                lhs: n.clone(),
                 rhs: limit,
             },
             s,
@@ -605,8 +647,25 @@ impl OrderedIndex {
         b.fork(full, grow, done, s);
         b.cur_block = grow;
         let next = b.word_op(BinOp::CheckedMul, cap.clone(), word(2), s);
-        b.dense_loop(cap, s, |b, _| self.slots.push(b, word(0), s));
-        self.reindex_any(ctx, b, next, s);
+        let zero = empty_slot(b, s);
+        b.dense_loop(cap.clone(), s, |b, _| self.slots.push(b, zero, s));
+        let slots = ctx.buffer_view(b, self.slots.at.clone(), true, s);
+        // New buckets are already empty. Keep logical order and inverse
+        // positions intact and re-home rows using only their stored hashes.
+        b.dense_loop(cap.clone(), s, |b, i| {
+            set_field(b, Place::local(slots).index(i).field(BUCKET), word(0), s);
+        });
+        b.dense_loop(n, s, |b, i| {
+            let entry = b.word_op(BinOp::CheckedAdd, Operand::copy_local(i), word(1), s);
+            let old = b.word_op(BinOp::CheckedSub, cap, entry.clone(), s);
+            let new = b.word_op(BinOp::CheckedSub, next, entry.clone(), s);
+            let hash = Operand::Copy(slot_field(b, slots, old, METADATA, s));
+            let dst = slot_field(b, slots, new, METADATA, s);
+            set_field(b, dst, hash.clone(), s);
+            let slot = self.probe_empty_slot(b, slots, hash, s);
+            let bucket = slot_field(b, slots, slot, BUCKET, s);
+            set_field(b, bucket, entry, s);
+        });
         b.jumps(done);
         b.cur_block = done;
     }
@@ -619,7 +678,7 @@ impl OrderedIndex {
         value: Option<Operand>,
         s: MirSpan,
     ) -> Operand {
-        let (slot, entry) = self.probe(ctx, b, key.clone(), s);
+        let (slot, entry, hash) = self.probe(ctx, b, key.clone(), s);
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -665,8 +724,7 @@ impl OrderedIndex {
             self.rows.push(b, row, s);
         }
         let n = self.rows.len(b, s);
-        self.slots.set(b, slot, n.clone(), s);
-        self.maybe_grow_and_reindex(ctx, b, n, s);
+        self.append_index(ctx, b, slot, n, hash, s);
         b.jumps(done);
         b.cur_block = done;
         vacant
@@ -681,6 +739,7 @@ fn field(row: Operand, index: u32) -> Operand {
 }
 
 struct EntryKey {
+    hash: Operand,
     slot: Operand,
     entry: Operand,
     owned_key: Option<LocalId>,
@@ -880,7 +939,7 @@ impl MirLowerCtx<'_> {
             }
             let min_slots = b.word_op(BinOp::CheckedMul, capacity.clone(), word(2), s);
             let cap = pow2_cap(b, min_slots, s);
-            let slots = Self::dense_storage(b, self.buffer_for_elem(Type::U32), cap.clone(), s);
+            let slots = Self::dense_storage(b, self.buffer_for_elem(slot_type()), cap.clone(), s);
             let operands = if let Some(val_ty) = fields.get(1) {
                 if text_key || !self.module.is_type_copy(val_ty) {
                     let values = Self::dense_storage(b, self.buffer_for_elem(val_ty.clone()), capacity.clone(), s);
@@ -904,7 +963,8 @@ impl MirLowerCtx<'_> {
                 span: s,
             });
             let map = OrderedIndex::new(self, Place::local(tmp), row, text_key);
-            b.dense_loop(cap, s, |b, _| map.slots.push(b, word(0), s));
+            let zero = empty_slot(b, s);
+            b.dense_loop(cap, s, |b, _| map.slots.push(b, zero, s));
             return Operand::move_local(tmp);
         }
         let elem = match ty {
@@ -981,7 +1041,7 @@ impl MirLowerCtx<'_> {
         elem: Type,
         test: Operand,
         s: MirSpan,
-        read: impl FnOnce(&Self, &mut BodyCtx) -> Operand,
+        read: impl FnOnce(&mut Self, &mut BodyCtx) -> Operand,
     ) -> Operand {
         let enum_id = self.ensure_option_enum(elem);
         let ty = Type::Enum(enum_id);
@@ -1135,7 +1195,7 @@ impl MirLowerCtx<'_> {
         val_arg: &HirExpr,
         s: MirSpan,
     ) -> Operand {
-        let EntryKey { slot, entry, owned_key, str_view, scalar_key } = key;
+        let EntryKey { slot, entry, hash, owned_key, str_view, scalar_key } = key;
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -1198,14 +1258,13 @@ impl MirLowerCtx<'_> {
             map.rows.push(b, row, s);
         }
         let n = map.rows.len(b, s);
-        map.slots.set(b, slot, n.clone(), s);
         let inserted_idx = b.word_op(BinOp::CheckedSub, n.clone(), word(1), s);
         b.emit(Statement::Assign {
             place: Place::local(idx_dst),
             rvalue: Rvalue::Use(inserted_idx),
             span: s,
         });
-        map.maybe_grow_and_reindex(self, b, n, s);
+        map.append_index(self, b, slot, n, hash, s);
         b.jumps(join);
 
         b.cur_block = join;
@@ -1302,22 +1361,22 @@ impl MirLowerCtx<'_> {
                         } else {
                             (None, self.as_view(b, &entry_args[0].value, false, s))
                         };
-                        let (slot, entry) = map.probe_str(self, b, &view, s);
+                        let (slot, entry, hash) = map.probe_str(self, b, &view, s);
                         return Some(self.finish_map_entry(
                             b,
                             &map,
-                            EntryKey { slot, entry, owned_key, str_view: Some(view), scalar_key: None },
+                            EntryKey { slot, entry, hash, owned_key, str_view: Some(view), scalar_key: None },
                             method,
                             &args[0].value,
                             s,
                         ));
                     }
                     let key = self.collection_arg(b, &entry_args[0].value, s);
-                    let (slot, entry) = map.probe(self, b, key.clone(), s);
+                    let (slot, entry, hash) = map.probe(self, b, key.clone(), s);
                     return Some(self.finish_map_entry(
                         b,
                         &map,
-                        EntryKey { slot, entry, owned_key: None, str_view: None, scalar_key: Some(key) },
+                        EntryKey { slot, entry, hash, owned_key: None, str_view: None, scalar_key: Some(key) },
                         method,
                         &args[0].value,
                         s,
@@ -1341,6 +1400,7 @@ impl MirLowerCtx<'_> {
             let map = OrderedIndex::new(self, map_place, row, text_key);
             let slot = Operand::Copy(e_place.clone().field(1));
             let entry = Operand::Copy(e_place.clone().field(2));
+            let hash = Operand::Copy(e_place.clone().field(4));
             let key_place = e_place.field(3);
             let (owned_key, scalar_key) = if text_key {
                 let tmp = b.new_temp(self.place_ty(&b.func, &key_place), s);
@@ -1356,7 +1416,7 @@ impl MirLowerCtx<'_> {
             return Some(self.finish_map_entry(
                 b,
                 &map,
-                EntryKey { slot, entry, owned_key, str_view: None, scalar_key },
+                EntryKey { slot, entry, hash, owned_key, str_view: None, scalar_key },
                 method,
                 &args[0].value,
                 s,
@@ -1453,8 +1513,9 @@ impl MirLowerCtx<'_> {
                         keys.clear(self, b, s);
                     }
                     let n = m.slots.len(b, s);
+                    let zero = empty_slot(b, s);
                     b.dense_loop(n, s, |b, i| {
-                        m.slots.set(b, Operand::copy_local(i), word(0), s)
+                        m.slots.set(b, Operand::copy_local(i), zero, s)
                     });
                 }
                 unit
@@ -1873,7 +1934,7 @@ impl MirLowerCtx<'_> {
                         unit
                     });
                 }
-                let (slot, entry) = map.probe(self, b, key.clone(), s);
+                let (slot, entry, hash) = map.probe(self, b, key.clone(), s);
                 if method == "entry" {
                     let Ty::Map(_, _) = source else { unreachable!() };
                     let map_ty = self.place_ty(&b.func, &at);
@@ -1896,7 +1957,7 @@ impl MirLowerCtx<'_> {
                         place: Place::local(etmp),
                         rvalue: Rvalue::Aggregate {
                             kind: AggregateKind::Tuple,
-                            operands: vec![Operand::move_local(rtmp), slot, entry, key],
+                            operands: vec![Operand::move_local(rtmp), slot, entry, key, hash],
                         },
                         span: s,
                     });
@@ -1920,9 +1981,8 @@ impl MirLowerCtx<'_> {
                     b.fork(present.clone(), remove, done, s);
                     b.cur_block = remove;
                     let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-                    rows.remove_and_drop(self, b, i, method == "swap_remove", s);
-                    let cap = map.slots.len(b, s);
-                    map.reindex(self, b, cap, s);
+                    map.erase_index(self, b, slot, method == "swap_remove", s);
+                    rows.remove_and_drop(self, b, i, true, s);
                     b.jumps(done);
                     b.cur_block = done;
                     return Some(present);
@@ -1950,17 +2010,14 @@ impl MirLowerCtx<'_> {
                         });
                         this.read_place_op(&b.func, Place::local(rtmp))
                     } else if let Some(ref keys) = map.keys {
-                        keys.remove_and_drop(this, b, i.clone(), method == "swap_remove", s);
-                        let val = rows.take_remove(this, b, i, method == "swap_remove", s);
-                        let cap = map.slots.len(b, s);
-                        map.reindex(this, b, cap, s);
-                        val
+                        map.erase_index(this, b, slot, method == "swap_remove", s);
+                        keys.remove_and_drop(this, b, i.clone(), true, s);
+                        rows.take_remove(this, b, i, true, s)
                     } else {
                         let row = rows.get(this, b, i.clone(), s);
                         if method != "get" {
-                            rows.remove_raw(b, i, method == "swap_remove", s);
-                            let cap = map.slots.len(b, s);
-                            map.reindex(this, b, cap, s);
+                            map.erase_index(this, b, slot, method == "swap_remove", s);
+                            rows.remove_raw(b, i, true, s);
                         }
                         field(row, 1)
                     }
@@ -1980,7 +2037,7 @@ impl MirLowerCtx<'_> {
         value: Option<Operand>,
         s: MirSpan,
     ) -> Operand {
-        let (slot, entry) = map.probe_str(self, b, view, s);
+        let (slot, entry, hash) = map.probe_str(self, b, view, s);
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -2015,8 +2072,7 @@ impl MirLowerCtx<'_> {
             map.rows.push(b, val, s);
         }
         let n = key_rows.len(b, s);
-        map.slots.set(b, slot, n.clone(), s);
-        map.maybe_grow_and_reindex(self, b, n, s);
+        map.append_index(self, b, slot, n, hash, s);
         b.jumps(done);
         b.cur_block = done;
         vacant
@@ -2108,7 +2164,7 @@ impl MirLowerCtx<'_> {
                 let v = self.as_view(b, &args[0].value, false, s);
                 (self.copy_str_to_string(b, &v, s), v)
             };
-            let (slot, entry) = map.probe_str(self, b, &view, s);
+            let (slot, entry, hash) = map.probe_str(self, b, &view, s);
             let map_ty = self.place_ty(&b.func, &map_place);
             let ref_ty = Type::Ref {
                 mutable: true,
@@ -2128,13 +2184,14 @@ impl MirLowerCtx<'_> {
                 Type::U32,
                 Type::U32,
                 Type::Table(self.buffer_type(&Ty::String).0),
+                Type::U32,
             ]);
             let etmp = b.new_temp(entry_ty, s);
             b.emit(Statement::Assign {
                 place: Place::local(etmp),
                 rvalue: Rvalue::Aggregate {
                     kind: AggregateKind::Tuple,
-                    operands: vec![Operand::move_local(rtmp), slot, entry, owned_key],
+                    operands: vec![Operand::move_local(rtmp), slot, entry, owned_key, hash],
                 },
                 span: s,
             });
@@ -2142,7 +2199,7 @@ impl MirLowerCtx<'_> {
         }
 
         let view = self.as_view(b, &args[0].value, false, s);
-        let (_, entry) = map.probe_str(self, b, &view, s);
+        let (slot, entry, _) = map.probe_str(self, b, &view, s);
         let present = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -2161,9 +2218,8 @@ impl MirLowerCtx<'_> {
             b.fork(present.clone(), remove, done, s);
             b.cur_block = remove;
             let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-            map.rows.remove_and_drop(self, b, i, method == "swap_remove", s);
-            let cap = map.slots.len(b, s);
-            map.reindex_any(self, b, cap, s);
+            map.erase_index(self, b, slot, method == "swap_remove", s);
+            map.rows.remove_and_drop(self, b, i, true, s);
             b.jumps(done);
             b.cur_block = done;
             return present;
@@ -2193,11 +2249,9 @@ impl MirLowerCtx<'_> {
             } else if method == "get" {
                 map.rows.get(this, b, i, s)
             } else {
-                map.key_rows().remove_and_drop(this, b, i.clone(), method == "swap_remove", s);
-                let val = map.rows.take_remove(this, b, i, method == "swap_remove", s);
-                let cap = map.slots.len(b, s);
-                map.reindex_any(this, b, cap, s);
-                val
+                map.erase_index(this, b, slot, method == "swap_remove", s);
+                map.key_rows().remove_and_drop(this, b, i.clone(), true, s);
+                map.rows.take_remove(this, b, i, true, s)
             }
         })
     }

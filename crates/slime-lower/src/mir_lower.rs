@@ -1804,7 +1804,7 @@ impl<'a> MirLowerCtx<'a> {
                     self.lower_checked_ty(k)
                 };
                 let val_ty = self.lower_checked_ty(v);
-                let slots_ty = Type::Table(self.buffer_for_elem(Type::U32).0);
+                let slots_ty = Type::Table(self.buffer_for_elem(collections::slot_type()).0);
                 if text_key || !self.module.is_type_copy(&val_ty) {
                     Type::Tuple(vec![
                         Type::Table(self.buffer_for_elem(val_ty).0),
@@ -1834,6 +1834,7 @@ impl<'a> MirLowerCtx<'a> {
                     Type::U32,
                     Type::U32,
                     key_ty,
+                    Type::U32,
                 ])
             }
             Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => Type::Struct(self.span_struct_id(ty)),
@@ -1873,7 +1874,7 @@ impl<'a> MirLowerCtx<'a> {
                 let key_ty = fields.remove(0);
                 Type::Tuple(vec![
                     Type::Table(self.buffer_for_elem(key_ty).0),
-                    Type::Table(self.buffer_for_elem(Type::U32).0),
+                    Type::Table(self.buffer_for_elem(collections::slot_type()).0),
                 ])
             }
             Ty::Table(t) => {
@@ -5860,12 +5861,21 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Type::Table(etid) => {
                     let elem = self.module.table_types[etid.index()].elem_ty.clone();
-                    let len_local = bc.new_temp(Type::U32, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(len_local),
-                        rvalue: Rvalue::TableLen { table: place.clone() },
-                        span,
-                    });
+                    // Ordered maps and sets walk the sparse logical order, then
+                    // bind the corresponding dense row for reads and writeback.
+                    let order = matches!(source, Ty::Map(..) | Ty::Set(_))
+                        .then(|| self.buffer_view(bc, full_place.clone().field(1), false, span));
+                    let len_local = if let Some(slots) = order {
+                        collections::order_tail(bc, slots, span)
+                    } else {
+                        let len = bc.new_temp(Type::U32, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(len),
+                            rvalue: Rvalue::TableLen { table: place.clone() },
+                            span,
+                        });
+                        len
+                    };
                     let idx_local = bc.new_temp(Type::U32, span);
                     bc.emit(Statement::Assign {
                         place: Place::local(idx_local),
@@ -5896,8 +5906,13 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     bc.cur_block = body_bb;
                     bc.terminated = false;
+                    let advance = order.map(|_| bc.func.add_block()).unwrap_or(step_bb);
+                    let row_index = match order {
+                        Some(slots) => collections::next_ordered_row(bc, slots, idx_local, advance, span),
+                        None => idx_local,
+                    };
                     let tbl_wb = if matches!(source, Ty::Map(..) | Ty::Set(_) | Ty::String | Ty::VecList(_)) {
-                        self.bind_collection_row(bc, full_place, idx_local, binders, &source, span)
+                        self.bind_collection_row(bc, full_place, row_index, binders, &source, span)
                     } else {
                         let (_, tid) = self.ensure_table_type(elem.clone());
                         if let Some((_, id_pat)) = binders.first() {
@@ -5948,6 +5963,10 @@ impl<'a> MirLowerCtx<'a> {
                     if let Some(ref w) = tbl_wb {
                         self.emit_loop_writeback(bc, w, span);
                     }
+                    if advance != step_bb {
+                        bc.jumps(advance);
+                        bc.cur_block = advance;
+                    }
                     bc.emit(Statement::Assign {
                         place: Place::local(idx_local),
                         rvalue: Rvalue::BinaryOp {
@@ -5957,7 +5976,7 @@ impl<'a> MirLowerCtx<'a> {
                         },
                         span,
                     });
-                    bc.func.block_mut(step_bb).set_term(Terminator::Goto(head_bb));
+                    bc.jumps(head_bb);
                     bc.cur_block = exit_bb;
                     bc.terminated = false;
                 }
