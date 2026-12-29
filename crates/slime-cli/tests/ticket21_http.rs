@@ -77,6 +77,7 @@ fn run_bin(bin: &Path, grant_net: Option<&str>) -> std::process::Output {
     } else {
         cmd.env_remove("SLIME_GRANT_NET");
     }
+    cmd.stderr(Stdio::inherit());
     cmd.output().expect("run binary")
 }
 

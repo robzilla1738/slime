@@ -1,10 +1,7 @@
 name: R19 targeted debug
 on:
-  workflow_dispatch:
-    inputs:
-      cmd:
-        required: true
-        default: cargo test --locked --no-fail-fast -p slime-cli --test ticket21_http http_client_get_post_limits_grants_and_tls_verification -- --nocapture
+  push:
+    branches: ['v0.1.0/r19-debug']
 permissions:
   contents: read
 jobs:
@@ -26,4 +23,4 @@ jobs:
       - name: Run
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: ${{ inputs.cmd }}
+        run: cargo test --locked --no-fail-fast -p slime-cli --test ticket21_http http_client_get_post_limits_grants_and_tls_verification -- --nocapture
