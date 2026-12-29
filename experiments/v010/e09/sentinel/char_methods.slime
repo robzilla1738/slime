@@ -1,0 +1,8 @@
+test "char probes" {
+    let c = 'a'
+    assert c == 'a'
+    let s = "abc"
+    let cs = s.chars()
+    assert cs.len() == 3
+    assert cs[0usize] == 'a'
+}
