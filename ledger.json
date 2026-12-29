@@ -43,23 +43,6 @@
    "since": "2026-12-29T05:24:23Z",
    "until": "2026-12-29T17:24:23Z"
   },
-  "F01": {
-   "agent": "vale",
-   "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
-   "commit": "abbf0869717ee3562e73fa02d4170ad55f81bef3",
-   "evidence": "docs/v0.1.0/evidence/orders/F01/README.md",
-   "returned": "check_selection/check_frame accept canonical-invalid types because embedded query/selected_ids use Python equality: query {radius:1.0,x:10.0,y:10.0} or {radius:true,x:10,y:10}, and frame selected_ids [7.0,11.0], return True despite CONTRACT \u00a71 ('booleans are never integers', integers never floats), \u00a73 query and \u00a75 u32 selected_ids (repro: sys.path bench/v008/oracle, snap ids 7/11 at d=1 from q radius 1 at 10,10, modify rank_locations/result query or build_frame query+selected_ids, call check_selection/check_frame). Also evidence README commits personal paths (/Users/robert/Code/slime/.swarm/env-ssd.sh and /Volumes/1TB/slime-swarm/targets/vale), forbidden by AGENTS.md.",
-   "since": "2026-12-29T05:14:08Z",
-   "submitted": "2026-12-29T05:29:24Z",
-   "until": "2026-12-29T17:33:48Z",
-   "writes": [
-    "apps/dispatch/README.md",
-    "apps/dispatch/live",
-    "apps/dispatch/replay",
-    "bench/v008/oracle",
-    "packages/dispatch_score"
-   ]
-  },
   "H02": {
    "agent": "reed",
    "branch": "v0.1.0/work/H02-agree-twelve-shared-interfaces-first",
@@ -273,6 +256,22 @@
    "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
    "since": "2026-12-29T05:22:05Z",
    "submitted": "2026-12-29T05:34:23Z"
+  },
+  "F01": {
+   "agent": "vale",
+   "branch": "v0.1.0/work/F01-write-the-dispatch-live-oracle-first",
+   "commit": "f00c26cfb9907d3b9cd556e6d130d39e7bda8530",
+   "evidence": "docs/v0.1.0/evidence/orders/F01/README.md",
+   "returned": "check_selection/check_frame accept canonical-invalid types because embedded query/selected_ids use Python equality: query {radius:1.0,x:10.0,y:10.0} or {radius:true,x:10,y:10}, and frame selected_ids [7.0,11.0], return True despite CONTRACT \u00a71 ('booleans are never integers', integers never floats), \u00a73 query and \u00a75 u32 selected_ids (repro: sys.path bench/v008/oracle, snap ids 7/11 at d=1 from q radius 1 at 10,10, modify rank_locations/result query or build_frame query+selected_ids, call check_selection/check_frame). Also evidence README commits personal paths (/Users/robert/Code/slime/.swarm/env-ssd.sh and /Volumes/1TB/slime-swarm/targets/vale), forbidden by AGENTS.md.",
+   "since": "2026-12-29T05:14:08Z",
+   "submitted": "2026-12-29T05:37:11Z",
+   "writes": [
+    "apps/dispatch/README.md",
+    "apps/dispatch/live",
+    "apps/dispatch/replay",
+    "bench/v008/oracle",
+    "packages/dispatch_score"
+   ]
   },
   "H01": {
    "agent": "kestrel",
