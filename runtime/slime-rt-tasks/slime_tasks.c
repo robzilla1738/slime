@@ -10,7 +10,6 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#include <stdatomic.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
@@ -26,6 +25,7 @@
 #endif
 #endif
 
+#include <stdatomic.h>
 #include "slime_tasks.h"
 #include <stdio.h>
 
