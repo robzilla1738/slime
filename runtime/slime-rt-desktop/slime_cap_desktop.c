@@ -9,6 +9,8 @@
  *     Optional `SLIME_DESKTOP_RECORD=<path>` records events to an `SLMD` file.
  *     Optional `SLIME_DESKTOP_PREFER_X11=1` / `SLIME_DESKTOP_PREFER_WL=1`.
  *     Optional `SLIME_DESKTOP_SOFTWARE=1`.
+ *   - `SLIME_DESKTOP_PROMPT=1` or a Windows Start Menu request -> ask once
+ *     for this process. An explicit deny always takes precedence.
  *   - Otherwise                     -> denied provider (`SLIME_IO_ERR_PERMISSION_DENIED`).
  *
  * Only compiled and linked into binaries that actually call `@slime_cap_desktop_*`
@@ -23,6 +25,10 @@
 #endif
 
 #include "slime_desktop_v1.h"
+
+#if defined(SLIME_HAS_SDL3)
+#include <SDL3/SDL_messagebox.h>
+#endif
 
 #include <limits.h>
 #include <pthread.h>
@@ -159,6 +165,44 @@ static uint8_t *read_all_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+#if defined(SLIME_HAS_SDL3)
+/* SDL_IsMainThread cannot identify a worker before the video subsystem starts.
+ * Capture the executable's initial thread before any Slime tasks can spawn. */
+static pthread_t desktop_main_thread;
+__attribute__((constructor)) static void remember_desktop_thread(void) {
+    desktop_main_thread = pthread_self();
+}
+#endif
+
+static int desktop_granted(void) {
+    if (getenv("SLIME_GRANT_DESKTOP")) return env_truthy("SLIME_GRANT_DESKTOP");
+#if defined(SLIME_HAS_SDL3)
+    int requested = env_truthy("SLIME_DESKTOP_PROMPT");
+#if defined(_WIN32)
+    /* A Start Menu shortcut can supply arguments but no private environment. */
+    requested |= __argc > 1 && strcmp(__argv[1], "--slime-request-desktop") == 0;
+#endif
+    if (!requested || !pthread_equal(pthread_self(), desktop_main_thread)) return 0;
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,
+         0, "Don't Allow"},
+        {0, 1, "Allow Once"},
+    };
+    const SDL_MessageBoxData dialog = {
+        .flags = SDL_MESSAGEBOX_INFORMATION,
+        .title = "Allow desktop access?",
+        .message = "This app can open windows, receive your input and use the clipboard "
+                   "until you quit. You choose which files it can open or save.",
+        .numbuttons = 2,
+        .buttons = buttons,
+    };
+    int choice = 0;
+    return SDL_ShowMessageBox(&dialog, &choice) && choice == 1;
+#else
+    return 0;
+#endif
+}
+
 static void init_desktop(void) {
     const char *replay = getenv("SLIME_DESKTOP_REPLAY");
     if (replay && replay[0] != '\0') {
@@ -177,7 +221,7 @@ static void init_desktop(void) {
             return;
         }
     }
-    if (env_truthy("SLIME_GRANT_DESKTOP")) {
+    if (desktop_granted()) {
         uint32_t opts = 0u;
         if (env_truthy("SLIME_DESKTOP_PREFER_X11")) opts |= SLIME_DESKTOP_FLAG_PREFER_X11;
         if (env_truthy("SLIME_DESKTOP_PREFER_WL"))  opts |= SLIME_DESKTOP_FLAG_PREFER_WL;
@@ -488,6 +532,15 @@ int32_t slime_cap_desktop_draw_text(
 ) {
     return (int32_t)slime_desktop_draw_text(
         cap_desktop(), win, (const char *)ptr, (size_t)len, x, y, font_px, rgba_from_u32(color), flags);
+}
+
+float slime_cap_desktop_text_width(
+    uint64_t win, const uint8_t *ptr, uint64_t len, float font_px, uint32_t flags
+) {
+    float width = 0.0f, height = 0.0f;
+    (void)slime_desktop_measure_text(
+        cap_desktop(), win, (const char *)ptr, (size_t)len, font_px, flags, &width, &height);
+    return width;
 }
 
 int32_t slime_cap_desktop_text_input_start(uint64_t win, float x, float y, float w, float h) {

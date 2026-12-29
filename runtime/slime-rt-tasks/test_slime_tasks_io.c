@@ -1,5 +1,4 @@
-/* Run a whole reactor on a single worker. A blocking fallback on any of
- * these waits would prevent the sibling that releases it from running. */
+/* Exercise the reactor on a single worker and race nested joins on two. */
 #include "slime_tasks.h"
 #include <assert.h>
 #include <stdio.h>
@@ -99,6 +98,40 @@ static void test_reuse(slime_task_pool_t *pool) {
         close(fd[0]);
     }
 }
+
+/* No parked-count barrier. The I/O thread may wake the reader before it
+ * switches out, and the reader may finish as its parent enters join. */
+static slime_task_poll_t rearm_and_join(slime_task_frame_t *frame, void *arg) {
+    slime_task_pool_t *pool = arg;
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    for (unsigned i = 0; i < 512; ++i) {
+        bool idle = i % 8 == 0;
+        bool preloaded = i % 2 != 0;
+        uint8_t token = (uint8_t)i;
+        wait_t w = {fd[0], POLLIN, UINT64_MAX, 1, 0};
+        if (!preloaded) {
+            w.deadline = slime_monotonic_now_ns() + (idle ? 500000ULL : 2000000000ULL);
+        }
+        slime_task_scope_t *child = slime_task_scope_create(pool);
+        if (preloaded) assert(write(fd[1], &token, 1) == 1);
+        assert(slime_task_scope_spawn_fiber(child, 0, "rearm", wait_step, &w));
+        if (!idle && !preloaded) assert(write(fd[1], &token, 1) == 1);
+        join(child);
+        if (idle) {
+            /* A queued event from the preceding write must not match this wait. */
+            assert(w.result == -2 && !w.ready && slime_monotonic_now_ns() >= w.deadline);
+        } else {
+            uint8_t byte;
+            assert(w.result == 0 && w.ready == POLLIN);
+            assert(recv(fd[0], &byte, 1, MSG_DONTWAIT) == 1 && byte == token);
+        }
+    }
+    close(fd[0]);
+    close(fd[1]);
+    assert(!frame->cancelled);
+    return SLIME_POLL_COMPLETED;
+}
 #endif
 
 int main(void) {
@@ -110,7 +143,14 @@ int main(void) {
     test_shared_fd(pool);
     test_reuse(pool);
     slime_task_pool_destroy(pool);
-    puts("PASS fiber I/O: shared fd, deadlines, cancellation, reuse, EOF");
+    pool = slime_task_pool_create(2, NULL, NULL);
+    assert(pool);
+    slime_task_scope_t *parent = slime_task_scope_create(pool);
+    assert(slime_task_scope_spawn_fiber(parent, 0, "parent", rearm_and_join, pool));
+    join(parent);
+    assert(!slime_task_pool_parked_count(pool));
+    slime_task_pool_destroy(pool);
+    puts("PASS fiber I/O: shared fd, deadlines, cancellation, reuse, EOF, nested rearm");
 #endif
     return 0;
 }

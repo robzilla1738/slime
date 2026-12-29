@@ -32,6 +32,8 @@ There is no `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`
 - **Float (`FLOAT_LIT`):** `[0-9_]+ '.' [0-9_]+ ([eE][+-]?[0-9_]+)? ('f32'|'f64')?` or scientific notation without dot. Trailing-dot floats (`1.`) are illegal. Unsuffixed floats default to `f32`.
 - **String / Raw / Char / Bool / Interpolation:** `"..."` (escapes `\n \r \t \\ \" \' \0 \xHH \u{H+}`), `r"..."` / `r#"..."#`, `'c'` (Unicode scalar `char`), `true`, `false`. Under `edition = "0.5"`, double-quoted strings interpolate `{expr}` and format specs (`:x`, `:X`, `:b`, `:.N`), with `{{`/`}}` for literal braces; interpolation always evaluates to owned `String` (pre-sized buffer, `E0301` if assigned to `str`). Under `edition = "0.4"`, bare `{ident}` emits `W0101` (`slime fix --edition 0.5`).
 
+Fixed precision formatting (`:.N`) rounds the scaled magnitude to the nearest integer. Exact halves go to the even neighbour, so `"{78.125f64:.2}"` prints `78.12` and `"{0.375f64:.2}"` prints `0.38`. The explicit arithmetic function `round` still takes ties away from zero.
+
 ### 1.4 Punctuation & Precedence
 ```text
 Delimiters:   (  )  {  }  [  ]  ,  :  ;  .  @  ?

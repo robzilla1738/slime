@@ -160,6 +160,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Desktop", "desktopwindow_push_clip") => "slime_cap_desktop_push_clip",
         ("Desktop", "desktopwindow_pop_clip") => "slime_cap_desktop_pop_clip",
         ("Desktop", "desktopwindow_draw_text") => "slime_cap_desktop_draw_text",
+        ("Desktop", "desktopwindow_text_width") => "slime_cap_desktop_text_width",
         ("Desktop", "desktopwindow_text_input_start") => "slime_cap_desktop_text_input_start",
         ("Desktop", "desktopwindow_text_input_stop") => "slime_cap_desktop_text_input_stop",
         ("Desktop", "desktopwindow_a11y_begin") => "slime_cap_desktop_a11y_begin",
@@ -445,6 +446,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_desktop_draw_text" => {
                 format!("declare i32 @{sym}(i64, ptr, i64, float, float, float, i32, i32) nounwind")
+            }
+            "slime_cap_desktop_text_width" => {
+                format!("declare float @{sym}(i64, ptr, i64, float, i32) nounwind")
             }
             "slime_cap_desktop_a11y_begin" | "slime_cap_desktop_menu_begin" => {
                 format!("declare void @{sym}(i64) nounwind")
@@ -2000,6 +2004,18 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, float {x}, float {y}, float {w}, float {ht})");
                 if let Some(d) = dst {
                     self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            ("Desktop", "desktopwindow_text_width") => {
+                let (h, _) = self.eval_operand(&args[0])?;
+                let (tp, tl) = self.cap_slice_parts(&args[1])?;
+                let (px, _) = self.eval_operand(&args[2])?;
+                let (fl, _) = self.eval_operand(&args[3])?;
+                let width = self.next_tmp();
+                let _ = writeln!(self.out, "  {width} = call float @{sym}(i64 {h}, ptr {tp}, i64 {tl}, float {px}, i32 {fl})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &width);
                 }
             }
             ("Desktop", "desktopwindow_draw_text") => {

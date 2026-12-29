@@ -10419,6 +10419,7 @@ fn collect_mut_free_locals_expr(
                     | "push_str"
                     | "push_scalar"
                     | "pop"
+                    | "next"
                     | "clear"
                     | "reserve"
                     | "insert"

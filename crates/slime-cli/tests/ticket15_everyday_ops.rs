@@ -94,6 +94,23 @@ fn main() -> i32 {
     let joined: String = parts.iter().collect()
     assert joined.as_str() == "xy"
 
+    // Take the front element and leave the rest in order.
+    let mut columns = "one,,three".split(",")
+    let Some(first) = columns.next() else { return 1 }
+    let Some(second) = columns.next() else { return 1 }
+    assert first == "one" && second == ""
+    assert columns.len() == 1usize && columns[0usize] == "three"
+    assert columns.next().unwrap() == "three"
+    assert columns.next().is_none()
+    assert columns.next().is_none()
+
+    let mut names: Vec<String> = Vec.new()
+    names.push(String.from("a"))
+    names.push(String.from("b"))
+    let mut name = names.next().unwrap()
+    name.push_str("!")
+    assert name == "a!" && names.pop().unwrap() == "b"
+
     // Text + String.from_utf8 validation
     let mut ok_bytes: Vec<u8> = Vec.new()
     ok_bytes.push(104u8)

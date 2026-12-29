@@ -99,6 +99,32 @@ pub fn is_windows_triple(triple: &str) -> bool {
     triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"))
 }
 
+/// AccessKit include and library directories used when linking a native Desktop app.
+pub fn find_native_accesskit(is_apple: bool) -> Option<(PathBuf, PathBuf)> {
+    let mut ak_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(dir) = std::env::var_os("SLIME_ACCESSKIT_DIR") {
+        let root = PathBuf::from(dir);
+        ak_candidates.push((root.join("include"), root.join("lib")));
+        if is_apple && cfg!(target_arch = "aarch64") {
+            ak_candidates.push((root.join("include"), root.join("lib/macos/arm64/static")));
+        }
+    }
+    if is_apple && cfg!(target_arch = "aarch64") {
+        if let Some(home) = std::env::var_os("HOME") {
+            let root = PathBuf::from(home).join(".cache/slime-desktop/accesskit-c-0.24.0");
+            ak_candidates.push((root.join("include"), root.join("lib/macos/arm64/static")));
+        }
+    }
+    ak_candidates.push((
+        PathBuf::from("/opt/slime-desktop/prefix/include"),
+        PathBuf::from("/opt/slime-desktop/prefix/lib"),
+    ));
+    ak_candidates.into_iter().find(|(inc, lib)| {
+        inc.join("accesskit.h").is_file()
+            && (lib.join("libaccesskit.a").is_file() || lib.join("libaccesskit.so").is_file())
+    })
+}
+
 fn find_windows_accesskit(triple: &str, roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
     let arch_sub = triple
         .starts_with("x86_64-")
@@ -649,28 +675,7 @@ pub fn compile_native_with_units(
                 cap_link_args.push("-Wl,-rpath,/opt/slime-desktop/prefix/lib".to_owned());
             }
         }
-        let mut ak_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
-        if let Some(dir) = std::env::var_os("SLIME_ACCESSKIT_DIR") {
-            let root = PathBuf::from(dir);
-            ak_candidates.push((root.join("include"), root.join("lib")));
-            if is_apple && cfg!(target_arch = "aarch64") {
-                ak_candidates.push((root.join("include"), root.join("lib/macos/arm64/static")));
-            }
-        }
-        if is_apple && cfg!(target_arch = "aarch64") {
-            if let Some(home) = std::env::var_os("HOME") {
-                let root = PathBuf::from(home).join(".cache/slime-desktop/accesskit-c-0.24.0");
-                ak_candidates.push((root.join("include"), root.join("lib/macos/arm64/static")));
-            }
-        }
-        ak_candidates.push((
-            PathBuf::from("/opt/slime-desktop/prefix/include"),
-            PathBuf::from("/opt/slime-desktop/prefix/lib"),
-        ));
-        if let Some((ak_inc, ak_lib)) = ak_candidates.into_iter().find(|(inc, lib)| {
-            inc.join("accesskit.h").is_file()
-                && (lib.join("libaccesskit.a").is_file() || lib.join("libaccesskit.so").is_file())
-        }) {
+        if let Some((ak_inc, ak_lib)) = find_native_accesskit(is_apple) {
             cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
             cap_cflags.push(format!("-I{}", ak_inc.display()));
             if is_apple && ak_lib.join("libaccesskit.a").is_file() {

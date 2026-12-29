@@ -1,0 +1,132 @@
+{
+  "date": "2026-12-28",
+  "host": "Apple M5 Max, macOS 27.3.1 arm64",
+  "toolchain": {
+    "python": "3.15.3",
+    "slime": "0.0.10",
+    "clang": "23.1.8"
+  },
+  "timeout_seconds": 5,
+  "source_sha256": {
+    "parked_readers.py": "d348118b26fd8a9cc6f30c750d78f7d5d504da53e3eb5ec3848505101f15e81c",
+    "parked_readers.slime": "099171da0bbc1fab0b2e0ccd643ad74410aea3f6cdf850611e318dc77f1efdac",
+    "loopback_control.py": "e71576c2fe54de0bf0a7fd17c0fba004f1488a31eefcb41a328d297c79933141",
+    "parked_readers": "abcb8cb824ad4817eb9a6bacafa5a93560c14062e22a7912e8ff2a89587656d2"
+  },
+  "slime": [
+    {
+      "loopback_time_wait_before": 74,
+      "loopback_time_wait_after": 4168,
+      "largest_single_port_time_wait_after": 4098,
+      "result": {
+        "readers": 4095,
+        "park_ms": 1746.641,
+        "parked_rss_kib": 71376,
+        "parked_threads": 20,
+        "probe_connect_ms": 0.377,
+        "probe_ms": 0.54,
+        "probe_reused_port": false,
+        "drain_ms": 85.346,
+        "reader_state_at_join": "CLOSE_WAIT",
+        "before_close_connect_ms": 0.374,
+        "before_close_ms": 0.503,
+        "before_close_reused_port": false,
+        "client_close_ms": 8.741,
+        "drained_rss_kib": 6128,
+        "after_close_connect_ms": 21.689,
+        "after_close_ms": 21.829,
+        "after_close_reused_port": false,
+        "verified_echoes": 4098
+      }
+    },
+    {
+      "loopback_time_wait_before": 4872,
+      "loopback_time_wait_after": 8467,
+      "largest_single_port_time_wait_after": 4098,
+      "result": {
+        "readers": 4095,
+        "park_ms": 7727.741,
+        "parked_rss_kib": 71408,
+        "parked_threads": 20,
+        "probe_connect_ms": 0.435,
+        "probe_ms": 0.791,
+        "probe_reused_port": false,
+        "drain_ms": 149.452,
+        "reader_state_at_join": "CLOSE_WAIT",
+        "before_close_connect_ms": 0.462,
+        "before_close_ms": 0.817,
+        "before_close_reused_port": false,
+        "client_close_ms": 24.254,
+        "drained_rss_kib": 6160,
+        "after_close_connect_ms": 32.838,
+        "after_close_ms": 33.219,
+        "after_close_reused_port": false,
+        "verified_echoes": 4098
+      }
+    }
+  ],
+  "python_only": {
+    "loopback_time_wait_before": 28,
+    "loopback_time_wait_after": 4128,
+    "largest_single_port_time_wait_after": 4098,
+    "result": {
+      "clients": 4095,
+      "unrelated": 0,
+      "parked_connect_ms": 0.227,
+      "parked_state": "ESTABLISHED",
+      "parked_reused_port": false,
+      "before_close_connect_ms": 0.481,
+      "before_close_state": "ESTABLISHED",
+      "before_close_reused_port": false,
+      "client_close_ms": 16.313,
+      "after_close_connect_ms": 35.363,
+      "after_close_state": "ESTABLISHED",
+      "after_close_reused_port": false
+    }
+  },
+  "preliminary_python_only": {
+    "note": "Exploratory control with the same connect-before-accept ordering. State 4 is ESTABLISHED on Darwin. The first 256-client experiment lacked peer matching and timed out waiting for a greeting. These two observations matched accepted peer ports before measuring replies.",
+    "matched_peers_256": {
+      "clients": 256,
+      "unrelated": 0,
+      "parked_connect_ms": 0.229,
+      "parked_state": 4,
+      "parked_reused_port": false,
+      "before_close_connect_ms": 0.336,
+      "before_close_state": 4,
+      "before_close_reused_port": false,
+      "client_close_ms": 0.7,
+      "after_close_connect_ms": 4.326,
+      "after_close_state": 4,
+      "after_close_reused_port": false
+    },
+    "matched_peers_4095": {
+      "loopback_time_wait_before": 780,
+      "loopback_time_wait_after": 4878,
+      "largest_single_port_time_wait_after": 4098,
+      "result": {
+        "clients": 4095,
+        "unrelated": 6,
+        "parked_connect_ms": 0.25,
+        "parked_state": 4,
+        "parked_reused_port": false,
+        "before_close_connect_ms": 0.521,
+        "before_close_state": 4,
+        "before_close_reused_port": false,
+        "client_close_ms": 21.963,
+        "after_close_connect_ms": 43.937,
+        "after_close_state": 4,
+        "after_close_reused_port": false
+      }
+    }
+  },
+  "negative_control": {
+    "setup": "Loopback TCP listener with no greeting and progress pipe missing a newline",
+    "client_tcp_state": "ESTABLISHED",
+    "phase": "greeting",
+    "connect_ms": 0.779,
+    "error": "timed out",
+    "elapsed_ms": 5002.867,
+    "partial_progress_pipe": "timed out"
+  }
+}

@@ -7,6 +7,6 @@ targets = ["native", "web"]
 name = "notes"
 version = "0.1.0"
 source = "path:notes"
-sha256 = "71d5d6cd7d419115b236a1d08ba06a57892a00c7f451a2acad383399770a6f06"
+sha256 = "9cca9cb0fddf9fe6888ec5f8af3008aa8a6bd9ab7bc43623e984a34b6daf3b67"
 dependencies = []
 capabilities = ["Desktop", "Process", "Stdio"]

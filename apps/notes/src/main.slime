@@ -5,8 +5,11 @@
 //! - `--self-test`: runs deterministic keyboard-only open/type/IME/undo/paste/save tests.
 //! - `--window-test`: runs `--self-test` plus opens a `Desktop` window, draws frames,
 //!   commits named `a11y` nodes + `menu` items, processes events until `EV_NONE`/`EV_CLOSE`.
+//!   With `--expect-note TEXT`, verifies the final contents of a replayed session.
 
 mod notes
+mod editor
+use editor.{draw_editor, place_cursor}
 use notes.{ID_NOTE_EDITOR, ID_OPEN_BTN, ID_SAVE_BTN, ID_THEME_CHK, MENU_EDIT_PASTE, NotesApp}
 use std.ui.{
     KeyModifiers,
@@ -30,7 +33,7 @@ fn reset_event(mut frame: UiFrame) {
     frame.scroll_delta = 0.0
 }
 
-fn flush_frame(mut win: DesktopWindow, frame: UiFrame) uses { Desktop } {
+fn flush_frame(mut win: DesktopWindow, mut app: NotesApp, frame: UiFrame, reveal_cursor: bool) uses { Desktop } {
     let mut i = 0usize
     while i < frame.draw_cmds.len() {
         match frame.draw_cmds[i] {
@@ -58,8 +61,15 @@ fn flush_frame(mut win: DesktopWindow, frame: UiFrame) uses { Desktop } {
                 }
             },
             UiDrawCmd.Text { rect, text, color, font_size, rtl } => {
-                let flags = if rtl { 1u32 } else { 0u32 }
-                let _ = win.draw_text(text.as_str(), rect.x, rect.y, font_size, rgba_u32(color), flags)
+                if i == app.editor_draw {
+                    draw_editor(
+                        mut win, mut app.editor, mut app.scroll, rect, text.as_str(),
+                        frame.theme, frame.focused_id == ID_NOTE_EDITOR, reveal_cursor,
+                    )
+                } else {
+                    let flags = if rtl { 1u32 } else { 0u32 }
+                    let _ = win.draw_text(text.as_str(), rect.x, rect.y, font_size, rgba_u32(color), flags)
+                }
             },
             UiDrawCmd.ClipPush { rect } => {
                 let _ = win.push_clip(rect.x, rect.y, rect.w, rect.h)
@@ -160,12 +170,13 @@ fn bytes_to_utf8_string(bytes: [u8]) -> Option<String> {
     Some(out)
 }
 
-fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame) uses { Desktop } {
+fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame) -> bool uses { Desktop } {
     if frame.last_copied.len() > 0usize {
         let _ = win.clipboard_set(frame.last_copied.as_str())
         frame.last_copied = String.new()
     }
-    if frame.has_open_file_request() {
+    if app.pending_open || frame.has_open_file_request() {
+        app.pending_open = false
         match win.open_file_dialog(app.filename.as_str(), "*.txt") {
             Ok(f) => {
                 match f.read(0u64, 4194304usize) {
@@ -181,8 +192,8 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
             },
             Err(_) => { app.pending_open = false },
         }
-    }
-    if frame.has_save_file_request() {
+    } else if app.pending_save || frame.has_save_file_request() {
+        app.pending_save = false
         match win.save_file_dialog(app.filename.as_str(), "*.txt") {
             Ok(mut f) => {
                 let raw = app.editor.text.clone()
@@ -200,7 +211,11 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
             },
             Err(_) => { app.pending_save = false },
         }
+    } else {
+        return false
     }
+    frame.focused_id = ID_NOTE_EDITOR
+    true
 }
 
 pub fn run_self_test() -> bool {
@@ -279,7 +294,7 @@ pub fn run_self_test() -> bool {
     true
 }
 
-fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
+fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> uses { Desktop, Stdio } {
     let mut win = match Desktop.open("Notes", 800u32, 600u32) {
         Ok(w) => w,
         Err(e) => {
@@ -293,31 +308,40 @@ fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
     frame.focused_id = ID_NOTE_EDITOR
     let mut width = 800.0
     let mut height = 600.0
-    let _ = win.text_input_start(12.0, 74.0, 776.0, 486.0)
     push_menus(mut win, app)
     let _ = win.begin_frame()
     app.render(mut frame, width, height)
-    flush_frame(mut win, frame)
+    flush_frame(mut win, mut app, frame, true)
 
-    let mut running = true
-    while running {
-        let timeout = if test_mode { 0 } else { -1 }
+    let mut pointer_moved = false
+    while true {
+        // Coalesce motion before presenting. A fast mouse can enqueue hundreds
+        // of motion events per second ahead of the next text commit.
+        let timeout = if test_mode || pointer_moved { 0 } else { -1 }
         let kind = match win.next_event(timeout) {
             Ok(k) => k,
             Err(_) => { break },
         }
-        if kind == 0u32 {
+        if kind == 0u32 && !pointer_moved {
             if test_mode { break }
             continue
         }
-        if kind == 2u32 {
-            running = false
-            break
+        if kind == 2u32 { break }
+        if kind == 7u32 {
+            frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
+            pointer_moved = true
+            continue
         }
+        // Key-up and button-up do not change this editor. Repainting each one
+        // would leave text commits waiting behind synchronous frame presents.
+        if kind == 4u32 || kind == 9u32 { continue }
+        let editing = frame.focused_id == ID_NOTE_EDITOR
         reset_event(mut frame)
         if kind == 3u32 {
             frame.mods = map_sdl_mods(win.event_u32(0u32))
-            frame.key = map_sdl_key(win.event_u32(1u32))
+            let keycode = win.event_u32(1u32)
+            if editing && !frame.mods.command() && keycode >= 32u32 && keycode < 127u32 { continue }
+            frame.key = map_sdl_key(keycode)
             let is_v = match frame.key { UiKey.KeyV => true, _ => false }
             let is_enter = match frame.key { UiKey.Enter => true, _ => false }
             if (frame.mods.command() && is_v) || (app.ctx_menu.open && is_enter) {
@@ -326,19 +350,24 @@ fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
                 }
             }
         } else if kind == 5u32 {
+            if !editing { continue }
             frame.key = UiKey.Char
             frame.text_input = win.event_text()
         } else if kind == 6u32 {
+            if !editing { continue }
             let pre = win.event_text()
             let cur = win.event_u32(9u32).to_usize()
             app.editor.set_preedit(pre.as_str(), cur)
-        } else if kind == 7u32 {
-            frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
         } else if kind == 8u32 {
             frame.pointer = vec2(win.event_f32(0u32), win.event_f32(1u32))
             let btn = win.event_u32(3u32)
             frame.pointer_pressed = btn == 1u32
             frame.right_pressed = btn == 3u32
+            if frame.pointer_pressed && app.open_menu < 0 && !app.ctx_menu.open {
+                if let UiDrawCmd.Text { rect, text, color, font_size, rtl } = frame.draw_cmds[app.editor_draw] {
+                    place_cursor(win, mut app.editor, rect, frame.pointer, app.scroll.offset_y)
+                }
+            }
             if btn == 1u32 && (app.open_menu >= 0 || app.ctx_menu.open) {
                 if let Ok(clip) = win.clipboard_get() {
                     frame.clipboard = clip
@@ -349,6 +378,8 @@ fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
         } else if kind == 11u32 {
             width = max(320.0, win.event_u32(5u32).to_f32())
             height = max(240.0, win.event_u32(6u32).to_f32())
+        } else if kind == 14u32 {
+            let _ = app.editor.cancel_preedit()
         } else if kind == 17u32 {
             let act = win.event_u32(11u32)
             if act == MENU_EDIT_PASTE {
@@ -363,9 +394,9 @@ fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
             if act == 2u32 {
                 frame.focused_id = target
             } else if target == ID_SAVE_BTN && act == 1u32 {
-                frame.request_save_file("Save note", app.filename.as_str(), "*.txt")
+                app.pending_save = true
             } else if target == ID_OPEN_BTN && act == 1u32 {
-                frame.request_open_file("Open note", "*.txt")
+                app.pending_open = true
             } else if target == ID_THEME_CHK && (act == 1u32 || act == 4u32) {
                 app.toggle_theme()
             } else if target == ID_NOTE_EDITOR && act == 3u32 {
@@ -374,14 +405,30 @@ fn run_window(test_mode: bool) -> Result<(), IoError> uses { Desktop, Stdio } {
                 app.dirty = true
             }
         }
+        pointer_moved = false
         let _ = win.begin_frame()
         app.render(mut frame, width, height)
-        handle_dialogs(mut win, mut app, mut frame)
-        flush_frame(mut win, frame)
+        if handle_dialogs(mut win, mut app, mut frame) {
+            reset_event(mut frame)
+            app.render(mut frame, width, height)
+        }
+        if editing && frame.focused_id != ID_NOTE_EDITOR {
+            let _ = app.editor.cancel_preedit()
+            let _ = win.text_input_stop()
+        }
+        let reveal = kind == 3u32 || kind == 5u32 || kind == 6u32 || kind == 8u32 || kind == 11u32 || kind >= 17u32
+        flush_frame(mut win, mut app, frame, reveal)
     }
 
     let _ = win.text_input_stop()
     let _ = win.close()
+    if let Some(text) = expected {
+        if app.editor.text.as_str() != text.as_str() || app.editor.preedit.len() != 0usize {
+            println("FAIL notes replay text")
+            return Err(IoError.Other)
+        }
+        println("PASS notes replay text")
+    }
     Ok(())
 }
 
@@ -389,11 +436,16 @@ pub fn main() -> Result<(), IoError> uses { Desktop, Process, Stdio } {
     let argc = Process.arg_count()
     let mut self_test = false
     let mut window_test = false
+    let mut expected: Option<String> = None
     let mut i = 1u32
     while i < argc {
         let a = Process.arg(i)
         if a == "--self-test" { self_test = true }
         if a == "--window-test" { window_test = true }
+        if a == "--expect-note" && i + 1u32 < argc {
+            i = i + 1u32
+            expected = Some(Process.arg(i))
+        }
         i = i + 1u32
     }
     if self_test || window_test {
@@ -403,10 +455,10 @@ pub fn main() -> Result<(), IoError> uses { Desktop, Process, Stdio } {
         }
         println("PASS notes keyboard open/type/ime/undo/paste/save + named controls")
         if window_test {
-            run_window(true)?
+            run_window(true, expected)?
             println("PASS notes desktop window draw/a11y/menu/close")
         }
         return Ok(())
     }
-    run_window(false)
+    run_window(false, None)
 }

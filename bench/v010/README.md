@@ -9,8 +9,9 @@ requests? How much memory does the server keep once those tasks finish?
 
 [The Slime server](parked_readers.slime) runs one ordinary `spawn` per reader
 inside `tasks(max: count)`. Each task sends a greeting, reads and echoes two
-bytes, then closes its stream. A second scope accepts one more client after
-the first scope joins.
+bytes, then closes its stream. After the first scope joins, a second
+scope accepts two fresh connections. The driver checks one before closing
+its original client sockets and one immediately after cleanup and RSS sampling.
 
 [The Python driver](parked_readers.py) launches a fresh server with only the
 loopback network grant. It opens clients in groups of 64 to limit pressure on
@@ -19,8 +20,9 @@ it before admission because other local programs sometimes connect to a new
 listener. The driver withholds the reader tokens until every client
 has received its greeting and a fresh client has finished a full exchange. It
 sends unique tokens in a fixed shuffled order. It checks every byte, EOF, the
-join notification, a final exchange in the next scope and the process status.
-A failed check stops the run.
+join notification, both post-join exchanges and the process status.
+A failed check stops the run. The five-second client timeouts apply to
+each socket operation. The server gives each scope a 30-second deadline.
 
 ## Run locally
 
@@ -63,11 +65,13 @@ python3 bench/v010/parked_readers.py target/v010-candidate/parked_readers --base
 
 All timings include the Python client and the local TCP stack. They vary
 with scheduling, host load and other loopback traffic. These samples measure
-this burst and one probe per run. They cannot establish sustained throughput,
+this burst and individual probes. They cannot establish sustained throughput,
 tail latency or the cost of a task in isolation.
 
 ## Local measurements
 
+The original measurements used one post-join probe. The current driver and
+server add a check before clients close, so rebuild both servers together.
 [Raw results](macos-arm64.json) from an 18-core Apple M5 Max running macOS
 27.3.1. Each row shows medians across completed pairs. The baseline comes
 from the 0.0.9 integration snapshot above, whose CLI reports 0.0.8. Both
@@ -94,6 +98,63 @@ The paired measurements predate the last changes to lock cancellation
 and re-entry. After each change, a fresh candidate verified all 4,097
 echoes including the post-join probe. The raw report keeps those runs
 under `after_lock_cancellation` and `final_smoke`, outside the medians.
+
+## Diagnosing the post-join timeout
+
+The original failure occurred in the Python client's TCP `connect` after the
+first scope had joined and every reader had returned the right bytes and EOF.
+No protocol bytes had been sent on that connection. The original run did
+not record the kernel state during the timeout, so the cause of that specific
+five-second failure remains open.
+
+The current driver requires 4,098 full exchanges at 4,095 readers. It times
+each probe's TCP handshake separately from the full exchange. A probe error
+reports the phase, elapsed time, kernel TCP state when available, source-port
+reuse within the run and whether the server was still running. The driver
+keeps the original post-close check, performs no retries and exits nonzero
+on failure.
+
+The [Python-only control](loopback_control.py) uses one process and waits for
+each connection to finish connecting before calling `accept`. It identifies
+the expected peer by address, closes the server ends first and verifies EOF.
+Both ends share a process, so this control needs over 8,192 available file
+descriptors at the largest size.
+
+```sh
+python3 -B bench/v010/loopback_control.py --readers 4095
+```
+
+[Diagnostic samples](tcp-close-macos-arm64.json) on the same Mac show how long
+the handshake took on either side of closing 4,095 client sockets. Each row
+is one run. The TIME_WAIT column counts all IPv4 loopback sockets in that
+state on the host immediately before launching the test.
+
+| Server | Initial TIME_WAIT | Connect before close (ms) | Connect after close (ms) | Full post-close exchange (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Slime | 74 | 0.374 | 21.689 | 21.829 |
+| Slime | 4,872 | 0.462 | 32.838 | 33.219 |
+| Python control | 28 | 0.481 | 35.363 | — |
+
+Both Slime runs verified all 4,098 echoes. The control also showed a slower
+post-close handshake while no application code was accepting connections.
+No probe reused an earlier client port. Both Slime runs sampled a reader
+in CLOSE_WAIT at join. After each run, a single server port accounted for
+4,098 TIME_WAIT sockets in `netstat -an -p tcp`. These are system observations
+and do not establish that TIME_WAIT caused the historical timeout.
+A separate test withheld the greeting and confirmed the driver reported
+an established connection stuck waiting for a greeting at five seconds.
+
+A [further alternating run](paired-timeout-macos-arm64.json) after these samples completed four 4,095-reader
+trials. The fourth trial used the 0.0.9 baseline and its post-close
+connection took 4,770 ms. The next trial used 0.0.10 and timed out at
+5,000 ms in the same TCP connect call. That socket was still in SYN_SENT,
+the server process was alive, and the source port had not been reused within
+the run. All 4,095 original readers had received their echoes and EOF before
+the failure. Twelve consecutive Python-only controls at 4,095 readers
+completed without a timeout. This narrows the failure to the post-join
+connection under accumulated load, but does not establish whether the
+remaining cause is in shared Slime network code or the host TCP stack.
+Release qualification must reproduce, explain and close this failure.
 
 ## Four workers on both builds
 

@@ -645,9 +645,34 @@ impl ByteSink {
             Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(scale_f)) },
             span,
         );
-        let rounded = bc.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FRound, operand: scaled }, span);
+        let rounded = bc.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FRound, operand: scaled.clone() }, span);
+        // FRound takes exact halves away from zero. For fixed precision text
+        // choose the even neighbour instead. The magnitude is nonnegative,
+        // so only an odd result exactly half a unit above scaled needs fixing.
+        let delta = bc.value(
+            Type::F64,
+            Rvalue::BinaryOp { op: BinOp::FSub, lhs: rounded.clone(), rhs: scaled },
+            span,
+        );
+        let tie = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Eq, lhs: delta, rhs: Operand::Const(ConstValue::F64(0.5)) },
+            span,
+        );
         let total_i = emit_cast(bc, CastKind::F64ToI64Checked, rounded, Type::I64, span);
         let total_u = emit_cast(bc, CastKind::I64ToU64Wrap, total_i, Type::U64, span);
+        let bit = emit_cast(bc, CastKind::BoolToU32, tie, Type::U32, span);
+        let mask = emit_cast(bc, CastKind::U32ToU64, bit, Type::U64, span);
+        let adjustment = bc.value(
+            Type::U64,
+            Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: total_u.clone(), rhs: mask },
+            span,
+        );
+        let total_u = bc.value(
+            Type::U64,
+            Rvalue::BinaryOp { op: BinOp::CheckedSub, lhs: total_u, rhs: adjustment },
+            span,
+        );
         let scale_u = scale_f as u64;
         let whole = bc.value(
             Type::U64,

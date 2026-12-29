@@ -1945,9 +1945,7 @@ fn run_tests(
             let msg = {
                 let mut vm = image.instantiate();
                 #[cfg(unix)]
-                if let Err(e) = crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, loaded_libs) {
-                    return Err(e);
-                }
+                crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, loaded_libs)?;
                 vm.config.max_steps = max_steps;
                 if releases.is_some() || simulation.is_some() {
                     vm.trace_collections();
@@ -2325,7 +2323,7 @@ pub(crate) fn try_compile_interop(
 /// `slime build <file|pkg> ...`
 pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let json = req.json;
-    match build(req) {
+    match build(req, BuildMode::Command) {
         Err(CompileError::Diagnostics(diagnostics)) => {
             if json {
                 // Build stdout is reserved for the artifact and size report.
@@ -2335,11 +2333,25 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             Ok(1)
         }
-        result => result.map_err(CompileError::into_message),
+        result => result.map(|(code, _)| code).map_err(CompileError::into_message),
     }
 }
 
-fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
+enum BuildMode {
+    Command,
+    Package,
+}
+
+/// Return the published executable directly, keeping stdout for the package report.
+pub(crate) fn build_for_package(req: BuildRequest<'_>) -> Result<PathBuf, String> {
+    let (code, path) = build(req, BuildMode::Package).map_err(CompileError::into_message)?;
+    if code != 0 {
+        return Err("native executable exceeded its build budget".into());
+    }
+    Ok(path)
+}
+
+fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), CompileError> {
     let profile = if req.release {
         BuildProfile::Release
     } else {
@@ -2491,6 +2503,10 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
     } else {
         None
     };
+    if matches!(mode, BuildMode::Package) {
+        // Desktop programs own their main loop. Only exported init/step apps need the shell.
+        req.window &= app_adapter.is_some();
+    }
 
     if req.bundle_html && app_adapter.is_none() {
         return Err("--bundle-html requires a runnable Slime app with init and step exports".into());
@@ -3548,6 +3564,10 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
             artifacts.insert(0, path.display().to_string());
         }
     }
+    let exit_code = i32::from(!all_passed);
+    if matches!(mode, BuildMode::Package) {
+        return Ok((exit_code, PathBuf::from(size_rep.artifact)));
+    }
     let reuse = if reused { "hit" } else if reuse_slot.is_some() { "miss" } else { "bypass" };
     if req.json {
         let reuse_json = if let Some(units) = units.as_ref().filter(|u| u.effective_count() > 1 || req.codegen_units.is_some()) {
@@ -3611,7 +3631,7 @@ fn build(req: BuildRequest<'_>) -> Result<i32, CompileError> {
         print!("{}", format_size_table_with_checks(&size_rep, &checks));
         if debug_bytes > 0 { println!("Debug sidecars: {debug_bytes} B"); }
     }
-    Ok(if all_passed { 0 } else { 1 })
+    Ok((exit_code, PathBuf::from(size_rep.artifact)))
 }
 
 /// Count an entire shipped file without claiming section-level attribution.

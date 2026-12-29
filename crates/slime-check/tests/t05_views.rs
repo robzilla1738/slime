@@ -50,6 +50,64 @@ fn assert_err(src: &str, expected_code: &str, label: &str) {
 }
 
 #[test]
+fn removing_a_borrowed_row_transfers_its_loans() {
+    for op in ["pop()", "next()", "remove(0usize)", "swap_remove(0usize)"] {
+        let case = format!(r#"
+fn check() {{
+    let mut text = String.from("green")
+    let mut fields: Vec<str> = Vec.new()
+    fields.push(text.as_str())
+    let Some(word) = fields.{op} else {{ return }}
+    text.push_str(" blue")
+    println(word)
+}}"#);
+        assert_err(&case, "E0404", op);
+        assert_ok(&case.replace("text.push_str", "fields.push"));
+        assert_ok(&case.replace("    println(word)", ""));
+    }
+}
+
+#[test]
+fn next_preserves_the_backing_string_loan() {
+    assert_err(r#"
+fn stale() {
+    let mut text = String.from("red green")
+    let mut fields = text.as_str().split(" ")
+    let Some(red) = fields.next() else { return }
+    let Some(green) = fields.next() else { return }
+    text.push_str(" blue")
+    println(red)
+    println(green)
+}"#, "E0409", "removing a descriptor cannot detach its source loan");
+    assert_err(r#"
+fn readonly() {
+    let fields = "red green".split(" ")
+    let _ = fields.next()
+}"#, "E0405", "next changes the collection");
+}
+
+#[test]
+fn copied_str_loop_bindings_keep_array_element_owners() {
+    assert_ok(r#"
+fn choose() -> str {
+    let labels = ["red", "green"]
+    let mut best = ""
+    for label in labels {
+        if label.len() > best.len() { best = label }
+    }
+    best
+}"#);
+    assert_err(r#"
+fn dangling() -> str {
+    let s = String.from("local")
+    let labels = ["static", s.as_str()]
+    let mut best = ""
+    for label in labels { best = label }
+    best
+}"#, "E0409", "loop cannot extend the lifetime of the string backing an array element");
+}
+
+#[test]
 fn return_loan_bitmasks_and_positive_view_workflows() {
     let src = r#"
 struct Inner { score: i32 }

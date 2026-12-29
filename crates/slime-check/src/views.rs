@@ -1598,6 +1598,13 @@ impl<'a> LoanAnalyzer<'a> {
                             }
                         }
                     }
+                } else if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
+                    && matches!(self.expr_types.get(&base.id), Some(Ty::VecList(elem))
+                        if contains_return_view_in(self.hir, elem))
+                {
+                    // The element has left the vector. Keep its backing
+                    // loans, without borrowing the vacated vector slot.
+                    self.collect_expr_loans(base, out, false);
                 } else if let Some(is_mut) = collection_return_loan(
                     self.hir,
                     self.expr_types,

@@ -6302,9 +6302,7 @@ impl<'a> Checker<'a> {
             ))
             .with_code("E0310")
             .with_primary(method_span, "unknown method");
-            if method == "next" && matches!(&resolved, Ty::VecList(_)) {
-                diag = diag.with_help("`Vec<T>` is indexed with `v[i]` or `v.get(i)`; call `v.iter()` to iterate");
-            } else if matches!(method, "as_ptr" | "as_mut_ptr")
+            if matches!(method, "as_ptr" | "as_mut_ptr")
                 && matches!(&resolved, Ty::VecList(_) | Ty::Slice(_) | Ty::Array(..))
             {
                 diag = diag.with_help(
@@ -6938,6 +6936,19 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // A copied str in an array still borrows the bytes of the original
+        // strings. The loop binding itself owns no storage. Keep every
+        // possible element owner, just as for a dynamic index into the array.
+        if let Ty::Array(elem, _) = &iter_res {
+            if self.tctx.resolve(elem) == Ty::Str && matches!(binders.len(), 1 | 2) {
+                if let Some((false, pat)) = binders.last() {
+                    let sources = self.view_sources(iter);
+                    if !sources.is_empty() || self.is_static_view_expr(iter) {
+                        self.record_borrowed_view_pattern(pat, &sources, None);
+                    }
+                }
+            }
+        }
         self.loops.push(None);
         let _ = self.check_block(body, Some(&Ty::Unit));
         self.loops.pop();
@@ -8577,6 +8588,14 @@ impl<'a> Checker<'a> {
                 _ => false,
             },
             HirExprKind::MethodCall { base, method, args, .. } => {
+                // Split fields borrow the source text. Removing an entry
+                // shifts the vector of descriptors but leaves the bytes of
+                // a static string intact, even if the delimiter was local.
+                if matches!(method.as_str(), "split" | "lines")
+                    && matches!(self.expr_types.get(&base.id), Some(Ty::Str))
+                {
+                    return self.is_static_view_expr(base);
+                }
                 let Some(mid) = views::resolve_method_def(
                     self.hir,
                     base,
@@ -9404,6 +9423,7 @@ impl<'a> Checker<'a> {
                 | "push_str"
                 | "push_scalar"
                 | "pop"
+                | "next"
         );
         if !is_structural {
             return;

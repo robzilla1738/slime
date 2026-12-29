@@ -810,6 +810,10 @@ impl TextBoxState {
         self.anchor = n
         self.preedit = String.new()
         self.preedit_cursor = 0usize
+        self.scroll_x = 0.0
+        self.scroll_y = 0.0
+        self.undo_stack.clear()
+        self.redo_stack.clear()
     }
 
     pub fn direction(self) -> TextDirection {
@@ -838,12 +842,18 @@ impl TextBoxState {
             return self.text.clone()
         }
         let s = self.text.as_str()
-        let c = utf8_clamp_boundary(s, self.cursor)
+        let (lo, hi) = self.selection_range()
         let mut out = String.new()
-        push_bytes(mut out, s, 0usize, c)
+        push_bytes(mut out, s, 0usize, lo)
         push_bytes(mut out, self.preedit.as_str(), 0usize, self.preedit.len())
-        push_bytes(mut out, s, c, s.len())
+        push_bytes(mut out, s, hi, s.len())
         out
+    }
+
+    pub fn display_cursor(self) -> usize {
+        if self.preedit.len() == 0usize { return self.cursor }
+        let (lo, _) = self.selection_range()
+        lo + self.preedit_cursor
     }
 
     fn record_undo(mut self) {
@@ -852,18 +862,8 @@ impl TextBoxState {
             cursor: self.cursor,
             anchor: self.anchor,
         }
-        if self.undo_stack.len() >= self.max_undo && self.max_undo > 0usize {
-            let mut trimmed: Vec<UndoEntry> = Vec.new()
-            let mut i = 1usize
-            while i < self.undo_stack.len() {
-                trimmed.push(UndoEntry {
-                    text: self.undo_stack[i].text.clone(),
-                    cursor: self.undo_stack[i].cursor,
-                    anchor: self.undo_stack[i].anchor,
-                })
-                i = i + 1usize
-            }
-            self.undo_stack = trimmed
+        while self.max_undo > 0usize && self.undo_stack.len() >= self.max_undo {
+            let _ = self.undo_stack.remove(0usize)
         }
         self.undo_stack.push(entry)
         self.redo_stack.clear()
@@ -1002,7 +1002,8 @@ impl TextBoxState {
 
     pub fn set_preedit(mut self, text: str, preedit_cursor: usize) {
         let clean = if self.multiline { String.from(text) } else { strip_newlines_to_string(text) }
-        let clamped = utf8_clamp_boundary(clean.as_str(), preedit_cursor)
+        // SDL reports a character offset, while TextBoxState stores byte offsets.
+        let clamped = advance_scalars(clean.as_str(), 0usize, clean.len(), preedit_cursor)
         self.preedit = clean
         self.preedit_cursor = clamped
     }
@@ -1116,6 +1117,13 @@ impl TextBoxState {
         text_in: str,
         clipboard: str,
     ) -> TextAction {
+        // The IME owns editing keys until it commits or cancels the preedit.
+        if self.preedit.len() > 0usize {
+            match key {
+                UiKey.Char | UiKey.Escape => {},
+                _ => { return TextAction.None },
+            }
+        }
         if mods.command() {
             return match key {
                 UiKey.KeyA => {
@@ -1156,13 +1164,12 @@ impl TextBoxState {
         }
         match key {
             UiKey.Char => {
+                if text_in.len() == 0usize { return TextAction.None }
                 self.insert_text(text_in)
                 TextAction.Changed
             },
-            UiKey.Space => {
-                self.insert_text(" ")
-                TextAction.Changed
-            },
+            // Printable keys, including Space, arrive as committed text.
+            UiKey.Space => TextAction.None,
             UiKey.Enter => {
                 if self.multiline {
                     self.insert_text("\n")
@@ -1541,6 +1548,12 @@ impl UiFrame {
     }
 
     pub fn text_box(mut self, id: u32, name: str, bounds: Rect, mut state: TextBoxState) -> TextAction {
+        let (action, _) = self.text_box_layout(id, name, bounds, mut state)
+        action
+    }
+
+    /// Returns the text command index for renderers that use native glyph metrics.
+    pub fn text_box_layout(mut self, id: u32, name: str, bounds: Rect, mut state: TextBoxState) -> (TextAction, usize) {
         let th = self.theme
         let hovered = bounds.contains(self.pointer)
         if hovered && self.pointer_pressed {
@@ -1567,15 +1580,19 @@ impl UiFrame {
         let inner = bounds.inset(Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 })
         let shown = state.display_text()
         self.draw_cmds.push(UiDrawCmd.ClipPush { rect: inner })
-        if state.preedit.len() > 0usize {
-            self.draw_box(inner, th.preedit_bg, th.preedit_bg, 2.0, 0.0)
-        }
-        self.draw_text(inner, shown.as_str(), th.text, 14.0)
+        let cmd = self.draw_cmds.len()
+        let color = if state.preedit.len() > 0usize { th.accent } else { th.text }
+        self.draw_text(inner, shown.as_str(), color, 14.0)
         self.draw_cmds.push(UiDrawCmd.ClipPop)
         let role = if state.multiline { UiRole.MultiLineText } else { UiRole.TextBox }
-        let (sel_lo, sel_hi) = state.selection_range()
+        let (sel_lo, sel_hi) = if state.preedit.len() > 0usize {
+            let cursor = state.display_cursor()
+            (cursor, cursor)
+        } else {
+            state.selection_range()
+        }
         self.push_node_full(id, 0u32, name, role, bounds, shown.as_str(), false, false, false, true, sel_lo.to_i32(), sel_hi.to_i32())
-        action
+        (action, cmd)
     }
 
     pub fn dropdown(
@@ -2059,6 +2076,36 @@ pub fn map_sdl_key(keycode: u32) -> UiKey {
     UiKey.None
 }
 
+test "text box inserts a physical space once and composes over selection" {
+    let mut tb = TextBoxState.from_text("Zoë", true)
+    let plain = KeyModifiers.none()
+    let _ = tb.handle_key(UiKey.Space, plain, "", "")
+    let _ = tb.handle_key(UiKey.Char, plain, " ", "")
+    assert tb.text.as_str() == "Zoë "
+    tb.select_all()
+    tb.set_preedit("かな", 1usize)
+    assert tb.display_cursor() == 3usize
+    assert tb.display_text().as_str() == "かな"
+    let _ = tb.handle_key(UiKey.Enter, plain, "", "")
+    let _ = tb.handle_key(UiKey.Backspace, plain, "", "")
+    assert tb.text.as_str() == "Zoë "
+    let _ = tb.handle_key(UiKey.Char, plain, "仮名", "")
+    assert tb.text.as_str() == "仮名"
+    assert tb.undo()
+    assert tb.text.as_str() == "Zoë "
+    tb.set_text("another note")
+    assert !tb.undo()
+    assert !tb.redo()
+    tb.max_undo = 2usize
+    tb.insert_text("a")
+    tb.insert_text("b")
+    tb.insert_text("c")
+    assert tb.undo()
+    assert tb.undo()
+    assert !tb.undo()
+    assert tb.text.as_str() == "another notea"
+}
+
 test "text box handles utf8, french, arabic rtl, japanese ime, undo, selection, and clipboard" {
     let mut tb = TextBoxState.new(false)
     tb.insert_text("Zoë, ")
@@ -2205,8 +2252,7 @@ test "all desktop controls, keyboard shortcuts, ime cancel, menu bar, context me
     assert frame.message_box(70u32, Rect { x: 0.0, y: 0.0, w: 640.0, h: 480.0 }, mut mb, "OK")
     assert !mb.open
     frame.request_save_file("Save note", "note.txt", "*.txt")
-    let has_save = match frame.file_dialog { FileDialogRequest.SaveFile { .. } => true, _ => false }
-    assert has_save
+    assert frame.has_save_file_request()
     assert a11y_role_code(UiRole.Button) == 3u32
     assert a11y_role_code(UiRole.TextBox) == 4u32
     assert a11y_role_code(UiRole.Dialog) == 13u32

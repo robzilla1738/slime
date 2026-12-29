@@ -41,6 +41,7 @@ pub const MENU_VIEW_THEME: u32 = 301u32
 
 pub struct NotesApp {
     pub editor: TextBoxState,
+    pub editor_draw: usize,
     pub scroll: ScrollState,
     pub filename: String,
     pub dirty: bool,
@@ -58,6 +59,7 @@ impl NotesApp {
     pub fn new() -> NotesApp {
         NotesApp {
             editor: TextBoxState.new(true),
+            editor_draw: 0usize,
             scroll: ScrollState.new(),
             filename: String.from("Untitled.txt"),
             dirty: false,
@@ -113,6 +115,7 @@ impl NotesApp {
 
     pub fn apply_menu_action(mut self, action_id: u32, mut frame: UiFrame) {
         if action_id == MENU_FILE_NEW {
+            frame.focused_id = ID_NOTE_EDITOR
             self.editor.set_text("")
             self.filename = String.from("Untitled.txt")
             self.dirty = false
@@ -233,9 +236,9 @@ impl NotesApp {
         let ed_y = bar_y + bar_h + 10.0
         let ed_h = max(60.0, height - ed_y - status_h - 14.0)
         let ed_r = Rect { x: 12.0, y: ed_y, w: max(120.0, width - 24.0), h: ed_h }
-        let scroll_h = max(ed_h, 24.0 + self.editor.text.len().to_f32() * 1.5)
-        let _ = frame.scroll_panel(ID_EDITOR_SCROLL, "Editor scroll", ed_r, scroll_h, mut self.scroll)
-        let act = frame.text_box(ID_NOTE_EDITOR, "Note", ed_r, mut self.editor)
+        let _ = frame.scroll_panel(ID_EDITOR_SCROLL, "Editor scroll", ed_r, self.scroll.content_height, mut self.scroll)
+        let (act, cmd) = frame.text_box_layout(ID_NOTE_EDITOR, "Note", ed_r, mut self.editor)
+        self.editor_draw = cmd
         frame.end_scroll_panel()
         match act {
             TextAction.Changed => {

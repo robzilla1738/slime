@@ -1,0 +1,146 @@
+//! Native glyph metrics keep the caret, selection, IME and click target aligned.
+
+use std.ui.{
+    Rect,
+    ScrollState,
+    TextBoxState,
+    TextDirection,
+    UiTheme,
+    detect_text_direction,
+    rgba_u32,
+    utf8_clamp_boundary,
+    utf8_next_boundary,
+}
+
+const LINE_HEIGHT: f32 = 20.0
+const FONT_PX: f32 = 14.0
+
+fn line_end(text: str, start: usize) -> usize {
+    let mut i = start
+    while i < text.len() && text[i] != 10u8 { i = i + 1usize }
+    i
+}
+
+fn line_flags(line: str) -> u32 {
+    match detect_text_direction(line) {
+        TextDirection.Rtl => 1u32,
+        _ => 0u32,
+    }
+}
+
+fn column_x(win: DesktopWindow, line: str, col: usize, flags: u32) -> f32 uses { Desktop } {
+    let prefix = win.text_width(line[0usize..col], FONT_PX, flags)
+    if flags == 0u32 { prefix } else { win.text_width(line, FONT_PX, flags) - prefix }
+}
+
+// Locate the nearest insertion point without splitting a UTF-8 scalar.
+fn column_at(win: DesktopWindow, line: str, x: f32) -> usize uses { Desktop } {
+    let flags = line_flags(line)
+    let width = win.text_width(line, FONT_PX, flags)
+    let distance = if flags == 0u32 { x } else { width - x }
+    if distance <= 0.0 { return 0usize }
+    if distance >= width { return line.len() }
+    let mut lo = 0usize
+    let mut hi = line.len()
+    let mut left = 0.0
+    let mut right = width
+    while utf8_next_boundary(line, lo) < hi {
+        let mid = utf8_clamp_boundary(line, lo + (hi - lo) / 2usize)
+        let split = max(mid, utf8_next_boundary(line, lo))
+        let at = win.text_width(line[0usize..split], FONT_PX, flags)
+        if at < distance {
+            lo = split
+            left = at
+        } else {
+            hi = split
+            right = at
+        }
+    }
+    if distance - left < right - distance { lo } else { hi }
+}
+
+pub fn place_cursor(
+    win: DesktopWindow,
+    mut state: TextBoxState,
+    rect: Rect,
+    point: vec2,
+    offset_y: f32,
+) uses { Desktop } {
+    if !rect.contains(point) { return }
+    let _ = state.cancel_preedit()
+    let s = state.text.as_str()
+    let mut start = 0usize
+    let mut end = line_end(s, start)
+    let mut y = point.y - rect.y + offset_y
+    while y >= LINE_HEIGHT && end < s.len() {
+        start = end + 1usize
+        end = line_end(s, start)
+        y = y - LINE_HEIGHT
+    }
+    let col = column_at(win, s[start..end], point.x - rect.x + state.scroll_x)
+    state.cursor = start + col
+    state.anchor = state.cursor
+}
+
+pub fn draw_editor(
+    mut win: DesktopWindow,
+    mut state: TextBoxState,
+    mut scroll: ScrollState,
+    rect: Rect,
+    text: str,
+    theme: UiTheme,
+    focused: bool,
+    reveal_cursor: bool,
+) uses { Desktop } {
+    let cursor = state.display_cursor()
+    let mut cursor_y = 0.0
+    let mut cursor_x = 0.0
+    let mut y = 0.0
+    let mut start = 0usize
+    while start <= text.len() {
+        let end = line_end(text, start)
+        if start <= cursor && cursor <= end {
+            let line = text[start..end]
+            cursor_x = column_x(win, line, cursor - start, line_flags(line))
+            cursor_y = y
+        }
+        y = y + LINE_HEIGHT
+        start = end + 1usize
+    }
+    // ScrollState measures the outer panel, which includes the two 6px insets.
+    scroll.content_height = y + 12.0
+    if focused && reveal_cursor {
+        scroll.offset_y = clamp(scroll.offset_y, cursor_y + LINE_HEIGHT - rect.h, cursor_y)
+        state.scroll_x = clamp(state.scroll_x, cursor_x + 2.0 - rect.w, cursor_x)
+    }
+    scroll.clamp(rect.h + 12.0)
+    let x = rect.x - state.scroll_x
+    let (lo, hi) = state.selection_range()
+    let composing = state.preedit.len() > 0usize
+    let highlight_end = if composing { lo + state.preedit.len() } else { hi }
+    start = 0usize
+    y = rect.y - scroll.offset_y
+    while start <= text.len() && y < rect.y + rect.h {
+        let end = line_end(text, start)
+        if y + LINE_HEIGHT > rect.y {
+            let line = text[start..end]
+            let flags = line_flags(line)
+            if lo < end && highlight_end > start && highlight_end > lo {
+                let a = column_x(win, line, max(lo, start) - start, flags)
+                let b = column_x(win, line, min(highlight_end, end) - start, flags)
+                let color = if composing { theme.preedit_bg } else { theme.selection }
+                let _ = win.fill_rect(x + min(a, b), y, max(a, b) - min(a, b), LINE_HEIGHT, 0.0, rgba_u32(color))
+            }
+            if end > start {
+                let _ = win.draw_text(line, x, y, FONT_PX, rgba_u32(theme.text), flags)
+            }
+        }
+        y = y + LINE_HEIGHT
+        start = end + 1usize
+    }
+    let caret_y = rect.y + cursor_y - scroll.offset_y
+    if focused && caret_y + LINE_HEIGHT > rect.y && caret_y < rect.y + rect.h {
+        let _ = win.fill_rect(x + cursor_x, caret_y, 1.5, LINE_HEIGHT - 2.0, 0.0, rgba_u32(theme.text))
+        let _ = win.text_input_start(x + cursor_x, caret_y, 2.0, LINE_HEIGHT)
+    }
+}

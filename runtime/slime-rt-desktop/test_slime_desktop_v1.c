@@ -275,12 +275,30 @@ static void test_live_events(void) {
     uint64_t w = 0;
     assert(slime_desktop_open(ctx, "Live Test", 400, 300,
         SLIME_DESKTOP_FLAG_RESIZABLE | SLIME_DESKTOP_FLAG_SOFTWARE | SLIME_DESKTOP_FLAG_NO_VSYNC, &w) == SLIME_IO_OK);
+    assert(slime_desktop_text_input_stop(ctx, w) == SLIME_IO_OK);
+    assert(slime_desktop_text_input_start(ctx, w, 20, 80, 2, 20) == SLIME_IO_OK);
 
     const char *sample = "Zo\xC3\xAB, \xE6\x9D\xB1\xE4\xBA\xAC";
     SDL_Event e;
     SDL_zero(e);
     e.type = SDL_EVENT_TEXT_INPUT;
     e.text.text = sample;
+    assert(SDL_PushEvent(&e));
+
+    SDL_zero(e);
+    e.type = SDL_EVENT_TEXT_EDITING;
+    e.edit.text = "かな";
+    e.edit.start = 1;
+    assert(SDL_PushEvent(&e));
+
+    char commit[3 * SLIME_DESKTOP_TEXT_MAX];
+    for (size_t i = 0; i < SLIME_DESKTOP_TEXT_MAX - 1u; i++) {
+        memcpy(commit + 3u * i, "東", 3u);
+    }
+    commit[sizeof(commit) - 3u] = '\0';
+    SDL_zero(e);
+    e.type = SDL_EVENT_TEXT_INPUT;
+    e.text.text = commit;
     assert(SDL_PushEvent(&e));
 
     SDL_zero(e);
@@ -298,11 +316,24 @@ static void test_live_events(void) {
     assert(SDL_PushEvent(&e));
 
     char text[128] = {0};
+    size_t committed = 0;
+    int editing = 0;
     int clicked = 0, resized = 0, closed = 0;
     for (int i = 0; i < 64 && !closed; i++) {
         slime_desktop_event_t ev;
         assert(slime_desktop_next_event(ctx, w, 100, &ev) == SLIME_IO_OK);
-        if (ev.kind == SLIME_DESKTOP_EV_TEXT_INPUT) memcpy(text, ev.text, ev.text_len);
+        if (ev.kind == SLIME_DESKTOP_EV_TEXT_EDITING) {
+            assert(strcmp(ev.text, "かな") == 0 && ev.sel_start == 1);
+            editing++;
+        }
+        if (ev.kind == SLIME_DESKTOP_EV_TEXT_INPUT && !editing) {
+            memcpy(text, ev.text, ev.text_len);
+        } else if (ev.kind == SLIME_DESKTOP_EV_TEXT_INPUT) {
+            assert(ev.text_len > 0 && ev.text_len % 3u == 0);
+            assert(committed + ev.text_len <= strlen(commit));
+            assert(memcmp(ev.text, commit + committed, ev.text_len) == 0);
+            committed += ev.text_len;
+        }
         if (ev.kind == SLIME_DESKTOP_EV_MOUSE_DOWN) clicked++;
         if (ev.kind == SLIME_DESKTOP_EV_RESIZE) resized++;
         if (ev.kind == SLIME_DESKTOP_EV_CLOSE) closed++;
@@ -310,6 +341,7 @@ static void test_live_events(void) {
     printf("LIVE_OK backend=%s text=\"%s\" clicked=%d resized=%d closed=%d\n",
         slime_desktop_backend_name(ctx), text, clicked, resized, closed);
     assert(strcmp(text, sample) == 0 && clicked == 1 && resized >= 1 && closed == 1);
+    assert(editing == 1 && committed == strlen(commit));
     assert(slime_desktop_close(ctx, w) == SLIME_IO_OK);
     slime_desktop_destroy(ctx);
 #endif

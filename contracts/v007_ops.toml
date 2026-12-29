@@ -3136,6 +3136,18 @@ doc = "Swaps the elements at indices i and j."
 
 [[builtins]]
 receiver = "Vec"
+method = "next"
+kind = "method"
+signature = "Vec<T>.next(mut self) -> Option<T>"
+params = []
+returns = "Option<T>"
+mutates = true
+example = "let mut parts = \"a,b\".split(\",\")\nassert parts.next().unwrap() == \"a\""
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Removes and returns the first element, or None when empty. Shifts the remaining elements in O(n) time. Use a for loop to scan the entire list."
+
+[[builtins]]
+receiver = "Vec"
 method = "reverse"
 kind = "method"
 signature = "Vec<T>.reverse(mut self)"
@@ -7204,6 +7216,18 @@ mutates = true
 example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(mut w) => { let _ = w.draw_text(\"hi\", 0.0, 0.0, 14.0, 0u32, 0u32); let _ = w.close() }, Err(_) => {} } } }"
 targets = ["vm", "jit", "native"]
 doc = "Draws shaped UTF-8 text (including RTL, CJK, and emoji) at logical coordinates."
+
+[[builtins]]
+receiver = "DesktopWindow"
+method = "text_width"
+kind = "handle"
+cap = "Desktop"
+signature = "DesktopWindow.text_width(self, text: str, font_px: f32, flags: u32) -> f32"
+params = ["str", "f32", "u32"]
+returns = "F32"
+example = "pub fn main() uses { Desktop } { if false { match Desktop.open(\"App\", 640u32, 480u32) { Ok(w) => { let _ = w.text_width(\"hi\", 14.0, 0u32); let _ = w.close() }, Err(_) => {} } } }"
+targets = ["vm", "jit", "native"]
+doc = "Measures one line in logical pixels using the same font and flags as draw_text. Virtual screens without fonts use an estimate."
 
 [[builtins]]
 receiver = "DesktopWindow"

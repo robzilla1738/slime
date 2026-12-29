@@ -22,6 +22,54 @@ fn slime_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_slime"))
 }
 
+// SLMD v1 stores the 64-bit slime_desktop_event_t layout. Exercise the native
+// application loop, including event_text, without a screen or system clipboard.
+#[cfg(target_pointer_width = "64")]
+fn notes_typing_replay() -> Vec<u8> {
+    let mut data = Vec::from(*b"SLMD");
+    data.extend(1u32.to_ne_bytes());
+    let mut event = |kind: u32, mods: u32, key: u32, text: &str, click: Option<(f32, f32)>| {
+        let mut record = [0u8; 224];
+        record[..4].copy_from_slice(&kind.to_ne_bytes());
+        record[4..8].copy_from_slice(&mods.to_ne_bytes());
+        record[8..12].copy_from_slice(&key.to_ne_bytes());
+        if let Some((x, y)) = click {
+            record[16..20].copy_from_slice(&1u32.to_ne_bytes());
+            record[24..28].copy_from_slice(&x.to_ne_bytes());
+            record[28..32].copy_from_slice(&y.to_ne_bytes());
+        }
+        record[88..92].copy_from_slice(&(text.len() as u32).to_ne_bytes());
+        record[92..92 + text.len()].copy_from_slice(text.as_bytes());
+        data.extend(record);
+    };
+    event(5, 0, 0, "Zoë,", None);
+    event(3, 0, 32, "", None); // Space key-down followed by its text commit
+    event(5, 0, 0, " ", None);
+    event(6, 0, 0, "とうきょう", None);
+    event(3, 0, 13, "", None); // The IME owns Enter until it commits
+    event(5, 0, 0, "東京", None);
+    event(3, 8, b'z' as u32, "", None); // Command-Z
+    event(3, 9, b'z' as u32, "", None); // Shift-Command-Z
+    event(3, 2, b'a' as u32, "", None);
+    event(3, 2, b'c' as u32, "", None);
+    event(3, 0, 1073741901, "", None); // End
+    event(3, 0, 13, "", None);
+    event(3, 2, b'v' as u32, "", None);
+    event(8, 0, 0, "", Some((20.0, 46.0))); // Cancel Open and resume typing
+    event(5, 0, 0, "!", None);
+    event(3, 0, 1073741904, "", None); // Left
+    event(3, 0, 8, "", None); // Backspace removes the whole scalar
+    event(5, 0, 0, "京都", None);
+    event(8, 0, 0, "", Some((20.0, 85.0))); // First line, first column
+    event(5, 0, 0, ">", None);
+    event(2, 0, 0, "", None);
+    let checksum = data[8..].iter().fold(2166136261u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(16777619)
+    });
+    data.extend(checksum.to_ne_bytes());
+    data
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -104,6 +152,23 @@ fn notes_and_dispatch_pass_check_test_and_native_window_modes() {
         .output()
         .expect("build notes");
     assert!(bn.status.success(), "notes build failed:\n{}", String::from_utf8_lossy(&bn.stderr));
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let events = tmp.0.join("typing.slmd");
+        fs::write(&events, notes_typing_replay()).expect("write Notes replay");
+        let replay = Command::new(notes_out.join("notes"))
+            .args(["--window-test", "--expect-note", ">Zoë, 東京\nZoë, 東京都!"])
+            .env("SLIME_DESKTOP_REPLAY", events)
+            .output()
+            .expect("run Notes replay");
+        let stdout = String::from_utf8_lossy(&replay.stdout);
+        assert!(
+            replay.status.success() && stdout.contains("PASS notes replay text"),
+            "Notes typing replay failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+    }
 
     let bd = Command::new(&slime)
         .args(["build", dispatch_dir.to_str().expect("utf8"), "--release", "--out", dispatch_out.to_str().expect("utf8")])

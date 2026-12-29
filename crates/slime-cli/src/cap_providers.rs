@@ -312,7 +312,7 @@ impl HeadlessDesktop {
         if !self.allowed {
             return match method {
                 "desktopwindow_event_u32" => Ok(Value::U32(0)),
-                "desktopwindow_event_f32" => Ok(Value::F32(0.0)),
+                "desktopwindow_event_f32" | "desktopwindow_text_width" => Ok(Value::F32(0.0)),
                 "desktopwindow_event_text" => Ok(bytes_to_val(b"")),
                 "desktopwindow_a11y_begin"
                 | "desktopwindow_a11y_push"
@@ -351,6 +351,18 @@ impl HeadlessDesktop {
             }
             "desktopwindow_event_u32" => Ok(Value::U32(0)),
             "desktopwindow_event_f32" => Ok(Value::F32(0.0)),
+            "desktopwindow_text_width" => {
+                let id = val_to_u64(args.first())?;
+                let Some(Value::F32(px)) = args.get(2) else {
+                    return Err(TrapCode::Panic);
+                };
+                let width = if self.windows.contains_key(&id) {
+                    val_to_string(args.get(1))?.chars().count() as f32 * px * 0.55
+                } else {
+                    0.0
+                };
+                Ok(Value::F32(width))
+            }
             "desktopwindow_event_text" => Ok(bytes_to_val(b"")),
             "desktopwindow_get_size" => {
                 let id = val_to_u64(args.first())?;

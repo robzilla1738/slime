@@ -1376,6 +1376,7 @@ impl MirLowerCtx<'_> {
                 | "push_scalar"
                 | "push"
                 | "pop"
+                | "next"
                 | "get_mut"
                 | "first_mut"
                 | "last_mut"
@@ -1639,9 +1640,9 @@ impl MirLowerCtx<'_> {
                 })
             }
             "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut"
-            | "remove" | "swap_remove" if map.is_none() => {
+            | "next" | "remove" | "swap_remove" if map.is_none() => {
                 let is_mut = matches!(method, "get_mut" | "first_mut" | "last_mut");
-                let remove = matches!(method, "remove" | "swap_remove");
+                let remove = matches!(method, "next" | "remove" | "swap_remove");
                 let by_ref = is_mut || (!remove && !self.module.is_type_copy(&rows.elem));
                 let payload = if by_ref {
                     Type::Ref {
@@ -1653,7 +1654,7 @@ impl MirLowerCtx<'_> {
                 };
                 let len = rows.len(b, s);
                 let (present, target_idx) = match method {
-                    "first" | "first_mut" => (
+                    "first" | "first_mut" | "next" => (
                         b.value(
                             Type::Bool,
                             Rvalue::BinaryOp {

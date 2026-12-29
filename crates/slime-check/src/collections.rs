@@ -168,7 +168,7 @@ impl Checker<'_> {
                     Ty::Option(Box::new(Ty::Tuple(vec![Ty::Slice(t.clone()); 2]))),
                     method == "split_at_mut",
                 ),
-                "pop" => (vec![], Ty::Option(t.clone()), true),
+                "pop" | "next" => (vec![], Ty::Option(t.clone()), true),
                 "join" if matches!(self.tctx.resolve(t), Ty::String | Ty::Str) => {
                     (vec![Ty::Str], Ty::String, false)
                 }
@@ -317,6 +317,24 @@ impl Checker<'_> {
                 self.mut_access_exprs.insert(base.id);
                 self.check_receiver_mut_exclusivity(base, args, span);
                 self.invalidate_place_views(owner, base, None, span);
+                // A Vec<str> contains descriptors. Removing one transfers
+                // the source text's lifetime to the result, independent
+                // of the vector's storage. Track possible sources as rows
+                // are appended, including writes on conditional paths.
+                if method == "push" && args.len() == 1 && self.is_bare_local(base)
+                    && matches!(inner_receiver, Ty::VecList(t) if self.tctx.resolve(t) == Ty::Str)
+                {
+                    let item = &args[0].value;
+                    let sources = self.view_sources(item);
+                    if !sources.is_empty() || self.is_static_view_expr(item) {
+                        let view = self.borrowed_views.entry(owner).or_default();
+                        self.view_branches.changing(owner, view);
+                        loan_flow::Join::join(view, &BorrowedViewInfo {
+                            sources, ..BorrowedViewInfo::default()
+                        });
+                        self.view_loops.record(owner, &[], item, &self.local_types);
+                    }
+                }
             } else {
                 self.diagnostics.push(
                     Diagnostic::error(format!("{method} requires a mutable collection"))

@@ -38,6 +38,11 @@ pub fn check_single_alloc_interp() -> i32 {
     if s == want { 1i32 } else { 0i32 }
 }
 
+pub fn check_halfway(even: f64, odd: f64, negative: f32) -> i32 {
+    let s = "{even:.2}|{odd:.2}|{negative:.1}|{2.5f64:.0}|{3.5f64:.0}|{round(2.5f64):.0}"
+    if s == "78.12|0.38|-1.2|2|4|3" { 1i32 } else { 0i32 }
+}
+
 @no_alloc
 pub fn format_pair_no_alloc(x: i32, y: i32) -> i32 {
     let mut buf = [0u8; 32]
@@ -234,6 +239,8 @@ fn t08_four_backend_parity_alloc_counts_and_stdout() {
         Value::I32(1)
     );
 
+    let halves = vec![Value::F64(78.125), Value::F64(0.375), Value::F32(-1.25)];
+    assert_eq!(vm.call_by_name("check_halfway", halves.clone()).expect("vm ties"), Value::I32(1));
     let before_fmt_into = vm.alloc_count;
     assert_eq!(
         vm.call_by_name("format_pair_no_alloc", vec![Value::I32(7), Value::I32(-3)])
@@ -309,6 +316,7 @@ fn t08_four_backend_parity_alloc_counts_and_stdout() {
     )
     .expect("cranelift compile");
     assert_eq!(session.call_by_name("check_single_alloc_interp", vec![]).expect("jit interp"), Value::I32(1));
+    assert_eq!(session.call_by_name("check_halfway", halves).expect("jit ties"), Value::I32(1));
     assert_eq!(
         session.call_by_name("format_pair_no_alloc", vec![Value::I32(7), Value::I32(-3)]).expect("jit fmt"),
         Value::I32(9)
@@ -323,11 +331,13 @@ fn t08_four_backend_parity_alloc_counts_and_stdout() {
     let harness = r#"
         #include <stdint.h>
         extern int32_t check_single_alloc_interp(void);
+        extern int32_t check_halfway(double, double, float);
         extern int32_t format_pair_no_alloc(int32_t x, int32_t y);
         extern int32_t format_overflow_no_alloc(int32_t x);
         extern int32_t check_text_methods(void);
         int main(void) {
             if (check_single_alloc_interp() != 1) return 1;
+            if (check_halfway(78.125, 0.375, -1.25f) != 1) return 5;
             if (format_pair_no_alloc(7, -3) != 9) return 2;
             if (format_overflow_no_alloc(12345) != 99) return 3;
             if (check_text_methods() != 4095) return 4;
@@ -407,6 +417,7 @@ fn t08_four_backend_parity_alloc_counts_and_stdout() {
             }}
         }});
         if (instance.exports.check_single_alloc_interp() !== 1) process.exit(1);
+        if (instance.exports.check_halfway(78.125, 0.375, -1.25) !== 1) process.exit(5);
         if (instance.exports.format_pair_no_alloc(7, -3) !== 9) process.exit(2);
         if (instance.exports.format_overflow_no_alloc(12345) !== 99) process.exit(3);
         if (instance.exports.check_text_methods() !== 4095) process.exit(4);

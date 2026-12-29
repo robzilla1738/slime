@@ -4,9 +4,14 @@
 //! Archive and icon formats (`ar`, `ustar`, RFC 1952 `gzip`, PNG, PNG-in-ICO, PNG-in-ICNS)
 //! are generated in pure Rust with deterministic metadata and zero extra crate dependencies.
 
+mod dependencies;
+mod macos;
+
+use dependencies::Libraries;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use slime_pkg::Manifest;
 
@@ -45,7 +50,7 @@ impl PackageFormat {
 pub struct PackageArgs {
     /// Project directory, `slime.toml`, or `.slime` entry file.
     pub target: String,
-    /// Requested output formats (defaults to host platform formats).
+    /// Empty selects all installable formats for the executable platform.
     pub formats: Vec<PackageFormat>,
     /// Display name (defaults to manifest `[package].name` or file stem).
     pub name: Option<String>,
@@ -61,11 +66,11 @@ pub struct PackageArgs {
     pub icon: Option<PathBuf>,
     /// Optional prebuilt executable (skips `slime build`).
     pub binary: Option<PathBuf>,
-    /// Optional extra files to ship beside the Windows executable (e.g. `SDL3.dll`).
+    /// Extra Windows payloads, Linux shared libraries or macOS dylibs.
     pub includes: Vec<PathBuf>,
     /// Optional target triple forwarded to `slime build --target-triple`.
     pub triple: Option<String>,
-    /// Build without `--window` (useful for headless smoke tests).
+    /// Force a main entry point even when init/step exports are present.
     pub no_window: bool,
     /// Output directory (defaults to `dist/package`).
     pub out: PathBuf,
@@ -112,16 +117,7 @@ impl PackageArgs {
                             "appdir" => push_unique(&mut formats, PackageFormat::AppDir),
                             "nsis" | "windows" => push_unique(&mut formats, PackageFormat::Nsis),
                             "app" | "macos" => push_unique(&mut formats, PackageFormat::App),
-                            "all" => {
-                                for f in [
-                                    PackageFormat::Deb,
-                                    PackageFormat::AppImage,
-                                    PackageFormat::Nsis,
-                                    PackageFormat::App,
-                                ] {
-                                    push_unique(&mut formats, f);
-                                }
-                            }
+                            "all" if raw.trim().eq_ignore_ascii_case("all") => formats.clear(),
                             other => {
                                 return Err(format!(
                                     "unknown `--format` value `{other}` (expected deb, appimage, appdir, nsis, app, or all)"
@@ -156,17 +152,6 @@ impl PackageArgs {
             i += 1;
         }
 
-        if formats.is_empty() {
-            if cfg!(target_os = "macos") {
-                formats.push(PackageFormat::App);
-            } else if cfg!(target_os = "windows") {
-                formats.push(PackageFormat::Nsis);
-            } else {
-                formats.push(PackageFormat::Deb);
-                formats.push(PackageFormat::AppImage);
-            }
-        }
-
         Ok(Self {
             target: target.unwrap_or_else(|| ".".to_owned()),
             formats,
@@ -188,7 +173,7 @@ impl PackageArgs {
 
     /// Executes packaging and prints artifacts (or JSON report).
     pub fn run(&self) -> Result<i32, String> {
-        let meta = resolve_metadata(self)?;
+        let mut meta = resolve_metadata(self)?;
         fs::create_dir_all(&self.out)
             .map_err(|e| format!("failed to create `{}`: {e}", self.out.display()))?;
 
@@ -203,28 +188,36 @@ impl PackageArgs {
         };
         let binary_bytes = fs::read(&binary_path)
             .map_err(|e| format!("failed to read executable `{}`: {e}", binary_path.display()))?;
+        let formats = dependencies::formats(&self.formats, &binary_path, &binary_bytes)?;
+        if let Some(arch) = dependencies::architecture(&binary_bytes) {
+            if self.triple.is_some() && meta.arch != arch {
+                return Err(format!("{} is {arch}, but --triple selects {}", binary_path.display(), meta.arch));
+            }
+            meta.arch = arch.to_owned();
+        }
+        let libraries = dependencies::resolve(&self.includes, &binary_path, &binary_bytes)?;
         let icons = load_or_generate_icons(self.icon.as_deref(), &meta.slug)?;
 
         let mut produced: Vec<ProducedArtifact> = Vec::new();
-        for fmt in &self.formats {
+        for fmt in &formats {
             let mut art = match fmt {
-                PackageFormat::Deb => build_deb(&self.out, &meta, &binary_bytes, icons.png()?)?,
+                PackageFormat::Deb => build_deb(&self.out, &meta, &binary_bytes, icons.png()?, &libraries)?,
                 PackageFormat::AppDir => {
                     let dir = self.out.join(format!("{}.AppDir", meta.slug));
-                    stage_appdir(&dir, &meta, &binary_bytes, icons.png()?)?;
+                    stage_appdir(&dir, &meta, &binary_bytes, icons.png()?, &libraries)?;
                     ProducedArtifact::new(PackageFormat::AppDir, dir)
                 }
                 PackageFormat::AppImage => {
-                    build_appimage(&self.out, &meta, &binary_bytes, icons.png()?)?
+                    build_appimage(&self.out, &meta, &binary_bytes, icons.png()?, &libraries)?
                 }
                 PackageFormat::Nsis => {
-                    build_nsis(&self.out, &meta, &binary_path, &binary_bytes, &icons.ico()?, &self.includes)?
+                    build_nsis(&self.out, &meta, &binary_bytes, &icons.ico()?, &libraries)?
                 }
                 PackageFormat::App => {
                     build_macos_app(
                         &self.out,
                         &meta,
-                        &binary_bytes,
+                        &binary_path,
                         &icons.icns()?,
                         &self.includes,
                         self.sign_cmd.is_none(),
@@ -234,6 +227,7 @@ impl PackageArgs {
             if let Some(cmd) = self.sign_cmd.as_deref() {
                 run_sign_cmd(cmd, &art.path)?;
                 art.signed = true;
+                art.bytes = dir_or_file_size(&art.path);
             }
             produced.push(art);
         }
@@ -253,6 +247,8 @@ impl PackageArgs {
                 .collect();
             let note = if self.sign_cmd.is_some() {
                 "signed via configured signing hook"
+            } else if cfg!(target_os = "macos") && formats.contains(&PackageFormat::App) {
+                "ad-hoc signature for local use (set SLIME_SIGN_CMD or --sign-cmd for certificate signing)"
             } else {
                 "unsigned (set SLIME_SIGN_CMD or --sign-cmd to sign with your certificate)"
             };
@@ -268,7 +264,13 @@ impl PackageArgs {
             );
         } else {
             for a in &produced {
-                let status = if a.signed { "signed" } else { "unsigned" };
+                let status = if a.signed {
+                    "signed"
+                } else if cfg!(target_os = "macos") && a.format == PackageFormat::App {
+                    "ad-hoc signed"
+                } else {
+                    "unsigned"
+                };
                 println!("packaged {} ({}, {} B, {status})", a.path.display(), a.format.as_str(), a.bytes);
             }
         }
@@ -434,6 +436,9 @@ fn detect_arch(triple: Option<&str>) -> String {
         if t.starts_with("aarch64") || t.starts_with("arm64") {
             return "arm64".to_owned();
         }
+        if t.starts_with("i686") || t.starts_with("i386") {
+            return "i386".to_owned();
+        }
         if t.starts_with("x86_64") || t.starts_with("amd64") {
             return "amd64".to_owned();
         }
@@ -447,9 +452,6 @@ fn detect_arch(triple: Option<&str>) -> String {
 
 fn build_binary_for_package(args: &PackageArgs, slug: &str) -> Result<PathBuf, String> {
     let build_dir = args.out.join(".build").join(slug);
-    let _ = fs::remove_dir_all(&build_dir);
-    fs::create_dir_all(&build_dir)
-        .map_err(|e| format!("failed to create `{}`: {e}", build_dir.display()))?;
     let req = BuildRequest {
         file: &args.target,
         target: BuildTarget::Native,
@@ -484,25 +486,7 @@ fn build_binary_for_package(args: &PackageArgs, slug: &str) -> Result<PathBuf, S
         gzip_budget_kb: None,
         json: false,
     };
-    let rc = commands::cmd_build(req)?;
-    if rc != 0 {
-        return Err(format!("`slime build` failed with exit code {rc}"));
-    }
-    let mut found = None;
-    for entry in fs::read_dir(&build_dir)
-        .map_err(|e| format!("failed to read `{}`: {e}", build_dir.display()))?
-        .flatten()
-    {
-        let p = entry.path();
-        if p.is_file() {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext.eq_ignore_ascii_case("exe") || ext.is_empty() {
-                found = Some(p);
-                break;
-            }
-        }
-    }
-    found.ok_or_else(|| format!("`slime build` produced no executable in `{}`", build_dir.display()))
+    commands::build_for_package(req)
 }
 
 fn run_sign_cmd(cmd: &str, artifact: &Path) -> Result<(), String> {
@@ -510,12 +494,14 @@ fn run_sign_cmd(cmd: &str, artifact: &Path) -> Result<(), String> {
         Command::new("cmd")
             .args(["/C", cmd])
             .env("SLIME_PACKAGE_ARTIFACT", artifact)
+            .stdout(Stdio::from(std::io::stderr()))
             .status()
     } else {
         Command::new("sh")
             .args(["-c", cmd, "--"])
             .arg(artifact)
             .env("SLIME_PACKAGE_ARTIFACT", artifact)
+            .stdout(Stdio::from(std::io::stderr()))
             .status()
     }
     .map_err(|e| format!("failed to run signing command: {e}"))?;
@@ -732,17 +718,17 @@ fn desktop_entry(meta: &AppMeta, exec: &str) -> String {
     )
 }
 
-fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Result<ProducedArtifact, String> {
-    let installed_kb = ((bin.len() + icon_png.len() + 2048) / 1024).max(1);
+fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], libraries: &Libraries) -> Result<ProducedArtifact, String> {
+    let library_size = libraries.values().try_fold(0u64, |size, file| {
+        fs::metadata(file).map(|m| size + m.len()).map_err(|e| format!("failed to read {}: {e}", file.display()))
+    })?;
+    let installed_kb = (library_size + (bin.len() + icon_png.len()) as u64 + 2048) / 1024;
     let control = format!(
         "Package: {}\nVersion: {}\nSection: utils\nPriority: optional\nArchitecture: {}\nInstalled-Size: {installed_kb}\nMaintainer: Slime Packager <noreply@localhost>\nDescription: {}\n",
         meta.slug, meta.version, meta.arch, meta.description,
     );
-    let copyright = format!(
-        "{}\nPackaged by slime package.\n",
-        meta.name
-    );
-    let desktop = desktop_entry(meta, &format!("/usr/bin/{}", meta.slug));
+    let copyright = format!("{}\nPackaged by slime package.\n{}", meta.name, dependencies::notices(libraries)?);
+    let desktop = desktop_entry(meta, &format!("env SLIME_DESKTOP_PROMPT=1 /usr/bin/{}", meta.slug));
 
     let mut ctrl_tar = TarBuilder::new();
     ctrl_tar.add_file("./control", control.as_bytes(), 0o644)?;
@@ -751,7 +737,24 @@ fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Res
     let mut data_tar = TarBuilder::new();
     data_tar.add_dir("./usr/")?;
     data_tar.add_dir("./usr/bin/")?;
-    data_tar.add_file(&format!("./usr/bin/{}", meta.slug), bin, 0o755)?;
+    let command = format!("./usr/bin/{}", meta.slug);
+    if libraries.is_empty() {
+        data_tar.add_file(&command, bin, 0o755)?;
+    } else {
+        let lib_dir = format!("/usr/lib/{}", meta.slug);
+        data_tar.add_dir("./usr/lib/")?;
+        data_tar.add_dir(&format!(".{lib_dir}/"))?;
+        data_tar.add_file(&format!(".{lib_dir}/{}", meta.slug), bin, 0o755)?;
+        for (name, path) in libraries {
+            let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            data_tar.add_file(&format!(".{lib_dir}/{name}"), &bytes, 0o644)?;
+        }
+        let launcher = format!(
+            "#!/bin/sh\nexport LD_LIBRARY_PATH=\"{lib_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec {lib_dir}/{} \"$@\"\n",
+            meta.slug,
+        );
+        data_tar.add_file(&command, launcher.as_bytes(), 0o755)?;
+    }
     data_tar.add_dir("./usr/share/")?;
     data_tar.add_dir("./usr/share/applications/")?;
     data_tar.add_file(
@@ -793,7 +796,7 @@ fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Res
 // Linux `AppDir` + `AppImage`
 // ---------------------------------------------------------------------------
 
-fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Result<(), String> {
+fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], libraries: &Libraries) -> Result<(), String> {
     let _ = fs::remove_dir_all(dir);
     let bin_dir = dir.join("usr/bin");
     let apps_dir = dir.join("usr/share/applications");
@@ -803,8 +806,19 @@ fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Resu
     }
     let bin_path = bin_dir.join(&meta.slug);
     write_file_mode(&bin_path, bin, 0o755)?;
+    let notices = dependencies::notices(libraries)?;
+    if !notices.is_empty() {
+        let doc_dir = dir.join("usr/share/doc").join(&meta.slug);
+        fs::create_dir_all(&doc_dir).map_err(|e| format!("failed to create documentation directory: {e}"))?;
+        fs::write(doc_dir.join("copyright"), notices).map_err(|e| format!("cannot include library notices: {e}"))?;
+    }
+    let lib_dir = dir.join("usr/lib");
+    fs::create_dir_all(&lib_dir).map_err(|e| format!("cannot create {}: {e}", lib_dir.display()))?;
+    for (name, path) in libraries {
+        fs::copy(path, lib_dir.join(name)).map_err(|e| format!("cannot stage {}: {e}", path.display()))?;
+    }
     let apprun = format!(
-        "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n",
+        "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexport SLIME_DESKTOP_PROMPT=1\nexport LD_LIBRARY_PATH=\"$HERE/usr/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n",
         meta.slug
     );
     write_file_mode(&dir.join("AppRun"), apprun.as_bytes(), 0o755)?;
@@ -822,9 +836,9 @@ fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Resu
     Ok(())
 }
 
-fn build_appimage(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -> Result<ProducedArtifact, String> {
+fn build_appimage(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], libraries: &Libraries) -> Result<ProducedArtifact, String> {
     let appdir = out_dir.join(format!("{}.AppDir", meta.slug));
-    stage_appdir(&appdir, meta, bin, icon_png)?;
+    stage_appdir(&appdir, meta, bin, icon_png, libraries)?;
     let img_arch = match meta.arch.as_str() {
         "amd64" => "x86_64",
         "arm64" => "aarch64",
@@ -839,6 +853,7 @@ fn build_appimage(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -
             .args(["--no-appstream"])
             .arg(&appdir)
             .arg(&out_path)
+            .stdout(Stdio::from(std::io::stderr()))
             .status()
             .map_err(|e| format!("failed to run appimagetool: {e}"))?;
         if !status.success() {
@@ -856,6 +871,7 @@ fn build_appimage(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -
             .arg(&appdir)
             .arg(&sqfs_path)
             .args(["-root-owned", "-noappend", "-quiet"])
+            .stdout(Stdio::from(std::io::stderr()))
             .status()
             .map_err(|e| format!("failed to run mksquashfs: {e}"))?;
         if !status.success() {
@@ -884,10 +900,9 @@ fn build_appimage(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8]) -
 fn build_nsis(
     out_dir: &Path,
     meta: &AppMeta,
-    binary_path: &Path,
     bin: &[u8],
     ico: &[u8],
-    includes: &[PathBuf],
+    libraries: &Libraries,
 ) -> Result<ProducedArtifact, String> {
     let stage = out_dir.join(format!(".nsis-{}", meta.slug));
     let _ = fs::remove_dir_all(&stage);
@@ -901,33 +916,26 @@ fn build_nsis(
     fs::write(stage.join(&ico_name), ico)
         .map_err(|e| format!("failed to stage `{ico_name}`: {e}"))?;
 
-    let mut extra_files: Vec<String> = Vec::new();
-    if let Some(parent) = binary_path.parent() {
-        if let Ok(rd) = fs::read_dir(parent) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
-                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        fs::copy(&p, stage.join(fname))
-                            .map_err(|e| format!("failed to stage DLL `{fname}`: {e}"))?;
-                        extra_files.push(fname.to_owned());
-                    }
-                }
-            }
+    let mut extra_files = Vec::new();
+    for (name, source) in libraries {
+        reject_ctl(name, "--include")?;
+        if name.eq_ignore_ascii_case(&exe_name) || name.eq_ignore_ascii_case(&ico_name)
+            || name.eq_ignore_ascii_case("Uninstall.exe") || name.eq_ignore_ascii_case("ThirdPartyNotices.txt")
+            || name.eq_ignore_ascii_case(&format!("{}.nsi", meta.slug)) || name.contains(['/', '\\', '*', '?', '"'])
+        {
+            return Err(format!("invalid or reserved NSIS payload name `{name}`"));
         }
+        fs::copy(source, stage.join(name))
+            .map_err(|e| format!("failed to stage {}: {e}", source.display()))?;
+        extra_files.push(name.clone());
     }
-    for inc in includes {
-        let fname = inc
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("invalid `--include` path `{}`", inc.display()))?;
-        fs::copy(inc, stage.join(fname))
-            .map_err(|e| format!("failed to stage `--include` `{}`: {e}", inc.display()))?;
-        if !extra_files.iter().any(|x| x == fname) {
-            extra_files.push(fname.to_owned());
-        }
+
+    let notices = dependencies::notices(libraries)?;
+    if !notices.is_empty() {
+        let filename = "ThirdPartyNotices.txt";
+        fs::write(stage.join(filename), notices).map_err(|e| format!("cannot include library notices: {e}"))?;
+        extra_files.push(filename.to_owned());
     }
-    extra_files.sort();
 
     let installer_name = format!("{}-{}-{}-setup.exe", meta.slug, meta.version, meta.arch);
     let installer_path = out_dir.join(&installer_name);
@@ -1012,7 +1020,7 @@ Section "Install"
   File "{n_ico}"
 {inst_extras}  WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\{n_dir}"
-  CreateShortcut "$SMPROGRAMS\{n_dir}\{n_dir}.lnk" "$INSTDIR\{n_exe}" "" "$INSTDIR\{n_ico}" 0
+  CreateShortcut "$SMPROGRAMS\{n_dir}\{n_dir}.lnk" "$INSTDIR\{n_exe}" "--slime-request-desktop" "$INSTDIR\{n_ico}" 0
   CreateShortcut "$SMPROGRAMS\{n_dir}\Uninstall {n_dir}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\{n_ico}" 0
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayName" "{n_name}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayVersion" "{n_ver}"
@@ -1045,7 +1053,7 @@ SectionEnd
 fn build_macos_app(
     out_dir: &Path,
     meta: &AppMeta,
-    bin: &[u8],
+    source: &Path,
     icns: &[u8],
     includes: &[PathBuf],
     ad_hoc_sign: bool,
@@ -1059,62 +1067,13 @@ fn build_macos_app(
     fs::create_dir_all(&res_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", res_dir.display()))?;
     let exe_path = macos_dir.join(&meta.slug);
-    write_file_mode(&exe_path, bin, 0o755)?;
-    let dylibs: Vec<&PathBuf> = includes
-        .iter()
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dylib"))
-        .collect();
-    if !dylibs.is_empty() {
-        let fw_dir = app_dir.join("Contents/Frameworks");
-        fs::create_dir_all(&fw_dir)
-            .map_err(|e| format!("failed to create `{}`: {e}", fw_dir.display()))?;
-        let has_int = cfg!(target_os = "macos") && find_on_path("install_name_tool").is_some();
-        let has_otool = cfg!(target_os = "macos") && find_on_path("otool").is_some();
-        let mut staged_dylibs: Vec<(String, PathBuf)> = Vec::new();
-        for lib in &dylibs {
-            if !lib.is_file() {
-                return Err(format!("--include dylib `{}` does not exist", lib.display()));
-            }
-            let base = lib
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("invalid dylib filename `{}`", lib.display()))?;
-            let dst = fw_dir.join(base);
-            let bytes = fs::read(lib)
-                .map_err(|e| format!("failed to read dylib `{}`: {e}", lib.display()))?;
-            write_file_mode(&dst, &bytes, 0o755)?;
-            if has_int {
-                run_install_name_tool(&["-id", &format!("@rpath/{base}")], &dst)?;
-            }
-            staged_dylibs.push((base.to_owned(), dst));
-        }
-        if has_int {
-            let bundled: std::collections::BTreeSet<&str> =
-                staged_dylibs.iter().map(|(b, _)| b.as_str()).collect();
-            let mut rewrite_targets: Vec<PathBuf> = vec![exe_path.clone()];
-            for (_, dst) in &staged_dylibs {
-                rewrite_targets.push(dst.clone());
-            }
-            if has_otool {
-                for target in &rewrite_targets {
-                    for dep in macos_macho_deps(target)? {
-                        if let Some(base) = Path::new(&dep).file_name().and_then(|n| n.to_str()) {
-                            let wanted = format!("@rpath/{base}");
-                            if bundled.contains(base) && dep != wanted {
-                                run_install_name_tool(&["-change", &dep, &wanted], target)?;
-                            }
-                        }
-                    }
-                }
-            }
-            let rpaths = if has_otool { macos_macho_rpaths(&exe_path)? } else { Vec::new() };
-            if !rpaths.iter().any(|r| r == "@executable_path/../Frameworks") {
-                run_install_name_tool(
-                    &["-add_rpath", "@executable_path/../Frameworks"],
-                    &exe_path,
-                )?;
-            }
-        }
+    let libraries = macos::stage_executable(source, &exe_path, &app_dir.join("Contents/Frameworks"), includes)?;
+    let mut notices = dependencies::notices(&libraries)?;
+    if libraries.keys().any(|name| name.starts_with("libSDL3.")) {
+        notices.push_str(&macos::accesskit_notices()?);
+    }
+    if !notices.is_empty() {
+        fs::write(res_dir.join("ThirdPartyNotices.txt"), notices).map_err(|e| format!("cannot include library notices: {e}"))?;
     }
     fs::write(res_dir.join(format!("{}.icns", meta.slug)), icns)
         .map_err(|e| format!("failed to write .icns: {e}"))?;
@@ -1134,6 +1093,8 @@ fn build_macos_app(
   <key>CFBundleShortVersionString</key><string>{ver}</string>
   <key>CFBundleVersion</key><string>{ver}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSEnvironment</key>
+  <dict><key>SLIME_DESKTOP_PROMPT</key><string>1</string></dict>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -1145,7 +1106,7 @@ fn build_macos_app(
     );
     fs::write(app_dir.join("Contents/Info.plist"), plist)
         .map_err(|e| format!("failed to write Info.plist: {e}"))?;
-    if ad_hoc_sign && cfg!(target_os = "macos") && find_on_path("codesign").is_some() {
+    if ad_hoc_sign && cfg!(target_os = "macos") {
         let out = Command::new("codesign")
             .args(["--force", "--deep", "--sign", "-"])
             .arg(&app_dir)
@@ -1160,79 +1121,6 @@ fn build_macos_app(
         }
     }
     Ok(ProducedArtifact::new(PackageFormat::App, app_dir))
-}
-
-fn run_install_name_tool(args: &[&str], target: &Path) -> Result<(), String> {
-    let out = Command::new("install_name_tool")
-        .args(args)
-        .arg(target)
-        .output()
-        .map_err(|e| format!("failed to invoke install_name_tool: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "install_name_tool {} `{}` failed ({}): {}",
-            args.join(" "),
-            target.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-fn macos_macho_deps(path: &Path) -> Result<Vec<String>, String> {
-    let out = Command::new("otool")
-        .args(["-L"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to invoke otool -L: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "otool -L `{}` failed ({}): {}",
-            path.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut deps = Vec::new();
-    for line in text.lines().skip(1) {
-        if let Some(tok) = line.split_whitespace().next() {
-            deps.push(tok.to_owned());
-        }
-    }
-    Ok(deps)
-}
-
-fn macos_macho_rpaths(path: &Path) -> Result<Vec<String>, String> {
-    let out = Command::new("otool")
-        .args(["-l"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to invoke otool -l: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "otool -l `{}` failed ({}): {}",
-            path.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut rpaths = Vec::new();
-    let mut in_rpath = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "cmd LC_RPATH" {
-            in_rpath = true;
-        } else if in_rpath && trimmed.starts_with("path ") {
-            if let Some(p) = trimmed.strip_prefix("path ").and_then(|s| s.split(" (offset").next()) {
-                rpaths.push(p.to_owned());
-            }
-            in_rpath = false;
-        }
-    }
-    Ok(rpaths)
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,7 +1309,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn escape_desktop(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', " ").replace('\r', " ")
+    s.replace('\\', "\\\\").replace(['\n', '\r'], " ")
 }
 
 fn escape_nsis(s: &str) -> String {
@@ -1457,7 +1345,7 @@ mod tests {
 
     #[test]
     fn validates_metadata_and_escapes_scripts() {
-        assert_eq!(make_deb_slug("My Notes!").unwrap(), "my-notes");
+        assert_eq!(make_deb_slug("My Notes!").expect("valid desktop name"), "my-notes");
         assert!(make_deb_slug("x").is_err());
         assert!(validate_app_id("dev.slime.notes").is_ok());
         assert!(validate_app_id("../evil").is_err());
@@ -1482,22 +1370,23 @@ mod tests {
     }
 
     #[test]
-    fn find_in_dirs_resolves_exe_suffix_and_exec_bit() {
+    fn find_in_dirs_resolves_exe_suffix_and_exec_bit() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("slime_pkg_find_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let win_bin = dir.join("makensis.exe");
-        fs::write(&win_bin, b"MZ").unwrap();
-        assert_eq!(find_in_dirs(&[dir.clone()], "makensis", ".exe"), Some(win_bin));
-        assert_eq!(find_in_dirs(&[dir.clone()], "makensis", ""), None);
+        fs::write(&win_bin, b"MZ")?;
+        assert_eq!(find_in_dirs(std::slice::from_ref(&dir), "makensis", ".exe"), Some(win_bin));
+        assert_eq!(find_in_dirs(std::slice::from_ref(&dir), "makensis", ""), None);
         #[cfg(unix)]
         {
             let non_exec = dir.join("tool");
-            write_file_mode(&non_exec, b"#!/bin/sh\n", 0o644).unwrap();
-            assert_eq!(find_in_dirs(&[dir.clone()], "tool", ""), None);
-            write_file_mode(&non_exec, b"#!/bin/sh\n", 0o755).unwrap();
-            assert_eq!(find_in_dirs(&[dir.clone()], "tool", ""), Some(non_exec));
+            write_file_mode(&non_exec, b"#!/bin/sh\n", 0o644)?;
+            assert_eq!(find_in_dirs(std::slice::from_ref(&dir), "tool", ""), None);
+            write_file_mode(&non_exec, b"#!/bin/sh\n", 0o755)?;
+            assert_eq!(find_in_dirs(std::slice::from_ref(&dir), "tool", ""), Some(non_exec));
         }
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

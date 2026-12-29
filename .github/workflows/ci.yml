@@ -778,7 +778,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils build-essential cmake curl dpkg gnupg lsb-release \
-            gcc-mingw-w64-x86-64 ninja-build nsis squashfs-tools unzip xvfb xauth \
+            gcc-mingw-w64-x86-64 ninja-build nsis pkg-config squashfs-tools unzip xvfb xauth \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdecor-0-dev
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
@@ -817,6 +817,8 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=/opt/slime-desktop/win-prefix -DCMAKE_BUILD_TYPE=Release \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF
           cmake --build /tmp/sdl3-win && cmake --install /tmp/sdl3-win
+          cp /tmp/sdl3-src/LICENSE.txt /opt/slime-desktop/win-prefix/bin/SDL3.dll.LICENSE
+          cp /tmp/sdl3-src/LICENSE.txt /opt/slime-desktop/prefix/lib/libSDL3.so.0.LICENSE
           rm -rf /tmp/sdl3.tar.gz /tmp/sdl3-src /tmp/sdl3-linux /tmp/sdl3-win
       - name: Install Windows SDL3_ttf 3.2.2 and AccessKit 0.24.0 (MinGW)
         run: |
@@ -835,43 +837,56 @@ jobs:
           cp -a /tmp/accesskit-c-src/accesskit-c-0.24.0/include/accesskit.h /opt/slime-desktop/win-prefix/include/
           cp -a /tmp/accesskit-c-src/accesskit-c-0.24.0/lib/windows/x86_64/mingw/shared/libaccesskit.a /opt/slime-desktop/win-prefix/lib/
           cp -a /tmp/accesskit-c-src/accesskit-c-0.24.0/lib/windows/x86_64/mingw/shared/accesskit.dll /opt/slime-desktop/win-prefix/bin/
+          cp "$(find /tmp/sdl3_ttf-src -iname LICENSE.txt -print -quit)" /opt/slime-desktop/win-prefix/bin/SDL3_ttf.dll.LICENSE
+          cat /tmp/accesskit-c-src/accesskit-c-0.24.0/LICENSE* > /opt/slime-desktop/win-prefix/bin/accesskit.dll.LICENSE
           rm -rf /tmp/sdl3_ttf.tar.gz /tmp/sdl3_ttf-src /tmp/accesskit-c.zip /tmp/accesskit-c-src
       - name: Build slime-cli
         run: cargo build --release --locked -p slime-cli
       - name: Verify slime package and Notes/Dispatch (.deb, AppImage, NSIS)
         env:
           SLIME_REQUIRE_MAKENSIS: "1"
-          LD_LIBRARY_PATH: /opt/slime-desktop/prefix/lib
+          PKG_CONFIG_PATH: /opt/slime-desktop/prefix/lib/pkgconfig
         run: |
           set -euo pipefail
+          clang -std=c11 -DSLIME_HAS_SDL3 -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
+            runtime/slime-rt-desktop/test_desktop_prompt.c -I/opt/slime-desktop/prefix/include -o "$RUNNER_TEMP/check-desktop-prompt"
+          "$RUNNER_TEMP/check-desktop-prompt"
           cargo test --release --locked -p slime-cli --bin slime package::tests
           cargo test --release --locked -p slime-cli --test ticket28_package
           work="$RUNNER_TEMP/slime-pkg-artifacts"
           rm -rf "$work" && mkdir -p "$work/win-installers"
           # Notes: Linux .deb + AppImage
-          target/release/slime package apps/notes --no-window \
+          target/release/slime package apps/notes \
             --name "Notes" --id "dev.slime.notes" --version "0.1.0" \
             --categories "Utility;TextEditor;" --format deb,appimage --out "$work/notes-linux"
           sudo dpkg -i "$work/notes-linux/notes_0.1.0_amd64.deb"
           test -f /usr/share/applications/dev.slime.notes.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/notes.png
+          test -f /usr/lib/notes/libSDL3.so.0
+          grep -q 'SLIME_DESKTOP_PROMPT=1' /usr/share/applications/dev.slime.notes.desktop
+          grep -q 'libSDL3.so.0' /usr/share/doc/notes/copyright
+          test -f "$work/notes-linux/notes.AppDir/usr/lib/libSDL3.so.0"
           /usr/bin/notes --self-test
           SLIME_GRANT_DESKTOP=1 xvfb-run -a /usr/bin/notes --window-test
           sudo dpkg -r notes
           test ! -e /usr/bin/notes
-          APPIMAGE_EXTRACT_AND_RUN=1 "$work/notes-linux/notes-0.1.0-x86_64.AppImage" --self-test
+          SLIME_DESKTOP_HEADLESS=1 APPIMAGE_EXTRACT_AND_RUN=1 "$work/notes-linux/notes-0.1.0-x86_64.AppImage" --window-test
           # Dispatch: Linux .deb + AppImage
-          target/release/slime package apps/dispatch/desktop/linux --no-window \
+          target/release/slime package apps/dispatch/desktop/linux \
             --name "Dispatch" --id "dev.slime.dispatch" --version "0.1.0" \
             --categories "Utility;" --format deb,appimage --out "$work/dispatch-linux"
           sudo dpkg -i "$work/dispatch-linux/dispatch_0.1.0_amd64.deb"
           test -f /usr/share/applications/dev.slime.dispatch.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/dispatch.png
+          test -f /usr/lib/dispatch/libSDL3.so.0
+          grep -q 'SLIME_DESKTOP_PROMPT=1' /usr/share/applications/dev.slime.dispatch.desktop
+          grep -q 'libSDL3.so.0' /usr/share/doc/dispatch/copyright
+          test -f "$work/dispatch-linux/dispatch.AppDir/usr/lib/libSDL3.so.0"
           /usr/bin/dispatch --self-test
           SLIME_GRANT_DESKTOP=1 xvfb-run -a /usr/bin/dispatch --window-test
           sudo dpkg -r dispatch
           test ! -e /usr/bin/dispatch
-          APPIMAGE_EXTRACT_AND_RUN=1 "$work/dispatch-linux/dispatch-0.1.0-x86_64.AppImage" --self-test
+          SLIME_DESKTOP_HEADLESS=1 APPIMAGE_EXTRACT_AND_RUN=1 "$work/dispatch-linux/dispatch-0.1.0-x86_64.AppImage" --window-test
           # Notes + Dispatch: Windows x86_64 cross-compile + NSIS installers
           target/release/slime build apps/notes --target native \
             --target-triple x86_64-pc-windows-gnu --release --out "$work/notes-win"
@@ -879,30 +894,24 @@ jobs:
           for dll in SDL3.dll SDL3_ttf.dll accesskit.dll; do
             grep -q "DLL Name: $dll" <<<"$notes_imports"
           done
-          ! grep -q "libwinpthread" <<<"$notes_imports"
+          if grep -q "libwinpthread" <<<"$notes_imports"; then exit 1; fi
           target/release/slime package apps/notes \
             --binary "$work/notes-win/notes.exe" \
-            --include /opt/slime-desktop/win-prefix/bin/SDL3.dll \
-            --include /opt/slime-desktop/win-prefix/bin/SDL3_ttf.dll \
-            --include /opt/slime-desktop/win-prefix/bin/accesskit.dll \
             --name "Notes" --id "dev.slime.notes" --version "0.1.0" \
             --triple x86_64-pc-windows-gnu --format nsis --out "$work/win-installers"
-          file "$work/win-installers/notes-0.1.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
+          grep -q "Nullsoft Installer" <<<"$(file "$work/win-installers/notes-0.1.0-amd64-setup.exe")"
           target/release/slime build apps/dispatch/desktop/linux --target native \
             --target-triple x86_64-pc-windows-gnu --release --out "$work/dispatch-win"
           dispatch_imports="$(x86_64-w64-mingw32-objdump -p "$work/dispatch-win/dispatch_viewer.exe")"
           for dll in SDL3.dll SDL3_ttf.dll accesskit.dll; do
             grep -q "DLL Name: $dll" <<<"$dispatch_imports"
           done
-          ! grep -q "libwinpthread" <<<"$dispatch_imports"
+          if grep -q "libwinpthread" <<<"$dispatch_imports"; then exit 1; fi
           target/release/slime package apps/dispatch/desktop/linux \
             --binary "$work/dispatch-win/dispatch_viewer.exe" \
-            --include /opt/slime-desktop/win-prefix/bin/SDL3.dll \
-            --include /opt/slime-desktop/win-prefix/bin/SDL3_ttf.dll \
-            --include /opt/slime-desktop/win-prefix/bin/accesskit.dll \
             --name "Dispatch" --id "dev.slime.dispatch" --version "0.1.0" \
             --triple x86_64-pc-windows-gnu --format nsis --out "$work/win-installers"
-          file "$work/win-installers/dispatch-0.1.0-amd64-setup.exe" | grep -q "Nullsoft Installer"
+          grep -q "Nullsoft Installer" <<<"$(file "$work/win-installers/dispatch-0.1.0-amd64-setup.exe")"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-desktop-installers
@@ -936,8 +945,15 @@ jobs:
               if (-not (Test-Path $dllPath)) { throw "Bundled $dll missing: $dllPath" }
             }
             if (-not (Test-Path $lnkPath)) { throw "Start Menu shortcut missing: $lnkPath" }
-            & $exePath --self-test
-            if ($LASTEXITCODE -ne 0) { throw "$($app.Exe) --self-test failed with $LASTEXITCODE" }
+            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
+            if ($shortcut.TargetPath -ne $exePath -or $shortcut.Arguments -ne "--slime-request-desktop") {
+              throw "Incorrect launch command for $lnkPath"
+            }
+            $notices = Join-Path (Split-Path $exePath) "ThirdPartyNotices.txt"
+            if (-not (Test-Path $notices)) { throw "Missing library notices" }
+            $env:SLIME_DESKTOP_HEADLESS = "1"
+            & $shortcut.TargetPath $shortcut.Arguments --window-test
+            if ($LASTEXITCODE -ne 0) { throw "$($app.Exe) --window-test failed with $LASTEXITCODE" }
             $uninst = "$env:LOCALAPPDATA\Programs\$($app.Dir)\Uninstall.exe"
             Start-Process -FilePath $uninst -ArgumentList "/S" -Wait
             Start-Sleep -Seconds 2

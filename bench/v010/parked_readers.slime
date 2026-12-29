@@ -85,7 +85,8 @@ pub fn main() -> Result<(), str> uses { Net, Clock, Process, Console } {
     let mut ok = serve(listener, readers + 1u32)
     if ok {
         println("drained")
-        ok = serve(listener, 1u32)
+        // Require progress both before and after the clients close their sockets.
+        ok = serve(listener, 2u32)
     }
     let Ok(_) = listener.close() else {
         return Err("failed to close listener")

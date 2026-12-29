@@ -443,11 +443,21 @@ static font_entry_t *get_font(slime_desktop_v1_t *ctx, float font_px, float scal
     e->phys_px_q = q;
     e->rtl = rtl;
     e->primary = primary;
+#if defined(__APPLE__)
+    e->fb_arabic = open_fallback("/System/Library/Fonts/GeezaPro.ttc", phys);
+    e->fb_cjk = open_fallback("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", phys);
+    e->fb_emoji = open_fallback("/System/Library/Fonts/Apple Color Emoji.ttc", phys);
+#elif defined(_WIN32)
+    e->fb_arabic = open_fallback("C:\\Windows\\Fonts\\arial.ttf", phys);
+    e->fb_cjk = open_fallback("C:\\Windows\\Fonts\\meiryo.ttc", phys);
+    e->fb_emoji = open_fallback("C:\\Windows\\Fonts\\seguiemj.ttf", phys);
+#else
     e->fb_arabic = open_fallback("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf", phys);
-    if (e->fb_arabic) (void)TTF_AddFallbackFont(primary, e->fb_arabic);
     e->fb_cjk = open_fallback("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", phys);
-    if (e->fb_cjk) (void)TTF_AddFallbackFont(primary, e->fb_cjk);
     e->fb_emoji = open_fallback("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", phys);
+#endif
+    if (e->fb_arabic) (void)TTF_AddFallbackFont(primary, e->fb_arabic);
+    if (e->fb_cjk) (void)TTF_AddFallbackFont(primary, e->fb_cjk);
     if (e->fb_emoji) (void)TTF_AddFallbackFont(primary, e->fb_emoji);
     return e;
 }
@@ -463,14 +473,36 @@ static uint32_t sdl_mods(SDL_Keymod m) {
     return out;
 }
 
-static size_t utf8_trunc_len(const char *s, size_t max_bytes) {
-    size_t n = strlen(s);
-    if (n <= max_bytes) return n;
-    n = max_bytes;
+static size_t utf8_event_len(const char *s, size_t n) {
+    if (n < SLIME_DESKTOP_TEXT_MAX) return n;
+    n = SLIME_DESKTOP_TEXT_MAX - 1u;
     while (n > 0 && (((uint8_t)s[n]) & 0xC0u) == 0x80u) {
         n--;
     }
     return n;
+}
+
+/* A committed string can exceed the fixed v1 event payload. Copy it before
+ * polling SDL again, keeping each queued record independently valid UTF-8. */
+static slime_io_err_t queue_text_tail(
+    slime_desktop_v1_t *ctx, const slime_desktop_event_t *first, const char *tail
+) {
+    size_t remaining = strlen(tail);
+    size_t queued = ctx->q_len;
+    while (remaining > 0u) {
+        size_t n = utf8_event_len(tail, remaining);
+        slime_desktop_event_t chunk = *first;
+        memset(chunk.text, 0, sizeof(chunk.text));
+        memcpy(chunk.text, tail, n);
+        chunk.text_len = (uint32_t)n;
+        if (n == 0u || queue_push(ctx, &chunk) != 0) {
+            ctx->q_len = queued;
+            return n == 0u ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_NO_SPACE;
+        }
+        remaining -= n;
+        tail += n;
+    }
+    return SLIME_IO_OK;
 }
 
 static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_desktop_event_t *out) {
@@ -503,7 +535,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
         case SDL_EVENT_TEXT_INPUT:
             out->kind = SLIME_DESKTOP_EV_TEXT_INPUT;
             if (sev->text.text) {
-                size_t n = utf8_trunc_len(sev->text.text, SLIME_DESKTOP_TEXT_MAX - 1u);
+                size_t n = utf8_event_len(sev->text.text, strlen(sev->text.text));
                 copy_str(out->text, sizeof(out->text), sev->text.text, n);
                 out->text_len = (uint32_t)n;
             }
@@ -514,7 +546,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             out->sel_start = sev->edit.start;
             out->sel_len = sev->edit.length;
             if (sev->edit.text) {
-                size_t n = utf8_trunc_len(sev->edit.text, SLIME_DESKTOP_TEXT_MAX - 1u);
+                size_t n = utf8_event_len(sev->edit.text, strlen(sev->edit.text));
                 copy_str(out->text, sizeof(out->text), sev->edit.text, n);
                 out->text_len = (uint32_t)n;
             }
@@ -1218,6 +1250,10 @@ slime_io_err_t slime_desktop_next_event(
         }
         while (got) {
             translate_sdl_event(w, &sev, out_ev);
+            if (sev.type == SDL_EVENT_TEXT_INPUT && sev.text.text && sev.text.text[out_ev->text_len]) {
+                slime_io_err_t err = queue_text_tail(ctx, out_ev, sev.text.text + out_ev->text_len);
+                if (err != SLIME_IO_OK) return err;
+            }
             if (out_ev->kind != SLIME_DESKTOP_EV_NONE) {
                 w->stats.events_delivered++;
                 record_event_if_on(ctx, out_ev);
@@ -1241,7 +1277,9 @@ slime_io_err_t slime_desktop_text_input_start(
     if (w->sdl_win) {
         SDL_Rect r = {(int)x, (int)y, (int)w_rect, (int)h_rect};
         (void)SDL_SetTextInputArea(w->sdl_win, &r, 0);
-        (void)SDL_StartTextInput(w->sdl_win);
+        if (!SDL_TextInputActive(w->sdl_win) && !SDL_StartTextInput(w->sdl_win)) {
+            return SLIME_IO_ERR_IO;
+        }
     }
 #else
     (void)x; (void)y; (void)w_rect; (void)h_rect;
@@ -1913,7 +1951,11 @@ slime_io_err_t slime_desktop_measure_text(
 #else
     (void)flags;
 #endif
-    *out_w = (float)len * font_px * 0.55f;
+    size_t scalars = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (((uint8_t)text[i] & 0xC0u) != 0x80u) scalars++;
+    }
+    *out_w = (float)scalars * font_px * 0.55f;
     *out_h = font_px * 1.25f;
     return SLIME_IO_OK;
 }
@@ -1999,6 +2041,7 @@ slime_io_err_t slime_desktop_menu_set(
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)
+    if (ctx->kind != SLIME_DESKTOP_BACKEND_SDL_COCOA) return SLIME_IO_OK;
     slime_io_err_t err = slime_menu_macos_set(items, count, on_macos_menu_action, ctx);
     if (err == SLIME_IO_OK) ctx->owns_macos_menu = (count > 0);
     return err;
