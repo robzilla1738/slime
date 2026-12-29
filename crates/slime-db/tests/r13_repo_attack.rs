@@ -267,9 +267,17 @@ fn repo_files_random_edits_match_clean_check() {
             } else {
                 next
             };
-            let wr = warm.set_file(&rel, &next);
+            let wr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| warm.set_file(&rel, &next)))
+                .unwrap_or_else(|err| {
+                    eprintln!("warm panic at {rel} step {step} prior={current:?} next={next:?}");
+                    std::panic::resume_unwind(err)
+                });
             let mut fresh = SlimeDb::new();
-            let cr = fresh.set_file(&rel, &next);
+            let cr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fresh.set_file(&rel, &next)))
+                .unwrap_or_else(|err| {
+                    eprintln!("fresh panic at {rel} step {step} next={next:?}");
+                    std::panic::resume_unwind(err)
+                });
             assert_eq!(wr.file, cr.file);
             compare(
                 &warm,

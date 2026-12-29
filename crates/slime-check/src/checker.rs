@@ -4057,12 +4057,36 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if let Some(call_args) = args {
-            for a in call_args {
-                let _ = self.check_expr(&a.value, None);
+        // Built-in sums have no user enum definition. They still require
+        // the declared variant and payload. Treating the expected type as
+        // the result of an arbitrary shorthand can invent a checked buffer
+        // where MIR only has a unit value.
+        let payload = match (&resolved_exp, name) {
+            (Some(Ty::Option(_)), "None") if args.is_none() => return resolved_exp.unwrap_or(Ty::Error),
+            (Some(Ty::Option(inner)), "Some")
+            | (Some(Ty::Result(inner, _)), "Ok")
+            | (Some(Ty::Result(_, inner)), "Err") => Some(inner.as_ref()),
+            _ => None,
+        };
+        if let (Some(expected), Some([arg])) = (payload, args) {
+            let actual = self.check_expr(&arg.value, Some(expected));
+            self.record_move(&arg.value, expected);
+            if !self.tctx.unify_coerce(&actual, expected) {
+                self.type_mismatch(arg.span, expected, &actual);
             }
+            return resolved_exp.unwrap_or(Ty::Error);
         }
-        resolved_exp.unwrap_or(Ty::Error)
+        for arg in args.unwrap_or_default() {
+            let _ = self.check_expr(&arg.value, None);
+        }
+        if payload.is_some() {
+            self.diagnostics.push(Diagnostic::error("variant expects one argument")
+                .with_code("E0309").with_primary(span, "incorrect variant payload"));
+        } else if !matches!(resolved_exp, Some(Ty::Error)) {
+            self.diagnostics.push(Diagnostic::error(format!("cannot resolve variant `.{name}`"))
+                .with_code("E0305").with_primary(span, "expected an enum declaring this variant"));
+        }
+        Ty::Error
     }
 
     fn emit_unknown_variant(

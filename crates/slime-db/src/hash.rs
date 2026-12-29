@@ -555,11 +555,10 @@ pub(crate) fn update_def_fingerprints_in_place(
             }
         };
 
-    let prev_proj_snapshot = if !hir.structs.is_empty() || !hir.enums.is_empty() {
-        Some(fp.projections.clone())
-    } else {
-        None
-    };
+    // Rebuild the projection map from the current declarations. Appending
+    // to the old map hides removed field and variant keys from the diff,
+    // leaving users of those keys with stale checked bodies.
+    let prev_proj_snapshot = std::mem::take(&mut fp.projections);
     for s in hir.structs.values() {
         let mut h = Hasher::new();
         h.write_str("struct");
@@ -676,8 +675,8 @@ pub(crate) fn update_def_fingerprints_in_place(
         let (sig_hash, body_hash) = hash_test(hir, t);
         record_def(fp, key, DefFingerprint { sig_hash, body_hash });
     }
-    if let Some(old_projs) = prev_proj_snapshot {
-        let mut oit = old_projs.iter().peekable();
+    if !prev_proj_snapshot.is_empty() || !fp.projections.is_empty() {
+        let mut oit = prev_proj_snapshot.iter().peekable();
         for (k, v) in &fp.projections {
             while let Some((rk, rv)) = oit.next_if(|(ok, _)| *ok < k) {
                 changed_projections.insert(rk.clone());
