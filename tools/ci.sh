@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (21 gates).
+# Unified Slime CI / verification ratchet script (22 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -22,6 +22,7 @@
 #   19. Streaming JSON across chunk boundaries
 #   20. Compiler-verified code blocks in skills/slime/SKILL.md and docs/spec/*.md
 #   21. Exact-commit CI result gate and workflow wiring regression tests
+#   22. Release-mode mixed and repository-wide editor differential tests
 set -u
 
 RUNTIME_ONLY=0
@@ -352,6 +353,9 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
     # Separate wall-clock steal-sensitive timing budgets into tools/perf_gate.sh (release mode).
     run_step "rust workspace: cargo test --workspace --no-fail-fast" \
       env SLIME_ENFORCE_TIMING=0 cargo test --workspace --no-fail-fast
+    run_step "editor navigation: 10,000 mixed edits and 100,000 repository edits" \
+      env -u R13_ATTACK_FILES -u R13_ATTACK_EDITS -u R13_ATTACK_SEED \
+      cargo test --locked --release -p slime-db --test editor_identity --test r13_repo_attack -- --nocapture
     run_step "rust workspace: cargo clippy --workspace --all-targets -- -D warnings" \
       cargo clippy --workspace --all-targets -- -D warnings
   fi

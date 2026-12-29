@@ -19,7 +19,7 @@ pub(crate) fn build_fix_context(
     let mut ctx = FixContext::default();
 
     for info in &hir.defs {
-        if !info.name.is_empty() {
+        if !info.name.is_empty() && !hir.is_std_def(info.id) {
             ctx.symbols.insert(info.name.clone());
         }
     }
@@ -37,6 +37,9 @@ pub(crate) fn build_fix_context(
         }
     }
     for e in hir.enums.values() {
+        if hir.is_std_def(e.def_id) {
+            continue;
+        }
         ctx.enum_variants.insert(
             e.name.clone(),
             e.variants.iter().map(|v| v.name.clone()).collect(),
@@ -50,6 +53,9 @@ pub(crate) fn build_fix_context(
     }
 
     for s in hir.structs.values() {
+        if hir.is_std_def(s.def_id) {
+            continue;
+        }
         if s.attrs.is_copy {
             if let Some(sp) = find_copy_attr_in_ast(syntax, &s.name, sources, s.span) {
                 ctx.copy_attr_spans.insert(s.name.clone(), sp);
@@ -57,6 +63,9 @@ pub(crate) fn build_fix_context(
         }
     }
     for e in hir.enums.values() {
+        if hir.is_std_def(e.def_id) {
+            continue;
+        }
         if e.attrs.is_copy {
             if let Some(sp) = find_copy_attr_in_ast(syntax, &e.name, sources, e.span) {
                 ctx.copy_attr_spans.insert(e.name.clone(), sp);
@@ -65,6 +74,9 @@ pub(crate) fn build_fix_context(
     }
 
     for f in hir.fns.values() {
+        if hir.is_std_def(f.def_id) {
+            continue;
+        }
         ctx.fn_spans.push((f.name.clone(), f.span));
         if let Some(ret) = &f.ret {
             ctx.fn_return_types
