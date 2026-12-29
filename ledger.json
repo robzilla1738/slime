@@ -191,12 +191,6 @@
   }
  },
  "active": {
-  "H03": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
-   "since": "2026-12-29T12:33:28Z",
-   "until": "2026-12-30T00:33:28Z"
-  },
   "H04": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/H04-keep-one-table-of-what-works-where",
@@ -296,6 +290,14 @@
   }
  },
  "review": {
+  "H03": {
+   "agent": "larch",
+   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
+   "commit": "f74f2d5afaed97122b96391e2bd43bb23613db46",
+   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
+   "since": "2026-12-29T12:33:28Z",
+   "submitted": "2026-12-29T15:07:42Z"
+  },
   "R10": {
    "agent": "alder",
    "branch": "v0.1.0/work/R10-preserve-progress-under-slow-http-client",
