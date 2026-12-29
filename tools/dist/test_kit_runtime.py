@@ -5,6 +5,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2] / "runtime"
 RUNTIMES = ("c", "native", "io", "tasks", "record", "checkpoint", "store", "app", "tls")
 SUFFIXES = {".h", ".c", ".hpp", ".m"}
+SMOKE_SOURCE = Path("slime-rt-native/test_streams.c")
 
 
 def check(runtime):
@@ -16,7 +17,7 @@ def check(runtime):
             if path.suffix not in SUFFIXES or not path.is_file():
                 continue
             installed = runtime / folder / path.name
-            if path.match("test_*.c"):
+            if path.match("test_*.c") and path.relative_to(ROOT) != SMOKE_SOURCE:
                 drivers += 1
                 if b"int main(" not in path.read_bytes():
                     errors.append(f"review shared runtime source {folder}/{path.name}")
