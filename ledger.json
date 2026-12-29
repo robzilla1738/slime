@@ -189,7 +189,7 @@
    "agent": "elmwood",
    "branch": "v0.1.0/work/R13-repair-editor-identity-after-a-move",
    "since": "2026-12-29T12:19:27Z",
-   "until": "2026-12-30T00:23:20Z",
+   "until": "2026-12-30T00:28:24Z",
    "writes": [
     "crates/slime-db/src/codelens.rs",
     "crates/slime-db/src/db.rs",
@@ -202,6 +202,7 @@
     "crates/slime-db/tests/editor_identity.rs",
     "crates/slime-db/tests/r13_repo_attack.rs",
     "crates/slime-hir/src/hir.rs",
+    "crates/slime-hir/src/lower.rs",
     "crates/slime-lsp/tests/lsp_e2e.rs",
     "tools/ci.sh"
    ]
