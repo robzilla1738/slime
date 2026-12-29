@@ -142,6 +142,14 @@ structure RState where
 def State.runtime (st : State) : RState :=
   { env := st.env, mem := st.mem, stored := st.stored }
 
+/-- Initial checker state: empty environment, dead regions, no stored views,
+    and no active loans. -/
+def init : State :=
+  { env := fun _ => Binding.unbound
+    mem := { live := fun _ => false, gen := fun _ => 0 }
+    stored := fun _ => []
+    loans := [] }
+
 /-- Core statements: moves, borrows, view storage and reads, owner writes. -/
 inductive Stmt where
   | drop (v : Var)
@@ -154,6 +162,40 @@ inductive Stmt where
   | readElement (container : Var)
   | mutate (v : Var)
   | free (v : Var)
+
+/-- Replace any existing loan for `v` with the loan implied by binding `b`. -/
+def setLoanFor (loans : List Loan) (v : Var) (b : Binding) : List Loan :=
+  let rest := loans.filter (fun l => l.var != v)
+  match b with
+  | Binding.view s => { var := v, sources := s } :: rest
+  | _ => rest
+
+/-- Update the ghost loan list for the bindings changed by a statement.
+    Every accepted step keeps loans in step with live view bindings. -/
+def adjustLoans (st : State) : Stmt → RState → List Loan
+  | .drop v, r => setLoanFor st.loans v (r.env v)
+  | .alloc v _, r => setLoanFor st.loans v (r.env v)
+  | .borrow dst _, r => setLoanFor st.loans dst (r.env dst)
+  | .borrowView dst _, r => setLoanFor st.loans dst (r.env dst)
+  | .storeView _ _, _ => st.loans
+  | .move src dst, r =>
+      setLoanFor (setLoanFor st.loans src (r.env src)) dst (r.env dst)
+  | .readVar _, _ => st.loans
+  | .readElement _, _ => st.loans
+  | .mutate _, _ => st.loans
+  | .free v, r => setLoanFor st.loans v (r.env v)
+
+@[simp] theorem adjustLoans_storeView (st : State) (r : RState) (c v : Var) :
+    adjustLoans st (.storeView c v) r = st.loans := rfl
+
+@[simp] theorem adjustLoans_readVar (st : State) (r : RState) (v : Var) :
+    adjustLoans st (.readVar v) r = st.loans := rfl
+
+@[simp] theorem adjustLoans_readElement (st : State) (r : RState) (v : Var) :
+    adjustLoans st (.readElement v) r = st.loans := rfl
+
+@[simp] theorem adjustLoans_mutate (st : State) (r : RState) (v : Var) :
+    adjustLoans st (.mutate v) r = st.loans := rfl
 
 /-- Operational semantics: performs the same memory operations but faults on
     reading a dead/mutated view and does not consult the static loan list. -/
@@ -191,7 +233,8 @@ def execStmt : RState → Stmt → Option RState
       | Binding.owned r, Binding.unbound =>
           if st.mem.live r then
             some { st with
-              env := Env.set (Env.set st.env src Binding.unbound) dst (Binding.owned r) }
+              env := Env.set (Env.set st.env src Binding.unbound) dst (Binding.owned r)
+              mem := st.mem.setGen r (st.mem.gen r + 1) }
           else none
       | _, _ => none
   | st, .readVar v =>
@@ -217,7 +260,7 @@ def execStmt : RState → Stmt → Option RState
           if st.mem.live r then
             some { st with
               env := Env.set st.env v Binding.unbound
-              mem := st.mem.setLive r false }
+              mem := (st.mem.setLive r false).setGen r (st.mem.gen r + 1) }
           else none
       | _ => none
 
@@ -235,8 +278,8 @@ def staticGuard (st : State) : Stmt → Bool
       | _ => false
   | _ => true
 
-def liftRuntime (st : State) (r : RState) : State :=
-  { st with env := r.env, mem := r.mem, stored := r.stored }
+def liftRuntime (st : State) (s : Stmt) (r : RState) : State :=
+  { env := r.env, mem := r.mem, stored := r.stored, loans := adjustLoans st s r }
 
 /-- Static Core Slime checker: a step is accepted only when the static ownership
     guard permits it and the operational step does not fault. -/
@@ -244,7 +287,7 @@ def checkStmt (st : State) (s : Stmt) : Option State :=
   if staticGuard st s then
     match execStmt st.runtime s with
     | none => none
-    | some r => some (liftRuntime st r)
+    | some r => some (liftRuntime st s r)
   else none
 
 /-- The checker only admits steps that the operational semantics can run. -/
@@ -283,6 +326,192 @@ def LoansMatch (st : State) : Prop :=
   ∀ v s, st.env v = Binding.view s →
     ∃ l ∈ st.loans, l.var = v ∧ l.sources = s
 
+theorem mem_setLoanFor_self (loans : List Loan) (v : Var) (s : List (Region × Nat)) :
+    { var := v, sources := s } ∈ setLoanFor loans v (Binding.view s) := by
+  simp [setLoanFor]
+
+theorem mem_setLoanFor_of_ne (loans : List Loan) (v : Var) (b : Binding) (l : Loan)
+    (hl : l ∈ loans) (hne : l.var ≠ v) :
+    l ∈ setLoanFor loans v b := by
+  have hf : l ∈ loans.filter (fun x => x.var != v) := by
+    rw [List.mem_filter]
+    exact ⟨hl, by simp [hne]⟩
+  cases b with
+  | view s => simp [setLoanFor, hf]
+  | unbound => simpa [setLoanFor] using hf
+  | owned r => simpa [setLoanFor] using hf
+
+theorem loansMatch_set (st : State) (hmatch : LoansMatch st) (v : Var) (b : Binding) :
+    LoansMatch { st with
+      env := Env.set st.env v b
+      loans := setLoanFor st.loans v b } := by
+  intro x s hx
+  by_cases hxv : x = v
+  · subst hxv
+    have hb : b = Binding.view s := by
+      simpa [Env.set] using hx
+    subst hb
+    exact ⟨{ var := x, sources := s }, mem_setLoanFor_self st.loans x s, rfl, rfl⟩
+  · have hxold : st.env x = Binding.view s := by
+      simpa [Env.set, hxv] using hx
+    rcases hmatch x s hxold with ⟨l, hlmem, hlv, hls⟩
+    have hne : l.var ≠ v := by
+      rw [hlv]
+      exact hxv
+    exact ⟨l, mem_setLoanFor_of_ne st.loans v b l hlmem hne, hlv, hls⟩
+
+theorem loansMatch_set_two (st : State) (hmatch : LoansMatch st)
+    (v w : Var) (b c : Binding) :
+    LoansMatch { st with
+      env := Env.set (Env.set st.env v b) w c
+      loans := setLoanFor (setLoanFor st.loans v b) w c } := by
+  let st1 : State :=
+    { st with env := Env.set st.env v b, loans := setLoanFor st.loans v b }
+  have h1 : LoansMatch st1 := loansMatch_set st hmatch v b
+  have h2 : LoansMatch { st1 with
+      env := Env.set st1.env w c
+      loans := setLoanFor st1.loans w c } := loansMatch_set st1 h1 w c
+  simpa [st1] using h2
+
+theorem loansMatch_init : LoansMatch init := by
+  intro v s h
+  simp [init] at h
+
+theorem checkStmt_loansMatch (st : State) (s : Stmt) (st' : State)
+    (hmatch : LoansMatch st) (h : checkStmt st s = some st') :
+    LoansMatch st' := by
+  unfold checkStmt at h
+  by_cases hg : staticGuard st s = true
+  · simp [hg] at h
+    cases hr : execStmt st.runtime s with
+    | none => simp [hr] at h
+    | some rs =>
+        simp [hr] at h
+        subst h
+        cases s with
+        | drop v =>
+            have he : rs.env = Env.set st.env v Binding.unbound := by
+              simp [execStmt, State.runtime] at hr
+              cases hr
+              rfl
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using
+              loansMatch_set st hmatch v Binding.unbound
+        | alloc v reg =>
+            have he : rs.env = Env.set st.env v (Binding.owned reg) := by
+              cases hl : st.mem.live reg <;> simp [execStmt, State.runtime, hl] at hr
+              cases hr
+              rfl
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using
+              loansMatch_set st hmatch v (Binding.owned reg)
+        | borrow dst owner =>
+            have he : ∃ src, rs.env = Env.set st.env dst (Binding.view src) := by
+              cases ho : st.env owner with
+              | unbound => simp [execStmt, State.runtime, ho] at hr
+              | view vs => simp [execStmt, State.runtime, ho] at hr
+              | owned reg =>
+                  cases hl : st.mem.live reg <;> simp [execStmt, State.runtime, ho, hl] at hr
+                  exact ⟨[(reg, st.mem.gen reg)], by cases hr; rfl⟩
+            rcases he with ⟨src, he⟩
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using
+              loansMatch_set st hmatch dst (Binding.view src)
+        | borrowView dst srcv =>
+            have he : ∃ src, rs.env = Env.set st.env dst (Binding.view src) := by
+              cases ho : st.env srcv with
+              | unbound => simp [execStmt, State.runtime, ho] at hr
+              | owned reg => simp [execStmt, State.runtime, ho] at hr
+              | view src =>
+                  cases hv : validSourcesB st.mem src <;>
+                    simp [execStmt, State.runtime, ho, hv] at hr
+                  exact ⟨src, by cases hr; rfl⟩
+            rcases he with ⟨src, he⟩
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using
+              loansMatch_set st hmatch dst (Binding.view src)
+        | storeView container view =>
+            have he : rs.env = st.env := by
+              cases hc : st.env container with
+              | unbound => simp [execStmt, State.runtime, hc] at hr
+              | owned rc =>
+                  cases hv : st.env view with
+                  | unbound => simp [execStmt, State.runtime, hc, hv] at hr
+                  | owned _ => simp [execStmt, State.runtime, hc, hv] at hr
+                  | view s =>
+                      cases hl : st.mem.live rc <;>
+                        cases hvs : validSourcesB st.mem s <;>
+                        simp [execStmt, State.runtime, hc, hv, hl, hvs] at hr
+                      cases hr
+                      rfl
+              | view _ => simp [execStmt, State.runtime, hc] at hr
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using hmatch
+        | move src dst =>
+            have he : ∃ reg, src ≠ dst ∧ rs.env =
+                Env.set (Env.set st.env src Binding.unbound) dst (Binding.owned reg) := by
+              cases hs : st.env src with
+              | unbound => simp [execStmt, State.runtime, hs] at hr
+              | view _ => simp [execStmt, State.runtime, hs] at hr
+              | owned reg =>
+                  cases hd : st.env dst with
+                  | owned _ => simp [execStmt, State.runtime, hs, hd] at hr
+                  | view _ => simp [execStmt, State.runtime, hs, hd] at hr
+                  | unbound =>
+                      cases hl : st.mem.live reg <;>
+                        simp [execStmt, State.runtime, hs, hd, hl] at hr
+                      refine ⟨reg, ?_, by cases hr; rfl⟩
+                      intro hsame
+                      subst hsame
+                      rw [hs] at hd
+                      cases hd
+            rcases he with ⟨reg, hne, he'⟩
+            -- after the move, rs.env src is unbound and rs.env dst is owned reg
+            simpa [LoansMatch, liftRuntime, adjustLoans, he', Env.set, hne] using
+              (loansMatch_set_two st hmatch src dst Binding.unbound (Binding.owned reg))
+        | readVar v =>
+            have he : rs.env = st.env := by
+              cases ho : st.env v with
+              | unbound => simp [execStmt, State.runtime, ho] at hr
+              | owned reg =>
+                  cases hl : st.mem.live reg <;>
+                    simp [execStmt, State.runtime, ho, hl] at hr
+                  cases hr; rfl
+              | view src =>
+                  cases hv : validSourcesB st.mem src <;>
+                    simp [execStmt, State.runtime, ho, hv] at hr
+                  cases hr; rfl
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using hmatch
+        | readElement container =>
+            have he : rs.env = st.env := by
+              cases ho : st.env container with
+              | unbound => simp [execStmt, State.runtime, ho] at hr
+              | view _ => simp [execStmt, State.runtime, ho] at hr
+              | owned reg =>
+                  cases hl : st.mem.live reg <;>
+                    simp [execStmt, State.runtime, ho, hl] at hr
+                  cases hv : validSourcesB st.mem (st.stored reg) <;>
+                    simp [hv] at hr
+                  cases hr; rfl
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using hmatch
+        | mutate v =>
+            have he : rs.env = st.env := by
+              cases ho : st.env v with
+              | unbound => simp [execStmt, State.runtime, ho] at hr
+              | view _ => simp [execStmt, State.runtime, ho] at hr
+              | owned reg =>
+                  cases hl : st.mem.live reg <;>
+                    simp [execStmt, State.runtime, ho, hl] at hr
+                  cases hr; rfl
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using hmatch
+        | free v =>
+            have he : rs.env = Env.set st.env v Binding.unbound := by
+              cases ho : st.env v with
+              | unbound => simp [execStmt, State.runtime, ho] at hr
+              | view _ => simp [execStmt, State.runtime, ho] at hr
+              | owned reg =>
+                  cases hl : st.mem.live reg <;>
+                    simp [execStmt, State.runtime, ho, hl] at hr
+                  cases hr; rfl
+            simpa [LoansMatch, liftRuntime, adjustLoans, he] using
+              loansMatch_set st hmatch v Binding.unbound
+  · simp [hg] at h
+
 /-- With matching loans, no-loan-for-region implies no live view binding can
     mention that region. -/
 theorem no_loan_means_no_view (st : State) (hmatch : LoansMatch st)
@@ -309,6 +538,33 @@ theorem move_blocked_by_loan (st : State) (src dst : Var) (r : Region)
     (hloan : noLoanFor st.loans r = false) :
     checkStmt st (.move src dst) = none := by
   simp [checkStmt, staticGuard, hsrc, hdst, hloan]
+
+/-- An operational move bumps the moved region's generation. -/
+theorem move_bumps_gen (st : State) (src dst : Var) (r : Region) (rs : RState)
+    (hsrc : st.env src = Binding.owned r) (hdst : st.env dst = Binding.unbound)
+    (hlive : st.mem.live r = true)
+    (h : execStmt st.runtime (.move src dst) = some rs) :
+    rs.mem.gen r = st.mem.gen r + 1 := by
+  simp [execStmt, State.runtime, hsrc, hdst, hlive] at h
+  cases h
+  simp [Memory.setGen]
+
+/-- With the loan invariant, a live view binding blocks moving its owner. -/
+theorem move_blocked_by_live_view (st : State) (hmatch : LoansMatch st)
+    (src dst v : Var) (r : Region) (s : List (Region × Nat))
+    (hsrc : st.env src = Binding.owned r)
+    (hdst : st.env dst = Binding.unbound)
+    (hview : st.env v = Binding.view s)
+    (hp : ∃ p ∈ s, p.1 = r) :
+    checkStmt st (.move src dst) = none := by
+  have hnone : noLoanFor st.loans r = false := by
+    cases hnf : noLoanFor st.loans r with
+    | false => rfl
+    | true =>
+        rcases hp with ⟨p, hp_mem, hp_eq⟩
+        have hneq := no_loan_means_no_view st hmatch r hnf v s hview p hp_mem
+        exact absurd hp_eq hneq
+  simp [checkStmt, staticGuard, hsrc, hdst, hnone]
 
 /-- A mutation while an active loan mentions the region is refused. -/
 theorem mutate_blocked_by_loan (st : State) (v : Var) (r : Region)
@@ -338,6 +594,26 @@ def execProgram : RState → List Stmt → Option RState
       match execStmt st s with
       | none => none
       | some st1 => execProgram st1 rest
+
+theorem checkProgram_loansMatch (st : State) (prog : List Stmt) (st' : State)
+    (hmatch : LoansMatch st) (h : checkProgram st prog = some st') :
+    LoansMatch st' := by
+  induction prog generalizing st with
+  | nil =>
+      simp [checkProgram] at h
+      subst h
+      exact hmatch
+  | cons s rest ih =>
+      simp [checkProgram] at h
+      cases hstep : checkStmt st s with
+      | none => simp [hstep] at h
+      | some st1 =>
+          simp [hstep] at h
+          exact ih st1 (checkStmt_loansMatch st s st1 hmatch hstep) h
+
+theorem example_move_with_view_rejected :
+    checkProgram init [.alloc 1 1, .borrow 2 1, .move 1 3, .readVar 2] = none := by
+  rfl
 
 theorem checkProgram_sound (st : State) (prog : List Stmt) (st' : State)
     (h : checkProgram st prog = some st') :

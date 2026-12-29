@@ -19,47 +19,11 @@ sys.path.insert(0, str(HERE))
 from core_model import check_program, run_concrete  # noqa: E402
 from translate import TranslationError, translate_source  # noqa: E402
 
-N13 = """
-fn main() {
-    let mut s = String.from("alpha beta alpha beta alpha beta")
-    let mut v: Vec<str> = Vec.new()
-    v.insert(0usize, s.as_str())
-    let x = v[0]
-    s.clear()
-    println("{x}")
-}
-"""
-
-HELPER_RETURN = """
-fn pick(s: str) -> str { s }
-fn main() {
-    let mut o = String.from("alpha beta alpha beta alpha beta")
-    let x = pick(o.as_str())
-    o.clear()
-    println(x)
-}
-"""
-
-HELPER_RETURN_INTERP = """
-fn pick(s: str) -> str { s }
-fn main() {
-    let mut o = String.from("alpha beta alpha beta alpha beta")
-    let x = pick(o.as_str())
-    o.clear()
-    println("{x}")
-}
-"""
-
-HELPER_RETURN_VALID = """
-fn pick(s: str) -> str { s }
-fn main() {
-    let mut o = String.from("alpha beta alpha beta alpha beta")
-    let x = pick(o.as_str())
-    println(x)
-    o.clear()
-    println(o.len())
-}
-"""
+FIXTURES = HERE.parent / "tests" / "fixtures"
+N13 = (FIXTURES / "n13.slime").read_text()
+HELPER_RETURN = (FIXTURES / "helper_return.slime").read_text()
+HELPER_RETURN_INTERP = (FIXTURES / "helper_return_interp.slime").read_text()
+HELPER_RETURN_VALID = (FIXTURES / "helper_return_valid.slime").read_text()
 
 
 class TranslateRegressionTests(unittest.TestCase):

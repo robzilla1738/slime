@@ -60,6 +60,126 @@ def tokenize(src: str) -> list[Tok]:
     return toks
 
 
+def _split_format_expr_spec(inner: str) -> tuple[str, str | None]:
+    """Split `expr:spec` at a top-level colon, respecting nesting and quotes."""
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(inner):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("\"", "'"):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                raise TranslationError("unbalanced delimiter in string interpolation")
+        elif ch == ":" and depth == 0:
+            return inner[:idx], inner[idx + 1:]
+    return inner, None
+
+
+def parse_string_token(raw: str) -> Any:
+    """Parse a double-quoted string token, including `{expr}` interpolation.
+
+    Unsupported format specs, unterminated braces, empty placeholders and
+    malformed inner expressions raise TranslationError (fail closed).
+    """
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        raise TranslationError(f"malformed string token {raw!r}")
+    body = raw[1:-1]
+    parts: list[Any] = []
+    lit: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\":
+            if i + 1 >= n:
+                raise TranslationError("unterminated escape in string literal")
+            if body[i + 1] == "u" and i + 2 < n and body[i + 2] == "{":
+                end = body.find("}", i + 3)
+                if end < 0:
+                    raise TranslationError("unterminated backslash-u brace escape in string literal")
+                lit.append(body[i:end + 1])
+                i = end + 1
+            else:
+                lit.append(body[i:i + 2])
+                i += 2
+            continue
+        if c == "{":
+            if i + 1 < n and body[i + 1] == "{":
+                lit.append("{")
+                i += 2
+                continue
+            if lit:
+                parts.append(("literal", "".join(lit)))
+                lit = []
+            j = i + 1
+            depth = 1
+            quote: str | None = None
+            escaped = False
+            while j < n:
+                ch = body[j]
+                if quote is not None:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        quote = None
+                elif ch in ("\"", "'"):
+                    quote = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= n:
+                raise TranslationError("unterminated `{` in interpolated string")
+            inner = body[i + 1:j]
+            expr_src, spec = _split_format_expr_spec(inner)
+            if spec is not None:
+                raise TranslationError(
+                    "format specs inside interpolation are outside the E05 subset"
+                )
+            expr_src = expr_src.strip()
+            if not expr_src:
+                raise TranslationError("empty `{}` placeholder in interpolated string")
+            sub = Parser(expr_src)
+            expr = sub.parse_expr()
+            if sub.peek().kind != "EOF":
+                raise TranslationError(
+                    f"trailing tokens in interpolation expression `{expr_src}`"
+                )
+            parts.append(("expr", expr))
+            i = j + 1
+            continue
+        if c == "}":
+            if i + 1 < n and body[i + 1] == "}":
+                lit.append("}")
+                i += 2
+                continue
+            raise TranslationError("unmatched `}` in interpolated string")
+        lit.append(c)
+        i += 1
+    if lit:
+        parts.append(("literal", "".join(lit)))
+    if any(kind == "expr" for kind, _ in parts):
+        return ("interp", parts)
+    return ("strlit", raw)
+
+
 # ---------------------------------------------------------------------------
 # Types and parsed AST
 # ---------------------------------------------------------------------------
@@ -418,7 +538,7 @@ class Parser:
         tok = self.peek()
         if tok.kind == "STR":
             self.take()
-            return ("strlit", tok.text)
+            return parse_string_token(tok.text)
         if tok.kind == "NUM":
             self.take()
             return ("num", tok.text)
@@ -589,11 +709,8 @@ class Translator:
             _, fname, args = stmt
             if not args:
                 return
-            if fname == "println" and len(args) > 1:
-                for a in args:
-                    self.compile_use(a, env)
-                return
-            self.compile_use(args[0], env)
+            for a in args:
+                self.compile_use(a, env)
             return
         if tag == "assign":
             _, lhs, rhs = stmt
@@ -603,11 +720,13 @@ class Translator:
             self.compile_expr_stmt(stmt[1], env)
             return
         if tag == "for":
-            _, _var, body = stmt
+            _, loop_var, body = stmt
             inner: list[dict] = []
             saved_core = self.core
             self.core = inner
-            self.compile_block(body, dict(env))
+            inner_env = dict(env)
+            inner_env[loop_var] = Binding(core=loop_var, ty=Ty("i32"), category="scalar")
+            self.compile_block(body, inner_env)
             self.core = saved_core
             self.emit({"op": "loop", "body": inner})
             return
@@ -715,11 +834,16 @@ class Translator:
                 if b.category == "container":
                     return Ty("str")
             return Ty("str")
+        if tag == "interp":
+            return Ty("String")
         if tag == "call":
             cname = expr[1]
             if cname in ("Some", "Ok"):
                 inner = self.infer_type(expr[2][0], None, env) if expr[2] else Ty("str")
                 return Ty("Option" if cname == "Some" else "Result", (inner, Ty("i32")))
+            fn = self.program.fns.get(cname)
+            if fn is not None:
+                return fn.ret or Ty("Unit")
         if tag == "tuple":
             return Ty("Tuple", tuple(Ty("str") for _ in expr[1]))
         if tag == "array":
@@ -784,6 +908,42 @@ class Translator:
                     pass
                 elif cname == "Err":
                     pass
+            return
+        if tag == "interp":
+            ty = ann or Ty("String")
+            if ty.name != "String":
+                raise TranslationError(
+                    "interpolated string produces owned String, not a view or other type"
+                )
+            if name != "_":
+                self.emit({"op": "alloc", "name": name, "kind": "string"})
+                self.compile_use(expr, env)
+                env[name] = Binding(name, ty, "owner")
+            else:
+                self.compile_use(expr, env)
+            return
+        if tag == "call":
+            cname = expr[1]
+            fn = self.program.fns.get(cname)
+            if fn is None:
+                raise TranslationError(f"unknown function `{cname}`")
+            ret_view = fn.ret is not None and self.is_view_ty(fn.ret)
+            if fn.ret is not None and not ret_view and fn.ret.name != "Unit":
+                raise TranslationError(
+                    f"helper `{cname}` return type `{fn.ret}` is outside the E05 subset"
+                )
+            if ret_view:
+                if name == "_":
+                    self.compile_helper_call(cname, expr[2], env, result_name=None)
+                else:
+                    env[name] = self.compile_helper_call(
+                        cname, expr[2], env, result_name=name
+                    )
+                return
+            self.compile_helper_call(cname, expr[2], env, result_name=None)
+            if name != "_":
+                self.emit({"op": "let", "name": name, "expr": {"e": "scalar"}})
+                env[name] = Binding(name, ann or Ty("Unit"), "scalar")
             return
         if tag == "method" and expr[2] in ("split", "lines"):
             _, base, mname, args = expr
@@ -1099,6 +1259,12 @@ class Translator:
             if arg[0] == "strlit":
                 self.emit({"op": "store", "container": binding.core, "expr": {"e": "static"}})
                 return
+            if arg[0] == "interp":
+                tmp = self.fresh("interp")
+                self.emit({"op": "alloc", "name": tmp, "kind": "string"})
+                self.compile_use(arg, env)
+                self.emit({"op": "store", "container": binding.core, "expr": {"e": "move", "place": tmp}})
+                return
             if arg[0] == "structlit":
                 tmp = self.fresh("lit")
                 self.compile_struct_lit_let(tmp, elem, arg, env)
@@ -1114,6 +1280,11 @@ class Translator:
             else:
                 if arg[0] == "strlit":
                     self.emit({"op": "store", "container": binding.core, "expr": {"e": "static"}})
+                elif arg[0] == "interp":
+                    tmp = self.fresh("interp")
+                    self.emit({"op": "alloc", "name": tmp, "kind": "string"})
+                    self.compile_use(arg, env)
+                    self.emit({"op": "store", "container": binding.core, "expr": {"e": "move", "place": tmp}})
                 else:
                     self.emit({"op": "store", "container": binding.core, "expr": self.compile_owner_expr(arg, env)})
             return
@@ -1125,6 +1296,11 @@ class Translator:
         tag = expr[0]
         if tag == "strlit":
             self.emit({"op": "use", "expr": {"e": "static"}})
+            return
+        if tag == "interp":
+            for kind, item in expr[1]:
+                if kind == "expr":
+                    self.compile_use(item, env)
             return
         if tag == "num" or tag == "bool":
             return
@@ -1159,7 +1335,11 @@ class Translator:
                 elif b.category == "container":
                     self.emit({"op": "use", "expr": {"e": "element", "place": b.core}})
                 return
-            if name in ("split", "lines", "clear", "push", "insert", "push_str", "remove", "pop", "next"):
+            if name in ("split", "lines"):
+                raise TranslationError(
+                    f"`{name}` result used as a value is outside the E05 subset"
+                )
+            if name in ("clear", "push", "insert", "push_str", "remove", "pop", "next"):
                 # Expression form of a mutating method; execute and ignore result.
                 self.compile_expr_stmt(expr, env)
                 return
@@ -1197,11 +1377,15 @@ class Translator:
         if tag == "call":
             cname = expr[1]
             if cname in ("println", "print"):
-                if expr[2]:
-                    self.compile_use(expr[2][0], env)
+                for a in expr[2]:
+                    self.compile_use(a, env)
                 return
-            # Helper call used as a value expression: inline and ignore.
-            self.compile_helper_call(cname, expr[2], env)
+            fn = self.program.fns.get(cname)
+            if fn is None:
+                raise TranslationError(f"unknown function `{cname}`")
+            ret = self.compile_helper_call(cname, expr[2], env, result_name=None)
+            if ret is not None:
+                self.emit({"op": "use", "expr": {"e": "borrow", "place": ret.core}})
             return
         raise TranslationError(f"unsupported use expression `{tag}`")
 
@@ -1254,15 +1438,22 @@ class Translator:
                 self.emit({"op": "mutate", "name": recv.core, "kind": "remove"})
                 return
             if name in ("split", "lines"):
-                return
+                raise TranslationError(
+                    f"`{name}` statement result is outside the E05 subset"
+                )
             raise TranslationError(f"unsupported method statement `{name}`")
         if tag == "call":
             cname = expr[1]
             if cname in ("println", "print"):
-                if expr[2]:
-                    self.compile_use(expr[2][0], env)
+                for a in expr[2]:
+                    self.compile_use(a, env)
                 return
-            self.compile_helper_call(cname, expr[2], env)
+            fn = self.program.fns.get(cname)
+            if fn is None:
+                raise TranslationError(f"unknown function `{cname}`")
+            ret = self.compile_helper_call(cname, expr[2], env, result_name=None)
+            if ret is not None:
+                self.emit({"op": "use", "expr": {"e": "borrow", "place": ret.core}})
             return
         if tag == "index":
             self.compile_use(expr, env)
@@ -1333,12 +1524,23 @@ class Translator:
 
     # -- helpers --------------------------------------------------------------
 
-    def compile_helper_call(self, name: str, args: list[Any], env: dict[str, Binding]) -> None:
+    def compile_helper_call(
+        self,
+        name: str,
+        args: list[Any],
+        env: dict[str, Binding],
+        result_name: str | None = None,
+    ) -> Binding | None:
         fn = self.program.fns.get(name)
         if fn is None:
             raise TranslationError(f"unknown function `{name}`")
         if len(fn.params) != len(args):
             raise TranslationError(f"`{name}` expects {len(fn.params)} args")
+        ret_view = fn.ret is not None and self.is_view_ty(fn.ret)
+        if fn.ret is not None and not ret_view and fn.ret.name != "Unit":
+            raise TranslationError(
+                f"helper `{name}` return type `{fn.ret}` is outside the E05 subset"
+            )
         self.fn_prefix += 1
         call_env: dict[str, Binding] = dict(env)
         for param, arg in zip(fn.params, args):
@@ -1367,7 +1569,37 @@ class Translator:
         saved_env = self.env
         self.env = call_env
         try:
+            if ret_view:
+                if not fn.body:
+                    raise TranslationError(
+                        f"helper `{name}` returns a view but has no return expression"
+                    )
+                # Only straight-line helpers ending in a view expression are
+                # in the subset.  Anything else must reject, not silently drop.
+                final = fn.body[-1]
+                if final[0] == "return":
+                    ret_expr = final[1]
+                elif final[0] == "exprstmt":
+                    ret_expr = final[1]
+                else:
+                    raise TranslationError(
+                        f"helper `{name}` returning a view must end with an expression or return"
+                    )
+                if ret_expr is None:
+                    raise TranslationError(f"helper `{name}` returns no value")
+                for stmt in fn.body[:-1]:
+                    if stmt[0] == "return":
+                        raise TranslationError(
+                            f"helper `{name}` has a non-final return with a view result"
+                        )
+                    self.compile_stmt(stmt, call_env)
+                view_expr = self.compile_view_expr(ret_expr, call_env)
+                target = result_name or self.fresh(f"ret_{name}")
+                self.emit({"op": "let", "name": target, "expr": view_expr})
+                ret_ty = fn.ret or Ty("str")
+                return Binding(core=target, ty=ret_ty, category="view")
             self.compile_block(fn.body, call_env)
+            return None
         finally:
             self.env = saved_env
 

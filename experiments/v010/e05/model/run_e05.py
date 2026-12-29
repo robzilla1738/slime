@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 MODEL_DIR = HERE
@@ -29,7 +30,13 @@ ROOT = E05.parents[2]
 sys.path.insert(0, str(MODEL_DIR))
 
 from core_model import MUTANT_RULES, bounded_exhaustion, check_program, run_concrete  # noqa: E402
-from translate import translate_source  # noqa: E402
+from translate import TranslationError, translate_source  # noqa: E402
+from test_e05_regressions import (  # noqa: E402
+    HELPER_RETURN,
+    HELPER_RETURN_INTERP,
+    HELPER_RETURN_VALID,
+    N13,
+)
 
 FORBIDDEN_LEAN = re.compile(
     r"\b(sorry|admit|axiom|unsafe|partial|native_decide|implemented_by|extern)\b"
@@ -317,6 +324,94 @@ def main() -> int:
             )
 
     # ------------------------------------------------------------------
+    # Translator fail-closed regression cases (n13 and helper returns)
+    # ------------------------------------------------------------------
+    reg_proc = subprocess.run(
+        [sys.executable, str(MODEL_DIR / "test_e05_regressions.py")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    (out / "regressions.txt").write_text(
+        f"exit={reg_proc.returncode}\n--- stdout ---\n{reg_proc.stdout}"
+        f"--- stderr ---\n{reg_proc.stderr}"
+    )
+    reg_cases = [
+        ("n13_interpolated_view", N13, True, "E05_STALE_VIEW", False),
+        ("helper_return_view", HELPER_RETURN, False, "E05_STALE_VIEW", False),
+        ("helper_return_interp", HELPER_RETURN_INTERP, False, "E05_STALE_VIEW", False),
+        ("helper_return_valid", HELPER_RETURN_VALID, True, "", True),
+    ]
+    reg_rows = []
+    reg_ok = True
+    with tempfile.TemporaryDirectory(prefix="slime-e05-reg-") as td:
+        for rid, source, exp_real_accept, exp_code, exp_conc_ok in reg_cases:
+            fpath = pathlib.Path(td) / f"{rid}.slime"
+            fpath.write_text(source)
+            r = subprocess.run(
+                [str(slime), "check", str(fpath)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            real_accepted = r.returncode == 0
+            try:
+                core = translate_source(source)
+                chk = check_program(core)
+                conc = run_concrete(core)
+                model_accepted = chk["accepted"]
+                code = "" if model_accepted else chk["errors"][0]["code"]
+                concrete_ok = conc["ok"]
+                translation_error = ""
+            except TranslationError as err:
+                model_accepted = False
+                code = "TRANSLATION_ERROR"
+                concrete_ok = False
+                translation_error = str(err)
+            exp_model_accepted = exp_code == ""
+            row_ok = (
+                real_accepted == exp_real_accept
+                and model_accepted == exp_model_accepted
+                and (exp_model_accepted or code == exp_code)
+                and concrete_ok == exp_conc_ok
+            )
+            if not row_ok:
+                reg_ok = False
+            reg_rows.append(
+                {
+                    "id": rid,
+                    "real_exit": r.returncode,
+                    "real_accepted": real_accepted,
+                    "model_accepted": model_accepted,
+                    "model_code": code,
+                    "concrete_ok": concrete_ok,
+                    "translation_error": translation_error,
+                    "expected_real_accepted": exp_real_accept,
+                    "expected_model_code": exp_code,
+                    "ok": row_ok,
+                }
+            )
+    with (out / "regressions.tsv").open("w") as f:
+        f.write(
+            "id\treal_exit\treal_accepted\tmodel_accepted\tmodel_code\t"
+            "concrete_ok\ttranslation_error\tok\n"
+        )
+        for row in reg_rows:
+            f.write(
+                f"{row['id']}\t{row['real_exit']}\t{int(row['real_accepted'])}\t"
+                f"{int(row['model_accepted'])}\t{row['model_code']}\t"
+                f"{int(row['concrete_ok'])}\t{row['translation_error']}\t"
+                f"{int(row['ok'])}\n"
+            )
+    reg_summary = {
+        "unit_test_exit": reg_proc.returncode,
+        "cases": len(reg_rows),
+        "all_ok": reg_ok and reg_proc.returncode == 0,
+    }
+
+    # ------------------------------------------------------------------
     # Failing controls: mutant models that drop one rule
     # ------------------------------------------------------------------
     mutant_rows = []
@@ -378,6 +473,8 @@ def main() -> int:
         "bounded_exhaustion": {
             k: v for k, v in exhaustion.items() if k != "examples"
         },
+        "regressions": reg_summary,
+        "regression_cases": reg_rows,
         "lean": lean_stats,
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
@@ -393,6 +490,7 @@ def main() -> int:
         and model_summary["valid_concrete_ok"] == 43
         and exhaustion["accepted_with_concrete_fault"] == 0
         and len(forbidden_matches) == 0
+        and reg_summary["all_ok"]
         and verified
     )
     if not ok:

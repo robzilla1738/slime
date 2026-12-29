@@ -53,10 +53,20 @@ import OwnershipCore
 #print axioms Slime.E05.checkProgram_sound
 #print axioms Slime.E05.stale_read_rejected
 #print axioms Slime.E05.storeView_extends
+#print axioms Slime.E05.mem_setLoanFor_self
+#print axioms Slime.E05.mem_setLoanFor_of_ne
+#print axioms Slime.E05.loansMatch_set
+#print axioms Slime.E05.loansMatch_set_two
+#print axioms Slime.E05.loansMatch_init
+#print axioms Slime.E05.checkStmt_loansMatch
+#print axioms Slime.E05.checkProgram_loansMatch
+#print axioms Slime.E05.move_bumps_gen
 #print axioms Slime.E05.move_blocked_by_loan
+#print axioms Slime.E05.move_blocked_by_live_view
 #print axioms Slime.E05.mutate_blocked_by_loan
 #print axioms Slime.E05.free_blocked_by_loan
 #print axioms Slime.E05.no_loan_means_no_view
+#print axioms Slime.E05.example_move_with_view_rejected
 LEAN
 python3 - "$AXIOM_LOG" <<'PY'
 import pathlib, re, sys
@@ -65,15 +75,15 @@ allowed = {"propext", "Classical.choice", "Quot.sound"}
 found = re.findall(r"'(Slime\.E05\.[^']+)' depends on axioms: \[([^\]]*)\]", text)
 unclassified = re.findall(r"'(Slime\.E05\.[^']+)' does not depend on any axioms", text)
 total = len(found) + len(unclassified)
-if total != 8:
+if total != 18:
     print(text, file=sys.stderr)
-    sys.exit(f"error: expected 8 axiom reports, got {total}")
+    sys.exit(f"error: expected 18 axiom reports, got {total}")
 for name, raw in found:
     axioms = {item.strip() for item in raw.split(",") if item.strip()}
     bad = axioms - allowed
     if bad:
         sys.exit(f"error: theorem {name} depends on disallowed axioms: {sorted(bad)}")
-print(f"PASS: axiom audit verified {total}/8 theorems (only standard Lean axioms).")
+print(f"PASS: axiom audit verified {total}/18 theorems (only standard Lean axioms).")
 PY
 
 # Regression check: a move must be blocked while a view of the moved owner is
@@ -85,12 +95,6 @@ if ! LEAN_PATH="$DIR/.lake/build/lib/lean" lean --stdin >"$EVAL_LOG" 2>&1 <<'LEA
 import OwnershipCore
 open Slime.E05
 #eval
-  let init : State := {
-    env := fun _ => Binding.unbound
-    mem := { live := fun _ => false, gen := fun _ => 0 }
-    stored := fun _ => []
-    loans := []
-  }
   match checkProgram init [.alloc 1 1, .borrow 2 1, .move 1 3, .readVar 2] with
   | none => "REJECTED"
   | some _ => "ACCEPTED"
