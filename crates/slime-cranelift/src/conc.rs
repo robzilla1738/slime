@@ -270,6 +270,7 @@ struct ScopeInner {
 }
 
 struct ScopeRuntime {
+    deadlock: OnceLock<String>,
     id: u64,
     inner: Mutex<ScopeInner>,
     cv: Condvar,
@@ -330,7 +331,6 @@ pub(crate) struct JitSyncState {
     locks: Mutex<HashMap<u64, LockEntry>>,
     scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
     task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
-    last_deadlock: Mutex<Option<String>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
 }
@@ -349,7 +349,6 @@ impl JitSyncState {
             locks: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             task_waits: Mutex::new(HashMap::new()),
-            last_deadlock: Mutex::new(None),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
         }
@@ -360,8 +359,15 @@ impl JitSyncState {
     }
 
     fn pool(&self) -> &TaskPool {
-        self.pool
-            .get_or_init(|| TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None))
+        self.pool.get_or_init(|| {
+            // Match the native explicit worker setting, keeping the JIT default.
+            let threads = std::env::var("SLIME_TASK_WORKERS").ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| (1..=4096).contains(n))
+                .unwrap_or(4);
+            TaskPool::new(ScheduleMode::WorkStealing { threads }, None)
+        })
     }
 
     fn lock_entry(&self, handle: u64) -> Result<LockEntry, TrapCode> {
@@ -1577,6 +1583,7 @@ pub(super) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
             (task_scope, cancel, wake)
         };
         let runtime = Arc::new(ScopeRuntime {
+            deadlock: OnceLock::new(),
             id,
             inner: Mutex::new(ScopeInner {
                 scope: Some(task_scope),
@@ -1699,12 +1706,7 @@ fn detect_task_deadlock(
 }
 
 fn abort_deadlock(sync: &JitSyncState, current: &Arc<ScopeRuntime>, report: &str) {
-    {
-        let mut last = sync.last_deadlock.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none() {
-            *last = Some(report.to_string());
-        }
-    }
+    let _ = current.deadlock.set(report.to_string());
     for scope in snapshot_scopes(sync, current) {
         let _ = scope.failed.compare_exchange(
             0,
@@ -1867,16 +1869,6 @@ fn finalize_scope(
         host.free_count += totals.frees;
         host.drop_count += totals.drops;
     });
-    if failed != 0 {
-        let deadlock = sync.last_deadlock.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(report) = deadlock {
-            let _ = with_host_mut(ctx, |host| {
-                if host.pending_trap_ops.is_none() {
-                    host.record_rt_trap_ops(TrapOperandKind::None, 0, 0, Some(report));
-                }
-            });
-        }
-    }
     failed
 }
 
@@ -1928,7 +1920,15 @@ fn close_scope_and_finalize(
         std::mem::take(&mut inner.items)
     };
     let failed = scope.failed.load(Ordering::Acquire);
-    finalize_scope(ctx, hdr, &module, &sync, items, failed)
+    let status = finalize_scope(ctx, hdr, &module, &sync, items, failed);
+    if let Some(report) = scope.deadlock.get() {
+        let _ = with_host_mut(ctx, |host| {
+            if host.pending_trap_ops.is_none() {
+                host.record_rt_trap_ops(TrapOperandKind::None, 0, 0, Some(report.clone()));
+            }
+        });
+    }
+    status
 }
 
 pub(super) extern "C" fn rt_task_spawn(
