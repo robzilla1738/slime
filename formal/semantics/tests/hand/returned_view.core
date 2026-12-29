@@ -1,0 +1,14 @@
+(program
+  (fn head ((x Buf)) -> View (from x)
+    (view x))
+  (fn probe () -> Int
+    (let mut v (buf)
+      (do
+        (push! v 41)
+        (push! v 42)
+        (let s (call head v)
+          (let x (get s 0)
+            (let n (len s)
+              (do
+                (clear! v)
+                (add x n)))))))))

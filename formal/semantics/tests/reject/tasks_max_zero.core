@@ -1,0 +1,4 @@
+(program
+  (fn probe () -> Int
+    (tasks (max 0)
+      (spawn 1))))

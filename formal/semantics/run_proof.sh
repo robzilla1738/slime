@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Reproduce the H03 proof suite.
+#
+#   SLIME=/path/to/built/slime OUT=/path/to/report-dir bash formal/semantics/run_proof.sh
+#
+# Optional env:
+#   H03_COUNT (default 1000000)          generated interpreter/oracle programs
+#   H03_WORKERS (default 4)              parallel generator workers
+#   H03_BACKEND_CASES (default 1000)     generated programs in backend batches
+#   H03_BATCH_SIZE (default 1000)        programs per backend module
+#   H03_TRAP_PER_KIND (default 2)        trap programs per trap kind per backend
+#   H03_REJECT_SAMPLES (default 150)     generated rejected programs via Slime check
+#   H03_LEAN_GENERATED (default 500)     generated programs run in Lean evaluator
+#   H03_REJECT_CORE (default 10000)      generated reject programs via Core checker
+#   H03_SKIP_LEAN (0/1, default 0)       set 1 only to run without a Lean toolchain
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+: "${SLIME:?set SLIME to a built slime binary}"
+: "${OUT:=$(mktemp -d)}"
+mkdir -p "$OUT"
+cd "$ROOT"
+
+COUNT="${H03_COUNT:-1000000}"
+WORKERS="${H03_WORKERS:-4}"
+BACKEND_CASES="${H03_BACKEND_CASES:-1000}"
+BATCH_SIZE="${H03_BATCH_SIZE:-1000}"
+TRAP_PER_KIND="${H03_TRAP_PER_KIND:-2}"
+REJECT_SAMPLES="${H03_REJECT_SAMPLES:-150}"
+LEAN_GENERATED="${H03_LEAN_GENERATED:-500}"
+REJECT_CORE="${H03_REJECT_CORE:-10000}"
+SKIP_LEAN="${H03_SKIP_LEAN:-0}"
+
+python3 "$HERE/runner.py" controls --json-out "$OUT/controls.json"
+python3 "$HERE/runner.py" hand --slime "$SLIME" --out "$OUT/hand" --json-out "$OUT/hand.json"
+python3 "$HERE/runner.py" generated --out "$OUT/interp" --count "$COUNT" --workers "$WORKERS" --json-out "$OUT/interp.json"
+python3 "$HERE/runner.py" generated --mode reject --out "$OUT/reject" --count "$REJECT_CORE" --workers "$WORKERS" --json-out "$OUT/reject.json"
+python3 "$HERE/runner.py" generated --slime "$SLIME" --out "$OUT/backends" --count 0 \
+  --backend-cases "$BACKEND_CASES" --batch-size "$BATCH_SIZE" \
+  --trap-per-kind "$TRAP_PER_KIND" --reject-slime-samples "$REJECT_SAMPLES" \
+  --json-out "$OUT/backends.json"
+if [ "$SKIP_LEAN" = "0" ]; then
+  python3 "$HERE/lean_bridge.py" verify --include-hand --generated "$LEAN_GENERATED" \
+    --work-dir "$OUT/lean_work" --json-out "$OUT/lean.json"
+fi
+python3 "$HERE/h04_bridge.py" --json-out "$OUT/features.json"
+echo "H03 proof outputs: $OUT"
