@@ -18,15 +18,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import PurePosixPath
+import re
 import sys
 import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+BACKENDS = ["vm", "jit", "native", "wasm"]
+STATUS = re.compile(r"works|refused:(?:E[A-Z0-9_]+|TRAP_[A-Z0-9_]+)")
 
 
 def validate_features(path: str):
-    data = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as source:
+        data = json.load(source)
     rows = data.get("rows", [])
     rules = {r["id"] for r in data.get("rules", [])}
     errors = []
@@ -63,6 +68,18 @@ def rel_label(path: str) -> str:
     return "external-snapshot"
 
 
+def valid_cell(cell) -> bool:
+    if not isinstance(cell, dict) or set(cell) != {"program", "status"}:
+        return False
+    status, program = cell["status"], cell["program"]
+    if not isinstance(status, str) or not STATUS.fullmatch(status):
+        return False
+    if not isinstance(program, str) or not program.startswith("conformance/cases/"):
+        return False
+    path = PurePosixPath(program)
+    return ".." not in path.parts and path.suffix == ".slime"
+
+
 def load_h04_table(path: str):
     """Parse H04's official conformance/table.toml schema."""
     info = {
@@ -84,7 +101,7 @@ def load_h04_table(path: str):
     try:
         with open(path, "rb") as fh:
             doc = tomllib.load(fh)
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         info["parse_error"] = f"TOML parse failed: {exc}"
         return None, info
     info["schema"] = doc.get("schema")
@@ -92,21 +109,32 @@ def load_h04_table(path: str):
     info["backends"] = backends if isinstance(backends, list) else []
     if info["schema"] != "slime-conformance-table/1":
         info["parse_error"] = f"unexpected schema {info['schema']!r}"
+    elif backends != BACKENDS:
+        info["parse_error"] = f"expected backend columns {BACKENDS}"
     rows = doc.get("rows")
-    if not isinstance(rows, list):
-        info["parse_error"] = (info["parse_error"] or "") + "; missing [[rows]] list"
+    if not isinstance(rows, list) or not rows:
+        info["parse_error"] = "missing or empty [[rows]] list"
         return None, info
     info["rows"] = len(rows)
+    seen = set()
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             info["malformed_rows"].append("<no id>")
             continue
+        rid = row["id"]
         kind = row.get("kind")
+        cells = row.get("cells")
+        if (
+            not rid.strip() or rid in seen or kind not in ("feature", "library")
+            or not isinstance(cells, dict) or set(cells) != set(BACKENDS)
+            or not all(valid_cell(cell) for cell in cells.values())
+        ):
+            info["malformed_rows"].append(rid)
+        seen.add(rid)
         if kind == "feature":
             info["feature_rows"] += 1
         elif kind == "library":
             info["library_rows"] += 1
-        cells = row.get("cells")
         if isinstance(cells, dict):
             info["cells"] += len(cells)
     return rows, info
@@ -115,12 +143,19 @@ def load_h04_table(path: str):
 def h04_mapping(rows, info, map_path: str, core_rows: list[dict]):
     core_ids = {r["id"] for r in core_rows}
     core_tags = {t for r in core_rows for t in r.get("generator_tags", [])}
-    mapping_doc = json.load(open(map_path, encoding="utf-8"))
-    mapping = mapping_doc.get("mappings", {})
+    with open(map_path, encoding="utf-8") as source:
+        mapping_doc = json.load(source)
     map_errors = []
+    mapping = mapping_doc.get("mappings")
+    if mapping_doc.get("schema") != "core-slime-h04-map-v1" or not isinstance(mapping, dict):
+        map_errors.append("invalid Core Slime mapping schema")
+        mapping = {}
     for key, targets in mapping.items():
+        if not isinstance(targets, list) or not targets:
+            map_errors.append(f"map {key}: expected a nonempty target list")
+            continue
         for target in targets:
-            if target not in core_ids and target not in core_tags:
+            if not isinstance(target, str) or (target not in core_ids and target not in core_tags):
                 map_errors.append(f"map {key}: unknown core target {target}")
     if rows is None:
         info.update({
@@ -134,7 +169,7 @@ def h04_mapping(rows, info, map_path: str, core_rows: list[dict]):
             "unmapped_library_sample": [],
             "map_errors": map_errors,
             "stale_map_keys": [],
-            "status": "waiting_for_H04_table",
+            "status": "invalid_table" if info["present"] else "waiting_for_H04_table",
             "complete": False,
         })
         return info
@@ -220,6 +255,8 @@ def main(argv=None):
         blocking.append("conformance/table.toml is absent on this revision; H04 is not accepted yet")
     elif h04.get("parse_error"):
         blocking.append(f"H04 table invalid: {h04['parse_error']}")
+    elif h04.get("malformed_rows"):
+        blocking.append(f"H04 table contains {len(h04['malformed_rows'])} malformed rows")
     elif not h04.get("complete"):
         blocking.append(
             f"{h04['unmapped_rows']} H04 rows have no Core Slime mapping "
@@ -246,7 +283,7 @@ def main(argv=None):
     print(json.dumps(report))
     if args.strict:
         return 0 if complete else 1
-    return 0 if fixture_ok and table_valid else 1
+    return 0 if fixture_ok and table_valid and not h04["map_errors"] else 1
 
 
 if __name__ == "__main__":

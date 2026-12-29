@@ -41,7 +41,7 @@ class TableAudit(unittest.TestCase):
             ('"native", "wasm"', '"native"'),
             ('kind = "library"', 'kind = "typo"'),
             ('[rows.cells.jit]', '[rows.cells.other]'),
-            ('program = "sample.slime"', 'program = ""'),
+            ('program = "conformance/cases/sample.slime"', 'program = ""'),
             ('status = "works"', 'status = "refused:"'),
             ('status = "works"', 'status = "todo"'),
             ('status = "works"', 'status = 1'),

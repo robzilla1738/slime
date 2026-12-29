@@ -10,16 +10,16 @@ name = "Move by default and opt-in @copy"
 spec = ["02#1.1"]
 description = "Fixture row mapped to Core Slime."
 [rows.cells.vm]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 [rows.cells.jit]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 [rows.cells.native]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 [rows.cells.wasm]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 
 [[rows]]
@@ -29,14 +29,14 @@ name = "Fixture library operation"
 spec = []
 description = "Fixture row intentionally unmapped in this snapshot."
 [rows.cells.vm]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 [rows.cells.jit]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 [rows.cells.native]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
 [rows.cells.wasm]
-program = "sample.slime"
+program = "conformance/cases/sample.slime"
 status = "works"
