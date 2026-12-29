@@ -15,18 +15,30 @@ use slime_tasks::{
 };
 use slime_vm::Value;
 
+use crate::net_wait::{WaitHandle, WaitOutcome};
+
 struct WaitNotify {
     mu: Mutex<u64>,
     cv: Condvar,
+    net_waiters: Mutex<Vec<TaskId>>,
+    blocking_waiters: Mutex<Vec<WaitHandle>>,
+    pool_wake: Option<slime_tasks::sync::WakeFn>,
 }
 
 impl WaitNotify {
     fn for_pool(pool: &TaskPool) -> (Arc<Self>, slime_tasks::sync::WakeFn) {
-        let notify = Arc::new(Self { mu: Mutex::new(0), cv: Condvar::new() });
+        let pool_wake = pool.wake_callback();
+        let notify = Arc::new(Self {
+            mu: Mutex::new(0),
+            cv: Condvar::new(),
+            net_waiters: Mutex::new(Vec::new()),
+            blocking_waiters: Mutex::new(Vec::new()),
+            pool_wake: Some(Arc::clone(&pool_wake)),
+        });
         let waiter = Arc::clone(&notify);
-        let wake = pool.wake_callback();
+        let wake_for_chan = Arc::clone(&pool_wake);
         (notify, Arc::new(move |task| {
-            wake(task);
+            wake_for_chan(task);
             waiter.notify();
         }))
     }
@@ -36,9 +48,57 @@ impl WaitNotify {
     }
 
     fn notify(&self) {
-        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        *g = g.wrapping_add(1);
-        self.cv.notify_all();
+        {
+            let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            *g = g.wrapping_add(1);
+            self.cv.notify_all();
+        }
+        if let Some(pool_wake) = &self.pool_wake {
+            let waiting = self
+                .net_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for task in waiting {
+                pool_wake(task);
+            }
+        }
+        let blocking = self
+            .blocking_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for wait in blocking {
+            wait.wake();
+        }
+    }
+
+    fn watch_net(&self, task: TaskId) {
+        let mut waiting = self.net_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if !waiting.contains(&task) {
+            waiting.push(task);
+        }
+    }
+
+    fn unwatch_net(&self, task: TaskId) {
+        self.net_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&id| id != task);
+    }
+
+    fn watch_blocking(&self, wait: WaitHandle) {
+        self.blocking_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(wait);
+    }
+
+    fn unwatch_blocking(&self, id: u64) {
+        self.blocking_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|wait| wait.id() != id);
     }
 
     fn wait_since(&self, seen: u64, timeout: Duration) {
@@ -46,6 +106,46 @@ impl WaitNotify {
         if *g == seen {
             let _ = self.cv.wait_timeout(g, timeout);
         }
+    }
+}
+
+struct NetWatchGuard {
+    notify: Arc<WaitNotify>,
+    task: TaskId,
+}
+
+impl Drop for NetWatchGuard {
+    fn drop(&mut self) {
+        self.notify.unwatch_net(self.task);
+    }
+}
+
+struct BlockingNetGuard {
+    notify: Arc<WaitNotify>,
+    handle: WaitHandle,
+}
+
+impl BlockingNetGuard {
+    fn new(
+        poller: &crate::net_wait::NetPoller,
+        plan: Vec<(u64, i32, u8)>,
+        deadline_ns: u64,
+        notify: Arc<WaitNotify>,
+    ) -> Self {
+        let handle = poller.start_blocking(plan, deadline_ns);
+        notify.watch_blocking(handle.clone());
+        Self { notify, handle }
+    }
+
+    fn wait(&self) -> WaitOutcome {
+        self.handle.wait()
+    }
+}
+
+impl Drop for BlockingNetGuard {
+    fn drop(&mut self) {
+        self.handle.wake();
+        self.notify.unwatch_blocking(self.handle.id());
     }
 }
 
@@ -122,6 +222,7 @@ pub(crate) struct JitSyncState {
     next_id: AtomicU64,
     pub(super) release_log: OnceLock<Arc<Mutex<super::collection_trace::ReleaseLog>>>,
     pool: OnceLock<TaskPool>,
+    net_poller: OnceLock<Option<crate::net_wait::NetPoller>>,
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     chans: Mutex<HashMap<u64, ChanEntry>>,
@@ -137,6 +238,7 @@ impl JitSyncState {
             next_id: AtomicU64::new(1),
             release_log: OnceLock::new(),
             pool: OnceLock::new(),
+            net_poller: OnceLock::new(),
             atomic_u64s: Mutex::new(HashMap::new()),
             atomic_bools: Mutex::new(HashMap::new()),
             chans: Mutex::new(HashMap::new()),
@@ -163,6 +265,15 @@ impl JitSyncState {
 
     fn lock_drop(&self, handle: u64) -> bool {
         self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some()
+    }
+
+    fn net_poller(&self) -> Option<&crate::net_wait::NetPoller> {
+        self.net_poller
+            .get_or_init(|| {
+                let wake = self.pool().wake_callback();
+                crate::net_wait::NetPoller::new(wake)
+            })
+            .as_ref()
     }
 }
 
@@ -214,6 +325,46 @@ impl JitHostState {
         self.scope_failure.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
     }
 
+    fn network_plan(&mut self, method: &str, args: &[Value]) -> Option<Vec<(u64, i32, u8)>> {
+        self.caps_slot
+            .call_provider(|caps| caps.net_poll_plan(method, args))
+            .flatten()
+    }
+
+    fn network_wait_plan(
+        &mut self,
+        listener: u64,
+        streams: &[u64],
+    ) -> Option<Vec<(u64, i32, u8)>> {
+        self.caps_slot
+            .call_provider(|caps| caps.net_wait_poll_plan(listener, streams))
+            .flatten()
+    }
+
+    fn park_net(
+        &mut self,
+        plan: Vec<(u64, i32, u8)>,
+        deadline_ns: u64,
+    ) -> Option<crate::net_wait::WaitOutcome> {
+        let Some(fiber) = self.parking_fiber().cloned() else {
+            let sync = Arc::clone(&self.sync);
+            return sync
+                .net_poller()
+                .map(|poller| poller.wait_blocking(plan, deadline_ns));
+        };
+        let sync = Arc::clone(&self.sync);
+        let poller = sync.net_poller()?;
+        let scope_failure = self.scope_failure.clone();
+        let cancelled = || {
+            scope_failure
+                .as_ref()
+                .is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
+                || fiber.is_cancelled()
+        };
+        let yield_fiber = || fiber.yield_pending();
+        Some(poller.wait(plan, deadline_ns, fiber.task_id(), cancelled, yield_fiber))
+    }
+
     // Net providers own the sockets (possibly in another process). Probe them
     // without blocking, and release the capability mutex before parking.
     pub(super) fn call_capability(
@@ -258,6 +409,25 @@ impl JitHostState {
                 }
                 deadline - now
             };
+            let host_deadline = if remaining == u64::MAX {
+                u64::MAX
+            } else {
+                monotonic_now_ns().saturating_add(remaining)
+            };
+            let plan = if cap == "Net" { self.network_plan(method, &args) } else { None };
+            if let Some(plan) = plan {
+                if let Some(outcome) = self.park_net(plan, host_deadline) {
+                    match outcome {
+                        WaitOutcome::Cancelled => {
+                            return Some(Ok(net_error(IoErrorKind::Cancelled)));
+                        }
+                        WaitOutcome::TimedOut => {
+                            return Some(Ok(net_error(IoErrorKind::TimedOut)));
+                        }
+                        WaitOutcome::Ready(_) | WaitOutcome::Woken => continue,
+                    }
+                }
+            }
             let retry_at = monotonic_now_ns().saturating_add(remaining.min(1_000_000));
             if !self.wait_for_net(retry_at) {
                 return Some(Ok(net_error(IoErrorKind::Cancelled)));
@@ -658,6 +828,36 @@ pub(super) extern "C" fn rt_chan_try_recv(
     .unwrap_or(TrapCode::Panic as u32)
 }
 
+fn poll_stream_ready(ctx: *mut JitContext, stream: u64) -> Result<bool, u32> {
+    let poll_res = with_host_mut(ctx, |host| {
+        host.caps_slot.call_provider(|caps| {
+            caps.call(
+                "Net",
+                "tcpstream_poll_ready",
+                &[
+                    slime_vm::Value::U64(stream),
+                    slime_vm::Value::U32(1 | 8),
+                    slime_vm::Value::U64(0),
+                ],
+            )
+        })
+    });
+    match poll_res {
+        Some(Some(Ok(slime_vm::Value::Enum { variant: 0, payload, .. }))) => Ok(matches!(
+            payload.first(),
+            Some(slime_vm::Value::U32(ev)) if *ev != 0
+        )),
+        Some(Some(Ok(slime_vm::Value::Enum { variant: 1, payload, .. }))) => match payload.first() {
+            Some(slime_vm::Value::U32(3)) => Err(TrapCode::MissingCapability as u32),
+            Some(slime_vm::Value::U32(16)) => Err(TrapCode::StaleHandle as u32),
+            _ => Ok(false),
+        },
+        Some(Some(Err(code))) => Err(code as u32),
+        Some(None) | None => Err(TrapCode::MissingCapability as u32),
+        _ => Ok(false),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) extern "C" fn rt_net_wait(
     ctx: *mut JitContext,
@@ -711,7 +911,17 @@ pub(super) extern "C" fn rt_net_wait(
         return TrapCode::Panic as u32;
     };
     let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
+    let has_fiber = with_host_mut(ctx, |host| host.parking_fiber().is_some()).unwrap_or(false);
+    let tid = with_host_mut(ctx, |host| host.task_id()).unwrap_or(TaskId(0));
+    let _watch = if has_fiber {
+        notify.watch_net(tid);
+        Some(NetWatchGuard { notify: Arc::clone(&notify), task: tid })
+    } else {
+        None
+    };
     let mut chan_open = true;
+    let mut ready_hint: Option<Vec<u64>> = None;
+    let mut force_probe = false;
     loop {
         if chan_open {
             match ch.recv_state() {
@@ -766,33 +976,55 @@ pub(super) extern "C" fn rt_net_wait(
                 _ => {}
             }
         }
+        let plan = if deadline_ns != 0 {
+            with_host_mut(ctx, |host| {
+                if host.sync.net_poller().is_none() {
+                    return None;
+                }
+                host.network_wait_plan(listener, &stream_handles)
+            })
+            .flatten()
+        } else {
+            None
+        };
+        if plan.is_none() {
+            ready_hint = None;
+        }
         let mut ready: Vec<u64> = Vec::new();
-        for (i, &sh) in stream_handles.iter().enumerate() {
-            let poll_res = with_host_mut(ctx, |host| {
-                host.caps_slot.call_provider(|caps| {
-                    caps.call(
-                        "Net",
-                        "tcpstream_poll_ready",
-                        &[
-                            slime_vm::Value::U64(sh),
-                            slime_vm::Value::U32(1 | 8),
-                            slime_vm::Value::U64(0),
-                        ],
-                    )
-                })
-            });
-            match poll_res {
-                Some(Some(Ok(slime_vm::Value::Enum { variant: 0, payload, .. }))) => {
-                    if let Some(slime_vm::Value::U32(ev)) = payload.first() {
-                        if *ev != 0 {
-                            ready.push(i as u64);
-                        }
+        let mut probe_err = None;
+        if let Some(tags) = ready_hint.take() {
+            for tag in tags {
+                if tag == 0 {
+                    continue;
+                }
+                let idx = (tag - 1) as usize;
+                if idx >= stream_handles.len() {
+                    continue;
+                }
+                match poll_stream_ready(ctx, stream_handles[idx]) {
+                    Ok(true) => ready.push(idx as u64),
+                    Ok(false) => {}
+                    Err(code) => {
+                        probe_err = Some(code);
+                        break;
                     }
                 }
-                Some(Some(Err(code))) => return code as u32,
-                Some(None) | None => return TrapCode::MissingCapability as u32,
-                _ => {}
             }
+        } else if force_probe || plan.is_none() || deadline_ns == 0 {
+            force_probe = false;
+            for (idx, &sh) in stream_handles.iter().enumerate() {
+                match poll_stream_ready(ctx, sh) {
+                    Ok(true) => ready.push(idx as u64),
+                    Ok(false) => {}
+                    Err(code) => {
+                        probe_err = Some(code);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(code) = probe_err {
+            return code;
         }
         if !ready.is_empty() {
             let push_rc = with_host_mut(ctx, |host| {
@@ -815,12 +1047,78 @@ pub(super) extern "C" fn rt_net_wait(
             }
             return if write_raw_u32(out_kind, 1) { 0 } else { TrapCode::Panic as u32 };
         }
-        if deadline_ns == 0 {
+        let now = monotonic_now_ns();
+        if deadline_ns == 0 || (plan.is_none() && deadline_ns != u64::MAX && now >= deadline_ns) {
             return if write_raw_u32(out_kind, 3) { 0 } else { TrapCode::Panic as u32 };
         }
-        let now = monotonic_now_ns();
-        if deadline_ns != u64::MAX && now >= deadline_ns {
-            return if write_raw_u32(out_kind, 3) { 0 } else { TrapCode::Panic as u32 };
+        if let Some(plan) = plan {
+            if has_fiber {
+                let parked = with_host_mut(ctx, |host| host.park_net(plan, deadline_ns));
+                if let Some(Some(outcome)) = parked {
+                    match outcome {
+                        WaitOutcome::Cancelled => return TrapCode::Panic as u32,
+                        WaitOutcome::TimedOut => {
+                            return if write_raw_u32(out_kind, 3) {
+                                0
+                            } else {
+                                TrapCode::Panic as u32
+                            };
+                        }
+                        WaitOutcome::Ready(tags) => {
+                            ready_hint = Some(tags);
+                            continue;
+                        }
+                        WaitOutcome::Woken => continue,
+                    }
+                }
+                force_probe = true;
+            } else {
+                let guard = with_host_mut(ctx, |host| {
+                    let poller = host.sync.net_poller()?;
+                    Some(BlockingNetGuard::new(poller, plan, deadline_ns, Arc::clone(&notify)))
+                })
+                .flatten();
+                if let Some(guard) = guard {
+                    // Re-check the channel once the guard is registered so a
+                    // message sent between the first check and registration
+                    // cannot be lost.
+                    if chan_open {
+                        match ch.recv_state() {
+                            RecvState::Item(bytes) => {
+                                let n = (elem_sz as usize).min(bytes.len());
+                                if n > 0
+                                    && with_bytes_mut(out_msg, n, |dst| dst.copy_from_slice(&bytes[..n]))
+                                        .is_none()
+                                {
+                                    return TrapCode::Panic as u32;
+                                }
+                                notify.notify();
+                                return if write_raw_u32(out_kind, 2) { 0 } else { TrapCode::Panic as u32 };
+                            }
+                            RecvState::Empty => {}
+                            RecvState::Closed => {
+                                chan_open = false;
+                            }
+                        }
+                    }
+                    match guard.wait() {
+                        WaitOutcome::Cancelled => return TrapCode::Panic as u32,
+                        WaitOutcome::TimedOut => {
+                            return if write_raw_u32(out_kind, 3) {
+                                0
+                            } else {
+                                TrapCode::Panic as u32
+                            };
+                        }
+                        WaitOutcome::Ready(tags) => {
+                            ready_hint = Some(tags);
+                            continue;
+                        }
+                        WaitOutcome::Woken => continue,
+                    }
+                }
+                force_probe = true;
+            }
         }
         let retry_at = deadline_ns.min(now.saturating_add(500_000));
         if with_host_mut(ctx, |host| host.wait_for_net(retry_at)) != Some(true) {
@@ -902,8 +1200,7 @@ pub(super) extern "C" fn rt_chan_recv_wait(
                     f.yield_pending();
                 } else {
                     let rem_ns = deadline_ns.saturating_sub(monotonic_now_ns());
-                    let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
-                    notify.wait_since(seen, wait);
+                    notify.wait_since(seen, Duration::from_nanos(rem_ns));
                 }
             }
         }
@@ -986,8 +1283,7 @@ pub(super) extern "C" fn rt_chan_send_wait(
                     f.yield_pending();
                 } else {
                     let rem_ns = deadline_ns.saturating_sub(now);
-                    let wait = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
-                    notify.wait_since(last_seen, wait);
+                    notify.wait_since(last_seen, Duration::from_nanos(rem_ns));
                     last_seen = notify.gen();
                 }
             }

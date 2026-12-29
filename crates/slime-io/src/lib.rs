@@ -791,6 +791,14 @@ pub trait NetHandleCap {
     fn close_listener(&mut self, listener: ListenerHandle) -> IoResult<()>;
     /// Returns `(live_listeners, live_streams)` for leak accounting.
     fn live_net_handles(&self) -> (usize, usize);
+    /// Optional host poll descriptor for a live listener (`None` for opaque/memory providers).
+    fn poll_fd_listener(&self, _listener: ListenerHandle) -> Option<i32> {
+        None
+    }
+    /// Optional host poll descriptor for a live stream (`write` selects write readiness).
+    fn poll_fd_stream(&self, _stream: StreamHandle, _write: bool) -> Option<i32> {
+        None
+    }
 }
 
 /// Monotonic & wall-clock timer capability.

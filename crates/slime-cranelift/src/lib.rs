@@ -9,6 +9,7 @@
 mod callback;
 mod edit;
 pub mod layout;
+mod net_wait;
 pub mod lower;
 pub mod runtime;
 pub mod session;
