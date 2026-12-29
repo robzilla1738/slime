@@ -2,8 +2,279 @@
 //! interpolation, and `@no_alloc` `fmt_into(mut buf: [u8], "...") -> Result<str, FmtError>`.
 use super::*;
 use slime_syntax::{FormatAlign, FormatRadix, FormatSpec};
+use std::sync::OnceLock;
 
 const FMT_BUF_CAP: u32 = 128;
+const FLOAT_FMT_CAP: u32 = 336;
+
+/// Compile the embedded Slime formatter once per pointer width. Every backend
+/// executes these MIR functions, so there is one shortest round-trip printer
+/// and one fixed-precision printer for all engines.
+fn float_fmt_template(width: slime_check::PointerWidth) -> &'static slime_mir::Module {
+    static W64: OnceLock<Result<slime_mir::Module, String>> = OnceLock::new();
+    static W32: OnceLock<Result<slime_mir::Module, String>> = OnceLock::new();
+    let slot = if width == slime_check::PointerWidth::W64 { &W64 } else { &W32 };
+    let result = slot.get_or_init(|| {
+        let module = crate::compile_to_mir_for_target_with_edition(
+            "float_fmt_template",
+            include_str!("float_fmt.slime"),
+            BuildProfile::Dev,
+            width,
+            slime_syntax::Edition::V05,
+        )
+        .map_err(|d| format!("{d:?}"))?;
+        if !module.structs.is_empty()
+            || !module.enums.is_empty()
+            || !module.table_types.is_empty()
+            || !module.tables.is_empty()
+            || !module.globals.is_empty()
+            || !module.func_sigs.is_empty()
+            || !module.extern_fns.is_empty()
+        {
+            return Err("unexpected module metadata in float formatter template".to_owned());
+        }
+        Ok(module)
+    });
+    match result {
+        Ok(module) => module,
+        Err(message) => panic!("embedded float formatter failed to compile: {message}"),
+    }
+}
+
+impl<'a> MirLowerCtx<'a> {
+    fn float_fmt_func(&mut self, name: &str) -> FuncId {
+        if let Some(index) = self.module.functions.iter().position(|f| f.name == name) {
+            return FuncId(index as u32);
+        }
+        let template = float_fmt_template(self.check.pointer_width);
+        let base = self.module.functions.len() as u32;
+        let mut ids = HashMap::new();
+        for (index, _func) in template.functions.iter().enumerate() {
+            ids.insert(FuncId(index as u32), FuncId(base + index as u32));
+        }
+        for func in &template.functions {
+            let mut copy = func.clone();
+            let new_id = ids[&func.id];
+            copy.remap_function_ids(new_id, &ids)
+                .expect("float formatter template has external function references");
+            self.module.add_function(copy);
+        }
+        let index = template
+            .functions
+            .iter()
+            .position(|f| f.name == name)
+            .expect("float formatter entry point exists");
+        FuncId(base + index as u32)
+    }
+
+    fn emit_float_fmt_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Operand,
+        is_f64: bool,
+        precision: Option<u32>,
+        span: MirSpan,
+    ) -> (LocalId, LocalId) {
+        let name = match (is_f64, precision.is_some()) {
+            (true, false) => "__slime_float_fmt_f64",
+            (false, false) => "__slime_float_fmt_f32",
+            (true, true) => "__slime_float_fmt_f64_fixed",
+            (false, true) => "__slime_float_fmt_f32_fixed",
+        };
+        let callee = self.float_fmt_func(name);
+        let scratch_key = slime_hir::LocalId(u32::MAX);
+        let buf = if let Some(&existing) = bc.locals.get(&scratch_key) {
+            existing
+        } else {
+            let scratch = bc.new_temp(Type::Array(Box::new(Type::U32), FLOAT_FMT_CAP), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(scratch),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Array(Type::U32),
+                    operands: vec![Operand::Const(ConstValue::U32(0)); FLOAT_FMT_CAP as usize],
+                },
+                span,
+            });
+            bc.locals.insert(scratch_key, scratch);
+            scratch
+        };
+        let ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::Array(Box::new(Type::U32), FLOAT_FMT_CAP)),
+        };
+        let out_ref = bc.new_temp(ref_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(out_ref),
+            rvalue: Rvalue::Borrow {
+                mutable: true,
+                place: Place::local(buf),
+            },
+            span,
+        });
+        let mut args = vec![Operand::Move(Place::local(out_ref)), value];
+        if let Some(prec) = precision {
+            args.push(Operand::Const(ConstValue::U32(prec)));
+        }
+        let len = bc.new_temp(Type::U32, span);
+        let next = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(callee),
+            args,
+            dst: Some(Place::local(len)),
+            next,
+            span,
+        });
+        bc.cur_block = next;
+        (buf, len)
+    }
+
+    fn emit_float_fmt_to_sink(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Operand,
+        is_f64: bool,
+        precision: Option<u32>,
+        sink: &mut ByteSink,
+        span: MirSpan,
+    ) {
+        let (buf, len) = self.emit_float_fmt_call(bc, value, is_f64, precision, span);
+        let slice = Self::subslice_fmt_buf(bc, buf, len, span);
+        sink.push_slice(bc, &Place::local(slice), span);
+    }
+
+    fn emit_float_layout(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Operand,
+        ty: Type,
+        is_f64: bool,
+        spec: FormatSpec,
+        sink: &mut ByteSink,
+        span: MirSpan,
+    ) {
+        let is_nan = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Ne,
+                lhs: value.clone(),
+                rhs: value.clone(),
+            },
+            span,
+        );
+        let nan_bb = bc.func.add_block();
+        let finite_bb = bc.func.add_block();
+        let done_bb = bc.func.add_block();
+        bc.fork(is_nan, nan_bb, finite_bb, span);
+
+        bc.cur_block = nan_bb;
+        let (nan_buf, nan_len) = self.emit_float_fmt_call(bc, value.clone(), is_f64, spec.precision, span);
+        let nan_slice = Self::subslice_fmt_buf(bc, nan_buf, nan_len, span);
+        sink.emit_aligned(
+            bc,
+            None,
+            &Place::local(nan_slice),
+            Operand::copy_local(nan_len),
+            spec,
+            FormatAlign::Right,
+            span,
+        );
+        bc.jumps(done_bb);
+
+        bc.cur_block = finite_bb;
+        let neg = if is_f64 {
+            let bits = emit_cast(bc, CastKind::F64ToBits, value.clone(), Type::U64, span);
+            let masked = bc.value(
+                Type::U64,
+                Rvalue::BinaryOp {
+                    op: BinOp::BitAnd,
+                    lhs: bits,
+                    rhs: Operand::Const(ConstValue::U64(0x8000_0000_0000_0000)),
+                },
+                span,
+            );
+            bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Ne,
+                    lhs: masked,
+                    rhs: Operand::Const(ConstValue::U64(0)),
+                },
+                span,
+            )
+        } else {
+            let bits = emit_cast(bc, CastKind::F32ToBits, value.clone(), Type::U32, span);
+            let masked = bc.value(
+                Type::U32,
+                Rvalue::BinaryOp {
+                    op: BinOp::BitAnd,
+                    lhs: bits,
+                    rhs: Operand::Const(ConstValue::U32(0x8000_0000)),
+                },
+                span,
+            );
+            bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Ne,
+                    lhs: masked,
+                    rhs: Operand::Const(ConstValue::U32(0)),
+                },
+                span,
+            )
+        };
+        let sign = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(sign),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+            span,
+        });
+        let abs_value = bc.new_temp(ty.clone(), span);
+        let neg_bb = bc.func.add_block();
+        let pos_bb = bc.func.add_block();
+        let mid_bb = bc.func.add_block();
+        bc.fork(neg, neg_bb, pos_bb, span);
+        bc.cur_block = neg_bb;
+        bc.emit(Statement::Assign {
+            place: Place::local(sign),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'-')))),
+            span,
+        });
+        let negated = bc.value(
+            ty.clone(),
+            Rvalue::UnaryOp {
+                op: UnOp::FNeg,
+                operand: value.clone(),
+            },
+            span,
+        );
+        bc.emit(Statement::Assign {
+            place: Place::local(abs_value),
+            rvalue: Rvalue::Use(negated),
+            span,
+        });
+        bc.jumps(mid_bb);
+        bc.cur_block = pos_bb;
+        if spec.plus {
+            bc.emit(Statement::Assign {
+                place: Place::local(sign),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'+')))),
+                span,
+            });
+        }
+        bc.emit(Statement::Assign {
+            place: Place::local(abs_value),
+            rvalue: Rvalue::Use(value),
+            span,
+        });
+        bc.jumps(mid_bb);
+        bc.cur_block = mid_bb;
+        let (buf, len) = self.emit_float_fmt_call(bc, Operand::copy_local(abs_value), is_f64, spec.precision, span);
+        let slice = Self::subslice_fmt_buf(bc, buf, len, span);
+        sink.emit_aligned(bc, Some(sign), &Place::local(slice), Operand::copy_local(len), spec, FormatAlign::Right, span);
+        bc.jumps(done_bb);
+        bc.cur_block = done_bb;
+    }
+}
 
 enum ByteSink {
     Owned {
@@ -335,7 +606,15 @@ impl ByteSink {
         bc.cur_block = done_bb;
     }
 
-    fn push_signed(&mut self, bc: &mut BodyCtx, val: Operand, is_i64: bool, spec: FormatSpec, span: MirSpan) {
+    fn push_signed(
+        &mut self,
+        bc: &mut BodyCtx,
+        val: Operand,
+        is_i64: bool,
+        narrow_bits: Option<u32>,
+        spec: FormatSpec,
+        span: MirSpan,
+    ) {
         if matches!(self, Self::Print) && matches!(spec.radix, FormatRadix::Dec) {
             bc.emit(Statement::Print {
                 format: slime_mir::PrintFormat::Signed,
@@ -345,16 +624,35 @@ impl ByteSink {
             });
             return;
         }
+        if !matches!(spec.radix, FormatRadix::Dec) {
+            if is_i64 {
+                let bits = emit_cast(bc, CastKind::I64ToU64Wrap, val, Type::U64, span);
+                self.push_unsigned(bc, bits, spec.radix, true, span);
+            } else {
+                let raw = emit_cast(bc, CastKind::I32ToU32Wrap, val, Type::U32, span);
+                let bits = if let Some(width) = narrow_bits {
+                    let mask = if width == 8 { 0xFFu32 } else { 0xFFFFu32 };
+                    bc.value(
+                        Type::U32,
+                        Rvalue::BinaryOp {
+                            op: BinOp::BitAnd,
+                            lhs: raw,
+                            rhs: Operand::Const(ConstValue::U32(mask)),
+                        },
+                        span,
+                    )
+                } else {
+                    raw
+                };
+                self.push_unsigned(bc, bits, spec.radix, false, span);
+            }
+            return;
+        }
         let v64 = if is_i64 {
             val
         } else {
             emit_cast(bc, CastKind::I32ToI64, val, Type::I64, span)
         };
-        if !matches!(spec.radix, FormatRadix::Dec) {
-            let bits = emit_cast(bc, CastKind::I64ToU64Wrap, v64, Type::U64, span);
-            self.push_unsigned(bc, bits, spec.radix, true, span);
-            return;
-        }
         let is_neg = bc.value(
             Type::Bool,
             Rvalue::BinaryOp { op: BinOp::Lt, lhs: v64.clone(), rhs: Operand::Const(ConstValue::I64(0)) },
@@ -549,172 +847,18 @@ impl ByteSink {
         }
     }
 
-    fn push_float(&mut self, bc: &mut BodyCtx, val: Operand, is_f64: bool, spec: FormatSpec, span: MirSpan) {
-        if matches!(self, Self::Print) && spec.precision.is_none() {
-            bc.emit(Statement::Print {
-                format: if is_f64 { slime_mir::PrintFormat::F64 } else { slime_mir::PrintFormat::F32 },
-                value: Some(val),
-                newline: false,
-                span,
-            });
-            return;
-        }
-        let f = if is_f64 {
-            val
-        } else {
-            emit_cast(bc, CastKind::F32ToF64, val, Type::F64, span)
-        };
-        // Guard NaN/Inf and out-of-i64-range magnitudes before `F64ToI64Checked`.
-        let is_nan = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp { op: BinOp::Ne, lhs: f.clone(), rhs: f.clone() },
-            span,
-        );
-        let nan_bb = bc.func.add_block();
-        let not_nan_bb = bc.func.add_block();
-        let done_all_bb = bc.func.add_block();
-        bc.fork(is_nan, nan_bb, not_nan_bb, span);
-        bc.cur_block = nan_bb;
-        self.push_lit(bc, "NaN", span);
-        bc.jumps(done_all_bb);
-
-        bc.cur_block = not_nan_bb;
-        let prec = spec.precision.unwrap_or(2);
-        let neg = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp { op: BinOp::Lt, lhs: f.clone(), rhs: Operand::Const(ConstValue::F64(0.0)) },
-            span,
-        );
-        let neg_bb = bc.func.add_block();
-        let pos_bb = bc.func.add_block();
-        let mid_bb = bc.func.add_block();
-        let abs_f = bc.new_temp(Type::F64, span);
-        bc.fork(neg, neg_bb, pos_bb, span);
-        bc.cur_block = neg_bb;
-        self.push_byte(bc, Operand::Const(ConstValue::U32(u32::from(b'-'))));
-        let nf = bc.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FNeg, operand: f.clone() }, span);
-        bc.emit(Statement::Assign { place: Place::local(abs_f), rvalue: Rvalue::Use(nf), span });
-        bc.jumps(mid_bb);
-        bc.cur_block = pos_bb;
-        bc.emit(Statement::Assign { place: Place::local(abs_f), rvalue: Rvalue::Use(f), span });
-        bc.jumps(mid_bb);
-        bc.cur_block = mid_bb;
-
-        let is_inf = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(f64::INFINITY)) },
-            span,
-        );
-        let inf_bb = bc.func.add_block();
-        let fin_bb = bc.func.add_block();
-        bc.fork(is_inf, inf_bb, fin_bb, span);
-        bc.cur_block = inf_bb;
-        self.push_lit(bc, "Inf", span);
-        bc.jumps(done_all_bb);
-
-        bc.cur_block = fin_bb;
-        let mut scale_f = 1.0f64;
-        for _ in 0..prec {
-            scale_f *= 10.0;
-        }
-        let max_safe = (i64::MAX as f64) * 0.5 / scale_f;
-        let too_big = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp { op: BinOp::Gt, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(max_safe)) },
-            span,
-        );
-        let big_bb = bc.func.add_block();
-        let small_bb = bc.func.add_block();
-        bc.fork(too_big, big_bb, small_bb, span);
-        bc.cur_block = big_bb;
-        if matches!(self, Self::Print) {
-            bc.emit(Statement::Print {
-                format: slime_mir::PrintFormat::F64,
-                value: Some(Operand::copy_local(abs_f)),
-                newline: false,
-                span,
-            });
-        } else {
-            self.push_lit(bc, "Inf", span);
-        }
-        bc.jumps(done_all_bb);
-
-        bc.cur_block = small_bb;
-        let scaled = bc.value(
-            Type::F64,
-            Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(abs_f), rhs: Operand::Const(ConstValue::F64(scale_f)) },
-            span,
-        );
-        let rounded = bc.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FRound, operand: scaled.clone() }, span);
-        // FRound takes exact halves away from zero. For fixed precision text
-        // choose the even neighbour instead. The magnitude is nonnegative,
-        // so only an odd result exactly half a unit above scaled needs fixing.
-        let delta = bc.value(
-            Type::F64,
-            Rvalue::BinaryOp { op: BinOp::FSub, lhs: rounded.clone(), rhs: scaled },
-            span,
-        );
-        let tie = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp { op: BinOp::Eq, lhs: delta, rhs: Operand::Const(ConstValue::F64(0.5)) },
-            span,
-        );
-        let total_i = emit_cast(bc, CastKind::F64ToI64Checked, rounded, Type::I64, span);
-        let total_u = emit_cast(bc, CastKind::I64ToU64Wrap, total_i, Type::U64, span);
-        let bit = emit_cast(bc, CastKind::BoolToU32, tie, Type::U32, span);
-        let mask = emit_cast(bc, CastKind::U32ToU64, bit, Type::U64, span);
-        let adjustment = bc.value(
-            Type::U64,
-            Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: total_u.clone(), rhs: mask },
-            span,
-        );
-        let total_u = bc.value(
-            Type::U64,
-            Rvalue::BinaryOp { op: BinOp::CheckedSub, lhs: total_u, rhs: adjustment },
-            span,
-        );
-        let scale_u = scale_f as u64;
-        let whole = bc.value(
-            Type::U64,
-            Rvalue::BinaryOp { op: BinOp::CheckedDiv, lhs: total_u.clone(), rhs: Operand::Const(ConstValue::U64(scale_u)) },
-            span,
-        );
-        self.push_unsigned(bc, whole, FormatRadix::Dec, true, span);
-        if prec > 0 {
-            self.push_byte(bc, Operand::Const(ConstValue::U32(u32::from(b'.'))));
-            let frac = bc.value(
-                Type::U64,
-                Rvalue::BinaryOp { op: BinOp::CheckedRem, lhs: total_u, rhs: Operand::Const(ConstValue::U64(scale_u)) },
-                span,
-            );
-            // Emit leading zeros inside the fractional part.
-            let mut div = scale_u / 10;
-            for _ in 0..prec {
-                let digit = bc.value(
-                    Type::U64,
-                    Rvalue::BinaryOp { op: BinOp::CheckedDiv, lhs: frac.clone(), rhs: Operand::Const(ConstValue::U64(div)) },
-                    span,
-                );
-                let d10 = bc.value(
-                    Type::U64,
-                    Rvalue::BinaryOp { op: BinOp::CheckedRem, lhs: digit, rhs: Operand::Const(ConstValue::U64(10)) },
-                    span,
-                );
-                let d32 = emit_cast(bc, CastKind::U64ToU32Checked, d10, Type::U32, span);
-                let ch = bc.value(
-                    Type::U32,
-                    Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: d32, rhs: Operand::Const(ConstValue::U32(u32::from(b'0'))) },
-                    span,
-                );
-                self.push_byte(bc, ch);
-                div = (div / 10).max(1);
-            }
-        }
-        bc.jumps(done_all_bb);
-        bc.cur_block = done_all_bb;
+    fn push_float(
+        &mut self,
+        ctx: &mut MirLowerCtx<'_>,
+        bc: &mut BodyCtx,
+        val: Operand,
+        is_f64: bool,
+        spec: FormatSpec,
+        span: MirSpan,
+    ) {
+        ctx.emit_float_fmt_to_sink(bc, val, is_f64, spec.precision, self, span);
     }
 }
-
 impl MirLowerCtx<'_> {
     pub(super) fn lower_print_or_println(
         &mut self,
@@ -795,26 +939,19 @@ impl MirLowerCtx<'_> {
                     });
                     return Operand::Const(ConstValue::Unit);
                 }
-                Ty::Float(FloatTy::F32) => {
+                Ty::Float(ft) => {
                     let val = self.lower_expr(bc, &arg.value);
                     let op = self.freeze_call_operand(bc, val, span);
-                    bc.emit(Statement::Print {
-                        format: slime_mir::PrintFormat::F32,
-                        value: Some(op),
-                        newline,
-                        span,
-                    });
-                    return Operand::Const(ConstValue::Unit);
-                }
-                Ty::Float(FloatTy::F64) => {
-                    let val = self.lower_expr(bc, &arg.value);
-                    let op = self.freeze_call_operand(bc, val, span);
-                    bc.emit(Statement::Print {
-                        format: slime_mir::PrintFormat::F64,
-                        value: Some(op),
-                        newline,
-                        span,
-                    });
+                    let mut sink = ByteSink::Print;
+                    sink.push_float(self, bc, op, ft == FloatTy::F64, FormatSpec::default(), span);
+                    if newline {
+                        bc.emit(Statement::Print {
+                            format: slime_mir::PrintFormat::Empty,
+                            value: None,
+                            newline: true,
+                            span,
+                        });
+                    }
                     return Operand::Const(ConstValue::Unit);
                 }
                 _ => {
@@ -894,7 +1031,13 @@ impl MirLowerCtx<'_> {
             .iter()
             .map(|p| match p {
                 slime_hir::HirFormatPart::Literal(s) => s.len() as u32,
-                slime_hir::HirFormatPart::Expr { .. } => 16u32,
+                slime_hir::HirFormatPart::Expr { expr, .. } => {
+                    if matches!(self.resolve_fmt_ty(expr), Ty::Float(_)) {
+                        FLOAT_FMT_CAP
+                    } else {
+                        16u32
+                    }
+                }
             })
             .sum::<u32>()
             .max(8);
@@ -933,11 +1076,12 @@ impl MirLowerCtx<'_> {
         });
         let ids = self.buffer_type(&Ty::String);
         let buf_local = bc.new_temp(Type::Table(ids.0), span);
+        let capacity = if matches!(ty, Ty::Float(_)) { FLOAT_FMT_CAP } else { 16 };
         bc.emit(Statement::Assign {
             place: Place::local(buf_local),
             rvalue: Rvalue::TableNew {
                 table_id: ids.1,
-                capacity: Operand::Const(ConstValue::U32(16)),
+                capacity: Operand::Const(ConstValue::U32(capacity)),
             },
             span,
         });
@@ -1527,11 +1671,34 @@ impl MirLowerCtx<'_> {
                     });
                     let mut tmp_sink = ByteSink::Array { buf, pos, span };
                     if it.is_signed() {
-                        let v64 = if is_64 { val } else { emit_cast(bc, CastKind::I32ToI64, val, Type::I64, span) };
                         if spec.radix != FormatRadix::Dec {
-                            let bits = emit_cast(bc, CastKind::I64ToU64Wrap, v64, Type::U64, span);
-                            tmp_sink.push_unsigned(bc, bits, spec.radix, true, span);
+                            if is_64 {
+                                let bits = emit_cast(bc, CastKind::I64ToU64Wrap, val, Type::U64, span);
+                                tmp_sink.push_unsigned(bc, bits, spec.radix, true, span);
+                            } else {
+                                let raw = emit_cast(bc, CastKind::I32ToU32Wrap, val, Type::U32, span);
+                                let narrow = match it {
+                                    IntTy::I8 => Some(0xFFu32),
+                                    IntTy::I16 => Some(0xFFFFu32),
+                                    _ => None,
+                                };
+                                let bits = if let Some(mask) = narrow {
+                                    bc.value(
+                                        Type::U32,
+                                        Rvalue::BinaryOp {
+                                            op: BinOp::BitAnd,
+                                            lhs: raw,
+                                            rhs: Operand::Const(ConstValue::U32(mask)),
+                                        },
+                                        span,
+                                    )
+                                } else {
+                                    raw
+                                };
+                                tmp_sink.push_unsigned(bc, bits, spec.radix, false, span);
+                            }
                         } else {
+                            let v64 = if is_64 { val } else { emit_cast(bc, CastKind::I32ToI64, val, Type::I64, span) };
                             let is_neg = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: v64.clone(), rhs: Operand::Const(ConstValue::I64(0)) }, span);
                             let neg_bb = bc.func.add_block();
                             let pos_bb = bc.func.add_block();
@@ -1562,90 +1729,31 @@ impl MirLowerCtx<'_> {
                     return;
                 }
                 if it.is_signed() {
-                    sink.push_signed(bc, val, is_64, spec, span);
+                    let narrow_bits = match it {
+                        IntTy::I8 => Some(8u32),
+                        IntTy::I16 => Some(16u32),
+                        _ => None,
+                    };
+                    sink.push_signed(bc, val, is_64, narrow_bits, spec, span);
                 } else {
                     sink.push_unsigned(bc, val, spec.radix, is_64, span);
                 }
             }
             Ty::Float(ft) => {
+                let is_f64 = *ft == FloatTy::F64;
                 if spec.has_layout() {
-                    let (buf, pos) = Self::new_fmt_buf(bc, span);
-                    let sign = bc.new_temp(Type::U32, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(sign),
-                        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    self.emit_float_layout(
+                        bc,
+                        Operand::Copy(place.clone()),
+                        if is_f64 { Type::F64 } else { Type::F32 },
+                        is_f64,
+                        spec,
+                        sink,
                         span,
-                    });
-                    let mut tmp_sink = ByteSink::Array { buf, pos, span };
-                    let f = if *ft == FloatTy::F64 {
-                        Operand::Copy(place.clone())
-                    } else {
-                        emit_cast(bc, CastKind::F32ToF64, Operand::Copy(place.clone()), Type::F64, span)
-                    };
-                    let is_nan = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Ne, lhs: f.clone(), rhs: f.clone() }, span);
-                    let nan_bb = bc.func.add_block();
-                    let not_nan_bb = bc.func.add_block();
-                    let done_bb = bc.func.add_block();
-                    bc.fork(is_nan, nan_bb, not_nan_bb, span);
-                    bc.cur_block = nan_bb;
-                    tmp_sink.push_lit(bc, "NaN", span);
-                    bc.jumps(done_bb);
-                    bc.cur_block = not_nan_bb;
-                    let neg = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: f.clone(), rhs: Operand::Const(ConstValue::F64(0.0)) }, span);
-                    let neg_bb = bc.func.add_block();
-                    let pos_bb = bc.func.add_block();
-                    let mid_bb = bc.func.add_block();
-                    let abs_f = bc.new_temp(Type::F64, span);
-                    bc.fork(neg, neg_bb, pos_bb, span);
-                    bc.cur_block = neg_bb;
-                    bc.emit(Statement::Assign { place: Place::local(sign), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'-')))), span });
-                    let nf = bc.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FNeg, operand: f.clone() }, span);
-                    bc.emit(Statement::Assign { place: Place::local(abs_f), rvalue: Rvalue::Use(nf), span });
-                    bc.jumps(mid_bb);
-                    bc.cur_block = pos_bb;
-                    if spec.plus {
-                        bc.emit(Statement::Assign { place: Place::local(sign), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::from(b'+')))), span });
-                    }
-                    bc.emit(Statement::Assign { place: Place::local(abs_f), rvalue: Rvalue::Use(f), span });
-                    bc.jumps(mid_bb);
-                    bc.cur_block = mid_bb;
-                    let mag_spec = FormatSpec {
-                        precision: spec.precision,
-                        ..FormatSpec::default()
-                    };
-                    tmp_sink.push_float(bc, Operand::copy_local(abs_f), true, mag_spec, span);
-                    if spec.precision.is_none() {
-                        // Trim trailing fractional zeros when precision wasn't explicitly fixed.
-                        let trim_head = bc.func.add_block();
-                        let trim_chk = bc.func.add_block();
-                        let trim_dec = bc.func.add_block();
-                        let trim_dot = bc.func.add_block();
-                        let trim_dot_dec = bc.func.add_block();
-                        bc.jumps(trim_head);
-                        bc.cur_block = trim_head;
-                        let gt0 = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Gt, lhs: Operand::copy_local(pos), rhs: Operand::Const(ConstValue::U32(0)) }, span);
-                        bc.fork(gt0, trim_chk, done_bb, span);
-                        bc.cur_block = trim_chk;
-                        let prev_pos = bc.value(Type::U32, Rvalue::BinaryOp { op: BinOp::CheckedSub, lhs: Operand::copy_local(pos), rhs: Operand::Const(ConstValue::U32(1)) }, span);
-                        let last_idx = bc.value_local(prev_pos, Type::U32, span);
-                        let is_zero = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::Copy(Place::local(buf).index(last_idx)), rhs: Operand::Const(ConstValue::U32(u32::from(b'0'))) }, span);
-                        bc.fork(is_zero, trim_dec, trim_dot, span);
-                        bc.cur_block = trim_dec;
-                        bc.emit(Statement::Assign { place: Place::local(pos), rvalue: Rvalue::Use(Operand::copy_local(last_idx)), span });
-                        bc.jumps(trim_head);
-                        bc.cur_block = trim_dot;
-                        let is_dot = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::Copy(Place::local(buf).index(last_idx)), rhs: Operand::Const(ConstValue::U32(u32::from(b'.'))) }, span);
-                        bc.fork(is_dot, trim_dot_dec, done_bb, span);
-                        bc.cur_block = trim_dot_dec;
-                        bc.emit(Statement::Assign { place: Place::local(pos), rvalue: Rvalue::Use(Operand::copy_local(last_idx)), span });
-                    }
-                    bc.jumps(done_bb);
-                    bc.cur_block = done_bb;
-                    let sl = Self::subslice_fmt_buf(bc, buf, pos, span);
-                    sink.emit_aligned(bc, Some(sign), &Place::local(sl), Operand::copy_local(pos), spec, FormatAlign::Right, span);
+                    );
                     return;
                 }
-                sink.push_float(bc, Operand::Copy(place.clone()), *ft == FloatTy::F64, spec, span);
+                sink.push_float(self, bc, Operand::Copy(place.clone()), is_f64, spec, span);
             }
             Ty::Vec(_, n) => {
                 sink.push_lit(bc, "vec(", span);
