@@ -1698,6 +1698,237 @@ fn good() {
     s.clear()
 }"#,
         ),
+        (
+            "helper_holder_field_last_use",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    borrow_holder(mut outer).text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_vec_index_last_use",
+            r#"
+fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    borrow_row(mut outer)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_vec_insert_last_use",
+            r#"
+fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    borrow_row(mut outer).insert(0usize, s.as_str())
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_nested_map_index_last_use",
+            r#"
+fn borrow_map(mut outer: Map<i32, Map<i32, str>>) -> mut Map<i32, str> from outer {
+    outer.get_mut(1).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Map<i32, str>> = Map.new()
+    outer.insert(1, Map.new())
+    outer[1].insert(2, "static")
+    borrow_map(mut outer)[2] = s.as_str()
+    println(outer[1][2].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_nested_map_vec_index_last_use",
+            r#"
+fn borrow_map_row(mut outer: Map<i32, Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(1).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Vec<str>> = Map.new()
+    let inner: Vec<str> = ["static"]
+    outer.insert(1, inner)
+    borrow_map_row(mut outer)[0usize] = s.as_str()
+    println(outer[1][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_nested_vec_holder_index_last_use",
+            r#"
+fn borrow_holders(mut outer: Vec<Vec<Holder>>) -> mut Vec<Holder> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<Holder>> = Vec.new()
+    let inner: Vec<Holder> = [Holder { text: "static" }]
+    outer.push(inner)
+    borrow_holders(mut outer)[0usize].text = s.as_str()
+    println(outer[0][0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_deep_vec_holder_field_last_use",
+            r#"
+fn borrow_deep(mut outer: Vec<Vec<Holder>>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()[0usize]
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<Holder>> = Vec.new()
+    let inner: Vec<Holder> = [Holder { text: "static" }]
+    outer.push(inner)
+    borrow_deep(mut outer).text = s.as_str()
+    println(outer[0][0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_multiple_params_first_last_use",
+            r#"
+fn borrow_first(mut first: Vec<Vec<str>>, mut second: Vec<Vec<str>>) -> mut Vec<str> from first {
+    first.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut first: Vec<Vec<str>> = Vec.new()
+    let mut second: Vec<Vec<str>> = Vec.new()
+    let a: Vec<str> = ["one"]
+    let b: Vec<str> = ["two"]
+    first.push(a)
+    second.push(b)
+    borrow_first(mut first, mut second)[0usize] = s.as_str()
+    println(first[0][0].len())
+    s.clear()
+    println(second[0][0].len())
+}"#,
+        ),
+        (
+            "helper_multiple_params_second_last_use",
+            r#"
+fn borrow_second(mut first: Vec<Vec<str>>, mut second: Vec<Vec<str>>) -> mut Vec<str> from second {
+    second.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut first: Vec<Vec<str>> = Vec.new()
+    let mut second: Vec<Vec<str>> = Vec.new()
+    let a: Vec<str> = ["one"]
+    let b: Vec<str> = ["two"]
+    first.push(a)
+    second.push(b)
+    borrow_second(mut first, mut second)[0usize] = s.as_str()
+    println(second[0][0].len())
+    s.clear()
+    println(first[0][0].len())
+}"#,
+        ),
+        (
+            "helper_method_arg_borrow_last_use",
+            r#"
+struct Keeper { tag: i32 }
+impl Keeper {
+    fn borrow_row(self, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let k = Keeper { tag: 1 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    k.borrow_row(mut outer)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_block_base_field_last_use",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    { borrow_holder(mut outer) }.text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_if_base_field_last_use",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good(flag: bool) {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    (if flag { borrow_holder(mut outer) } else { borrow_holder(mut outer) }).text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_match_base_field_last_use",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good(flag: bool) {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    (match flag { true => borrow_holder(mut outer), false => borrow_holder(mut outer) }).text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "helper_try_base_field_last_use",
+            r#"
+fn borrow_holder_opt(mut outer: Vec<Holder>) -> Option<mut Holder> from outer {
+    outer.get_mut(0usize)
+}
+fn good() -> Option<i32> {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    borrow_holder_opt(mut outer)?.text = s.as_str()
+    println(outer[0].text.len())
+    s.clear()
+    Some(0)
+}"#,
+        ),
     ];
     for (label, body) in cases {
         let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
@@ -1996,6 +2227,248 @@ fn bad() {
     outer.get_mut(1).unwrap()[0usize] = s.as_str()
     s.clear()
     println(outer[1][0])
+}"#,
+        ),
+    ];
+    for (label, body) in cases {
+        let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
+        assert_rejected(label, &src);
+    }
+}
+
+#[test]
+fn helper_returned_mut_view_chains_reject_owner_mutations() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "helper_returned_holder_field_assign",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    borrow_holder(mut outer).text = s.as_str()
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "helper_returned_vec_index_assign",
+            r#"
+fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    borrow_row(mut outer)[0usize] = s.as_str()
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "helper_returned_vec_insert_call",
+            r#"
+fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(Vec.new())
+    borrow_row(mut outer).insert(0usize, s.as_str())
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "helper_returned_nested_map_index_assign",
+            r#"
+fn borrow_map(mut outer: Map<i32, Map<i32, str>>) -> mut Map<i32, str> from outer {
+    outer.get_mut(1).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Map<i32, str>> = Map.new()
+    outer.insert(1, Map.new())
+    outer[1].insert(2, "static")
+    borrow_map(mut outer)[2] = s.as_str()
+    s.clear()
+    println(outer[1][2])
+}"#,
+        ),
+        (
+            "helper_returned_nested_map_vec_index_assign",
+            r#"
+fn borrow_map_row(mut outer: Map<i32, Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(1).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Vec<str>> = Map.new()
+    let inner: Vec<str> = ["static"]
+    outer.insert(1, inner)
+    borrow_map_row(mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[1][0])
+}"#,
+        ),
+        (
+            "helper_returned_nested_vec_holder_index_assign",
+            r#"
+fn borrow_holders(mut outer: Vec<Vec<Holder>>) -> mut Vec<Holder> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<Holder>> = Vec.new()
+    let inner: Vec<Holder> = [Holder { text: "static" }]
+    outer.push(inner)
+    borrow_holders(mut outer)[0usize].text = s.as_str()
+    s.clear()
+    println(outer[0][0].text)
+}"#,
+        ),
+        (
+            "helper_returned_deep_vec_holder_field_assign",
+            r#"
+fn borrow_deep(mut outer: Vec<Vec<Holder>>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()[0usize]
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<Holder>> = Vec.new()
+    let inner: Vec<Holder> = [Holder { text: "static" }]
+    outer.push(inner)
+    borrow_deep(mut outer).text = s.as_str()
+    s.clear()
+    println(outer[0][0].text)
+}"#,
+        ),
+        (
+            "helper_multiple_params_first_borrow",
+            r#"
+fn borrow_first(mut first: Vec<Vec<str>>, mut second: Vec<Vec<str>>) -> mut Vec<str> from first {
+    first.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut first: Vec<Vec<str>> = Vec.new()
+    let mut second: Vec<Vec<str>> = Vec.new()
+    let a: Vec<str> = ["one"]
+    let b: Vec<str> = ["two"]
+    first.push(a)
+    second.push(b)
+    borrow_first(mut first, mut second)[0usize] = s.as_str()
+    s.clear()
+    println(first[0][0])
+}"#,
+        ),
+        (
+            "helper_multiple_params_second_borrow",
+            r#"
+fn borrow_second(mut first: Vec<Vec<str>>, mut second: Vec<Vec<str>>) -> mut Vec<str> from second {
+    second.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut first: Vec<Vec<str>> = Vec.new()
+    let mut second: Vec<Vec<str>> = Vec.new()
+    let a: Vec<str> = ["one"]
+    let b: Vec<str> = ["two"]
+    first.push(a)
+    second.push(b)
+    borrow_second(mut first, mut second)[0usize] = s.as_str()
+    s.clear()
+    println(second[0][0])
+}"#,
+        ),
+        (
+            "helper_method_arg_borrow",
+            r#"
+struct Keeper { tag: i32 }
+impl Keeper {
+    fn borrow_row(self, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let k = Keeper { tag: 1 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    let inner: Vec<str> = ["static"]
+    outer.push(inner)
+    k.borrow_row(mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "helper_returned_view_through_block",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    { borrow_holder(mut outer) }.text = s.as_str()
+    s.clear()
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "helper_returned_view_through_if",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad(flag: bool) {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    (if flag { borrow_holder(mut outer) } else { borrow_holder(mut outer) }).text = s.as_str()
+    s.clear()
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "helper_returned_view_through_match",
+            r#"
+fn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad(flag: bool) {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    (match flag { true => borrow_holder(mut outer), false => borrow_holder(mut outer) }).text = s.as_str()
+    s.clear()
+    println(outer[0].text)
+}"#,
+        ),
+        (
+            "helper_returned_view_through_try",
+            r#"
+fn borrow_holder_opt(mut outer: Vec<Holder>) -> Option<mut Holder> from outer {
+    outer.get_mut(0usize)
+}
+fn bad() -> Option<i32> {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Holder> = Vec.new()
+    outer.push(Holder { text: "static" })
+    borrow_holder_opt(mut outer)?.text = s.as_str()
+    s.clear()
+    println(outer[0].text)
+    Some(0)
 }"#,
         ),
     ];

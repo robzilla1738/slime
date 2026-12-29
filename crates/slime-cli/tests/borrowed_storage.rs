@@ -142,6 +142,24 @@ fn stored_text_conflicts_are_reported_at_the_mutation_or_move() {
             "E0404",
             7,
         ),
+        (
+            "helper_returned_holder_field_assignment",
+            "view struct Holder { text: str }\nfn borrow_holder(mut outer: Vec<Holder>) -> mut Holder from outer {\n    outer.get_mut(0usize).unwrap()\n}\nfn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Holder> = Vec.new()\n    outer.push(Holder { text: \"static\" })\n    borrow_holder(mut outer).text = s.as_str()\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0].text)\n}\n",
+            "E0404",
+            10,
+        ),
+        (
+            "helper_returned_vec_index_assignment",
+            "fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {\n    outer.get_mut(0usize).unwrap()\n}\nfn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Vec<str>> = Vec.new()\n    let inner: Vec<str> = [\"static\"]\n    outer.push(inner)\n    borrow_row(mut outer)[0usize] = s.as_str()\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0][0])\n}\n",
+            "E0404",
+            10,
+        ),
+        (
+            "helper_returned_vec_insert_call",
+            "fn borrow_row(mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {\n    outer.get_mut(0usize).unwrap()\n}\nfn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Vec<str>> = Vec.new()\n    outer.push(Vec.new())\n    borrow_row(mut outer).insert(0usize, s.as_str())\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0][0])\n}\n",
+            "E0404",
+            9,
+        ),
     ];
     for (label, source, expected_code, expected_line) in cases {
         let path = temp_file(label, source);
