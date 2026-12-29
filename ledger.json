@@ -120,7 +120,14 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "R01": {
+   "agent": "cypress",
+   "branch": "v0.1.0/work/R01-freeze-the-candidate-and-wire-ci",
+   "since": "2026-12-29T11:54:37Z",
+   "until": "2026-12-29T23:54:37Z"
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
