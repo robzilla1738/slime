@@ -84,13 +84,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
    "reviewer": "spruce"
   },
-  "R06": {
-   "at": "2026-12-29T06:09:12Z",
-   "author": "ember",
-   "commit": "c2c3718c65b48ab120846efdf45a71930ff5abca",
-   "evidence": "docs/v0.1.0/evidence/orders/R06/README.md",
-   "reviewer": "fjord"
-  },
   "R07": {
    "at": "2026-12-29T05:13:14Z",
    "author": "amber",
