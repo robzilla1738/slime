@@ -16,6 +16,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -999,6 +1002,20 @@ static inline int slime_inet_pton(int af, const char *src, void *dst) {
     if (rc == 0) errno = EINVAL;
     return rc;
 }
+
+/* winsock's in_addr field aliases collide with ordinary C identifiers. */
+#ifdef s_net
+#undef s_net
+#endif
+#ifdef s_host
+#undef s_host
+#endif
+#ifdef s_lh
+#undef s_lh
+#endif
+#ifdef s_impno
+#undef s_impno
+#endif
 
 /* --- POSIX name compatibility --- */
 #define open slime_open
