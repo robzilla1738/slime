@@ -451,3 +451,29 @@ fn running_does_not_override_live_bound_or_consume_its_high_bit() {
         assert_eq!(result.stdout.trim(), "42");
     }
 }
+
+#[test]
+fn bounded_join_retains_the_child_cause_and_limit_errors_stay_separate() {
+    let path = temp_case("bounded-detail", r#"
+pub fn rate(limit: i32) {
+    tasks(running: 1u32, max: limit) {
+        spawn { let sample = 10i32 / (limit - 1i32) }
+    }
+}
+"#);
+    for backend in ["vm", "jit"] {
+        for limit in [0, 1, 2] {
+            let result = Command::new(env!("CARGO_BIN_EXE_slime"))
+                .arg("run").arg(&path)
+                .args(["--fn", "rate", "--backend", backend, "--no-record", "--arg"])
+                .arg(format!("i32:{limit}"))
+                .output().expect("run limit");
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.success(), limit == 2, "{backend} {limit}: {err}");
+            assert_eq!(err.contains("DivideByZero (2)"), limit == 1, "{backend} {limit}: {err}");
+            if limit != 2 {
+                assert!(err.contains("Panic (5)"), "{backend} {limit}: {err}");
+            }
+        }
+    }
+}
