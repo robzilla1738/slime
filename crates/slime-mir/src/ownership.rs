@@ -309,6 +309,31 @@ impl<'a> FlowState<'a> {
         })
     }
 
+    // Reborrowing a source that is itself a reference, view or borrowed row
+    // inherits every root obligation. The new borrow's own mode decides what
+    // access it grants through those origins.
+    fn inherit_loans(
+        &self,
+        borrower: LocalId,
+        source: &Place,
+        mutable: bool,
+        is_view: bool,
+        out: &mut Vec<ActiveBorrow>,
+    ) {
+        for (loan, _) in self.projected_loans(source) {
+            let mut inherited = ActiveBorrow {
+                borrower,
+                borrower_path: Vec::new(),
+                ..loan.clone()
+            };
+            inherited.mutable = mutable;
+            if loan.is_view && source.projections.len() > loan.borrower_path.len() {
+                inherited.is_view = is_view;
+            }
+            out.push(inherited);
+        }
+    }
+
     fn write_loans(&mut self, local: LocalId, path: &[StaticProj], incoming: Vec<ActiveBorrow>) {
         // An unknown index may leave every old element intact on some path.
         if !path.iter().any(|p| matches!(p, StaticProj::Index(_))) {
@@ -476,17 +501,23 @@ fn operand_places(op: &Operand, out: &mut Vec<Place>) {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct LocalBitSet {
     words: Vec<u64>,
+    // Most blocks have only a handful of live locals. Record which words
+    // contain any so a CFG edge need not visit every word in the function.
+    occupied: Vec<u64>,
 }
 
 impl LocalBitSet {
     fn with_len(bits: usize) -> Self {
+        let words = bits.div_ceil(64);
         Self {
-            words: vec![0; bits.div_ceil(64)],
+            words: vec![0; words],
+            occupied: vec![0; words.div_ceil(64)],
         }
     }
 
     fn clear(&mut self) {
         self.words.fill(0);
+        self.occupied.fill(0);
     }
 
     fn contains(&self, bit: usize) -> bool {
@@ -496,25 +527,38 @@ impl LocalBitSet {
     }
 
     fn insert(&mut self, bit: usize) -> bool {
-        let word = &mut self.words[bit / 64];
+        let index = bit / 64;
+        let word = &mut self.words[index];
         let mask = 1u64 << (bit % 64);
         let was_unset = (*word & mask) == 0;
         *word |= mask;
+        self.occupied[index / 64] |= 1 << (index % 64);
         was_unset
     }
 
     fn remove(&mut self, bit: usize) {
-        if let Some(word) = self.words.get_mut(bit / 64) {
+        let index = bit / 64;
+        if let Some(word) = self.words.get_mut(index) {
             *word &= !(1u64 << (bit % 64));
+            if *word == 0 {
+                self.occupied[index / 64] &= !(1 << (index % 64));
+            }
         }
     }
 
     fn union_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            let next = *dst | src;
-            changed |= next != *dst;
-            *dst = next;
+        for (group, &mask) in other.occupied.iter().enumerate() {
+            self.occupied[group] |= mask;
+            let mut bits = mask;
+            while bits != 0 {
+                let index = group * 64 + bits.trailing_zeros() as usize;
+                let dst = &mut self.words[index];
+                let next = *dst | other.words[index];
+                changed |= next != *dst;
+                *dst = next;
+                bits &= bits - 1;
+            }
         }
         changed
     }
@@ -589,11 +633,11 @@ impl LivePlaces {
         }
     }
 
-    fn kill_and_add_reads<'a>(
+    fn kill_and_add_reads(
         &mut self,
         stmt: &Statement,
         def: Option<LocalId>,
-        reads: &[&'a Place],
+        reads: &[&Place],
     ) {
         if let Some(local) = def {
             self.remove(&local);
@@ -1018,13 +1062,13 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
     indices[..func.param_count].fill(IndexFact::Dynamic);
     def_counts[..func.param_count].fill(1);
     let mut loan_ends = Vec::with_capacity(n);
-    for b in 0..n {
+    for block in &func.blocks {
         cur.clear();
-        for_each_successor(&func.blocks[b].terminator, |succ| {
+        for_each_successor(&block.terminator, |succ| {
             cur.merge(&live_in[succ.index()]);
         });
         reads.clear();
-        let t_def = visit_term_uses_and_def(&func.blocks[b].terminator, |p| reads.push(p));
+        let t_def = visit_term_uses_and_def(&block.terminator, |p| reads.push(p));
         if let Some(d) = t_def {
             def_counts[d.index()] += 1;
             indices[d.index()] = IndexFact::Dynamic;
@@ -1034,7 +1078,7 @@ fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Livene
             cur.add_place_read(place);
         }
 
-        let stmts = &func.blocks[b].stmts;
+        let stmts = &block.stmts;
         let mut ends = Vec::with_capacity(stmts.len());
         for i in (0..stmts.len()).rev() {
             if let Some(d) = cur.before_stmt(&stmts[i], &mut reads, Some((i, &mut ends))) {
@@ -1337,6 +1381,11 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
     let in_states = entry_states(module, func, &rpo, &liveness);
     let n = func.blocks.len();
 
+    // Only an owning type or a tracked raw allocation can require an edge
+    // drop. Compute the static half once instead of scanning every changed
+    // move-state word on each edge of a scalar function.
+    let has_drop_types = func.locals.iter().any(|local| module.type_needs_drop(&local.ty));
+
     // Final pass: collect exact diagnostics and drop insertion plan.
     let mut plan = DropPlan {
         before_stmt: BTreeMap::new(),
@@ -1359,6 +1408,9 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
             Some(&mut plan),
         );
 
+        if !has_drop_types && state.heap_allocs.is_empty() {
+            continue;
+        }
         // Edge drops for locals initialized on exit from `b` but moved/maybe-moved on entry to `succ`.
         for succ in func.blocks[b].terminator.successors() {
             let s = succ.index();
@@ -1798,20 +1850,12 @@ fn check_stmt(
                             col_fields: None,
                             span: *span,
                         });
-                        // A nested buffer view, like a reference, can outlive the
-                        // temporary slice or row reference used to reach its owner.
-                        for (loan, _) in state.projected_loans(target) {
-                            let mut inherited = ActiveBorrow {
-                                borrower: place.local,
-                                borrower_path: Vec::new(),
-                                ..loan.clone()
-                            };
-                            if loan.is_view && target.projections.len() > loan.borrower_path.len() {
-                                inherited.mutable = *mutable;
-                                inherited.is_view = is_view;
-                            }
-                            new_borrows.push(inherited);
-                        }
+                        // Follow inherited origins to the root owner. The new
+                        // borrow's own mutability determines what access it grants
+                        // through every inherited origin; an ancestor's exclusive
+                        // permission must not turn sibling shared reborrows into
+                        // overlapping writers.
+                        state.inherit_loans(place.local, target, *mutable, is_view, &mut new_borrows);
                     }
                 }
                 Rvalue::Subslice { place: source, start, end, mutable } => {
@@ -1902,6 +1946,7 @@ fn check_stmt(
                             col_fields: None,
                             span: *span,
                         });
+                        state.inherit_loans(place.local, table, true, false, &mut new_borrows);
                     }
                 }
                 Rvalue::TableInsert { table, value }
@@ -1948,6 +1993,7 @@ fn check_stmt(
                             col_fields: Some(fields.clone()),
                             span: *span,
                         });
+                        state.inherit_loans(place.local, columns, *mutable, true, &mut new_borrows);
                     }
                 }
                 Rvalue::ColumnsViewField { view, field_pos } => {
@@ -2516,21 +2562,24 @@ fn check_terminator(
                     if can_hold_borrow(module, &func.locals[l_idx].ty, &mut BTreeSet::new()) {
                         if let Operand::FuncRef(fid) = callee {
                             if let Some(target) = module.functions.get(fid.index()) {
-                                let loan_mask =
-                                    target.return_loan_shared_mask | target.return_loan_mut_mask;
+                                let shared_mask = target.return_loan_shared_mask;
+                                let mut_mask = target.return_loan_mut_mask;
                                 for (i, arg) in args.iter().enumerate().take(64) {
-                                    if ((loan_mask >> i) & 1) == 0 {
+                                    let shared = ((shared_mask >> i) & 1) != 0;
+                                    let exclusive = ((mut_mask >> i) & 1) != 0;
+                                    if !shared && !exclusive {
                                         continue;
                                     }
                                     let (Operand::Copy(src) | Operand::Move(src)) = arg else {
                                         continue;
                                     };
                                     for (loan, _) in state.projected_loans(src) {
-                                        let next = ActiveBorrow {
+                                        let mut next = ActiveBorrow {
                                             borrower: d.local,
                                             borrower_path: Vec::new(),
                                             ..loan.clone()
                                         };
+                                        next.mutable = exclusive;
                                         if !inherited_borrows.contains(&next) {
                                             inherited_borrows.push(next);
                                         }
@@ -3198,4 +3247,28 @@ fn reborrow_of_a_swapped_slice_field_keeps_its_backing_array_live() {
     let errors = verify(f, owners[1]).expect_err("the reborrow retains the new owner");
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].code, "E_ALIAS_CONFLICT");
+}
+
+#[test]
+fn sparse_live_words_survive_overlapping_unions_and_removals() {
+    let mut a = LocalBitSet::with_len(8193);
+    let mut b = a.clone();
+    for bit in [0, 63, 64, 4095, 4096, 8192] {
+        assert!(a.insert(bit));
+        assert!(!a.insert(bit));
+    }
+    b.insert(3);
+    b.insert(64);
+    b.insert(8192);
+    a.remove(0);
+    a.remove(4096);
+    assert!(b.union_from(&a));
+    assert!(!b.union_from(&a));
+    for bit in 0..8193 {
+        assert_eq!(b.contains(bit), matches!(bit, 3 | 63 | 64 | 4095 | 8192));
+    }
+    b.clear();
+    assert!(!b.union_from(&LocalBitSet::with_len(8193)));
+    assert!(b.union_from(&a));
+    assert!(a == b);
 }
