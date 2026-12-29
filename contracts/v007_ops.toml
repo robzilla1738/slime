@@ -3981,9 +3981,9 @@ kind = "method"
 signature = "{R}.to_string(self) -> String"
 params = []
 returns = "String"
-example = "assert (1.5f64).to_string().as_str() == \"1.50\"\nassert (2.5f32).to_string().as_str() == \"2.50\""
+example = "assert (1.5f64).to_string().as_str() == \"1.5\"\nassert (2.5f32).to_string().as_str() == \"2.5\""
 targets = ["vm", "jit", "native", "wasm"]
-doc = "Formats the floating-point value as an owned String using default 2-decimal formatting (matching format strings)."
+doc = "Returns an owned String using the same shortest round-trip formatting as default interpolation."
 
 [[builtins]]
 receivers = ["String", "str"]
