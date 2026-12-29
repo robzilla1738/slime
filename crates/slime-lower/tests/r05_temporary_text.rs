@@ -70,3 +70,45 @@ fn copy_directly_indexed_split() {
         "two\n",
     );
 }
+
+#[test]
+fn loop_item_borrow_starts_with_the_loop() {
+    expect_native_output(
+        "split_loop",
+        r#"
+        let mut rest = "a,b,c"
+        if rest.starts_with("a,") {
+            rest = rest[2usize..rest.len()].trim()
+        }
+        for part in rest.split(",") {
+            println(part)
+        }
+        "#,
+        "b\nc\n",
+    );
+}
+
+#[test]
+fn live_item_still_protects_its_storage() {
+    let errors = compile_to_mir_for_target_with_edition(
+        "borrowed_split",
+        r#"
+        fn main() {
+            let mut text = String.from("a,b")
+            for field in text.as_str().split(",") {
+                text.push_str("x")
+                println(field)
+            }
+        }"#,
+        BuildProfile::Dev,
+        PointerWidth::W64,
+        Edition::V05,
+    )
+    .expect_err("changing the backing buffer must invalidate its borrowed fields");
+    for code in ["E0404", "E0409"] {
+        assert!(
+            errors.iter().any(|e| e.code.as_deref() == Some(code)),
+            "{errors:?}"
+        );
+    }
+}
