@@ -526,3 +526,27 @@ fn pure_test_trivia_shift_keeps_hover_lookup_in_sync() {
 fn mixed_edits_10k() {
     run_trial(10_000, 0x1234_5678_9abc_def0, 500);
 }
+
+#[test]
+fn adjacent_callbacks_keep_their_own_local_bindings_after_swaps() {
+    let header = "use std.color.{Rgba}\n@copy pub struct Row { pub n: u32 }\n";
+    let first = BLOCKS[4];
+    let second = first.replace("count()", "tally()").replace("0u32", "1u32");
+    let between = "// 🍃 café\nfn tint(c: Rgba) -> f32 { c.r }\n";
+    let mut warm = SlimeDb::new();
+    for text in [
+        format!("{header}{first}{between}{second}"),
+        format!("{header}{second}{between}{first}"),
+        format!("{header}{second}/// ç\n{first}{between}"),
+        format!("{header}{first}{between}{second}"),
+    ] {
+        let id = warm.set_file(PATH, &text).file;
+        let mut clean = SlimeDb::new();
+        let cold = clean.set_file(PATH, &text).file;
+        assert_eq!(warm.diagnostics(id), clean.diagnostics(cold));
+        assert_eq!(compare_result(&clean, cold), Some(1), "{}", clean.diagnostics_human(cold));
+        assert_eq!(compare_result(&warm, id), Some(1));
+        compare_index(&warm, &clean, id, &text);
+        compare_queries(&warm, &clean, id, &text);
+    }
+}
