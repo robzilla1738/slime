@@ -68,16 +68,6 @@
    "since": "2026-12-29T05:46:36Z",
    "until": "2026-12-29T17:46:36Z"
   },
-  "H02": {
-   "agent": "reed",
-   "branch": "v0.1.0/work/H02-agree-twelve-shared-interfaces-first",
-   "commit": "02646a5ab31c127a0524d1f8f4ec61f06ec10624",
-   "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
-   "returned": "Negative controls miss real contract mismatches: 10-package-grants Side B skips unreachable edges (if (!closure.has(edge.parent)) continue) so extra->helper with missing Fs is admitted despite README rule 3 saying every edge must cover transitive capabilities (fresh Side B from README rejects E_PACKAGE_CAPABILITY); 05-record-format-2 Side B accepts float payloads like {\"x\":1.5} despite README 'integers only, no floats'; 07-kernel-ir Side B crashes exit 1 (TypeError typeName(undefined)) on a README/schema-valid uniform binding and rejects compute modules with no gid param though README never requires one; 01-mir-2 Side B rejects a schema-valid nop statement as E_MIR_STRUCTURE. Also 10 README leaves edge_grants key alias-vs-child and grant order ambiguous, and literal two-agent authorship for all 12 pairs was not used.",
-   "since": "2026-12-29T05:14:15Z",
-   "submitted": "2026-12-29T05:45:28Z",
-   "until": "2026-12-29T17:56:06Z"
-  },
   "H03": {
    "agent": "zinnia",
    "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
@@ -319,6 +309,15 @@
    "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
    "since": "2026-12-29T04:43:26Z",
    "submitted": "2026-12-29T05:35:17Z"
+  },
+  "H02": {
+   "agent": "reed",
+   "branch": "v0.1.0/work/H02-agree-twelve-shared-interfaces-first",
+   "commit": "d93ad420d48458ad495df69c2dcfe8c9067b66a2",
+   "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
+   "returned": "Negative controls miss real contract mismatches: 10-package-grants Side B skips unreachable edges (if (!closure.has(edge.parent)) continue) so extra->helper with missing Fs is admitted despite README rule 3 saying every edge must cover transitive capabilities (fresh Side B from README rejects E_PACKAGE_CAPABILITY); 05-record-format-2 Side B accepts float payloads like {\"x\":1.5} despite README 'integers only, no floats'; 07-kernel-ir Side B crashes exit 1 (TypeError typeName(undefined)) on a README/schema-valid uniform binding and rejects compute modules with no gid param though README never requires one; 01-mir-2 Side B rejects a schema-valid nop statement as E_MIR_STRUCTURE. Also 10 README leaves edge_grants key alias-vs-child and grant order ambiguous, and literal two-agent authorship for all 12 pairs was not used.",
+   "since": "2026-12-29T05:14:15Z",
+   "submitted": "2026-12-29T06:09:42Z"
   },
   "H04": {
    "agent": "dahlia",
