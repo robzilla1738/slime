@@ -475,3 +475,226 @@ python3 -B tools/tests/d01_index.py
 | Initial precision probe | `622036b1f12ac2a1b712568d033dc07ab29d99b4e6480234249b9dc234349365` |
 | Revised eight cases | `80641dbe241e58fc937c7f25bd15696de78bb2bc14759a71145b270a9e6b5841` |
 | Index control | `30e62eecd9d4a62ff621bbd2c83e0c36190f729c5d90c6ebc0f129835777199e` |
+
+## Compiler hookup
+
+Source `a97f8405ac7b749519b488f942917d6592d2f84f` includes integration
+`12132d7a`. The predicates for this qualification are unchanged from the
+pre-compiler checks above.
+
+* `1d12ec5b` reborrows a mutable callback capture for each nested helper
+  call. Both the immediate and forwarded versions of the captured
+  two-row operation now produce 4213. The pre-change verifier rejected
+  the forwarded version with `E_COPY_NON_COPY`.
+* `2b5464a1` passes a scoped comparison and exchange operation into the
+  standard stable block merge. Copy rows use width-aware assignments,
+  non-Copy rows swap in place, and comparisons borrow the two owners.
+  Named and runtime-selected comparisons now run. The linked-package
+  sample completed all assertions, including the former line 11 failure.
+* The direct integer path requires a single primitive less-than expression
+  on its two resolved argument IDs in order. For signed and unsigned
+  32- and 64-bit integers, ties then have identical bits. Reordering the
+  values directly cannot reorder distinct payloads or omit effects.
+  The signed negative-value control at `52e9130e` checks descending
+  order, self-comparison, and a visible increment. The inventory uses
+  descending order to exercise the general stable merge on every receiver.
+* `a97f8405` wires the ordered index into insertion, lookup, deferred entry
+  operations, removal and iteration. Only expansion rehashes the index,
+  using the stored hashes. Physical removal swaps in the dense tail.
+  A hole skips the writeback step of a mutable traversal. Three 32-bit
+  words per slot add eight bytes per reserved bucket. Payload buffer
+  counts and owner releases are unchanged.
+
+The D01 tests cover 800 deterministic mixed mutations against a vector
+oracle, collision clusters, delayed entries, text keys, allocation-free
+sorting, named and selected callbacks, packed bytes, captures and early
+returns. All 20 passed. Both T06 parity cases passed, including native
+sanitizers. The four-engine fixtures compare actual releases for
+non-Copy rows. The native benchmark additionally verifies 65,792 binary
+network patterns and 25,592 distinct test inputs with tagged payloads.
+
+```sh
+cargo test --locked --offline -p slime-lower --test d01_collections --test t06_collections_parity -- --test-threads=1
+cargo test --locked --offline -p slime-lower --test d01_forwarding --test collections --test lists_maps_closures --test r04_disjoint_collections --test r04_sort_reborrows --test scoped_collections --test t06_repo_bench --test t10_dyn_closures_shared_parity --no-fail-fast -- --test-threads=1
+cargo clippy --locked --offline -p slime-lower --test d01_collections --test d01_forwarding -p slime-hir -- -D warnings
+```
+
+## D01 qualification
+
+At `a97f8405ac7b749519b488f942917d6592d2f84f` both five-million-item
+comparisons passed. All 166 executable operations and three additional
+drain shapes matched their growth bounds over four distinct sizes.
+Each size has ten trials. The prior table specification discrepancy
+remains recorded separately above. No performance allowance was changed.
+
+On the same Mac as the initial measurements, the coordinated quiet
+window for measurements was 17:06:05–17:06:23 UTC on 2026-12-29. The
+programs alternate first place for ten paired seeds from 506161 through
+506170. Each pair uses identical 32-bit input. All output fingerprints
+agreed. These timings exclude initialization and verification.
+
+| Five million u32 values | Slime median ms | Rust median ms | Slime / Rust | Limit |
+| --- | ---: | ---: | ---: | ---: |
+| Stable sort | 47.0540 | 64.9435205 | 0.72454× | 1.2× |
+| Unstable sort | 47.2695 | 45.585854 | 1.03693× | 1.2× |
+
+| Median µs | 5k | 10k | 20k | 40k | Fitted power |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stable integer sort | 30.5 | 66 | 138 | 285 | 0.969 |
+| Unstable integer sort | 32 | 65.5 | 135.5 | 286.5 | 0.949 |
+| Remove all map entries | 65 | 136.5 | 279 | 585 | 1.054 |
+| Remove all set entries | 69.5 | 139.5 | 284.5 | 576.5 | 1.018 |
+
+The inventory independently measures `sort_by` with a descending comparator.
+The fitted powers after accounting for log n were 0.939 for Vec, 0.858 for
+Slice and 0.807 for Array. Ordered and swap removal powers were 0.990
+and 1.006 for Map, 1.020 and 1.023 for Set. The four drain powers ranged
+from 0.953 to 1.066. The original seven quadratic defects all pass.
+
+[Raw pairs, outputs and executable hashes](sort-pairs.jsonl) include
+the four-size controls and the Rust comparisons. [Full inventory](growth.jsonl)
+records the curve, sizes, repeat count, ten timings, outputs, fit, CLI
+and per-group executable hashes. Paths are relative to the checkout.
+The native benchmarks are release builds produced by a development CLI
+with debug information and incremental compilation disabled.
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked --offline -p slime-cli --bin slime
+target/debug/slime build tools/tests/d01_growth.slime --release --out target/d01/now
+rustc -C opt-level=3 -C overflow-checks=on tools/tests/d01_rust.rs -o target/d01/rust-ref
+python3 -B tools/tests/d01_growth.py target/d01/now/d01_growth target/d01/rust-ref --runs 10
+python3 -B tools/tests/d01_inventory.py --trials 10 --out target/d01/final-inv
+```
+
+## Tagged records and scratch storage
+
+At `a43787f3`, ten alternating pairs used 100,000 tagged records,
+4,093 possible keys and seeds 506161 through 506170. Both algorithms
+preserved each original key and the input order of all equal-key tags.
+The in-place comparator median was 8.669 ms. The explicit buffered
+version used a vector with capacity for 100,000 tagged records and
+took 4.731 ms. This measures a case where tags are observable, separate
+from the integer fast path. The buffered API accepts Copy elements and
+allocates, so placing it under an allocation-free caller is rejected.
+
+| Seed | In-place µs | Buffered µs |
+| ---: | ---: | ---: |
+| 506161 | 12875 | 6306 |
+| 506162 | 10027 | 5851 |
+| 506163 | 9490 | 4934 |
+| 506164 | 8847 | 4951 |
+| 506165 | 8587 | 4611 |
+| 506166 | 8537 | 4537 |
+| 506167 | 8694 | 4737 |
+| 506168 | 8644 | 4725 |
+| 506169 | 8595 | 4576 |
+| 506170 | 8467 | 4479 |
+
+```sh
+target/debug/slime build docs/v0.1.0/evidence/orders/D01/buffered.slime --release --out target/d01/buffered
+python3 -B - <<'PY'
+import hashlib
+from pathlib import Path
+import statistics
+import subprocess
+exe = Path('target/d01/buffered/buffered')
+print(hashlib.sha256(exe.read_bytes()).hexdigest())
+modes = ['inplace', 'buffered']
+samples = {name: [] for name in modes}
+for i in range(10):
+    for name in modes[:: -1 if i % 2 else 1]:
+        samples[name].append(int(subprocess.check_output([exe, name, str(506161+i)])))
+print(samples)
+print([statistics.median(samples[mode]) for mode in modes])
+PY
+```
+
+## Standalone standard modules
+
+The integrated standard library run at `a97f8405` failed at
+`std/collections.slime` on Set.remove. The isolated lowering path
+returned before implicit method dependencies were loaded. At
+`7e96b187` a separate minimal program reproduced `E0323` for both
+sort and deletion. The first repair at `9dced126` restored the bundled
+test. The self-use case at `695786d0` then reported `E0316` because
+the current embedded map module loaded a second copy of its own impl.
+At `67bfebad` the source identity guard and local helper resolution
+cleared that case without exposing user-defined lookalikes.
+
+`2f63c9a2e61e39cb5a0b4c4ae99e0babc2b15a40` takes the list of intrinsic
+dependencies from the contract. Only entries marked `std_helper`
+require private free functions while lowering isolated standard modules.
+Ordinary inherent methods remain local in that mode. The generated
+registry distinguishes Map.keys from removal. Method names are scanned
+before receiver types are known, so Vec.remove in the undo stack at
+`std/ui.slime:866` also loads the map helper module. The transitive test
+verifies that discovery and all 31 bundled modules execute their tests.
+
+```sh
+cargo test --locked --offline -p slime-stdlib --test stdlib_check execute_all_bundled_tests
+cargo test --locked --offline -p slime-lower --test d01_collections isolated_standard
+cargo test --locked --offline -p slime-lower --test d01_collections embedded_map
+cargo test --locked --offline -p slime-lower --test d01_collections helper_dependencies
+```
+
+A reviewer then reproduced the self-load with an ordinary source map
+file ID. The cross-ID control at `8fd35bdd` reports `E0316` with
+`FileId(0)` even though its reserved-ID counterpart passes. At
+`ddb3f559ef02b96b068771997bf8d7290e1fef0c` the Rust entry points
+`lower_std_module` and `lower_std_module_for_target` require the
+embedded module name after the module ID. HIR retains this explicit
+identity independently of diagnostic file IDs. Both controls execute
+the map helper exactly once. The standard-library tests use the actual
+module names supplied by their embedded registry.
+
+The final CLI SHA-256 is
+`97de2ccb33f5ba680cc616f370abbee2aed53739337e3c693bea32f9f520be01`.
+All 19 Slime benchmark executables rebuilt byte for byte with this CLI.
+Use the generated sources from the inventory command at their original
+relative paths. Diagnostic text in native files embeds source paths, so
+a different input directory changes hashes.
+
+```sh
+target/debug/slime build tools/tests/d01_growth.slime --release --out target/d01/fixed
+set -e
+target/debug/slime build docs/v0.1.0/evidence/orders/D01/buffered.slime --release --out target/d01/verify-buffered >target/d01/verify-buffered.log
+python3 -B - <<'PY'
+from pathlib import Path
+import hashlib,json,runpy,subprocess
+inventory=runpy.run_path('tools/tests/d01_inventory.py')
+cases = list(inventory['cases']()) + list(inventory['drain_variants']())
+records=Path('docs/v0.1.0/evidence/orders/D01/growth.jsonl')
+hashes={r["binary"]:r["sha256"] for r in map(json.loads,records.read_text().splitlines()) if "binary" in r}
+def verify(path, expected):
+    observed=hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    print(path,observed,flush=True)
+    assert observed==expected,(path,expected,observed)
+verify('target/d01/fixed/d01_growth','b29acbe219a30cbe932c75556b7e5850f410c506370abee1959f68b150139e0f')
+verify('target/d01/verify-buffered/buffered','c19a5f80b268994ecf8b28cc960fd5c80c20516ced4465f6aff6fa5a1087ce42')
+for i in range(0,len(cases),10):
+    source=Path(f'target/d01/final-inv/{i}/growth.slime')
+    out=Path(f'target/d01/rebuild/{i}')
+    subprocess.run(['target/debug/slime','build',source,'--release','--out',out],check=True,stdout=subprocess.DEVNULL)
+    exe=out/'growth'
+    verify(exe,hashes[f'target/d01/final-inv/{i}/growth'])
+PY
+```
+
+## Integrated controls
+
+All 61 lower controls passed at `2f63c9a2` before the source ID review.
+At `ddb3f559` both edition checks, all four standard library checks, the
+62-project offline archive sweep and specialization test passed. The
+linked package completed with zero errors and the parser passed offline
+with an unchanged lock. Its existing manifest still warns about falling
+back to edition 0.4. The independent stale-lock test rejected a changed
+library. Workspace Clippy passed with warnings denied across all targets.
+
+```sh
+cargo test --locked --offline -p slime-stdlib --test stdlib_check --test module_editions
+cargo test --locked --offline -p slime-cli --test reproducible_locks --test specializations -- --test-threads=1
+target/debug/slime build packages/stream_parser --offline --lib --target web --out target/d01/parser
+target/debug/slime check packages/stream_parser --offline --locked
+SLIME="$PWD/target/debug/slime" python3 -B tools/dist/tests/test_r10_standard_lock.py
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+```

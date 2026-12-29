@@ -1,0 +1,190 @@
+{"binary": "target/d01/now/d01_growth", "sha256": "b29acbe219a30cbe932c75556b7e5850f410c506370abee1959f68b150139e0f"}
+{"binary": "target/d01/rust-ref", "sha256": "1d3069d6af095c70c4e9c47db086e560726a4ccf26a81d84b5bb8b2946dcac0e"}
+{"message": "All 65,792 binary input patterns passed"}
+{"message": "All 25,592 payload permutations passed"}
+{"op": "stable", "size": 5000, "seed": 506161, "slime": 30000, "rust": 42667, "result": 10854300950169902307}
+{"op": "stable", "size": 5000, "seed": 506162, "rust": 42625, "slime": 29000, "result": 8977907836765601551}
+{"op": "stable", "size": 5000, "seed": 506163, "slime": 38000, "rust": 43042, "result": 5920390816024943003}
+{"op": "stable", "size": 5000, "seed": 506164, "rust": 41417, "slime": 30000, "result": 11605196600068144261}
+{"op": "stable", "size": 5000, "seed": 506165, "slime": 30000, "rust": 42250, "result": 12213208107221482803}
+{"op": "stable", "size": 5000, "seed": 506166, "rust": 44542, "slime": 31000, "result": 1418092628745693053}
+{"op": "stable", "size": 5000, "seed": 506167, "slime": 30000, "rust": 44041, "result": 1673157735596231877}
+{"op": "stable", "size": 5000, "seed": 506168, "rust": 43875, "slime": 31000, "result": 14216846382407698957}
+{"op": "stable", "size": 5000, "seed": 506169, "slime": 32000, "rust": 44625, "result": 4536847302483869015}
+{"op": "stable", "size": 5000, "seed": 506170, "rust": 45459, "slime": 32000, "result": 6520386021168451051}
+{"op": "stable", "size": 10000, "seed": 506161, "slime": 65000, "rust": 89333, "result": 11736114719339177215}
+{"op": "stable", "size": 10000, "seed": 506162, "rust": 89000, "slime": 66000, "result": 2092010615929749149}
+{"op": "stable", "size": 10000, "seed": 506163, "slime": 67000, "rust": 93333, "result": 5387748176819595839}
+{"op": "stable", "size": 10000, "seed": 506164, "rust": 89167, "slime": 65000, "result": 3245497555364753587}
+{"op": "stable", "size": 10000, "seed": 506165, "slime": 66000, "rust": 89875, "result": 483568695521924813}
+{"op": "stable", "size": 10000, "seed": 506166, "rust": 89625, "slime": 66000, "result": 1026521269269650335}
+{"op": "stable", "size": 10000, "seed": 506167, "slime": 66000, "rust": 92791, "result": 12938238939880763401}
+{"op": "stable", "size": 10000, "seed": 506168, "rust": 91792, "slime": 67000, "result": 14154389943435538969}
+{"op": "stable", "size": 10000, "seed": 506169, "slime": 68000, "rust": 92542, "result": 4826823848077507327}
+{"op": "stable", "size": 10000, "seed": 506170, "rust": 91084, "slime": 69000, "result": 4480735788199718921}
+{"op": "stable", "size": 20000, "seed": 506161, "slime": 138000, "rust": 184667, "result": 3652271831620436331}
+{"op": "stable", "size": 20000, "seed": 506162, "rust": 187917, "slime": 139000, "result": 7035781108971504235}
+{"op": "stable", "size": 20000, "seed": 506163, "slime": 133000, "rust": 189459, "result": 12478303375841636163}
+{"op": "stable", "size": 20000, "seed": 506164, "rust": 196250, "slime": 138000, "result": 13014481452019739779}
+{"op": "stable", "size": 20000, "seed": 506165, "slime": 134000, "rust": 183084, "result": 5498635316803393251}
+{"op": "stable", "size": 20000, "seed": 506166, "rust": 189708, "slime": 140000, "result": 2465217198831970373}
+{"op": "stable", "size": 20000, "seed": 506167, "slime": 138000, "rust": 184916, "result": 9365716297664000123}
+{"op": "stable", "size": 20000, "seed": 506168, "rust": 186750, "slime": 136000, "result": 1619046947453077625}
+{"op": "stable", "size": 20000, "seed": 506169, "slime": 138000, "rust": 186625, "result": 13540809766100216111}
+{"op": "stable", "size": 20000, "seed": 506170, "rust": 183667, "slime": 138000, "result": 9215507206069766955}
+{"op": "stable", "size": 40000, "seed": 506161, "slime": 289000, "rust": 387833, "result": 161386288932053445}
+{"op": "stable", "size": 40000, "seed": 506162, "rust": 375625, "slime": 286000, "result": 6605943132974200415}
+{"op": "stable", "size": 40000, "seed": 506163, "slime": 287000, "rust": 371375, "result": 8088542924150447909}
+{"op": "stable", "size": 40000, "seed": 506164, "rust": 376042, "slime": 283000, "result": 10376911765623587071}
+{"op": "stable", "size": 40000, "seed": 506165, "slime": 284000, "rust": 369125, "result": 13410312674147511645}
+{"op": "stable", "size": 40000, "seed": 506166, "rust": 377791, "slime": 290000, "result": 14688801801306306463}
+{"op": "stable", "size": 40000, "seed": 506167, "slime": 283000, "rust": 375667, "result": 17596320215073245979}
+{"op": "stable", "size": 40000, "seed": 506168, "rust": 367959, "slime": 287000, "result": 1330035237357828889}
+{"op": "stable", "size": 40000, "seed": 506169, "slime": 284000, "rust": 373166, "result": 18316960665251819597}
+{"op": "stable", "size": 40000, "seed": 506170, "rust": 368375, "slime": 277000, "result": 15341135140017071277}
+{"op": "stable", "median_ns": [30500.0, 66000.0, 138000.0, 285000.0], "slope": 0.9686221892455696}
+{"op": "unstable", "size": 5000, "seed": 506161, "slime": 32000, "rust": 31292, "result": 10854300950169902307}
+{"op": "unstable", "size": 5000, "seed": 506162, "rust": 31334, "slime": 31000, "result": 8977907836765601551}
+{"op": "unstable", "size": 5000, "seed": 506163, "slime": 33000, "rust": 31084, "result": 5920390816024943003}
+{"op": "unstable", "size": 5000, "seed": 506164, "rust": 31500, "slime": 32000, "result": 11605196600068144261}
+{"op": "unstable", "size": 5000, "seed": 506165, "slime": 31000, "rust": 31417, "result": 12213208107221482803}
+{"op": "unstable", "size": 5000, "seed": 506166, "rust": 31333, "slime": 32000, "result": 1418092628745693053}
+{"op": "unstable", "size": 5000, "seed": 506167, "slime": 32000, "rust": 31000, "result": 1673157735596231877}
+{"op": "unstable", "size": 5000, "seed": 506168, "rust": 35500, "slime": 33000, "result": 14216846382407698957}
+{"op": "unstable", "size": 5000, "seed": 506169, "slime": 33000, "rust": 31125, "result": 4536847302483869015}
+{"op": "unstable", "size": 5000, "seed": 506170, "rust": 31708, "slime": 32000, "result": 6520386021168451051}
+{"op": "unstable", "size": 10000, "seed": 506161, "slime": 67000, "rust": 59500, "result": 11736114719339177215}
+{"op": "unstable", "size": 10000, "seed": 506162, "rust": 60000, "slime": 67000, "result": 2092010615929749149}
+{"op": "unstable", "size": 10000, "seed": 506163, "slime": 60000, "rust": 66292, "result": 5387748176819595839}
+{"op": "unstable", "size": 10000, "seed": 506164, "rust": 59833, "slime": 66000, "result": 3245497555364753587}
+{"op": "unstable", "size": 10000, "seed": 506165, "slime": 61000, "rust": 64500, "result": 483568695521924813}
+{"op": "unstable", "size": 10000, "seed": 506166, "rust": 63708, "slime": 64000, "result": 1026521269269650335}
+{"op": "unstable", "size": 10000, "seed": 506167, "slime": 65000, "rust": 59042, "result": 12938238939880763401}
+{"op": "unstable", "size": 10000, "seed": 506168, "rust": 63958, "slime": 63000, "result": 14154389943435538969}
+{"op": "unstable", "size": 10000, "seed": 506169, "slime": 68000, "rust": 59750, "result": 4826823848077507327}
+{"op": "unstable", "size": 10000, "seed": 506170, "rust": 60084, "slime": 68000, "result": 4480735788199718921}
+{"op": "unstable", "size": 20000, "seed": 506161, "slime": 129000, "rust": 135875, "result": 3652271831620436331}
+{"op": "unstable", "size": 20000, "seed": 506162, "rust": 124500, "slime": 138000, "result": 7035781108971504235}
+{"op": "unstable", "size": 20000, "seed": 506163, "slime": 135000, "rust": 136917, "result": 12478303375841636163}
+{"op": "unstable", "size": 20000, "seed": 506164, "rust": 131167, "slime": 132000, "result": 13014481452019739779}
+{"op": "unstable", "size": 20000, "seed": 506165, "slime": 135000, "rust": 133000, "result": 5498635316803393251}
+{"op": "unstable", "size": 20000, "seed": 506166, "rust": 137125, "slime": 147000, "result": 2465217198831970373}
+{"op": "unstable", "size": 20000, "seed": 506167, "slime": 136000, "rust": 133916, "result": 9365716297664000123}
+{"op": "unstable", "size": 20000, "seed": 506168, "rust": 132500, "slime": 133000, "result": 1619046947453077625}
+{"op": "unstable", "size": 20000, "seed": 506169, "slime": 137000, "rust": 130792, "result": 13540809766100216111}
+{"op": "unstable", "size": 20000, "seed": 506170, "rust": 133583, "slime": 136000, "result": 9215507206069766955}
+{"op": "unstable", "size": 40000, "seed": 506161, "slime": 284000, "rust": 277709, "result": 161386288932053445}
+{"op": "unstable", "size": 40000, "seed": 506162, "rust": 280750, "slime": 289000, "result": 6605943132974200415}
+{"op": "unstable", "size": 40000, "seed": 506163, "slime": 287000, "rust": 280417, "result": 8088542924150447909}
+{"op": "unstable", "size": 40000, "seed": 506164, "rust": 280167, "slime": 281000, "result": 10376911765623587071}
+{"op": "unstable", "size": 40000, "seed": 506165, "slime": 286000, "rust": 283500, "result": 13410312674147511645}
+{"op": "unstable", "size": 40000, "seed": 506166, "rust": 280291, "slime": 291000, "result": 14688801801306306463}
+{"op": "unstable", "size": 40000, "seed": 506167, "slime": 287000, "rust": 287958, "result": 17596320215073245979}
+{"op": "unstable", "size": 40000, "seed": 506168, "rust": 277541, "slime": 285000, "result": 1330035237357828889}
+{"op": "unstable", "size": 40000, "seed": 506169, "slime": 287000, "rust": 281625, "result": 18316960665251819597}
+{"op": "unstable", "size": 40000, "seed": 506170, "rust": 280750, "slime": 284000, "result": 15341135140017071277}
+{"op": "unstable", "median_ns": [32000.0, 65500.0, 135500.0, 286500.0], "slope": 0.9485749266655465}
+{"op": "map_remove", "size": 5000, "seed": 506161, "slime": 65000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506162, "slime": 66000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506163, "slime": 65000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506164, "slime": 68000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506165, "slime": 64000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506166, "slime": 65000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506167, "slime": 65000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506168, "slime": 69000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506169, "slime": 65000, "result": 12497500}
+{"op": "map_remove", "size": 5000, "seed": 506170, "slime": 66000, "result": 12497500}
+{"op": "map_remove", "size": 10000, "seed": 506161, "slime": 199000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506162, "slime": 136000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506163, "slime": 241000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506164, "slime": 142000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506165, "slime": 135000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506166, "slime": 140000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506167, "slime": 137000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506168, "slime": 131000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506169, "slime": 133000, "result": 49995000}
+{"op": "map_remove", "size": 10000, "seed": 506170, "slime": 136000, "result": 49995000}
+{"op": "map_remove", "size": 20000, "seed": 506161, "slime": 303000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506162, "slime": 272000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506163, "slime": 280000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506164, "slime": 282000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506165, "slime": 280000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506166, "slime": 285000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506167, "slime": 278000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506168, "slime": 274000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506169, "slime": 278000, "result": 199990000}
+{"op": "map_remove", "size": 20000, "seed": 506170, "slime": 270000, "result": 199990000}
+{"op": "map_remove", "size": 40000, "seed": 506161, "slime": 568000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506162, "slime": 577000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506163, "slime": 598000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506164, "slime": 576000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506165, "slime": 591000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506166, "slime": 618000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506167, "slime": 575000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506168, "slime": 579000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506169, "slime": 597000, "result": 799980000}
+{"op": "map_remove", "size": 40000, "seed": 506170, "slime": 596000, "result": 799980000}
+{"op": "map_remove", "median_ns": [65000.0, 136500.0, 279000.0, 585000.0], "slope": 1.0541139175236272}
+{"op": "set_remove", "size": 5000, "seed": 506161, "slime": 71000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506162, "slime": 81000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506163, "slime": 67000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506164, "slime": 70000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506165, "slime": 69000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506166, "slime": 66000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506167, "slime": 71000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506168, "slime": 68000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506169, "slime": 70000, "result": 12497500}
+{"op": "set_remove", "size": 5000, "seed": 506170, "slime": 65000, "result": 12497500}
+{"op": "set_remove", "size": 10000, "seed": 506161, "slime": 140000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506162, "slime": 139000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506163, "slime": 135000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506164, "slime": 140000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506165, "slime": 139000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506166, "slime": 138000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506167, "slime": 171000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506168, "slime": 140000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506169, "slime": 142000, "result": 49995000}
+{"op": "set_remove", "size": 10000, "seed": 506170, "slime": 139000, "result": 49995000}
+{"op": "set_remove", "size": 20000, "seed": 506161, "slime": 276000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506162, "slime": 279000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506163, "slime": 284000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506164, "slime": 291000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506165, "slime": 281000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506166, "slime": 292000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506167, "slime": 294000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506168, "slime": 289000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506169, "slime": 285000, "result": 199990000}
+{"op": "set_remove", "size": 20000, "seed": 506170, "slime": 278000, "result": 199990000}
+{"op": "set_remove", "size": 40000, "seed": 506161, "slime": 586000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506162, "slime": 598000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506163, "slime": 574000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506164, "slime": 574000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506165, "slime": 571000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506166, "slime": 593000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506167, "slime": 602000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506168, "slime": 569000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506169, "slime": 553000, "result": 799980000}
+{"op": "set_remove", "size": 40000, "seed": 506170, "slime": 579000, "result": 799980000}
+{"op": "set_remove", "median_ns": [69500.0, 139500.0, 284500.0, 576500.0], "slope": 1.0184870705262195}
+{"op": "stable", "size": 5000000, "seed": 506161, "slime": 47158000, "rust": 65315458, "result": 5728303183638519223}
+{"op": "stable", "size": 5000000, "seed": 506162, "rust": 64920833, "slime": 47110000, "result": 16932815802223686605}
+{"op": "stable", "size": 5000000, "seed": 506163, "slime": 47499000, "rust": 65108250, "result": 894404414679021831}
+{"op": "stable", "size": 5000000, "seed": 506164, "rust": 64815083, "slime": 46998000, "result": 14382562018254758133}
+{"op": "stable", "size": 5000000, "seed": 506165, "slime": 46744000, "rust": 64994583, "result": 1053126018293696705}
+{"op": "stable", "size": 5000000, "seed": 506166, "rust": 64986959, "slime": 46903000, "result": 1712888943261503703}
+{"op": "stable", "size": 5000000, "seed": 506167, "slime": 46429000, "rust": 64864292, "result": 3498332821573692727}
+{"op": "stable", "size": 5000000, "seed": 506168, "rust": 64602000, "slime": 47211000, "result": 5767687302125040633}
+{"op": "stable", "size": 5000000, "seed": 506169, "slime": 46906000, "rust": 64774458, "result": 10277634578580272541}
+{"op": "stable", "size": 5000000, "seed": 506170, "rust": 64966208, "slime": 47832000, "result": 16819797455765018253}
+{"op": "stable", "ratio": 0.7245372538743107, "median_ns": {"slime": 47054000.0, "rust": 64943520.5}}
+{"op": "unstable", "size": 5000000, "seed": 506161, "slime": 47191000, "rust": 45546792, "result": 5728303183638519223}
+{"op": "unstable", "size": 5000000, "seed": 506162, "rust": 45671417, "slime": 47753000, "result": 16932815802223686605}
+{"op": "unstable", "size": 5000000, "seed": 506163, "slime": 47886000, "rust": 45801292, "result": 894404414679021831}
+{"op": "unstable", "size": 5000000, "seed": 506164, "rust": 46026708, "slime": 47101000, "result": 14382562018254758133}
+{"op": "unstable", "size": 5000000, "seed": 506165, "slime": 46671000, "rust": 45666166, "result": 1053126018293696705}
+{"op": "unstable", "size": 5000000, "seed": 506166, "rust": 45493000, "slime": 46891000, "result": 1712888943261503703}
+{"op": "unstable", "size": 5000000, "seed": 506167, "slime": 46692000, "rust": 45385500, "result": 3498332821573692727}
+{"op": "unstable", "size": 5000000, "seed": 506168, "rust": 45093458, "slime": 47666000, "result": 5767687302125040633}
+{"op": "unstable", "size": 5000000, "seed": 506169, "slime": 48200000, "rust": 45624916, "result": 10277634578580272541}
+{"op": "unstable", "size": 5000000, "seed": 506170, "rust": 45185500, "slime": 47348000, "result": 16819797455765018253}
+{"op": "unstable", "ratio": 1.0369335188938218, "median_ns": {"slime": 47269500.0, "rust": 45585854.0}}
