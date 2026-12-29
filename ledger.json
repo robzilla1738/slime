@@ -70,6 +70,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
    "reviewer": "mint"
   },
+  "H03": {
+   "at": "2026-12-29T16:44:12Z",
+   "author": "larch",
+   "commit": "c009ebe90f6ead26815e8a76cae200d5e6cbf6f1",
+   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
+   "reviewer": "r19_prep"
+  },
   "H04": {
    "at": "2026-12-29T15:20:26Z",
    "author": "elmwood",
@@ -316,22 +323,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "H03": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H03-write-down-exactly-what-a-slime-program",
-   "commit": "e2ea1c673d66342c67fbd5b44752babe5c51f121",
-   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
-   "returned": "Author must fetch and merge newest next into H03 before submission under updated handoff rule",
-   "since": "2026-12-29T12:33:28Z",
-   "submitted": "2026-12-29T16:40:32Z",
-   "writes": [
-    "crates/slime-check/src/views.rs",
-    "crates/slime-check/tests/call_scalar_last_use.rs",
-    "crates/slime-check/tests/call_scalar_place.rs",
-    "docs/v0.1.0/evidence/orders/H03",
-    "formal/semantics"
-   ]
-  }
- }
+ "review": {}
 }
