@@ -88,24 +88,50 @@ fn build_release_links_recorder_only_with_record_flag() {
     assert!(bin_on.is_file(), "missing {}", bin_on.display());
 
     // Default --release must contain zero recorder/checkpoint symbols.
-    let nm_off = Command::new("nm").arg(&bin_off).output().expect("nm off");
-    assert!(nm_off.status.success());
-    let syms_off = String::from_utf8_lossy(&nm_off.stdout);
-    for forbidden in ["slime_record_", "slime_slimerun_", "slime_ckpt_"] {
-        assert!(
-            !syms_off.contains(forbidden),
-            "default --release unexpectedly linked `{forbidden}`:\n{syms_off}"
-        );
+    #[cfg(not(target_os = "windows"))]
+    {
+        let nm_off = Command::new("nm").arg(&bin_off).output().expect("nm off");
+        assert!(nm_off.status.success());
+        let syms_off = String::from_utf8_lossy(&nm_off.stdout);
+        for forbidden in ["slime_record_", "slime_slimerun_", "slime_ckpt_"] {
+            assert!(
+                !syms_off.contains(forbidden),
+                "default --release unexpectedly linked `{forbidden}`:\n{syms_off}"
+            );
+        }
     }
 
     // Opt-in --release --record must link C11 recorder and checkpoint symbols.
-    let nm_on = Command::new("nm").arg(&bin_on).output().expect("nm on");
-    assert!(nm_on.status.success());
-    let syms_on = String::from_utf8_lossy(&nm_on.stdout);
-    for expected in ["slime_record_cap", "slime_ckpt_snapshot"] {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let nm_on = Command::new("nm").arg(&bin_on).output().expect("nm on");
+        assert!(nm_on.status.success());
+        let syms_on = String::from_utf8_lossy(&nm_on.stdout);
+        for expected in ["slime_record_cap", "slime_ckpt_snapshot"] {
+            assert!(
+                syms_on.contains(expected),
+                "--release --record missing `{expected}`:\n{syms_on}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // PE executables carry no COFF symbol table for nm. The recorder runtime
+        // is still directly observable through its archive/path string literals;
+        // the driver's /include flags make the checkpoint symbol a hard link
+        // requirement, so a successful --record link proves both entry points
+        // resolved into the image.
+        let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        let off_bytes = fs::read(&bin_off).expect("read default binary");
         assert!(
-            syms_on.contains(expected),
-            "--release --record missing `{expected}`:\n{syms_on}"
+            !has(&off_bytes, b"slime: recording disabled"),
+            "default --release unexpectedly linked recorder runtime"
+        );
+        let on_bytes = fs::read(&bin_on).expect("read record binary");
+        assert!(
+            has(&on_bytes, b"slime: recording disabled"),
+            "--release --record missing recorder runtime"
         );
     }
 

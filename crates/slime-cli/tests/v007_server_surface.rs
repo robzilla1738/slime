@@ -1300,6 +1300,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
             "--backend",
             "native",
             "--release",
+            "--emit-llvm",
             "-o",
         ])
         .arg(&def_out)
@@ -1310,15 +1311,31 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "fi def failed:\n{}",
         String::from_utf8_lossy(&b_def.stderr)
     );
-    let def_syms = nm_symbols(&def_out.join(exe_name("fi")));
-    for forbidden in [
-        "slime_cap_db_barrier",
-        "slime_store_v1_barrier",
-        "slime_store_v1_set_fault",
-    ] {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let def_syms = nm_symbols(&def_out.join(exe_name("fi")));
+        for forbidden in [
+            "slime_cap_db_barrier",
+            "slime_store_v1_barrier",
+            "slime_store_v1_set_fault",
+        ] {
+            assert!(
+                !def_syms.contains(forbidden),
+                "default build leaked `{forbidden}`"
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Win64 PE images carry no symbol table for nm; verify the default
+        // build emits no barrier call or stage string at all.
+        let def_ir = fs::read_to_string(def_out.join("fi.ll")).expect("default IR");
+        assert!(!def_ir.contains("@slime_cap_db_barrier("), "default IR called barrier");
+        assert!(!def_ir.contains("after_open"), "default IR kept barrier stage");
+        let def_bytes = fs::read(def_out.join(exe_name("fi"))).expect("default binary");
         assert!(
-            !def_syms.contains(forbidden),
-            "default build leaked `{forbidden}`"
+            !def_bytes.windows(10).any(|w| w == b"after_open"),
+            "default binary leaked barrier stage"
         );
     }
 
@@ -1331,6 +1348,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
             "native",
             "--release",
             "--fault-inject",
+            "--emit-llvm",
             "-o",
         ])
         .arg(&fi_out)
@@ -1341,15 +1359,28 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "fi on failed:\n{}",
         String::from_utf8_lossy(&b_fi.stderr)
     );
-    let fi_syms = nm_symbols(&fi_out.join(exe_name("fi")));
-    assert!(
-        fi_syms.contains("slime_cap_db_barrier"),
-        "expected slime_cap_db_barrier with --fault-inject"
-    );
-    assert!(
-        fi_syms.contains("slime_store_v1_barrier"),
-        "expected slime_store_v1_barrier with --fault-inject"
-    );
+    #[cfg(not(target_os = "windows"))]
+    {
+        let fi_syms = nm_symbols(&fi_out.join(exe_name("fi")));
+        assert!(
+            fi_syms.contains("slime_cap_db_barrier"),
+            "expected slime_cap_db_barrier with --fault-inject"
+        );
+        assert!(
+            fi_syms.contains("slime_store_v1_barrier"),
+            "expected slime_store_v1_barrier with --fault-inject"
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let fi_ir = fs::read_to_string(fi_out.join("fi.ll")).expect("fault-inject IR");
+        assert!(fi_ir.contains("@slime_cap_db_barrier("), "fault-inject IR omitted barrier");
+        let fi_bytes = fs::read(fi_out.join(exe_name("fi"))).expect("fault-inject binary");
+        assert!(
+            fi_bytes.windows(10).any(|w| w == b"after_open"),
+            "fault-inject binary omitted barrier stage"
+        );
+    }
     let r_fi = Command::new(fi_out.join(exe_name("fi")))
         .env("SLIME_GRANT_DB", ":memory:")
         .output()

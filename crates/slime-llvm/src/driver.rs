@@ -901,6 +901,9 @@ pub fn compile_native_with_units(
     if is_win && !cap_link_args.iter().any(|arg| arg == "-lws2_32") {
         cap_link_args.push("-lws2_32".to_owned());
     }
+    if is_win && !cap_link_args.iter().any(|arg| arg == "-lshell32") {
+        cap_link_args.push("-lshell32".to_owned());
+    }
     if uses_http_ffi {
         if is_cross {
             let _ = fs::remove_dir_all(&tmp);
@@ -1171,7 +1174,14 @@ pub fn compile_native_with_units(
                 if !debug {
                     cmd.arg("-Wl,-S");
                 }
-            } else if !is_win {
+            } else if is_win {
+                if record_enabled {
+                    cmd.args([
+                        "-Wl,/include:slime_record_cap",
+                        "-Wl,/include:slime_ckpt_snapshot",
+                    ]);
+                }
+            } else {
                 cmd.arg("-Wl,--gc-sections");
                 if record_enabled {
                     cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
