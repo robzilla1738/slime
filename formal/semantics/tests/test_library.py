@@ -9,9 +9,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core_ast import parse
 from core_interp import interpret
 from h04_numeric import numeric
+from h04_providers import access, lifetime
+from h04_model import program
 
 
 class LibraryTests(unittest.TestCase):
+    def test_host_access_by_backend(self):
+        self.assertEqual(access("library.op.408", "vm"), "refused:E0426")
+        self.assertEqual(access("library.op.408", "native"), "works")
+        self.assertEqual(access("library.op.101", "wasm"), "refused:TRAP_14")
+        self.assertEqual(access("library.op.713", "native"), "refused:E0310")
+
+    def test_closed_handle_is_not_reusable(self):
+        steps = lifetime("resource", ["open", "read", "close"])
+        self.assertEqual(interpret(parse(program(*steps)))["value"], 0)
+        bad = lifetime("resource", ["open", "close", "read"])
+        self.assertEqual(interpret(parse(program(*bad)))["trap"], "AssertFailed")
+
     def check(self, key, body):
         case = numeric("library.builtin." + key, f"pub fn main() {{ {body} }}")
         return interpret(parse(case.source))
