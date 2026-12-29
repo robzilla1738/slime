@@ -427,3 +427,26 @@ through the Rust parser:
 - `bash tools/ci.sh` was not run in full: the base is red on known failures (R14
   strict clippy, unused-print fixture, etc.). Focused checks above cover the
   affected crates and CLI test. Full gate remains for R19.
+
+## Independent review by cypress
+
+I did not author the formatter. In a fresh checkout of
+`9c3493a783e77d6b65a97f14ce7a5ecccb1e24c1` I added
+`r11_adjacent_notation_boundaries_and_twelve_digit_ties` to the regression
+suite. I fixed the expected answers before reading the formatter tests,
+using Python 3.15 repr, Decimal of the shortest digits and fixed precision.
+The cases combine decimal boundaries, signed i32 hexadecimal padding,
+exact half units at 12 fractional digits and signed rounding to zero.
+All four printing backends agreed. The six focused suites above passed
+22 of 22 with no skips. The combined log SHA-256 was
+`cd1896fc2bb455d24364536499fd1f2b400b65a1a11aac23450d105cb6707c87`.
+
+I independently verified all 64 shard counts, the sorted log manifest, the
+native executable hash and the million-pattern log hash against the values
+above. I repeated the normalized LLVM comparison. A fresh debug CLI from
+the reviewed revision building the same release campaign produced exactly
+the recorded final object hash `c4699941a3e5ce791df5f6d7a058a798633d0bee38b0c4f9b8d71dda6c895992`.
+Linking that object with the C++ oracle and running `campaign 1183 2048`
+and `campaign 154 2048` compared another 4,194,304 binary32 values,
+976,563 binary64 values and 16 edges with no mismatches. The full exhaustive
+run is the builder's measurement. The reviewer independently sampled it.

@@ -926,3 +926,44 @@ fn r11_seeded_patterns_match_independent_formatter_on_every_backend() {
     }
     eprintln!("jit/native/wasm passed both widths count={fast_count}");
 }
+
+#[test]
+fn r11_adjacent_notation_boundaries_and_twelve_digit_ties() {
+    // Python repr and Decimal(repr(x)) give the two adjacent spellings.
+    // 1/8192 is an exact half at digit 13. The retained digits are even
+    // for one unit and odd for three. Also check the sign of rounded zero.
+    let src = r#"
+fn show(a: f64, b: f64, v: i32) {
+    println("{a} {b}")
+    println(a)
+    println(b)
+    println("{v:012X}")
+}
+fn rounded(x: f64) {
+    println("{x:020.12} {x:+.0}")
+}
+@export
+pub fn main() {
+    show(9.999999999999997e-7f64, 9.999999999999999e20f64, -2147483647i32)
+    rounded(1.0f64 / 8192.0f64)
+    rounded(-3.0f64 / 8192.0f64)
+    rounded(-0.5f64)
+    rounded(2.5f64)
+    rounded(3.5f64)
+}
+"#;
+    let expected = "9.999999999999997e-7 999999999999999900000
+9.999999999999997e-7
+999999999999999900000
+000080000001
+0000000.000122070312 +0
+-000000.000366210938 -0
+-000000.500000000000 -0
+0000002.500000000000 +2
+0000003.500000000000 +4
+";
+    let host = compile_checked("r11_boundary64", src, PointerWidth::W64);
+    assert_eq!(run_main_stdout(&host, PointerWidth::W64), expected);
+    let web = compile_checked("r11_boundary32", src, PointerWidth::W32);
+    assert_eq!(run_wasm_stdout(&web), expected);
+}
