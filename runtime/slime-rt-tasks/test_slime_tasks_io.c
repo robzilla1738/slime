@@ -183,6 +183,63 @@ static slime_task_poll_t rearm_and_join(slime_task_frame_t *frame, void *arg) {
     assert(!frame->cancelled);
     return SLIME_POLL_COMPLETED;
 }
+
+/* A timeout on a shared read interest must leave the other group live.
+ * The only writer also runs on the single worker. Repeat with the same
+ * descriptors so registration leaks affect the following round. */
+typedef struct {
+    int shared[2], quiet[2];
+    unsigned delivered, expired;
+} test_pair;
+
+static slime_task_poll_t receiver(slime_task_frame_t *frame, void *ctx) {
+    (void)frame;
+    test_pair *p = ctx;
+    const int fds[] = { p->quiet[0], p->shared[0] };
+    const short events[] = { POLLIN, POLLIN };
+    short ready[] = { -1, -1 };
+    uint64_t limit = slime_monotonic_now_ns() + 3000000000ULL;
+    assert(slime_task_wait_fds(fds, events, ready, 2, limit) == 0);
+    assert(ready[0] == 0 && (ready[1] & POLLIN));
+    char byte;
+    assert(read(p->shared[0], &byte, 1) == 1 && byte == 'x');
+    ++p->delivered;
+    return SLIME_POLL_COMPLETED;
+}
+
+static slime_task_poll_t timer_writer(slime_task_frame_t *frame, void *ctx) {
+    (void)frame;
+    test_pair *p = ctx;
+    const int fds[] = { p->shared[0], p->quiet[1] };
+    const short events[] = { POLLIN, POLLIN };
+    short ready[] = { 0, 0 };
+    uint64_t limit = slime_monotonic_now_ns() + 3000000ULL;
+    assert(slime_task_wait_fds(fds, events, ready, 2, limit) == -2);
+    assert(slime_monotonic_now_ns() >= limit);
+    ++p->expired;
+    assert(write(p->shared[1], "x", 1) == 1);
+    return SLIME_POLL_COMPLETED;
+}
+
+static void test_shared_timeout(slime_task_pool_t *pool) {
+    test_pair pair = {0};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair.shared) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair.quiet) == 0);
+    for (unsigned round = 1; round <= 64; ++round) {
+        slime_task_scope_t *scope = slime_task_scope_create(pool);
+        assert(scope);
+        assert(slime_task_scope_spawn_fiber(scope, 0, "receive", receiver, &pair));
+        await_parked(pool, 1);
+        assert(slime_task_scope_spawn_fiber(scope, 0, "timer", timer_writer, &pair));
+        join(scope);
+        assert(pair.delivered == round && pair.expired == round);
+        assert(slime_task_pool_parked_count(pool) == 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+        close(pair.shared[i]);
+        close(pair.quiet[i]);
+    }
+}
 #endif
 
 int main(void) {
@@ -193,6 +250,7 @@ int main(void) {
     assert(pool);
     test_shared_fd(pool);
     test_overlapping_groups(pool);
+    test_shared_timeout(pool);
     test_reuse(pool);
     slime_task_pool_destroy(pool);
     pool = slime_task_pool_create(2, NULL, NULL);

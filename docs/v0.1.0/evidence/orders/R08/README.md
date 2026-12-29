@@ -488,3 +488,28 @@ spawn tests prove the same for cranelift task fibers.
   merged base after R17's missing-main contract change (`edition 0.4` fixture
   has no `main`); it is unrelated to the files changed here and was not
   counted as passing.
+
+## Independent review by cypress
+
+I did not author the implementation. I checked out
+`056f2164362a8c6757e5c54113d0332f71958800` separately and added an
+independent case in `test_slime_tasks_io.c`. One worker parks a receiver on
+two sockets, then a timer on the same read end and another socket. The timer
+must expire before it writes a byte to the receiver. All 64 reuses completed
+with one expiry, one delivery and no parked tasks per round. The standalone
+case also passed with AddressSanitizer and UndefinedBehaviorSanitizer.
+The two workflow C builds passed with Clang 23.1.8 on Apple silicon.
+
+Using the recorded `5dda16c9` release compiler after checking its SHA-256,
+I repeated both native build commands in the workflow from this checkout.
+Both output hashes matched. On Node 24.24.0 I ran the four driver commands,
+the one-worker connection tests and mixed traffic described above.
+Each configuration reconciled 10,006 receipts, 10,006 orders and 10,210
+cents after the health check and six initial orders. Elapsed times with
+1, 2, 4 and default workers were 1604, 1594, 1275 and 557 ms respectively.
+One worker served 276,502 fast probes with 1,000 idle peers, 32 slow peers and
+10,000 resets in 16,107 ms. The tests for the busy writer passed.
+These shared-host measurements check progress only. The pinned result is
+from [Linux run 52517762394](https://github.com/robzilla1738/slime/actions/runs/52517762394)
+at `c14361172a3bb2a768208f6f9f8ddfd3ef36b86e`. I verified the run succeeded
+and checked that later changes concerned the JIT and evidence only.
