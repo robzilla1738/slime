@@ -102,8 +102,6 @@ runtime_api! {
     PrintBool => print_bool(ptr, I32, I32) -> I32,
     PrintSigned => print_signed(ptr, I64, I32) -> I32,
     PrintUnsigned => print_unsigned(ptr, I64, I32) -> I32,
-    PrintF32 => print_f32(ptr, F32, I32) -> I32,
-    PrintF64 => print_f64(ptr, F64, I32) -> I32,
     ShadowFramePush => shadow_frame_push(ptr, I32, I32, I32, I32, I32) -> I32,
     ShadowFramePop => shadow_frame_pop(ptr) -> I32,
     ShadowRegisterSlot => shadow_register_slot(ptr, ptr, I32, I32, I32) -> I32,
