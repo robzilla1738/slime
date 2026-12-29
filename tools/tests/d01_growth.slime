@@ -1,0 +1,156 @@
+// Timers cover only the requested operation. The generator, result check and
+// fingerprint are shared with the Rust comparison in d01_rust.rs.
+use std.collections.{sort_unstable}
+
+fn number(arg: str) -> u32 {
+    let mut value = 0u32
+    for byte in arg.as_bytes() {
+        value = value * 10u32 + (byte.to_u32() - 48u32)
+    }
+    value
+}
+
+// The zero-one principle lets this enumerate every result pattern of
+// each comparison network. Include partial leaves through whole-sort tests.
+@no_alloc
+fn binary_rows(mut a: [u32], patterns: u32) {
+    for mask in 0u32..patterns {
+        let mut ones = 0usize
+        for i in 0usize..a.len() {
+            let bit = (mask >> i.to_u32()) & 1u32
+            a[i] = bit
+            ones += bit.to_usize()
+        }
+        sort_unstable(mut a)
+        for i in 0usize..a.len() {
+            let expected = if i < a.len() - ones { 0u32 } else { 1u32 }
+            assert a[i] == expected
+        }
+    }
+}
+
+fn networks() uses { Console } {
+    let mut eight = [0u32; 8]
+    let mut sixteen = [0u32; 16]
+    binary_rows(mut eight, 256u32)
+    binary_rows(mut sixteen, 65536u32)
+    println(65792u32)
+}
+
+// A sorted list of distinct (key, source) pairs, each checked against
+// the original and the same length, proves both stability and permutation.
+@copy struct Row { key: u32, source: u32 }
+
+fn check_payloads(n: u32, keys: u32, seed: u32) {
+    let mut random = seed
+    let mut original: Vec<u32> = Vec.with_capacity(n.to_usize())
+    let mut data: Vec<Row> = Vec.with_capacity(n.to_usize())
+    for i in 0u32..n {
+        random = random.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let key = if seed == 0u32 { n - i } else { random % keys }
+        original.push(key)
+        data.push(Row { key: key, source: i })
+    }
+    data.sort_by(|a, b| a.key < b.key)
+    assert data.len() == original.len()
+    for i in 0usize..data.len() {
+        let row = data[i]
+        assert row.key == original[row.source.to_usize()]
+        if i > 0usize {
+            let prior = data[i - 1usize]
+            assert prior.key < row.key || (prior.key == row.key && prior.source < row.source)
+        }
+    }
+}
+
+fn patterns() uses { Console } {
+    let mut checked = 0u32
+    for n in 0u32..520u32 {
+        for k in 1u32..48u32 {
+            check_payloads(n, k, n + k)
+            checked += 1u32
+        }
+        check_payloads(n, 1u32, 0u32)
+        check_payloads(n, 1000000u32, n)
+        checked += 2u32
+    }
+    for n in [1023u32,1024u32,1025u32,2019u32,2020u32,4097u32,10007u32,51371u32] {
+        for k in [3u32,4u32,5u32,8u32,9u32,11u32,16u32,19u32,27u32,32u32,61u32,90u32,200u32,100001u32] {
+            check_payloads(n, k, n)
+            checked += 1u32
+        }
+    }
+    println(checked)
+}
+
+fn sorting(op: str, n: u32, seed: u32) uses { Clock, Console } {
+    let mut random = seed
+    let mut data: Vec<u32> = Vec.with_capacity(n.to_usize())
+    for i in 0u32..n {
+        random = random.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        data.push(random)
+    }
+    let mut elapsed = 0u64
+    if op == "stable" {
+        let start = Clock.now_ns()
+        data.sort_by(|a, b| a < b)
+        elapsed = Clock.now_ns() - start
+    } else {
+        assert op == "unstable"
+        let start = Clock.now_ns()
+        sort_unstable(mut data.as_mut_slice())
+        elapsed = Clock.now_ns() - start
+    }
+    let mut hash = 14695981039346656037u64
+    let mut prior = 0u32
+    assert data.len() == n.to_usize()
+    for v in data {
+        assert prior <= v
+        prior = v
+        hash = (hash ^ v.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    println(elapsed)
+    println(hash)
+}
+
+fn remove_keys(op: str, n: u32) uses { Clock, Console } {
+    let mut checksum = 0u64
+    let mut elapsed = 0u64
+    if op == "map_remove" {
+        let mut m: Map<u32, u32> = Map.with_capacity(n.to_usize())
+        for i in 0u32..n { m.insert(i, i) }
+        let start = Clock.now_ns()
+        for i in 0u32..n {
+            let Some(v) = m.remove(i) else { assert false; return }
+            checksum += v.to_u64()
+        }
+        elapsed = Clock.now_ns() - start
+        assert m.is_empty()
+    } else {
+        assert op == "set_remove"
+        let mut s: Set<u32> = Set.with_capacity(n.to_usize())
+        for i in 0u32..n { assert s.insert(i) }
+        let start = Clock.now_ns()
+        for i in 0u32..n {
+            assert s.remove(i)
+            checksum += i.to_u64()
+        }
+        elapsed = Clock.now_ns() - start
+        assert s.is_empty()
+    }
+    println(elapsed)
+    println(checksum)
+}
+
+pub fn main() uses { Clock, Console, Process } {
+    let op = Process.arg(1u32)
+    if op == "networks" { networks(); return }
+    if op == "patterns" { patterns(); return }
+    let n = number(Process.arg(2u32).as_str())
+    let seed = number(Process.arg(3u32).as_str())
+    if op == "map_remove" || op == "set_remove" {
+        remove_keys(op.as_str(), n)
+    } else {
+        sorting(op.as_str(), n, seed)
+    }
+}

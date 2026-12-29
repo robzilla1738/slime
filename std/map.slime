@@ -18,6 +18,93 @@ impl<K, V> Map<K, V> {
     }
 }
 
+// Map and Set share one power-of-two index of triples. Field 0 maps
+// buckets to dense rows, field 1 maps insertion order to rows (0 = hole).
+// Row and order IDs start at 1. Slot 0's order field stores the tail.
+// The load factor never exceeds one half, so field 2 holds both the
+// inverse order at row-1 and the cached hash at capacity-row.
+@no_alloc
+fn erase_index(mut slots: [(u32, u32, u32)], slot: u32, count: u32, unordered: bool) {
+    let cap = slots.len()
+    let mask = cap - 1usize
+    let mut hole = slot.to_usize()
+    let row = slots[hole].0
+    // A bucket moves precisely when its wrapping probe path crosses
+    // the hole. The first empty bucket terminates the cluster.
+    let mut scan = (hole + 1usize) & mask
+    while slots[scan].0 != 0u32 {
+        let candidate = slots[scan].0
+        let home = slots[cap - candidate.to_usize()].2.to_usize() & mask
+        if ((hole + cap - home) & mask) < ((scan + cap - home) & mask) {
+            slots[hole].0 = candidate
+            hole = scan
+        }
+        scan = (scan + 1usize) & mask
+    }
+    slots[hole].0 = 0u32
+
+    let mut tail = slots[0usize].1
+    let position = slots[row.to_usize() - 1usize].2
+    slots[position.to_usize()].1 = 0u32
+    if unordered && position != tail {
+        let last = slots[tail.to_usize()].1
+        slots[position.to_usize()].1 = last
+        slots[last.to_usize() - 1usize].2 = position
+        slots[tail.to_usize()].1 = 0u32
+    }
+    while tail > 0u32 && slots[tail.to_usize()].1 == 0u32 { tail -= 1u32 }
+
+    // The final dense payload moves into row even when its logical
+    // position is unchanged. Retarget only its bucket and order entry.
+    if row != count {
+        let hash = slots[cap - count.to_usize()].2
+        let mut bucket = hash.to_usize() & mask
+        while slots[bucket].0 != count { bucket = (bucket + 1usize) & mask }
+        slots[bucket].0 = row
+        slots[cap - row.to_usize()].2 = hash
+        let order = slots[count.to_usize() - 1usize].2
+        slots[row.to_usize() - 1usize].2 = order
+        slots[order.to_usize()].1 = row
+    }
+
+    // Compact the order alone when at least a quarter of it is empty.
+    // The dense key/value buffers never contain dead owners.
+    let live = count - 1u32
+    if tail > live && tail - live >= (tail + 3u32) / 4u32 {
+        let mut next = 0u32
+        for i in 1usize..tail.to_usize() + 1usize {
+            let entry = slots[i].1
+            if entry != 0u32 {
+                next += 1u32
+                slots[next.to_usize()].1 = entry
+                slots[entry.to_usize() - 1usize].2 = next
+            }
+        }
+        tail = next
+    }
+    slots[0usize].1 = tail
+}
+
+test "ordered index wraps a cluster and compacts at a quarter empty" {
+    let mut slots = [(0u32, 0u32, 0u32); 16]
+    for i in 0usize..7usize {
+        slots[(14usize + i) & 15usize].0 = i.to_u32() + 1u32
+        slots[i + 1usize].1 = i.to_u32() + 1u32
+        slots[i].2 = i.to_u32() + 1u32
+        slots[15usize - i].2 = 14u32
+    }
+    slots[0usize].1 = 7u32
+    erase_index(mut slots, 14u32, 7u32, false)
+    assert slots[0usize].1 == 7u32 && slots[1usize].1 == 0u32 && slots[7usize].1 == 1u32
+    assert slots[14usize].0 == 2u32 && slots[3usize].0 == 1u32 && slots[4usize].0 == 0u32
+    erase_index(mut slots, 14u32, 6u32, true)
+    assert slots[0usize].1 == 6u32 && slots[1usize].1 == 0u32 && slots[2usize].1 == 1u32
+    assert slots[14usize].0 == 3u32 && slots[2usize].0 == 1u32 && slots[3usize].0 == 0u32
+    erase_index(mut slots, 14u32, 5u32, false)
+    assert slots[0usize].1 == 4u32 && slots[1usize].1 == 1u32 && slots[2usize].1 == 4u32
+    assert slots[3usize].1 == 3u32 && slots[4usize].1 == 2u32
+}
+
 test "map keys and values" {
     let mut m: Map<i32, i32> = Map.new()
     m.insert(1, 10)

@@ -141,7 +141,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
         assert_eq!(fmt1, fmt2, "formatter not idempotent on {}", m.path);
 
         // 3. HIR lowering + type/ownership/exclusivity/capability/refinement check.
-        let hir = lower_std_module(ModuleId(idx as u32), &parsed.module);
+        let hir = lower_std_module(ModuleId(idx as u32), m.name, &parsed.module);
         let checked = check_module(&hir);
         let mut all_diags = hir.diagnostics.into_vec();
         all_diags.extend(checked.diagnostics.into_vec());
@@ -351,7 +351,7 @@ fn execute_all_bundled_tests() {
     for module in ALL_MODULES {
         let parsed = parse(slime_diagnostics::FileId(0), module.source);
         assert!(!parsed.diagnostics.has_errors(), "parse {}", module.name);
-        let hir = lower_std_module(ModuleId(0), &parsed.module);
+        let hir = lower_std_module(ModuleId(0), module.name, &parsed.module);
         assert!(!hir.diagnostics.has_errors(), "lower {}", module.name);
         let checked = check_module(&hir);
         assert!(!checked.diagnostics.has_errors(), "check {}", module.name);

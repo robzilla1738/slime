@@ -4,7 +4,7 @@ use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use slime_stdlib::StdModule;
 use slime_syntax::ast::{ItemKind, UseItem, UseSuffix, UseTree};
 
-use crate::hir::HirModule;
+use crate::hir::{HirFn, HirModule};
 
 /// Reserved identity range for embedded standard-library modules. Keeping a
 /// stable identity lets diagnostics point into library source even when no
@@ -28,6 +28,31 @@ fn std_file_id(index: usize) -> Option<FileId> {
 pub(crate) fn embedded_file_id(name: &str) -> Option<FileId> {
     let (index, _) = std_module(name)?;
     std_file_id(index)
+}
+
+impl HirModule {
+    /// Resolve a free helper loaded with a built-in method. Standalone and
+    /// linked imports mangle the symbol differently. Within the defining
+    /// module it has its original name. Verify its explicit root identity
+    /// or its imported source file, never the symbol spelling alone.
+    pub fn embedded_fn(&self, module: &str, name: &str) -> Option<&HirFn> {
+        let file = embedded_file_id(module)?;
+        let standalone = format!("std__{module}__{name}");
+        let linked = format!("__pkg_std.{module}__{name}");
+        let local = if self.std_module.as_deref() == Some(module) {
+            self.symbols.get(name).copied()
+        } else {
+            None
+        };
+        self.fns.values().find(|f| {
+            let imported = f.span.file == file && (f.name == standalone || f.name == linked);
+            f.from_std
+                && (imported || (Some(f.def_id) == local && f.name == name))
+                && f.owner.is_none()
+                && f.builtin_owner.is_none()
+                && f.trait_id.is_none()
+        })
+    }
 }
 
 /// Registers every embedded module's source under its stable library identity.

@@ -21,7 +21,7 @@ fn every_std_module_compiles_under_its_own_edition() {
             render_diagnostics_human(parsed.diagnostics.as_slice(), &sources, RenderConfig::default())
         );
         assert_eq!(parsed.module.edition, module.edition);
-        let hir = lower_std_module(ModuleId(index as u32), &parsed.module);
+        let hir = lower_std_module(ModuleId(index as u32), module.name, &parsed.module);
         assert_eq!(hir.edition, module.edition);
         let checked = check_module(&hir);
         let mut diagnostics = hir.diagnostics.into_vec();

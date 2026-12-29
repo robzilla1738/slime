@@ -31,6 +31,8 @@ mod temporary;
 mod slices;
 #[path = "collections.rs"]
 mod collections;
+#[path = "sort.rs"]
+mod sort;
 #[path = "derive.rs"]
 mod derive;
 #[path = "owned.rs"]
@@ -1802,7 +1804,7 @@ impl<'a> MirLowerCtx<'a> {
                     self.lower_checked_ty(k)
                 };
                 let val_ty = self.lower_checked_ty(v);
-                let slots_ty = Type::Table(self.buffer_for_elem(Type::U32).0);
+                let slots_ty = Type::Table(self.buffer_for_elem(collections::slot_type()).0);
                 if text_key || !self.module.is_type_copy(&val_ty) {
                     Type::Tuple(vec![
                         Type::Table(self.buffer_for_elem(val_ty).0),
@@ -1832,6 +1834,7 @@ impl<'a> MirLowerCtx<'a> {
                     Type::U32,
                     Type::U32,
                     key_ty,
+                    Type::U32,
                 ])
             }
             Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => Type::Struct(self.span_struct_id(ty)),
@@ -1871,7 +1874,7 @@ impl<'a> MirLowerCtx<'a> {
                 let key_ty = fields.remove(0);
                 Type::Tuple(vec![
                     Type::Table(self.buffer_for_elem(key_ty).0),
-                    Type::Table(self.buffer_for_elem(Type::U32).0),
+                    Type::Table(self.buffer_for_elem(collections::slot_type()).0),
                 ])
             }
             Ty::Table(t) => {
@@ -5858,12 +5861,21 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Type::Table(etid) => {
                     let elem = self.module.table_types[etid.index()].elem_ty.clone();
-                    let len_local = bc.new_temp(Type::U32, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(len_local),
-                        rvalue: Rvalue::TableLen { table: place.clone() },
-                        span,
-                    });
+                    // Ordered maps and sets walk the sparse logical order, then
+                    // bind the corresponding dense row for reads and writeback.
+                    let order = matches!(source, Ty::Map(..) | Ty::Set(_))
+                        .then(|| self.buffer_view(bc, full_place.clone().field(1), false, span));
+                    let len_local = if let Some(slots) = order {
+                        collections::order_tail(bc, slots, span)
+                    } else {
+                        let len = bc.new_temp(Type::U32, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(len),
+                            rvalue: Rvalue::TableLen { table: place.clone() },
+                            span,
+                        });
+                        len
+                    };
                     let idx_local = bc.new_temp(Type::U32, span);
                     bc.emit(Statement::Assign {
                         place: Place::local(idx_local),
@@ -5894,8 +5906,13 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     bc.cur_block = body_bb;
                     bc.terminated = false;
+                    let advance = order.map(|_| bc.func.add_block()).unwrap_or(step_bb);
+                    let row_index = match order {
+                        Some(slots) => collections::next_ordered_row(bc, slots, idx_local, advance, span),
+                        None => idx_local,
+                    };
                     let tbl_wb = if matches!(source, Ty::Map(..) | Ty::Set(_) | Ty::String | Ty::VecList(_)) {
-                        self.bind_collection_row(bc, full_place, idx_local, binders, &source, span)
+                        self.bind_collection_row(bc, full_place, row_index, binders, &source, span)
                     } else {
                         let (_, tid) = self.ensure_table_type(elem.clone());
                         if let Some((_, id_pat)) = binders.first() {
@@ -5946,6 +5963,10 @@ impl<'a> MirLowerCtx<'a> {
                     if let Some(ref w) = tbl_wb {
                         self.emit_loop_writeback(bc, w, span);
                     }
+                    if advance != step_bb {
+                        bc.jumps(advance);
+                        bc.cur_block = advance;
+                    }
                     bc.emit(Statement::Assign {
                         place: Place::local(idx_local),
                         rvalue: Rvalue::BinaryOp {
@@ -5955,7 +5976,7 @@ impl<'a> MirLowerCtx<'a> {
                         },
                         span,
                     });
-                    bc.func.block_mut(step_bb).set_term(Terminator::Goto(head_bb));
+                    bc.jumps(head_bb);
                     bc.cur_block = exit_bb;
                     bc.terminated = false;
                 }
@@ -6483,25 +6504,7 @@ impl<'a> MirLowerCtx<'a> {
             .iter().take(args.len()).map(|p| p.ty.clone()).collect();
         let mut values = self.lower_function_arguments(bc, &params, args, span);
         // Keep callback capture slots distinct from explicit argument slots.
-        for cap in captures {
-            let cap_ty = self.operand_ty(&bc.func, &cap);
-            if matches!(cap_ty, Type::Ref { mutable: true, .. }) {
-                if let Operand::Copy(p) | Operand::Move(p) = cap {
-                    let re = bc.new_temp(cap_ty, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(re),
-                        rvalue: Rvalue::Borrow {
-                            mutable: true,
-                            place: p.deref(),
-                        },
-                        span,
-                    });
-                    values.push(Operand::Move(Place::local(re)));
-                    continue;
-                }
-            }
-            values.push(cap);
-        }
+        values.extend(self.reborrow_callback_extras(bc, captures, span));
         self.emit_direct_call(bc, fid, values, span)
     }
 
@@ -6948,6 +6951,9 @@ impl<'a> MirLowerCtx<'a> {
                     bc.emit(stmt);
                 }
                 if let Some((function, values)) = self.resolve_callback(bc, &a.value) {
+                    // Forwarding a callback temporarily lends its mutable captures.
+                    // The next invocation still needs the caller's original loans.
+                    let values = self.reborrow_callback_extras(bc, values, span);
                     let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
                     callbacks.push(callbacks::Callback { index: i, function, captures });
                     let values = values.into_iter()
@@ -10635,229 +10641,6 @@ fn collect_mut_free_locals_expr(
             }
         }
         _ => {}
-    }
-}
-
-impl MirLowerCtx<'_> {
-    /// Emits a zero-alloc, `@no_alloc`-safe in-place insertion sort on `place`
-    /// invoking comparator closure `args[0]` (`fn(T, T) -> bool`, returning `true` when `a < b`).
-    fn lower_slice_sort_by(
-        &mut self,
-        bc: &mut BodyCtx,
-        place: Place,
-        elem: Type,
-        args: &[HirCallArg],
-        span: MirSpan,
-    ) {
-        let is_copy = self.module.is_type_copy(&elem);
-        let (cb_params, by_refs) = if is_copy {
-            (vec![elem.clone(), elem.clone()], vec![false, false])
-        } else {
-            let ref_ty = Type::Ref {
-                mutable: false,
-                inner: Box::new(elem.clone()),
-            };
-            (vec![ref_ty.clone(), ref_ty], vec![true, true])
-        };
-        let resolved = match args.first().map(|a| &a.value.kind) {
-            Some(HirExprKind::Closure { params, body, .. }) => {
-                Some(self.synthesize_closure_callback(
-                    bc,
-                    "sort_cmp_cb",
-                    cb_params,
-                    params,
-                    Type::Bool,
-                    body,
-                    span,
-                    &by_refs,
-                    false,
-                ))
-            }
-            Some(HirExprKind::Path { res: Resolution::Local(id), .. }) => {
-                bc.callbacks.get(id).cloned()
-            }
-            _ => None,
-        };
-        let Some((cb_id, extra_args)) = resolved else {
-            return;
-        };
-        let extra_args = self.reborrow_callback_extras(bc, extra_args, span);
-        let len = bc.value(Type::U32, Rvalue::Len(place.clone()), span);
-        let i = bc.new_temp(Type::U32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(i),
-            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))),
-            span,
-        });
-        let outer_hdr = bc.func.add_block();
-        let outer_body = bc.func.add_block();
-        let inner_hdr = bc.func.add_block();
-        let inner_cmp = bc.func.add_block();
-        let inner_shift = bc.func.add_block();
-        let outer_store = bc.func.add_block();
-        let done = bc.func.add_block();
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(outer_hdr));
-
-        bc.cur_block = outer_hdr;
-        let i_ok = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp {
-                op: BinOp::Lt,
-                lhs: Operand::copy_local(i),
-                rhs: len,
-            },
-            span,
-        );
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-            cond: i_ok,
-            then_block: outer_body,
-            else_block: done,
-            span,
-        });
-
-        bc.cur_block = outer_body;
-        let key = is_copy.then(|| {
-            let k = bc.new_temp(elem.clone(), span);
-            bc.emit(Statement::Assign {
-                place: Place::local(k),
-                rvalue: Rvalue::Use(Operand::Copy(place.clone().index(i))),
-                span,
-            });
-            k
-        });
-        let j = bc.new_temp(Type::U32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(j),
-            rvalue: Rvalue::Use(Operand::copy_local(i)),
-            span,
-        });
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(inner_hdr));
-
-        bc.cur_block = inner_hdr;
-        let j_gt = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp {
-                op: BinOp::Gt,
-                lhs: Operand::copy_local(j),
-                rhs: Operand::Const(ConstValue::U32(0)),
-            },
-            span,
-        );
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-            cond: j_gt,
-            then_block: inner_cmp,
-            else_block: outer_store,
-            span,
-        });
-
-        bc.cur_block = inner_cmp;
-        let prev = bc.new_temp(Type::U32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(prev),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedSub,
-                lhs: Operand::copy_local(j),
-                rhs: Operand::Const(ConstValue::U32(1)),
-            },
-            span,
-        });
-        let prev_val = Operand::Copy(place.clone().index(prev));
-        let mut call_args = Vec::with_capacity(2 + extra_args.len());
-        if let Some(k) = key {
-            call_args.push(Operand::Copy(Place::local(k)));
-            call_args.push(prev_val.clone());
-        } else {
-            let ref_ty = Type::Ref {
-                mutable: false,
-                inner: Box::new(elem),
-            };
-            let lhs_ref = bc.value(
-                ref_ty.clone(),
-                Rvalue::Borrow {
-                    mutable: false,
-                    place: place.clone().index(j),
-                },
-                span,
-            );
-            let rhs_ref = bc.value(
-                ref_ty,
-                Rvalue::Borrow {
-                    mutable: false,
-                    place: place.clone().index(prev),
-                },
-                span,
-            );
-            call_args.push(lhs_ref);
-            call_args.push(rhs_ref);
-        }
-        for ea in &extra_args {
-            let ea_ty = self.operand_ty(&bc.func, ea);
-            if matches!(ea_ty, Type::Ref { mutable: true, .. }) {
-                if let Operand::Copy(p) | Operand::Move(p) = ea {
-                    let re = bc.new_temp(ea_ty, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(re),
-                        rvalue: Rvalue::Borrow {
-                            mutable: true,
-                            place: p.clone().deref(),
-                        },
-                        span,
-                    });
-                    call_args.push(Operand::Move(Place::local(re)));
-                    continue;
-                }
-            }
-            call_args.push(ea.clone());
-        }
-        let less = self.emit_direct_call(bc, cb_id, call_args, span);
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-            cond: less,
-            then_block: inner_shift,
-            else_block: outer_store,
-            span,
-        });
-
-        bc.cur_block = inner_shift;
-        if key.is_some() {
-            bc.emit(Statement::Assign {
-                place: place.clone().index(j),
-                rvalue: Rvalue::Use(prev_val),
-                span,
-            });
-        } else {
-            bc.emit(Statement::Swap {
-                a: place.clone().index(j),
-                b: place.clone().index(prev),
-                span,
-            });
-        }
-        bc.emit(Statement::Assign {
-            place: Place::local(j),
-            rvalue: Rvalue::Use(Operand::copy_local(prev)),
-            span,
-        });
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(inner_hdr));
-
-        bc.cur_block = outer_store;
-        if let Some(k) = key {
-            bc.emit(Statement::Assign {
-                place: place.index(j),
-                rvalue: Rvalue::Use(Operand::Copy(Place::local(k))),
-                span,
-            });
-        }
-        bc.emit(Statement::Assign {
-            place: Place::local(i),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedAdd,
-                lhs: Operand::copy_local(i),
-                rhs: Operand::Const(ConstValue::U32(1)),
-            },
-            span,
-        });
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(outer_hdr));
-
-        bc.cur_block = done;
     }
 }
 
