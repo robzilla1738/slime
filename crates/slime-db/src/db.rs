@@ -1483,7 +1483,21 @@ impl SlimeDb {
                         let mut removed_fn_keys = Vec::with_capacity(old_items.len() + 2);
                         let mut reindex_ids = Vec::with_capacity(old_items.len() + 2);
                         let mut reindex_test_indices = Vec::new();
+                        let mut preserved = Vec::new();
                         for (did, sp, key, is_fn) in old_items {
+                            // Parser edits can include the untouched item next to
+                            // changed trivia. Respect the checker's reuse decision
+                            // only when every source byte in the item agrees.
+                            if *is_fn && recovery_idx_diff.is_none() && reuse.ids.contains(did) {
+                                if let Some(f) = hir.fns.get(did) {
+                                    let before = old_text.get(sp.start as usize..sp.end as usize);
+                                    let after = text.get(f.span.start as usize..f.span.end as usize);
+                                    if before.is_some() && before == after {
+                                        preserved.push((*sp, f.span));
+                                        continue;
+                                    }
+                                }
+                            }
                             edited_ids.insert(*did);
                             excluded_old_spans.push(*sp);
                             removed_fn_keys.push(key.clone());
@@ -1567,7 +1581,7 @@ impl SlimeDb {
                             idx_local_delta,
                             &idx_excluded,
                             &removed_fn_keys,
-                            &summary.changed_defs,
+                            &preserved,
                             &reindex_ids,
                             &reindex_test_indices,
                             has_restored,

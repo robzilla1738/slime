@@ -143,71 +143,12 @@ fn owner_of(owners: &[LocalOwner], local: LocalId) -> Option<usize> {
     }
 }
 
-/// One occurrence with every translated target resolved and validated.
-struct PlannedOccurrence {
-    span: Span,
-    target_local: Option<LocalId>,
-    target_span: Span,
-    target_def: Option<DefId>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_occurrence(
-    occurrence: &super::SymbolOccurrence,
-    shift: &Shift,
-    shifts: &[Shift],
-    owners: &[LocalOwner],
-    new: &HirModule,
-    remapped_defs: Option<&HashMap<DefId, DefId>>,
-) -> Option<PlannedOccurrence> {
-    let span = shift.relocate(occurrence.span)?;
-    let mut target_local = occurrence.target_local;
-    let mut target_def = occurrence.target_def;
-    let target_span = if let Some(local) = occurrence.target_local {
-        let owner_index = owner_of(owners, local)?;
-        let owner = &shifts[owner_index];
-        let mapped = owner.map_local(local)?;
-        let info = new.local(mapped)?;
-        target_local = Some(mapped);
-        if occurrence.is_def {
-            span
-        } else {
-            info.span
-        }
-    } else if let Some(id) = occurrence.target_def {
-        let new_id = match remapped_defs {
-            Some(remap) => *remap.get(&id)?,
-            None => id,
-        };
-        let info = new.def(new_id)?;
-        if new.is_std_def(new_id) {
-            return None;
-        }
-        target_def = Some(new_id);
-        if occurrence.is_def {
-            span
-        } else {
-            info.span
-        }
-    } else {
-        occurrence.target_span
-    };
-    Some(PlannedOccurrence {
-        span,
-        target_local,
-        target_span,
-        target_def,
-    })
-}
-
 fn failed_shifts(
     index: &FileIndex,
     shifts: &[Shift],
     new: &HirModule,
-    remapped_defs: Option<&HashMap<DefId, DefId>>,
 ) -> HashSet<DefId> {
     let mut failed = HashSet::new();
-    let owners = local_owners(shifts);
     let mut shifts_by_old = HashMap::with_capacity(shifts.len());
     for (i, shift) in shifts.iter().enumerate() {
         shifts_by_old.insert((shift.old.start, shift.old.end), i);
@@ -231,41 +172,6 @@ fn failed_shifts(
         }
     }
 
-    let mut containing = lookup(shifts);
-    for hover in &index.hovers {
-        if let Some(shift) = containing(hover.span) {
-            if shift.relocate(hover.span).is_none() {
-                failed.insert(shift.new_id);
-            }
-        }
-    }
-
-    let mut containing = lookup(shifts);
-    for (scope, _) in &index.scopes {
-        if let Some(shift) = containing(*scope) {
-            if shift.relocate(*scope).is_none() {
-                failed.insert(shift.new_id);
-            }
-        }
-    }
-
-    let mut containing = lookup(shifts);
-    for occurrence in &index.occurrences {
-        if let Some(shift) = containing(occurrence.span) {
-            if plan_occurrence(
-                occurrence,
-                shift,
-                shifts,
-                &owners,
-                new,
-                remapped_defs,
-            )
-            .is_none()
-            {
-                failed.insert(shift.new_id);
-            }
-        }
-    }
     failed
 }
 
@@ -274,10 +180,8 @@ pub(super) struct Restored {
     /// Semantic keys of `old.fns` entries not retained in `kept`.
     pub removed_fn_keys: Vec<String>,
     /// True when shifted functions preserved relative source order, so retained
-    /// hovers and occurrences stay sorted without a full O(N log N) re-sort.
+    /// symbols stay sorted without a full sort.
     pub order_preserved: bool,
-    /// Earliest modified hover/occurrence index (for prefix-max rebuilds).
-    pub dirty: DirtyFrom,
 }
 
 /// Lightweight snapshot of the prior HIR needed to relocate navigation entries
@@ -408,7 +312,34 @@ fn apply_shifts(
     old_fn_keys: Vec<(DefId, String)>,
     remapped_defs: Option<&HashMap<DefId, DefId>>,
 ) -> Restored {
-    let failed = failed_shifts(index, &shifts, new, remapped_defs);
+    let mut failed = failed_shifts(index, &shifts, new);
+    // The builder groups entries by their real owner, including nested functions.
+    // A failed mapping drops just that declaration, leaving the builder to
+    // index it anew. No absolute row needs to be read here.
+    let by_id: HashMap<_, _> = shifts.iter().map(|s| (s.old_id, s)).collect();
+    let owners = local_owners(&shifts);
+    index.navigation.declarations.retain_mut(|d| {
+        let Some(shift) = by_id.get(&d.id) else { return false };
+        if failed.contains(&shift.new_id) {
+            return false;
+        }
+        let local_base = LocalId(d.locals.start);
+        let valid_locals = d.locals == shift.old_locals && (d.locals.is_empty()
+            || owner_of(&owners, local_base).is_some_and(|index| {
+                shifts[index].map_local(local_base) == Some(LocalId(shift.new_locals.start))
+            }));
+        if !d.relative || d.span != shift.old || d.span.len() != shift.new.len()
+            || !valid_locals || d.remap_targets(remapped_defs, new).is_none()
+        {
+            failed.insert(shift.new_id);
+            return false;
+        }
+        d.id = shift.new_id;
+        d.span = shift.new;
+        d.locals = shift.new_locals.clone();
+        d.projected.take();
+        true
+    });
     let shifts: Vec<Shift> = shifts
         .into_iter()
         .filter(|shift| !failed.contains(&shift.new_id))
@@ -457,91 +388,7 @@ fn apply_shifts(
         true
     });
 
-    let owners = local_owners(&shifts);
-    let mut hover_from = index.hovers.len();
-    let mut out_index = 0usize;
-    let mut containing = lookup(&shifts);
-    index.hovers.retain_mut(|hover| {
-        let Some(shift) = containing(hover.span) else {
-            hover_from = hover_from.min(out_index);
-            return false;
-        };
-        let Some(span) = shift.relocate(hover.span) else {
-            hover_from = hover_from.min(out_index);
-            return false;
-        };
-        if span != hover.span {
-            hover.span = span;
-            hover_from = hover_from.min(out_index);
-        }
-        out_index += 1;
-        true
-    });
-
-    let mut containing = lookup(&shifts);
-    index.scopes.retain_mut(|(span, _)| {
-        let Some(shift) = containing(*span) else {
-            return false;
-        };
-        let Some(next) = shift.relocate(*span) else {
-            return false;
-        };
-        *span = next;
-        true
-    });
-
-    let mut occ_from = index.occurrences.len();
-    let mut out_index = 0usize;
-    let mut containing = lookup(&shifts);
-    index.occurrences.retain_mut(|occ| {
-        let Some(shift) = containing(occ.span) else {
-            occ_from = occ_from.min(out_index);
-            return false;
-        };
-        let Some(plan) = plan_occurrence(
-            occ,
-            shift,
-            &shifts,
-            &owners,
-            new,
-            remapped_defs,
-        ) else {
-            occ_from = occ_from.min(out_index);
-            return false;
-        };
-        if plan.span != occ.span {
-            occ_from = occ_from.min(out_index);
-        }
-        if plan.target_local != occ.target_local || plan.target_span != occ.target_span {
-            occ_from = occ_from.min(out_index);
-        }
-        if plan.target_def != occ.target_def {
-            occ_from = occ_from.min(out_index);
-        }
-        occ.span = plan.span;
-        occ.target_local = plan.target_local;
-        occ.target_span = plan.target_span;
-        occ.target_def = plan.target_def;
-        out_index += 1;
-        true
-    });
-
-    Restored {
-        kept,
-        removed_fn_keys,
-        order_preserved,
-        dirty: DirtyFrom {
-            hover_from,
-            occ_from,
-        },
-    }
-}
-
-/// Earliest modified indices for prefix-max arrays in [`FileIndex`].
-#[derive(Clone, Copy, Default)]
-pub(super) struct DirtyFrom {
-    pub hover_from: usize,
-    pub occ_from: usize,
+    Restored { kept, removed_fn_keys, order_preserved }
 }
 
 fn remove_sorted_spans<T>(
@@ -604,12 +451,8 @@ fn checked_shift_span(span: &mut Span, delta: i64) -> bool {
     true
 }
 
-/// Fast path for `same_bindings` edits on pure fn/test modules: uses binary
-/// search to remove only `excluded_old_spans` (O(log N + |edited|)) instead of
-/// scanning every unchanged hover/occurrence/symbol/scope in the file, and
-/// shifts only suffix entries past `old_range.end`.
-/// Returns `None` if any checked shift fails; the caller then rebuilds fresh.
-#[allow(clippy::too_many_arguments)]
+/// Replace edited declarations and translate only the bases of later ones.
+/// A malformed old span or missing binding forces a fresh index.
 pub(super) fn restore_same_bindings(
     index: &mut FileIndex,
     new: &HirModule,
@@ -617,8 +460,8 @@ pub(super) fn restore_same_bindings(
     byte_delta: i64,
     local_delta: i64,
     excluded_old_spans: &[Span],
-    changed_defs: &[DefId],
-) -> Option<DirtyFrom> {
+    preserved: &[(Span, Span)],
+) -> Option<()> {
     let mut sorted_spans: Vec<Span> = excluded_old_spans.to_vec();
     if sorted_spans.len() > 1 {
         sorted_spans.sort_unstable_by_key(|s| (s.start, s.end));
@@ -635,146 +478,48 @@ pub(super) fn restore_same_bindings(
         }
         sorted_spans = merged;
     }
-    let need_def_refresh = byte_delta != 0 || !changed_defs.is_empty();
-    let touch_spans = byte_delta != 0 || local_delta != 0 || !sorted_spans.is_empty();
-    if !touch_spans && !need_def_refresh {
-        return Some(DirtyFrom {
-            hover_from: index.hovers.len(),
-            occ_from: index.occurrences.len(),
-        });
-    }
-
-    // 1. Remove excluded spans in O(log N + |edited|).
-    let _ = remove_sorted_spans(&mut index.symbols, &sorted_spans, |s| s.span);
-    let mut hover_from = remove_sorted_spans(&mut index.hovers, &sorted_spans, |h| h.span);
-    let _ = remove_sorted_spans(&mut index.scopes, &sorted_spans, |sc| sc.0);
-    let mut occ_from = remove_sorted_spans(&mut index.occurrences, &sorted_spans, |o| o.span);
-
-    let mut overflow = false;
-    // 2. Shift suffix spans strictly past `old_range.end` (skip prefix completely!).
+    remove_sorted_spans(&mut index.symbols, &sorted_spans, |s| s.span);
+    let declarations = &mut index.navigation.declarations;
+    remove_sorted_spans(declarations, &sorted_spans, |d| d.span);
     if byte_delta != 0 {
-        let sym_split = index.symbols.partition_point(|s| s.span.start < old_range.end);
-        for sym in &mut index.symbols[sym_split..] {
-            overflow |= !checked_shift_span(&mut sym.span, byte_delta);
-            overflow |= !checked_shift_span(&mut sym.selection_span, byte_delta);
-        }
-        let h_split = index.hovers.partition_point(|h| h.span.start < old_range.end);
-        for hover in &mut index.hovers[h_split..] {
-            overflow |= !checked_shift_span(&mut hover.span, byte_delta);
-        }
-        // Shifted suffix hover ends change the prefix-max array from h_split onward.
-        hover_from = hover_from.min(h_split);
-        let sc_split = index.scopes.partition_point(|sc| sc.0.start < old_range.end);
-        for (span, _) in &mut index.scopes[sc_split..] {
-            overflow |= !checked_shift_span(span, byte_delta);
-        }
-    }
-
-    // 3. Occurrences: if neither spans nor target defs shifted, skip completely!
-    let max_changed_def = changed_defs.iter().map(|d| d.0).max();
-    let is_changed_def = |id: DefId, set: &Option<HashSet<DefId>>| -> bool {
-        max_changed_def.is_some_and(|m| id.0 <= m)
-            && set.as_ref().is_some_and(|s| s.contains(&id))
-    };
-    if byte_delta != 0 || local_delta != 0 {
-        let occ_split = index.occurrences.partition_point(|o| o.span.start < old_range.end);
-        let changed_def_set: Option<HashSet<DefId>> =
-            (!changed_defs.is_empty()).then(|| changed_defs.iter().copied().collect());
-        // Refresh prefix occurrences only when they reference a changed def
-        // or a suffix def whose declaration shifted by `byte_delta`.
-        if need_def_refresh {
-            for occ in &mut index.occurrences[..occ_split] {
-                if let Some(id) = occ.target_def {
-                    if !occ.is_def {
-                        if occ.target_span.start >= old_range.end {
-                            overflow |= !checked_shift_span(&mut occ.target_span, byte_delta);
-                        } else if is_changed_def(id, &changed_def_set) {
-                            match new.def(id) {
-                                Some(info) => occ.target_span = info.span,
-                                None => {
-                                    overflow = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        occ_from = occ_from.min(occ_split);
-        for occ in &mut index.occurrences[occ_split..] {
-            if byte_delta != 0 {
-                overflow |= !checked_shift_span(&mut occ.span, byte_delta);
-            }
-            if let Some(local) = occ.target_local {
-                let id = if local_delta != 0 {
-                    match checked_shift(local.0, local_delta) {
-                        Some(id) => LocalId(id),
-                        None => {
-                            overflow = true;
-                            continue;
-                        }
-                    }
-                } else {
-                    local
-                };
-                if let Some(info) = new.local(id) {
-                    if id != local {
-                        occ.target_local = Some(id);
-                    }
-                    occ.target_span = if occ.is_def { occ.span } else { info.span };
-                } else {
-                    overflow = true;
-                }
-            } else if let Some(id) = occ.target_def {
-                if occ.is_def {
-                    occ.target_span = occ.span;
-                } else if occ.target_span.start >= old_range.end
-                    && !is_changed_def(id, &changed_def_set)
-                {
-                    overflow |= !checked_shift_span(&mut occ.target_span, byte_delta);
-                } else if let Some(info) = new.def(id) {
-                    occ.target_span = info.span;
-                } else {
-                    overflow = true;
-                }
-            }
-        }
-    } else if !changed_defs.is_empty() && !old_range.is_empty() {
-        // `byte_delta == 0 && local_delta == 0`: only scan `occurrences` if
-        // at least one changed definition actually shifted its span (e.g., two
-        // adjacent items trading bytes with net delta 0). Single-item
-        // same-length edits keep identical spans and skip the full scan.
-        let mut moved_defs: Vec<DefId> = Vec::new();
-        for &id in changed_defs {
-            let Some(def) = new.def(id) else {
-                overflow = true;
-                continue;
-            };
-            if !excluded_old_spans.contains(&def.span) {
-                moved_defs.push(id);
-            }
-        }
-        if !moved_defs.is_empty() {
-            let moved_set: HashSet<DefId> = moved_defs.into_iter().collect();
-            for occ in &mut index.occurrences {
-                if let Some(id) = occ.target_def {
-                    if !occ.is_def && moved_set.contains(&id) {
-                        match new.def(id) {
-                            Some(info) => occ.target_span = info.span,
-                            None => overflow = true,
-                        }
-                    }
-                }
+        let start = index.symbols.partition_point(|s| s.span.start < old_range.end);
+        for symbol in &mut index.symbols[start..] {
+            if !checked_shift_span(&mut symbol.span, byte_delta)
+                || !checked_shift_span(&mut symbol.selection_span, byte_delta)
+            {
+                return None;
             }
         }
     }
-    if overflow {
-        return None;
+    for &(old, updated) in preserved {
+        let i = index.symbols.partition_point(|s| s.span.start < old.start);
+        if let Some(symbol) = index.symbols.get_mut(i).filter(|s| s.span == old) {
+            symbol.span = updated;
+            symbol.selection_span = updated;
+        }
     }
-    Some(DirtyFrom {
-        hover_from,
-        occ_from,
-    })
+    for declaration in declarations {
+        if !declaration.relative {
+            return None;
+        }
+        declaration.projected.take();
+        if let Some(f) = new.fns.get(&declaration.id) {
+            if f.span.len() != declaration.span.len() || f.local_ids.len() != declaration.locals.len() {
+                return None;
+            }
+            declaration.span = f.span;
+            declaration.locals = f.local_ids.clone();
+        } else if declaration.span.start >= old_range.end {
+            if !checked_shift_span(&mut declaration.span, byte_delta) {
+                return None;
+            }
+            if !declaration.locals.is_empty() {
+                declaration.locals = checked_shift(declaration.locals.start, local_delta)?
+                    ..checked_shift(declaration.locals.end, local_delta)?;
+            }
+        }
+    }
+    Some(())
 }
 
 /// Returns the functions whose complete navigation entries have been restored.
@@ -795,7 +540,6 @@ pub(super) fn restore(
         kept: HashSet::new(),
         removed_fn_keys: Vec::new(),
         order_preserved: false,
-        dirty: DirtyFrom::default(),
     };
     // Definition IDs follow declaration order. When bindings are identical,
     // every DefId maps to itself and we skip constructing full-module remap
