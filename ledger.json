@@ -191,6 +191,22 @@
   }
  },
  "active": {
+  "R10": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/R10-preserve-progress-under-slow-http-client",
+   "commit": "431002e682d4516dc17eea7c51554ab014bb9b12",
+   "evidence": "docs/v0.1.0/evidence/orders/R10/README.md",
+   "returned": "Author merged newest integration and added fenced Linux evidence after submission; resubmit the merged commit",
+   "since": "2026-12-29T13:59:09Z",
+   "submitted": "2026-12-29T14:46:45Z",
+   "until": "2026-12-30T03:10:09Z",
+   "writes": [
+    ".github/workflows/r10-progress.yml",
+    "apps/order_service/slime_native/src/main.slime",
+    "docs/v0.1.0/evidence/orders/R10",
+    "std/http.slime"
+   ]
+  },
   "R15": {
    "agent": "elmwood",
    "branch": "v0.1.0/work/R15-restore-reproducible-kits-and-locked-bui",
@@ -331,20 +347,6 @@
     "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-cli/src/db_rpc.rs",
     "crates/slime-cli/tests/h04_db_first_use.rs"
-   ]
-  },
-  "R10": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/R10-preserve-progress-under-slow-http-client",
-   "commit": "431002e682d4516dc17eea7c51554ab014bb9b12",
-   "evidence": "docs/v0.1.0/evidence/orders/R10/README.md",
-   "since": "2026-12-29T13:59:09Z",
-   "submitted": "2026-12-29T14:46:45Z",
-   "writes": [
-    ".github/workflows/r10-progress.yml",
-    "apps/order_service/slime_native/src/main.slime",
-    "docs/v0.1.0/evidence/orders/R10",
-    "std/http.slime"
    ]
   }
  }
