@@ -114,7 +114,7 @@ def _calibrate_slowdown(
         bin_dir = cal_root / f"attempt_{attempt}_out"
         new_bin = _one_off_slime_build(slime_path, src, bin_dir, timeout)
         ratio, old_min, new_min = _paired_instruction_ratio(
-            old_bin, new_bin, arg, timeout, runs=8
+            old_bin, new_bin, arg, timeout, runs=12
         )
         observed_pct = (ratio - 1.0) * 100.0
         history.append(
@@ -269,7 +269,7 @@ def prove(
     slow_bin = binary_path(builds_dir / "slowdown", slowdown_meta, "checksum_loop", "slime")
     arg = str(manifest["workloads"]["checksum_loop"]["runtime_args"])
     final_ratio, old_min, slow_min = _paired_instruction_ratio(
-        old_bin, slow_bin, arg, timeout, runs=8
+        old_bin, slow_bin, arg, timeout, runs=12
     )
     observed_slow_pct = (final_ratio - 1.0) * 100.0
     if not (
