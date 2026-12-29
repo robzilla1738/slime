@@ -40,6 +40,9 @@ def run(order: str, http: str) -> None:
             p99[idle] = row["p99"]
         ratios.append(p99[1000] / p99[0])
     print(json.dumps({"paired_p99_ratios": ratios, "median": median(ratios)}))
+    for n in (1, 2, 4):
+        trial("mixed.mjs", http, available[:n], str(n))
+    trial("mixed.mjs", http, available, "default")
     if median(ratios) > 1.10:
         raise RuntimeError("1,000 idle clients cost over 10% at p99")
 

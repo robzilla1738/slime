@@ -443,10 +443,10 @@ static int test_one_worker_vs_deterministic(void) {
 
 /* Cancelling one waiter must leave the shared channel armed for its sibling.
  * Run both orders so the surviving waiter uses each of the two reactor paths. */
-static int test_cancel_shared_channel(int cancelled) {
+static int test_cancel_shared_channel(int cancelled, size_t workers) {
     slime_net_v1_t *net = NULL;
     assert(slime_net_v1_create_loopback(16, &net) == SLIME_IO_OK);
-    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    slime_task_pool_t *pool = workers ? slime_task_pool_create(workers, NULL, NULL) : slime_task_pool_create_default();
     assert(pool);
     slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "shared");
     assert(ch);
@@ -496,8 +496,11 @@ int main(void) {
     if (test_cancel_wakes() != 0) return 1;
     if (test_contended_waiters_park() != 0) return 1;
     if (test_cancel_contended_waiters() != 0) return 1;
-    if (test_cancel_shared_channel(0) != 0) return 1;
-    if (test_cancel_shared_channel(1) != 0) return 1;
+    const size_t workers[] = {1, 2, 4, 0};
+    for (size_t i = 0; i < sizeof(workers) / sizeof(workers[0]); i++) {
+        if (test_cancel_shared_channel(0, workers[i]) != 0) return 1;
+        if (test_cancel_shared_channel(1, workers[i]) != 0) return 1;
+    }
     if (test_channel_race() != 0) return 1;
     if (test_channel_race_parked() != 0) return 1;
     if (test_one_worker_vs_deterministic() != 0) return 1;
