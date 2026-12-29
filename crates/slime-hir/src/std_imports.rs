@@ -25,7 +25,8 @@ fn std_file_id(index: usize) -> Option<FileId> {
     (index < slime_stdlib::ALL_MODULES.len()).then_some(FileId(id))
 }
 
-pub(crate) fn embedded_file_id(name: &str) -> Option<FileId> {
+/// Locate a bundled module without reparsing or trusting a caller's symbols.
+pub fn embedded_file_id(name: &str) -> Option<FileId> {
     let (index, _) = std_module(name)?;
     std_file_id(index)
 }
