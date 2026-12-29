@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use slime_diagnostics::{Diagnostic, Span};
 use slime_hir::{HirBlock, HirCallArg, HirExpr, HirExprKind, HirModule, HirStmtKind, LocalId};
-use slime_syntax::ast::ParamMode;
+use slime_syntax::ast::{Literal, ParamMode, UnaryOp};
 
 use crate::checker::{collect_expr_free_locals, collect_expr_mut_free_locals, collect_pat_locals, resolve_hir_type, Checker, PlacePath};
 use crate::ty::{subst_ty, ClosureKind, InferKind, IntTy, Ty};
@@ -314,6 +314,41 @@ impl Checker<'_> {
                 Some(Ty::Int(IntTy::I64))
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn check_tasks_call(&mut self, args: &[HirCallArg]) -> Ty {
+        let Some((body, limits)) = args.split_first() else {
+            return Ty::Unit;
+        };
+        for limit in limits {
+            let label = limit.label.as_deref().unwrap_or("max");
+            let ty = self.check_expr(&limit.value, None);
+            let ty = self.tctx.zonk(&ty, true);
+            if !matches!(ty, Ty::Int(_) | Ty::Error) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`tasks({label}: ...)` limit must be an integer, found `{}`",
+                        ty.display(self.hir)
+                    ))
+                    .with_code("E0424")
+                    .with_primary(limit.span, "expected positive integer limit"),
+                );
+            } else if matches!(
+                &limit.value.kind,
+                HirExprKind::Literal(Literal::Int { text, .. })
+                    if text.bytes().all(|b| b == b'0' || b == b'_')
+            ) || matches!(&limit.value.kind, HirExprKind::Unary { op: UnaryOp::Neg, .. }) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("`tasks({label}: ...)` limit must be at least 1"))
+                        .with_code("E0424")
+                        .with_primary(limit.span, "concurrency limit must be >= 1"),
+                );
+            }
+        }
+        match &body.value.kind {
+            HirExprKind::Block(block) => self.check_tasks_scope(block, !limits.is_empty()),
+            _ => Ty::Unit,
         }
     }
 

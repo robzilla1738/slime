@@ -1,0 +1,23 @@
+pub fn main() {
+    let entered = AtomicU64.new(0u64)
+    let active = AtomicU64.new(0u64)
+    let seen = AtomicU64.new(0u64)
+    let excess = AtomicU64.new(0u64)
+    tasks(max: 6u32, running: 2u32) {
+        for i in 0u32..12u32 {
+            spawn {
+                let earlier = active.fetch_add(1u64)
+                if earlier == 1u64 { let _ = seen.fetch_add(1u64) }
+                if earlier > 1u64 { let _ = excess.fetch_add(1u64) }
+                let _ = entered.fetch_add(1u64)
+                while entered.load() < 2u64 {}
+                let _ = active.fetch_add(18446744073709551615u64)
+            }
+        }
+    }
+    assert seen.load() > 0u64
+    assert excess.load() == 0u64
+    assert active.load() == 0u64
+    assert entered.load() == 12u64
+    println(42)
+}
