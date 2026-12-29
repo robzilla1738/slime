@@ -161,6 +161,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/R09/README.md",
    "reviewer": "alder"
   },
+  "R10": {
+   "at": "2026-12-29T15:36:07Z",
+   "author": "alder",
+   "commit": "e6aa28da1ab930967912f6e752060f8e2babdcb9",
+   "evidence": "docs/v0.1.0/evidence/orders/R10/README.md",
+   "reviewer": "cypress"
+  },
   "R11": {
    "at": "2026-12-29T12:38:31Z",
    "author": "larch",
@@ -296,21 +303,5 @@
    "reviewer": "thyme"
   }
  },
- "review": {
-  "R10": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/R10-preserve-progress-under-slow-http-client",
-   "commit": "3294ce3135b3d6ac384d33194c9a27c4f6b6d34d",
-   "evidence": "docs/v0.1.0/evidence/orders/R10/README.md",
-   "returned": "Author merged newest integration and added fenced Linux evidence after submission; resubmit the merged commit",
-   "since": "2026-12-29T13:59:09Z",
-   "submitted": "2026-12-29T15:24:58Z",
-   "writes": [
-    ".github/workflows/r10-progress.yml",
-    "apps/order_service/slime_native/src/main.slime",
-    "docs/v0.1.0/evidence/orders/R10",
-    "std/http.slime"
-   ]
-  }
- }
+ "review": {}
 }
