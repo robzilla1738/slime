@@ -42,12 +42,14 @@ rejection fixtures exercise the called boundary.
   Separate runs covered all five dynamic trap categories on all four
   engines with two samples each. WebAssembly can show trap occurrence
   only. The other three engines also checked the category.
-- 1,100,000 generated syntax trees were distinct in a 29.03 s audit. The
+- The historical wrapper-only audit counted 1,100,000 distinct syntax trees
+  in 29.03 s. It included a no-op seed literal in each hash, so this count
+  did not measure generated-body diversity. The canonical audit in
+  [canonical-diversity.md](canonical-diversity.md) supersedes it. The
   interpreter and separate generator oracle agreed on every seed. Runs with
   two workers (54.621 s) and one worker (116.09 s) gave digest
   `7c86ef92e3a7a231268f22f8e25df552`. This includes 65,698 dynamic traps,
-  leaving 1,034,302 values. The seed wrapper guarantees syntactic
-  uniqueness. The results do not imply that all behaviors differ.
+  leaving 1,034,302 values. The results do not imply that all behaviors differ.
 - 10,000 planted errors across 19 variants were rejected by both the Core
   and Slime checkers with the expected diagnostic sets. After an initial
   190-case sample, the full Slime check took 354.631 summed process seconds.

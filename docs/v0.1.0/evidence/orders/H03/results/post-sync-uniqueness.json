@@ -1,0 +1,19 @@
+{
+  "command": "uniqueness",
+  "identity": "program-without-trace-seed-wrapper",
+  "count": 1100000,
+  "seed_start": 0,
+  "workers": 2,
+  "rendered": 1100000,
+  "unique": 1053331,
+  "duplicates": 46669,
+  "value_programs": 1034302,
+  "unique_values": 1033009,
+  "value_duplicates": 1293,
+  "trap_programs": 65698,
+  "unique_traps": 20322,
+  "trap_duplicates": 45376,
+  "cross_status_collisions": 0,
+  "elapsed_s": 31.888,
+  "ok": true
+}

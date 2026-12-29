@@ -38,3 +38,10 @@ The focused review passed at `bc5696ce`: 32 Python tests, 46 Rust tests,
 and all 1,048 H04 rows mapped. Full generated qualification must use a
 new output directory and a release CLI built after the integration-to-next
 sync. The earlier stopped runs do not count toward that result.
+
+That qualification subsequently passed with compiler SHA-256
+`51935733325ac309f024263bd29abbeb86b693c8738e59e5b842bbbd4182268f`.
+The [post-sync campaign](results/post-sync-campaign.json) reconciles 440
+blocks, 1,034,302 exact value matches per engine, and 1,033,009 distinct
+nontrapping bodies. Its commands and archived raw reports are in the
+[parent evidence page](README.md).
