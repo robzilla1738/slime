@@ -1944,6 +1944,224 @@ fn good() {
     s.clear()
 }"#,
         ),
+        (
+            "labeled_helper_direct_reorder_last_use",
+            r#"
+fn pick(tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_method_reorder_last_use",
+            r#"
+struct K { tag: i32 }
+impl K {
+    fn pick(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let k = K { tag: 0 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    k.pick(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_helper_named_binding_last_use",
+            r#"
+fn pick(tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    let row = pick(outer: mut outer, tag: 1)
+    row[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_three_param_reorder_last_use",
+            r#"
+fn pick3(a: i32, b: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick3(b: 2, outer: mut outer, a: 1)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_three_param_second_permutation_last_use",
+            r#"
+fn pick3(a: i32, b: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick3(outer: mut outer, a: 1, b: 2)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_default_before_borrow_last_use",
+            r#"
+fn pick_default(tag: i32 = 7, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick_default(outer: mut outer)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_mixed_positional_reorder_last_use",
+            r#"
+fn pick_mixed(tag: i32, mut outer: Vec<Vec<str>>, span: i32) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick_mixed(1, span: 2, outer: mut outer)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_method_mixed_reorder_last_use",
+            r#"
+struct MixedPicker { id: i32 }
+impl MixedPicker {
+    fn pick_mixed(self, tag: i32, mut outer: Vec<Vec<str>>, span: i32) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let p = MixedPicker { id: 1 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    p.pick_mixed(1, span: 2, outer: mut outer)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_two_borrow_second_provenance_last_use",
+            r#"
+fn pick_second(tag: i32, mut first: Vec<Vec<str>>, mut second: Vec<Vec<str>>) -> mut Vec<str> from second {
+    second.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut first: Vec<Vec<str>> = Vec.new()
+    let mut second: Vec<Vec<str>> = Vec.new()
+    let a: Vec<str> = ["one"]
+    let b: Vec<str> = ["two"]
+    first.push(a)
+    second.push(b)
+    pick_second(second: mut second, tag: 1, first: mut first)[0usize] = s.as_str()
+    println(second[0][0].len())
+    s.clear()
+    println(first[0][0].len())
+}"#,
+        ),
+        (
+            "labeled_nested_projection_last_use",
+            r#"
+fn pick_holder(tag: i32, mut outer: Vec<Vec<Holder>>) -> mut Vec<Holder> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<Holder>> = Vec.new()
+    let inner: Vec<Holder> = [Holder { text: "static" }]
+    outer.push(inner)
+    pick_holder(outer: mut outer, tag: 1)[0usize].text = s.as_str()
+    println(outer[0][0].text.len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_trait_method_reorder_last_use",
+            r#"
+trait Picker {
+    fn pick_row(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer
+}
+struct RowPicker { id: i32 }
+impl Picker for RowPicker {
+    fn pick_row(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let p = RowPicker { id: 1 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    p.pick_row(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_generic_helper_reorder_last_use",
+            r#"
+fn pick_generic<T>(tag: i32, mut outer: Vec<T>) -> mut T from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick_generic.<Vec<str>>(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    println(outer[0][0].len())
+    s.clear()
+}"#,
+        ),
+        (
+            "labeled_nested_map_projection_last_use",
+            r#"
+fn pick_map(tag: i32, mut outer: Map<i32, Vec<str>>, span: i32) -> mut Vec<str> from outer {
+    outer.get_mut(1).unwrap()
+}
+fn good() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Vec<str>> = Map.new()
+    let inner: Vec<str> = ["static"]
+    outer.insert(1, inner)
+    pick_map(span: 2, tag: 1, outer: mut outer)[0usize] = s.as_str()
+    println(outer[1][0].len())
+    s.clear()
+}"#,
+        ),
     ];
     for (label, body) in cases {
         let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
@@ -2499,6 +2717,235 @@ fn bad() {
     loop { break borrow_holder(mut outer) }.text = s.as_str()
     s.clear()
     println(outer[0].text)
+}"#,
+        ),
+    ];
+    for (label, body) in cases {
+        let src = format!("{DECLS}\n{body}\nfn main() {{}}\n");
+        assert_rejected(label, &src);
+    }
+}
+
+#[test]
+fn labeled_argument_reordering_rejects_storage_bypasses() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "labeled_helper_direct_reorder",
+            r#"
+fn pick(tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_method_reorder",
+            r#"
+struct K { tag: i32 }
+impl K {
+    fn pick(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let k = K { tag: 0 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    k.pick(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    s.clear()
+    s.push_str("omega omega omega omega omega omega omega omega")
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_helper_named_binding",
+            r#"
+fn pick(tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    let row = pick(outer: mut outer, tag: 1)
+    row[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_three_param_reorder",
+            r#"
+fn pick3(a: i32, b: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick3(b: 2, outer: mut outer, a: 1)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_three_param_second_permutation",
+            r#"
+fn pick3(a: i32, b: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick3(outer: mut outer, a: 1, b: 2)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_default_before_borrow",
+            r#"
+fn pick_default(tag: i32 = 7, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick_default(outer: mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_mixed_positional_reorder",
+            r#"
+fn pick_mixed(tag: i32, mut outer: Vec<Vec<str>>, span: i32) -> mut Vec<str> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick_mixed(1, span: 2, outer: mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_method_mixed_reorder",
+            r#"
+struct MixedPicker { id: i32 }
+impl MixedPicker {
+    fn pick_mixed(self, tag: i32, mut outer: Vec<Vec<str>>, span: i32) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let p = MixedPicker { id: 1 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    p.pick_mixed(1, span: 2, outer: mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_two_borrow_second_provenance",
+            r#"
+fn pick_second(tag: i32, mut first: Vec<Vec<str>>, mut second: Vec<Vec<str>>) -> mut Vec<str> from second {
+    second.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut first: Vec<Vec<str>> = Vec.new()
+    let mut second: Vec<Vec<str>> = Vec.new()
+    let a: Vec<str> = ["one"]
+    let b: Vec<str> = ["two"]
+    first.push(a)
+    second.push(b)
+    pick_second(second: mut second, tag: 1, first: mut first)[0usize] = s.as_str()
+    s.clear()
+    println(second[0][0])
+}"#,
+        ),
+        (
+            "labeled_nested_projection",
+            r#"
+fn pick_holder(tag: i32, mut outer: Vec<Vec<Holder>>) -> mut Vec<Holder> from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<Holder>> = Vec.new()
+    let inner: Vec<Holder> = [Holder { text: "static" }]
+    outer.push(inner)
+    pick_holder(outer: mut outer, tag: 1)[0usize].text = s.as_str()
+    s.clear()
+    println(outer[0][0].text)
+}"#,
+        ),
+        (
+            "labeled_trait_method_reorder",
+            r#"
+trait Picker {
+    fn pick_row(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer
+}
+struct RowPicker { id: i32 }
+impl Picker for RowPicker {
+    fn pick_row(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {
+        outer.get_mut(0usize).unwrap()
+    }
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let p = RowPicker { id: 1 }
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    p.pick_row(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_generic_helper_reorder",
+            r#"
+fn pick_generic<T>(tag: i32, mut outer: Vec<T>) -> mut T from outer {
+    outer.get_mut(0usize).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Vec<Vec<str>> = Vec.new()
+    outer.push(["static"])
+    pick_generic.<Vec<str>>(outer: mut outer, tag: 1)[0usize] = s.as_str()
+    s.clear()
+    println(outer[0][0])
+}"#,
+        ),
+        (
+            "labeled_nested_map_projection",
+            r#"
+fn pick_map(tag: i32, mut outer: Map<i32, Vec<str>>, span: i32) -> mut Vec<str> from outer {
+    outer.get_mut(1).unwrap()
+}
+fn bad() {
+    let mut s = String.from("alpha")
+    let mut outer: Map<i32, Vec<str>> = Map.new()
+    let inner: Vec<str> = ["static"]
+    outer.insert(1, inner)
+    pick_map(span: 2, tag: 1, outer: mut outer)[0usize] = s.as_str()
+    s.clear()
+    println(outer[1][0])
 }"#,
         ),
     ];

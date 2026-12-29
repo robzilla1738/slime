@@ -160,6 +160,18 @@ fn stored_text_conflicts_are_reported_at_the_mutation_or_move() {
             "E0404",
             9,
         ),
+        (
+            "labeled_helper_argument_reorder",
+            "fn pick(tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {\n    outer.get_mut(0usize).unwrap()\n}\nfn bad() {\n    let mut s = String.from(\"alpha\")\n    let mut outer: Vec<Vec<str>> = Vec.new()\n    outer.push([\"static\"])\n    pick(outer: mut outer, tag: 1)[0usize] = s.as_str()\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0][0])\n}\n",
+            "E0404",
+            9,
+        ),
+        (
+            "labeled_method_argument_reorder",
+            "struct K { tag: i32 }\nimpl K {\n    fn pick(self, tag: i32, mut outer: Vec<Vec<str>>) -> mut Vec<str> from outer {\n        outer.get_mut(0usize).unwrap()\n    }\n}\nfn bad() {\n    let mut s = String.from(\"alpha\")\n    let k = K { tag: 0 }\n    let mut outer: Vec<Vec<str>> = Vec.new()\n    outer.push([\"static\"])\n    k.pick(outer: mut outer, tag: 1)[0usize] = s.as_str()\n    s.clear()\n    s.push_str(\"omega omega omega omega\")\n    println(outer[0][0])\n}\n",
+            "E0404",
+            13,
+        ),
     ];
     for (label, source, expected_code, expected_line) in cases {
         let path = temp_file(label, source);
