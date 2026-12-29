@@ -183,7 +183,13 @@ impl RecoverySnapshot {
             rev_deps: &self.rev_deps,
             rev_proj_deps: &self.rev_proj_deps,
             parse_clean: true,
-            check_clean: true,
+            check_clean: self
+                .check
+                .as_ref()
+                .expect("snapshot materialized")
+                .diagnostics
+                .as_slice()
+                .is_empty(),
         }
     }
 }
@@ -428,6 +434,14 @@ impl SlimeDb {
         let mut recovered_parse: Option<(ast::Module, Vec<Diagnostic>)> = None;
         let mut reparsed = prior.as_mut().and_then(|old| {
             let mut module = old.syntax.take()?;
+            // Diagnostics may reflect duplicate or partially recovered declarations;
+            // incremental syntax splicing is not proven on that item layout.
+            if !old.parse_diags.is_empty()
+                || !old.hir.diagnostics.is_empty()
+                || !old.check.diagnostics.is_empty()
+            {
+                return None;
+            }
             match reparse_module_recovering(&mut module, &old.text, &text) {
                 Some((edit, diags)) if diags.is_empty() => Some((module, edit)),
                 Some((_edit, diags)) => {
@@ -1089,9 +1103,19 @@ impl SlimeDb {
             let old_check = old.check;
             let old_index = old.index;
             let old_hir = old.hir;
+            let old_has_block_items = old_hir
+                .defs
+                .iter()
+                .any(|d| d.name.starts_with("__slime_local_"));
 
             match relower_module(old_hir, &module, edit, target.pointer_width()) {
-                Ok((hir, summary)) if summary.same_bindings => {
+                Ok((hir, summary))
+                    if summary.same_bindings
+                        && !old_has_block_items
+                        && !hir
+                            .defs
+                            .iter()
+                            .any(|d| d.name.starts_with("__slime_local_")) => {
                     let fp_diff = update_def_fingerprints_for_changed(
                         &mut old_fp,
                         &hir,
@@ -1170,34 +1194,25 @@ impl SlimeDb {
                                 ids.sort_unstable();
                                 ids
                             };
-                            let old_rechecked_ranges: Vec<(u32, u32)> = if summary.hir_delta == 0
-                                && rechecked_ids.len() == summary.replaced_ranges.len()
-                                && summary
-                                    .replaced_ranges
-                                    .iter()
-                                    .all(|(_, old_r, new_r)| old_r == new_r)
-                            {
-                                summary
-                                    .replaced_ranges
-                                    .iter()
-                                    .map(|(_, old_r, _)| (old_r.start, old_r.end))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let direct_count: u32 = old_rechecked_ranges
-                                .iter()
-                                .map(|&(s, e)| e.saturating_sub(s))
-                                .sum();
-                            if old_has_diags
-                                && (!signatures.is_empty()
-                                    || summary.hir_delta != 0
-                                    || old_rechecked_ranges.is_empty()
-                                    || direct_count > 512)
-                            {
+                            if old_has_diags {
                                 old_check_sigs = None;
                                 OwnedCheckOutcome::Fallback(old_check)
                             } else {
+                                let old_rechecked_ranges: Vec<(u32, u32)> = if summary.hir_delta == 0
+                                    && rechecked_ids.len() == summary.replaced_ranges.len()
+                                    && summary
+                                        .replaced_ranges
+                                        .iter()
+                                        .all(|(_, old_r, new_r)| old_r == new_r)
+                                {
+                                    summary
+                                        .replaced_ranges
+                                        .iter()
+                                        .map(|(_, old_r, _)| (old_r.start, old_r.end))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
                                 mir_changed_ids = Some(rechecked_ids.clone());
                                 match slime_check::check_module_same_bindings_owned(
                                     &hir,
@@ -1210,36 +1225,14 @@ impl SlimeDb {
                                     &old_rechecked_ranges,
                                     summary.hir_delta,
                                 ) {
-                                    OwnedCheckOutcome::Clean(mut res) if old_has_diags => {
-                                        if summary.byte_delta != 0 {
-                                            for d in res.diagnostics.as_mut_slice() {
-                                                shift_diagnostic_in_place(
-                                                    d,
-                                                    edit_old_range.end,
-                                                    summary.byte_delta,
-                                                );
-                                            }
-                                        }
-                                        OwnedCheckOutcome::Clean(res)
-                                    }
-                                    OwnedCheckOutcome::WithErrors { previous, .. }
-                                        if old_has_diags =>
-                                    {
-                                        old_check_sigs = None;
-                                        OwnedCheckOutcome::Fallback(*previous)
-                                    }
                                     OwnedCheckOutcome::Fallback(previous) => {
                                         old_check_sigs = None;
-                                        if old_has_diags {
-                                            OwnedCheckOutcome::Fallback(previous)
-                                        } else {
-                                            try_check_module_incremental_owned(
-                                                &hir,
-                                                previous,
-                                                &reuse.ranges,
-                                                None,
-                                            )
-                                        }
+                                        try_check_module_incremental_owned(
+                                            &hir,
+                                            previous,
+                                            &reuse.ranges,
+                                            None,
+                                        )
                                     }
                                     other => other,
                                 }
@@ -1294,6 +1287,11 @@ impl SlimeDb {
                                 Some(lr) => (lr.snap_edit.old_range.clone(), lr.snap_edit.byte_delta),
                                 None => (edit_old_range.clone(), summary.byte_delta),
                             };
+                            let specialization_overlaps_edit = previous.functions.iter().any(|f| {
+                                previous.specializations.contains_key(&f.name)
+                                    && f.span.start < mir_old_range.end
+                                    && f.span.end > mir_old_range.start
+                            });
                             let same = slime_lower::MirSameBindings {
                                 previous,
                                 definitions: &reuse.ids,
@@ -1304,7 +1302,10 @@ impl SlimeDb {
                             let only_fns = edit_old_items
                                 .as_deref()
                                 .is_some_and(|items| items.iter().all(|(_, _, _, is_fn)| *is_fn));
-                            if only_fns {
+                            // Specialization bodies cache spans relative to the template
+                            // source; an overlapping byte-shifting edit requires rebuilding them.
+                            let generic_shift = mir_byte_delta != 0 && specialization_overlaps_edit;
+                            if only_fns && !generic_shift {
                                 if let Some(fn_idx) = old_mir_fn_index.as_deref_mut() {
                                     let changed_ids = mir_changed_ids
                                         .as_deref()
@@ -1482,7 +1483,21 @@ impl SlimeDb {
                         let mut removed_fn_keys = Vec::with_capacity(old_items.len() + 2);
                         let mut reindex_ids = Vec::with_capacity(old_items.len() + 2);
                         let mut reindex_test_indices = Vec::new();
+                        let mut preserved = Vec::new();
                         for (did, sp, key, is_fn) in old_items {
+                            // Parser edits can include the untouched item next to
+                            // changed trivia. Respect the checker's reuse decision
+                            // only when every source byte in the item agrees.
+                            if *is_fn && recovery_idx_diff.is_none() && reuse.ids.contains(did) {
+                                if let Some(f) = hir.fns.get(did) {
+                                    let before = old_text.get(sp.start as usize..sp.end as usize);
+                                    let after = text.get(f.span.start as usize..f.span.end as usize);
+                                    if before.is_some() && before == after {
+                                        preserved.push((*sp, f.span));
+                                        continue;
+                                    }
+                                }
+                            }
                             edited_ids.insert(*did);
                             excluded_old_spans.push(*sp);
                             removed_fn_keys.push(key.clone());
@@ -1504,7 +1519,22 @@ impl SlimeDb {
                         }
                         let mut extra_reindexed = false;
                         // Fast path: when only edited items were not reused, skip scanning all functions.
-                        let only_edited_reindexed = reuse.ids.len()
+                        let user_fn_count = hir
+                            .fns
+                            .values()
+                            .filter(|f| !hir.is_std_def(f.def_id))
+                            .count();
+                        let reused_id_count = reuse
+                            .ids
+                            .iter()
+                            .filter(|id| {
+                                !hir
+                                    .fns
+                                    .get(id)
+                                    .is_some_and(|f| hir.is_std_def(f.def_id))
+                            })
+                            .count();
+                        let only_edited_reindexed = reused_id_count
                             + old_items.iter().filter(|(_, _, _, is_fn)| *is_fn).count()
                             + reindex_test_indices
                                 .iter()
@@ -1512,10 +1542,13 @@ impl SlimeDb {
                                     !edited_ids.contains(&hir.tests[tidx].def_id)
                                 })
                                 .count()
-                            == hir.fns.len() + hir.tests.len()
+                            == user_fn_count + hir.tests.len()
                             && old_items.iter().all(|(did, _, _, is_fn)| !*is_fn || !reuse.ids.contains(did));
                         if !only_edited_reindexed {
                             for f in hir.fns.values() {
+                                if hir.is_std_def(f.def_id) {
+                                    continue;
+                                }
                                 if !edited_ids.contains(&f.def_id) && !reuse.ids.contains(&f.def_id) {
                                     if let Some(sp) = invert_span(f.span) {
                                         excluded_old_spans.push(sp);
@@ -1548,7 +1581,7 @@ impl SlimeDb {
                             idx_local_delta,
                             &idx_excluded,
                             &removed_fn_keys,
-                            &summary.changed_defs,
+                            &preserved,
                             &reindex_ids,
                             &reindex_test_indices,
                             has_restored,
@@ -2012,6 +2045,7 @@ impl SlimeDb {
             _ => (signatures.clone(), bodies.clone()),
         };
 
+        let old_has_diags = reusable.is_some_and(|old| !old.check.diagnostics.is_empty());
         let mut reuse = reusable
             .filter(|old| {
                 old.target == target
@@ -2030,8 +2064,18 @@ impl SlimeDb {
                 )
             })
             .unwrap_or_default();
+        // Rekeyed declarations move diagnostic spans to unrelated offsets.
+        // With existing warnings or errors, recompute them against the fresh source.
+        if old_has_diags && reuse.def_remap.is_some() {
+            reuse = reuse::Reuse::default();
+        }
         if let Some(old) = reusable.filter(|_| !reuse.skip_module && !reuse.ranges.is_empty()) {
-            let changed: Vec<_> = hir.fns.keys().copied().filter(|id| !reuse.ids.contains(id)).collect();
+            let changed: Vec<_> = hir
+                .fns
+                .keys()
+                .copied()
+                .filter(|id| !reuse.ids.contains(id) && !hir.is_std_def(*id))
+                .collect();
             reuse.invalidate_caps(&hir, old.check, changed, old.rev_deps);
         }
         let use_owned_recovery = recovering_from_invalid
@@ -2383,10 +2427,15 @@ impl SlimeDb {
                 && old.check.call_type_args == check.call_type_args
         });
         let mut navigation_keys = reuse.keys.clone();
+        let user_fn_count = hir
+            .fns
+            .values()
+            .filter(|f| !hir.is_std_def(f.def_id))
+            .count();
         let already_covered = reuse.skip_module
             || !signatures.is_empty()
             || (same_bind
-                && reuse.keys.len() + bodies.len() >= hir.fns.len() + hir.tests.len());
+                && reuse.keys.len() + bodies.len() >= user_fn_count + hir.tests.len());
         if reuse.def_remap.is_none() && !already_covered {
             let reusable = prior.as_ref().map(|old| {
                 old.last_good
@@ -2636,6 +2685,19 @@ impl SlimeDb {
                 sources,
             );
             slime_diagnostics::synthesize_suggestions(&mut out, sources, &ctx);
+            // Diagnostic emission order depends on hash-map iteration in std-module
+            // loading and type collection. Keep published editor diagnostics stable.
+            out.sort_by(|a, b| {
+                let span = |d: &Diagnostic| {
+                    d.primary_span()
+                        .map_or((u32::MAX, u32::MAX, u32::MAX), |s| (s.file.0, s.start, s.end))
+                };
+                span(a)
+                    .cmp(&span(b))
+                    .then_with(|| a.code.map(|c| c.as_str()).cmp(&b.code.map(|c| c.as_str())))
+                    .then_with(|| a.message.cmp(&b.message))
+                    .then_with(|| a.severity.as_str().cmp(b.severity.as_str()))
+            });
         }
         out
     }
