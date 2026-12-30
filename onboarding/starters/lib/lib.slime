@@ -1,0 +1,23 @@
+//! {name} — embeddable Slime library for TypeScript/WASM and C ABI.
+
+@!budget(gzip_kb <= 50)
+
+@copy
+pub struct VecPair {
+    pub x: f32,
+    pub y: f32,
+}
+
+@export("slime_dot2")
+pub fn dot2(a: VecPair, b: VecPair) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+@export("slime_energy_x2")
+pub fn energy_x2(mass: i32, speed: i32) -> i32 {
+    mass * speed * speed
+}
+
+test "library math is exact" {
+    assert energy_x2(3, 4) == 48
+}

@@ -1276,3 +1276,20 @@ fn fmt_f32_json(v: f32) -> String {
         "null".to_owned()
     }
 }
+
+/// Returns the shared schema-v1 JSON explanation for a compiler error code (or `--list`).
+pub fn explain_json(query: &str) -> (bool, String) {
+    let trimmed = query.trim();
+    if trimmed == "--list" || trimmed.is_empty() {
+        return (true, slime_diagnostics::render_explain_list_json());
+    }
+    if let Some(entry) = slime_diagnostics::find_error_explanation(trimmed) {
+        return (true, slime_diagnostics::render_error_explanation_json(entry));
+    }
+    if let Some(topic) = slime_diagnostics::find_topic_explanation(trimmed) {
+        return (true, slime_diagnostics::render_topic_explanation_json(topic));
+    }
+    error_response(&format!(
+        "unknown error code or topic `{trimmed}` (pass a code such as `E0404`, a topic such as `ownership`, or `--list`)"
+    ))
+}

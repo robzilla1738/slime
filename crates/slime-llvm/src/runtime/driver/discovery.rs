@@ -121,7 +121,14 @@ pub(super) fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, Codege
     let data = exe.parent().and_then(Path::parent).map(|prefix| prefix.join("share/slime"));
     if option_env!("SLIME_PACKAGED").is_some() || data.as_ref().is_some_and(|path| path.is_dir()) {
         return data.map(|dir| dir.join("lib").join(lib_name)).filter(|path| path.is_file()).ok_or_else(|| {
-            CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
+            let expected_path = exe
+                .parent()
+                .and_then(Path::parent)
+                .map(|prefix| prefix.join("share/slime/lib").join(lib_name))
+                .map_or_else(|| format!("<sdk>/share/slime/lib/{lib_name}"), |p| p.display().to_string());
+            CodegenError::new(format!(
+                "installed Slime HTTP library is missing (expected `{expected_path}`). Reinstall or re-extract the matching Slime SDK archive (keeping `bin/` and `share/slime/` together), or run pure logic/WASM targets that do not link HTTP."
+            ))
         });
     }
     // Only source builds use Cargo. Let it validate fingerprints instead of
