@@ -1,0 +1,5 @@
+[package]
+name = "editor_policy"
+version = "0.1.0"
+edition = "0.4"
+entry = "src/main.slime"

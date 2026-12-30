@@ -5,6 +5,7 @@ pub mod caps;
 pub mod compute_graph;
 pub mod containment;
 pub mod debugger;
+pub mod embed;
 mod calls;
 mod conc;
 pub mod ffi;

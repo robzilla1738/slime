@@ -1,0 +1,143 @@
+//! Shared deterministic document-lint policy for X10 embedded host parity.
+//!
+//! Compiles unchanged across C (`--target c`), Safe Rust (`--target rust`),
+//! and WebAssembly/Browser (`--target web`) with zero heap allocation and zero
+//! host capabilities.
+
+@!budget(wasm_gz_kb <= 16)
+
+pub enum PolicyError {
+    EmptyInput,
+    LimitTooSmall,
+}
+
+@copy
+pub struct PolicyReport {
+    pub score: u32,
+    pub lines: u32,
+    pub trailing_ws: u32,
+    pub over_limit: u32,
+    pub bad_tabs: u32,
+    pub balance_err: u32,
+}
+
+/// Evaluates deterministic formatting and parenthesis-balance rules over `bytes`.
+@no_alloc
+@export
+pub fn evaluate_policy(bytes: [u8], max_line_len: u32) -> Result<PolicyReport, PolicyError> {
+    if max_line_len == 0u32 {
+        return Err(.LimitTooSmall)
+    }
+    let n = bytes.len()
+    if n == 0usize {
+        return Err(.EmptyInput)
+    }
+    let mut lines = 0u32
+    let mut line_len = 0u32
+    let mut last_ws = false
+    let mut trailing_ws = 0u32
+    let mut over_limit = 0u32
+    let mut bad_tabs = 0u32
+    let mut paren_depth = 0u32
+    let mut balance_err = 0u32
+
+    for i in 0usize..n {
+        let b = bytes[i]
+        if b == 10u8 {
+            lines = lines.wrapping_add(1u32)
+            if last_ws {
+                trailing_ws = trailing_ws.wrapping_add(1u32)
+            }
+            if line_len > max_line_len {
+                over_limit = over_limit.wrapping_add(1u32)
+            }
+            line_len = 0u32
+            last_ws = false
+        } else {
+            line_len = line_len.wrapping_add(1u32)
+            if b == 9u8 {
+                bad_tabs = bad_tabs.wrapping_add(1u32)
+                last_ws = true
+            } else if b == 32u8 {
+                last_ws = true
+            } else {
+                last_ws = false
+                if b == 40u8 {
+                    paren_depth = paren_depth.wrapping_add(1u32)
+                } else if b == 41u8 {
+                    if paren_depth == 0u32 {
+                        balance_err = balance_err.wrapping_add(1u32)
+                    } else {
+                        paren_depth = paren_depth - 1u32
+                    }
+                }
+            }
+        }
+    }
+
+    if line_len > 0u32 {
+        lines = lines.wrapping_add(1u32)
+        if last_ws {
+            trailing_ws = trailing_ws.wrapping_add(1u32)
+        }
+        if line_len > max_line_len {
+            over_limit = over_limit.wrapping_add(1u32)
+        }
+    }
+    balance_err = balance_err.wrapping_add(paren_depth)
+
+    let score = lines
+        .wrapping_mul(10u32)
+        .wrapping_add(trailing_ws.wrapping_mul(3u32))
+        .wrapping_add(over_limit.wrapping_mul(5u32))
+        .wrapping_add(bad_tabs.wrapping_mul(2u32))
+        .wrapping_add(balance_err.wrapping_mul(7u32))
+
+    Ok(PolicyReport {
+        score,
+        lines,
+        trailing_ws,
+        over_limit,
+        bad_tabs,
+        balance_err,
+    })
+}
+
+/// Computes the deterministic 32-bit FNV-1a checksum over `bytes`.
+@no_alloc
+@export
+pub fn policy_checksum(bytes: [u8]) -> u32 {
+    let mut h = 2166136261u32
+    let n = bytes.len()
+    for i in 0usize..n {
+        h = h ^ bytes[i].to_u32()
+        h = h.wrapping_mul(16777619u32)
+    }
+    h
+}
+
+test "policy reports clean, noisy, and invalid inputs deterministically" {
+    // "fn a() {\n\tlet x = (1 + 2 \n}\n" -> 3 lines, trailing_ws=1, over_limit=1 (max 10), bad_tabs=1, balance_err=1
+    let sample = [
+        102u8, 110u8, 32u8, 97u8, 40u8, 41u8, 32u8, 123u8, 10u8,
+        9u8, 108u8, 101u8, 116u8, 32u8, 120u8, 32u8, 61u8, 32u8, 40u8, 49u8, 32u8, 43u8, 32u8, 50u8, 32u8, 10u8,
+        125u8, 10u8,
+    ]
+    let r = evaluate_policy(sample, 10u32)?
+    assert r.lines == 3u32
+    assert r.trailing_ws == 1u32
+    assert r.over_limit == 1u32
+    assert r.bad_tabs == 1u32
+    assert r.balance_err == 1u32
+    assert r.score == 47u32
+
+    let clean = [104u8, 101u8, 108u8, 108u8, 111u8]
+    let rc = evaluate_policy(clean, 80u32)?
+    assert rc.lines == 1u32 && rc.score == 10u32
+    assert policy_checksum(clean) == 0x4f9f2cabu32
+
+    let err_empty = evaluate_policy([], 10u32)
+    assert err_empty.is_err()
+    let err_lim = evaluate_policy(clean, 0u32)
+    assert err_lim.is_err()
+}

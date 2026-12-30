@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Slime X10 Offline Plugin Editor Demo</title>
+</head>
+<body>
+  <h1>Slime X10 Embedded Policy Demo (Offline Wasm)</h1>
+  <pre id="out">Running...</pre>
+  <script type="module">
+    import { loadEditorPolicy } from "./editor_policy.mjs";
+    const out = document.getElementById("out");
+    try {
+      const wasmBytes = await (await fetch("./editor_policy.wasm")).arrayBuffer();
+      const policy = await loadEditorPolicy(new Uint8Array(wasmBytes));
+      const enc = new TextEncoder();
+      const sample = enc.encode("fn a() {\n\tlet x = (1 + 2 \n}\n");
+      const clean = enc.encode("hello");
+      const r1 = policy.evaluate_policy(sample, 10);
+      const r2 = policy.evaluate_policy(clean, 80);
+      const csum = "0x" + (policy.policy_checksum(clean) >>> 0).toString(16).padStart(8, "0");
+      out.textContent = JSON.stringify({ host: "browser_wasm", sample: r1.value, clean_score: r2.value.score, clean_checksum: csum }, null, 2);
+    } catch (err) {
+      out.textContent = "ERROR: " + err;
+    }
+  </script>
+</body>
+</html>
