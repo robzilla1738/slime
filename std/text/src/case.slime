@@ -1,0 +1,353 @@
+//! Full Unicode 17.0.0 case mapping, titlecasing, case folding, and locale-aware case rules.
+//! Supports `SpecialCasing.txt` unconditional expansions (e.g., `ß` -> `SS`, `ﬁ` -> `FI`),
+//! context-sensitive Greek Final_Sigma (`Σ` -> `ς`/`σ`), Turkish/Azerbaijani (`I`/`ı`/`İ`),
+//! Lithuanian (`More_Above`, `After_Soft_Dotted`, `Ì`/`Í`/`Ĩ`), and Dutch `IJ` titlecasing.
+
+use crate.data_case.{
+    casefold_common,
+    casefold_full_into,
+    is_case_ignorable,
+    is_cased,
+    is_ccc_230,
+    is_ccc_nonzero,
+    is_soft_dotted,
+    simple_lower,
+    simple_title,
+    simple_upper,
+    special_lower_into,
+    special_title_into,
+    special_upper_into,
+}
+use crate.decode.{decode_scalars_lossy, encode_scalars}
+
+/// Case-mapping locale tag.
+@copy
+pub enum CaseLocale {
+    Root,
+    Turkish,
+    Lithuanian,
+    Dutch,
+}
+
+/// Parses a BCP-47 language tag (e.g. `"tr"`, `"tr-TR"`, `"az"`, `"lt"`, `"nl"`) into a `CaseLocale`.
+pub fn parse_case_locale(tag: str) -> CaseLocale {
+    let b = tag.as_bytes()
+    if b.len() >= 2usize {
+        let c0 = if b[0] >= 65u8 && b[0] <= 90u8 { b[0] + 32u8 } else { b[0] }
+        let c1 = if b[1] >= 65u8 && b[1] <= 90u8 { b[1] + 32u8 } else { b[1] }
+        let sep = b.len() == 2usize || b[2] == 45u8 || b[2] == 95u8
+        if sep {
+            if (c0 == 116u8 && c1 == 114u8) || (c0 == 97u8 && c1 == 122u8) {
+                return .Turkish
+            }
+            if c0 == 108u8 && c1 == 116u8 {
+                return .Lithuanian
+            }
+            if c0 == 110u8 && c1 == 108u8 {
+                return .Dutch
+            }
+        }
+    }
+    .Root
+}
+
+@no_alloc
+fn is_final_sigma(cps: [u32], idx: usize) -> bool {
+    let mut has_before = false
+    let mut i = idx
+    while i > 0usize {
+        i -= 1usize
+        let c = cps[i]
+        if is_case_ignorable(c) {
+            continue
+        }
+        has_before = is_cased(c)
+        break
+    }
+    if !has_before {
+        return false
+    }
+    let mut j = idx + 1usize
+    while j < cps.len() {
+        let c = cps[j]
+        if is_case_ignorable(c) {
+            j += 1usize
+            continue
+        }
+        return !is_cased(c)
+    }
+    true
+}
+
+@no_alloc
+fn is_after_i(cps: [u32], idx: usize) -> bool {
+    let mut i = idx
+    while i > 0usize {
+        i -= 1usize
+        let c = cps[i]
+        if c == 0x0049u32 { return true }
+        if !is_ccc_nonzero(c) || is_ccc_230(c) { return false }
+    }
+    false
+}
+
+@no_alloc
+fn is_before_dot(cps: [u32], idx: usize) -> bool {
+    let mut j = idx + 1usize
+    while j < cps.len() {
+        let c = cps[j]
+        if c == 0x0307u32 { return true }
+        if !is_ccc_nonzero(c) || is_ccc_230(c) { return false }
+        j += 1usize
+    }
+    false
+}
+
+@no_alloc
+fn is_more_above(cps: [u32], idx: usize) -> bool {
+    let mut j = idx + 1usize
+    while j < cps.len() {
+        let c = cps[j]
+        if is_ccc_230(c) { return true }
+        if !is_ccc_nonzero(c) { return false }
+        j += 1usize
+    }
+    false
+}
+
+@no_alloc
+fn is_after_soft_dotted(cps: [u32], idx: usize) -> bool {
+    let mut i = idx
+    while i > 0usize {
+        i -= 1usize
+        let c = cps[i]
+        if is_soft_dotted(c) { return true }
+        if !is_ccc_nonzero(c) || is_ccc_230(c) { return false }
+    }
+    false
+}
+
+fn push_lower_at(cps: [u32], idx: usize, locale: CaseLocale, mut out: Vec<u32>) {
+    let cp = cps[idx]
+    // Context-sensitive Turkish / Azerbaijani rules (SpecialCasing.txt).
+    if locale == .Turkish {
+        if cp == 0x0130u32 {
+            out.push(0x0069u32)
+            return
+        }
+        if cp == 0x0307u32 && is_after_i(cps, idx) {
+            return
+        }
+        if cp == 0x0049u32 && !is_before_dot(cps, idx) {
+            out.push(0x0131u32)
+            return
+        }
+    }
+    // Context-sensitive Lithuanian rules (SpecialCasing.txt).
+    if locale == .Lithuanian {
+        if cp == 0x00ccu32 {
+            out.push(0x0069u32)
+            out.push(0x0307u32)
+            out.push(0x0300u32)
+            return
+        }
+        if cp == 0x00cdu32 {
+            out.push(0x0069u32)
+            out.push(0x0307u32)
+            out.push(0x0301u32)
+            return
+        }
+        if cp == 0x0128u32 {
+            out.push(0x0069u32)
+            out.push(0x0307u32)
+            out.push(0x0303u32)
+            return
+        }
+        if cp == 0x0307u32 && is_after_soft_dotted(cps, idx) {
+            return
+        }
+        if is_more_above(cps, idx) {
+            if cp == 0x0049u32 {
+                out.push(0x0069u32)
+                out.push(0x0307u32)
+                return
+            }
+            if cp == 0x004au32 {
+                out.push(0x006au32)
+                out.push(0x0307u32)
+                return
+            }
+            if cp == 0x012eu32 {
+                out.push(0x012fu32)
+                out.push(0x0307u32)
+                return
+            }
+        }
+    }
+    // Greek Final_Sigma rule.
+    if cp == 0x03a3u32 && is_final_sigma(cps, idx) {
+        out.push(0x03c2u32)
+        return
+    }
+    let mut buf = [0u32; 8]
+    let n = special_lower_into(cp, mut buf)
+    if n > 0usize {
+        for i in 0usize..n {
+            out.push(buf[i])
+        }
+        return
+    }
+    out.push(simple_lower(cp))
+}
+
+fn push_upper_at(cp: u32, locale: CaseLocale, mut out: Vec<u32>) {
+    if locale == .Turkish && cp == 0x0069u32 {
+        out.push(0x0130u32)
+        return
+    }
+    let mut buf = [0u32; 8]
+    let n = special_upper_into(cp, mut buf)
+    if n > 0usize {
+        for i in 0usize..n {
+            out.push(buf[i])
+        }
+        return
+    }
+    out.push(simple_upper(cp))
+}
+
+fn push_title_at(cp: u32, locale: CaseLocale, mut out: Vec<u32>) {
+    if locale == .Turkish && cp == 0x0069u32 {
+        out.push(0x0130u32)
+        return
+    }
+    let mut buf = [0u32; 8]
+    let n = special_title_into(cp, mut buf)
+    if n > 0usize {
+        for i in 0usize..n {
+            out.push(buf[i])
+        }
+        return
+    }
+    out.push(simple_title(cp))
+}
+
+/// Converts `s` to Unicode lowercase using the specified locale.
+pub fn to_lowercase_locale(s: str, locale: CaseLocale) -> String {
+    let cps = decode_scalars_lossy(s)
+    let mut out: Vec<u32> = Vec.new()
+    for i in 0usize..cps.len() {
+        push_lower_at(cps.as_slice(), i, locale, mut out)
+    }
+    encode_scalars(out.as_slice())
+}
+
+/// Converts `s` to Unicode lowercase (locale-independent root rules).
+pub fn to_lowercase(s: str) -> String {
+    to_lowercase_locale(s, .Root)
+}
+
+/// Converts `s` to Unicode uppercase using the specified locale.
+pub fn to_uppercase_locale(s: str, locale: CaseLocale) -> String {
+    let cps = decode_scalars_lossy(s)
+    let mut out: Vec<u32> = Vec.new()
+    for i in 0usize..cps.len() {
+        push_upper_at(cps[i], locale, mut out)
+    }
+    encode_scalars(out.as_slice())
+}
+
+/// Converts `s` to Unicode uppercase (locale-independent root rules).
+pub fn to_uppercase(s: str) -> String {
+    to_uppercase_locale(s, .Root)
+}
+
+/// Converts `s` to Unicode word-boundary titlecase using the specified locale.
+pub fn to_titlecase_locale(s: str, locale: CaseLocale) -> String {
+    let cps = decode_scalars_lossy(s)
+    let mut out: Vec<u32> = Vec.new()
+    let mut at_start = true
+    let mut i = 0usize
+    while i < cps.len() {
+        let cp = cps[i]
+        if is_cased(cp) {
+            if at_start {
+                if locale == .Dutch && (cp == 0x0069u32 || cp == 0x0049u32) && i + 1usize < cps.len() {
+                    let nx = cps[i + 1usize]
+                    if nx == 0x006au32 || nx == 0x004au32 {
+                        out.push(0x0049u32)
+                        out.push(0x004au32)
+                        at_start = false
+                        i += 2usize
+                        continue
+                    }
+                }
+                push_title_at(cp, locale, mut out)
+                at_start = false
+            } else {
+                push_lower_at(cps.as_slice(), i, locale, mut out)
+            }
+        } else {
+            out.push(cp)
+            if !is_case_ignorable(cp) {
+                at_start = true
+            }
+        }
+        i += 1usize
+    }
+    encode_scalars(out.as_slice())
+}
+
+/// Converts `s` to Unicode word-boundary titlecase (locale-independent root rules).
+pub fn to_titlecase(s: str) -> String {
+    to_titlecase_locale(s, .Root)
+}
+
+/// Appends the full Unicode casefold (`C + F`, or `T` when `turkish` is true) of `cp` to `out`.
+pub fn push_casefold_scalar(cp: u32, turkish: bool, mut out: Vec<u32>) {
+    if turkish {
+        if cp == 0x0049u32 {
+            out.push(0x0131u32)
+            return
+        }
+        if cp == 0x0130u32 {
+            out.push(0x0069u32)
+            return
+        }
+    }
+    let mut buf = [0u32; 8]
+    let n = casefold_full_into(cp, mut buf)
+    if n > 0usize {
+        for i in 0usize..n {
+            out.push(buf[i])
+        }
+        return
+    }
+    out.push(casefold_common(cp))
+}
+
+/// Returns the full Unicode case-folded form (`CaseFolding.txt` `C + F`, plus `T` for Turkish).
+pub fn casefold_locale(s: str, locale: CaseLocale) -> String {
+    let cps = decode_scalars_lossy(s)
+    let tr = locale == .Turkish
+    let mut out: Vec<u32> = Vec.new()
+    for i in 0usize..cps.len() {
+        push_casefold_scalar(cps[i], tr, mut out)
+    }
+    encode_scalars(out.as_slice())
+}
+
+/// Returns the full Unicode case-folded form (`CaseFolding.txt` `C + F`).
+pub fn casefold(s: str) -> String {
+    casefold_locale(s, .Root)
+}
+
+/// Compares two strings for full Unicode case-insensitive equality (`C + F`, plus `T` for Turkish).
+pub fn eq_ignore_case_locale(a: str, b: str, locale: CaseLocale) -> bool {
+    casefold_locale(a, locale).as_str() == casefold_locale(b, locale).as_str()
+}
+
+/// Compares two strings for locale-independent full Unicode case-insensitive equality.
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    eq_ignore_case_locale(a, b, .Root)
+}

@@ -1,0 +1,1961 @@
+//! Pure freestanding `@no_alloc` cryptography library for Slime (`D05`).
+//! Safety-by-default surface: no MD5, SHA-1, DES, 3DES, RC4, ECB, CBC, raw RSA,
+//! unauthenticated encryption, custom curve parameters, or early-exit comparisons.
+//! Primitives (matching exact FIPS / RFC specifications, zero lookup tables,
+//! zero secret-dependent branches, indices, divisions, remainders, or shifts):
+//! - Constant-time equality, selection, and best-effort zeroization helpers
+//! - SHA-256 and SHA-512 (FIPS 180-4)
+//! - HMAC-SHA256 (RFC 2104) with 32-byte typed keys
+//! - HKDF-SHA256 (RFC 5869, bounded to 255 * 32 = 8160 output bytes)
+//! - ChaCha20-Poly1305 AEAD (RFC 8439) with monotone non-wrapping `NonceGen`
+//! - X25519 key agreement (RFC 7748) rejecting all-zero low-order shared secrets
+//! - Ed25519 signatures (RFC 8032) rejecting non-canonical S >= L, y >= p, and
+//! small-order public keys / R encodings
+//! Provenance note: On native hosts, `std/crypto_native/slime_crypto_openssl.c`
+//! delegates directly to OpenSSL `libcrypto`. This pure-Slime module provides
+//! portable execution across VM, Cranelift JIT, LLVM native, and Wasm32 and is
+//! differentially cross-checked against OpenSSL. An outside cryptography audit
+//! remains open (see `std/crypto/AUDIT.md`).
+
+// ---------------------------------------------------------------------------
+// Strongly-typed non-interchangeable wrappers
+// ---------------------------------------------------------------------------
+@copy
+pub enum CryptoError {
+    InvalidTag,
+    InvalidKey,
+    InvalidLength,
+    LowOrderPoint,
+    InvalidSignature,
+    NonceExhausted,
+    RngUnavailable,
+    InternalError,
+}
+
+@copy
+pub struct Digest32 {
+    pub bytes: [u8; 32],
+}
+
+@copy
+pub struct Digest64 {
+    pub bytes: [u8; 64],
+}
+
+@copy
+pub struct Tag16 {
+    pub bytes: [u8; 16],
+}
+
+@copy
+pub struct Nonce12 {
+    pub bytes: [u8; 12],
+}
+
+@copy
+pub struct PublicKey32 {
+    pub bytes: [u8; 32],
+}
+
+@copy
+pub struct Signature64 {
+    pub bytes: [u8; 64],
+}
+
+/// 32-byte symmetric key backed by `Secret<[u8; 32]>` so printing, early
+/// comparison, secret-dependent branching, indexing, and recording are refused
+/// statically by `slime-check`.
+pub struct Key32 {
+    raw: Secret<[u8; 32]>,
+}
+
+impl Key32 {
+    pub fn from_secret(raw: Secret<[u8; 32]>) -> Key32 {
+        Key32 { raw: raw }
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Key32 {
+        Key32 { raw: Secret.new(bytes) }
+    }
+}
+
+/// 32-byte asymmetric private key / Ed25519 seed backed by `Secret<[u8; 32]>`.
+pub struct SecretKey32 {
+    raw: Secret<[u8; 32]>,
+}
+
+impl SecretKey32 {
+    pub fn from_secret(raw: Secret<[u8; 32]>) -> SecretKey32 {
+        SecretKey32 { raw: raw }
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> SecretKey32 {
+        SecretKey32 { raw: Secret.new(bytes) }
+    }
+}
+
+/// Monotone 96-bit AEAD nonce generator (32-bit domain prefix || 64-bit counter).
+/// Refuses to wrap or reuse a nonce after emitting `counter = u64::MAX`.
+/// Intentionally non-`@copy` so moving a generator cannot duplicate its counter.
+pub struct NonceGen {
+    prefix: u32,
+    counter: u64,
+    exhausted: bool,
+}
+
+impl NonceGen {
+    @no_alloc
+    pub fn new(prefix: u32) -> NonceGen {
+        NonceGen { prefix: prefix, counter: 0u64, exhausted: false }
+    }
+
+    @no_alloc
+    pub fn next(mut self) -> Result<Nonce12, CryptoError> {
+        if self.exhausted {
+            return Err(CryptoError.NonceExhausted)
+        }
+        let mut out: [u8; 12] = [0u8; 12]
+        out[0usize] = (self.prefix >> 24u32 & 0xffu32).to_u8()
+        out[1usize] = (self.prefix >> 16u32 & 0xffu32).to_u8()
+        out[2usize] = (self.prefix >> 8u32 & 0xffu32).to_u8()
+        out[3usize] = (self.prefix & 0xffu32).to_u8()
+        out[4usize] = (self.counter >> 56u32 & 0xffu64).to_u8()
+        out[5usize] = (self.counter >> 48u32 & 0xffu64).to_u8()
+        out[6usize] = (self.counter >> 40u32 & 0xffu64).to_u8()
+        out[7usize] = (self.counter >> 32u32 & 0xffu64).to_u8()
+        out[8usize] = (self.counter >> 24u32 & 0xffu64).to_u8()
+        out[9usize] = (self.counter >> 16u32 & 0xffu64).to_u8()
+        out[10usize] = (self.counter >> 8u32 & 0xffu64).to_u8()
+        out[11usize] = (self.counter & 0xffu64).to_u8()
+        if self.counter == 18446744073709551615u64 {
+            self.exhausted = true
+        } else {
+            self.counter = self.counter.wrapping_add(1u64)
+        }
+        Ok(Nonce12 { bytes: out })
+    }
+}
+
+/// Constant-time select: returns `a` if `flag == 1u8`, `b` if `flag == 0u8`.
+// ---------------------------------------------------------------------------
+// Constant-time primitives (branchless, zero tables, zero variable shifts)
+// ---------------------------------------------------------------------------
+@no_alloc
+pub fn ct_select_u8(flag: u8, a: u8, b: u8) -> u8 {
+    let mask = 0u8.wrapping_sub(flag & 1u8)
+    a & mask | b & (mask ^ 0xffu8)
+}
+
+@no_alloc
+pub fn ct_select_u32(flag: u8, a: u32, b: u32) -> u32 {
+    let mask = 0u32.wrapping_sub((flag & 1u8).to_u32())
+    a & mask | b & (mask ^ 0xffffffffu32)
+}
+
+@no_alloc
+pub fn ct_select_u64(flag: u8, a: u64, b: u64) -> u64 {
+    let mask = 0u64.wrapping_sub((flag & 1u8).to_u64())
+    a & mask | b & (mask ^ 0xffffffffffffffffu64)
+}
+
+/// Returns `1u8` iff `x == 0u8`, `0u8` otherwise, without branches or `==`.
+@no_alloc
+pub fn ct_is_zero_u8(x: u8) -> u8 {
+    let v = x.to_u32()
+    ((v | 0u32.wrapping_sub(v)) >> 31u32 ^ 1u32).to_u8()
+}
+
+/// Branchless 16-byte equality returning `1u8` iff all 16 bytes match.
+@no_alloc
+pub fn ct_eq_16_bit(a: [u8; 16], b: [u8; 16]) -> u8 {
+    let mut diff: u8 = 0u8
+    for i in 0usize..16usize {
+        diff = diff | a[i] ^ b[i]
+    }
+    ct_is_zero_u8(diff)
+}
+
+@no_alloc
+pub fn ct_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
+    ct_eq_16_bit(a, b) == 1u8
+}
+
+/// Branchless 32-byte equality returning `1u8` iff all 32 bytes match.
+@no_alloc
+pub fn ct_eq_32_bit(a: [u8; 32], b: [u8; 32]) -> u8 {
+    let mut diff: u8 = 0u8
+    for i in 0usize..32usize {
+        diff = diff | a[i] ^ b[i]
+    }
+    ct_is_zero_u8(diff)
+}
+
+@no_alloc
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    ct_eq_32_bit(a, b) == 1u8
+}
+
+/// Constant-time slice equality (length itself is public; compares every byte
+/// without early exit when lengths match).
+@no_alloc
+pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut diff: u8 = 0u8
+    for i in 0usize..a.len() {
+        diff = diff | a[i] ^ b[i]
+    }
+    ct_is_zero_u8(diff) == 1u8
+}
+
+/// Best-effort byte-slice zeroization in pure Slime (for guaranteed non-elided
+/// cleansing on native hosts, use `slime_crypto_zero` / `OPENSSL_cleanse`).
+@no_alloc
+pub fn ct_zero_bytes(mut buf: [u8]) {
+    for i in 0usize..buf.len() {
+        buf[i] = 0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian & big-endian word helpers
+// ---------------------------------------------------------------------------
+@no_alloc
+fn rotr32(x: u32, n: u32) -> u32 {
+    x >> n | x << 32u32 - n
+}
+
+@no_alloc
+fn rotl32(x: u32, n: u32) -> u32 {
+    x << n | x >> 32u32 - n
+}
+
+@no_alloc
+fn rotr64(x: u64, n: u32) -> u64 {
+    x >> n | x << 64u32 - n
+}
+
+@no_alloc
+fn load_be32(b: [u8], off: usize) -> u32 {
+    b[off].to_u32() << 24u32 | b[off + 1usize].to_u32() << 16u32 | b[off + 2usize].to_u32() << 8u32 | b[off + 3usize].to_u32()
+}
+
+@no_alloc
+fn store_be32(mut out: [u8], off: usize, v: u32) {
+    out[off] = (v >> 24u32 & 0xffu32).to_u8()
+    out[off + 1usize] = (v >> 16u32 & 0xffu32).to_u8()
+    out[off + 2usize] = (v >> 8u32 & 0xffu32).to_u8()
+    out[off + 3usize] = (v & 0xffu32).to_u8()
+}
+
+@no_alloc
+fn load_le32(b: [u8], off: usize) -> u32 {
+    b[off].to_u32() | b[off + 1usize].to_u32() << 8u32 | b[off + 2usize].to_u32() << 16u32 | b[off + 3usize].to_u32() << 24u32
+}
+
+@no_alloc
+fn store_le32(mut out: [u8], off: usize, v: u32) {
+    out[off] = (v & 0xffu32).to_u8()
+    out[off + 1usize] = (v >> 8u32 & 0xffu32).to_u8()
+    out[off + 2usize] = (v >> 16u32 & 0xffu32).to_u8()
+    out[off + 3usize] = (v >> 24u32 & 0xffu32).to_u8()
+}
+
+@no_alloc
+fn load_be64(b: [u8], off: usize) -> u64 {
+    b[off].to_u64() << 56u32 | b[off + 1usize].to_u64() << 48u32 | b[off + 2usize].to_u64() << 40u32 | b[off + 3usize].to_u64() << 32u32 | b[off + 4usize].to_u64() << 24u32 | b[off + 5usize].to_u64() << 16u32 | b[off + 6usize].to_u64() << 8u32 | b[off + 7usize].to_u64()
+}
+
+@no_alloc
+fn store_be64(mut out: [u8], off: usize, v: u64) {
+    out[off] = (v >> 56u32 & 0xffu64).to_u8()
+    out[off + 1usize] = (v >> 48u32 & 0xffu64).to_u8()
+    out[off + 2usize] = (v >> 40u32 & 0xffu64).to_u8()
+    out[off + 3usize] = (v >> 32u32 & 0xffu64).to_u8()
+    out[off + 4usize] = (v >> 24u32 & 0xffu64).to_u8()
+    out[off + 5usize] = (v >> 16u32 & 0xffu64).to_u8()
+    out[off + 6usize] = (v >> 8u32 & 0xffu64).to_u8()
+    out[off + 7usize] = (v & 0xffu64).to_u8()
+}
+
+@no_alloc
+fn load_le64(b: [u8], off: usize) -> u64 {
+    b[off].to_u64() | b[off + 1usize].to_u64() << 8u32 | b[off + 2usize].to_u64() << 16u32 | b[off + 3usize].to_u64() << 24u32 | b[off + 4usize].to_u64() << 32u32 | b[off + 5usize].to_u64() << 40u32 | b[off + 6usize].to_u64() << 48u32 | b[off + 7usize].to_u64() << 56u32
+}
+
+@no_alloc
+fn store_le64(mut out: [u8], off: usize, v: u64) {
+    out[off] = (v & 0xffu64).to_u8()
+    out[off + 1usize] = (v >> 8u32 & 0xffu64).to_u8()
+    out[off + 2usize] = (v >> 16u32 & 0xffu64).to_u8()
+    out[off + 3usize] = (v >> 24u32 & 0xffu64).to_u8()
+    out[off + 4usize] = (v >> 32u32 & 0xffu64).to_u8()
+    out[off + 5usize] = (v >> 40u32 & 0xffu64).to_u8()
+    out[off + 6usize] = (v >> 48u32 & 0xffu64).to_u8()
+    out[off + 7usize] = (v >> 56u32 & 0xffu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// FIPS 180-4 SHA-256
+// ---------------------------------------------------------------------------
+const SHA256_K: [u32; 64] = [0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32, 0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32, 0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32, 0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32, 0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32, 0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32, 0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32, 0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32]
+
+@copy
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    @no_alloc
+    pub fn new() -> Sha256 {
+        Sha256 {
+            h: [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32],
+            buf: [0u8; 64],
+            buf_len: 0usize,
+            total_len: 0u64,
+        }
+    }
+
+    @no_alloc
+    fn compress(mut self, block: [u8]) {
+        let mut w: [u32; 64] = [0u32; 64]
+        for i in 0usize..16usize {
+            w[i] = load_be32(block, i * 4usize)
+        }
+        for i in 16usize..64usize {
+            let s0 = rotr32(w[i - 15usize], 7u32) ^ rotr32(w[i - 15usize], 18u32) ^ w[i - 15usize] >> 3u32
+            let s1 = rotr32(w[i - 2usize], 17u32) ^ rotr32(w[i - 2usize], 19u32) ^ w[i - 2usize] >> 10u32
+            w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+        }
+        let mut a = self.h[0usize]
+        let mut b = self.h[1usize]
+        let mut c = self.h[2usize]
+        let mut d = self.h[3usize]
+        let mut e = self.h[4usize]
+        let mut f = self.h[5usize]
+        let mut g = self.h[6usize]
+        let mut hh = self.h[7usize]
+        for i in 0usize..64usize {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = e & f ^ (e ^ 0xffffffffu32) & g
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = a & b ^ a & c ^ b & c
+            let t2 = s0.wrapping_add(maj)
+            hh = g
+            g = f
+            f = e
+            e = d.wrapping_add(t1)
+            d = c
+            c = b
+            b = a
+            a = t1.wrapping_add(t2)
+        }
+        self.h[0usize] = self.h[0usize].wrapping_add(a)
+        self.h[1usize] = self.h[1usize].wrapping_add(b)
+        self.h[2usize] = self.h[2usize].wrapping_add(c)
+        self.h[3usize] = self.h[3usize].wrapping_add(d)
+        self.h[4usize] = self.h[4usize].wrapping_add(e)
+        self.h[5usize] = self.h[5usize].wrapping_add(f)
+        self.h[6usize] = self.h[6usize].wrapping_add(g)
+        self.h[7usize] = self.h[7usize].wrapping_add(hh)
+    }
+
+    @no_alloc
+    pub fn update(mut self, data: [u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len().to_u64())
+        let mut i = 0usize
+        while i < data.len() {
+            self.buf[self.buf_len] = data[i]
+            self.buf_len += 1usize
+            if self.buf_len == 64usize {
+                let blk = self.buf
+                self.compress(blk.as_slice())
+                self.buf_len = 0usize
+            }
+            i += 1usize
+        }
+    }
+
+    @no_alloc
+    pub fn finish(mut self) -> Digest32 {
+        let bits = self.total_len << 3u32
+        self.buf[self.buf_len] = 0x80u8
+        self.buf_len += 1usize
+        if self.buf_len > 56usize {
+            while self.buf_len < 64usize {
+                self.buf[self.buf_len] = 0u8
+                self.buf_len += 1usize
+            }
+            let blk = self.buf
+            self.compress(blk.as_slice())
+            self.buf_len = 0usize
+        }
+        while self.buf_len < 56usize {
+            self.buf[self.buf_len] = 0u8
+            self.buf_len += 1usize
+        }
+        store_be64(mut self.buf[0usize..64usize], 56usize, bits)
+        let blk = self.buf
+        self.compress(blk.as_slice())
+        let mut out: [u8; 32] = [0u8; 32]
+        for i in 0usize..8usize {
+            store_be32(mut out[0usize..32usize], i * 4usize, self.h[i])
+        }
+        Digest32 { bytes: out }
+    }
+}
+
+@no_alloc
+pub fn sha256(data: [u8]) -> Digest32 {
+    let mut h = Sha256.new()
+    h.update(data)
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// FIPS 180-4 SHA-512 (required by Ed25519 RFC 8032 and exposed safely)
+// ---------------------------------------------------------------------------
+const SHA512_K: [u64; 80] = [0x428a2f98d728ae22u64, 0x7137449123ef65cdu64, 0xb5c0fbcfec4d3b2fu64, 0xe9b5dba58189dbbcu64, 0x3956c25bf348b538u64, 0x59f111f1b605d019u64, 0x923f82a4af194f9bu64, 0xab1c5ed5da6d8118u64, 0xd807aa98a3030242u64, 0x12835b0145706fbeu64, 0x243185be4ee4b28cu64, 0x550c7dc3d5ffb4e2u64, 0x72be5d74f27b896fu64, 0x80deb1fe3b1696b1u64, 0x9bdc06a725c71235u64, 0xc19bf174cf692694u64, 0xe49b69c19ef14ad2u64, 0xefbe4786384f25e3u64, 0x0fc19dc68b8cd5b5u64, 0x240ca1cc77ac9c65u64, 0x2de92c6f592b0275u64, 0x4a7484aa6ea6e483u64, 0x5cb0a9dcbd41fbd4u64, 0x76f988da831153b5u64, 0x983e5152ee66dfabu64, 0xa831c66d2db43210u64, 0xb00327c898fb213fu64, 0xbf597fc7beef0ee4u64, 0xc6e00bf33da88fc2u64, 0xd5a79147930aa725u64, 0x06ca6351e003826fu64, 0x142929670a0e6e70u64, 0x27b70a8546d22ffcu64, 0x2e1b21385c26c926u64, 0x4d2c6dfc5ac42aedu64, 0x53380d139d95b3dfu64, 0x650a73548baf63deu64, 0x766a0abb3c77b2a8u64, 0x81c2c92e47edaee6u64, 0x92722c851482353bu64, 0xa2bfe8a14cf10364u64, 0xa81a664bbc423001u64, 0xc24b8b70d0f89791u64, 0xc76c51a30654be30u64, 0xd192e819d6ef5218u64, 0xd69906245565a910u64, 0xf40e35855771202au64, 0x106aa07032bbd1b8u64, 0x19a4c116b8d2d0c8u64, 0x1e376c085141ab53u64, 0x2748774cdf8eeb99u64, 0x34b0bcb5e19b48a8u64, 0x391c0cb3c5c95a63u64, 0x4ed8aa4ae3418acbu64, 0x5b9cca4f7763e373u64, 0x682e6ff3d6b2b8a3u64, 0x748f82ee5defb2fcu64, 0x78a5636f43172f60u64, 0x84c87814a1f0ab72u64, 0x8cc702081a6439ecu64, 0x90befffa23631e28u64, 0xa4506cebde82bde9u64, 0xbef9a3f7b2c67915u64, 0xc67178f2e372532bu64, 0xca273eceea26619cu64, 0xd186b8c721c0c207u64, 0xeada7dd6cde0eb1eu64, 0xf57d4f7fee6ed178u64, 0x06f067aa72176fbau64, 0x0a637dc5a2c898a6u64, 0x113f9804bef90daeu64, 0x1b710b35131c471bu64, 0x28db77f523047d84u64, 0x32caab7b40c72493u64, 0x3c9ebe0a15c9bebcu64, 0x431d67c49c100d4cu64, 0x4cc5d4becb3e42b6u64, 0x597f299cfc657e2au64, 0x5fcb6fab3ad6faecu64, 0x6c44198c4a475817u64]
+
+@copy
+pub struct Sha512 {
+    h: [u64; 8],
+    buf: [u8; 128],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha512 {
+    @no_alloc
+    pub fn new() -> Sha512 {
+        Sha512 {
+            h: [0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64, 0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64, 0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64, 0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64],
+            buf: [0u8; 128],
+            buf_len: 0usize,
+            total_len: 0u64,
+        }
+    }
+
+    @no_alloc
+    fn compress(mut self, block: [u8]) {
+        let mut w: [u64; 80] = [0u64; 80]
+        for i in 0usize..16usize {
+            w[i] = load_be64(block, i * 8usize)
+        }
+        for i in 16usize..80usize {
+            let s0 = rotr64(w[i - 15usize], 1u32) ^ rotr64(w[i - 15usize], 8u32) ^ w[i - 15usize] >> 7u32
+            let s1 = rotr64(w[i - 2usize], 19u32) ^ rotr64(w[i - 2usize], 61u32) ^ w[i - 2usize] >> 6u32
+            w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+        }
+        let mut a = self.h[0usize]
+        let mut b = self.h[1usize]
+        let mut c = self.h[2usize]
+        let mut d = self.h[3usize]
+        let mut e = self.h[4usize]
+        let mut f = self.h[5usize]
+        let mut g = self.h[6usize]
+        let mut hh = self.h[7usize]
+        for i in 0usize..80usize {
+            let s1 = rotr64(e, 14u32) ^ rotr64(e, 18u32) ^ rotr64(e, 41u32)
+            let ch = e & f ^ (e ^ 0xffffffffffffffffu64) & g
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i])
+            let s0 = rotr64(a, 28u32) ^ rotr64(a, 34u32) ^ rotr64(a, 39u32)
+            let maj = a & b ^ a & c ^ b & c
+            let t2 = s0.wrapping_add(maj)
+            hh = g
+            g = f
+            f = e
+            e = d.wrapping_add(t1)
+            d = c
+            c = b
+            b = a
+            a = t1.wrapping_add(t2)
+        }
+        self.h[0usize] = self.h[0usize].wrapping_add(a)
+        self.h[1usize] = self.h[1usize].wrapping_add(b)
+        self.h[2usize] = self.h[2usize].wrapping_add(c)
+        self.h[3usize] = self.h[3usize].wrapping_add(d)
+        self.h[4usize] = self.h[4usize].wrapping_add(e)
+        self.h[5usize] = self.h[5usize].wrapping_add(f)
+        self.h[6usize] = self.h[6usize].wrapping_add(g)
+        self.h[7usize] = self.h[7usize].wrapping_add(hh)
+    }
+
+    @no_alloc
+    pub fn update(mut self, data: [u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len().to_u64())
+        let mut i = 0usize
+        while i < data.len() {
+            self.buf[self.buf_len] = data[i]
+            self.buf_len += 1usize
+            if self.buf_len == 128usize {
+                let blk = self.buf
+                self.compress(blk.as_slice())
+                self.buf_len = 0usize
+            }
+            i += 1usize
+        }
+    }
+
+    @no_alloc
+    pub fn finish(mut self) -> Digest64 {
+        let bits_lo = self.total_len << 3u32
+        let bits_hi = self.total_len >> 61u32
+        self.buf[self.buf_len] = 0x80u8
+        self.buf_len += 1usize
+        if self.buf_len > 112usize {
+            while self.buf_len < 128usize {
+                self.buf[self.buf_len] = 0u8
+                self.buf_len += 1usize
+            }
+            let blk = self.buf
+            self.compress(blk.as_slice())
+            self.buf_len = 0usize
+        }
+        while self.buf_len < 112usize {
+            self.buf[self.buf_len] = 0u8
+            self.buf_len += 1usize
+        }
+        store_be64(mut self.buf[0usize..128usize], 112usize, bits_hi)
+        store_be64(mut self.buf[0usize..128usize], 120usize, bits_lo)
+        let blk = self.buf
+        self.compress(blk.as_slice())
+        let mut out: [u8; 64] = [0u8; 64]
+        for i in 0usize..8usize {
+            store_be64(mut out[0usize..64usize], i * 8usize, self.h[i])
+        }
+        Digest64 { bytes: out }
+    }
+}
+
+@no_alloc
+pub fn sha512(data: [u8]) -> Digest64 {
+    let mut h = Sha512.new()
+    h.update(data)
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2104 HMAC-SHA256 & RFC 5869 HKDF-SHA256
+// ---------------------------------------------------------------------------
+@no_alloc
+fn hmac_sha256_var_raw(key: [u8], msg: [u8]) -> Digest32 {
+    let mut block: [u8; 64] = [0u8; 64]
+    if key.len() > 64usize {
+        let kh = sha256(key)
+        for i in 0usize..32usize {
+            block[i] = kh.bytes[i]
+        }
+    } else {
+        for i in 0usize..key.len() {
+            block[i] = key[i]
+        }
+    }
+    let mut ipad: [u8; 64] = [0u8; 64]
+    let mut opad: [u8; 64] = [0u8; 64]
+    for i in 0usize..64usize {
+        ipad[i] = block[i] ^ 0x36u8
+        opad[i] = block[i] ^ 0x5cu8
+    }
+    let mut inner = Sha256.new()
+    inner.update(ipad.as_slice())
+    inner.update(msg)
+    let id = inner.finish()
+    let mut outer = Sha256.new()
+    outer.update(opad.as_slice())
+    outer.update(id.bytes.as_slice())
+    outer.finish()
+}
+
+const SHA256_IV: [u32; 8] = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+
+@no_alloc
+fn sha256_compress_h(h_in: [u32; 8], block: [u8]) -> [u32; 8] {
+    let mut w: [u32; 64] = [0u32; 64]
+    for i in 0usize..16usize {
+        w[i] = load_be32(block, i * 4usize)
+    }
+    for i in 16usize..64usize {
+        let s0 = rotr32(w[i - 15usize], 7u32) ^ rotr32(w[i - 15usize], 18u32) ^ w[i - 15usize] >> 3u32
+        let s1 = rotr32(w[i - 2usize], 17u32) ^ rotr32(w[i - 2usize], 19u32) ^ w[i - 2usize] >> 10u32
+        w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+    }
+    let mut a = h_in[0usize]
+    let mut b = h_in[1usize]
+    let mut c = h_in[2usize]
+    let mut d = h_in[3usize]
+    let mut e = h_in[4usize]
+    let mut f = h_in[5usize]
+    let mut g = h_in[6usize]
+    let mut hh = h_in[7usize]
+    for i in 0usize..64usize {
+        let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch = e & f ^ (e ^ 0xffffffffu32) & g
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i])
+        let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj = a & b ^ a & c ^ b & c
+        let t2 = s0.wrapping_add(maj)
+        hh = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
+    }
+    [h_in[0usize].wrapping_add(a), h_in[1usize].wrapping_add(b), h_in[2usize].wrapping_add(c), h_in[3usize].wrapping_add(d), h_in[4usize].wrapping_add(e), h_in[5usize].wrapping_add(f), h_in[6usize].wrapping_add(g), h_in[7usize].wrapping_add(hh)]
+}
+
+@no_alloc
+fn sha256_with_block64(block: [u8; 64], has_prev: bool, prev: [u8; 32], msg: [u8], has_ctr: bool, ctr: u8) -> Digest32 {
+    let mut h = sha256_compress_h(SHA256_IV, block.as_slice())
+    let mut buf: [u8; 64] = [0u8; 64]
+    let mut buf_len: usize = 0usize
+    let mut total_len: u64 = 64u64
+    if has_prev {
+        for i in 0usize..32usize {
+            buf[buf_len] = prev[i]
+            buf_len += 1usize
+        }
+        total_len = total_len.wrapping_add(32u64)
+    }
+    let mut i = 0usize
+    while i < msg.len() {
+        buf[buf_len] = msg[i]
+        buf_len += 1usize
+        if buf_len == 64usize {
+            let blk = buf
+            h = sha256_compress_h(h, blk.as_slice())
+            buf_len = 0usize
+        }
+        i += 1usize
+    }
+    total_len = total_len.wrapping_add(msg.len().to_u64())
+    if has_ctr {
+        buf[buf_len] = ctr
+        buf_len += 1usize
+        if buf_len == 64usize {
+            let blk = buf
+            h = sha256_compress_h(h, blk.as_slice())
+            buf_len = 0usize
+        }
+        total_len = total_len.wrapping_add(1u64)
+    }
+    let bits = total_len << 3u32
+    buf[buf_len] = 0x80u8
+    buf_len += 1usize
+    if buf_len > 56usize {
+        while buf_len < 64usize {
+            buf[buf_len] = 0u8
+            buf_len += 1usize
+        }
+        let blk = buf
+        h = sha256_compress_h(h, blk.as_slice())
+        buf_len = 0usize
+    }
+    while buf_len < 56usize {
+        buf[buf_len] = 0u8
+        buf_len += 1usize
+    }
+    store_be64(mut buf[0usize..64usize], 56usize, bits)
+    let blk = buf
+    h = sha256_compress_h(h, blk.as_slice())
+    let mut out: [u8; 32] = [0u8; 32]
+    for k in 0usize..8usize {
+        store_be32(mut out[0usize..32usize], k * 4usize, h[k])
+    }
+    Digest32 { bytes: out }
+}
+
+@no_alloc
+fn sha256_block64_then_32(block: [u8; 64], tail: [u8; 32]) -> Digest32 {
+    let mut h = sha256_compress_h(SHA256_IV, block.as_slice())
+    let mut blk: [u8; 64] = [0u8; 64]
+    for i in 0usize..32usize {
+        blk[i] = tail[i]
+    }
+    blk[32usize] = 0x80u8
+    store_be64(mut blk[0usize..64usize], 56usize, 768u64)
+    h = sha256_compress_h(h, blk.as_slice())
+    let mut out: [u8; 32] = [0u8; 32]
+    for k in 0usize..8usize {
+        store_be32(mut out[0usize..32usize], k * 4usize, h[k])
+    }
+    Digest32 { bytes: out }
+}
+
+@no_alloc
+fn hmac_sha256_fixed32(key: [u8; 32], msg: [u8]) -> Digest32 {
+    let mut ipad: [u8; 64] = [0u8; 64]
+    let mut opad: [u8; 64] = [0u8; 64]
+    for i in 0usize..32usize {
+        ipad[i] = key[i] ^ 0x36u8
+        opad[i] = key[i] ^ 0x5cu8
+    }
+    for i in 32usize..64usize {
+        ipad[i] = 0x36u8
+        opad[i] = 0x5cu8
+    }
+    let zero32: [u8; 32] = [0u8; 32]
+    let id = sha256_with_block64(ipad, false, zero32, msg, false, 0u8)
+    sha256_block64_then_32(opad, id.bytes)
+}
+
+@no_alloc
+pub fn hmac_sha256_raw(key: [u8; 32], msg: [u8]) -> Digest32 {
+    hmac_sha256_fixed32(key, msg)
+}
+
+@no_alloc
+pub fn hmac_sha256(key: Key32, msg: [u8]) -> Digest32 {
+    hmac_sha256_fixed32(key.raw.expose_secret(), msg)
+}
+
+@no_alloc
+pub fn hmac_sha256_verify_ct(key: Key32, msg: [u8], expected: Digest32) -> u8 {
+    let actual = hmac_sha256_fixed32(key.raw.expose_secret(), msg)
+    Secret.declassify_ct_bit(ct_eq_32_bit(actual.bytes, expected.bytes))
+}
+
+@no_alloc
+pub fn hmac_sha256_verify_raw(key: [u8; 32], msg: [u8], expected: Digest32) -> bool {
+    let actual = hmac_sha256_fixed32(key, msg)
+    ct_eq_32(actual.bytes, expected.bytes)
+}
+
+@no_alloc
+pub fn hkdf_extract_raw(salt: [u8], ikm: [u8]) -> [u8; 32] {
+    let zero_salt: [u8; 32] = [0u8; 32]
+    let d = if salt.len() == 0usize {
+        hmac_sha256_var_raw(zero_salt.as_slice(), ikm)
+    } else {
+        hmac_sha256_var_raw(salt, ikm)
+    }
+    d.bytes
+}
+
+@no_alloc
+pub fn hkdf_expand_into_raw(prk: [u8; 32], info: [u8], mut out: [u8]) -> Result<(), CryptoError> {
+    if out.len() > 8160usize {
+        return Err(CryptoError.InvalidLength)
+    }
+    if out.len() == 0usize {
+        return Ok(())
+    }
+    let mut prev: [u8; 32] = [0u8; 32]
+    let mut prev_len: usize = 0usize
+    let mut written: usize = 0usize
+    let mut counter: u8 = 1u8
+    while written < out.len() {
+        let mut ipad: [u8; 64] = [0u8; 64]
+        let mut opad: [u8; 64] = [0u8; 64]
+        for i in 0usize..32usize {
+            ipad[i] = prk[i] ^ 0x36u8
+            opad[i] = prk[i] ^ 0x5cu8
+        }
+        for i in 32usize..64usize {
+            ipad[i] = 0x36u8
+            opad[i] = 0x5cu8
+        }
+        let id = sha256_with_block64(ipad, prev_len > 0usize, prev, info, true, counter)
+        let t = sha256_block64_then_32(opad, id.bytes)
+        prev = t.bytes
+        prev_len = 32usize
+        let mut j = 0usize
+        while j < 32usize && written < out.len() {
+            out[written] = prev[j]
+            written += 1usize
+            j += 1usize
+        }
+        counter = counter.wrapping_add(1u8)
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn hkdf_sha256_into_raw(ikm: [u8], salt: [u8], info: [u8], mut out: [u8]) -> Result<(), CryptoError> {
+    if out.len() > 8160usize {
+        return Err(CryptoError.InvalidLength)
+    }
+    let prk = hkdf_extract_raw(salt, ikm)
+    hkdf_expand_into_raw(prk, info, mut out)
+}
+
+@no_alloc
+pub fn hkdf_extract(salt: [u8], ikm: [u8]) -> Key32 {
+    Key32.from_bytes(hkdf_extract_raw(salt, ikm))
+}
+
+@no_alloc
+pub fn hkdf_expand_into(prk: Key32, info: [u8], mut out: [u8]) -> Result<(), CryptoError> {
+    if out.len() > 8160usize {
+        return Err(CryptoError.InvalidLength)
+    }
+    hkdf_expand_into_raw(prk.raw.expose_secret(), info, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8439 ChaCha20 & Poly1305 AEAD
+// ---------------------------------------------------------------------------
+@no_alloc
+fn quarter_round(mut s: [u32], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = rotl32(s[d] ^ s[a], 16u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = rotl32(s[b] ^ s[c], 12u32)
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = rotl32(s[d] ^ s[a], 8u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = rotl32(s[b] ^ s[c], 7u32)
+}
+
+@no_alloc
+pub fn chacha20_block(key: [u8; 32], counter: u32, nonce: Nonce12) -> [u8; 64] {
+    let mut st: [u32; 16] = [0u32; 16]
+    st[0usize] = 0x61707865u32
+    st[1usize] = 0x3320646eu32
+    st[2usize] = 0x79622d32u32
+    st[3usize] = 0x6b206574u32
+    for i in 0usize..8usize {
+        st[4usize + i] = load_le32(key.as_slice(), i * 4usize)
+    }
+    st[12usize] = counter
+    st[13usize] = load_le32(nonce.bytes.as_slice(), 0usize)
+    st[14usize] = load_le32(nonce.bytes.as_slice(), 4usize)
+    st[15usize] = load_le32(nonce.bytes.as_slice(), 8usize)
+    let mut w = st
+    for _ in 0usize..10usize {
+        quarter_round(mut w[0usize..16usize], 0usize, 4usize, 8usize, 12usize)
+        quarter_round(mut w[0usize..16usize], 1usize, 5usize, 9usize, 13usize)
+        quarter_round(mut w[0usize..16usize], 2usize, 6usize, 10usize, 14usize)
+        quarter_round(mut w[0usize..16usize], 3usize, 7usize, 11usize, 15usize)
+        quarter_round(mut w[0usize..16usize], 0usize, 5usize, 10usize, 15usize)
+        quarter_round(mut w[0usize..16usize], 1usize, 6usize, 11usize, 12usize)
+        quarter_round(mut w[0usize..16usize], 2usize, 7usize, 8usize, 13usize)
+        quarter_round(mut w[0usize..16usize], 3usize, 4usize, 9usize, 14usize)
+    }
+    let mut out: [u8; 64] = [0u8; 64]
+    for i in 0usize..16usize {
+        store_le32(mut out[0usize..64usize], i * 4usize, w[i].wrapping_add(st[i]))
+    }
+    out
+}
+
+@no_alloc
+fn chacha20_xor(key: [u8; 32], start_counter: u32, nonce: Nonce12, input: [u8], mut out: [u8]) {
+    let mut ctr = start_counter
+    let mut off = 0usize
+    while off < input.len() {
+        let ks = chacha20_block(key, ctr, nonce)
+        let mut j = 0usize
+        while j < 64usize && off + j < input.len() {
+            out[off + j] = input[off + j] ^ ks[j]
+            j += 1usize
+        }
+        ctr = ctr.wrapping_add(1u32)
+        off += 64usize
+    }
+}
+
+@no_alloc
+fn poly1305_step(r: [u64; 5], s: [u64; 5], h_in: [u64; 5], msg: [u8], hibit: u64) -> [u64; 5] {
+    let mut h0 = h_in[0usize] + (load_le32(msg, 0usize).to_u64() & 0x03ffffffu64)
+    let mut h1 = h_in[1usize] + (load_le32(msg, 3usize).to_u64() >> 2u32 & 0x03ffffffu64)
+    let mut h2 = h_in[2usize] + (load_le32(msg, 6usize).to_u64() >> 4u32 & 0x03ffffffu64)
+    let mut h3 = h_in[3usize] + (load_le32(msg, 9usize).to_u64() >> 6u32 & 0x03ffffffu64)
+    let mut h4 = h_in[4usize] + (load_le32(msg, 12usize).to_u64() >> 8u32 | hibit)
+    let mut d0 = h0 * r[0usize] + h1 * s[4usize] + h2 * s[3usize] + h3 * s[2usize] + h4 * s[1usize]
+    let mut d1 = h0 * r[1usize] + h1 * r[0usize] + h2 * s[4usize] + h3 * s[3usize] + h4 * s[2usize]
+    let mut d2 = h0 * r[2usize] + h1 * r[1usize] + h2 * r[0usize] + h3 * s[4usize] + h4 * s[3usize]
+    let mut d3 = h0 * r[3usize] + h1 * r[2usize] + h2 * r[1usize] + h3 * r[0usize] + h4 * s[4usize]
+    let mut d4 = h0 * r[4usize] + h1 * r[3usize] + h2 * r[2usize] + h3 * r[1usize] + h4 * r[0usize]
+    let mut c = d0 >> 26u32
+    h0 = d0 & 0x03ffffffu64
+    d1 = d1 + c
+    c = d1 >> 26u32
+    h1 = d1 & 0x03ffffffu64
+    d2 = d2 + c
+    c = d2 >> 26u32
+    h2 = d2 & 0x03ffffffu64
+    d3 = d3 + c
+    c = d3 >> 26u32
+    h3 = d3 & 0x03ffffffu64
+    d4 = d4 + c
+    c = d4 >> 26u32
+    h4 = d4 & 0x03ffffffu64
+    h0 = h0 + c * 5u64
+    c = h0 >> 26u32
+    h0 = h0 & 0x03ffffffu64
+    h1 = h1 + c
+    [h0, h1, h2, h3, h4]
+}
+
+@no_alloc
+fn poly1305_aead_tag(otk: [u8; 32], aad: [u8], ct: [u8]) -> Tag16 {
+    let r0 = load_le32(otk.as_slice(), 0usize).to_u64() & 0x03ffffffu64
+    let r1 = load_le32(otk.as_slice(), 3usize).to_u64() >> 2u32 & 0x03ffff03u64
+    let r2 = load_le32(otk.as_slice(), 6usize).to_u64() >> 4u32 & 0x03ffc0ffu64
+    let r3 = load_le32(otk.as_slice(), 9usize).to_u64() >> 6u32 & 0x03f03fffu64
+    let r4 = load_le32(otk.as_slice(), 12usize).to_u64() >> 8u32 & 0x000fffffu64
+    let r: [u64; 5] = [r0, r1, r2, r3, r4]
+    let s: [u64; 5] = [0u64, r1 * 5u64, r2 * 5u64, r3 * 5u64, r4 * 5u64]
+    let mut h: [u64; 5] = [0u64; 5]
+    let mut buf: [u8; 16] = [0u8; 16]
+    let mut buf_len: usize = 0usize
+    let mut i = 0usize
+    while i < aad.len() {
+        buf[buf_len] = aad[i]
+        buf_len += 1usize
+        if buf_len == 16usize {
+            let blk = buf
+            h = poly1305_step(r, s, h, blk.as_slice(), 1u64 << 24u32)
+            buf_len = 0usize
+        }
+        i += 1usize
+    }
+    if buf_len > 0usize {
+        while buf_len < 16usize {
+            buf[buf_len] = 0u8
+            buf_len += 1usize
+        }
+        let blk = buf
+        h = poly1305_step(r, s, h, blk.as_slice(), 1u64 << 24u32)
+        buf_len = 0usize
+    }
+    i = 0usize
+    while i < ct.len() {
+        buf[buf_len] = ct[i]
+        buf_len += 1usize
+        if buf_len == 16usize {
+            let blk = buf
+            h = poly1305_step(r, s, h, blk.as_slice(), 1u64 << 24u32)
+            buf_len = 0usize
+        }
+        i += 1usize
+    }
+    if buf_len > 0usize {
+        while buf_len < 16usize {
+            buf[buf_len] = 0u8
+            buf_len += 1usize
+        }
+        let blk = buf
+        h = poly1305_step(r, s, h, blk.as_slice(), 1u64 << 24u32)
+        buf_len = 0usize
+    }
+    let mut lens: [u8; 16] = [0u8; 16]
+    store_le64(mut lens[0usize..16usize], 0usize, aad.len().to_u64())
+    store_le64(mut lens[0usize..16usize], 8usize, ct.len().to_u64())
+    h = poly1305_step(r, s, h, lens.as_slice(), 1u64 << 24u32)
+    let mut h0 = h[0usize]
+    let mut h1 = h[1usize]
+    let mut h2 = h[2usize]
+    let mut h3 = h[3usize]
+    let mut h4 = h[4usize]
+    let mut c = h1 >> 26u32
+    h1 = h1 & 0x03ffffffu64
+    h2 = h2 + c
+    c = h2 >> 26u32
+    h2 = h2 & 0x03ffffffu64
+    h3 = h3 + c
+    c = h3 >> 26u32
+    h3 = h3 & 0x03ffffffu64
+    h4 = h4 + c
+    c = h4 >> 26u32
+    h4 = h4 & 0x03ffffffu64
+    h0 = h0 + c * 5u64
+    c = h0 >> 26u32
+    h0 = h0 & 0x03ffffffu64
+    h1 = h1 + c
+    let mut g0 = h0.wrapping_add(5u64)
+    c = g0 >> 26u32
+    g0 = g0 & 0x03ffffffu64
+    let mut g1 = h1.wrapping_add(c)
+    c = g1 >> 26u32
+    g1 = g1 & 0x03ffffffu64
+    let mut g2 = h2.wrapping_add(c)
+    c = g2 >> 26u32
+    g2 = g2 & 0x03ffffffu64
+    let mut g3 = h3.wrapping_add(c)
+    c = g3 >> 26u32
+    g3 = g3 & 0x03ffffffu64
+    let g4 = h4.wrapping_add(c).wrapping_sub(1u64 << 26u32)
+    let mask = (g4 >> 63u32).wrapping_sub(1u64)
+    let nmask = mask ^ 0xffffffffffffffffu64
+    h0 = h0 & nmask | g0 & mask
+    h1 = h1 & nmask | g1 & mask
+    h2 = h2 & nmask | g2 & mask
+    h3 = h3 & nmask | g3 & mask
+    h4 = h4 & nmask | g4 & mask
+    h0 = (h0 | h1 << 26u32) & 0xffffffffu64
+    h1 = (h1 >> 6u32 | h2 << 20u32) & 0xffffffffu64
+    h2 = (h2 >> 12u32 | h3 << 14u32) & 0xffffffffu64
+    h3 = (h3 >> 18u32 | h4 << 8u32) & 0xffffffffu64
+    let mut f = h0 + load_le32(otk.as_slice(), 16usize).to_u64()
+    h0 = f & 0xffffffffu64
+    f = h1 + load_le32(otk.as_slice(), 20usize).to_u64() + (f >> 32u32)
+    h1 = f & 0xffffffffu64
+    f = h2 + load_le32(otk.as_slice(), 24usize).to_u64() + (f >> 32u32)
+    h2 = f & 0xffffffffu64
+    f = h3 + load_le32(otk.as_slice(), 28usize).to_u64() + (f >> 32u32)
+    h3 = f & 0xffffffffu64
+    let mut out: [u8; 16] = [0u8; 16]
+    store_le32(mut out[0usize..16usize], 0usize, h0.to_u32())
+    store_le32(mut out[0usize..16usize], 4usize, h1.to_u32())
+    store_le32(mut out[0usize..16usize], 8usize, h2.to_u32())
+    store_le32(mut out[0usize..16usize], 12usize, h3.to_u32())
+    Tag16 { bytes: out }
+}
+
+@no_alloc
+pub fn aead_seal_into_raw(key: [u8; 32], nonce: Nonce12, aad: [u8], pt: [u8], mut out: [u8]) -> Result<usize, CryptoError> {
+    if out.len() < pt.len() + 16usize {
+        return Err(CryptoError.InvalidLength)
+    }
+    let blk0 = chacha20_block(key, 0u32, nonce)
+    let mut otk: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        otk[i] = blk0[i]
+    }
+    chacha20_xor(key, 1u32, nonce, pt, mut out[0usize..pt.len()])
+    let tag = poly1305_aead_tag(otk, aad, out[0usize..pt.len()])
+    for i in 0usize..16usize {
+        out[pt.len() + i] = tag.bytes[i]
+    }
+    Ok(pt.len() + 16usize)
+}
+
+@no_alloc
+pub fn aead_open_into_raw(key: [u8; 32], nonce: Nonce12, aad: [u8], sealed: [u8], mut out_pt: [u8]) -> Result<usize, CryptoError> {
+    if sealed.len() < 16usize {
+        return Err(CryptoError.InvalidTag)
+    }
+    let pt_len = sealed.len() - 16usize
+    if out_pt.len() < pt_len {
+        return Err(CryptoError.InvalidLength)
+    }
+    let blk0 = chacha20_block(key, 0u32, nonce)
+    let mut otk: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        otk[i] = blk0[i]
+    }
+    let ct = sealed[0usize..pt_len]
+    let actual_tag = poly1305_aead_tag(otk, aad, ct)
+    let mut recv_tag: [u8; 16] = [0u8; 16]
+    for i in 0usize..16usize {
+        recv_tag[i] = sealed[pt_len + i]
+    }
+    chacha20_xor(key, 1u32, nonce, ct, mut out_pt[0usize..pt_len])
+    let ok = ct_eq_16_bit(actual_tag.bytes, recv_tag)
+    let mask = 0u8.wrapping_sub(ok)
+    for i in 0usize..pt_len {
+        out_pt[i] = out_pt[i] & mask
+    }
+    if ok == 1u8 {
+        Ok(pt_len)
+    } else {
+        Err(CryptoError.InvalidTag)
+    }
+}
+
+@no_alloc
+pub fn aead_seal_into(key: Key32, nonce: Nonce12, aad: [u8], pt: [u8], mut out: [u8]) -> Result<usize, CryptoError> {
+    if out.len() < pt.len() + 16usize {
+        return Err(CryptoError.InvalidLength)
+    }
+    let res = aead_seal_into_raw(key.raw.expose_secret(), nonce, aad, pt, mut out)
+    Secret.declassify_ciphertext(out)
+    res
+}
+
+@no_alloc
+pub fn aead_open_ct(key: Key32, nonce: Nonce12, aad: [u8], sealed: [u8], mut out_pt: [u8]) -> u8 {
+    if sealed.len() < 16usize {
+        return 0u8
+    }
+    let raw_key = key.raw.expose_secret()
+    let pt_len = sealed.len() - 16usize
+    if out_pt.len() < pt_len {
+        return 0u8
+    }
+    let blk0 = chacha20_block(raw_key, 0u32, nonce)
+    let mut otk: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        otk[i] = blk0[i]
+    }
+    let ct = sealed[0usize..pt_len]
+    let actual_tag = poly1305_aead_tag(otk, aad, ct)
+    let mut recv_tag: [u8; 16] = [0u8; 16]
+    for i in 0usize..16usize {
+        recv_tag[i] = sealed[pt_len + i]
+    }
+    chacha20_xor(raw_key, 1u32, nonce, ct, mut out_pt[0usize..pt_len])
+    let ok = ct_eq_16_bit(actual_tag.bytes, recv_tag)
+    let mask = 0u8.wrapping_sub(ok)
+    for i in 0usize..pt_len {
+        out_pt[i] = out_pt[i] & mask
+    }
+    Secret.declassify_ct_bit(ok)
+}
+
+// ---------------------------------------------------------------------------
+// Curve25519 / Edwards25519 field arithmetic (16-limb i64, TweetNaCl-style)
+// ---------------------------------------------------------------------------
+@no_alloc
+fn gf_zero() -> [i64; 16] {
+    [0i64; 16]
+}
+
+@no_alloc
+fn gf_one() -> [i64; 16] {
+    let mut o: [i64; 16] = [0i64; 16]
+    o[0usize] = 1i64
+    o
+}
+
+@no_alloc
+fn gf_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let mut o: [i64; 16] = [0i64; 16]
+    for i in 0usize..16usize {
+        o[i] = a[i] + b[i]
+    }
+    o
+}
+
+@no_alloc
+fn gf_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let mut o: [i64; 16] = [0i64; 16]
+    for i in 0usize..16usize {
+        o[i] = a[i] - b[i]
+    }
+    o
+}
+
+@no_alloc
+fn gf_car(input: [i64; 16]) -> [i64; 16] {
+    let mut buf = input
+    for i in 0usize..16usize {
+        buf[i] = buf[i] + 65536i64
+        let c = buf[i] >> 16u32
+        if i < 15usize {
+            buf[i + 1usize] = buf[i + 1usize] + (c - 1i64)
+        } else {
+            buf[0usize] = buf[0usize] + (c - 1i64) * 38i64
+        }
+        buf[i] = buf[i] - (c << 16u32)
+    }
+    buf
+}
+
+@no_alloc
+fn gf_sel(p_in: [i64; 16], q_in: [i64; 16], b: i64) -> ([i64; 16], [i64; 16]) {
+    let mut p = p_in
+    let mut q = q_in
+    let c = 0i64 - (b & 1i64)
+    for i in 0usize..16usize {
+        let t = c & (p[i] ^ q[i])
+        p[i] = p[i] ^ t
+        q[i] = q[i] ^ t
+    }
+    (p, q)
+}
+
+@no_alloc
+fn gf_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let mut t: [i64; 31] = [0i64; 31]
+    for i in 0usize..16usize {
+        for j in 0usize..16usize {
+            t[i + j] = t[i + j] + a[i] * b[j]
+        }
+    }
+    let mut o: [i64; 16] = [0i64; 16]
+    for i in 0usize..15usize {
+        o[i] = t[i] + 38i64 * t[i + 16usize]
+    }
+    o[15usize] = t[15usize]
+    gf_car(gf_car(o))
+}
+
+@no_alloc
+fn gf_sq(a: [i64; 16]) -> [i64; 16] {
+    gf_mul(a, a)
+}
+
+@no_alloc
+fn gf_inv(inp: [i64; 16]) -> [i64; 16] {
+    let mut c = inp
+    for i in 0usize..254usize {
+        let idx = 253usize - i
+        c = gf_sq(c)
+        if idx != 2usize && idx != 4usize {
+            c = gf_mul(c, inp)
+        }
+    }
+    c
+}
+
+@no_alloc
+fn gf_pow2523(inp: [i64; 16]) -> [i64; 16] {
+    let mut c = inp
+    for i in 0usize..251usize {
+        let idx = 250usize - i
+        c = gf_sq(c)
+        if idx != 1usize {
+            c = gf_mul(c, inp)
+        }
+    }
+    c
+}
+
+@no_alloc
+fn gf_unpack(n: [u8; 32]) -> [i64; 16] {
+    let mut o: [i64; 16] = [0i64; 16]
+    for i in 0usize..16usize {
+        o[i] = n[2usize * i].to_i64() + (n[2usize * i + 1usize].to_i64() << 8u32)
+    }
+    o[15usize] = o[15usize] & 0x7fffi64
+    o
+}
+
+@no_alloc
+fn gf_pack(n: [i64; 16]) -> [u8; 32] {
+    let mut t = gf_car(gf_car(gf_car(n)))
+    let mut m: [i64; 16] = [0i64; 16]
+    for _ in 0usize..2usize {
+        m[0usize] = t[0usize] - 0xffedi64
+        for i in 1usize..15usize {
+            m[i] = t[i] - 0xffffi64 - (m[i - 1usize] >> 16u32 & 1i64)
+            m[i - 1usize] = m[i - 1usize] & 0xffffi64
+        }
+        m[15usize] = t[15usize] - 0x7fffi64 - (m[14usize] >> 16u32 & 1i64)
+        let b = m[15usize] >> 16u32 & 1i64
+        m[14usize] = m[14usize] & 0xffffi64
+        let (nt, _) = gf_sel(t, m, 1i64 - b)
+        t = nt
+    }
+    let mut o: [u8; 32] = [0u8; 32]
+    for i in 0usize..16usize {
+        o[2usize * i] = (t[i] & 0xffi64).to_u8()
+        o[2usize * i + 1usize] = (t[i] >> 8u32 & 0xffi64).to_u8()
+    }
+    o
+}
+
+@no_alloc
+fn gf_neq(a: [i64; 16], b: [i64; 16]) -> bool {
+    !ct_eq_32(gf_pack(a), gf_pack(b))
+}
+
+@no_alloc
+fn gf_par(a: [i64; 16]) -> u8 {
+    let d = gf_pack(a)
+    d[0usize] & 1u8
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7748 X25519
+// ---------------------------------------------------------------------------
+const X25519_A24: [i64; 16] = [0xdb41i64, 1i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+
+@no_alloc
+fn x25519_scalarmult(sk: [u8; 32], peer_pk: [u8; 32]) -> [u8; 32] {
+    let mut z = sk
+    z[0usize] = z[0usize] & 248u8
+    z[31usize] = z[31usize] & 127u8 | 64u8
+    let x = gf_unpack(peer_pk)
+    let mut a = gf_one()
+    let mut b = gf_zero()
+    let mut c = gf_zero()
+    let mut d = gf_one()
+    let mut e = gf_zero()
+    let mut f = gf_zero()
+    for i in 0usize..16usize {
+        b[i] = x[i]
+    }
+    for step in 0usize..255usize {
+        let i = 254usize - step
+        let r = (z[i >> 3u32] >> (i & 7usize).to_u32() & 1u8).to_i64()
+        let (na, nb) = gf_sel(a, b, r)
+        a = na
+        b = nb
+        let (nc, nd) = gf_sel(c, d, r)
+        c = nc
+        d = nd
+        e = gf_add(a, c)
+        a = gf_sub(a, c)
+        c = gf_add(b, d)
+        b = gf_sub(b, d)
+        d = gf_sq(e)
+        f = gf_sq(a)
+        a = gf_mul(c, a)
+        c = gf_mul(b, e)
+        e = gf_add(a, c)
+        a = gf_sub(a, c)
+        b = gf_sq(a)
+        c = gf_sub(d, f)
+        a = gf_mul(c, X25519_A24)
+        a = gf_add(a, d)
+        c = gf_mul(c, a)
+        a = gf_mul(d, f)
+        d = gf_mul(b, x)
+        b = gf_sq(e)
+        let (na2, nb2) = gf_sel(a, b, r)
+        a = na2
+        b = nb2
+        let (nc2, nd2) = gf_sel(c, d, r)
+        c = nc2
+        d = nd2
+    }
+    let out = gf_mul(a, gf_inv(c))
+    gf_pack(out)
+}
+
+@no_alloc
+pub fn x25519_public_key_raw(sk: [u8; 32]) -> PublicKey32 {
+    let mut base: [u8; 32] = [0u8; 32]
+    base[0usize] = 9u8
+    PublicKey32 { bytes: x25519_scalarmult(sk, base) }
+}
+
+@no_alloc
+pub fn x25519_agree_raw(sk: [u8; 32], peer_pk: PublicKey32) -> Result<[u8; 32], CryptoError> {
+    let ss = x25519_scalarmult(sk, peer_pk.bytes)
+    let mut acc: u8 = 0u8
+    for i in 0usize..32usize {
+        acc = acc | ss[i]
+    }
+    if acc == 0u8 {
+        Err(CryptoError.LowOrderPoint)
+    } else {
+        Ok(ss)
+    }
+}
+
+@no_alloc
+pub fn x25519_public_key(sk: SecretKey32) -> PublicKey32 {
+    let mut base: [u8; 32] = [0u8; 32]
+    base[0usize] = 9u8
+    PublicKey32 { bytes: x25519_scalarmult(sk.raw.expose_secret(), base) }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8032 Ed25519 (strict canonical S < L, y < p, small-order A/R rejection)
+// ---------------------------------------------------------------------------
+const ED_D2: [i64; 16] = [0xf159i64, 0x26b2i64, 0x9b94i64, 0xebd6i64, 0xb156i64, 0x8283i64, 0x149ai64, 0x00e0i64, 0xd130i64, 0xeef3i64, 0x80f2i64, 0x198ei64, 0xfce7i64, 0x56dfi64, 0xd9dci64, 0x2406i64]
+
+const ED_D: [i64; 16] = [0x78a3i64, 0x1359i64, 0x4dcai64, 0x75ebi64, 0xd8abi64, 0x4141i64, 0x0a4di64, 0x0070i64, 0xe898i64, 0x7779i64, 0x4079i64, 0x8cc7i64, 0xfe73i64, 0x2b6fi64, 0x6ceei64, 0x5203i64]
+
+const ED_BX: [i64; 16] = [0xd51ai64, 0x8f25i64, 0x2d60i64, 0xc956i64, 0xa7b2i64, 0x9525i64, 0xc760i64, 0x692ci64, 0xdc5ci64, 0xfdd6i64, 0xe231i64, 0xc0a4i64, 0x53fei64, 0xcd6ei64, 0x36d3i64, 0x2169i64]
+
+const ED_BY: [i64; 16] = [0x6658i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64]
+
+const ED_I: [i64; 16] = [0xa0b0i64, 0x4a0ei64, 0x1b27i64, 0xc4eei64, 0xe478i64, 0xad2fi64, 0x1806i64, 0x2f43i64, 0xd7a7i64, 0x3dfbi64, 0x0099i64, 0x2b4di64, 0xdf0bi64, 0x4fc1i64, 0x2480i64, 0x2b83i64]
+
+const ED_L: [u8; 32] = [0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8, 0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8]
+
+const ED_P: [u8; 32] = [0xedu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8]
+
+@copy
+struct EdPoint {
+    x: [i64; 16],
+    y: [i64; 16],
+    z: [i64; 16],
+    t: [i64; 16],
+}
+
+@no_alloc
+fn ed_neutral() -> EdPoint {
+    EdPoint { x: gf_zero(), y: gf_one(), z: gf_one(), t: gf_zero() }
+}
+
+@no_alloc
+fn ed_base() -> EdPoint {
+    EdPoint { x: ED_BX, y: ED_BY, z: gf_one(), t: gf_mul(ED_BX, ED_BY) }
+}
+
+@no_alloc
+fn ed_cswap(p: EdPoint, q: EdPoint, b: i64) -> (EdPoint, EdPoint) {
+    let (x0, x1) = gf_sel(p.x, q.x, b)
+    let (y0, y1) = gf_sel(p.y, q.y, b)
+    let (z0, z1) = gf_sel(p.z, q.z, b)
+    let (t0, t1) = gf_sel(p.t, q.t, b)
+    (EdPoint { x: x0, y: y0, z: z0, t: t0 }, EdPoint { x: x1, y: y1, z: z1, t: t1 })
+}
+
+@no_alloc
+fn ed_add(p: EdPoint, q: EdPoint) -> EdPoint {
+    let a = gf_mul(gf_sub(p.y, p.x), gf_sub(q.y, q.x))
+    let b = gf_mul(gf_add(p.y, p.x), gf_add(q.y, q.x))
+    let c = gf_mul(gf_mul(p.t, q.t), ED_D2)
+    let d = gf_mul(gf_add(p.z, p.z), q.z)
+    let e = gf_sub(b, a)
+    let f = gf_sub(d, c)
+    let g = gf_add(d, c)
+    let h = gf_add(b, a)
+    EdPoint { x: gf_mul(e, f), y: gf_mul(h, g), z: gf_mul(g, f), t: gf_mul(e, h) }
+}
+
+@no_alloc
+fn ed_scalarmult(q: EdPoint, s: [u8; 32]) -> EdPoint {
+    let mut p = ed_neutral()
+    let mut cur = q
+    for step in 0usize..256usize {
+        let i = 255usize - step
+        let b = (s[i >> 3u32] >> (i & 7usize).to_u32() & 1u8).to_i64()
+        let (np, nc) = ed_cswap(p, cur, b)
+        p = ed_add(np, np)
+        cur = ed_add(np, nc)
+        let (np2, nc2) = ed_cswap(p, cur, b)
+        p = np2
+        cur = nc2
+    }
+    p
+}
+
+@no_alloc
+fn ed_pack(p: EdPoint) -> [u8; 32] {
+    let zi = gf_inv(p.z)
+    let tx = gf_mul(p.x, zi)
+    let ty = gf_mul(p.y, zi)
+    let mut out = gf_pack(ty)
+    out[31usize] = out[31usize] ^ gf_par(tx) << 7u32
+    out
+}
+
+@no_alloc
+fn ed_is_canonical_lt(s: [u8; 32], limit: [u8; 32]) -> bool {
+    let mut borrow: u32 = 0u32
+    for i in 0usize..32usize {
+        let diff = s[i].to_u32().wrapping_sub(limit[i].to_u32()).wrapping_sub(borrow)
+        borrow = diff >> 31u32 & 1u32
+    }
+    borrow == 1u32
+}
+
+@no_alloc
+fn ed_is_small_order(pt: [u8; 32]) -> bool {
+    let s0: [u8; 32] = [0u8; 32]
+    let mut s1: [u8; 32] = [0u8; 32]
+    s1[0usize] = 1u8
+    let s2: [u8; 32] = [0xecu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8]
+    let s3: [u8; 32] = [0xecu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let mut s4: [u8; 32] = [0u8; 32]
+    s4[31usize] = 0x80u8
+    let mut s5: [u8; 32] = [0u8; 32]
+    s5[0usize] = 1u8
+    s5[31usize] = 0x80u8
+    let s6: [u8; 32] = [0xc7u8, 0x17u8, 0x6au8, 0x70u8, 0x3du8, 0x4du8, 0xd8u8, 0x4fu8, 0xbau8, 0x3cu8, 0x0bu8, 0x76u8, 0x0du8, 0x10u8, 0x67u8, 0x0fu8, 0x2au8, 0x20u8, 0x53u8, 0xfau8, 0x2cu8, 0x39u8, 0xccu8, 0xc6u8, 0x4eu8, 0xc7u8, 0xfdu8, 0x77u8, 0x92u8, 0xacu8, 0x03u8, 0x7au8]
+    let s7: [u8; 32] = [0xc7u8, 0x17u8, 0x6au8, 0x70u8, 0x3du8, 0x4du8, 0xd8u8, 0x4fu8, 0xbau8, 0x3cu8, 0x0bu8, 0x76u8, 0x0du8, 0x10u8, 0x67u8, 0x0fu8, 0x2au8, 0x20u8, 0x53u8, 0xfau8, 0x2cu8, 0x39u8, 0xccu8, 0xc6u8, 0x4eu8, 0xc7u8, 0xfdu8, 0x77u8, 0x92u8, 0xacu8, 0x03u8, 0xfau8]
+    let s8: [u8; 32] = [0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8, 0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8, 0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8, 0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8, 0x05u8]
+    let s9: [u8; 32] = [0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8, 0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8, 0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8, 0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8, 0x85u8]
+    let mut y = pt
+    y[31usize] = y[31usize] & 0x7fu8
+    if !ed_is_canonical_lt(y, ED_P) {
+        return true
+    }
+    let mut hit: u8 = 0u8
+    hit = hit | ct_eq_32_bit(pt, s0)
+    hit = hit | ct_eq_32_bit(pt, s1)
+    hit = hit | ct_eq_32_bit(pt, s2)
+    hit = hit | ct_eq_32_bit(pt, s3)
+    hit = hit | ct_eq_32_bit(pt, s4)
+    hit = hit | ct_eq_32_bit(pt, s5)
+    hit = hit | ct_eq_32_bit(pt, s6)
+    hit = hit | ct_eq_32_bit(pt, s7)
+    hit = hit | ct_eq_32_bit(pt, s8)
+    hit = hit | ct_eq_32_bit(pt, s9)
+    hit == 1u8
+}
+
+@no_alloc
+fn ed_unpack_neg(p: [u8; 32]) -> Result<EdPoint, CryptoError> {
+    if ed_is_small_order(p) {
+        return Err(CryptoError.InvalidSignature)
+    }
+    let y = gf_unpack(p)
+    let num = gf_sub(gf_sq(y), gf_one())
+    let den = gf_add(gf_mul(gf_sq(y), ED_D), gf_one())
+    let den2 = gf_sq(den)
+    let den4 = gf_sq(den2)
+    let mut x = gf_mul(gf_mul(num, gf_mul(den2, den)), gf_pow2523(gf_mul(num, gf_mul(den4, gf_mul(den2, den)))))
+    let mut chk = gf_mul(gf_sq(x), den)
+    if gf_neq(chk, num) {
+        x = gf_mul(x, ED_I)
+    }
+    chk = gf_mul(gf_sq(x), den)
+    if gf_neq(chk, num) {
+        return Err(CryptoError.InvalidSignature)
+    }
+    if gf_par(x) == p[31usize] >> 7u32 {
+        x = gf_sub(gf_zero(), x)
+    }
+    Ok(EdPoint { x: x, y: y, z: gf_one(), t: gf_mul(x, y) })
+}
+
+@no_alloc
+fn ed_mod_l(x_in: [i64; 64]) -> [u8; 32] {
+    let mut x = x_in
+    for step in 0usize..32usize {
+        let i = 63usize - step
+        let mut carry: i64 = 0i64
+        let start = i - 32usize
+        let end = i - 12usize
+        for j in start..end {
+            x[j] = x[j] + carry - 16i64 * x[i] * ED_L[j - start].to_i64()
+            carry = x[j] + 128i64 >> 8u32
+            x[j] = x[j] - (carry << 8u32)
+        }
+        x[end] = x[end] + carry
+        x[i] = 0i64
+    }
+    let mut carry: i64 = 0i64
+    for j in 0usize..32usize {
+        x[j] = x[j] + carry - (x[31usize] >> 4u32) * ED_L[j].to_i64()
+        carry = x[j] >> 8u32
+        x[j] = x[j] & 255i64
+    }
+    for j in 0usize..32usize {
+        x[j] = x[j] - carry * ED_L[j].to_i64()
+    }
+    let mut out: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        x[i + 1usize] = x[i + 1usize] + (x[i] >> 8u32)
+        out[i] = (x[i] & 255i64).to_u8()
+    }
+    out
+}
+
+@no_alloc
+fn ed_reduce(h: [u8; 64]) -> [u8; 32] {
+    let mut x: [i64; 64] = [0i64; 64]
+    for i in 0usize..64usize {
+        x[i] = h[i].to_i64()
+    }
+    ed_mod_l(x)
+}
+
+@no_alloc
+fn ed_clamp(h_in: [u8; 32]) -> [u8; 32] {
+    let mut h = h_in
+    h[0usize] = h[0usize] & 248u8
+    h[31usize] = h[31usize] & 63u8 | 64u8
+    h
+}
+
+const SHA512_IV: [u64; 8] = [0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64, 0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64, 0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64, 0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64]
+
+@no_alloc
+fn sha512_compress_h(h_in: [u64; 8], block: [u8]) -> [u64; 8] {
+    let mut w: [u64; 80] = [0u64; 80]
+    for i in 0usize..16usize {
+        w[i] = load_be64(block, i * 8usize)
+    }
+    for i in 16usize..80usize {
+        let s0 = rotr64(w[i - 15usize], 1u32) ^ rotr64(w[i - 15usize], 8u32) ^ w[i - 15usize] >> 7u32
+        let s1 = rotr64(w[i - 2usize], 19u32) ^ rotr64(w[i - 2usize], 61u32) ^ w[i - 2usize] >> 6u32
+        w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+    }
+    let mut a = h_in[0usize]
+    let mut b = h_in[1usize]
+    let mut c = h_in[2usize]
+    let mut d = h_in[3usize]
+    let mut e = h_in[4usize]
+    let mut f = h_in[5usize]
+    let mut g = h_in[6usize]
+    let mut hh = h_in[7usize]
+    for i in 0usize..80usize {
+        let s1 = rotr64(e, 14u32) ^ rotr64(e, 18u32) ^ rotr64(e, 41u32)
+        let ch = e & f ^ (e ^ 0xffffffffffffffffu64) & g
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i])
+        let s0 = rotr64(a, 28u32) ^ rotr64(a, 34u32) ^ rotr64(a, 39u32)
+        let maj = a & b ^ a & c ^ b & c
+        let t2 = s0.wrapping_add(maj)
+        hh = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
+    }
+    [h_in[0usize].wrapping_add(a), h_in[1usize].wrapping_add(b), h_in[2usize].wrapping_add(c), h_in[3usize].wrapping_add(d), h_in[4usize].wrapping_add(e), h_in[5usize].wrapping_add(f), h_in[6usize].wrapping_add(g), h_in[7usize].wrapping_add(hh)]
+}
+
+@no_alloc
+fn sha512_fixed32(seed: [u8; 32]) -> Digest64 {
+    let mut blk: [u8; 128] = [0u8; 128]
+    for i in 0usize..32usize {
+        blk[i] = seed[i]
+    }
+    blk[32usize] = 0x80u8
+    store_be64(mut blk[0usize..128usize], 120usize, 256u64)
+    let h = sha512_compress_h(SHA512_IV, blk.as_slice())
+    let mut out: [u8; 64] = [0u8; 64]
+    for i in 0usize..8usize {
+        store_be64(mut out[0usize..64usize], i * 8usize, h[i])
+    }
+    Digest64 { bytes: out }
+}
+
+@no_alloc
+fn sha512_prefix_msg(p1: [u8; 32], has_p2: bool, p2: [u8; 32], msg: [u8]) -> Digest64 {
+    let mut h = SHA512_IV
+    let mut buf: [u8; 128] = [0u8; 128]
+    let mut buf_len: usize = 0usize
+    let mut total_len: u64 = 32u64
+    for i in 0usize..32usize {
+        buf[buf_len] = p1[i]
+        buf_len += 1usize
+    }
+    if has_p2 {
+        for i in 0usize..32usize {
+            buf[buf_len] = p2[i]
+            buf_len += 1usize
+        }
+        total_len = total_len.wrapping_add(32u64)
+    }
+    let mut i = 0usize
+    while i < msg.len() {
+        buf[buf_len] = msg[i]
+        buf_len += 1usize
+        if buf_len == 128usize {
+            let blk = buf
+            h = sha512_compress_h(h, blk.as_slice())
+            buf_len = 0usize
+        }
+        i += 1usize
+    }
+    total_len = total_len.wrapping_add(msg.len().to_u64())
+    let bits_lo = total_len << 3u32
+    let bits_hi = total_len >> 61u32
+    buf[buf_len] = 0x80u8
+    buf_len += 1usize
+    if buf_len > 112usize {
+        while buf_len < 128usize {
+            buf[buf_len] = 0u8
+            buf_len += 1usize
+        }
+        let blk = buf
+        h = sha512_compress_h(h, blk.as_slice())
+        buf_len = 0usize
+    }
+    while buf_len < 112usize {
+        buf[buf_len] = 0u8
+        buf_len += 1usize
+    }
+    store_be64(mut buf[0usize..128usize], 112usize, bits_hi)
+    store_be64(mut buf[0usize..128usize], 120usize, bits_lo)
+    let blk = buf
+    h = sha512_compress_h(h, blk.as_slice())
+    let mut out: [u8; 64] = [0u8; 64]
+    for k in 0usize..8usize {
+        store_be64(mut out[0usize..64usize], k * 8usize, h[k])
+    }
+    Digest64 { bytes: out }
+}
+
+@no_alloc
+pub fn ed25519_public_key_raw(seed: [u8; 32]) -> PublicKey32 {
+    let d = sha512_fixed32(seed)
+    let mut s: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        s[i] = d.bytes[i]
+    }
+    let a = ed_clamp(s)
+    PublicKey32 { bytes: ed_pack(ed_scalarmult(ed_base(), a)) }
+}
+
+@no_alloc
+pub fn ed25519_sign_raw(seed: [u8; 32], msg: [u8]) -> Signature64 {
+    let d = sha512_fixed32(seed)
+    let mut s0: [u8; 32] = [0u8; 32]
+    let mut prefix: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        s0[i] = d.bytes[i]
+        prefix[i] = d.bytes[32usize + i]
+    }
+    let a_scalar = ed_clamp(s0)
+    let pk = ed_pack(ed_scalarmult(ed_base(), a_scalar))
+    let zero32: [u8; 32] = [0u8; 32]
+    let r = ed_reduce(sha512_prefix_msg(prefix, false, zero32, msg).bytes)
+    let r_pt = ed_pack(ed_scalarmult(ed_base(), r))
+    let k = ed_reduce(sha512_prefix_msg(r_pt, true, pk, msg).bytes)
+    let mut x: [i64; 64] = [0i64; 64]
+    for i in 0usize..32usize {
+        x[i] = r[i].to_i64()
+    }
+    for i in 0usize..32usize {
+        for j in 0usize..32usize {
+            x[i + j] = x[i + j] + k[i].to_i64() * a_scalar[j].to_i64()
+        }
+    }
+    let s_bytes = ed_mod_l(x)
+    let mut sig: [u8; 64] = [0u8; 64]
+    for i in 0usize..32usize {
+        sig[i] = r_pt[i]
+        sig[32usize + i] = s_bytes[i]
+    }
+    Signature64 { bytes: sig }
+}
+
+@no_alloc
+pub fn ed25519_verify(pk: PublicKey32, msg: [u8], sig: Signature64) -> bool {
+    let mut r_bytes: [u8; 32] = [0u8; 32]
+    let mut s_bytes: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        r_bytes[i] = sig.bytes[i]
+        s_bytes[i] = sig.bytes[32usize + i]
+    }
+    if !ed_is_canonical_lt(s_bytes, ED_L) {
+        return false
+    }
+    if ed_is_small_order(r_bytes) {
+        return false
+    }
+    let a_pt = match ed_unpack_neg(pk.bytes) {
+        Ok(pt) => pt,
+        Err(_) => return false,
+    }
+    let mut kh = Sha512.new()
+    kh.update(r_bytes.as_slice())
+    kh.update(pk.bytes.as_slice())
+    kh.update(msg)
+    let h = ed_reduce(kh.finish().bytes)
+    let sb = ed_scalarmult(ed_base(), s_bytes)
+    let ha = ed_scalarmult(a_pt, h)
+    let r_check = ed_pack(ed_add(sb, ha))
+    ct_eq_32(r_check, r_bytes)
+}
+
+@no_alloc
+pub fn ed25519_public_key(seed: SecretKey32) -> PublicKey32 {
+    ed25519_public_key_raw(seed.raw.expose_secret())
+}
+
+@no_alloc
+pub fn ed25519_sign(seed: SecretKey32, msg: [u8]) -> Signature64 {
+    ed25519_sign_raw(seed.raw.expose_secret(), msg)
+}
+
+// ---------------------------------------------------------------------------
+// Official NIST FIPS & IETF RFC Known-Answer Vectors
+// ---------------------------------------------------------------------------
+test "sha256 matches FIPS 180-4 empty and abc vectors" {
+    let empty: [u8; 0] = []
+    let d0 = sha256(empty.as_slice())
+    let exp0: [u8; 32] = [0xe3u8, 0xb0u8, 0xc4u8, 0x42u8, 0x98u8, 0xfcu8, 0x1cu8, 0x14u8, 0x9au8, 0xfbu8, 0xf4u8, 0xc8u8, 0x99u8, 0x6fu8, 0xb9u8, 0x24u8, 0x27u8, 0xaeu8, 0x41u8, 0xe4u8, 0x64u8, 0x9bu8, 0x93u8, 0x4cu8, 0xa4u8, 0x95u8, 0x99u8, 0x1bu8, 0x78u8, 0x52u8, 0xb8u8, 0x55u8]
+    assert ct_eq_32(d0.bytes, exp0)
+    let abc: [u8; 3] = [97u8, 98u8, 99u8]
+    let d1 = sha256(abc.as_slice())
+    let exp1: [u8; 32] = [0xbau8, 0x78u8, 0x16u8, 0xbfu8, 0x8fu8, 0x01u8, 0xcfu8, 0xeau8, 0x41u8, 0x41u8, 0x40u8, 0xdeu8, 0x5du8, 0xaeu8, 0x22u8, 0x23u8, 0xb0u8, 0x03u8, 0x61u8, 0xa3u8, 0x96u8, 0x17u8, 0x7au8, 0x9cu8, 0xb4u8, 0x10u8, 0xffu8, 0x61u8, 0xf2u8, 0x00u8, 0x15u8, 0xadu8]
+    assert ct_eq_32(d1.bytes, exp1)
+}
+
+test "sha512 matches FIPS 180-4 empty and abc vectors" {
+    let empty: [u8; 0] = []
+    let d0 = sha512(empty.as_slice())
+    let exp0: [u8; 64] = [0xcfu8, 0x83u8, 0xe1u8, 0x35u8, 0x7eu8, 0xefu8, 0xb8u8, 0xbdu8, 0xf1u8, 0x54u8, 0x28u8, 0x50u8, 0xd6u8, 0x6du8, 0x80u8, 0x07u8, 0xd6u8, 0x20u8, 0xe4u8, 0x05u8, 0x0bu8, 0x57u8, 0x15u8, 0xdcu8, 0x83u8, 0xf4u8, 0xa9u8, 0x21u8, 0xd3u8, 0x6cu8, 0xe9u8, 0xceu8, 0x47u8, 0xd0u8, 0xd1u8, 0x3cu8, 0x5du8, 0x85u8, 0xf2u8, 0xb0u8, 0xffu8, 0x83u8, 0x18u8, 0xd2u8, 0x87u8, 0x7eu8, 0xecu8, 0x2fu8, 0x63u8, 0xb9u8, 0x31u8, 0xbdu8, 0x47u8, 0x41u8, 0x7au8, 0x81u8, 0xa5u8, 0x38u8, 0x32u8, 0x7au8, 0xf9u8, 0x27u8, 0xdau8, 0x3eu8]
+    assert ct_eq_bytes(d0.bytes.as_slice(), exp0.as_slice())
+    let abc: [u8; 3] = [97u8, 98u8, 99u8]
+    let d1 = sha512(abc.as_slice())
+    let exp1: [u8; 64] = [0xddu8, 0xafu8, 0x35u8, 0xa1u8, 0x93u8, 0x61u8, 0x7au8, 0xbau8, 0xccu8, 0x41u8, 0x73u8, 0x49u8, 0xaeu8, 0x20u8, 0x41u8, 0x31u8, 0x12u8, 0xe6u8, 0xfau8, 0x4eu8, 0x89u8, 0xa9u8, 0x7eu8, 0xa2u8, 0x0au8, 0x9eu8, 0xeeu8, 0xe6u8, 0x4bu8, 0x55u8, 0xd3u8, 0x9au8, 0x21u8, 0x92u8, 0x99u8, 0x2au8, 0x27u8, 0x4fu8, 0xc1u8, 0xa8u8, 0x36u8, 0xbau8, 0x3cu8, 0x23u8, 0xa3u8, 0xfeu8, 0xebu8, 0xbdu8, 0x45u8, 0x4du8, 0x44u8, 0x23u8, 0x64u8, 0x3cu8, 0xe8u8, 0x0eu8, 0x2au8, 0x9au8, 0xc9u8, 0x4fu8, 0xa5u8, 0x4cu8, 0xa4u8, 0x9fu8]
+    assert ct_eq_bytes(d1.bytes.as_slice(), exp1.as_slice())
+}
+
+test "hmac and hkdf match RFC 5869 TC1 and length guard" {
+    let mut ikm: [u8; 22] = [0x0bu8; 22]
+    let salt: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let info: [u8; 10] = [0xf0u8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8, 0xf9u8]
+    let prk = hkdf_extract_raw(salt.as_slice(), ikm.as_slice())
+    let exp_prk: [u8; 32] = [0x07u8, 0x77u8, 0x09u8, 0x36u8, 0x2cu8, 0x2eu8, 0x32u8, 0xdfu8, 0x0du8, 0xdcu8, 0x3fu8, 0x0du8, 0xc4u8, 0x7bu8, 0xbau8, 0x63u8, 0x90u8, 0xb6u8, 0xc7u8, 0x3bu8, 0xb5u8, 0x0fu8, 0x9cu8, 0x31u8, 0x22u8, 0xecu8, 0x84u8, 0x4au8, 0xd7u8, 0xc2u8, 0xb3u8, 0xe5u8]
+    assert ct_eq_32(prk, exp_prk)
+    let mut okm: [u8; 42] = [0u8; 42]
+    assert hkdf_expand_into_raw(prk, info.as_slice(), mut okm[0usize..42usize]).is_ok()
+    let exp_okm: [u8; 42] = [0x3cu8, 0xb2u8, 0x5fu8, 0x25u8, 0xfau8, 0xacu8, 0xd5u8, 0x7au8, 0x90u8, 0x43u8, 0x4fu8, 0x64u8, 0xd0u8, 0x36u8, 0x2fu8, 0x2au8, 0x2du8, 0x2du8, 0x0au8, 0x90u8, 0xcfu8, 0x1au8, 0x5au8, 0x4cu8, 0x5du8, 0xb0u8, 0x2du8, 0x56u8, 0xecu8, 0xc4u8, 0xc5u8, 0xbfu8, 0x34u8, 0x00u8, 0x72u8, 0x08u8, 0xd5u8, 0xb8u8, 0x87u8, 0x18u8, 0x58u8, 0x65u8]
+    assert ct_eq_bytes(okm.as_slice(), exp_okm.as_slice())
+    let mut key32: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        key32[i] = i.to_u8()
+    }
+    let msg = "The quick brown fox jumps over the lazy dog"
+    let tag = hmac_sha256_raw(key32, msg.as_bytes())
+    let exp_tag: [u8; 32] = [0xf8u8, 0x7au8, 0xd2u8, 0x56u8, 0x15u8, 0x1fu8, 0xc7u8, 0xb4u8, 0xc5u8, 0xdfu8, 0xfau8, 0x4au8, 0xdbu8, 0x3eu8, 0xbeu8, 0x91u8, 0x1au8, 0x8eu8, 0xebu8, 0x8au8, 0x8eu8, 0xbdu8, 0xeeu8, 0x3cu8, 0x2au8, 0x4au8, 0x8eu8, 0x5fu8, 0x5eu8, 0xc0u8, 0x2cu8, 0x32u8]
+    assert ct_eq_32(tag.bytes, exp_tag)
+    assert hmac_sha256_verify_raw(key32, msg.as_bytes(), tag)
+    let mut bad = tag
+    bad.bytes[0usize] = bad.bytes[0usize] ^ 1u8
+    assert !hmac_sha256_verify_raw(key32, msg.as_bytes(), bad)
+}
+
+test "chacha20-poly1305 matches RFC 8439 roundtrip and rejects tamper" {
+    let mut key: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        key[i] = (0x80usize + i).to_u8()
+    }
+    let nonce = Nonce12 {
+        bytes: [0x07u8, 0u8, 0u8, 0u8, 0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8],
+    }
+    let aad: [u8; 12] = [0x50u8, 0x51u8, 0x52u8, 0x53u8, 0xc0u8, 0xc1u8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8, 0xc6u8, 0xc7u8]
+    let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let ptb = pt.as_bytes()
+    let mut sealed: [u8; 130] = [0u8; 130]
+    let n = aead_seal_into_raw(key, nonce, aad.as_slice(), ptb, mut sealed[0usize..130usize]).unwrap()
+    assert n == 130usize
+    let exp_ct: [u8; 114] = [0xd3u8, 0x1au8, 0x8du8, 0x34u8, 0x64u8, 0x8eu8, 0x60u8, 0xdbu8, 0x7bu8, 0x86u8, 0xafu8, 0xbcu8, 0x53u8, 0xefu8, 0x7eu8, 0xc2u8, 0xa4u8, 0xadu8, 0xedu8, 0x51u8, 0x29u8, 0x6eu8, 0x08u8, 0xfeu8, 0xa9u8, 0xe2u8, 0xb5u8, 0xa7u8, 0x36u8, 0xeeu8, 0x62u8, 0xd6u8, 0x3du8, 0xbeu8, 0xa4u8, 0x5eu8, 0x8cu8, 0xa9u8, 0x67u8, 0x12u8, 0x82u8, 0xfau8, 0xfbu8, 0x69u8, 0xdau8, 0x92u8, 0x72u8, 0x8bu8, 0x1au8, 0x71u8, 0xdeu8, 0x0au8, 0x9eu8, 0x06u8, 0x0bu8, 0x29u8, 0x05u8, 0xd6u8, 0xa5u8, 0xb6u8, 0x7eu8, 0xcdu8, 0x3bu8, 0x36u8, 0x92u8, 0xddu8, 0xbdu8, 0x7fu8, 0x2du8, 0x77u8, 0x8bu8, 0x8cu8, 0x98u8, 0x03u8, 0xaeu8, 0xe3u8, 0x28u8, 0x09u8, 0x1bu8, 0x58u8, 0xfau8, 0xb3u8, 0x24u8, 0xe4u8, 0xfau8, 0xd6u8, 0x75u8, 0x94u8, 0x55u8, 0x85u8, 0x80u8, 0x8bu8, 0x48u8, 0x31u8, 0xd7u8, 0xbcu8, 0x3fu8, 0xf4u8, 0xdeu8, 0xf0u8, 0x8eu8, 0x4bu8, 0x7au8, 0x9du8, 0xe5u8, 0x76u8, 0xd2u8, 0x65u8, 0x86u8, 0xceu8, 0xc6u8, 0x4bu8, 0x61u8, 0x16u8]
+    assert ct_eq_bytes(sealed[0usize..114usize], exp_ct.as_slice())
+    let exp_tag: [u8; 16] = [0x1au8, 0xe1u8, 0x0bu8, 0x59u8, 0x4fu8, 0x09u8, 0xe2u8, 0x6au8, 0x7eu8, 0x90u8, 0x2eu8, 0xcbu8, 0xd0u8, 0x60u8, 0x06u8, 0x91u8]
+    assert ct_eq_16_bit([sealed[114usize], sealed[115usize], sealed[116usize], sealed[117usize], sealed[118usize], sealed[119usize], sealed[120usize], sealed[121usize], sealed[122usize], sealed[123usize], sealed[124usize], sealed[125usize], sealed[126usize], sealed[127usize], sealed[128usize], sealed[129usize]], exp_tag) == 1u8
+    let mut out_pt: [u8; 114] = [0u8; 114]
+    assert aead_open_into_raw(key, nonce, aad.as_slice(), sealed.as_slice(), mut out_pt[0usize..114usize]).is_ok()
+    assert ct_eq_bytes(out_pt.as_slice(), ptb)
+    sealed[129usize] = sealed[129usize] ^ 0x80u8
+    assert aead_open_into_raw(key, nonce, aad.as_slice(), sealed.as_slice(), mut out_pt[0usize..114usize]).is_err()
+    assert out_pt[0usize] == 0u8 && out_pt[113usize] == 0u8
+}
+
+test "x25519 matches RFC 7748 and rejects low-order point" {
+    let a_sk: [u8; 32] = [0x77u8, 0x07u8, 0x6du8, 0x0au8, 0x73u8, 0x18u8, 0xa5u8, 0x7du8, 0x3cu8, 0x16u8, 0xc1u8, 0x72u8, 0x51u8, 0xb2u8, 0x66u8, 0x45u8, 0xdfu8, 0x4cu8, 0x2fu8, 0x87u8, 0xebu8, 0xc0u8, 0x99u8, 0x2au8, 0xb1u8, 0x77u8, 0xfbu8, 0xa5u8, 0x1du8, 0xb9u8, 0x2cu8, 0x2au8]
+    let b_sk: [u8; 32] = [0x5du8, 0xabu8, 0x08u8, 0x7eu8, 0x62u8, 0x4au8, 0x8au8, 0x4bu8, 0x79u8, 0xe1u8, 0x7fu8, 0x8bu8, 0x83u8, 0x80u8, 0x0eu8, 0xe6u8, 0x6fu8, 0x3bu8, 0xb1u8, 0x29u8, 0x26u8, 0x18u8, 0xb6u8, 0xfdu8, 0x1cu8, 0x2fu8, 0x8bu8, 0x27u8, 0xffu8, 0x88u8, 0xe0u8, 0xebu8]
+    let a_pk = x25519_public_key_raw(a_sk)
+    let b_pk = x25519_public_key_raw(b_sk)
+    let exp_ss: [u8; 32] = [0x4au8, 0x5du8, 0x9du8, 0x5bu8, 0xa4u8, 0xceu8, 0x2du8, 0xe1u8, 0x72u8, 0x8eu8, 0x3bu8, 0xf4u8, 0x80u8, 0x35u8, 0x0fu8, 0x25u8, 0xe0u8, 0x7eu8, 0x21u8, 0xc9u8, 0x47u8, 0xd1u8, 0x9eu8, 0x33u8, 0x76u8, 0xf0u8, 0x9bu8, 0x3cu8, 0x1eu8, 0x16u8, 0x17u8, 0x42u8]
+    let ss_a = x25519_agree_raw(a_sk, b_pk).unwrap()
+    let ss_b = x25519_agree_raw(b_sk, a_pk).unwrap()
+    assert ct_eq_32(ss_a, exp_ss) && ct_eq_32(ss_b, exp_ss)
+    let zero_pk = PublicKey32 { bytes: [0u8; 32] }
+    assert x25519_agree_raw(a_sk, zero_pk).is_err()
+}
+
+@max_steps(0)
+test "ed25519 matches RFC 8032 TV1 and rejects malleability" {
+    let seed: [u8; 32] = [0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8, 0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8, 0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x19u8, 0x70u8, 0x3bu8, 0xacu8, 0x03u8, 0x1cu8, 0xaeu8, 0x7fu8, 0x60u8]
+    let pk = ed25519_public_key_raw(seed)
+    let exp_pk: [u8; 32] = [0xd7u8, 0x5au8, 0x98u8, 0x01u8, 0x82u8, 0xb1u8, 0x0au8, 0xb7u8, 0xd5u8, 0x4bu8, 0xfeu8, 0xd3u8, 0xc9u8, 0x64u8, 0x07u8, 0x3au8, 0x0eu8, 0xe1u8, 0x72u8, 0xf3u8, 0xdau8, 0xa6u8, 0x23u8, 0x25u8, 0xafu8, 0x02u8, 0x1au8, 0x68u8, 0xf7u8, 0x07u8, 0x51u8, 0x1au8]
+    assert ct_eq_32(pk.bytes, exp_pk)
+    let empty: [u8; 0] = []
+    let sig = ed25519_sign_raw(seed, empty.as_slice())
+    let exp_sig: [u8; 64] = [0xe5u8, 0x56u8, 0x43u8, 0x00u8, 0xc3u8, 0x60u8, 0xacu8, 0x72u8, 0x90u8, 0x86u8, 0xe2u8, 0xccu8, 0x80u8, 0x6eu8, 0x82u8, 0x8au8, 0x84u8, 0x87u8, 0x7fu8, 0x1eu8, 0xb8u8, 0xe5u8, 0xd9u8, 0x74u8, 0xd8u8, 0x73u8, 0xe0u8, 0x65u8, 0x22u8, 0x49u8, 0x01u8, 0x55u8, 0x5fu8, 0xb8u8, 0x82u8, 0x15u8, 0x90u8, 0xa3u8, 0x3bu8, 0xacu8, 0xc6u8, 0x1eu8, 0x39u8, 0x70u8, 0x1cu8, 0xf9u8, 0xb4u8, 0x6bu8, 0xd2u8, 0x5bu8, 0xf5u8, 0xf0u8, 0x59u8, 0x5bu8, 0xbeu8, 0x24u8, 0x65u8, 0x51u8, 0x41u8, 0x43u8, 0x8eu8, 0x7au8, 0x10u8, 0x0bu8]
+    assert ct_eq_bytes(sig.bytes.as_slice(), exp_sig.as_slice())
+    assert ed25519_verify(pk, empty.as_slice(), sig)
+    // Reject small-order encodings previously missed (order-8 neg-y and order-2 -0 sign=1).
+    let so_a: [u8; 32] = [0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8, 0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8, 0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8, 0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8, 0x05u8]
+    let so_b: [u8; 32] = [0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8, 0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8, 0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8, 0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8, 0x85u8]
+    let so_c: [u8; 32] = [0xecu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let mut forged_a: [u8; 64] = [0u8; 64]
+    let mut forged_b: [u8; 64] = [0u8; 64]
+    let mut forged_c: [u8; 64] = [0u8; 64]
+    for i in 0usize..32usize {
+        forged_a[i] = so_a[i]
+        forged_b[i] = so_b[i]
+        forged_c[i] = so_c[i]
+    }
+    let m4: [u8; 1] = [4u8]
+    let m5: [u8; 1] = [5u8]
+    assert !ed25519_verify(PublicKey32 { bytes: so_a }, m4.as_slice(), Signature64 {
+        bytes: forged_a,
+    })
+    assert !ed25519_verify(PublicKey32 { bytes: so_b }, m5.as_slice(), Signature64 {
+        bytes: forged_b,
+    })
+    assert !ed25519_verify(PublicKey32 { bytes: so_c }, m4.as_slice(), Signature64 {
+        bytes: forged_c,
+    })
+    let mut bad = sig
+    bad.bytes[63usize] = bad.bytes[63usize] ^ 1u8
+    assert !ed25519_verify(pk, empty.as_slice(), bad)
+    let mut mall = sig
+    let mut carry: u32 = 0u32
+    for i in 0usize..32usize {
+        let sum = mall.bytes[32usize + i].to_u32() + ED_L[i].to_u32() + carry
+        mall.bytes[32usize + i] = (sum & 0xffu32).to_u8()
+        carry = sum >> 8u32
+    }
+    assert !ed25519_verify(pk, empty.as_slice(), mall)
+}
+
+test "nonce_gen advances monotonically and refuses exhaustion" {
+    let mut g = NonceGen.new(0x01020304u32)
+    let n0 = g.next().unwrap()
+    let n1 = g.next().unwrap()
+    assert n0.bytes[0usize] == 1u8 && n0.bytes[3usize] == 4u8 && n0.bytes[11usize] == 0u8 && n1.bytes[11usize] == 1u8
+    let mut last = NonceGen { prefix: 0u32, counter: 18446744073709551615u64, exhausted: false }
+    assert last.next().is_ok()
+    assert last.next().is_err()
+}
+
+pub fn d05_kat_parity_mask() -> i32 {
+    let mut mask: i32 = 0i32
+    // 1. SHA-256
+    let abc: [u8; 3] = [97u8, 98u8, 99u8]
+    let d256 = sha256(abc.as_slice())
+    if d256.bytes[0usize] == 0xbau8 && d256.bytes[31usize] == 0xadu8 {
+        mask = mask | 1i32
+    }
+    // 2. SHA-512
+    let d512 = sha512(abc.as_slice())
+    if d512.bytes[0usize] == 0xddu8 && d512.bytes[63usize] == 0x9fu8 {
+        mask = mask | 2i32
+    }
+    // 3. HMAC-SHA256 & HKDF-SHA256
+    let mut key32: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        key32[i] = i.to_u8()
+    }
+    let mac = hmac_sha256_raw(key32, "The quick brown fox jumps over the lazy dog".as_bytes())
+    if mac.bytes[0usize] == 0xf8u8 && mac.bytes[31usize] == 0x32u8 && hmac_sha256_verify_raw(key32, "The quick brown fox jumps over the lazy dog".as_bytes(), mac) {
+        mask = mask | 4i32
+    }
+    // 4. ChaCha20-Poly1305 RFC 8439
+    let mut akey: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize {
+        akey[i] = (0x80usize + i).to_u8()
+    }
+    let nonce = Nonce12 {
+        bytes: [0x07u8, 0u8, 0u8, 0u8, 0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8],
+    }
+    let aad: [u8; 12] = [0x50u8, 0x51u8, 0x52u8, 0x53u8, 0xc0u8, 0xc1u8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8, 0xc6u8, 0xc7u8]
+    let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".as_bytes()
+    let mut sealed: [u8; 130] = [0u8; 130]
+    let mut out_pt: [u8; 114] = [0u8; 114]
+    if aead_seal_into_raw(akey, nonce, aad.as_slice(), pt, mut sealed[0usize..130usize]).is_ok() && sealed[114usize] == 0x1au8 && sealed[129usize] == 0x91u8 && aead_open_into_raw(akey, nonce, aad.as_slice(), sealed.as_slice(), mut out_pt[0usize..114usize]).is_ok() && ct_eq_bytes(out_pt.as_slice(), pt) {
+        mask = mask | 8i32
+    }
+    // 5. X25519 RFC 7748 + low-order reject
+    let a_sk: [u8; 32] = [0x77u8, 0x07u8, 0x6du8, 0x0au8, 0x73u8, 0x18u8, 0xa5u8, 0x7du8, 0x3cu8, 0x16u8, 0xc1u8, 0x72u8, 0x51u8, 0xb2u8, 0x66u8, 0x45u8, 0xdfu8, 0x4cu8, 0x2fu8, 0x87u8, 0xebu8, 0xc0u8, 0x99u8, 0x2au8, 0xb1u8, 0x77u8, 0xfbu8, 0xa5u8, 0x1du8, 0xb9u8, 0x2cu8, 0x2au8]
+    let b_sk: [u8; 32] = [0x5du8, 0xabu8, 0x08u8, 0x7eu8, 0x62u8, 0x4au8, 0x8au8, 0x4bu8, 0x79u8, 0xe1u8, 0x7fu8, 0x8bu8, 0x83u8, 0x80u8, 0x0eu8, 0xe6u8, 0x6fu8, 0x3bu8, 0xb1u8, 0x29u8, 0x26u8, 0x18u8, 0xb6u8, 0xfdu8, 0x1cu8, 0x2fu8, 0x8bu8, 0x27u8, 0xffu8, 0x88u8, 0xe0u8, 0xebu8]
+    let b_pk = x25519_public_key_raw(b_sk)
+    let ss = x25519_agree_raw(a_sk, b_pk).unwrap()
+    let zero_pk = PublicKey32 { bytes: [0u8; 32] }
+    if ss[0usize] == 0x4au8 && ss[31usize] == 0x42u8 && x25519_agree_raw(a_sk, zero_pk).is_err() {
+        mask = mask | 16i32
+    }
+    // 6. Ed25519 RFC 8032 TV1
+    let seed: [u8; 32] = [0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8, 0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8, 0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x19u8, 0x70u8, 0x3bu8, 0xacu8, 0x03u8, 0x1cu8, 0xaeu8, 0x7fu8, 0x60u8]
+    let pk = ed25519_public_key_raw(seed)
+    let empty: [u8; 0] = []
+    let sig = ed25519_sign_raw(seed, empty.as_slice())
+    if ed25519_verify(pk, empty.as_slice(), sig) {
+        mask = mask | 32i32
+    }
+    // 7. NonceGen exhaustion
+    let mut last = NonceGen { prefix: 0u32, counter: 18446744073709551615u64, exhausted: false }
+    if last.next().is_ok() && last.next().is_err() {
+        mask = mask | 64i32
+    }
+    // 8. HKDF-SHA256 RFC 5869 TC1
+    let ikm: [u8; 22] = [0x0bu8; 22]
+    let salt: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let info: [u8; 10] = [0xf0u8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8, 0xf9u8]
+    let prk = hkdf_extract_raw(salt.as_slice(), ikm.as_slice())
+    let mut okm: [u8; 42] = [0u8; 42]
+    if hkdf_expand_into_raw(prk, info.as_slice(), mut okm[0usize..42usize]).is_ok() && okm[0usize] == 0x3cu8 && okm[41usize] == 0x65u8 {
+        mask = mask | 128i32
+    }
+    mask
+}

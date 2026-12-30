@@ -1,0 +1,170 @@
+# D05 Evidence — Safe Cryptography by Default
+
+- **Order:** D05 (`docs/v0.1.0/work/D05.md`)
+- **Scorecard rows:** A01, A26 (plus inherited 2% perf / 1% size budgets; no `SLIME_PERF_OVERRIDE`)
+- **Branch:** `v0.1.0/work/D05-safe-cryptography-by-default`
+- **Base commit (claimed from):** `4e25d22dfea2667fbbc910dd8b1945ac6773f8aa`
+- **Proof-first commit:** `7c5ed1df` (`test(D05): prove Secret<T> early-compare, branch, index, and record gaps`)
+- **Round 1 submitted commit:** `fa9bc24ca58c62b4ad3748180d17e2e6f0d131de` (PR #103; returned for 14 defects in `#575`)
+- **Round 2 submitted commit:** `f8e2c4bf9b11bda187d5421f2b7d7226b7ee118f` / tip `4f2b7a6f` (PR #103; returned for 5 defects in `#606`)
+- **Paired perf/size baseline commit:** `d6a732feec3b6350dcb020aaf700aa536b2e006e` (`origin/v0.1.0/integration` after L10/G02)
+- **Latest integration merge:** `e9456564` (merged `origin/v0.1.0/integration` @ `3e1939cf`, adding L08, D10, S03, P04, `opt-stdlib-dedup`, G03, and C01 with zero file overlap)
+- **Open external item (`--open` on accept):** `money: an outside cryptography audit. Agents can only get it ready to start.`
+
+## 1. Environment & Tool Versions
+
+- **Primary host (macOS ARM64):** macOS `27.3.1`, `Darwin 27.3.0 arm64`, `Apple M5 Max`, `cntfrq=1000000000`
+  - `rustc 1.100.1 (20ddd0171 2026-11-25)`
+  - `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+  - `Homebrew clang version 23.1.8`
+  - `Apple clang version 21.0.0 (clang-2100.5.3.3)`
+  - `OpenSSL 4.1.1 1 Dec 2026 (Library: OpenSSL 4.1.1 1 Dec 2026)`
+  - `Python 3.15.3`, `node v26.15.1`
+- **Secondary host (Linux x86-64 via `boat.dev`):** `AMD EPYC`, `x86_64`, Ubuntu 24.04 (`bx_nw85ktpp` ASan+UBSan, `bx_8vkeg6a7` TSan + timing; both deleted after run)
+  - `cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
+  - `OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)`
+
+## 2. Deliverables & SHA-256 Digests
+
+Renewed claim `--writes crates/slime-check/src/checker/incremental.rs,crates/slime-check/src/calls/methods.rs,crates/slime-check/src/secret,crates/slime-lower/src/t13_t20_t21.rs,std/crypto,std/crypto_native` (plus 1-line `mod secret;` registration in `crates/slime-check/src/lib.rs` and `crates/slime-check/tests/d05_secret_semantics.rs`).
+
+- **Static `Secret<T>` & constant-time checker** (`crates/slime-check/src/secret/{mod.rs,analyzer.rs,calls.rs}`, `crates/slime-check/src/checker/incremental.rs`, `crates/slime-check/src/lib.rs`):
+  - Returns immediately when `!hir.has_secrets` (O(1) exit on ordinary modules).
+  - Interprocedural fixed-point summary (`param_to_ret`, `returns_taint`, `param_sinks`, `param_elem_sinks`, `param_elem_ret`, `param_to_mut`) with field- and element-sensitive taint (`field_taint`, `"[]"` element key across `Slice`, `Array`, `Vec`, plus whole-value taint on `String`).
+  - Enforces `E0335` (early compare and prefix/search/cmp methods), `E0336` (secret control flow, variable-time div/rem/shift/rotate, `Option`/`Result` branching methods, indirect function-pointer calls, bodyless `extern "c"` calls, conditional `Secret.declassify_ct_bit` / `Secret.declassify_ciphertext`), `E0337` (secret indexing, slice bounds, `Map`/`Set` keys), and `E0338` (recording/logging/tracing/`Console`/IO caps and handle sinks). Existing unexposed `Secret<T>` print/interpolation rejection (`E0332`) and explicit `println(s.expose_secret())` (`BuiltinSym::FnPrintln` with `uses { Console }`) remain preserved.
+- **Explicit audited declassification boundary** (`crates/slime-check/src/calls/methods.rs`, `crates/slime-lower/src/t13_t20_t21.rs`):
+  - `Secret.declassify_ct_bit(bit: u8) -> u8`: forbidden when `branch_depth > 0` (`E0336`, returns `Taint::DIRECT`), and masked with `BinOp::BitAnd` `1` in MIR lowering so at most 1 bit (`0` or `1`) is ever returned across VM, JIT, and native.
+  - `Secret.declassify_ciphertext(buf: [u8]) -> ()`: forbidden when `branch_depth > 0` (`E0336`, returns `Taint::DIRECT`); unwraps `as_slice`/`as_mut_slice`/`Index { Range }` via `place_root_and_field` and clears only the targeted field/element (never sibling secret fields or whole-struct taint).
+  - Invoked at exactly 3 audited sites in `std/crypto/src/lib.slime`: `hmac_sha256_verify_ct`, `aead_open_ct` (verdict bit only; plaintext `out_pt` remains tainted), and `aead_seal_into` (completed ciphertext `out`).
+- **Native OpenSSL `libcrypto` provider** (`std/crypto_native/`): relocated outside `std/crypto/` (and outside `runtime/` to leave C01's `42,009` ratchet untouched) so pure-Slime `std/crypto` works as a zero-capability path dependency.
+- **Pure Slime `crypto` package** (`std/crypto/slime.toml`, `std/crypto/src/lib.slime`): portable `@no_alloc` RFC/FIPS implementations with `Key32`/`SecretKey32` wrapping `Secret<[u8; 32]>`, non-`@copy` `NonceGen`, full-byte KAT tests, and `d05_kat_parity_mask()` (8-bit mask `255`).
+- **Audit readiness packet** (`std/crypto/AUDIT.md`).
+
+```text
+e49178fd5022b15375c9613feeff14d5c9f70fb2f10a44a8708c617f9921266d  crates/slime-check/src/calls/methods.rs
+7e5fd28093291bb08c94eb75a04b1efa04757d75d94195d6be6d3a5e732bb3fd  crates/slime-check/src/secret/analyzer.rs
+66ba23980b83faf624ba3ade3fb0a2e300f093204e224a8927db8d76996a9884  crates/slime-check/src/secret/calls.rs
+078f238846abdbfea3601b9116a53f253579d1b1b683c45ea37c41b84a2215e3  crates/slime-check/src/secret/mod.rs
+48a4625a548cbf9cdc98c55e409d41a672a65c6617b88bfd939568e65dbad661  crates/slime-check/tests/d05_secret_semantics.rs
+4555927f4a549c4b40ea64d79aafb890e68f782a7b59b61b979e4678d036a207  crates/slime-lower/src/t13_t20_t21.rs
+66852fbc4b31ddf59841fac5034cec442eddc5ec7c7d36e5dbb9e8c07c6fcf82  std/crypto/AUDIT.md
+d38186ca3ba7aca2d10650d2ff196dbfffcedef2897f0304fee2fdb46124aafd  std/crypto/slime.toml
+6748b4e6d12e92f8e114638f068bcd34a54b9b2c3928cf5f9a72977f4b59f9d1  std/crypto/src/lib.slime
+4a188797e3cca4e13a4cc2c0df0b8d506af3fb8b3d6b84868e59c6bb493579a5  std/crypto_native/bench_d05_timing.c
+92572a7e3e272c2c4533d9fe1d8dc5ea2e60b7d0fae0e34afa2cecf872f3c536  std/crypto_native/slime_crypto.h
+93049c114535e6039f9bdbfac16f476663cb1d5899e5aae4e87285b8b53c4de5  std/crypto_native/slime_crypto_openssl.c
+7970769d53aeda533af1f5f1aba019f94630a57d106050ea4d30a0bbfe31b768  std/crypto_native/test_slime_crypto_vectors.c
+```
+
+## 3. Round 1 (`#575`) & Round 2 (`#606`) Fixes
+
+All 14 Round 1 defects remain fixed (HKDF over-length OOB cleanse, AEAD nonce overlap, `SMALL_ORDER[10]` parity & Ed25519 small-order forgery rejection, non-`@copy` `NonceGen`, `FormatString`/`Console.eprintln`, struct copy `field_taint`, array/range element taint, `param_elem_ret`, `Vec.push`/mutating collections, `restore_after_closure`, `Option`/`Result` branching methods, bodyless `extern "c"` calls, and `aead_seal_into` / `Key32` seam).
+
+All 5 Round 2 defects fixed with regressions:
+1. **`Secret.declassify_ciphertext(p.ct)` sibling preservation (`calls.rs`):** uses `place_root_and_field` (after unwrapping `as_slice`/`as_mut_slice`/`Index { Range }`) and removes only `(root, field)` when `field.is_some()`.
+2. **`Secret.declassify_ct_bit` guard & `& 1u8` mask (`calls.rs`, `t13_t20_t21.rs`):** rejects calls when `branch_depth > 0` with `E0336` (returning `Taint::DIRECT`), and emits `BinOp::BitAnd` with `ConstValue::U32(1)` in MIR lowering. Verified `0x42 -> 0`, `0x43 -> 1` across VM, JIT, and native (`MASK_VM=1`, `MASK_JIT=1`, `MASK_NATIVE=1`).
+3. **Inline `a.as_slice()[0]` & `a[0..2][0]` (`analyzer.rs`):** added `resolve_container_elem_taint` unwrapping `Index { Range }` and `as_slice`/`as_mut_slice`/`slice`/`clone`/`to_vec`/`split_at`.
+4. **`String.push_str` / `insert_str` (`calls.rs`):** added `Ty::String` plus `push_str`, `push_char`, and `insert_str` propagating whole-string taint into `locals[root]`.
+5. **Real zero-capability path-dep consumer (`std/crypto_native/`):** moved `std/crypto/native/` to `std/crypto_native/` so `[dependencies] crypto = { path = "<repo>/std/crypto" }` compiles and runs cleanly with zero `E0221` errors (`consumer` -> `std/crypto`: `ok`, `CONSUMER_NATIVE=255`; `aead_probe` -> `std/crypto`: `ok`).
+
+## 4. Proof-First & Test Results
+
+```bash
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-check --test d05_secret_semantics --test h08_module_layout
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-lower --test t11_t12_t13_t14_t20_t21_parity
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-stdlib --test stdlib_check
+```
+
+- Proof-first (`7c5ed1df` on `4e25d22d`): all 4 misuse tests failed (`E0335`–`E0338` absent); `d05_controls_pass` passed once `uses { Console }` added.
+- Round 3 (`e9456564` + fixes):
+  - `d05_secret_semantics`: **8 passed; 0 failed** (`0.01s`)
+  - `h08_module_layout`: **2 passed; 0 failed** (`0.03s`; `methods.rs` = 1,494 lines `<= 1,500`)
+  - `t11_t12_t13_t14_t20_t21_parity`: **8 passed; 0 failed** (`6.92s`)
+  - `stdlib_check`: **5 passed; 0 failed** (`1.11s`)
+  - Full `slime-check` (`--no-fail-fast`, Round 2): **40/40 test binaries passed**.
+
+## 5. OpenSSL 4.1.1 Timing Leak Discovered & Fixed
+
+On Apple M5 Max (`OpenSSL 4.1.1`), `EVP_DecryptFinal_ex(EVP_chacha20_poly1305())` leaked ~62–66 ns on tag validation (`EVP_DecryptFinal_ex valid=27.70 ns invalid=94.18 ns`; `CRYPTO_memcmp eq=0.01 ns neq=0.01 ns`). Initial `slime_aead_open_64B` measured `|t_crop|=1101.804` (`366.97` vs `431.21`), then `|t_crop|=1042.307` (`397.21` vs `459.44`) with an unconditional `volatile` mask wipe. Switching `slime_crypto_aead_open` to `EVP_chacha20()` + `EVP_MAC("POLY1305")` + `CRYPTO_memcmp()` + unconditional `volatile` mask wipe eliminated the leak on both Apple M5 Max and AMD EPYC Linux x86-64.
+
+## 6. Known-Answer Vectors, Sanitizers & Timing Results (`std/crypto_native/`)
+
+Note: `std/crypto_native/` contains the exact byte-identical C/H files moved from `std/crypto/native/` (same SHA-256 digests).
+
+### macOS ARM64 (`Apple M5 Max`, `Apple clang 21.0.0`, `OpenSSL 4.1.1`, `cntfrq=1000000000`)
+
+```bash
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+/usr/bin/clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I/opt/homebrew/opt/openssl/include -Istd/crypto_native \
+  std/crypto_native/slime_crypto_openssl.c std/crypto_native/test_slime_crypto_vectors.c \
+  -L/opt/homebrew/opt/openssl/lib -lcrypto -o "$TMP/test_kat_asan"
+"$TMP/test_kat_asan"
+/usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror \
+  -I/opt/homebrew/opt/openssl/include -Istd/crypto_native \
+  std/crypto_native/slime_crypto_openssl.c std/crypto_native/bench_d05_timing.c \
+  -L/opt/homebrew/opt/openssl/lib -lcrypto -lm -o "$TMP/bench_d05_timing"
+"$TMP/bench_d05_timing" --full
+```
+
+- Round 3 ASan+UBSan KAT from `std/crypto_native/`: `PASS: all D05 OpenSSL KAT vectors and misuse checks passed`.
+- Round 2 `--full` 1,000,000-sample timing (byte-identical C sources):
+
+```text
+d05_timing backend=openssl version="OpenSSL 4.1.1 1 Dec 2026" samples=1000000 x25519_samples=1000000 cntfrq=1000000000
+naive_eq_control(expect>4.5) n=1000000 mean0=9.71 mean1=1066.76 |t_all|=997.460 |t_crop|=17829.966 cap=2216 PASS
+slime_crypto_ct_eq_32        n=1000000 mean0=13.90 mean1=13.88 |t_all|=1.537 |t_crop|=0.579 cap=42 PASS
+slime_hmac_sha256_verify     n=1000000 mean0=386.25 mean1=386.36 |t_all|=1.382 |t_crop|=1.925 cap=583 PASS
+slime_aead_open_64B          n=1000000 mean0=499.59 mean1=499.87 |t_all|=1.525 |t_crop|=3.582 cap=708 PASS
+slime_x25519_agree           n=1000000 mean0=41071.92 mean1=41058.82 |t_all|=0.495 |t_crop|=1.132 cap=55160 PASS
+```
+
+### Linux x86-64 (`boat.dev`, `AMD EPYC`, `gcc 13.3.0`, `OpenSSL 3.0.13`, `cntfrq=0`)
+
+Byte-identical C sources verified in `bx_nw85ktpp` (ASan+UBSan, deleted) and `bx_8vkeg6a7` (TSan with `setarch $(uname -m) -R` + timing, deleted):
+
+```text
+backend=openssl version="OpenSSL 3.0.13 30 Jan 2024"
+PASS: all D05 OpenSSL KAT vectors and misuse checks passed
+d05_timing backend=openssl version="OpenSSL 3.0.13 30 Jan 2024" samples=1000000 x25519_samples=100000 cntfrq=0
+naive_eq_control(expect>4.5) n=1000000 mean0=58.05 mean1=4122.29 |t_all|=1252.389 |t_crop|=3343.701 cap=15582 PASS
+slime_crypto_ct_eq_32        n=1000000 mean0=84.16 mean1=84.16 |t_all|=1.217 |t_crop|=0.040 cap=86 PASS
+slime_hmac_sha256_verify     n=1000000 mean0=3286.56 mean1=3286.47 |t_all|=1.735 |t_crop|=0.236 cap=4644 PASS
+slime_aead_open_64B          n=1000000 mean0=4848.98 mean1=4848.12 |t_all|=0.897 |t_crop|=0.555 cap=7224 PASS
+slime_x25519_agree           n=100000 mean0=212435.87 mean1=212581.96 |t_all|=0.557 |t_crop|=1.098 cap=274856 PASS
+```
+
+## 7. Pure Slime Package, Consumer Probes & Gates
+
+```bash
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+./target/release/slime check std/crypto/src/lib.slime
+./target/release/slime fmt --check std/crypto/src/lib.slime
+./target/release/slime test std/crypto/src/lib.slime
+```
+
+- `check`: `ok: package crypto (1 package(s) checked, 0 errors)`
+- `fmt --check`: `ok: std/crypto/src/lib.slime is formatted`
+- `test` (Round 2; Round 3 changed only 1 doc-comment path line): **7 passed; 0 failed** (`14719.29 ms`)
+- `d05_kat_parity_mask` (Round 2): **VM = `255`, JIT = `255`, native = `255`**
+- Real path-dep consumer directly against `std/crypto` (Round 3):
+  - `consumer` (`crypto = { path = "<repo>/std/crypto" }`, `d05_kat_parity_mask`): **`ok: package consumer (2 package(s) checked, 0 errors)`**, **`CONSUMER_NATIVE=255`**
+  - `aead_probe` (`aead_seal_into -> file.write(out.as_slice())` + `if ok == 1u8`): **`ok: package aead_probe (2 package(s) checked, 0 errors)`**
+  - `Secret.declassify_ct_bit` runtime `& 1u8` mask (`0x42 -> 0`, `0x43 -> 1`, `a * 10 + b`): **`MASK_VM=1`, `MASK_JIT=1`, `MASK_NATIVE=1`**
+  - `NonceGen` copy (Round 2): **`error[E0407]: use of moved value g1 of type NonceGen`**
+  - `aead_open_ct` plaintext `dec[0usize] == 1u8` (Round 2): **`error[E0335]: cannot compare secret value with ==`**
+- Round 1 paired equal-45-char `ci_perf_guard.py` (`d6a732fe` vs `79d1c4cc`): `compiler_bytes` `+93,776 B (+0.292%)`, all 4 sample binaries `+0 B`, `shop.cache_bytes +3 B (+0.007%)`; Round 2 merged `target/release/slime` = `31,959,776 B` (`-149,504 B` below pre-D05 `d6a732fe`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings**.
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`)**.
+- `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **clean**.
+- `git diff --cached --check`: **clean**; zero home-directory absolute path hits.
+
+## 8. Disclosed Limitations & External Audit Item
+
+1. **External requirement (`--open` on accept):** `money: an outside cryptography audit. Agents can only get it ready to start.` Ready via `std/crypto/AUDIT.md` and vector/sanitizer/timing suites.
+2. **Declassification auditability (`A26`):** `Secret.declassify_ct_bit` (runtime `& 1u8`, `branch_depth == 0`) and `Secret.declassify_ciphertext` (`branch_depth == 0`, field-scoped) are explicit, greppable boundaries documented at all 3 call sites in `std/crypto/AUDIT.md`. Surfacing them inside `slime audit --trusted` remains a clean follow-up (outside D05's claim after `C01` merged).
+3. **Pre-existing `t14b_cli_record_e2e` failure (outside D05 scope):** `vm_trace_redacts_secret_arguments_writes_and_output` fails on `E0315` (`missing uses { Console }` under Edition 0.5); running the same snippet with `uses { Console }` succeeds in writing `case.slimerun`.
+4. **Wasm `--lib --target web` ABI probe:** `Key32`/`SecretKey32` fields wrapping `Secret<[u8; 32]>` trigger `E0611: type Secret is not directly ABI-exportable`. Retained `Secret` wrapping intentionally.
+5. **Other disclosed follow-ups:** `std/crypto/src/lib.slime` is NOT claimed formally verified or externally audited; zero-on-drop lowering for `Secret<T>`; `crates/slime-replay/src/secret.rs:7` (`PartialEq, Eq` + zeroize-on-drop for `W06`); Linux `x25519_agree` `--full` 1M rerun (100k on Linux, 1M on macOS ARM64); untested targets (Windows x86-64, Linux ARM64, macOS x86-64, embedded, Wasm JIT); higher-order dudect/power/EM/Wycheproof suites; and `incremental.rs` duplicate `E0335`–`E0338` edge case.
