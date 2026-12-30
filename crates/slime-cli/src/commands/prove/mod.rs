@@ -10,8 +10,14 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         HelpBlock { order: 117, text: r##"  prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]
                                                  Verify a candidate offline against recorded inputs and contract.
                                                  --sims N checks N alternative whole-task orders in the VM."## },
+        HelpBlock { order: 118, text: r##"  prove --history PATH --candidate PKG [--expect CONTRACT] [--policy APPROVALS] [--jobs N] [--require-approved] [--json]
+                                                 Replay a candidate against saved runs in parallel and gate by cause"## },
     ],
     options: &[
+        OptionSpec { flags: &[r##"--history"##], value: Some(r##"PATH"##), help: r##"Directory or SLMHST01 pack of saved runs"## },
+        OptionSpec { flags: &[r##"--policy"##], value: Some(r##"FILE"##), help: r##"Cause approval policy TOML ([wanted]/[unwanted])"## },
+        OptionSpec { flags: &[r##"--jobs"##], value: Some(r##"N"##), help: r##"Parallel worker count for --history replay"## },
+        OptionSpec { flags: &[r##"--require-approved"##], value: None, help: r##"Gate deployment on zero unwanted or missing-evidence groups"## },
         OptionSpec { flags: &[r##"--candidate"##], value: Some(r##"PKG"##), help: r##"Candidate package for SLMRUN02 proof"## },
         OptionSpec { flags: &[r##"--source"##], value: Some(r##"FILE"##), help: r##"Candidate source file"## },
         OptionSpec { flags: &[r##"--original"##], value: Some(r##"FILE"##), help: r##"Original source file"## },
@@ -93,6 +99,54 @@ struct ProveArgs { path: String, source: Option<String>, original: Option<String
                    emit_test: Option<String>, continue_sim: bool, sims: usize, json: bool }
 
 pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
+    if args.iter().any(|a| a == "--history") {
+        let mut history = None;
+        let mut candidate = None;
+        let mut expect = None;
+        let mut policy = None;
+        let mut jobs = None;
+        let mut require_approved = false;
+        let mut json = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--history" => history = Some(next_arg(args, &mut i, "--history").map_err(CliError::usage)?),
+                "--candidate" | "--source" => candidate = Some(next_arg(args, &mut i, "--candidate").map_err(CliError::usage)?),
+                "--expect" => expect = Some(next_arg(args, &mut i, "--expect").map_err(CliError::usage)?),
+                "--policy" => policy = Some(next_arg(args, &mut i, "--policy").map_err(CliError::usage)?),
+                "--jobs" => {
+                    let raw = next_arg(args, &mut i, "--jobs").map_err(CliError::usage)?;
+                    let n = raw.parse::<usize>().map_err(|_| CliError::usage(format!("invalid `--jobs` `{raw}`")))?;
+                    if n == 0 {
+                        return Err(CliError::usage("`--jobs` must be >= 1"));
+                    }
+                    jobs = Some(n);
+                }
+                "--require-approved" => require_approved = true,
+                "--json" => json = true,
+                f => return Err(CliError::usage(format!("unknown option `{f}` for `slime prove --history`"))),
+            }
+            i += 1;
+        }
+        let history = history.ok_or_else(|| CliError::usage("missing PATH for `--history`"))?;
+        let candidate = candidate.ok_or_else(|| CliError::usage("missing `--candidate PKG` for `slime prove --history`"))?;
+        return crate::portable_case::replay_batch::run_batch(
+            crate::portable_case::replay_batch::BatchArgs {
+                history_path: &history,
+                candidate_path: &candidate,
+                expect_path: expect.as_deref(),
+                policy_path: policy.as_deref(),
+                jobs,
+                require_approved,
+                json,
+            },
+        )
+        .map(|(code, text)| {
+            println!("{text}");
+            code
+        })
+        .map_err(CliError::runtime);
+    }
     let a = parse_prove(args).map_err(CliError::usage)?;
     if crate::v05_cli::request::is_slimerun02_file(&a.path) {
         match a.source.as_deref() {

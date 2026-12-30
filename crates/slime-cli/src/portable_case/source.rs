@@ -1,6 +1,6 @@
 //! Compile the reviewed test, with only scalar observations bound by the runner.
 //! Never interpolate recorded text, paths or candidate output into Slime source.
-use super::{decode, ProofContract};
+use super::{decode_any, ProofContract};
 use slime_replay::mini_json::{parse, Json};
 use slime_vm::{Vm, VmError};
 use std::{fs, io::Write, path::Path};
@@ -25,10 +25,11 @@ pub(crate) fn export(path: &str, out: &str, limit: Option<u64>) -> Result<i32, S
         return Err("use the same directory and stem for the test and its .slimecase".into());
     }
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let (_, policy) = decode(&bytes)?;
-    check_policy(policy, limit)?;
+    let (_, policy, bundle_max_opens) = decode_any(&bytes)?;
+    let effective = limit.or(bundle_max_opens);
+    check_policy(policy, effective)?;
     fs::File::create_new(out)
-        .and_then(|mut f| f.write_all(render(&bytes, limit).as_bytes()))
+        .and_then(|mut f| f.write_all(render(&bytes, effective).as_bytes()))
         .map_err(|e| format!("{out}: {e}"))?;
     println!("Run with slime test {out} --offline --candidate PATH");
     Ok(0)
@@ -83,13 +84,33 @@ fn measured(proof: &Json) -> Option<u64> {
     }
 }
 
+fn classify_outcome(
+    failed: bool,
+    is_diff: bool,
+    executed: bool,
+) -> (i32, &'static str) {
+    if failed {
+        (1, "fail")
+    } else if is_diff {
+        (2, "diff_for_review")
+    } else if executed {
+        (0, "pass")
+    } else {
+        (4, "inconclusive")
+    }
+}
+
 pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<(i32, String), String> {
     let case = Path::new(path).with_extension("slimecase");
     let case = case.to_str().ok_or("invalid case path")?;
     let bytes = fs::read(case).map_err(|e| format!("{case}: {e}"))?;
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let limit = verify(&source, &bytes)?;
-    let (run, policy) = decode(&bytes)?;
+    let parsed_limit = verify(&source, &bytes)?;
+    let (run, policy, bundle_max_opens) = decode_any(&bytes)?;
+    if bundle_max_opens.is_some() && parsed_limit != bundle_max_opens {
+        return Err("companion test --max-opens differs from bundle limit; regenerate from .slimecase".into());
+    }
+    let limit = parsed_limit.or(bundle_max_opens);
     check_policy(policy, limit)?;
     let (status, text) = crate::v05_cli::request::prove_recording_render(
         case,
@@ -102,12 +123,20 @@ pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<(i32, Strin
     )?;
     let proof = parse(&text)?;
     let opens = measured(&proof);
-    let exceeded = limit.zip(opens).is_some_and(|(max, n)| n > max);
     let verdict = proof.get("verdict").and_then(Json::as_str);
+    let is_inconclusive = status == 4 || verdict == Some("inconclusive");
+    let is_diff = status == 2 || verdict == Some("diff_for_review");
+    let exceeded = !is_inconclusive && limit.zip(opens).is_some_and(|(max, n)| n > max);
     let pass = status == 0 && verdict == Some("pass");
     let failed = status == 1 || verdict == Some("fail") || exceeded;
-    let executed = if (limit.is_none() || opens.is_some()) && (pass || failed) {
-        let success = evaluate(&source, pass, limit.and(opens))?;
+    let executed = if parsed_limit.is_none() && (pass || failed) {
+        let success = evaluate(&source, pass, None)?;
+        if success != (pass && !exceeded) {
+            return Err("retained Slime assertion disagrees with proof".into());
+        }
+        true
+    } else if parsed_limit.is_some() && opens.is_some() && (pass || failed) {
+        let success = evaluate(&source, pass, opens)?;
         if success != (pass && !exceeded) {
             return Err("retained Slime assertion disagrees with proof".into());
         }
@@ -115,15 +144,9 @@ pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<(i32, Strin
     } else {
         false
     };
-    let (code, outcome) = if failed {
-        (1, "fail")
-    } else if executed {
-        (0, "pass")
-    } else {
-        (4, "inconclusive")
-    };
+    let (code, outcome) = classify_outcome(failed, is_diff, executed);
     let report = if json {
-        Json::obj([
+        let mut fields = vec![
             ("verdict", Json::s(outcome)),
             ("exit_code", Json::Int(code.into())),
             ("executed", Json::Bool(executed)),
@@ -135,9 +158,15 @@ pub(crate) fn run(path: &str, candidate: &str, json: bool) -> Result<(i32, Strin
                     .zip(opens)
                     .map_or(Json::Null, |_| Json::Bool(exceeded)),
             ),
-            ("proof", proof),
-        ])
-        .to_compact()
+            ("proof", proof.clone()),
+        ];
+        if let Some(heap) = proof.get("slime_heap") {
+            fields.push(("slime_heap", heap.clone()));
+        }
+        if let Some(copies) = proof.get("http_copies") {
+            fields.push(("http_copies", copies.clone()));
+        }
+        Json::obj(fields).to_compact()
     } else {
         let detail = proof
             .get("detail")
@@ -173,6 +202,12 @@ mod tests {
             measured(&parse(r#"{"ownership":{"complete":false,"opened":0}}"#)?),
             None
         );
+        // All four outcomes remain strictly distinct.
+        assert_eq!(classify_outcome(false, false, true), (0, "pass"));
+        assert_eq!(classify_outcome(true, false, true), (1, "fail"));
+        assert_eq!(classify_outcome(true, true, false), (1, "fail"));
+        assert_eq!(classify_outcome(false, true, false), (2, "diff_for_review"));
+        assert_eq!(classify_outcome(false, false, false), (4, "inconclusive"));
         Ok(())
     }
 }
