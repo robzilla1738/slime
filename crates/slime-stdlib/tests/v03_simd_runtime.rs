@@ -11,7 +11,7 @@ use slime_vm::Vm;
 fn std_simd_executes_cleanly_on_vm_w32_and_w64() {
     let simd = get_module("simd").expect("std.simd module registered");
     for width in [PointerWidth::W32, PointerWidth::W64] {
-        let mut mir = compile_to_mir_for_target("std_simd", simd.source, BuildProfile::Dev, width)
+        let mut mir = compile_to_mir_for_target("std_simd", simd.source(), BuildProfile::Dev, width)
             .expect("std.simd compiles");
         verify_all(&mut mir).expect("std.simd MIR verifies");
         let tests: Vec<String> = mir

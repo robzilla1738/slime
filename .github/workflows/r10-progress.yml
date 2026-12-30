@@ -1,23 +1,14 @@
 name: HTTP task progress
 
 on:
-  pull_request:
-    branches: ['v0.1.0/integration']
-    paths:
-      - .github/workflows/r10-progress.yml
-      - docs/v0.1.0/evidence/orders/R10/**
-      - apps/order_service/slime_native/src/main.slime
-      - std/http.slime
-      - runtime/slime-rt-tasks/**
-      - runtime/slime-rt-io/**
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: r10-progress-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: r10-progress-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   loopback:
@@ -26,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Build compiler and servers with pinned tools
         run: |

@@ -557,8 +557,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 if let Some(ref em) = interop_opt {
                     // Pin the matching JS runtime and share it between libraries in one
                     // directory, even if different compiler versions build into it.
-                    const HOST: &[u8] = include_bytes!("../../../../../runtime/slime-rt-web/slime_host.mjs");
-                    let host_file = format!("slime_host.{}.mjs", slime_pkg::sha256_hex(HOST));
+                    let host = crate::runtime_helper::gunzip_bytes(
+                        crate::runtime_helper::embeds::SLIME_HOST_MJS_GZ,
+                    );
+                    let host_file = format!("slime_host.{}.mjs", slime_pkg::sha256_hex(&host));
                     let host_path = out_dir.join(&host_file);
                     let ts_opts = TsEmitOptions {
                         host_import_path: format!("./{host_file}"),
@@ -572,7 +574,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     }).map_err(|e| e.to_string())?;
 
                     let mjs_path = out_dir.join(format!("{stem}.mjs"));
-                    fs::write(&host_path, HOST)
+                    fs::write(&host_path, host)
                         .map_err(|e| format!("failed to write {}: {e}", host_path.display()))?;
                     artifacts.push(host_path.display().to_string());
                     // NodeNext resolves explicit .mjs imports via .d.mts. Keep the
