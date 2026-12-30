@@ -502,17 +502,6 @@
     "std/utf8.slime"
    ]
   },
-  "D05": {
-   "agent": "d05-builder",
-   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
-   "since": "2026-12-30T12:36:41Z",
-   "until": "2026-12-31T00:36:41Z",
-   "writes": [
-    "crates/slime-check/src/checker/incremental.rs",
-    "crates/slime-check/src/secret",
-    "std/crypto"
-   ]
-  },
   "D07": {
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
@@ -738,6 +727,19 @@
     "runtime/contracts/check_contracts.py",
     "runtime/contracts/gen_trusted_wrappers.py",
     "runtime/slime-rt-c"
+   ]
+  },
+  "D05": {
+   "agent": "d05-builder",
+   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
+   "commit": "fa9bc24ca58c62b4ad3748180d17e2e6f0d131de",
+   "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
+   "since": "2026-12-30T12:36:41Z",
+   "submitted": "2026-12-30T13:23:22Z",
+   "writes": [
+    "crates/slime-check/src/checker/incremental.rs",
+    "crates/slime-check/src/secret",
+    "std/crypto"
    ]
   },
   "G06": {
