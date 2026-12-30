@@ -104,29 +104,16 @@ static bool tx_captured_table(const v1_tx_t *tx, const char *table, size_t scan_
            str_list_contains(&tx->captured_tables, table);
 }
 
-static bool buf_push_sqlite_value(byte_buf_t *buf, sqlite3 *db, sqlite3_value *v) {
-    if (!v) return false;
-    int type = sqlite3_value_type(v);
-    if (type == SQLITE_NULL) return buf_push_u8(buf, SLIME_DB_VAL_NULL);
-    if (type == SQLITE_INTEGER || type == SQLITE_FLOAT) {
-        if (!buf_reserve(buf, 9u)) return false;
-        uint8_t *cell = buf->data + buf->len;
-        uint64_t bits;
-        if (type == SQLITE_INTEGER) {
-            cell[0] = SLIME_DB_VAL_I64;
-            bits = (uint64_t)sqlite3_value_int64(v);
-        } else {
-            cell[0] = SLIME_DB_VAL_F64;
-            double d = sqlite3_value_double(v);
-            memcpy(&bits, &d, sizeof(bits));
-        }
-        write_le(cell + 1, bits, 8);
-        buf->len += 9u;
-        return true;
-    }
-    bool text = type == SQLITE_TEXT;
-    const void *p = text ? sqlite3_value_text(v) : sqlite3_value_blob(v);
-    int len = sqlite3_value_bytes(v);
+static bool buf_push_num_cell(byte_buf_t *buf, uint8_t tag, uint64_t bits) {
+    if (!buf_reserve(buf, 9u)) return false;
+    uint8_t *cell = buf->data + buf->len;
+    cell[0] = tag;
+    write_le(cell + 1, bits, 8);
+    buf->len += 9u;
+    return true;
+}
+
+static bool buf_push_bytes_cell(byte_buf_t *buf, sqlite3 *db, bool text, const void *p, int len) {
     if (len < 0 || (!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
         !buf_reserve(buf, 5u + (size_t)len)) return false;
     uint8_t *cell = buf->data + buf->len;
@@ -137,7 +124,39 @@ static bool buf_push_sqlite_value(byte_buf_t *buf, sqlite3 *db, sqlite3_value *v
     return true;
 }
 
+static bool buf_push_col_cell(byte_buf_t *buf, sqlite3 *db, sqlite3_stmt *ds, int col) {
+    int type = sqlite3_column_type(ds, col);
+    if (type == SQLITE_NULL) return buf_push_u8(buf, SLIME_DB_VAL_NULL);
+    if (type == SQLITE_INTEGER) return buf_push_num_cell(buf, SLIME_DB_VAL_I64, (uint64_t)sqlite3_column_int64(ds, col));
+    if (type == SQLITE_FLOAT) {
+        double d = sqlite3_column_double(ds, col);
+        uint64_t bits;
+        memcpy(&bits, &d, sizeof(bits));
+        return buf_push_num_cell(buf, SLIME_DB_VAL_F64, bits);
+    }
+    bool text = type == SQLITE_TEXT;
+    const void *p = text ? (const void *)sqlite3_column_text(ds, col) : sqlite3_column_blob(ds, col);
+    return buf_push_bytes_cell(buf, db, text, p, sqlite3_column_bytes(ds, col));
+}
+
 #ifdef SLIME_PREUPDATE
+/* Only pass protected sqlite3_value* values (e.g. sqlite3_preupdate_old/new). */
+static bool buf_push_sqlite_value(byte_buf_t *buf, sqlite3 *db, sqlite3_value *v) {
+    if (!v) return false;
+    int type = sqlite3_value_type(v);
+    if (type == SQLITE_NULL) return buf_push_u8(buf, SLIME_DB_VAL_NULL);
+    if (type == SQLITE_INTEGER) return buf_push_num_cell(buf, SLIME_DB_VAL_I64, (uint64_t)sqlite3_value_int64(v));
+    if (type == SQLITE_FLOAT) {
+        double d = sqlite3_value_double(v);
+        uint64_t bits;
+        memcpy(&bits, &d, sizeof(bits));
+        return buf_push_num_cell(buf, SLIME_DB_VAL_F64, bits);
+    }
+    bool text = type == SQLITE_TEXT;
+    const void *p = text ? (const void *)sqlite3_value_text(v) : sqlite3_value_blob(v);
+    return buf_push_bytes_cell(buf, db, text, p, sqlite3_value_bytes(v));
+}
+
 static bool record_row(sqlite3 *db, record_scan_t *scan, sqlite3_int64 id, bool old) {
     byte_buf_t *buf = &scan->changes;
     int n = sqlite3_preupdate_count(db);
@@ -315,7 +334,7 @@ static int serialize_table_slmp(
         if (delta)
             ok = buf_push_u8(out_buf, 0) && buf_push_le(out_buf, (uint64_t)sqlite3_column_int64(ds, 0), 8);
         for (uint32_t c = 0u; ok && c < col_count; ++c) {
-            ok = buf_push_sqlite_value(out_buf, conn->raw, sqlite3_column_value(ds, (int)c + offset));
+            ok = buf_push_col_cell(out_buf, conn->raw, ds, (int)c + offset);
         }
         if (ok) {
             if (row_count == UINT32_MAX) { sqlite3_reset(ds); return SQLITE_TOOBIG; }
@@ -487,6 +506,8 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     return;
 
 gap:
+    if (ms) { sqlite3_reset(ms); sqlite3_clear_bindings(ms); ms = NULL; }
+    conn->in_prestate = false;
     free(buf.data);
     tx->prestate_incomplete = true;
     emit_gap(conn, 0u, tx->self_h, 0ULL, gap_err, gap_ext, gap_sv, gap_uv, gap_reason);

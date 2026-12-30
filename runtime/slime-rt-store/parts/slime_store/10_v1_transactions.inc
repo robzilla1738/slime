@@ -82,6 +82,7 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, 0ULL, 0ULL, "begin_immediate", NULL, 0u);
 #ifdef SLIME_STORE_RECORDING
     tx->intent_schema = schema_ver;
+    rec_full = conn->record_full && conn->record_full();
     if (conn->queries.delta_enabled && !rec_full) begin_delta(conn, tx);
     if (schema_rc == SLIME_DB_OK && conn->recorder_cb && conn->queries.delta_enabled &&
         !rec_full && !version_deny_armed(conn) && conn->queries.user_observed && !conn->queries.stale) {
