@@ -14,8 +14,10 @@
 //! - A structured [`RustBindReport`] listing every skipped item and the exact
 //!   missing feature code explaining why it cannot be wrapped without glue.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::{self, Write as _};
+use std::path::Path;
+use std::process::Command;
 
 use crate::abi::SLIME_ABI_VERSION;
 use crate::audio_abi::json_escape;
@@ -78,6 +80,9 @@ pub struct RustBindOptions {
     pub cargo_package_name: Option<String>,
     /// Whether generated shim `Cargo.toml` enables the target crate's default features.
     pub default_features: bool,
+    /// Optional dependency `rustdoc` JSON payloads keyed by Rust crate ident (or Cargo package name)
+    /// used to follow cross-crate `pub use` re-exports without external network access.
+    pub dep_jsons: BTreeMap<String, String>,
 }
 
 impl Default for RustBindOptions {
@@ -90,6 +95,7 @@ impl Default for RustBindOptions {
             allow_unsafe: false,
             cargo_package_name: None,
             default_features: true,
+            dep_jsons: BTreeMap::new(),
         }
     }
 }
@@ -318,6 +324,377 @@ impl MappedType {
     }
 }
 
+/// Stable identity for an item within one loaded `rustdoc` JSON crate.
+/// `crate_idx == 0` is the root crate; `1..` are dependency crates from [`RustBindOptions::dep_jsons`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ItemKey {
+    crate_idx: usize,
+    id: String,
+}
+
+struct CrateDoc {
+    name: String,
+    version: String,
+    format_version: u64,
+    root_id: String,
+    index: HashMap<String, Json>,
+    paths: Option<HashMap<String, Json>>,
+    external_crates: HashMap<String, String>,
+    /// Local defining items (`paths[id].crate_id == 0`) indexed by `(path, kind)` for O(1) cross-crate lookup.
+    by_path: HashMap<(Vec<String>, String), String>,
+}
+
+struct CollectedItem {
+    key: ItemKey,
+    mod_path: Vec<String>,
+    export_name: String,
+}
+
+struct UnresolvedUse {
+    name: String,
+    kind: String,
+    code: &'static str,
+    reason: String,
+}
+
+struct OwnerInfo<'a> {
+    export_name: &'a str,
+    slime_name: &'a str,
+    key: &'a ItemKey,
+}
+
+fn sanitize_crate_key(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+fn is_stdlib_crate(name: &str) -> bool {
+    matches!(
+        name,
+        "std"
+            | "core"
+            | "alloc"
+            | "proc_macro"
+            | "test"
+            | "compiler_builtins"
+            | "rustc_std_workspace_core"
+            | "rustc_std_workspace_alloc"
+            | "rustc_std_workspace_std"
+    )
+}
+
+fn parse_crate_doc(label: &str, json_str: &str) -> Result<CrateDoc, RustBindError> {
+    let root_val = Json::parse(json_str).map_err(|e| RustBindError {
+        message: format!("invalid rustdoc JSON for `{label}`: {e}"),
+    })?;
+    let Json::Obj(mut root_map) = root_val else {
+        return Err(RustBindError {
+            message: format!("rustdoc JSON for `{label}` must be a JSON object"),
+        });
+    };
+    let format_version = root_map
+        .get("format_version")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| RustBindError {
+            message: format!("rustdoc JSON for `{label}` missing `format_version`"),
+        })?;
+    let root_id = root_map
+        .get("root")
+        .and_then(Json::as_id)
+        .ok_or_else(|| RustBindError {
+            message: format!("rustdoc JSON for `{label}` missing `root` item id"),
+        })?;
+    let Some(Json::Obj(index)) = root_map.remove("index") else {
+        return Err(RustBindError {
+            message: format!("rustdoc JSON for `{label}` missing `index` map"),
+        });
+    };
+    let root_item = index.get(&root_id).ok_or_else(|| RustBindError {
+        message: format!("rustdoc JSON for `{label}` `index` missing root id `{root_id}`"),
+    })?;
+    let name = root_item
+        .get("name")
+        .and_then(Json::as_str)
+        .unwrap_or(label)
+        .to_owned();
+    let version = root_map
+        .get("crate_version")
+        .and_then(Json::as_str)
+        .unwrap_or("0.1.0")
+        .to_owned();
+    let paths = match root_map.remove("paths") {
+        Some(Json::Obj(m)) => Some(m),
+        _ => None,
+    };
+    let mut external_crates = HashMap::new();
+    if let Some(Json::Obj(ext_map)) = root_map.remove("external_crates") {
+        for (cid, info) in ext_map {
+            if let Some(cname) = info.get("name").and_then(Json::as_str) {
+                external_crates.insert(cid, cname.to_owned());
+            }
+        }
+    }
+    let mut by_path = HashMap::new();
+    if let Some(pmap) = &paths {
+        for (pid, pinfo) in pmap {
+            if pinfo.get("crate_id").and_then(Json::as_id).as_deref() != Some("0")
+                || !index.contains_key(pid)
+            {
+                continue;
+            }
+            let Some(kind) = pinfo.get("kind").and_then(Json::as_str) else {
+                continue;
+            };
+            let Some(segs) = pinfo.get("path").and_then(Json::as_array) else {
+                continue;
+            };
+            let mut path = Vec::with_capacity(segs.len());
+            let mut all_str = true;
+            for seg in segs {
+                match seg.as_str() {
+                    Some(s) => path.push(s.to_owned()),
+                    None => {
+                        all_str = false;
+                        break;
+                    }
+                }
+            }
+            if all_str && !path.is_empty() {
+                by_path.insert((path, kind.to_owned()), pid.clone());
+            }
+        }
+    }
+    Ok(CrateDoc {
+        name,
+        version,
+        format_version,
+        root_id,
+        index,
+        paths,
+        external_crates,
+        by_path,
+    })
+}
+
+/// Discovers and generates offline dependency `rustdoc` JSON payloads for cross-crate
+/// `pub use` re-exports referenced by `root_json`, using `cargo metadata --offline` and
+/// `cargo +nightly rustdoc --offline` under `manifest_path`/`target_dir`.
+pub fn discover_dep_rustdoc_jsons(
+    root_json: &str,
+    manifest_path: &Path,
+    target_dir: &Path,
+) -> Result<BTreeMap<String, String>, RustBindError> {
+    const MAX_DEP_CRATES: usize = 64;
+    let root_doc = parse_crate_doc("root", root_json)?;
+    let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(sanitize_crate_key(&root_doc.name));
+    let mut queue = VecDeque::new();
+    for dep in referenced_external_reexport_crates(&root_doc) {
+        if visited.insert(sanitize_crate_key(&dep)) {
+            queue.push_back(dep);
+        }
+    }
+    if queue.is_empty() {
+        return Ok(out);
+    }
+    let mut pkg_specs: Option<HashMap<String, String>> = None;
+    let doc_dir = target_dir.join("doc");
+    while let Some(crate_name) = queue.pop_front() {
+        if out.len() >= MAX_DEP_CRATES {
+            break;
+        }
+        let crate_key = sanitize_crate_key(&crate_name);
+        if is_stdlib_crate(&crate_key) {
+            continue;
+        }
+        let json_path = doc_dir.join(format!("{crate_key}.json"));
+        let raw_json = if json_path.is_file() {
+            std::fs::read_to_string(&json_path).ok()
+        } else {
+            if pkg_specs.is_none() {
+                pkg_specs = Some(cargo_metadata_crate_specs(manifest_path)?);
+            }
+            let spec = pkg_specs
+                .as_ref()
+                .and_then(|m| m.get(&crate_key))
+                .cloned();
+            let Some(spec) = spec else { continue };
+            let out = Command::new("cargo")
+                .args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
+                .arg(manifest_path)
+                .arg("--target-dir")
+                .arg(target_dir)
+                .args(["-p", &spec, "--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
+                .output()
+                .map_err(|e| RustBindError {
+                    message: format!("failed to run cargo +nightly rustdoc for `{spec}`: {e}"),
+                })?;
+            if !out.status.success() {
+                continue;
+            }
+            std::fs::read_to_string(&json_path).ok()
+        };
+        let Some(raw_json) = raw_json else { continue };
+        let Ok(dep_doc) = parse_crate_doc(&crate_key, &raw_json) else {
+            continue;
+        };
+        for next_dep in referenced_external_reexport_crates(&dep_doc) {
+            if visited.insert(sanitize_crate_key(&next_dep)) {
+                queue.push_back(next_dep);
+            }
+        }
+        out.insert(crate_key, raw_json);
+    }
+    Ok(out)
+}
+
+fn referenced_external_reexport_crates(doc: &CrateDoc) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    let Some(pmap) = &doc.paths else { return deps };
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    if visited.insert(doc.root_id.clone()) {
+        queue.push_back(doc.root_id.clone());
+    }
+    while let Some(mid) = queue.pop_front() {
+        let Some(mod_item) = doc.index.get(&mid) else { continue };
+        let Some(items) = mod_item
+            .get("inner")
+            .and_then(|i| i.get("module"))
+            .and_then(|m| m.get("items"))
+            .and_then(Json::as_array)
+        else {
+            continue;
+        };
+        for id_val in items {
+            let Some(id) = id_val.as_id() else { continue };
+            let Some(child) = doc.index.get(&id) else { continue };
+            if !is_public(child) || is_doc_hidden(child) {
+                continue;
+            }
+            if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
+                let Some(tid) = use_obj.get("id").and_then(Json::as_id) else {
+                    continue;
+                };
+                if let Some(target) = doc.index.get(&tid) {
+                    if !is_doc_hidden(target)
+                        && target.get("inner").and_then(|i| i.get("module")).is_some()
+                        && visited.insert(tid.clone())
+                    {
+                        queue.push_back(tid);
+                    }
+                    continue;
+                }
+                if let Some(cid) = pmap.get(&tid).and_then(|p| p.get("crate_id")).and_then(Json::as_id) {
+                    if let Some(cname) = doc.external_crates.get(&cid) {
+                        if !is_stdlib_crate(cname) {
+                            deps.insert(cname.clone());
+                        }
+                    }
+                }
+            } else if child.get("inner").and_then(|i| i.get("module")).is_some()
+                && visited.insert(id.clone())
+            {
+                queue.push_back(id);
+            }
+        }
+    }
+    deps
+}
+
+fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, String>, RustBindError> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--offline", "--format-version", "1", "--manifest-path"])
+        .arg(manifest_path)
+        .output()
+        .map_err(|e| RustBindError {
+            message: format!("failed to run cargo metadata --offline: {e}"),
+        })?;
+    if !output.status.success() {
+        return Err(RustBindError {
+            message: format!(
+                "cargo metadata --offline failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    let meta = Json::parse(&String::from_utf8_lossy(&output.stdout)).map_err(|e| RustBindError {
+        message: format!("invalid cargo metadata JSON: {e}"),
+    })?;
+    let mut specs_by_id = HashMap::new();
+    let mut lib_names_by_id = HashMap::new();
+    if let Some(packages) = meta.get("packages").and_then(Json::as_array) {
+        for pkg in packages {
+            let Some(pid) = pkg.get("id").and_then(Json::as_str) else { continue };
+            let Some(pname) = pkg.get("name").and_then(Json::as_str) else { continue };
+            let Some(pver) = pkg.get("version").and_then(Json::as_str) else { continue };
+            specs_by_id.insert(pid.to_owned(), format!("{pname}@{pver}"));
+            if let Some(targets) = pkg.get("targets").and_then(Json::as_array) {
+                for t in targets {
+                    let is_lib = t
+                        .get("kind")
+                        .and_then(Json::as_array)
+                        .is_some_and(|ks| {
+                            ks.iter().any(|k| matches!(k.as_str(), Some("lib" | "proc-macro")))
+                        });
+                    if is_lib {
+                        if let Some(tname) = t.get("name").and_then(Json::as_str) {
+                            lib_names_by_id.insert(pid.to_owned(), sanitize_crate_key(tname));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Prefer versions actually linked by the root package's dependency graph when multiple exist.
+    let mut out = HashMap::new();
+    if let (Some(root_pkg), Some(nodes)) = (
+        meta.get("resolve")
+            .and_then(|r| r.get("root"))
+            .and_then(Json::as_str),
+        meta.get("resolve")
+            .and_then(|r| r.get("nodes"))
+            .and_then(Json::as_array),
+    ) {
+        let mut node_deps: HashMap<&str, Vec<&str>> = HashMap::new();
+        for node in nodes {
+            let Some(nid) = node.get("id").and_then(Json::as_str) else { continue };
+            let mut deps = Vec::new();
+            if let Some(arr) = node.get("dependencies").and_then(Json::as_array) {
+                for d in arr {
+                    if let Some(did) = d.as_str() {
+                        deps.push(did);
+                    }
+                }
+            }
+            node_deps.insert(nid, deps);
+        }
+        let mut q = VecDeque::new();
+        let mut seen = BTreeSet::new();
+        q.push_back(root_pkg);
+        seen.insert(root_pkg);
+        while let Some(nid) = q.pop_front() {
+            if let (Some(k), Some(spec)) = (lib_names_by_id.get(nid), specs_by_id.get(nid)) {
+                out.entry(k.clone()).or_insert_with(|| spec.clone());
+            }
+            if let Some(deps) = node_deps.get(nid) {
+                for did in deps {
+                    if seen.insert(*did) {
+                        q.push_back(*did);
+                    }
+                }
+            }
+        }
+    }
+    for (pid, k) in lib_names_by_id {
+        if let Some(spec) = specs_by_id.get(&pid) {
+            out.entry(k).or_insert_with(|| spec.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// Parses a `rustdoc` JSON payload and produces a complete Slime package + Rust shim.
 pub fn bind_rust_crate_from_json(
     json_str: &str,
@@ -333,40 +710,10 @@ pub fn bind_rust_crate_from_json(
             message: "max_queue must be >= 1".to_owned(),
         });
     }
-    let root_val = Json::parse(json_str).map_err(|e| RustBindError {
-        message: format!("invalid rustdoc JSON: {e}"),
-    })?;
-    let format_version = root_val
-        .get("format_version")
-        .and_then(Json::as_u64)
-        .ok_or_else(|| RustBindError {
-            message: "rustdoc JSON missing `format_version`".to_owned(),
-        })?;
-    let root_id = root_val
-        .get("root")
-        .and_then(Json::as_id)
-        .ok_or_else(|| RustBindError {
-            message: "rustdoc JSON missing `root` item id".to_owned(),
-        })?;
-    let index = root_val
-        .get("index")
-        .and_then(Json::as_obj)
-        .ok_or_else(|| RustBindError {
-            message: "rustdoc JSON missing `index` map".to_owned(),
-        })?;
-    let crate_version = root_val
-        .get("crate_version")
-        .and_then(Json::as_str)
-        .unwrap_or("0.1.0")
-        .to_owned();
-    let root_item = index.get(&root_id).ok_or_else(|| RustBindError {
-        message: format!("rustdoc JSON `index` missing root id `{root_id}`"),
-    })?;
-    let crate_name = root_item
-        .get("name")
-        .and_then(Json::as_str)
-        .unwrap_or("rust_crate")
-        .to_owned();
+    let root_doc = parse_crate_doc("root", json_str)?;
+    let crate_name = root_doc.name.clone();
+    let crate_version = root_doc.version.clone();
+    let format_version = root_doc.format_version;
     let pkg_name = options
         .package_name
         .clone()
@@ -376,9 +723,26 @@ pub fn bind_rust_crate_from_json(
         .clone()
         .unwrap_or_else(|| format!("{}_slime_shim", sanitize_ident(&crate_name)));
 
+    let mut crates = vec![root_doc];
+    let mut dep_by_name: HashMap<String, usize> = HashMap::new();
+    let root_key = sanitize_crate_key(&crate_name);
+    for (label, dep_json) in &options.dep_jsons {
+        let dep_doc = parse_crate_doc(label, dep_json)?;
+        let dep_idx = crates.len();
+        let label_key = sanitize_crate_key(label);
+        let name_key = sanitize_crate_key(&dep_doc.name);
+        if label_key != root_key {
+            dep_by_name.entry(label_key).or_insert(dep_idx);
+        }
+        if name_key != root_key {
+            dep_by_name.entry(name_key).or_insert(dep_idx);
+        }
+        crates.push(dep_doc);
+    }
+
     let mut ctx = BindCtx {
-        index,
-        paths: root_val.get("paths").and_then(Json::as_obj),
+        crates: &crates,
+        dep_by_name: &dep_by_name,
         options,
         crate_name: crate_name.clone(),
         value_structs: BTreeSet::new(),
@@ -415,18 +779,28 @@ pub fn bind_rust_crate_from_json(
     };
 
     // Pass 1: discover top-level & submodule public types (preferring shortest `pub use` path).
-    let top_items = collect_module_items(index, root_item);
-    for (id, mod_path) in &top_items {
-        if let Some(item) = index.get(id) {
-            ctx.classify_type_item(id, item, mod_path);
+    let (top_items, unresolved_uses) = collect_module_items(&crates, &dep_by_name);
+    for entry in &top_items {
+        if let Some(item) = crates
+            .get(entry.key.crate_idx)
+            .and_then(|d| d.index.get(&entry.key.id))
+        {
+            ctx.classify_type_item(&entry.key, item, &entry.mod_path, &entry.export_name);
         }
     }
 
     // Pass 2: emit structs, enums, traits, methods, free functions.
-    for (id, mod_path) in &top_items {
-        if let Some(item) = index.get(id) {
-            ctx.process_item(id, item, mod_path);
+    for entry in &top_items {
+        if let Some(item) = crates
+            .get(entry.key.crate_idx)
+            .and_then(|d| d.index.get(&entry.key.id))
+        {
+            ctx.process_item(&entry.key, item, &entry.mod_path, &entry.export_name);
         }
+    }
+
+    for miss in unresolved_uses {
+        ctx.skip(&miss.name, &miss.kind, miss.code, miss.reason);
     }
 
     if ctx.report.total_wrapped() == 0 {
@@ -492,6 +866,12 @@ pub fn bind_rust_crate_from_json(
         );
     }
 
+    let root_item = crates[0]
+        .index
+        .get(&crates[0].root_id)
+        .ok_or_else(|| RustBindError {
+            message: format!("rustdoc JSON `index` missing root id `{}`", crates[0].root_id),
+        })?;
     let cargo_pkg = infer_cargo_package_name(options, root_item, &crate_name, &crate_version);
     let rust_dep_ident = sanitize_ident(&ctx.report.crate_name);
     let dep_line = match (cargo_pkg.replace('-', "_") == rust_dep_ident, options.default_features) {
@@ -731,17 +1111,17 @@ fn emit_shim_preamble(
 }
 
 struct BindCtx<'a> {
-    index: &'a HashMap<String, Json>,
-    paths: Option<&'a HashMap<String, Json>>,
+    crates: &'a [CrateDoc],
+    dep_by_name: &'a HashMap<String, usize>,
     options: &'a RustBindOptions,
     crate_name: String,
     value_structs: BTreeSet<String>,
     handles: BTreeSet<String>,
     enums: BTreeSet<String>,
-    value_struct_ids: BTreeSet<String>,
-    handle_ids: BTreeSet<String>,
-    enum_ids: BTreeSet<String>,
-    item_slime_names: BTreeMap<String, String>,
+    value_struct_ids: BTreeSet<ItemKey>,
+    handle_ids: BTreeSet<ItemKey>,
+    enum_ids: BTreeSet<ItemKey>,
+    item_slime_names: BTreeMap<ItemKey, String>,
     used_slime_names: BTreeSet<String>,
     emitted_struct_defs: Vec<String>,
     emitted_enum_defs: Vec<String>,
@@ -750,7 +1130,7 @@ struct BindCtx<'a> {
     emitted_shims: Vec<String>,
     audit_symbols: Vec<AuditSymbol>,
     report: RustBindReport,
-    visited_items: BTreeSet<String>,
+    visited_items: BTreeSet<ItemKey>,
 }
 
 fn infer_cargo_package_name(
@@ -786,21 +1166,272 @@ fn infer_cargo_package_name(
     crate_name.to_owned()
 }
 
-/// Collects public items across the crate root, `pub use` re-exports, and `pub mod` submodules.
-/// Traverses in BFS order over module depth so a root `pub use` re-export takes precedence over
-/// the item's deeper defining submodule path.
+fn is_doc_hidden(item: &Json) -> bool {
+    let Some(attrs) = item.get("attrs").and_then(Json::as_array) else {
+        return false;
+    };
+    attrs.iter().any(|attr| {
+        if let Some(s) = attr.as_str().or_else(|| attr.get("other").and_then(Json::as_str)) {
+            let trimmed = s.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("#[doc(")
+                .and_then(|rest| rest.strip_suffix(")]"))
+            {
+                return inner.split(',').any(|tok| tok.trim() == "hidden");
+            }
+        }
+        false
+    })
+}
+
+fn unresolved_diag_code(kind: &str) -> &'static str {
+    match kind {
+        "proc_derive" | "proc_attr" | "proc_macro" => R_BIND_PROC_MACRO,
+        "macro" => R_BIND_DECL_MACRO,
+        _ => R_BIND_EXTERN_TYPE,
+    }
+}
+
+fn walk_path_in_crate(doc: &CrateDoc, segments: &[String]) -> Option<String> {
+    let mut cur_id = doc.root_id.clone();
+    let mut seen_hops = BTreeSet::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let mut stack = vec![cur_id.clone()];
+        let mut visited_mods = BTreeSet::new();
+        let mut matched: Option<String> = None;
+        while let Some(mid) = stack.pop() {
+            if !visited_mods.insert(mid.clone()) {
+                continue;
+            }
+            let Some(items) = doc
+                .index
+                .get(&mid)
+                .and_then(|m| m.get("inner"))
+                .and_then(|i| i.get("module"))
+                .and_then(|m| m.get("items"))
+                .and_then(Json::as_array)
+            else {
+                continue;
+            };
+            for id_val in items {
+                let Some(cid) = id_val.as_id() else { continue };
+                let Some(child) = doc.index.get(&cid) else { continue };
+                if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
+                    let is_glob = use_obj.get("is_glob").and_then(Json::as_bool).unwrap_or(false);
+                    if is_glob {
+                        if let Some(tid) = use_obj.get("id").and_then(Json::as_id) {
+                            if doc.index.contains_key(&tid) {
+                                stack.push(tid);
+                            }
+                        }
+                    } else if use_obj.get("name").and_then(Json::as_str) == Some(seg.as_str()) {
+                        if let Some(tid) = use_obj.get("id").and_then(Json::as_id) {
+                            if doc.index.contains_key(&tid) {
+                                matched = Some(tid);
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if child.get("name").and_then(Json::as_str) == Some(seg.as_str()) {
+                    let is_mod = child.get("inner").and_then(|i| i.get("module")).is_some();
+                    if is_last || is_mod {
+                        matched = Some(cid);
+                        break;
+                    }
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+        let next_id = matched?;
+        if !seen_hops.insert((idx, next_id.clone())) {
+            return None;
+        }
+        cur_id = next_id;
+    }
+    Some(cur_id)
+}
+
+fn resolve_target_id(
+    crates: &[CrateDoc],
+    dep_by_name: &HashMap<String, usize>,
+    owner_crate_idx: usize,
+    target_id: &str,
+) -> Option<ItemKey> {
+    let owner = crates.get(owner_crate_idx)?;
+    if owner.index.contains_key(target_id) {
+        return Some(ItemKey {
+            crate_idx: owner_crate_idx,
+            id: target_id.to_owned(),
+        });
+    }
+    let pinfo = owner.paths.as_ref()?.get(target_id)?;
+    let crate_id = pinfo.get("crate_id").and_then(Json::as_id)?;
+    let ext_name = owner.external_crates.get(&crate_id)?;
+    let dep_idx = *dep_by_name.get(&sanitize_crate_key(ext_name))?;
+    let dep = crates.get(dep_idx)?;
+    let kind = pinfo.get("kind").and_then(Json::as_str).unwrap_or("");
+    let segs = pinfo.get("path").and_then(Json::as_array)?;
+    let mut path = Vec::with_capacity(segs.len());
+    for seg in segs {
+        path.push(seg.as_str()?.to_owned());
+    }
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() == 1 && kind == "module" {
+        return Some(ItemKey {
+            crate_idx: dep_idx,
+            id: dep.root_id.clone(),
+        });
+    }
+    if let Some(did) = dep.by_path.get(&(path.clone(), kind.to_owned())) {
+        return Some(ItemKey {
+            crate_idx: dep_idx,
+            id: did.clone(),
+        });
+    }
+    let tail = if path.len() > 1 { &path[1..] } else { &path[..] };
+    let did = walk_path_in_crate(dep, tail)?;
+    Some(ItemKey {
+        crate_idx: dep_idx,
+        id: did,
+    })
+}
+
+fn resolve_use_chain(
+    crates: &[CrateDoc],
+    dep_by_name: &HashMap<String, usize>,
+    owner_crate_idx: usize,
+    use_obj: &Json,
+) -> Option<ItemKey> {
+    let mut cur_crate_idx = owner_crate_idx;
+    let mut cur_target = use_obj.get("id").and_then(Json::as_id)?;
+    let mut visited_uses = BTreeSet::new();
+    loop {
+        let key = resolve_target_id(crates, dep_by_name, cur_crate_idx, &cur_target)?;
+        let item = crates.get(key.crate_idx)?.index.get(&key.id)?;
+        let Some(next_use) = item.get("inner").and_then(|i| i.get("use")) else {
+            return Some(key);
+        };
+        if !visited_uses.insert(key.clone()) {
+            return None;
+        }
+        cur_crate_idx = key.crate_idx;
+        cur_target = next_use.get("id").and_then(Json::as_id)?;
+    }
+}
+
+fn describe_unresolved_use(
+    owner: &CrateDoc,
+    use_obj: &Json,
+    mod_path: &[String],
+) -> UnresolvedUse {
+    let source = use_obj
+        .get("source")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let local_name = use_obj
+        .get("name")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let display_name = if !source.is_empty() {
+        source.clone()
+    } else if !local_name.is_empty() {
+        if mod_path.is_empty() {
+            local_name.to_owned()
+        } else {
+            format!("{}::{local_name}", mod_path.join("::"))
+        }
+    } else {
+        "<unresolved>".to_owned()
+    };
+    if let Some(tid) = use_obj.get("id").and_then(Json::as_id) {
+        if let Some(pinfo) = owner.paths.as_ref().and_then(|m| m.get(&tid)) {
+            let kind = pinfo.get("kind").and_then(Json::as_str).unwrap_or("reexport");
+            let code = unresolved_diag_code(kind);
+            let full_path = pinfo
+                .get("path")
+                .and_then(Json::as_array)
+                .map(|segs| {
+                    segs.iter()
+                        .filter_map(Json::as_str)
+                        .collect::<Vec<_>>()
+                        .join("::")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| display_name.clone());
+            let ext_crate = pinfo
+                .get("crate_id")
+                .and_then(Json::as_id)
+                .and_then(|cid| owner.external_crates.get(&cid))
+                .map(String::as_str);
+            let reason = match ext_crate {
+                Some(cname) if is_stdlib_crate(cname) => {
+                    format!("re-export of standard library item `{full_path}` requires explicit binding rule")
+                }
+                Some(cname) => format!(
+                    "unresolved cross-crate re-export `{full_path}` (crate `{cname}` rustdoc JSON not loaded or item missing)"
+                ),
+                None => format!(
+                    "unresolved `pub use` target `{full_path}` (missing from rustdoc index)"
+                ),
+            };
+            return UnresolvedUse {
+                name: display_name,
+                kind: kind.to_owned(),
+                code,
+                reason,
+            };
+        }
+    }
+    UnresolvedUse {
+        name: display_name.clone(),
+        kind: "reexport".to_owned(),
+        code: R_BIND_EXTERN_TYPE,
+        reason: format!("unresolved `pub use` target `{display_name}` (missing from rustdoc index and paths)"),
+    }
+}
+
+/// Collects public items across the crate root, same- and cross-crate `pub use` re-exports,
+/// and `pub mod` submodules. Traverses in BFS order over module depth so a root `pub use`
+/// re-export takes precedence over the item's deeper defining submodule path.
 fn collect_module_items(
-    index: &HashMap<String, Json>,
-    root: &Json,
-) -> Vec<(String, Vec<String>)> {
-    let mut queue = std::collections::VecDeque::new();
+    crates: &[CrateDoc],
+    dep_by_name: &HashMap<String, usize>,
+) -> (Vec<CollectedItem>, Vec<UnresolvedUse>) {
+    let mut queue = VecDeque::new();
     let mut visited_mods = BTreeSet::new();
     let mut seen_items = BTreeSet::new();
+    let mut seen_unresolved = BTreeSet::new();
     let mut out = Vec::new();
-    queue.push_back((root, Vec::<String>::new()));
-    while let Some((mod_item, mod_path)) = queue.pop_front() {
-        let Some(items) = mod_item
-            .get("inner")
+    let mut unresolved = Vec::new();
+    let root_key = ItemKey {
+        crate_idx: 0,
+        id: crates[0].root_id.clone(),
+    };
+    visited_mods.insert(root_key.clone());
+    queue.push_back((root_key, Vec::<String>::new()));
+
+    let mut push_unresolved = |mod_path: &[String], miss: UnresolvedUse| {
+        if seen_unresolved.insert((mod_path.to_vec(), miss.name.clone(), miss.code)) {
+            unresolved.push(miss);
+        }
+    };
+
+    while let Some((mod_key, mod_path)) = queue.pop_front() {
+        let Some(owner) = crates.get(mod_key.crate_idx) else {
+            continue;
+        };
+        let Some(items) = owner
+            .index
+            .get(&mod_key.id)
+            .and_then(|m| m.get("inner"))
             .and_then(|i| i.get("module"))
             .and_then(|m| m.get("items"))
             .and_then(Json::as_array)
@@ -810,53 +1441,144 @@ fn collect_module_items(
         // Pass A: direct items and `pub use` re-exports at this depth take priority over child modules.
         for id_val in items {
             let Some(id) = id_val.as_id() else { continue };
-            let Some(child) = index.get(&id) else { continue };
-            if !is_public(child) {
+            let Some(child) = owner.index.get(&id) else { continue };
+            if !is_public(child) || is_doc_hidden(child) {
                 continue;
             }
             if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
                 let is_glob = use_obj.get("is_glob").and_then(Json::as_bool).unwrap_or(false);
-                if let Some(target_id) = use_obj.get("id").and_then(Json::as_id) {
-                    if let Some(target) = index.get(&target_id) {
-                        if is_glob || target.get("inner").and_then(|i| i.get("module")).is_some() {
-                            if visited_mods.insert(target_id) {
-                                queue.push_front((target, mod_path.clone()));
-                            }
-                        } else if seen_items.insert(target_id.clone()) {
-                            out.push((target_id, mod_path.clone()));
+                let use_name = use_obj.get("name").and_then(Json::as_str);
+                let Some(target_key) =
+                    resolve_use_chain(crates, dep_by_name, mod_key.crate_idx, use_obj)
+                else {
+                    push_unresolved(&mod_path, describe_unresolved_use(owner, use_obj, &mod_path));
+                    continue;
+                };
+                let Some(target) = crates
+                    .get(target_key.crate_idx)
+                    .and_then(|d| d.index.get(&target_key.id))
+                else {
+                    push_unresolved(&mod_path, describe_unresolved_use(owner, use_obj, &mod_path));
+                    continue;
+                };
+                if is_doc_hidden(target) {
+                    continue;
+                }
+                if target.get("inner").and_then(|i| i.get("module")).is_some() {
+                    if is_glob {
+                        if visited_mods.insert(target_key.clone()) {
+                            queue.push_front((target_key, mod_path.clone()));
                         }
+                    } else if use_name != Some("_") && visited_mods.insert(target_key.clone()) {
+                        let mut sub_path = mod_path.clone();
+                        if let Some(sub_name) = use_name
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| target.get("name").and_then(Json::as_str))
+                        {
+                            sub_path.push(sub_name.to_owned());
+                        }
+                        queue.push_back((target_key, sub_path));
                     }
+                    continue;
+                }
+                if is_glob {
+                    let source = use_obj
+                        .get("source")
+                        .and_then(Json::as_str)
+                        .unwrap_or("<glob>");
+                    push_unresolved(
+                        &mod_path,
+                        UnresolvedUse {
+                            name: source.to_owned(),
+                            kind: "reexport".to_owned(),
+                            code: R_BIND_EXTERN_TYPE,
+                            reason: format!(
+                                "glob re-export `{source}::*` of non-module item cannot be expanded automatically"
+                            ),
+                        },
+                    );
+                    continue;
+                }
+                if use_name == Some("_") {
+                    // Only flag anonymous `as _` re-exports if the item isn't already exported by name.
+                    if !seen_items.contains(&target_key) {
+                        let source = use_obj
+                            .get("source")
+                            .and_then(Json::as_str)
+                            .unwrap_or("_");
+                        push_unresolved(
+                            &mod_path,
+                            UnresolvedUse {
+                                name: source.to_owned(),
+                                kind: "reexport".to_owned(),
+                                code: R_BIND_EXTERN_TYPE,
+                                reason: format!(
+                                    "anonymous `pub use {source} as _` re-export has no nameable Rust path"
+                                ),
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if seen_items.insert(target_key.clone()) {
+                    let export_name = use_name
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| target.get("name").and_then(Json::as_str))
+                        .unwrap_or("<anon>")
+                        .to_owned();
+                    out.push(CollectedItem {
+                        key: target_key,
+                        mod_path: mod_path.clone(),
+                        export_name,
+                    });
                 }
                 continue;
             }
-            if child.get("inner").and_then(|i| i.get("module")).is_none()
-                && seen_items.insert(id.clone())
-            {
-                out.push((id, mod_path.clone()));
+            if child.get("inner").and_then(|i| i.get("module")).is_none() {
+                let item_key = ItemKey {
+                    crate_idx: mod_key.crate_idx,
+                    id,
+                };
+                if seen_items.insert(item_key.clone()) {
+                    let export_name = child
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .unwrap_or("<anon>")
+                        .to_owned();
+                    out.push(CollectedItem {
+                        key: item_key,
+                        mod_path: mod_path.clone(),
+                        export_name,
+                    });
+                }
             }
         }
         // Pass B: recurse into `pub mod` submodules with extended module path.
         for id_val in items {
             let Some(id) = id_val.as_id() else { continue };
-            let Some(child) = index.get(&id) else { continue };
-            if !is_public(child) {
+            let Some(child) = owner.index.get(&id) else { continue };
+            if !is_public(child) || is_doc_hidden(child) {
                 continue;
             }
             if child.get("inner").and_then(|i| i.get("use")).is_some() {
                 continue;
             }
-            if child.get("inner").and_then(|i| i.get("module")).is_some()
-                && visited_mods.insert(id)
-            {
-                let mut sub_path = mod_path.clone();
-                if let Some(sub_name) = child.get("name").and_then(Json::as_str) {
-                    sub_path.push(sub_name.to_owned());
+            if child.get("inner").and_then(|i| i.get("module")).is_some() {
+                let sub_key = ItemKey {
+                    crate_idx: mod_key.crate_idx,
+                    id,
+                };
+                if visited_mods.insert(sub_key.clone()) {
+                    let mut sub_path = mod_path.clone();
+                    if let Some(sub_name) = child.get("name").and_then(Json::as_str) {
+                        sub_path.push(sub_name.to_owned());
+                    }
+                    queue.push_back((sub_key, sub_path));
                 }
-                queue.push_back((child, sub_path));
             }
         }
     }
-    out
+    (out, unresolved)
 }
 
 fn rust_item_path(prefix: &str, mod_path: &[String], owner: Option<&str>, name: &str) -> String {
@@ -908,7 +1630,7 @@ impl BindCtx<'_> {
         });
     }
 
-    fn alloc_slime_name(&mut self, id: &str, mod_path: &[String], name: &str) -> String {
+    fn alloc_slime_name(&mut self, key: &ItemKey, mod_path: &[String], name: &str) -> String {
         let base = sanitize_ident(name);
         let candidate = if !self.used_slime_names.contains(&base) {
             base
@@ -928,51 +1650,56 @@ impl BindCtx<'_> {
             unique = format!("{candidate}_{n}");
             n += 1;
         }
-        self.item_slime_names.insert(id.to_owned(), unique.clone());
+        self.item_slime_names.insert(key.clone(), unique.clone());
         unique
     }
 
-    fn slime_name_for(&self, id: &str, fallback: &str) -> String {
+    fn slime_name_for(&self, key: &ItemKey, fallback: &str) -> String {
         self.item_slime_names
-            .get(id)
+            .get(key)
             .cloned()
             .unwrap_or_else(|| sanitize_ident(fallback))
     }
 
-    fn classify_type_item(&mut self, id: &str, item: &Json, mod_path: &[String]) {
-        let Some(name) = item.get("name").and_then(Json::as_str) else {
-            return;
-        };
+    fn classify_type_item(
+        &mut self,
+        key: &ItemKey,
+        item: &Json,
+        mod_path: &[String],
+        export_name: &str,
+    ) {
         let Some(inner) = item.get("inner") else {
             return;
         };
+        let index = &self.crates[key.crate_idx].index;
         if let Some(s) = inner.get("struct") {
             if has_any_non_synthetic_generic_params(s.get("generics"))
-                || is_unsized_struct(self.index, s)
+                || is_unsized_struct(index, s)
             {
                 return;
             }
-            let slime_name = self.alloc_slime_name(id, mod_path, name);
-            if self.struct_is_copy_value(s) {
-                self.value_struct_ids.insert(id.to_owned());
+            let slime_name = self.alloc_slime_name(key, mod_path, export_name);
+            if self.struct_is_copy_value(key.crate_idx, s) {
+                self.value_struct_ids.insert(key.clone());
                 self.value_structs.insert(slime_name);
             } else {
-                self.handle_ids.insert(id.to_owned());
+                self.handle_ids.insert(key.clone());
                 self.handles.insert(slime_name);
             }
         } else if let Some(e) = inner.get("enum") {
             if !has_any_non_synthetic_generic_params(e.get("generics")) {
-                let slime_name = self.alloc_slime_name(id, mod_path, name);
-                self.enum_ids.insert(id.to_owned());
+                let slime_name = self.alloc_slime_name(key, mod_path, export_name);
+                self.enum_ids.insert(key.clone());
                 self.enums.insert(slime_name);
             }
         }
     }
 
-    fn struct_is_copy_value(&self, s: &Json) -> bool {
+    fn struct_is_copy_value(&self, crate_idx: usize, s: &Json) -> bool {
         let Some(kind) = s.get("kind") else {
             return false;
         };
+        let index = &self.crates[crate_idx].index;
         if let Some(plain) = kind.get("plain") {
             if plain
                 .get("has_stripped_fields")
@@ -989,12 +1716,12 @@ impl BindCtx<'_> {
             }
             return fields.iter().all(|fid| {
                 let Some(id) = fid.as_id() else { return false };
-                let Some(fi) = self.index.get(&id) else { return false };
+                let Some(fi) = index.get(&id) else { return false };
                 is_public(fi)
                     && fi
                         .get("inner")
                         .and_then(|i| i.get("struct_field"))
-                        .and_then(|ty| self.map_type_dry(ty))
+                        .and_then(|ty| self.map_type_dry(crate_idx, ty))
                         .is_some_and(|t| t.is_abi_direct())
             });
         }
@@ -1004,44 +1731,49 @@ impl BindCtx<'_> {
             }
             return tuple_fields.iter().all(|fid| {
                 let Some(id) = fid.as_id() else { return false };
-                let Some(fi) = self.index.get(&id) else { return false };
+                let Some(fi) = index.get(&id) else { return false };
                 is_public(fi)
                     && fi
                         .get("inner")
                         .and_then(|i| i.get("struct_field"))
-                        .and_then(|ty| self.map_type_dry(ty))
+                        .and_then(|ty| self.map_type_dry(crate_idx, ty))
                         .is_some_and(|t| t.is_abi_direct())
             });
         }
         kind.get("unit").is_some()
     }
 
-    fn process_item(&mut self, id: &str, item: &Json, mod_path: &[String]) {
-        if !self.visited_items.insert(id.to_owned()) {
+    fn process_item(
+        &mut self,
+        key: &ItemKey,
+        item: &Json,
+        mod_path: &[String],
+        export_name: &str,
+    ) {
+        if !self.visited_items.insert(key.clone()) {
             return;
         }
-        let name = item.get("name").and_then(Json::as_str).unwrap_or("<anon>").to_owned();
         let Some(inner) = item.get("inner") else {
             return;
         };
         if let Some(s) = inner.get("struct") {
-            self.process_struct(id, &name, s, mod_path);
+            self.process_struct(key, export_name, s, mod_path);
         } else if let Some(e) = inner.get("enum") {
-            self.process_enum(id, &name, e, mod_path);
+            self.process_enum(key, export_name, e, mod_path);
         } else if let Some(t) = inner.get("trait") {
-            self.process_trait(&name, t);
+            self.process_trait(key.crate_idx, export_name, t);
         } else if let Some(f) = inner.get("function") {
-            self.process_function(&name, None, f, mod_path);
+            self.process_function(key.crate_idx, export_name, None, f, mod_path);
         } else if inner.get("proc_macro").is_some() {
             self.skip(
-                &name,
+                export_name,
                 "proc_macro",
                 R_BIND_PROC_MACRO,
                 "procedural macro executes at Rust compile time and cannot be called across runtime FFI",
             );
         } else if inner.get("macro").is_some() {
             self.skip(
-                &name,
+                export_name,
                 "macro",
                 R_BIND_DECL_MACRO,
                 "declarative macro expands at Rust compile time and cannot be called across runtime FFI",
@@ -1049,7 +1781,7 @@ impl BindCtx<'_> {
         }
     }
 
-    fn process_struct(&mut self, id: &str, name: &str, s: &Json, mod_path: &[String]) {
+    fn process_struct(&mut self, key: &ItemKey, name: &str, s: &Json, mod_path: &[String]) {
         if has_const_generic_params(s.get("generics")) {
             self.skip(
                 name,
@@ -1077,7 +1809,8 @@ impl BindCtx<'_> {
             );
             return;
         }
-        if is_unsized_struct(self.index, s) {
+        let index = &self.crates[key.crate_idx].index;
+        if is_unsized_struct(index, s) {
             self.skip(
                 name,
                 "struct",
@@ -1087,8 +1820,8 @@ impl BindCtx<'_> {
             return;
         }
         let prefix = sanitize_ident(&self.crate_name);
-        let name_s = self.slime_name_for(id, name);
-        if self.value_struct_ids.contains(id) {
+        let name_s = self.slime_name_for(key, name);
+        if self.value_struct_ids.contains(key) {
             let mut def = format!("@copy\npub struct {name_s} {{\n");
             if let Some(kind) = s.get("kind") {
                 if let Some(fields) = kind
@@ -1097,12 +1830,12 @@ impl BindCtx<'_> {
                     .and_then(Json::as_array)
                 {
                     for fid in fields {
-                        if let Some(fi) = fid.as_id().and_then(|id| self.index.get(&id)) {
+                        if let Some(fi) = fid.as_id().and_then(|id| index.get(&id)) {
                             let fname = fi.get("name").and_then(Json::as_str).unwrap_or("field");
                             if let Some(ty) = fi
                                 .get("inner")
                                 .and_then(|i| i.get("struct_field"))
-                                .and_then(|ty| self.map_type_dry(ty))
+                                .and_then(|ty| self.map_type_dry(key.crate_idx, ty))
                             {
                                 let _ = writeln!(def, "    pub {}: {},", sanitize_ident(fname), ty.slime_name());
                             }
@@ -1110,11 +1843,11 @@ impl BindCtx<'_> {
                     }
                 } else if let Some(fields) = kind.get("tuple").and_then(Json::as_array) {
                     for (idx, fid) in fields.iter().enumerate() {
-                        if let Some(fi) = fid.as_id().and_then(|id| self.index.get(&id)) {
+                        if let Some(fi) = fid.as_id().and_then(|id| index.get(&id)) {
                             if let Some(ty) = fi
                                 .get("inner")
                                 .and_then(|i| i.get("struct_field"))
-                                .and_then(|ty| self.map_type_dry(ty))
+                                .and_then(|ty| self.map_type_dry(key.crate_idx, ty))
                             {
                                 let _ = writeln!(def, "    pub _{idx}: {},", ty.slime_name());
                             }
@@ -1162,10 +1895,15 @@ impl BindCtx<'_> {
         }
 
         // Process inherent and Iterator impl methods attached to this struct.
-        self.process_impls(name, s.get("impls").and_then(Json::as_array), mod_path);
+        let owner = OwnerInfo {
+            export_name: name,
+            slime_name: &name_s,
+            key,
+        };
+        self.process_impls(&owner, s.get("impls").and_then(Json::as_array), mod_path);
     }
 
-    fn process_enum(&mut self, id: &str, name: &str, e: &Json, mod_path: &[String]) {
+    fn process_enum(&mut self, key: &ItemKey, name: &str, e: &Json, mod_path: &[String]) {
         if has_const_generic_params(e.get("generics")) {
             self.skip(
                 name,
@@ -1196,10 +1934,12 @@ impl BindCtx<'_> {
         let Some(variants) = e.get("variants").and_then(Json::as_array) else {
             return;
         };
-        let mut def = format!("pub enum {} {{\n", self.slime_name_for(id, name));
+        let index = &self.crates[key.crate_idx].index;
+        let name_s = self.slime_name_for(key, name);
+        let mut def = format!("pub enum {name_s} {{\n");
         let mut ok = true;
         for vid in variants {
-            let Some(vi) = vid.as_id().and_then(|id| self.index.get(&id)) else {
+            let Some(vi) = vid.as_id().and_then(|id| index.get(&id)) else {
                 continue;
             };
             let vname = vi.get("name").and_then(Json::as_str).unwrap_or("Variant");
@@ -1216,10 +1956,10 @@ impl BindCtx<'_> {
                 for fid in fields {
                     let mapped = fid
                         .as_id()
-                        .and_then(|id| self.index.get(&id))
+                        .and_then(|id| index.get(&id))
                         .and_then(|fi| fi.get("inner"))
                         .and_then(|i| i.get("struct_field"))
-                        .and_then(|ty| self.map_type_dry(ty));
+                        .and_then(|ty| self.map_type_dry(key.crate_idx, ty));
                     match mapped {
                         Some(t) if is_enum_variant_payload_storable(&t) => {
                             payload.push(t.slime_name())
@@ -1243,7 +1983,12 @@ impl BindCtx<'_> {
         if ok {
             self.emitted_enum_defs.push(def);
             self.report.wrapped_enums += 1;
-            self.process_impls(name, e.get("impls").and_then(Json::as_array), mod_path);
+            let owner = OwnerInfo {
+                export_name: name,
+                slime_name: &name_s,
+                key,
+            };
+            self.process_impls(&owner, e.get("impls").and_then(Json::as_array), mod_path);
         } else {
             self.skip(
                 name,
@@ -1254,7 +1999,7 @@ impl BindCtx<'_> {
         }
     }
 
-    fn process_trait(&mut self, name: &str, t: &Json) {
+    fn process_trait(&mut self, crate_idx: usize, name: &str, t: &Json) {
         if t.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false) && !self.options.allow_unsafe {
             self.skip(
                 name,
@@ -1273,10 +2018,11 @@ impl BindCtx<'_> {
             );
             return;
         }
+        let index = &self.crates[crate_idx].index;
         let mut method_names = Vec::new();
         if let Some(items) = t.get("items").and_then(Json::as_array) {
             for iid in items {
-                let Some(mi) = iid.as_id().and_then(|id| self.index.get(&id)) else {
+                let Some(mi) = iid.as_id().and_then(|id| index.get(&id)) else {
                     continue;
                 };
                 let mname = mi.get("name").and_then(Json::as_str).unwrap_or("item");
@@ -1322,11 +2068,13 @@ impl BindCtx<'_> {
         self.report.wrapped_traits += 1;
     }
 
-    fn process_impls(&mut self, owner: &str, impls: Option<&Vec<Json>>, mod_path: &[String]) {
+    fn process_impls(&mut self, owner: &OwnerInfo<'_>, impls: Option<&Vec<Json>>, mod_path: &[String]) {
         let Some(impls) = impls else { return };
+        let crate_idx = owner.key.crate_idx;
+        let index = &self.crates[crate_idx].index;
         for iid in impls {
             let Some(id) = iid.as_id() else { continue };
-            let Some(item) = self.index.get(&id) else { continue };
+            let Some(item) = index.get(&id) else { continue };
             let Some(imp) = item.get("inner").and_then(|i| i.get("impl")) else {
                 continue;
             };
@@ -1339,7 +2087,7 @@ impl BindCtx<'_> {
             if let Some(tr) = imp.get("trait").and_then(Json::as_obj) {
                 let path = tr.get("path").and_then(Json::as_str).unwrap_or("");
                 if path == "Iterator" || path.ends_with("::Iterator") {
-                    self.emit_iterator_wrapper(owner, imp, mod_path);
+                    self.emit_iterator_wrapper(crate_idx, owner.export_name, imp, mod_path);
                 }
                 continue;
             }
@@ -1349,35 +2097,36 @@ impl BindCtx<'_> {
             if let Some(items) = imp.get("items").and_then(Json::as_array) {
                 for mid in items {
                     let Some(m_id) = mid.as_id() else { continue };
-                    let Some(m_item) = self.index.get(&m_id) else { continue };
-                    if !is_public(m_item) {
+                    let Some(m_item) = index.get(&m_id) else { continue };
+                    if !is_public(m_item) || is_doc_hidden(m_item) {
                         continue;
                     }
                     let Some(mname) = m_item.get("name").and_then(Json::as_str) else {
                         continue;
                     };
                     if let Some(f) = m_item.get("inner").and_then(|i| i.get("function")) {
-                        self.process_function(mname, Some(owner), f, mod_path);
+                        self.process_function(crate_idx, mname, Some(owner), f, mod_path);
                     }
                 }
             }
         }
     }
 
-    fn emit_iterator_wrapper(&mut self, owner: &str, imp: &Json, mod_path: &[String]) {
+    fn emit_iterator_wrapper(&mut self, crate_idx: usize, owner: &str, imp: &Json, mod_path: &[String]) {
         let prefix = sanitize_ident(&self.crate_name);
         let next_sym = sym_with_mod(&prefix, mod_path, Some(owner), "next");
         let batch_sym = sym_with_mod(&prefix, mod_path, Some(owner), "next_batch");
         let rust_owner = rust_item_path(&prefix, mod_path, None, owner);
+        let index = &self.crates[crate_idx].index;
         let mut scalar_item: Option<(String, String, bool)> = None;
         if let Some(items) = imp.get("items").and_then(Json::as_array) {
             for iid in items {
-                let Some(mi) = iid.as_id().and_then(|id| self.index.get(&id)) else {
+                let Some(mi) = iid.as_id().and_then(|id| index.get(&id)) else {
                     continue;
                 };
                 if mi.get("name").and_then(Json::as_str) == Some("Item") {
                     if let Some(ty) = mi.get("inner").and_then(|i| i.get("assoc_type")).and_then(|a| a.get("type")) {
-                        if let Some(MappedType::Scalar { slime, rust }) = self.map_type_dry(ty) {
+                        if let Some(MappedType::Scalar { slime, rust }) = self.map_type_dry(crate_idx, ty) {
                             let is_char = rust == "char";
                             let c_rust = if is_char { "u32".to_owned() } else { rust };
                             scalar_item = Some((slime, c_rust, is_char));
@@ -1426,8 +2175,16 @@ impl BindCtx<'_> {
         self.report.wrapped_iterators += 1;
     }
 
-    fn process_function(&mut self, name: &str, owner: Option<&str>, f: &Json, mod_path: &[String]) {
-        let qual = match owner {
+    fn process_function(
+        &mut self,
+        crate_idx: usize,
+        name: &str,
+        owner: Option<&OwnerInfo<'_>>,
+        f: &Json,
+        mod_path: &[String],
+    ) {
+        let owner_name = owner.map(|o| o.export_name);
+        let qual = match owner_name {
             Some(o) => format!("{o}::{name}"),
             None => name.to_owned(),
         };
@@ -1443,7 +2200,7 @@ impl BindCtx<'_> {
         if is_unsafe && !self.options.allow_unsafe {
             self.skip(
                 &qual,
-                if owner.is_some() { "method" } else { "function" },
+                if owner_name.is_some() { "method" } else { "function" },
                 R_BIND_UNSAFE_ITEM,
                 "unsafe function requires explicit allow_unsafe opt-in and audit review",
             );
@@ -1452,7 +2209,7 @@ impl BindCtx<'_> {
         if has_hrtb(f.get("generics")) {
             self.skip(
                 &qual,
-                if owner.is_some() { "method" } else { "function" },
+                if owner_name.is_some() { "method" } else { "function" },
                 R_BIND_HRTB,
                 "function uses higher-ranked trait bounds (for<'a>)",
             );
@@ -1461,7 +2218,7 @@ impl BindCtx<'_> {
         if has_const_generic_params(f.get("generics")) {
             self.skip(
                 &qual,
-                if owner.is_some() { "method" } else { "function" },
+                if owner_name.is_some() { "method" } else { "function" },
                 R_BIND_CONST_GENERIC,
                 "function has const generic parameters",
             );
@@ -1470,7 +2227,7 @@ impl BindCtx<'_> {
         if has_generic_type_params(f.get("generics")) {
             self.skip(
                 &qual,
-                if owner.is_some() { "method" } else { "function" },
+                if owner_name.is_some() { "method" } else { "function" },
                 R_BIND_GENERIC_FN,
                 "generic function requires explicit monomorphization list",
             );
@@ -1484,7 +2241,7 @@ impl BindCtx<'_> {
         {
             self.skip(
                 &qual,
-                if owner.is_some() { "method" } else { "function" },
+                if owner_name.is_some() { "method" } else { "function" },
                 R_BIND_C_VARIADIC,
                 "C variadic signature requires fixed-arity wrapper",
             );
@@ -1503,7 +2260,7 @@ impl BindCtx<'_> {
                     continue;
                 }
                 let pname = pair[0].as_str().unwrap_or("arg");
-                match self.map_type(&pair[1], owner, false) {
+                match self.map_type(crate_idx, &pair[1], owner, false) {
                     Ok(mt) => {
                         let pk = match &mt {
                             MappedType::Str | MappedType::Slice { mutable: false, .. } => {
@@ -1527,7 +2284,7 @@ impl BindCtx<'_> {
                     Err((code, reason)) => {
                         self.skip(
                             &qual,
-                            if owner.is_some() { "method" } else { "function" },
+                            if owner_name.is_some() { "method" } else { "function" },
                             code,
                             reason,
                         );
@@ -1539,12 +2296,12 @@ impl BindCtx<'_> {
 
         let ret_mapped = match sig.get("output") {
             None | Some(Json::Null) => MappedType::Unit,
-            Some(out_ty) => match self.map_type(out_ty, owner, true) {
+            Some(out_ty) => match self.map_type(crate_idx, out_ty, owner, true) {
                 Ok(mt) => mt,
                 Err((code, reason)) => {
                     self.skip(
                         &qual,
-                        if owner.is_some() { "method" } else { "function" },
+                        if owner_name.is_some() { "method" } else { "function" },
                         code,
                         reason,
                     );
@@ -1554,7 +2311,7 @@ impl BindCtx<'_> {
         };
 
         let prefix = sanitize_ident(&self.crate_name);
-        let sym = sym_with_mod(&prefix, mod_path, owner, name);
+        let sym = sym_with_mod(&prefix, mod_path, owner_name, name);
         let is_iter = matches!(ret_mapped, MappedType::Iterator(_));
         let is_future = is_async || matches!(ret_mapped, MappedType::Future(_));
         let mut def = String::new();
@@ -1564,10 +2321,10 @@ impl BindCtx<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         if is_future {
-            let Some(code) = build_shim_call(&prefix, mod_path, owner, name, &mapped_params, &ret_mapped, true) else {
+            let Some(code) = build_shim_call(&prefix, mod_path, owner_name, name, &mapped_params, &ret_mapped, true) else {
                 self.skip(
                     &qual,
-                    if owner.is_some() { "method" } else { "function" },
+                    if owner_name.is_some() { "method" } else { "function" },
                     R_BIND_EXTERN_TYPE,
                     "async function requires Send scalar arguments and unit/scalar return (borrowed args or compound return need explicit trampoline)",
                 );
@@ -1584,13 +2341,13 @@ impl BindCtx<'_> {
         } else if is_iter {
             self.skip(
                 &qual,
-                if owner.is_some() { "method" } else { "function" },
+                if owner_name.is_some() { "method" } else { "function" },
                 R_BIND_OPAQUE_IMPL_TRAIT,
                 "function returning `impl Iterator` requires an explicit boxed iterator shim",
             );
             return;
         } else {
-            let shim_call = build_shim_call(&prefix, mod_path, owner, name, &mapped_params, &ret_mapped, false);
+            let shim_call = build_shim_call(&prefix, mod_path, owner_name, name, &mapped_params, &ret_mapped, false);
             if let Some(code) = shim_call {
                 // Match the generated panic-contained C shim signature exactly.
                 let mut abi_params: Vec<String> = Vec::new();
@@ -1619,7 +2376,7 @@ impl BindCtx<'_> {
                     ret_mapped.slime_name()
                 );
             }
-            if owner.is_some() {
+            if owner_name.is_some() {
                 self.report.wrapped_methods += 1;
             } else {
                 self.report.wrapped_functions += 1;
@@ -1654,14 +2411,15 @@ impl BindCtx<'_> {
         });
     }
 
-    fn map_type_dry(&self, ty: &Json) -> Option<MappedType> {
-        self.map_type(ty, None, false).ok()
+    fn map_type_dry(&self, crate_idx: usize, ty: &Json) -> Option<MappedType> {
+        self.map_type(crate_idx, ty, None, false).ok()
     }
 
     fn map_type(
         &self,
+        crate_idx: usize,
         ty: &Json,
-        owner: Option<&str>,
+        owner: Option<&OwnerInfo<'_>>,
         is_return: bool,
     ) -> Result<MappedType, (&'static str, String)> {
         if let Some(prim) = ty.get("primitive").and_then(Json::as_str) {
@@ -1697,11 +2455,11 @@ impl BindCtx<'_> {
             let len = len_str.parse::<usize>().map_err(|_| {
                 (R_BIND_CONST_GENERIC, format!("non-literal array length `{len_str}`"))
             })?;
-            let mapped = self.map_type(elem, owner, is_return)?;
+            let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
             return Ok(MappedType::Array { elem: Box::new(mapped), len });
         }
         if let Some(slice_elem) = ty.get("slice") {
-            let mapped = self.map_type(slice_elem, owner, is_return)?;
+            let mapped = self.map_type(crate_idx, slice_elem, owner, is_return)?;
             return Ok(MappedType::Slice { elem: Box::new(mapped), mutable: false });
         }
         if let Some(br) = ty.get("borrowed_ref") {
@@ -1718,10 +2476,10 @@ impl BindCtx<'_> {
                 return Ok(MappedType::Str);
             }
             if let Some(elem) = inner.get("slice") {
-                let mapped = self.map_type(elem, owner, is_return)?;
+                let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
                 return Ok(MappedType::Slice { elem: Box::new(mapped), mutable: is_mut });
             }
-            return self.map_type(inner, owner, is_return);
+            return self.map_type(crate_idx, inner, owner, is_return);
         }
         if ty.get("raw_pointer").is_some() {
             return Err((R_BIND_RAW_PTR, "raw pointer parameter/return requires explicit ownership audit".to_owned()));
@@ -1740,13 +2498,13 @@ impl BindCtx<'_> {
                 let path = tb.get("path").and_then(Json::as_str).unwrap_or("");
                 if is_return && (path == "Iterator" || path.ends_with("::Iterator")) {
                     let item_ty = extract_assoc_eq(tb, "Item")
-                        .and_then(|t| self.map_type(t, owner, false).ok())
+                        .and_then(|t| self.map_type(crate_idx, t, owner, false).ok())
                         .unwrap_or(MappedType::Scalar { slime: "u8".into(), rust: "u8".into() });
                     return Ok(MappedType::Iterator(Box::new(item_ty)));
                 }
                 if is_return && (path == "Future" || path.ends_with("::Future")) {
                     let out_ty = extract_assoc_eq(tb, "Output")
-                        .and_then(|t| self.map_type(t, owner, true).ok())
+                        .and_then(|t| self.map_type(crate_idx, t, owner, true).ok())
                         .unwrap_or(MappedType::Unit);
                     return Ok(MappedType::Future(Box::new(out_ty)));
                 }
@@ -1766,13 +2524,13 @@ impl BindCtx<'_> {
         if let Some(g) = ty.get("generic").and_then(Json::as_str) {
             if g == "Self" {
                 if let Some(o) = owner {
-                    if self.value_structs.contains(o) {
-                        return Ok(MappedType::ValueStruct(o.to_owned()));
+                    if self.value_struct_ids.contains(o.key) {
+                        return Ok(MappedType::ValueStruct(o.slime_name.to_owned()));
                     }
-                    if self.enums.contains(o) {
-                        return Ok(MappedType::Enum(o.to_owned()));
+                    if self.enum_ids.contains(o.key) {
+                        return Ok(MappedType::Enum(o.slime_name.to_owned()));
                     }
-                    return Ok(MappedType::Handle(o.to_owned()));
+                    return Ok(MappedType::Handle(o.slime_name.to_owned()));
                 }
             }
             return Err((R_BIND_GENERIC_FN, format!("unresolved generic type parameter `{g}`")));
@@ -1792,7 +2550,7 @@ impl BindCtx<'_> {
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
                         .ok_or((R_BIND_EXTERN_TYPE, "Vec missing element type".to_owned()))?;
-                    let mapped = self.map_type(elem, owner, is_return)?;
+                    let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
                     return Ok(MappedType::Vec { elem: Box::new(mapped) });
                 }
                 "Option" => {
@@ -1800,7 +2558,7 @@ impl BindCtx<'_> {
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
                         .ok_or((R_BIND_EXTERN_TYPE, "Option missing inner type".to_owned()))?;
-                    let mapped = self.map_type(inner, owner, is_return)?;
+                    let mapped = self.map_type(crate_idx, inner, owner, is_return)?;
                     return Ok(MappedType::Option(Box::new(mapped)));
                 }
                 "Result" => {
@@ -1812,44 +2570,51 @@ impl BindCtx<'_> {
                         .and_then(|a| a.get(1))
                         .and_then(|a| a.get("type"))
                         .ok_or((R_BIND_EXTERN_TYPE, "Result missing Err type".to_owned()))?;
-                    let ok_m = self.map_type(ok, owner, is_return)?;
-                    let err_m = self.map_type(err, owner, is_return)?;
+                    let ok_m = self.map_type(crate_idx, ok, owner, is_return)?;
+                    let err_m = self.map_type(crate_idx, err, owner, is_return)?;
                     return Ok(MappedType::Result(Box::new(ok_m), Box::new(err_m)));
                 }
                 _ => {}
             }
             if let Some(id) = rp.get("id").and_then(Json::as_id) {
-                if let Some(sn) = self.item_slime_names.get(&id) {
-                    if self.value_struct_ids.contains(&id) {
+                let candidate = resolve_target_id(self.crates, self.dep_by_name, crate_idx, &id)
+                    .unwrap_or(ItemKey {
+                        crate_idx,
+                        id: id.clone(),
+                    });
+                if let Some(sn) = self.item_slime_names.get(&candidate) {
+                    if self.value_struct_ids.contains(&candidate) {
                         return Ok(MappedType::ValueStruct(sn.clone()));
                     }
-                    if self.enum_ids.contains(&id) {
+                    if self.enum_ids.contains(&candidate) {
                         return Ok(MappedType::Enum(sn.clone()));
                     }
-                    if self.handle_ids.contains(&id) {
+                    if self.handle_ids.contains(&candidate) {
                         return Ok(MappedType::Handle(sn.clone()));
                     }
                 }
-            }
-            if self.value_structs.contains(short) {
-                return Ok(MappedType::ValueStruct(short.to_owned()));
-            }
-            if self.enums.contains(short) {
-                return Ok(MappedType::Enum(short.to_owned()));
-            }
-            if self.handles.contains(short) {
-                return Ok(MappedType::Handle(short.to_owned()));
-            }
-            // Check external path info for clear diagnostics.
-            if let Some(id) = rp.get("id").and_then(Json::as_id) {
-                if let Some(pinfo) = self.paths.and_then(|m| m.get(&id)) {
+                // Check external path info before falling back to short names so e.g.
+                // `std::io::Error` is never misbound to a crate's own `Error` type.
+                let doc = &self.crates[crate_idx];
+                if let Some(pinfo) = doc.paths.as_ref().and_then(|m| m.get(&id)) {
                     let kind = pinfo.get("kind").and_then(Json::as_str).unwrap_or("type");
-                    if kind == "struct" || kind == "enum" {
+                    let is_local = pinfo.get("crate_id").and_then(Json::as_id).as_deref() == Some("0");
+                    if !is_local {
                         return Err((
                             R_BIND_EXTERN_TYPE,
                             format!("external {kind} `{path}` is not yet mapped into Slime ABI v1"),
                         ));
                     }
+                }
+            } else {
+                if self.value_structs.contains(short) {
+                    return Ok(MappedType::ValueStruct(short.to_owned()));
+                }
+                if self.enums.contains(short) {
+                    return Ok(MappedType::Enum(short.to_owned()));
+                }
+                if self.handles.contains(short) {
+                    return Ok(MappedType::Handle(short.to_owned()));
                 }
             }
             return Err((
