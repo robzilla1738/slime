@@ -78,15 +78,6 @@ static uint32_t sdl_mods(SDL_Keymod m) {
     return out;
 }
 
-static size_t utf8_event_len(const char *s, size_t n) {
-    if (n < SLIME_DESKTOP_TEXT_MAX) return n;
-    n = SLIME_DESKTOP_TEXT_MAX - 1u;
-    while (n > 0 && (((uint8_t)s[n]) & 0xC0u) == 0x80u) {
-        n--;
-    }
-    return n;
-}
-
 /* A committed string can exceed the fixed v1 event payload. Copy it before
  * polling SDL again, keeping each queued record independently valid UTF-8. */
 static slime_io_err_t queue_text_tail(
@@ -95,10 +86,8 @@ static slime_io_err_t queue_text_tail(
     size_t remaining = strlen(tail);
     size_t queued = ctx->q_len;
     while (remaining > 0u) {
-        size_t n = utf8_event_len(tail, remaining);
         slime_desktop_event_t chunk = *first;
-        memset(chunk.text, 0, sizeof(chunk.text));
-        memcpy(chunk.text, tail, n);
+        size_t n = copy_str_utf8(chunk.text, sizeof(chunk.text), tail, remaining);
         chunk.text_len = (uint32_t)n;
         if (n == 0u || queue_push(ctx, &chunk) != 0) {
             ctx->q_len = queued;
@@ -140,9 +129,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
         case SDL_EVENT_TEXT_INPUT:
             out->kind = SLIME_DESKTOP_EV_TEXT_INPUT;
             if (sev->text.text) {
-                size_t n = utf8_event_len(sev->text.text, strlen(sev->text.text));
-                copy_str(out->text, sizeof(out->text), sev->text.text, n);
-                out->text_len = (uint32_t)n;
+                out->text_len = (uint32_t)copy_str_utf8(out->text, sizeof(out->text), sev->text.text, strlen(sev->text.text));
             }
             w->stats.text_events++;
             break;
@@ -151,9 +138,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             out->sel_start = sev->edit.start;
             out->sel_len = sev->edit.length;
             if (sev->edit.text) {
-                size_t n = utf8_event_len(sev->edit.text, strlen(sev->edit.text));
-                copy_str(out->text, sizeof(out->text), sev->edit.text, n);
-                out->text_len = (uint32_t)n;
+                out->text_len = (uint32_t)copy_str_utf8(out->text, sizeof(out->text), sev->edit.text, strlen(sev->edit.text));
             }
             w->stats.text_events++;
             break;
@@ -244,10 +229,7 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             if (sev->drop.data) {
                 const char *base = strrchr(sev->drop.data, '/');
                 base = base ? base + 1 : sev->drop.data;
-                size_t n = strlen(base);
-                if (n >= SLIME_DESKTOP_TEXT_MAX) n = SLIME_DESKTOP_TEXT_MAX - 1u;
-                copy_str(out->text, sizeof(out->text), base, n);
-                out->text_len = (uint32_t)n;
+                out->text_len = (uint32_t)copy_str_utf8(out->text, sizeof(out->text), base, strlen(base));
             }
             break;
         default:
@@ -297,6 +279,24 @@ static void sdl_apply_clip(win_slot_t *w) {
     }
 }
 
+static void sdl_fill_fan(
+    SDL_Renderer *ren, float cx, float cy, float r, float a0, float sweep, int segs, SDL_FColor fc
+) {
+    SDL_Vertex verts[22];
+    int idx[20 * 3];
+    verts[0] = (SDL_Vertex){{cx, cy}, fc, {0.0f, 0.0f}};
+    for (int i = 0; i <= segs; i++) {
+        float ang = a0 + (sweep * (float)i) / (float)segs;
+        verts[1 + i] = (SDL_Vertex){{cx + cosf(ang) * r, cy + sinf(ang) * r}, fc, {0.0f, 0.0f}};
+    }
+    for (int i = 0; i < segs; i++) {
+        idx[i * 3 + 0] = 0;
+        idx[i * 3 + 1] = 1 + i;
+        idx[i * 3 + 2] = 2 + i;
+    }
+    SDL_RenderGeometry(ren, NULL, verts, segs + 2, idx, segs * 3);
+}
+
 static void sdl_fill_rect(win_slot_t *w, float x, float y, float rw, float rh, float rad, slime_rgba_t c) {
     float s = w->scale;
     SDL_SetRenderDrawBlendMode(w->sdl_ren, c.a < 255u ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
@@ -320,29 +320,8 @@ static void sdl_fill_rect(win_slot_t *w, float x, float y, float rw, float rh, f
     float cy[4] = {r.y + pr, r.y + pr, r.y + r.h - pr, r.y + r.h - pr};
     float a0[4] = {3.14159265f, 4.71238898f, 0.0f, 1.57079633f};
     SDL_FColor fc = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
-    const int segs = 8;
-    SDL_Vertex verts[1 + 8 + 1];
-    int idx[8 * 3];
     for (int corner = 0; corner < 4; corner++) {
-        verts[0].position.x = cx[corner];
-        verts[0].position.y = cy[corner];
-        verts[0].color = fc;
-        verts[0].tex_coord.x = 0.0f;
-        verts[0].tex_coord.y = 0.0f;
-        for (int i = 0; i <= segs; i++) {
-            float ang = a0[corner] + (1.57079633f * (float)i) / (float)segs;
-            verts[1 + i].position.x = cx[corner] + cosf(ang) * pr;
-            verts[1 + i].position.y = cy[corner] + sinf(ang) * pr;
-            verts[1 + i].color = fc;
-            verts[1 + i].tex_coord.x = 0.0f;
-            verts[1 + i].tex_coord.y = 0.0f;
-        }
-        for (int i = 0; i < segs; i++) {
-            idx[i * 3 + 0] = 0;
-            idx[i * 3 + 1] = 1 + i;
-            idx[i * 3 + 2] = 2 + i;
-        }
-        SDL_RenderGeometry(w->sdl_ren, NULL, verts, segs + 2, idx, segs * 3);
+        sdl_fill_fan(w->sdl_ren, cx[corner], cy[corner], pr, a0[corner], 1.57079633f, 8, fc);
     }
 }
 #endif

@@ -65,6 +65,15 @@ slime_io_err_t slime_a11y_set_root_bounds(
     return SLIME_IO_OK;
 }
 
+#ifdef SLIME_HAS_ACCESSKIT
+static slime_io_err_t a11y_attach_err(slime_a11y_v1_t *a11y, const char *msg) {
+    a11y_lock(a11y);
+    a11y_set_err(a11y, msg);
+    a11y_unlock(a11y);
+    return SLIME_IO_ERR_NOT_SUPPORTED;
+}
+#endif
+
 slime_io_err_t slime_a11y_attach_linux(slime_a11y_v1_t *a11y) {
     if (!a11y) return SLIME_IO_ERR_INVALID_INPUT;
 #if defined(SLIME_HAS_ACCESSKIT) && defined(__linux__)
@@ -73,12 +82,7 @@ slime_io_err_t slime_a11y_attach_linux(slime_a11y_v1_t *a11y) {
         ak_on_activate, a11y,
         ak_on_action, a11y,
         ak_on_deactivate, a11y);
-    if (!a11y->unix_adapter) {
-        a11y_lock(a11y);
-        a11y_set_err(a11y, "accesskit_unix_adapter_new failed");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_NOT_SUPPORTED;
-    }
+    if (!a11y->unix_adapter) return a11y_attach_err(a11y, "accesskit_unix_adapter_new failed");
     if (a11y->root_w > 0.0 && a11y->root_h > 0.0) {
         accesskit_rect rect = accesskit_rect_new(
             a11y->root_x, a11y->root_y, a11y->root_x + a11y->root_w, a11y->root_y + a11y->root_h);
@@ -105,12 +109,7 @@ slime_io_err_t slime_a11y_attach_macos_window(
     }
     a11y->macos_adapter = accesskit_macos_subclassing_adapter_for_window(
         ns_window, ak_on_activate, a11y, ak_on_action, a11y);
-    if (!a11y->macos_adapter) {
-        a11y_lock(a11y);
-        a11y_set_err(a11y, "accesskit_macos_subclassing_adapter_for_window failed");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_NOT_SUPPORTED;
-    }
+    if (!a11y->macos_adapter) return a11y_attach_err(a11y, "accesskit_macos_subclassing_adapter_for_window failed");
     return SLIME_IO_OK;
 #else
     (void)ns_window;
@@ -125,12 +124,7 @@ slime_io_err_t slime_a11y_attach_macos_view(slime_a11y_v1_t *a11y, void *ns_view
     if (a11y->macos_adapter) return SLIME_IO_OK;
     a11y->macos_adapter = accesskit_macos_subclassing_adapter_new(
         ns_view, ak_on_activate, a11y, ak_on_action, a11y);
-    if (!a11y->macos_adapter) {
-        a11y_lock(a11y);
-        a11y_set_err(a11y, "accesskit_macos_subclassing_adapter_new failed");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_NOT_SUPPORTED;
-    }
+    if (!a11y->macos_adapter) return a11y_attach_err(a11y, "accesskit_macos_subclassing_adapter_new failed");
     return SLIME_IO_OK;
 #else
     (void)ns_view;
@@ -145,12 +139,7 @@ slime_io_err_t slime_a11y_attach_windows_hwnd(slime_a11y_v1_t *a11y, void *hwnd)
     /* Caller must invoke before the HWND is shown or focused (AccessKit panics otherwise). */
     a11y->win_adapter = accesskit_windows_subclassing_adapter_new(
         (HWND)hwnd, ak_on_activate, a11y, ak_on_action, a11y);
-    if (!a11y->win_adapter) {
-        a11y_lock(a11y);
-        a11y_set_err(a11y, "accesskit_windows_subclassing_adapter_new failed");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_NOT_SUPPORTED;
-    }
+    if (!a11y->win_adapter) return a11y_attach_err(a11y, "accesskit_windows_subclassing_adapter_new failed");
     return SLIME_IO_OK;
 #else
     (void)hwnd;

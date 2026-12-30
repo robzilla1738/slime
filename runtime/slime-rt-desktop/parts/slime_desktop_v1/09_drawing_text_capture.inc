@@ -91,31 +91,10 @@ slime_io_err_t slime_desktop_fill_circle(
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_ren) {
-        const int segs = 20;
         float s = w->scale;
         SDL_FColor fc = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
-        SDL_Vertex verts[22];
-        int idx[20 * 3];
-        verts[0].position.x = cx * s;
-        verts[0].position.y = cy * s;
-        verts[0].color = fc;
-        verts[0].tex_coord.x = 0.0f;
-        verts[0].tex_coord.y = 0.0f;
-        for (int i = 0; i <= segs; i++) {
-            float a = (6.2831853f * (float)i) / (float)segs;
-            verts[1 + i].position.x = (cx + cosf(a) * r) * s;
-            verts[1 + i].position.y = (cy + sinf(a) * r) * s;
-            verts[1 + i].color = fc;
-            verts[1 + i].tex_coord.x = 0.0f;
-            verts[1 + i].tex_coord.y = 0.0f;
-        }
-        for (int i = 0; i < segs; i++) {
-            idx[i * 3 + 0] = 0;
-            idx[i * 3 + 1] = 1 + i;
-            idx[i * 3 + 2] = 2 + i;
-        }
         SDL_SetRenderDrawBlendMode(w->sdl_ren, c.a < 255u ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-        SDL_RenderGeometry(w->sdl_ren, NULL, verts, segs + 2, idx, segs * 3);
+        sdl_fill_fan(w->sdl_ren, cx * s, cy * s, r * s, 0.0f, 6.2831853f, 20, fc);
         return SLIME_IO_OK;
     }
 #endif
@@ -296,6 +275,20 @@ static int is_emoji_cp(uint32_t cp) {
     return (cp >= 0x1F000u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu);
 }
 
+static size_t next_emoji_run(const char *text, size_t len, size_t *pos, int *out_emoji) {
+    size_t start = *pos, step = 1;
+    int em = is_emoji_cp(utf8_decode(text + start, len - start, &step));
+    size_t cur = start + step;
+    while (cur < len) {
+        size_t s2 = 1;
+        if (is_emoji_cp(utf8_decode(text + cur, len - cur, &s2)) != em) break;
+        cur += s2;
+    }
+    *pos = cur;
+    *out_emoji = em;
+    return cur - start;
+}
+
 static float draw_text_run(
     win_slot_t *w, TTF_Font *font, const char *run, size_t rlen,
     float px_x, float px_y, float target_h, int scale_down, SDL_Color sc
@@ -343,17 +336,11 @@ slime_io_err_t slime_desktop_draw_text(
         if (target_h < font_px * w->scale) target_h = font_px * w->scale;
         size_t pos = 0;
         while (pos < len) {
-            size_t step = 1;
-            int em = is_emoji_cp(utf8_decode(text + pos, len - pos, &step));
             size_t start = pos;
-            pos += step;
-            while (pos < len) {
-                size_t s2 = 1;
-                if (is_emoji_cp(utf8_decode(text + pos, len - pos, &s2)) != em) break;
-                pos += s2;
-            }
+            int em = 0;
+            size_t rlen = next_emoji_run(text, len, &pos, &em);
             TTF_Font *f = (em && fe->fb_emoji) ? fe->fb_emoji : fe->primary;
-            pen_x += draw_text_run(w, f, text + start, pos - start, pen_x, pen_y, target_h, em, sc);
+            pen_x += draw_text_run(w, f, text + start, rlen, pen_x, pen_y, target_h, em, sc);
         }
         return SLIME_IO_OK;
     }
@@ -380,18 +367,12 @@ slime_io_err_t slime_desktop_measure_text(
         float max_h = 0.0f;
         size_t pos = 0;
         while (pos < len) {
-            size_t step = 1;
-            int em = is_emoji_cp(utf8_decode(text + pos, len - pos, &step));
             size_t start = pos;
-            pos += step;
-            while (pos < len) {
-                size_t s2 = 1;
-                if (is_emoji_cp(utf8_decode(text + pos, len - pos, &s2)) != em) break;
-                pos += s2;
-            }
+            int em = 0;
+            size_t rlen = next_emoji_run(text, len, &pos, &em);
             TTF_Font *f = (em && fe->fb_emoji) ? fe->fb_emoji : fe->primary;
             int mw = 0, mh = 0;
-            if (TTF_GetStringSize(f, text + start, pos - start, &mw, &mh)) {
+            if (TTF_GetStringSize(f, text + start, rlen, &mw, &mh)) {
                 float rw = (float)mw, rh = (float)mh;
                 if (em && rh > target_h * 1.15f) {
                     rw *= target_h / rh;
