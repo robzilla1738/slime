@@ -67,7 +67,50 @@ pub fn struct_schema_hash_in_module(def: &StructDef, structs: &[StructDef]) -> u
                 }
                 feed(h, b"}");
             }
-            other => feed(h, format!("{other:?}").as_bytes()),
+            Type::Tuple(elems) => {
+                feed(h, b"tuple(");
+                feed(h, &(elems.len() as u64).to_le_bytes());
+                for elem in elems {
+                    hash_type(h, elem, structs, visiting);
+                    feed(h, b",");
+                }
+                feed(h, b")");
+            }
+            Type::Array(elem, len) => {
+                feed(h, b"array[");
+                hash_type(h, elem, structs, visiting);
+                feed(h, b";");
+                feed(h, &len.to_le_bytes());
+                feed(h, b"]");
+            }
+            Type::Ref { mutable, inner } => {
+                feed(h, if *mutable { b"ref_mut(" } else { b"ref(" });
+                hash_type(h, inner, structs, visiting);
+                feed(h, b")");
+            }
+            Type::Slice { mutable, elem } => {
+                feed(h, if *mutable { b"slice_mut[" } else { b"slice[" });
+                hash_type(h, elem, structs, visiting);
+                feed(h, b"]");
+            }
+            Type::Unit
+            | Type::Bool
+            | Type::I32
+            | Type::I64
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Vec2
+            | Type::Vec3
+            | Type::Vec4
+            | Type::Mat4
+            | Type::Enum(_)
+            | Type::Table(_)
+            | Type::Columns(_)
+            | Type::ColumnsView { .. }
+            | Type::Handle(_)
+            | Type::Func(_) => feed(h, format!("{ty:?}").as_bytes()),
         }
     }
     fn hash_struct(h: &mut u64, def: &StructDef, structs: &[StructDef], visiting: &mut Vec<usize>) {
