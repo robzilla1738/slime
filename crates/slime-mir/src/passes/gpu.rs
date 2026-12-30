@@ -278,6 +278,7 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                         | Statement::TableSetAt { span, .. }
                         | Statement::TableRemove { span, .. }
                         | Statement::TableSwapRemove { span, .. }
+                        | Statement::TableTake { span, .. }
                         | Statement::TableRetainMut { span, .. }
                         | Statement::TablePairMut { span, .. }
                         | Statement::TableForEachPairMut { span, .. }

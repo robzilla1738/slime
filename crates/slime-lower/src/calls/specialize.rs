@@ -734,6 +734,12 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::SharedClone { .. }
         | MirIntrinsic::SharedGet { .. }
         | MirIntrinsic::SharedRefCount { .. }
+        | MirIntrinsic::WeakDowngrade { .. }
+        | MirIntrinsic::WeakClone { .. }
+        | MirIntrinsic::WeakUpgrade { .. }
+        | MirIntrinsic::WeakStrongCount { .. }
+        | MirIntrinsic::WeakWeakCount { .. }
+        | MirIntrinsic::WeakDrop { .. }
         | MirIntrinsic::FatPtrMake { .. }
         | MirIntrinsic::FatPtrCall { .. }
         | MirIntrinsic::FatPtrDrop { .. }

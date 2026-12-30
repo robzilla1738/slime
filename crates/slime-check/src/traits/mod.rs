@@ -54,6 +54,7 @@ pub(crate) fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) ->
         ),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Shared(v) => Ty::Shared(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Weak(v) => Ty::Weak(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Box(v) => Ty::Box(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Ptr(v) => Ty::Ptr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::MutPtr(v) => Ty::MutPtr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),

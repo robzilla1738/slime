@@ -80,6 +80,10 @@ impl<'m> Vm<'m> {
                     self.alloc_count += 1;
                 }
                 let mut owner = TableInstance::new(table_id.0, sid, cols, cap);
+                if tt.buffer.is_none() {
+                    owner.arena_id = self.next_arena_id;
+                    self.next_arena_id = self.next_arena_id.wrapping_add(1).max(1);
+                }
                 if let Some(trace) = &mut self.collection_trace {
                     owner.collection_id = trace.create(CollectionId::Table);
                 }
@@ -189,7 +193,13 @@ impl<'m> Vm<'m> {
                 if cols.capacity.max(cols.len) > 0 {
                     self.alloc_count += 1;
                 }
-                Ok(Value::Table(cols.into_table(table_id.0)))
+                let mut owner = cols.into_table(table_id.0);
+                let tdef = &self.module.tables[table_id.index()];
+                if self.module.table_types[tdef.elem_type.index()].buffer.is_none() {
+                    owner.arena_id = self.next_arena_id;
+                    self.next_arena_id = self.next_arena_id.wrapping_add(1).max(1);
+                }
+                Ok(Value::Table(owner))
             }
 
             Rvalue::FreezeBuffer { table } => {

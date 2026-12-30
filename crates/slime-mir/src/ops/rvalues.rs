@@ -82,6 +82,8 @@ pub enum Rvalue {
     TableGetMut { table: Place, handle: Operand },
     TableGetAt { table: Place, dense_index: Operand },
     TableHandleAt { table: Place, dense_index: Operand },
+    /// Extract `(table_id, slot, generation)` from a generational `Handle(table_id)` as `(u32, u32, u32)`.
+    HandleParts(Operand),
     /// Allocates a new handle-free SoA columns store (counts as an allocation site for `@no_alloc`).
     ColumnsNew { elem_type: ElemTypeId, capacity: Operand },
     ColumnsLen { columns: Place },
@@ -130,6 +132,8 @@ pub enum Statement {
     TableSetAt { table: Place, dense_index: Operand, value: Operand, span: Span },
     TableRemove { table: Place, handle: Operand, dst: Option<Place>, span: Span },
     TableSwapRemove { table: Place, handle: Operand, dst: Option<Place>, span: Span },
+    /// Move the live row at `handle` into `dst` and remove its slot without running element drop.
+    TableTake { table: Place, handle: Operand, swap: bool, dst: Place, span: Span },
     TableRetainMut {
         table: Place,
         callback: FuncId,
@@ -207,6 +211,7 @@ impl Statement {
             | Statement::TableSetAt { span, .. }
             | Statement::TableRemove { span, .. }
             | Statement::TableSwapRemove { span, .. }
+            | Statement::TableTake { span, .. }
             | Statement::TableRetainMut { span, .. }
             | Statement::TablePairMut { span, .. }
             | Statement::TableForEachPairMut { span, .. }
@@ -239,6 +244,7 @@ impl Statement {
             | Statement::TableSetAt { span, .. }
             | Statement::TableRemove { span, .. }
             | Statement::TableSwapRemove { span, .. }
+            | Statement::TableTake { span, .. }
             | Statement::TableRetainMut { span, .. }
             | Statement::TablePairMut { span, .. }
             | Statement::TableForEachPairMut { span, .. }

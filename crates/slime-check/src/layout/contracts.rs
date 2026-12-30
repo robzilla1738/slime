@@ -224,7 +224,7 @@ impl Checker<'_> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::Box(_) | Ty::Secret(_) | Ty::BigInt | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) | Ty::Owned(_) | Ty::Shared(_) | Ty::Weak(_) | Ty::Box(_) | Ty::Secret(_) | Ty::BigInt | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
@@ -298,7 +298,7 @@ impl Checker<'_> {
                 path.to_owned(),
                 format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
             )),
-            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Box(elem) | Ty::Secret(elem) | Ty::Wrapping(elem) | Ty::Saturating(elem) | Ty::Chan(elem) | Ty::Lock(elem) | Ty::Iter(elem) => {
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) | Ty::Owned(elem) | Ty::Shared(elem) | Ty::Weak(elem) | Ty::Box(elem) | Ty::Secret(elem) | Ty::Wrapping(elem) | Ty::Saturating(elem) | Ty::Chan(elem) | Ty::Lock(elem) | Ty::Iter(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
             Ty::Map(k, v) | Ty::MapEntry(k, v) | Ty::Result(k, v) => self

@@ -302,7 +302,7 @@ pub(crate) extern "C" fn rt_shared_new(
             .shared_cells
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (Arc::new(AtomicU64::new(1)), buf));
+            .insert(id, (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)), Some(buf)));
         if write_raw_u64(out_handle_ptr, id) {
             0
         } else {
@@ -318,7 +318,7 @@ pub(crate) extern "C" fn rt_shared_clone(
 ) -> u32 {
     with_host_mut(ctx, |host| {
         let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((rc, _)) = cells.get(&handle) else {
+        let Some((rc, _, _)) = cells.get(&handle) else {
             return TrapCode::StaleHandle as u32;
         };
         rc.fetch_add(1, Ordering::Relaxed);
@@ -339,9 +339,17 @@ pub(crate) extern "C" fn rt_shared_get(
 ) -> u32 {
     with_host_mut(ctx, |host| {
         let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, buf)) = cells.get(&handle) else {
+        let Some((_, _, Some(buf))) = cells.get(&handle) else {
             return TrapCode::StaleHandle as u32;
         };
+        if byte_len == u32::MAX {
+            let ptr_val = buf.as_bytes().as_ptr() as u64;
+            return if write_raw_u64(out_ptr, ptr_val) {
+                0
+            } else {
+                TrapCode::Panic as u32
+            };
+        }
         let n = byte_len as usize;
         if n == 0 {
             return 0;
@@ -369,7 +377,7 @@ pub(crate) extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
-            .map_or(0, |(c, _)| c.load(Ordering::Acquire));
+            .map_or(0, |(c, _, _)| c.load(Ordering::Acquire));
         if write_raw_u64(out_rc_ptr, rc) {
             0
         } else {
@@ -386,15 +394,20 @@ pub(crate) extern "C" fn rt_shared_drop_take(
     out_is_last_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let removed = {
+        let (removed, freed_block) = {
             let mut cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((rc, _)) = cells.get(&handle) else {
+            let Some((rc, wc, slot)) = cells.get_mut(&handle) else {
                 return TrapCode::StaleHandle as u32;
             };
             if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
-                cells.remove(&handle).map(|(_, buf)| buf)
+                let payload = slot.take();
+                let free = wc.fetch_sub(1, Ordering::AcqRel) == 1;
+                if free {
+                    cells.remove(&handle);
+                }
+                (payload, free)
             } else {
-                None
+                (None, false)
             }
         };
         if let Some(buf) = removed {
@@ -410,8 +423,10 @@ pub(crate) extern "C" fn rt_shared_drop_take(
             {
                 return TrapCode::Panic as u32;
             }
-            host.free_count += 1;
-            host.drop_count += 1;
+            if freed_block {
+                host.free_count += 1;
+                host.drop_count += 1;
+            }
             if write_raw_u32(out_is_last_ptr, 1) {
                 0
             } else {
@@ -422,6 +437,103 @@ pub(crate) extern "C" fn rt_shared_drop_take(
         } else {
             TrapCode::Panic as u32
         }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_weak_downgrade(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, wc, _)) = cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        wc.fetch_add(1, Ordering::Relaxed);
+        drop(cells);
+        if write_raw_u64(out_handle_ptr, handle) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_weak_clone(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    rt_weak_downgrade(ctx, handle, out_handle_ptr)
+}
+pub(crate) extern "C" fn rt_weak_upgrade(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let upgraded = match cells.get(&handle) {
+            Some((rc, _, Some(_))) => {
+                let mut cur = rc.load(Ordering::Acquire);
+                loop {
+                    if cur == 0 {
+                        break 0;
+                    }
+                    match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => break handle,
+                        Err(next) => cur = next,
+                    }
+                }
+            }
+            _ => 0,
+        };
+        drop(cells);
+        if write_raw_u64(out_handle_ptr, upgraded) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_weak_strong_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
+    rt_shared_rc(ctx, handle, out_rc_ptr)
+}
+pub(crate) extern "C" fn rt_weak_weak_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let wc = host
+            .sync
+            .shared_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .map_or(0, |(rc, wc, _)| {
+                let s = rc.load(Ordering::Acquire);
+                let w = wc.load(Ordering::Acquire);
+                if s > 0 { w.saturating_sub(1) } else { w }
+            });
+        if write_raw_u64(out_rc_ptr, wc) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_weak_drop(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let mut cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, wc, _)) = cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if wc.fetch_sub(1, Ordering::AcqRel) == 1 {
+            cells.remove(&handle);
+            host.free_count += 1;
+            host.drop_count += 1;
+        }
+        0
     })
     .unwrap_or(TrapCode::Panic as u32)
 }

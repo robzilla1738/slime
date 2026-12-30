@@ -80,7 +80,7 @@ fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) ->
             None
         }
         Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t)
-        | Ty::Array(t, _) | Ty::Slice(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) => {
+        | Ty::Array(t, _) | Ty::Slice(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Weak(t) | Ty::Box(t) => {
             interior_mut_inner(hir, t, visited)
         }
         Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
@@ -110,7 +110,7 @@ fn dyn_trait_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bo
     match ty {
         Ty::DynTrait(_) => true,
         Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
-        | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) => {
+        | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Weak(t) | Ty::Box(t) => {
             dyn_trait_inner(hir, t, visited)
         }
         Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
@@ -156,6 +156,7 @@ fn heap_feature_inner(
 ) -> Option<&'static str> {
     match ty {
         Ty::Shared(_) => Some("Shared<T>"),
+        Ty::Weak(_) => Some("Weak<T>"),
         Ty::Box(_) => Some("Box<T>"),
         Ty::BoxDyn(_) => Some("Box<dyn Trait>"),
         Ty::Closure { .. } => Some("stored closure (Fn/FnMut/FnOnce)"),

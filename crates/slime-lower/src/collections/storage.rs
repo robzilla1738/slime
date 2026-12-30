@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 impl MirLowerCtx<'_> {
     pub(crate) fn buffer_for_elem(&mut self, elem: Type) -> (ElemTypeId, slime_mir::TableId) {
@@ -178,23 +179,19 @@ impl MirLowerCtx<'_> {
             let Type::Tuple(fields) = &row else {
                 unreachable!("index row")
             };
-            if (!text_key
-                && !matches!(
-                    fields[0],
-                    Type::I32 | Type::U32 | Type::I64 | Type::U64 | Type::Bool
-                ))
+            if (!text_key && !self.is_supported_map_key(&fields[0]))
                 || fields.get(1).is_some_and(|v| *v == Type::Unit)
             {
                 return self.unsupported_value(
                     s,
-                    "expected an integer, char, bool, String or str key and a non-unit payload",
+                    "expected a hashable key and a non-unit payload",
                 );
             }
             let min_slots = b.word_op(BinOp::CheckedMul, capacity.clone(), word(2), s);
             let cap = pow2_cap(b, min_slots, s);
             let slots = Self::dense_storage(b, self.buffer_for_elem(slot_type()), cap.clone(), s);
             let operands = if let Some(val_ty) = fields.get(1) {
-                if text_key || !self.module.is_type_copy(val_ty) {
+                if text_key || !self.module.is_type_copy(val_ty) || !self.module.is_type_copy(&fields[0]) {
                     let values = Self::dense_storage(b, self.buffer_for_elem(val_ty.clone()), capacity.clone(), s);
                     let keys = Self::dense_storage(b, self.buffer_for_elem(fields[0].clone()), capacity, s);
                     vec![values, slots, keys]
@@ -276,7 +273,65 @@ impl MirLowerCtx<'_> {
         storage
     }
 
-    pub(crate) fn collection_arg(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> Operand {
+    pub(crate) fn is_supported_map_key(&self, ty: &Type) -> bool {
+        let mut vs = HashSet::new();
+        let mut ve = HashSet::new();
+        self.is_supported_map_key_inner(ty, &mut vs, &mut ve)
+    }
+
+    fn is_supported_map_key_inner(
+        &self,
+        ty: &Type,
+        vs: &mut HashSet<StructId>,
+        ve: &mut HashSet<EnumId>,
+    ) -> bool {
+        if is_scalar_key_ty(ty) {
+            return true;
+        }
+        match ty {
+            Type::Unit | Type::Handle(_) => true,
+            Type::Table(id) => self
+                .module
+                .table_types
+                .get(id.index())
+                .and_then(|d| d.buffer.as_ref())
+                .is_some_and(|layout| layout.narrow_bits == Some(8)),
+            Type::Slice { elem, .. } => matches!(elem.as_ref(), Type::U32),
+            Type::Array(elem, _) => self.is_supported_map_key_inner(elem, vs, ve),
+            Type::Tuple(elems) => elems
+                .iter()
+                .all(|t| self.is_supported_map_key_inner(t, vs, ve)),
+            Type::Struct(sid) => {
+                if self.module.shared_structs.contains_key(sid)
+                    || self.module.fat_ptr_structs.contains_key(sid)
+                    || !vs.insert(*sid)
+                {
+                    return false;
+                }
+                let ok = self.module.structs[sid.index()]
+                    .fields
+                    .iter()
+                    .all(|f| self.is_supported_map_key_inner(&f.ty, vs, ve));
+                vs.remove(sid);
+                ok
+            }
+            Type::Enum(eid) => {
+                if !ve.insert(*eid) {
+                    return false;
+                }
+                let ok = self.module.enums[eid.index()]
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.payload.iter())
+                    .all(|t| self.is_supported_map_key_inner(t, vs, ve));
+                ve.remove(eid);
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn collection_local(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> LocalId {
         let data = self.lower_expr(b, arg);
         let ty = self.operand_ty(&b.func, &data);
         let tmp = b.new_temp(ty, s);
@@ -285,6 +340,11 @@ impl MirLowerCtx<'_> {
             rvalue: Rvalue::Use(data),
             span: s,
         });
+        tmp
+    }
+
+    pub(crate) fn collection_arg(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> Operand {
+        let tmp = self.collection_local(b, arg, s);
         self.read_place_op(&b.func, Place::local(tmp))
     }
 
@@ -350,8 +410,8 @@ impl MirLowerCtx<'_> {
             let view = self.as_view(b, index, false, s);
             map.probe_str(self, b, &view, s).1
         } else {
-            let key = self.collection_arg(b, index, s);
-            map.probe(self, b, key, s).1
+            let key_local = self.collection_local(b, index, s);
+            map.probe_place(self, b, &Place::local(key_local), s).1
         };
         let found = b.value(
             Type::Bool,
@@ -499,15 +559,21 @@ impl MirLowerCtx<'_> {
             keys.push(b, new_key, s);
             map.rows.push(b, val, s);
         } else {
-            let key = scalar_key.expect("scalar key");
-            let row = b.value(
-                map.rows.elem.clone(),
-                Rvalue::Aggregate {
+            let key = if let Some(tmp) = owned_key {
+                Operand::move_local(tmp)
+            } else {
+                scalar_key.expect("scalar key")
+            };
+            let row_tmp = b.new_temp(map.rows.elem.clone(), s);
+            b.emit(Statement::Assign {
+                place: Place::local(row_tmp),
+                rvalue: Rvalue::Aggregate {
                     kind: AggregateKind::Tuple,
                     operands: vec![key, val],
                 },
-                s,
-            );
+                span: s,
+            });
+            let row = self.read_place_op(&b.func, Place::local(row_tmp));
             map.rows.push(b, row, s);
         }
         let n = map.rows.len(b, s);

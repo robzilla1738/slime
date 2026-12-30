@@ -93,6 +93,6 @@ impl<'m> Vm<'m> {
     pub fn shared_refcount(&self, handle: u64) -> Option<u64> {
         self.shared_cells
             .get(&handle)
-            .map(|(rc, _)| rc.load(Ordering::Acquire))
+            .map(|(rc, _, _)| rc.load(Ordering::Acquire))
     }
 }
