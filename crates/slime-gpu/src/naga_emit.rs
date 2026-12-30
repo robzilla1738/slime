@@ -2039,6 +2039,35 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(self.emit_expr(block, Expression::Compose { ty, components }))
     }
 
+    fn emit_exact_dot(
+        &mut self,
+        block: &mut Block,
+        a: Handle<Expression>,
+        b: Handle<Expression>,
+        size: GpuVecSize,
+    ) -> Result<Handle<Expression>, GpuError> {
+        let mul_fn = self.lowerer.exact_importer.import_fn(
+            &mut self.lowerer.naga,
+            crate::exact::naga_import::ExactLib::Basic,
+            "slime_exact_mul",
+        )?;
+        let add_fn = self.lowerer.exact_importer.import_fn(
+            &mut self.lowerer.naga,
+            crate::exact::naga_import::ExactLib::Basic,
+            "slime_exact_add",
+        )?;
+        let a0 = self.emit_expr(block, Expression::AccessIndex { base: a, index: 0 });
+        let b0 = self.emit_expr(block, Expression::AccessIndex { base: b, index: 0 });
+        let mut acc = self.emit_value_call(block, mul_fn, vec![a0, b0]);
+        for index in 1..size.count() {
+            let ai = self.emit_expr(block, Expression::AccessIndex { base: a, index });
+            let bi = self.emit_expr(block, Expression::AccessIndex { base: b, index });
+            let prod = self.emit_value_call(block, mul_fn, vec![ai, bi]);
+            acc = self.emit_value_call(block, add_fn, vec![acc, prod]);
+        }
+        Ok(acc)
+    }
+
     fn emit_exact_call(
         &mut self,
         block: &mut Block,
@@ -2767,10 +2796,74 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         Some(pick(2)?),
                         None,
                     ),
-                    GpuMathFn::Dot => (MathFunction::Dot, pick(0)?, Some(pick(1)?), None, None),
+                    GpuMathFn::Dot => {
+                        let a = pick(0)?;
+                        let b = pick(1)?;
+                        if self.fn_precision == crate::exact::FloatPrecision::Exact {
+                            if let GpuType::Vector { size, scalar: GpuScalar::F32 } =
+                                self.infer_expr_type(&args[0])?
+                            {
+                                return self.emit_exact_dot(block, a, b, size);
+                            }
+                        }
+                        (MathFunction::Dot, a, Some(b), None, None)
+                    }
                     GpuMathFn::Cross => (MathFunction::Cross, pick(0)?, Some(pick(1)?), None, None),
-                    GpuMathFn::Length => (MathFunction::Length, pick(0)?, None, None, None),
-                    GpuMathFn::Distance => (MathFunction::Distance, pick(0)?, Some(pick(1)?), None, None),
+                    GpuMathFn::Length => {
+                        let v = pick(0)?;
+                        if self.fn_precision == crate::exact::FloatPrecision::Exact {
+                            if let GpuType::Vector { size, scalar: GpuScalar::F32 } =
+                                self.infer_expr_type(&args[0])?
+                            {
+                                let name = match size {
+                                    GpuVecSize::Bi => "slime_exact_length2",
+                                    GpuVecSize::Tri => "slime_exact_length3",
+                                    GpuVecSize::Quad => "slime_exact_length4",
+                                };
+                                return self.emit_exact_call(
+                                    block,
+                                    crate::exact::naga_import::ExactLib::Transcendentals,
+                                    name,
+                                    &[v],
+                                    &GpuType::f32(),
+                                    None,
+                                );
+                            }
+                        }
+                        (MathFunction::Length, v, None, None, None)
+                    }
+                    GpuMathFn::Distance => {
+                        let a = pick(0)?;
+                        let b = pick(1)?;
+                        if self.fn_precision == crate::exact::FloatPrecision::Exact {
+                            if let GpuType::Vector { size, scalar: GpuScalar::F32 } =
+                                self.infer_expr_type(&args[0])?
+                            {
+                                let diff = self.emit_exact_call(
+                                    block,
+                                    crate::exact::naga_import::ExactLib::Basic,
+                                    "slime_exact_sub",
+                                    &[a, b],
+                                    &GpuType::f32(),
+                                    Some(size),
+                                )?;
+                                let name = match size {
+                                    GpuVecSize::Bi => "slime_exact_length2",
+                                    GpuVecSize::Tri => "slime_exact_length3",
+                                    GpuVecSize::Quad => "slime_exact_length4",
+                                };
+                                return self.emit_exact_call(
+                                    block,
+                                    crate::exact::naga_import::ExactLib::Transcendentals,
+                                    name,
+                                    &[diff],
+                                    &GpuType::f32(),
+                                    None,
+                                );
+                            }
+                        }
+                        (MathFunction::Distance, a, Some(b), None, None)
+                    }
                     GpuMathFn::Hypot => {
                         let a = pick(0)?;
                         let b = pick(1)?;
@@ -2783,11 +2876,36 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     GpuMathFn::LengthSq => {
                         let v = pick(0)?;
+                        if self.fn_precision == crate::exact::FloatPrecision::Exact {
+                            if let GpuType::Vector { size, scalar: GpuScalar::F32 } =
+                                self.infer_expr_type(&args[0])?
+                            {
+                                return self.emit_exact_dot(block, v, v, size);
+                            }
+                        }
                         (MathFunction::Dot, v, Some(v), None, None)
                     }
                     GpuMathFn::Normalize => {
                         let arg = pick(0)?;
-                        let function = self.lowerer.normalize_helper(self.infer_expr_type(&args[0])?)?;
+                        let ty = self.infer_expr_type(&args[0])?;
+                        if self.fn_precision == crate::exact::FloatPrecision::Exact {
+                            if let GpuType::Vector { size, scalar: GpuScalar::F32 } = ty {
+                                let name = match size {
+                                    GpuVecSize::Bi => "slime_exact_normalize2",
+                                    GpuVecSize::Tri => "slime_exact_normalize3",
+                                    GpuVecSize::Quad => "slime_exact_normalize4",
+                                };
+                                return self.emit_exact_call(
+                                    block,
+                                    crate::exact::naga_import::ExactLib::Transcendentals,
+                                    name,
+                                    &[arg],
+                                    &GpuType::f32(),
+                                    None,
+                                );
+                            }
+                        }
+                        let function = self.lowerer.normalize_helper(ty)?;
                         return Ok(self.emit_value_call(block, function, vec![arg]));
                     }
                     GpuMathFn::Fma => (MathFunction::Fma, pick(0)?, Some(pick(1)?), Some(pick(2)?), None),
@@ -3163,6 +3281,54 @@ pub fn lower_and_emit(
     module: &GpuModule,
     options: &CompileOptions,
 ) -> Result<EmittedShaders, GpuError> {
+    if let Some(ref prof) = options.exact_profile {
+        for (&fid, &req) in &module.precision.fn_precision {
+            if !prof.precision.can_flow_into(req) {
+                let fname = module.functions.get(fid.0 as usize).map_or("fn", |f| f.name.as_str());
+                return Err(GpuError::with_context(
+                    GpuErrorKind::PrecisionLoss,
+                    fname,
+                    format!(
+                        "compile options ({}) cannot relax explicit function contract ({req})",
+                        prof.precision
+                    ),
+                )
+                .with_span(module.func_span(fid)));
+            }
+        }
+        for (&fid, &req) in &module.precision.return_precision {
+            if !prof.precision.can_flow_into(req) {
+                let fname = module.functions.get(fid.0 as usize).map_or("fn", |f| f.name.as_str());
+                return Err(GpuError::with_context(
+                    GpuErrorKind::PrecisionLoss,
+                    fname,
+                    format!(
+                        "compile options ({}) cannot relax explicit return contract ({req})",
+                        prof.precision
+                    ),
+                )
+                .with_span(module.func_span(fid)));
+            }
+        }
+        for (&gid, &req) in &module.precision.global_precision {
+            if let Some(g) = module.globals.get(gid.0 as usize) {
+                let writable = matches!(
+                    g.space,
+                    GpuAddressSpace::StorageReadWrite | GpuAddressSpace::Handle
+                );
+                if writable && !prof.precision.can_flow_into(req) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::PrecisionLoss,
+                        &g.name,
+                        format!(
+                            "compile options ({}) cannot relax explicit storage contract ({req})",
+                            prof.precision
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     let mut lowerer = NagaLowerer::new(module);
     if let Some(ref prof) = options.exact_profile {
         lowerer.exact_profile = prof.clone();

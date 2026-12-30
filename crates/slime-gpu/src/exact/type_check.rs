@@ -192,13 +192,14 @@ impl FnPrecisionChecker<'_> {
                     }
                 }
                 GpuStmt::Loop { body, continuing } => {
-                    // Two passes establish a fixpoint for loop-carried precision taint.
-                    let before = self.locals.clone();
-                    self.check_stmts(body)?;
-                    self.check_stmts(continuing)?;
-                    if self.locals != before {
+                    // Iterate monotonically until local precision annotations reach a true fixpoint.
+                    loop {
+                        let before = self.locals.clone();
                         self.check_stmts(body)?;
                         self.check_stmts(continuing)?;
+                        if self.locals == before {
+                            break;
+                        }
                     }
                 }
                 GpuStmt::For {
@@ -211,15 +212,15 @@ impl FnPrecisionChecker<'_> {
                         self.check_stmts(std::slice::from_ref(i.as_ref()))?;
                     }
                     let _ = self.infer_expr(cond)?;
-                    let before = self.locals.clone();
-                    self.check_stmts(body)?;
-                    if let Some(s) = step {
-                        self.check_stmts(std::slice::from_ref(s.as_ref()))?;
-                    }
-                    if self.locals != before {
+                    loop {
+                        let before = self.locals.clone();
                         self.check_stmts(body)?;
                         if let Some(s) = step {
                             self.check_stmts(std::slice::from_ref(s.as_ref()))?;
+                        }
+                        let _ = self.infer_expr(cond)?;
+                        if self.locals == before {
+                            break;
                         }
                     }
                 }
@@ -232,22 +233,168 @@ impl FnPrecisionChecker<'_> {
                     let _ = self.infer_expr(expr)?;
                 }
                 GpuStmt::Atomic {
-                    value, compare, ..
+                    target,
+                    value,
+                    compare,
+                    result_local,
+                    ..
                 } => {
-                    let _ = self.infer_expr(value)?;
-                    if let Some(c) = compare {
-                        let _ = self.infer_expr(c)?;
+                    let proj_p = self.check_place_projections(target)?;
+                    let val_p = self.infer_expr(value)?;
+                    let cmp_p = match compare {
+                        Some(c) => self.infer_expr(c)?,
+                        None => FloatPrecision::Exact,
+                    };
+                    let combined = proj_p.join(val_p).join(cmp_p);
+                    let target_p = self.check_place_write(target, combined, "atomic target")?;
+                    if let Some(res_id) = result_local {
+                        self.assign_local_precision(*res_id, target_p.join(combined))?;
                     }
                 }
-                GpuStmt::TextureStore { coord, value, .. } => {
+                GpuStmt::TextureStore {
+                    texture,
+                    coord,
+                    value,
+                } => {
                     let _ = self.infer_expr(coord)?;
                     let val_p = self.infer_expr(value)?;
-                    self.check_flow(val_p, self.annotations.fn_mode(self.fid), "texture store")?;
+                    let tex_req = self.texture_precision(texture);
+                    self.check_flow(val_p, tex_req, "texture store")?;
+                }
+                GpuStmt::SubgroupBallot {
+                    predicate,
+                    result_local,
+                } => {
+                    let pred_p = match predicate {
+                        Some(p) => self.infer_expr(p)?,
+                        None => FloatPrecision::Exact,
+                    };
+                    self.assign_local_precision(*result_local, pred_p)?;
+                }
+                GpuStmt::SubgroupShuffle {
+                    value,
+                    lane_or_mask,
+                    result_local,
+                    ..
+                } => {
+                    let mut p = self.infer_expr(value)?;
+                    if let Some(l) = lane_or_mask {
+                        p = p.join(self.infer_expr(l)?);
+                    }
+                    self.assign_local_precision(*result_local, p)?;
+                }
+                GpuStmt::SubgroupCollective {
+                    value,
+                    result_local,
+                    ..
+                } => {
+                    let p = self.infer_expr(value)?;
+                    self.assign_local_precision(*result_local, p)?;
+                }
+                GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                    let pa = self.read_place_precision(a)?;
+                    let pb = self.read_place_precision(b)?;
+                    let pc = self.read_place_precision(c)?;
+                    let pd = self.check_place_projections(dst)?;
+                    let combined = pa
+                        .join(pb)
+                        .join(pc)
+                        .join(pd)
+                        .join(self.annotations.fn_mode(self.fid));
+                    let _ = self.check_place_write(dst, combined, "matrix_unit_mul_add dst")?;
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    fn check_place_projections(
+        &mut self,
+        place: &crate::ir::GpuPlace,
+    ) -> Result<FloatPrecision, GpuError> {
+        let mut acc = FloatPrecision::Exact;
+        for proj in &place.projections {
+            if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                acc = acc.join(self.infer_expr(idx)?);
+            }
+        }
+        Ok(acc)
+    }
+
+    fn read_place_precision(
+        &mut self,
+        place: &crate::ir::GpuPlace,
+    ) -> Result<FloatPrecision, GpuError> {
+        let proj_p = self.check_place_projections(place)?;
+        let root_p = match place.root {
+            GpuPlaceRoot::Global(gid) => self.annotations.global_mode(gid),
+            GpuPlaceRoot::Param(pidx) => self.annotations.param_mode(self.fid, pidx as usize),
+            GpuPlaceRoot::Local(lid) => self
+                .locals
+                .get(&lid)
+                .copied()
+                .unwrap_or(FloatPrecision::Exact),
+        };
+        Ok(root_p.join(proj_p))
+    }
+
+    fn assign_local_precision(
+        &mut self,
+        lid: u32,
+        actual: FloatPrecision,
+    ) -> Result<(), GpuError> {
+        if let Some(&req) = self.annotations.local_precision.get(&(self.fid, lid)) {
+            self.check_flow(actual, req, &format!("local `_{lid}`"))?;
+            self.locals.insert(lid, req);
+        } else {
+            let merged = self
+                .locals
+                .get(&lid)
+                .copied()
+                .unwrap_or(FloatPrecision::Exact)
+                .join(actual);
+            self.locals.insert(lid, merged);
+        }
+        Ok(())
+    }
+
+    fn check_place_write(
+        &mut self,
+        place: &crate::ir::GpuPlace,
+        actual: FloatPrecision,
+        label: &str,
+    ) -> Result<FloatPrecision, GpuError> {
+        match place.root {
+            GpuPlaceRoot::Global(gid) => {
+                let gname = self
+                    .module
+                    .globals
+                    .get(gid.0 as usize)
+                    .map_or("global", |g| g.name.as_str());
+                let req = self.annotations.global_mode(gid);
+                self.check_flow(actual, req, &format!("{label} `{gname}`"))?;
+                Ok(req)
+            }
+            GpuPlaceRoot::Param(pidx) => {
+                let req = self.annotations.param_mode(self.fid, pidx as usize);
+                self.check_flow(actual, req, &format!("{label} parameter `{pidx}`"))?;
+                Ok(req)
+            }
+            GpuPlaceRoot::Local(lid) => {
+                self.assign_local_precision(lid, actual)?;
+                Ok(self.locals.get(&lid).copied().unwrap_or(FloatPrecision::Exact))
+            }
+        }
+    }
+
+    fn texture_precision(&self, expr: &GpuExpr) -> FloatPrecision {
+        match expr {
+            GpuExpr::Located { expr, .. } => self.texture_precision(expr),
+            GpuExpr::Global(gid) => self.annotations.global_mode(*gid),
+            GpuExpr::Param(pidx) => self.annotations.param_mode(self.fid, *pidx as usize),
+            _ => self.annotations.fn_mode(self.fid),
+        }
     }
 
     fn infer_expr(&mut self, expr: &GpuExpr) -> Result<FloatPrecision, GpuError> {

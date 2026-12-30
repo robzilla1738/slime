@@ -661,6 +661,7 @@ pub fn encode_slimerun_bin(archive: &SlimerunArchive) -> Result<Vec<u8>, ReplayE
         body.extend_from_slice(SLMRUN_GPU_MODE_TAG);
         body.extend_from_slice(&len_u32(archive.gpu_math_modes.len(), "gpu_math_modes")?.to_le_bytes());
         for rec in &archive.gpu_math_modes {
+            validate_gpu_math_mode(rec, archive.header.portable)?;
             write_bytes(rec.kernel_name.as_bytes(), &mut body)?;
             write_bytes(rec.backend.as_bytes(), &mut body)?;
             write_bytes(rec.mode.as_bytes(), &mut body)?;
@@ -689,6 +690,68 @@ pub fn encode_slimerun_bin(archive: &SlimerunArchive) -> Result<Vec<u8>, ReplayE
     out.extend_from_slice(&body);
     out.extend_from_slice(&csum.to_le_bytes());
     Ok(out)
+}
+
+fn validate_gpu_math_mode(rec: &GpuMathModeRecord, portable: bool) -> Result<(), ReplayError> {
+    let bad = |msg: String| ReplayError::InvalidTape { reason: msg };
+    if rec.kernel_name.is_empty()
+        || rec.backend.is_empty()
+        || rec.device_fingerprint.is_empty()
+        || rec.shader_sha256.is_empty()
+    {
+        return Err(bad("gpu_math_modes record has empty required field".to_owned()));
+    }
+    if portable && rec.max_ulps > 0 {
+        return Err(bad(format!(
+            "portable SLMRUN01 archive cannot record inexact GPU mode `{}` (max_ulps={})",
+            rec.mode, rec.max_ulps
+        )));
+    }
+    match rec.mode.as_str() {
+        "exact" | "exact_portable" => {
+            if rec.max_ulps != 0 {
+                return Err(bad(format!(
+                    "GPU mode `{}` requires max_ulps == 0, got {}",
+                    rec.mode, rec.max_ulps
+                )));
+            }
+        }
+        "exact_chip_native" | "exact_chip_native_guarded" => {
+            if rec.max_ulps != 0 {
+                return Err(bad(format!(
+                    "GPU mode `{}` requires max_ulps == 0, got {}",
+                    rec.mode, rec.max_ulps
+                )));
+            }
+            if !rec.proof_sha256.as_deref().is_some_and(|p| !p.is_empty()) {
+                return Err(bad(format!(
+                    "GPU mode `{}` requires non-empty proof_sha256",
+                    rec.mode
+                )));
+            }
+        }
+        other => {
+            let parsed = other
+                .strip_prefix("within_")
+                .and_then(|s| s.strip_suffix("_ulps"))
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|d| d.parse::<u32>().ok())
+                .filter(|&k| k > 0 && other == format!("within_{k}_ulps"));
+            match parsed {
+                Some(k) if rec.max_ulps == k => {}
+                Some(k) => {
+                    return Err(bad(format!(
+                        "GPU mode `{other}` requires max_ulps == {k}, got {}",
+                        rec.max_ulps
+                    )));
+                }
+                None => {
+                    return Err(bad(format!("unknown GPU math mode `{other}`")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decodes and validates a checksummed `SLMRUN01` binary archive.
@@ -873,7 +936,7 @@ pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError>
             } else {
                 None
             };
-            gpu_math_modes.push(GpuMathModeRecord {
+            let rec = GpuMathModeRecord {
                 kernel_name,
                 backend,
                 mode,
@@ -881,7 +944,9 @@ pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError>
                 device_fingerprint,
                 shader_sha256,
                 proof_sha256,
-            });
+            };
+            validate_gpu_math_mode(&rec, portable)?;
+            gpu_math_modes.push(rec);
         }
     }
 

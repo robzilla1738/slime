@@ -58,6 +58,11 @@ impl FloatPrecision {
             .unwrap_or(trimmed)
             .trim();
         let digits = inner.strip_suffix("u32").unwrap_or(inner);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid `@within(...)` tolerance `{raw}`: expected non-negative integer ULPs"
+            ));
+        }
         let ulps: u32 = digits.parse().map_err(|_| {
             format!("invalid `@within(...)` tolerance `{raw}`: expected non-negative integer ULPs")
         })?;
@@ -190,6 +195,15 @@ impl ExactnessOp {
                 | Self::InverseSqrt
         )
     }
+
+    /// Minimum proof input count required to certify this op for chip-native execution.
+    pub const fn min_proof_inputs(self) -> u64 {
+        if self.is_unary() {
+            1u64 << 32
+        } else {
+            1_000_000_000
+        }
+    }
 }
 
 /// Strategy selected for emitting one [`ExactnessOp`] on a target chip.
@@ -266,25 +280,25 @@ pub struct ChipProofCertificate {
 }
 
 impl ChipProofCertificate {
-    /// Compute canonical FIPS 180-4 SHA-256 digest of all certificate fields.
+    /// Compute canonical FIPS 180-4 SHA-256 digest of all certificate fields using
+    /// length-prefixed framing so embedded delimiters cannot collide.
     pub fn compute_digest(&self) -> String {
-        let payload = format!(
-            "slime-m01-proof-v1|{}|{}|{:08x}|{:08x}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.backend.as_str(),
-            self.vendor,
-            self.vendor_id,
-            self.device_id,
-            self.architecture,
-            self.driver_version,
-            self.op.as_str(),
-            self.math_mode,
-            self.scope.as_str(),
-            self.tested_inputs,
-            self.diff_count,
-            self.max_ulp,
-            self.evidence_ref,
-        );
-        sha256_hex(payload.as_bytes())
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"slime-m01-proof-v2");
+        push_lp_str(&mut buf, self.backend.as_str());
+        push_lp_str(&mut buf, &self.vendor);
+        buf.extend_from_slice(&self.vendor_id.to_le_bytes());
+        buf.extend_from_slice(&self.device_id.to_le_bytes());
+        push_lp_str(&mut buf, &self.architecture);
+        push_lp_str(&mut buf, &self.driver_version);
+        push_lp_str(&mut buf, self.op.as_str());
+        push_lp_str(&mut buf, &self.math_mode);
+        push_lp_str(&mut buf, self.scope.as_str());
+        buf.extend_from_slice(&self.tested_inputs.to_le_bytes());
+        buf.extend_from_slice(&self.diff_count.to_le_bytes());
+        buf.extend_from_slice(&self.max_ulp.to_le_bytes());
+        push_lp_str(&mut buf, &self.evidence_ref);
+        sha256_hex(&buf)
     }
 
     /// Seal `cert_sha256` from the certificate contents.
@@ -293,7 +307,8 @@ impl ChipProofCertificate {
         self
     }
 
-    /// Verify integrity digest, zero diffs, and exact device/driver/op identity.
+    /// Verify integrity digest, `safe` math mode, minimum exhaustive input count,
+    /// zero diffs, and exact device/driver/op identity.
     pub fn matches_device_op(
         &self,
         device: &GpuDeviceInfo,
@@ -302,7 +317,9 @@ impl ChipProofCertificate {
     ) -> bool {
         self.diff_count == 0
             && self.max_ulp == 0
-            && self.tested_inputs > 0
+            && self.math_mode == "safe"
+            && math_mode == "safe"
+            && self.tested_inputs >= op.min_proof_inputs()
             && !self.cert_sha256.is_empty()
             && self.cert_sha256 == self.compute_digest()
             && self.backend == device.backend
@@ -312,24 +329,27 @@ impl ChipProofCertificate {
             && self.architecture == device.architecture
             && self.driver_version == device.driver_version
             && self.op == op
-            && self.math_mode == math_mode
     }
+}
+
+fn push_lp_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
 }
 
 /// Deterministic device identity fingerprint recorded alongside proofs and replays.
 pub fn device_fingerprint(device: &GpuDeviceInfo) -> String {
-    let raw = format!(
-        "{}|{}|{}|{:08x}|{:08x}|{}|{}|{}",
-        device.backend.as_str(),
-        device.device_class.as_str(),
-        device.vendor,
-        device.vendor_id,
-        device.device_id,
-        device.architecture,
-        device.driver_version,
-        device.device_name,
-    );
-    sha256_hex(raw.as_bytes())
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"slime-m01-dev-v2");
+    push_lp_str(&mut buf, device.backend.as_str());
+    push_lp_str(&mut buf, device.device_class.as_str());
+    push_lp_str(&mut buf, &device.vendor);
+    buf.extend_from_slice(&device.vendor_id.to_le_bytes());
+    buf.extend_from_slice(&device.device_id.to_le_bytes());
+    push_lp_str(&mut buf, &device.architecture);
+    push_lp_str(&mut buf, &device.driver_version);
+    push_lp_str(&mut buf, &device.device_name);
+    sha256_hex(&buf)
 }
 
 /// Exactness policy resolved for compiling a module against a target device.
@@ -380,13 +400,17 @@ impl ChipExactnessProfile {
             let strat = match precision {
                 FloatPrecision::WithinUlps(ulps) => OpStrategy::WithinTolerance { ulps },
                 FloatPrecision::Exact => {
-                    let startup = startup_reports.iter().find(|r| r.op == op);
+                    let min_probe = crate::exact::startup_test::build_startup_probes().len() as u64;
+                    let startup = startup_reports
+                        .iter()
+                        .find(|r| r.op == op && r.tested_inputs >= min_probe);
                     let cert = certificates
                         .iter()
                         .find(|c| c.matches_device_op(device, op, math_mode));
                     match (startup, cert) {
                         (Some(sr), Some(c))
-                            if sr.full_domain_passed()
+                            if math_mode == "safe"
+                                && sr.full_domain_passed()
                                 && c.scope == ProofScope::FullIeeeBinary32 =>
                         {
                             OpStrategy::ChipNative {
@@ -394,7 +418,9 @@ impl ChipExactnessProfile {
                                 proof_sha256: c.cert_sha256.clone(),
                             }
                         }
-                        (Some(sr), Some(c)) if sr.normal_scope_passed() => {
+                        (Some(sr), Some(c))
+                            if math_mode == "safe" && sr.normal_scope_passed() =>
+                        {
                             OpStrategy::ChipNative {
                                 subnormal_guarded: true,
                                 proof_sha256: c.cert_sha256.clone(),

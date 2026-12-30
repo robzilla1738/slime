@@ -452,3 +452,344 @@ fn vector_exact_lowering_and_fast_opt_out_emit_all_four_backends() {
     assert!(!fast.shaders.wgsl.contains("slime_exact_div("));
     assert!(!fast.shaders.msl.contains("slime_exact_div("));
 }
+
+#[test]
+fn round2_precision_flow_loops_atomics_subgroups_matrix_texture_and_override() {
+    use slime_gpu::{GpuAtomicOp, GpuCollectiveOp, GpuShuffleMode, GpuSubgroupOp};
+
+    // 1. parse_within_attr rejects leading '+' sign.
+    assert!(FloatPrecision::parse_within_attr("@within(+4)").is_err());
+
+    // 2. Three-variable loop-carried shift chain reaches true fixpoint.
+    {
+        let mut m = GpuModule::new("loop3_chain");
+        let inp = m.add_global(GpuGlobalVar {
+            name: "inp".into(),
+            group: 0,
+            binding: 0,
+            space: GpuAddressSpace::StorageRead,
+            ty: GpuType::runtime_array(GpuType::f32()),
+            source_table: None,
+            source_column: None,
+        });
+        let out = m.add_global(GpuGlobalVar {
+            name: "out".into(),
+            group: 0,
+            binding: 1,
+            space: GpuAddressSpace::StorageReadWrite,
+            ty: GpuType::runtime_array(GpuType::f32()),
+            source_table: None,
+            source_column: None,
+        });
+        let i = swizzle_x(GpuExpr::Param(0));
+        m.add_function(GpuFunction {
+            name: "main".into(),
+            params: vec![gid_param()],
+            ret: GpuReturn { ty: GpuType::Unit, binding: None },
+            stage: Some(GpuStage::Compute),
+            workgroup_size: Some([64, 1, 1]),
+            body: vec![
+                GpuStmt::Let { id: 0, name: "a".into(), mutable: true, ty: GpuType::f32(), init: GpuExpr::Literal(GpuLiteral::F32(0.0)) },
+                GpuStmt::Let { id: 1, name: "b".into(), mutable: true, ty: GpuType::f32(), init: GpuExpr::Literal(GpuLiteral::F32(0.0)) },
+                GpuStmt::Let { id: 2, name: "c".into(), mutable: true, ty: GpuType::f32(), init: GpuExpr::Literal(GpuLiteral::F32(0.0)) },
+                GpuStmt::Loop {
+                    body: vec![
+                        GpuStmt::Assign { target: GpuPlace::global(out).index(i.clone()), value: GpuExpr::Local(2) },
+                        GpuStmt::Assign { target: GpuPlace::local(2), value: GpuExpr::Local(1) },
+                        GpuStmt::Assign { target: GpuPlace::local(1), value: GpuExpr::Local(0) },
+                        GpuStmt::Assign {
+                            target: GpuPlace::local(0),
+                            value: GpuExpr::Index { base: Box::new(GpuExpr::Global(inp)), index: Box::new(i.clone()) },
+                        },
+                        GpuStmt::Break,
+                    ],
+                    continuing: vec![],
+                },
+            ],
+        });
+        m.precision.global_precision.insert(inp, FloatPrecision::WithinUlps(4));
+        m.precision.global_precision.insert(out, FloatPrecision::Exact);
+        assert_eq!(validate_precision_flow(&m, &m.precision).unwrap_err().kind, GpuErrorKind::PrecisionLoss);
+    }
+
+    // 3. Atomic write of inexact value into Exact global is rejected.
+    {
+        let mut m = GpuModule::new("atomic_leak");
+        let inp = m.add_global(GpuGlobalVar {
+            name: "inp".into(),
+            group: 0,
+            binding: 0,
+            space: GpuAddressSpace::StorageRead,
+            ty: GpuType::runtime_array(GpuType::u32()),
+            source_table: None,
+            source_column: None,
+        });
+        let out = m.add_global(GpuGlobalVar {
+            name: "out".into(),
+            group: 0,
+            binding: 1,
+            space: GpuAddressSpace::StorageReadWrite,
+            ty: GpuType::runtime_array(GpuType::u32()),
+            source_table: None,
+            source_column: None,
+        });
+        m.add_function(GpuFunction {
+            name: "main".into(),
+            params: vec![gid_param()],
+            ret: GpuReturn { ty: GpuType::Unit, binding: None },
+            stage: Some(GpuStage::Compute),
+            workgroup_size: Some([64, 1, 1]),
+            body: vec![GpuStmt::Atomic {
+                op: GpuAtomicOp::Add,
+                target: GpuPlace::global(out).index(swizzle_x(GpuExpr::Param(0))),
+                value: GpuExpr::Index { base: Box::new(GpuExpr::Global(inp)), index: Box::new(swizzle_x(GpuExpr::Param(0))) },
+                compare: None,
+                result_local: None,
+            }],
+        });
+        m.precision.global_precision.insert(inp, FloatPrecision::WithinUlps(4));
+        assert_eq!(validate_precision_flow(&m, &m.precision).unwrap_err().kind, GpuErrorKind::PrecisionLoss);
+    }
+
+    // 4. SubgroupShuffle and SubgroupCollective propagate precision taint to result local.
+    for is_shuffle in [true, false] {
+        let mut m = GpuModule::new("subgroup_leak");
+        let f = m.add_function(GpuFunction {
+            name: "helper".into(),
+            params: vec![GpuParam { mutable: false, name: "x".into(), ty: GpuType::f32(), binding: None }],
+            ret: GpuReturn { ty: GpuType::f32(), binding: None },
+            stage: None,
+            workgroup_size: None,
+            body: vec![
+                if is_shuffle {
+                    GpuStmt::SubgroupShuffle {
+                        mode: GpuShuffleMode::ShuffleXor,
+                        value: GpuExpr::Param(0),
+                        lane_or_mask: Some(GpuExpr::Literal(GpuLiteral::U32(1))),
+                        result_local: 0,
+                    }
+                } else {
+                    GpuStmt::SubgroupCollective {
+                        op: GpuSubgroupOp::Add,
+                        collective: GpuCollectiveOp::InclusiveScan,
+                        value: GpuExpr::Param(0),
+                        result_local: 0,
+                    }
+                },
+                GpuStmt::Return(Some(GpuExpr::Local(0))),
+            ],
+        });
+        m.precision.param_precision.insert((f, 0), FloatPrecision::WithinUlps(4));
+        m.precision.return_precision.insert(f, FloatPrecision::Exact);
+        assert_eq!(validate_precision_flow(&m, &m.precision).unwrap_err().kind, GpuErrorKind::PrecisionLoss);
+    }
+
+    // 5. MatrixUnitMulAdd checks source tile precision against destination precision.
+    {
+        let mut m = GpuModule::new("mma_leak");
+        let g = |m: &mut GpuModule, name: &str, b: u32, rw: bool| m.add_global(GpuGlobalVar {
+            name: name.into(),
+            group: 0,
+            binding: b,
+            space: if rw { GpuAddressSpace::StorageReadWrite } else { GpuAddressSpace::StorageRead },
+            ty: GpuType::runtime_array(GpuType::f32()),
+            source_table: None,
+            source_column: None,
+        });
+        let a = g(&mut m, "a", 0, false);
+        let b = g(&mut m, "b", 1, false);
+        let c = g(&mut m, "c", 2, false);
+        let d = g(&mut m, "d", 3, true);
+        m.add_function(GpuFunction {
+            name: "main".into(),
+            params: vec![gid_param()],
+            ret: GpuReturn { ty: GpuType::Unit, binding: None },
+            stage: Some(GpuStage::Compute),
+            workgroup_size: Some([64, 1, 1]),
+            body: vec![GpuStmt::MatrixUnitMulAdd {
+                m: 8,
+                n: 8,
+                k: 8,
+                dst: GpuPlace::global(d),
+                a: GpuPlace::global(a),
+                b: GpuPlace::global(b),
+                c: GpuPlace::global(c),
+            }],
+        });
+        m.precision.global_precision.insert(a, FloatPrecision::WithinUlps(8));
+        assert_eq!(validate_precision_flow(&m, &m.precision).unwrap_err().kind, GpuErrorKind::PrecisionLoss);
+    }
+
+    // 6. CompileOptions::with_within_ulps(1) must refuse explicit Exact module annotations.
+    {
+        let mut m = GpuModule::new("explicit_exact");
+        let inp = m.add_global(GpuGlobalVar {
+            name: "inp".into(),
+            group: 0,
+            binding: 0,
+            space: GpuAddressSpace::StorageRead,
+            ty: GpuType::runtime_array(GpuType::f32()),
+            source_table: None,
+            source_column: None,
+        });
+        let out = m.add_global(GpuGlobalVar {
+            name: "out".into(),
+            group: 0,
+            binding: 1,
+            space: GpuAddressSpace::StorageReadWrite,
+            ty: GpuType::runtime_array(GpuType::f32()),
+            source_table: None,
+            source_column: None,
+        });
+        let i = swizzle_x(GpuExpr::Param(0));
+        let fid = m.add_function(GpuFunction {
+            name: "main".into(),
+            params: vec![gid_param()],
+            ret: GpuReturn { ty: GpuType::Unit, binding: None },
+            stage: Some(GpuStage::Compute),
+            workgroup_size: Some([64, 1, 1]),
+            body: vec![GpuStmt::Assign {
+                target: GpuPlace::global(out).index(i.clone()),
+                value: GpuExpr::Math {
+                    func: GpuMathFn::Sin,
+                    args: vec![GpuExpr::Index { base: Box::new(GpuExpr::Global(inp)), index: Box::new(i) }],
+                },
+            }],
+        });
+        m.precision.fn_precision.insert(fid, FloatPrecision::Exact);
+        m.precision.global_precision.insert(out, FloatPrecision::Exact);
+        let err = compile_gpu_module(&m, &BackendLimits::default(), &CompileOptions::default().with_within_ulps(1))
+            .expect_err("with_within_ulps(1) must not override explicit Exact");
+        assert_eq!(err.kind, GpuErrorKind::PrecisionLoss);
+    }
+
+    // 7. Exact Normalize and Dot never emit raw metal::length / metal::precise::sqrt.
+    {
+        let mut m = GpuModule::new("exact_vec_geom");
+        let a = m.add_global(GpuGlobalVar {
+            name: "a".into(),
+            group: 0,
+            binding: 0,
+            space: GpuAddressSpace::StorageRead,
+            ty: GpuType::runtime_array(GpuType::Vector { size: GpuVecSize::Tri, scalar: GpuScalar::F32 }),
+            source_table: None,
+            source_column: None,
+        });
+        let out_n = m.add_global(GpuGlobalVar {
+            name: "out_n".into(),
+            group: 0,
+            binding: 1,
+            space: GpuAddressSpace::StorageReadWrite,
+            ty: GpuType::runtime_array(GpuType::Vector { size: GpuVecSize::Tri, scalar: GpuScalar::F32 }),
+            source_table: None,
+            source_column: None,
+        });
+        let out_d = m.add_global(GpuGlobalVar {
+            name: "out_d".into(),
+            group: 0,
+            binding: 2,
+            space: GpuAddressSpace::StorageReadWrite,
+            ty: GpuType::runtime_array(GpuType::f32()),
+            source_table: None,
+            source_column: None,
+        });
+        let i = swizzle_x(GpuExpr::Param(0));
+        let v = GpuExpr::Index { base: Box::new(GpuExpr::Global(a)), index: Box::new(i.clone()) };
+        m.add_function(GpuFunction {
+            name: "main".into(),
+            params: vec![gid_param()],
+            ret: GpuReturn { ty: GpuType::Unit, binding: None },
+            stage: Some(GpuStage::Compute),
+            workgroup_size: Some([64, 1, 1]),
+            body: vec![
+                GpuStmt::Assign {
+                    target: GpuPlace::global(out_n).index(i.clone()),
+                    value: GpuExpr::Math { func: GpuMathFn::Normalize, args: vec![v.clone()] },
+                },
+                GpuStmt::Assign {
+                    target: GpuPlace::global(out_d).index(i),
+                    value: GpuExpr::Math { func: GpuMathFn::Dot, args: vec![v.clone(), v] },
+                },
+            ],
+        });
+        let b = compile_gpu_module(&m, &BackendLimits::default(), &CompileOptions::default())
+            .expect("exact normalize + dot compile across 4 backends");
+        // Naga 24's namer appends `_` to identifiers ending in digits.
+        assert!(b.shaders.msl.contains("slime_exact_normalize3_("));
+        assert!(b.shaders.msl.contains("slime_exact_mul("));
+        assert!(b.shaders.msl.contains("slime_exact_add("));
+        assert!(!b.shaders.msl.contains("metal::length("));
+        assert!(!b.shaders.msl.contains("metal::precise::sqrt("));
+    }
+}
+
+#[test]
+fn round2_proof_gating_rejects_fast_math_trivial_probe_and_delimiter_collision() {
+    use slime_gpu::exact::device_fingerprint;
+    let probes = build_startup_probes();
+    let dev = test_device("Metal 4 / 26C91");
+    let ideal = SoftwareGpuModel::ideal_ieee();
+    let report = evaluate_startup_probe(&dev, &probes, |op, a, b, c| ideal.eval_basic(op, a, b, c));
+
+    // fast math_mode must never grant ChipNative even with full-domain certificate.
+    let fast_cert = ChipProofCertificate {
+        backend: dev.backend,
+        vendor: dev.vendor.clone(),
+        vendor_id: dev.vendor_id,
+        device_id: dev.device_id,
+        architecture: dev.architecture.clone(),
+        driver_version: dev.driver_version.clone(),
+        op: ExactnessOp::Div,
+        math_mode: "fast".into(),
+        scope: ProofScope::FullIeeeBinary32,
+        tested_inputs: 1_000_000_000,
+        diff_count: 0,
+        max_ulp: 0,
+        evidence_ref: "fast".into(),
+        cert_sha256: String::new(),
+    }
+    .seal();
+    let fast_prof = ChipExactnessProfile::from_startup_and_proofs(
+        &dev, "fast", FloatPrecision::Exact, &report.results, &[fast_cert],
+    );
+    assert_eq!(*fast_prof.strategy_for(ExactnessOp::Div), OpStrategy::PortableExact);
+
+    // Trivial tested_inputs: 1 certificate must be rejected.
+    let tiny_cert = ChipProofCertificate {
+        backend: dev.backend,
+        vendor: dev.vendor.clone(),
+        vendor_id: dev.vendor_id,
+        device_id: dev.device_id,
+        architecture: dev.architecture.clone(),
+        driver_version: dev.driver_version.clone(),
+        op: ExactnessOp::Div,
+        math_mode: "safe".into(),
+        scope: ProofScope::FullIeeeBinary32,
+        tested_inputs: 1,
+        diff_count: 0,
+        max_ulp: 0,
+        evidence_ref: "tiny".into(),
+        cert_sha256: String::new(),
+    }
+    .seal();
+    let tiny_prof = ChipExactnessProfile::from_startup_and_proofs(
+        &dev, "safe", FloatPrecision::Exact, &report.results, &[tiny_cert],
+    );
+    assert_eq!(*tiny_prof.strategy_for(ExactnessOp::Div), OpStrategy::PortableExact);
+
+    // Delimiter injection in device_fingerprint must not collide.
+    let mut d1 = test_device("driver");
+    d1.vendor = "apple".into();
+    d1.architecture = "a|b".into();
+    d1.driver_version = "c".into();
+    let mut d2 = test_device("driver");
+    d2.vendor = "apple".into();
+    d2.architecture = "a".into();
+    d2.driver_version = "b|c".into();
+    assert_ne!(device_fingerprint(&d1), device_fingerprint(&d2));
+
+    // Apple M5 Max normal-scope pre-rounding FTZ triple is present in startup probes.
+    assert!(probes.iter().any(|p| p.normal_scope && p.a == 0x0080_0000 && p.b == 0xb25d_288b && p.c == 0x0080_0000));
+    // FLT_MAX * FLT_MAX - FLT_MAX overflows to +Inf and is marked non-normal-scope.
+    assert!(probes.iter().any(|p| !p.normal_scope && p.a == 0x7f7f_ffff && p.b == 0x7f7f_ffff && p.c == 0xff7f_fffe));
+}

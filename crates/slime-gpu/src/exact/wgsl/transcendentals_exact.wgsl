@@ -857,7 +857,13 @@ fn slime_exact_atan2(y: f32, x: f32) -> f32 {
     let ax = slime_f64_abs(slime_f32_to_f64(x));
     let swap = slime_f64_gt(ay, ax);
     let ratio = select(slime_f64_div(ay, ax), slime_f64_div(ax, ay), swap);
-    let a = slime_f64_atan_unit(ratio);
+    var a = slime_f64_atan_unit(ratio);
+    // Break exact midpoint ties for tiny ratios: |atan(u)| < |u| strictly for u != 0,
+    // so when binary64 evaluation rounds atan(ratio) back to ratio, nudge down 1 f64 ULP
+    // before rounding to binary32 (fixes subnormal/normal midpoint double-rounding).
+    if (a.x == ratio.x && a.y == ratio.y && ratio.y >= 0x36000000u) {
+        a = slime_u64_sub(a, vec2<u32>(1u, 0u));
+    }
     var v = select(a, slime_f64_sub(slime_f64_add(SLIME_F64_PI2_HI, SLIME_F64_PI2_LO), a), swap);
     if (sx) { v = slime_f64_sub(slime_f64_add(SLIME_F64_PI_HI, SLIME_F64_PI_LO), v); }
     if (sy) { v = slime_f64_neg(v); }
@@ -1024,4 +1030,128 @@ fn slime_exact_hypot(x: f32, y: f32) -> f32 {
     let yd = slime_f64_abs(slime_f32_to_f64(y));
     let sum = slime_f64_add(slime_f64_mul(xd, xd), slime_f64_mul(yd, yd));
     return slime_f64_to_f32_rn(slime_f64_sqrt(sum));
+}
+
+fn slime_f64_sq(x: vec2<u32>) -> vec2<u32> {
+    return slime_f64_mul(x, x);
+}
+
+fn slime_f64_is_inf_bits(b: u32) -> bool {
+    return (b & 0x7fffffffu) == 0x7f800000u;
+}
+
+fn slime_f64_is_nan_bits(b: u32) -> bool {
+    return (b & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn slime_exact_length2(v: vec2<f32>) -> f32 {
+    let b0 = bitcast<u32>(v.x);
+    let b1 = bitcast<u32>(v.y);
+    if (slime_f64_is_inf_bits(b0) || slime_f64_is_inf_bits(b1)) { return slime_tr_f32_from_bits(0x7f800000u); }
+    if (slime_f64_is_nan_bits(b0) || slime_f64_is_nan_bits(b1)) { return slime_tr_f32_from_bits(0x7fc00000u); }
+    let d0 = slime_f32_to_f64(v.x);
+    let d1 = slime_f32_to_f64(v.y);
+    let sum = slime_f64_add(slime_f64_sq(d0), slime_f64_sq(d1));
+    if (slime_f64_is_zero(sum)) { return 0.0; }
+    return slime_f64_to_f32_rn(slime_f64_sqrt(sum));
+}
+
+fn slime_exact_length3(v: vec3<f32>) -> f32 {
+    let b0 = bitcast<u32>(v.x);
+    let b1 = bitcast<u32>(v.y);
+    let b2 = bitcast<u32>(v.z);
+    if (slime_f64_is_inf_bits(b0) || slime_f64_is_inf_bits(b1) || slime_f64_is_inf_bits(b2)) { return slime_tr_f32_from_bits(0x7f800000u); }
+    if (slime_f64_is_nan_bits(b0) || slime_f64_is_nan_bits(b1) || slime_f64_is_nan_bits(b2)) { return slime_tr_f32_from_bits(0x7fc00000u); }
+    let d0 = slime_f32_to_f64(v.x);
+    let d1 = slime_f32_to_f64(v.y);
+    let d2 = slime_f32_to_f64(v.z);
+    let sum = slime_f64_add(slime_f64_add(slime_f64_sq(d0), slime_f64_sq(d1)), slime_f64_sq(d2));
+    if (slime_f64_is_zero(sum)) { return 0.0; }
+    return slime_f64_to_f32_rn(slime_f64_sqrt(sum));
+}
+
+fn slime_exact_length4(v: vec4<f32>) -> f32 {
+    let b0 = bitcast<u32>(v.x);
+    let b1 = bitcast<u32>(v.y);
+    let b2 = bitcast<u32>(v.z);
+    let b3 = bitcast<u32>(v.w);
+    if (slime_f64_is_inf_bits(b0) || slime_f64_is_inf_bits(b1) || slime_f64_is_inf_bits(b2) || slime_f64_is_inf_bits(b3)) { return slime_tr_f32_from_bits(0x7f800000u); }
+    if (slime_f64_is_nan_bits(b0) || slime_f64_is_nan_bits(b1) || slime_f64_is_nan_bits(b2) || slime_f64_is_nan_bits(b3)) { return slime_tr_f32_from_bits(0x7fc00000u); }
+    let d0 = slime_f32_to_f64(v.x);
+    let d1 = slime_f32_to_f64(v.y);
+    let d2 = slime_f32_to_f64(v.z);
+    let d3 = slime_f32_to_f64(v.w);
+    let sum = slime_f64_add(slime_f64_add(slime_f64_sq(d0), slime_f64_sq(d1)), slime_f64_add(slime_f64_sq(d2), slime_f64_sq(d3)));
+    if (slime_f64_is_zero(sum)) { return 0.0; }
+    return slime_f64_to_f32_rn(slime_f64_sqrt(sum));
+}
+
+fn slime_tr_f32_sq_f32(x: f32) -> f32 {
+    return slime_f64_to_f32_rn(slime_f64_sq(slime_f32_to_f64(x)));
+}
+
+fn slime_tr_f32_add_f32(a: f32, b: f32) -> f32 {
+    return slime_f64_to_f32_rn(slime_f64_add(slime_f32_to_f64(a), slime_f32_to_f64(b)));
+}
+
+fn slime_tr_f32_is_finite_pos(x: f32) -> bool {
+    let b = bitcast<u32>(x);
+    return b != 0u && (b & 0x7f800000u) != 0x7f800000u;
+}
+
+fn slime_exact_normalize2(v: vec2<f32>) -> vec2<f32> {
+    let d0 = slime_f32_to_f64(v.x);
+    let d1 = slime_f32_to_f64(v.y);
+    let sum_f32 = slime_tr_f32_add_f32(slime_tr_f32_sq_f32(v.x), slime_tr_f32_sq_f32(v.y));
+    if ((bitcast<u32>(sum_f32) & 0x7fffffffu) == 0u) { return vec2<f32>(0.0, 0.0); }
+    let sum = select(
+        slime_f64_add(slime_f64_sq(d0), slime_f64_sq(d1)),
+        slime_f32_to_f64(sum_f32),
+        slime_tr_f32_is_finite_pos(sum_f32),
+    );
+    let len = slime_f32_to_f64(slime_f64_to_f32_rn(slime_f64_sqrt(sum)));
+    return vec2<f32>(slime_f64_to_f32_rn(slime_f64_div(d0, len)), slime_f64_to_f32_rn(slime_f64_div(d1, len)));
+}
+
+fn slime_exact_normalize3(v: vec3<f32>) -> vec3<f32> {
+    let d0 = slime_f32_to_f64(v.x);
+    let d1 = slime_f32_to_f64(v.y);
+    let d2 = slime_f32_to_f64(v.z);
+    let s01 = slime_tr_f32_add_f32(slime_tr_f32_sq_f32(v.x), slime_tr_f32_sq_f32(v.y));
+    let sum_f32 = slime_tr_f32_add_f32(s01, slime_tr_f32_sq_f32(v.z));
+    if ((bitcast<u32>(sum_f32) & 0x7fffffffu) == 0u) { return vec3<f32>(0.0, 0.0, 0.0); }
+    let sum = select(
+        slime_f64_add(slime_f64_add(slime_f64_sq(d0), slime_f64_sq(d1)), slime_f64_sq(d2)),
+        slime_f32_to_f64(sum_f32),
+        slime_tr_f32_is_finite_pos(sum_f32),
+    );
+    let len = slime_f32_to_f64(slime_f64_to_f32_rn(slime_f64_sqrt(sum)));
+    return vec3<f32>(
+        slime_f64_to_f32_rn(slime_f64_div(d0, len)),
+        slime_f64_to_f32_rn(slime_f64_div(d1, len)),
+        slime_f64_to_f32_rn(slime_f64_div(d2, len)),
+    );
+}
+
+fn slime_exact_normalize4(v: vec4<f32>) -> vec4<f32> {
+    let d0 = slime_f32_to_f64(v.x);
+    let d1 = slime_f32_to_f64(v.y);
+    let d2 = slime_f32_to_f64(v.z);
+    let d3 = slime_f32_to_f64(v.w);
+    let s01 = slime_tr_f32_add_f32(slime_tr_f32_sq_f32(v.x), slime_tr_f32_sq_f32(v.y));
+    let s012 = slime_tr_f32_add_f32(s01, slime_tr_f32_sq_f32(v.z));
+    let sum_f32 = slime_tr_f32_add_f32(s012, slime_tr_f32_sq_f32(v.w));
+    if ((bitcast<u32>(sum_f32) & 0x7fffffffu) == 0u) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    let sum = select(
+        slime_f64_add(slime_f64_add(slime_f64_sq(d0), slime_f64_sq(d1)), slime_f64_add(slime_f64_sq(d2), slime_f64_sq(d3))),
+        slime_f32_to_f64(sum_f32),
+        slime_tr_f32_is_finite_pos(sum_f32),
+    );
+    let len = slime_f32_to_f64(slime_f64_to_f32_rn(slime_f64_sqrt(sum)));
+    return vec4<f32>(
+        slime_f64_to_f32_rn(slime_f64_div(d0, len)),
+        slime_f64_to_f32_rn(slime_f64_div(d1, len)),
+        slime_f64_to_f32_rn(slime_f64_div(d2, len)),
+        slime_f64_to_f32_rn(slime_f64_div(d3, len)),
+    );
 }

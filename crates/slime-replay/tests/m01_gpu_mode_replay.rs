@@ -61,4 +61,50 @@ fn slimerun_records_gpu_math_modes_losslessly_and_rejects_bad_trailer() {
     let tail = bad.len() - 8;
     bad[tail..].copy_from_slice(&h.to_le_bytes());
     assert!(decode_slimerun_bin(&bad).is_err());
+
+    // Round 2: mode/max_ulps/proof/portable invariant checks on encode & decode.
+    let mk_bad = |mode: &str, max_ulps: u32, proof: Option<&str>, portable: bool| {
+        let h = SlimerunHeader {
+            portable,
+            ..SlimerunHeader::default()
+        };
+        let mut a = SlimerunArchive::new(h);
+        a.gpu_math_modes.push(GpuMathModeRecord {
+            kernel_name: "k".into(),
+            backend: "metal".into(),
+            mode: mode.into(),
+            max_ulps,
+            device_fingerprint: "a".repeat(64),
+            shader_sha256: "b".repeat(64),
+            proof_sha256: proof.map(str::to_owned),
+        });
+        a
+    };
+    for bad_arch in [
+        mk_bad("exact", 42, None, false),
+        mk_bad("within_4_ulps", 0, None, false),
+        mk_bad("within_04_ulps", 4, None, false),
+        mk_bad("banana", 0, None, false),
+        mk_bad("exact_chip_native", 0, None, false),
+        mk_bad("exact_chip_native_guarded", 0, Some(""), false),
+        mk_bad("within_4_ulps", 4, None, true),
+    ] {
+        assert!(encode_slimerun_bin(&bad_arch).is_err(), "encode must reject {:?}", bad_arch.gpu_math_modes);
+    }
+    // Tampering mode inside a valid binary (with recomputed checksum) must fail decode too.
+    let mut bad_decode = bin.clone();
+    let mode_pos = bad_decode
+        .windows(b"within_4_ulps".len())
+        .position(|w| w == b"within_4_ulps")
+        .expect("within_4_ulps in binary");
+    bad_decode[mode_pos..mode_pos + 13].copy_from_slice(b"within_9_ulps");
+    let body = &bad_decode[8..bad_decode.len() - 8];
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in body {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3u64);
+    }
+    let tail = bad_decode.len() - 8;
+    bad_decode[tail..].copy_from_slice(&h.to_le_bytes());
+    assert!(decode_slimerun_bin(&bad_decode).is_err(), "decode must reject mismatched max_ulps");
 }

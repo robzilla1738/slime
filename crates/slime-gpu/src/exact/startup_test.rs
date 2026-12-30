@@ -120,9 +120,15 @@ pub fn build_startup_probes() -> Vec<ProbeTriple> {
         (0x3f80_0001, 0x3f80_0003, 0xbf80_0000, true),  // tight quotient rounding
         (0x4120_0000, 0x40e0_0000, 0x3f80_0000, true),  // 10.0 / 7.0
         (0x3e00_0001, 0x3f00_0003, 0x0000_0000, true),  // near-midpoint division
-        (0x7f7f_ffff, 0x7f7f_ffff, 0xff7f_fffe, true),  // overflow-safe FMA cancellation
+        (0x7f7f_ffff, 0x7f7f_ffff, 0xff7f_fffe, false), // FLT_MAX * FLT_MAX - FLT_MAX overflows to +Inf
         (0x3f80_0001, 0x3f80_0001, 0xbf80_0002, true),  // exact FMA cancellation vs split mul+add
         (0x3f80_0001, 0x3f80_0001, 0xbf80_0000, true),  // FMA tiny residual (2^-46)
+        // Normal-scope pre-rounding FTZ traps caught on Apple M5 Max metal::fma(safe):
+        // all 3 inputs and exact RN result (2^-126 = 0x0080_0000) are normal finite.
+        (0x0080_0000, 0xb25d_288b, 0x0080_0000, true),
+        (0x009d_55fa, 0x809b_e0fc, 0x0080_0000, true),
+        (0x008e_ac19, 0x8096_4460, 0x0080_0000, true),
+        (0x0572_a430, 0x81f1_8b1a, 0x0080_0000, true),
         (0x0080_0000, 0x4000_0000, 0x8080_0000, false), // subnormal result from normal inputs
         (0x0080_0001, 0x0080_0000, 0x0000_0000, false), // exact cancellation into subnormal
         (0x0000_0003, 0x4000_0000, 0x0000_0000, false), // subnormal tie-to-even (1.5 -> 2)
