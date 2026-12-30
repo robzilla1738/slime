@@ -90,10 +90,9 @@ impl MemFs {
         }
     }
 
-    /// Registers a virtual symlink (relative to root) so symlink-escape checks match OS.
+    /// Registers a virtual symlink (relative to the active grant root) so symlink-escape checks match OS.
     pub fn create_symlink(&mut self, link: &str, target: &str) -> IoResult<()> {
-        let parts = validate_rooted_relative(link)?;
-        let norm = format!("/{}", parts.join("/"));
+        let (norm, _) = self.check_fs_cap_path(link, true)?;
         self.symlinks.insert(norm, target.to_owned());
         Ok(())
     }

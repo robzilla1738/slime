@@ -478,6 +478,140 @@ pub fn pure_add(a: i32, b: i32) -> i32 {
         String::from_utf8_lossy(&after.stderr)
     );
 
+    // 2. Also verify standalone `.slime` file (where source_edition defaults to V05) still rewrites Console.
+    let standalone = dir.join("standalone.slime");
+    fs::write(
+        &standalone,
+        "pub fn with_clock() -> f32 uses { Clock } {\n    println(\"tick\")\n    Clock.delta_secs()\n}\n",
+    )
+    .expect("write standalone");
+    let st_fix = Command::new(slime_bin())
+        .args(["fix", standalone.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix standalone");
+    assert!(
+        st_fix.status.success(),
+        "standalone fix failed: {}{}",
+        String::from_utf8_lossy(&st_fix.stdout),
+        String::from_utf8_lossy(&st_fix.stderr)
+    );
+    let st_after = fs::read_to_string(&standalone).expect("read standalone");
+    assert!(
+        st_after.contains("uses { Clock, Console }"),
+        "expected standalone --edition 0.5 fix to append Console, got:\n{st_after}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn user_capability_non_copy_string_and_window_audio_with_work_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("slime_l06_round3_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let greeter = dir.join("greeter.slime");
+    let greeter_alt = dir.join("greeter_alt.slime");
+    let trace = dir.join("greet.tsv");
+    let mk_greeter = |prefix: &str| {
+        format!(
+            r#"capability Greeter {{
+    fn greet(name: str) -> String
+}}
+
+struct StaticGreeter {{}}
+
+impl StaticGreeter {{
+    fn greet(self, name: str) -> String {{
+        let mut s = String.from("{prefix}")
+        s.push_str(name)
+        s
+    }}
+}}
+
+pub fn main() -> i32 {{
+    let g = StaticGreeter {{}}
+    let msg = with {{ Greeter: g }} {{ Greeter.greet("slime") }}
+    println(msg.as_str())
+    msg.len().to_i32()
+}}
+"#
+        )
+    };
+    fs::write(&greeter, mk_greeter("hello ")).expect("write greeter");
+    fs::write(&greeter_alt, mk_greeter("WRONG ")).expect("write greeter_alt");
+
+    let rec = Command::new(slime_bin())
+        .args([
+            "run",
+            greeter.to_str().expect("utf8"),
+            "--backend",
+            "vm",
+            "--io-mode",
+            "memory",
+            "--record-io",
+            trace.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run greeter record");
+    assert!(
+        rec.status.success(),
+        "greeter record failed: {}{}",
+        String::from_utf8_lossy(&rec.stdout),
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rec.stdout).contains("hello slime"));
+
+    let rep = Command::new(slime_bin())
+        .args([
+            "run",
+            greeter_alt.to_str().expect("utf8"),
+            "--backend",
+            "vm",
+            "--io-mode",
+            "recorded",
+            "--replay-io",
+            trace.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run greeter replay");
+    assert!(
+        rep.status.success(),
+        "greeter replay failed: {}{}",
+        String::from_utf8_lossy(&rep.stdout),
+        String::from_utf8_lossy(&rep.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rep.stdout).contains("hello slime"),
+        "expected replayed String, got: {}",
+        String::from_utf8_lossy(&rep.stdout)
+    );
+
+    let media = dir.join("media.slime");
+    fs::write(
+        &media,
+        r#"pub fn main() -> u32 {
+    with { Window.Virtual(width: 1280u32, height: 720u32), Audio.Capture } {
+        let w = Window.width()
+        Audio.push_sample(0.5f32)
+        let _s = Audio.next_sample()
+        w + Audio.sample_rate()
+    }
+}
+"#,
+    )
+    .expect("write media");
+    let mout = Command::new(slime_bin())
+        .args(["run", media.to_str().expect("utf8"), "--backend", "vm", "--io-mode", "memory"])
+        .output()
+        .expect("run media");
+    assert!(
+        mout.status.success(),
+        "media failed: {}{}",
+        String::from_utf8_lossy(&mout.stdout),
+        String::from_utf8_lossy(&mout.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&mout.stdout).trim(), "49280");
+
     let _ = fs::remove_dir_all(&dir);
 }
 

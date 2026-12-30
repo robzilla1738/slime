@@ -83,7 +83,7 @@ Observed results:
 - `slime-pkg`: `l06_generic_pure_callback` **2/2** (full `slime-pkg` green on Round 2 Part A edits).
 - `slime-check`: **100% PASS** (full crate suite incl. `l06_effects_proof` **13/13**, `s01_task_semantics` **4/4**, `s01_review_adversarial` **9/9**, `t01_frontend` **6/6**, `r18_input_context` **2/2**).
 - `slime-lower`: `l04_lowering_parity` **5/5**, `provider_tests` **4/4**, `t11_t12_t13_t14_t20_t21_parity` **8/8**, `math_parity` **2/2**, `review_v01_cross_backend_parity_adversarial` **4/4**.
-- `slime-cli`: `cap_providers::tests` **8/8** (incl. tuple/array/struct/enum replay round-trips), `l06_providers_proof` **3/3** (one Slime parser across all modes + corrupt/truncated replay; `slime fix --edition 0.5` idempotent `Console` rewrite; user-declared `Kv` direct call w/ `mut self` + `RecordCap`/replay on `bias=0` + JIT + native), `fix_cli` **4/4**, `cli_registry_contract` **3/3**, `r14_contracts` **6/6**, `t11_t12_host_e2e` **2/2**, `t06_proof` **6/6**, `global_help_and_version_match_goldens` **1/1**, `builtins_table_verify` **1/1**.
+- `slime-cli`: `cap_providers::tests` **8/8** (incl. tuple/array/struct/enum replay round-trips), `l06_providers_proof` **4/4** (one Slime parser across all modes + corrupt/truncated replay; `slime fix --edition 0.5` idempotent `Console` rewrite on both `0.5` packages and standalone `.slime` files; non-`Copy` `String` `Greeter` record/replay + `Window.Virtual`/`Audio.Capture` stateful `with` execution; user-declared `Kv` direct call w/ `mut self` + `RecordCap`/replay on `bias=0` + JIT + native), `fix_cli` **4/4**, `fix::tests` **2/2** (incl. 300-program fix corpus), `cli_registry_contract` **3/3**, `r14_contracts` **6/6**, `t11_t12_host_e2e` **2/2**, `t06_proof` **6/6**, `global_help_and_version_match_goldens` **1/1**, `builtins_table_verify` **1/1**.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings**.
 - `bash tools/check_docs_codeblocks.sh`: **92/92 PASS** (`check=11, run=44, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **clean** (177 work orders, 45 gates, 28 inherited tickets, 427 source items traced).
@@ -152,6 +152,13 @@ git worktree remove --force "$BASE_DIR"
 | `hello.release_build_ms` | `311.16` | `700.19` | `+125.03%` (cold host variance) |
 | `order_service.release_build_ms` | `1504.04` | `1495.60` | `-0.56%` |
 | `shop.release_build_ms` | `750.46` | `759.93` | `+1.26%` |
+
+## Round 2 -> Round 3 Review Fixes (#378)
+
+1. **`RecordCap` non-`Copy` return values (`crates/slime-lower/src/calls/method.rs`):** borrow `Type::Table` values (`String`/`Vec`) via `buffer_view` (serialized as `SBV:<hex>` and restored by `normalize_cap_value` on replay) and other non-`Copy` values via `Rvalue::Borrow` before moving out the return value, eliminating `E_USE_AFTER_MOVE` on `Greeter.greet -> String`.
+2. **`with` providers in ordinary functions (`crates/slime-lower/src/fixed_clock.rs`):** added `collect_provided_caps_block_full` inside `function_needs` (walking `Let`, `Assign`, `Match`, `While`, `For`, `ComptimeFor`, etc., staying disjoint from `core/caps.rs`) and initialized `Window.Virtual(width, height)` via `Window.open(w, h)`.
+3. **`slime fix --edition 0.5` on standalone `.slime` files & `0.5` packages (`crates/slime-cli/src/fix.rs`):** separated `migrate_braces` (`source_edition != V05`) from `edition == Some(Edition::V05)` so idempotent `rewrite_console_uses` always runs when `--edition 0.5` is requested.
+4. **`MemFs::create_symlink` narrowed root (`crates/slime-io/src/memory.rs`):** validates and prefixes `self.grant.root` via `self.check_fs_cap_path(link, true)?` (and fixed `l06_grant_narrowing_proof.rs` to pass grant-relative `"escape"` instead of `"docs/escape"`).
 
 ## Disclosed Open Items
 

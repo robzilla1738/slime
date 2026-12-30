@@ -176,13 +176,14 @@ pub(crate) fn fix_path_checked(
             }
         }
         // An opted-in file already uses interpolation. Escaping its braces
-        // would silently replace expressions with literal text.
+        // would silently replace expressions with literal text, whereas the
+        // `Console` effect rewriter is idempotent and always runs for `--edition 0.5`.
         let source_edition = slime_pkg::Manifest::source_edition(file)?;
-        let edition = edition.filter(|target| *target != source_edition);
+        let migrate_braces = edition == Some(Edition::V05) && source_edition != Edition::V05;
         let file_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
         let report = match pkg_db.as_mut() {
             Some((db, entry_set)) if entry_set.contains(&file_canon) => {
-                let rep = fix_with_checker(&label, &source, edition, |src| {
+                let rep = fix_with_checker(&label, &source, edition, migrate_braces, |src| {
                     check_pkg_file(db, file, &label, src)
                 });
                 // Restore file overlay state matching disk when `--plan` leaves it unchanged.
@@ -190,7 +191,7 @@ pub(crate) fn fix_path_checked(
                 let _ = db.update_overlay(file, db_src);
                 rep
             }
-            _ => fix_source(&label, &source, edition),
+            _ => fix_source_with_braces(&label, &source, edition, migrate_braces),
         };
         if !plan && report.rewritten != report.original {
             let current_disk = read_source(&label)?;
@@ -311,9 +312,19 @@ fn error_count(diags: &[Diagnostic]) -> usize {
     diags.iter().filter(|d| d.severity == Severity::Error).count()
 }
 
-/// Applies safe, verified autofixes (and optional `--edition 0.5` brace migration) in memory.
+/// Applies safe, verified autofixes (and optional `--edition 0.5` brace/effect migration) in memory.
+#[cfg(test)]
 pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>) -> FixFileReport {
-    fix_with_checker(file_name, source, edition, |src| {
+    fix_source_with_braces(file_name, source, edition, edition == Some(Edition::V05))
+}
+
+fn fix_source_with_braces(
+    file_name: &str,
+    source: &str,
+    edition: Option<Edition>,
+    migrate_braces: bool,
+) -> FixFileReport {
+    fix_with_checker(file_name, source, edition, migrate_braces, |src| {
         check_source_full(file_name, src)
     })
 }
@@ -322,6 +333,7 @@ fn fix_with_checker(
     file_name: &str,
     source: &str,
     edition: Option<Edition>,
+    migrate_braces: bool,
     mut check_fn: impl FnMut(&str) -> (SourceMap, Vec<Diagnostic>),
 ) -> FixFileReport {
     let (_sm0, initial_diags) = check_fn(source);
@@ -336,24 +348,26 @@ fn fix_with_checker(
     let mut skipped = 0usize;
     let mut edition_edits = 0usize;
 
-    // 1. Optional `--edition 0.5` literal brace migration (retained only if errors do not increase).
+    // 1. Optional `--edition 0.5` migration (braces only when upgrading from <0.5; Console rewrite always idempotent).
     if edition == Some(Edition::V05) {
-        let mut sm = SourceMap::new();
-        let fid = sm.add_file(file_name, &current);
-        let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
-        if !brace_edits.is_empty() {
-            let (candidate, accepted) = apply_non_overlapping_edits(&current, &brace_edits);
-            if candidate != current {
-                let (_, cand_diags) = check_fn(&candidate);
-                let cand_errors = error_count(&cand_diags);
-                if cand_errors <= current_errors {
-                    edition_edits = accepted.len();
-                    applied.extend(accepted);
-                    current = candidate;
-                    current_diags = cand_diags;
-                    current_errors = cand_errors;
-                } else {
-                    skipped += accepted.len();
+        if migrate_braces {
+            let mut sm = SourceMap::new();
+            let fid = sm.add_file(file_name, &current);
+            let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
+            if !brace_edits.is_empty() {
+                let (candidate, accepted) = apply_non_overlapping_edits(&current, &brace_edits);
+                if candidate != current {
+                    let (_, cand_diags) = check_fn(&candidate);
+                    let cand_errors = error_count(&cand_diags);
+                    if cand_errors <= current_errors {
+                        edition_edits = accepted.len();
+                        applied.extend(accepted);
+                        current = candidate;
+                        current_diags = cand_diags;
+                        current_errors = cand_errors;
+                    } else {
+                        skipped += accepted.len();
+                    }
                 }
             }
         }

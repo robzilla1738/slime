@@ -456,19 +456,46 @@ impl<'a> MirLowerCtx<'a> {
                                 });
                                 bc.cur_block = next;
                                 bc.terminated = false;
-                                let result_op = dst
-                                    .map(|l| self.read_place_op(&bc.func, Place::local(l)))
-                                    .unwrap_or(Operand::Const(ConstValue::Unit));
                                 if mode == crate::UserCapIoMode::Record {
+                                    let rec_arg = match dst {
+                                        None => Operand::Const(ConstValue::Unit),
+                                        Some(l) if self.module.is_type_copy(&ret_ty) => {
+                                            Operand::Copy(Place::local(l))
+                                        }
+                                        Some(l) if matches!(ret_ty, Type::Table(_)) => {
+                                            let view =
+                                                self.buffer_view(bc, Place::local(l), false, span);
+                                            Operand::Copy(Place::local(view))
+                                        }
+                                        Some(l) => {
+                                            let rty = Type::Ref {
+                                                mutable: false,
+                                                inner: Box::new(ret_ty.clone()),
+                                            };
+                                            let ref_tmp = bc.new_temp(rty, span);
+                                            bc.emit(Statement::Assign {
+                                                place: Place::local(ref_tmp),
+                                                rvalue: Rvalue::Borrow {
+                                                    mutable: false,
+                                                    place: Place::local(l),
+                                                },
+                                                span,
+                                            });
+                                            Operand::Copy(Place::local(ref_tmp))
+                                        }
+                                    };
                                     bc.func.needs.insert("RecordCap");
                                     bc.emit(Statement::CapabilityCall {
                                         cap: "RecordCap".to_owned(),
                                         method: format!("{cap}.{method}"),
-                                        args: vec![result_op.clone()],
+                                        args: vec![rec_arg],
                                         dst: None,
                                         span,
                                     });
                                 }
+                                let result_op = dst
+                                    .map(|l| self.read_place_op(&bc.func, Place::local(l)))
+                                    .unwrap_or(Operand::Const(ConstValue::Unit));
                                 return result_op;
                             }
                         }

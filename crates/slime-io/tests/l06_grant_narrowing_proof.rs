@@ -132,7 +132,7 @@ fn fs_grant_narrows_to_readonly_subdir_and_blocks_escape_and_widening() {
     mem_rw.write("note.txt", b"ok").expect("write inside narrowed root");
     assert_eq!(mem_rw.read("note.txt").expect("read back"), b"ok");
     mem_rw
-        .create_symlink("docs/escape", "../secret.txt")
+        .create_symlink("escape", "../secret.txt")
         .expect("create symlink");
     assert_eq!(
         mem_rw
