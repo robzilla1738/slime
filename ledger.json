@@ -232,12 +232,6 @@
    "since": "2026-12-30T02:12:37Z",
    "until": "2026-12-30T14:12:37Z"
   },
-  "H11": {
-   "agent": "spruce",
-   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
-   "since": "2026-12-30T02:10:04Z",
-   "until": "2026-12-30T14:10:04Z"
-  },
   "H13": {
    "agent": "birch",
    "branch": "v0.1.0/work/H13-split-the-command-line-tool",
@@ -359,6 +353,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
    "since": "2026-12-30T02:09:50Z",
    "submitted": "2026-12-30T02:10:47Z"
+  },
+  "H11": {
+   "agent": "spruce",
+   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
+   "commit": "981135b07d9f2116be182f926d501cef4bbf1b5e",
+   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
+   "since": "2026-12-30T02:10:04Z",
+   "submitted": "2026-12-30T02:12:46Z"
   },
   "H12": {
    "agent": "maple",
