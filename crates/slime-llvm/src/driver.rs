@@ -12,6 +12,11 @@ use std::process::Command;
 
 use crate::emit::{CodegenError, CodegenOptions, Target, TrapMode};
 use crate::runtime_embeds::{blobs, gunzip_bytes};
+use crate::targets::{
+    format_missing_toolchain_error, lookup_target, repro_c_flags, repro_link_flags,
+    resolve_target, sanitize_env_for_repro, validate_capabilities, validate_link_mode,
+    LinkMode, RequestedCapabilities,
+};
 
 use discovery::{
     command_exists, ensure_net_ffi_staticlib, find_cross_gcc, find_windows_accesskit,
@@ -74,8 +79,10 @@ fn compile_cr_math_objects_with_cc(
                 cc.arg("-target").arg(triple);
             }
         }
-        cc.arg("-c")
+        cc.envs(sanitize_env_for_repro())
+            .arg("-c")
             .arg("-O3")
+            .args(repro_c_flags(dir, false))
             .arg("-I")
             .arg(dir)
             .args(&cr_flags)
@@ -281,8 +288,45 @@ pub fn compile_native_with_units(
     published_path: &Path,
     units: Option<&dyn NativeUnits>,
 ) -> Result<CompileArtifact, CodegenError> {
+    let default_link_mode = lookup_target(&options.native_triple)
+        .map_or(LinkMode::Dynamic, |desc| desc.default_link_mode);
+    compile_native_with_link_mode(
+        llvm_ir,
+        out_path,
+        options,
+        harness_c,
+        record_enabled,
+        extra_link_libs,
+        published_path,
+        units,
+        default_link_mode,
+    )
+}
+
+/// Like [`compile_native_with_units`], explicitly selecting static or dynamic linking
+/// and validating against Slime's target descriptor matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_native_with_link_mode(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+    record_enabled: bool,
+    extra_link_libs: &[String],
+    published_path: &Path,
+    units: Option<&dyn NativeUnits>,
+    link_mode: LinkMode,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
+    }
+    let target_desc = if let Some(desc) = lookup_target(&options.native_triple) {
+        Some(resolve_target(desc.triple)?)
+    } else {
+        None
+    };
+    if let Some(desc) = target_desc {
+        validate_link_mode(desc, link_mode)?;
     }
     options.target_cpu.validate_for_triple(&options.native_triple)?;
     let tmp = unique_temp_dir("slime_native");
@@ -814,13 +858,39 @@ pub fn compile_native_with_units(
     if is_win && !cap_link_args.iter().any(|arg| arg == "-lshell32") {
         cap_link_args.push("-lshell32".to_owned());
     }
-    if uses_http_ffi {
-        if is_cross {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err(CodegenError::new(format!(
-                "cross-compiling HTTP/WebSocket runtime is not supported for `{triple}`"
-            )));
+    if uses_http_ffi && is_cross {
+        let _ = fs::remove_dir_all(&tmp);
+        if let Some(desc) = target_desc {
+            let req = RequestedCapabilities {
+                http_ffi: true,
+                is_cross: true,
+                ..RequestedCapabilities::default()
+            };
+            return Err(validate_capabilities(desc, &req).expect_err("cross http_ffi rejected"));
         }
+        return Err(CodegenError::new(format!(
+            "cross-compiling HTTP/WebSocket runtime is not supported for `{triple}`"
+        )));
+    }
+    if let Some(desc) = target_desc {
+        let req = RequestedCapabilities {
+            threads: uses_tasks,
+            fs: uses_cap_fs,
+            net: uses_cap_net,
+            tls: uses_cap_tls,
+            db: uses_cap_db,
+            process: uses_cap_process,
+            clock: uses_cap_clock,
+            desktop: uses_cap_desktop,
+            http_ffi: uses_http_ffi,
+            is_cross,
+        };
+        if let Err(err) = validate_capabilities(desc, &req) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(err);
+        }
+    }
+    if uses_http_ffi {
         let lib_path = ensure_net_ffi_staticlib(&tmp)?;
         cap_link_args.push(lib_path.display().to_string());
         if is_win {
@@ -886,6 +956,8 @@ pub fn compile_native_with_units(
     };
 
     let mut clang_cmd = Command::new("clang");
+    clang_cmd.envs(sanitize_env_for_repro());
+    clang_cmd.args(repro_c_flags(&tmp, debug));
     if is_cross {
         clang_cmd.args(["-target", triple]);
     }
@@ -910,10 +982,9 @@ pub fn compile_native_with_units(
     if release && linux {
         clang_cmd.args(["-ffunction-sections", "-fdata-sections"]);
     }
-    if is_win && !is_msvc {
-        // MinGW-w64 GNU targets link via gcc-mingw-w64 / binutils ld, which
-        // expect libgcc emulated TLS; Clang's native `.tls$` / `gs:0x58`
-        // codegen causes 0xC0000005 access violations on Windows.
+    if target_desc.map_or(is_win && !is_msvc, |d| d.emulated_tls) {
+        // MinGW-w64 GNU (and Android Bionic) targets link against libgcc
+        // emulated TLS; Clang's native `.tls$` / `gs:0x58` codegen faults on Windows.
         clang_cmd.arg("-femulated-tls");
     }
     let has_cap_c = !cap_c_srcs.is_empty();
@@ -947,6 +1018,8 @@ pub fn compile_native_with_units(
             ir_objs.push(obj_path);
         }
         let mut cmd = Command::new(gcc);
+        cmd.envs(sanitize_env_for_repro());
+        cmd.args(repro_c_flags(&tmp, debug));
         if debug {
             cmd.arg("-g");
         }
@@ -983,6 +1056,9 @@ pub fn compile_native_with_units(
         cmd.arg("-o").arg(out_path);
         if !is_win {
             cmd.arg("-lm");
+        }
+        if let Some(desc) = target_desc {
+            cmd.args(repro_link_flags(desc, link_mode, release, debug));
         }
         if options.profile == slime_mir::BuildProfile::Release {
             cmd.arg("-Wl,--gc-sections");
@@ -1077,17 +1153,17 @@ pub fn compile_native_with_units(
         if !is_msvc {
             cmd.arg("-lm");
         }
+        if let Some(desc) = target_desc {
+            cmd.args(repro_link_flags(desc, link_mode, release, debug));
+        }
         if options.profile == slime_mir::BuildProfile::Release {
             if is_apple {
                 cmd.arg("-Wl,-dead_strip");
                 if record_enabled {
                     cmd.args(["-Wl,-u,_slime_record_cap", "-Wl,-u,_slime_ckpt_snapshot"]);
                 }
-                // ld64 emits N_OSO records for archive members with debug info.
-                // Their paths contain the per-link private staging directory,
-                // changing even a locked rebuild and disclosing the build path.
-                // Preserve the complete symbol table for explicit debug builds.
-                if !debug {
+                // `repro_link_flags` already emits `-Wl,-S -Wl,-no_uuid` when !debug.
+                if target_desc.is_none() && !debug {
                     cmd.arg("-Wl,-S");
                 }
             } else if is_win {
@@ -1118,14 +1194,17 @@ pub fn compile_native_with_units(
     };
     let _ = fs::remove_dir_all(&tmp);
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let (true, Some(desc)) = (is_cross, target_desc) {
+            return Err(format_missing_toolchain_error(desc, desc.linker, stderr.trim()));
+        }
         let hint = if is_msvc && is_cross {
             "\nhint: linking a Windows MSVC `.exe` requires MSVC CRT/SDK libraries; use `--target native --target-triple x86_64-pc-windows-gnu` for a MinGW `.exe`, or `--lib --target windows-x86_64-msvc` for a COFF `.obj`/`.lib`"
         } else {
             ""
         };
         return Err(CodegenError::new(format!(
-            "clang native build failed:\n{}{hint}",
-            String::from_utf8_lossy(&output.stderr)
+            "clang native build failed:\n{stderr}{hint}"
         )));
     }
     let bytes = fs::metadata(out_path).map(|m| m.len() as usize).unwrap_or(0);
@@ -1146,7 +1225,12 @@ pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError
         let (arch, os) = triple_arch_os(triple);
         match (arch, os) {
             ("aarch64", "linux") if command_exists("aarch64-linux-gnu-strip") => "aarch64-linux-gnu-strip",
+            ("aarch64", "linux") if command_exists("aarch64-linux-musl-strip") => "aarch64-linux-musl-strip",
             ("x86_64", "linux") if command_exists("x86_64-linux-gnu-strip") => "x86_64-linux-gnu-strip",
+            ("x86_64", "linux") if command_exists("x86_64-linux-musl-strip") => "x86_64-linux-musl-strip",
+            ("riscv64", "linux") if command_exists("riscv64-linux-gnu-strip") => "riscv64-linux-gnu-strip",
+            ("riscv32", "linux") if command_exists("riscv32-linux-gnu-strip") => "riscv32-linux-gnu-strip",
+            ("arm32", "linux") if command_exists("arm-linux-gnueabihf-strip") => "arm-linux-gnueabihf-strip",
             _ if command_exists("llvm-strip") => "llvm-strip",
             _ => return Ok(()),
         }
@@ -1157,6 +1241,7 @@ pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError
         "strip"
     };
     let output = Command::new(tool)
+        .envs(sanitize_env_for_repro())
         .arg(path)
         .output()
         .map_err(|e| CodegenError::new(format!("failed to invoke `{tool}` on `{}`: {e}", path.display())))?;
@@ -1215,6 +1300,9 @@ pub fn link_c_entries_for_cpu(
         fs::write(&ll, ir).and_then(|_| fs::write(&c, source))
             .map_err(|e| CodegenError::new(format!("cannot stage C exports: {e}")))?;
         let mut bc_cmd = Command::new("clang");
+        bc_cmd
+            .envs(sanitize_env_for_repro())
+            .args(repro_c_flags(&tmp, false));
         if let Some(flag) = &cpu_flag {
             bc_cmd.arg(flag);
         }
@@ -1223,7 +1311,10 @@ pub fn link_c_entries_for_cpu(
         }
         run(bc_cmd.args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
         let mut c_cmd = Command::new("clang");
-        c_cmd.current_dir(&tmp);
+        c_cmd
+            .current_dir(&tmp)
+            .envs(sanitize_env_for_repro())
+            .args(repro_c_flags(&tmp, false));
         if let Some(flag) = &cpu_flag {
             c_cmd.arg(flag);
         }

@@ -97,7 +97,8 @@ fn link_wasm(
     // `name` section and breaking deterministic outputs. Every `.o` is compiled
     // with `options.opt_level.as_flag()` before linking.
     let mut cmd = Command::new("clang");
-    cmd.arg("--target=wasm32-unknown-unknown")
+    cmd.envs(crate::targets::sanitize_env_for_repro())
+        .arg("--target=wasm32-unknown-unknown")
         .arg("-mcpu=generic")
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
@@ -168,6 +169,7 @@ fn link_wasm(
     let obj = tmp.join("module.o");
     let mut compile = Command::new("clang");
     compile
+        .envs(crate::targets::sanitize_env_for_repro())
         .arg("--target=wasm32-unknown-unknown")
         .arg("-mcpu=generic")
         .arg("-fno-ident")
@@ -195,14 +197,17 @@ fn link_wasm(
     cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
         .arg(&obj).arg("-o").arg(out_path);
     let prefix_map = format!("-ffile-prefix-map={}=/slime-build", tmp.display());
+    let debug_prefix_map = format!("-fdebug-prefix-map={}=/slime-build", tmp.display());
     let compile_c = |src: &Path, extra: &[String]| -> Result<PathBuf, CodegenError> {
         let obj = src.with_extension("o");
         let mut cc = Command::new("clang");
-        cc.arg("--target=wasm32-unknown-unknown")
+        cc.envs(crate::targets::sanitize_env_for_repro())
+            .arg("--target=wasm32-unknown-unknown")
             .arg("-mcpu=generic")
             .arg("-fno-ident")
             .arg("-ffp-contract=off")
             .arg(&prefix_map)
+            .arg(&debug_prefix_map)
             .arg(options.opt_level.as_flag());
         if simd128 {
             cc.arg("-msimd128");
