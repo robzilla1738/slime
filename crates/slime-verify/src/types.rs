@@ -202,11 +202,9 @@ impl Value {
                 } else {
                     format!("{}{bits}", if *signed { "i" } else { "u" })
                 };
-                if *signed && *bits == 64 && *val == i64::MIN as i128 {
-                    // Slime parses unary `-` after the integer literal, so i64::MIN must avoid overflow.
-                    format!("-{}{suffix} - 1{suffix}", i64::MAX)
-                } else if *signed && *bits == 32 && *val == i32::MIN as i128 {
-                    format!("-{}{suffix} - 1{suffix}", i32::MAX)
+                if *signed && *bits >= 8 && *val == -(1i128 << (*bits - 1)) {
+                    // Slime parses unary `-` after the integer literal, so signed MIN must avoid overflow.
+                    format!("-{}{suffix} - 1{suffix}", (1i128 << (*bits - 1)) - 1)
                 } else {
                     format!("{val}{suffix}")
                 }

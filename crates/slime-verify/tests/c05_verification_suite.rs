@@ -217,3 +217,120 @@ fn honest_status_for_unannotated_loop_bad_invariant_no_solver_and_missing_z3() {
         }
     );
 }
+
+#[test]
+fn round2_soundness_scoping_emission_and_validation_regressions() {
+    use slime_verify::eval::{eval_call, render_slime_test, EvalOutcome};
+    use slime_verify::lower_source;
+    use slime_verify::{PointerBits, Value};
+
+    // 1. Multi-binder `ensures` binds each clause to its own binder.
+    let multi = "fn multi_binder_bug(a: u64) -> u64 requires a == 5u64 ensures |a| a == 5u64 ensures |b| b == 99u64 { 99u64 }";
+    let pm = lower_source(multi, "multi_binder_bug", PointerBits::W64, None).expect("lowers");
+    let res_m = eval_call(&pm, &[Value::int(false, 64, 5, false).expect("v")], 1000);
+    assert!(
+        matches!(res_m, EvalOutcome::Failed(ref f) if f.kind == FailureKind::PostconditionViolated),
+        "clause 1 must check return value 99 != 5, got {res_m:?}"
+    );
+
+    // 2. `ForRange` and `If` branch `let` do not clobber outer bindings.
+    let for_scope = "fn f() -> usize { let i = 42usize\n for i in 0usize..3usize { let _ = i }\n i }";
+    let pf = lower_source(for_scope, "f", PointerBits::W64, None).expect("lowers");
+    assert_eq!(
+        eval_call(&pf, &[], 1000),
+        EvalOutcome::Passed(Value::int(false, 64, 42, true).expect("v"))
+    );
+
+    let if_scope = "fn f(c: bool) -> u64 { let x = 1u64\n if c { let x = 2u64\n let _ = x }\n x }";
+    let pi = lower_source(if_scope, "f", PointerBits::W64, None).expect("lowers");
+    assert_eq!(
+        eval_call(&pi, &[Value::Bool(true)], 1000),
+        EvalOutcome::Passed(Value::int(false, 64, 1, false).expect("v"))
+    );
+
+    // 3. Inclusive `for i in 0u8..=255u8` executes all 256 values with no overflow.
+    let inc = "fn f() -> u64 { let mut acc = 0u64\n for i in 0u8..=255u8 { acc = acc + 1u64 }\n acc }";
+    let pinc = lower_source(inc, "f", PointerBits::W64, None).expect("lowers");
+    assert_eq!(
+        eval_call(&pinc, &[], 10_000),
+        EvalOutcome::Passed(Value::int(false, 64, 256, false).expect("v"))
+    );
+
+    // 4. `wrapping_add` type mismatch and unknown struct literal fields are rejected.
+    let bad_wrap = "fn f(a: u32, b: u64) -> u32 { a.wrapping_add(b) }";
+    assert!(lower_source(bad_wrap, "f", PointerBits::W64, None).is_err());
+    let bad_field = "struct S { x: u32 }\nfn f() -> S { S { x: 1u32, bogus: 2u32 } }";
+    assert!(lower_source(bad_field, "f", PointerBits::W64, None).is_err());
+
+    // 5. Literal formatting for signed MIN (i8, i16, i32, i64), newline escaping, Vec params, non-mut self.
+    assert_eq!(Value::int(true, 8, i8::MIN as i128, false).expect("v").to_slime_literal(), "-127i8 - 1i8");
+    assert_eq!(Value::int(true, 16, i16::MIN as i128, false).expect("v").to_slime_literal(), "-32767i16 - 1i16");
+    let vec_fn = "fn f(xs: Vec<u64>) -> usize { xs.len() }";
+    let pv = lower_source(vec_fn, "f", PointerBits::W64, None).expect("lowers");
+    let emitted = render_slime_test(
+        &pv,
+        &[("xs".to_owned(), Value::Slice(vec![Value::int(false, 64, 7, false).expect("v")]))],
+        FailureKind::AssertionFailed,
+        "line1\nINJECTED_CODE",
+        PointerBits::W64,
+    );
+    assert!(emitted.contains("Vec<u64>") && !emitted.contains("arg_xs[..]"), "{emitted}");
+    assert!(!emitted.contains("\nINJECTED_CODE"), "{emitted}");
+
+    let method_src = "struct Box1 { v: u32 }\nimpl Box1 { fn get(self) -> u32 { self.v } }";
+    let pmeth = lower_source(method_src, "Box1::get", PointerBits::W64, None).expect("lowers");
+    let meth_test = render_slime_test(
+        &pmeth,
+        &[("self".to_owned(), Value::Struct { name: "Box1".to_owned(), fields: vec![("v".to_owned(), Value::int(false, 32, 3, false).expect("v"))] })],
+        FailureKind::AssertionFailed,
+        "boom",
+        PointerBits::W64,
+    );
+    assert!(meth_test.contains("let arg_self = ") && meth_test.contains("arg_self.get("), "{meth_test}");
+
+    // 6. Digit boundary non-digits ('/', ':') caught before solver.
+    let off_by_one = "fn off_by_one_digits(b: [u8]) -> bool ensures |out| out == all_digits(b, 0usize, b.len()) { for i in 0usize..b.len() { if b[i] < 47u8 || b[i] > 58u8 { return false } }\n true }";
+    let no_solv = LadderConfig { run_solver: false, ..LadderConfig::default() };
+    let r_off = verify_function_source(off_by_one, "off_by_one_digits", None, None, &no_solv).expect("lowers");
+    assert!(r_off.verdict.is_counterexample(), "off_by_one_digits must be caught by rungs 1-3, got {:?}", r_off.verdict);
+
+    // 7. Non-empty SMT encodings for enum payload eq, multi-binder, match gap, all_digits OOB.
+    let enum_src = "enum Msg { Num(u64), Empty }\nfn sneaky_enum(x: u64) -> Msg requires x == 9876543210u64 ensures |out| out == .Num(42u64) { .Num(x) }";
+    let gap_src = "fn match_gap_bug(x: u32) -> u32 requires x == 987654u32 ensures |out| out == 10u32 { match x { 0u32 => 10u32, 1u32 => 10u32, } }";
+    let oob_src = "fn all_digits_oob(b: [u8]) -> bool requires b.len() == 0usize && all_digits(b, 0usize, 1usize) ensures |out| out == true { false }";
+    for (label, s) in [
+        ("enum", enum_src),
+        ("multi", multi),
+        ("gap", gap_src),
+        ("oob", oob_src),
+    ] {
+        let rep = verify_function_source(s, if label == "enum" { "sneaky_enum" } else if label == "multi" { "multi_binder_bug" } else if label == "gap" { "match_gap_bug" } else { "all_digits_oob" }, None, None, &LadderConfig::default()).expect("lowers");
+        assert!(
+            !matches!(rep.verdict, Verdict::Proved { vacuous_precondition: false, .. }),
+            "{label} must never return non-vacuous Proved, got {rep:?}"
+        );
+    }
+
+    // 8. Mock Z3 returning `sat` + unparseable model on pre_traps must yield Unknown (never Proved).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mock_dir = std::env::temp_dir().join(format!("c05_mock_z3_{}", std::process::id()));
+        std::fs::create_dir_all(&mock_dir).expect("mkdir");
+        let mock_z3 = mock_dir.join("z3");
+        std::fs::write(&mock_z3, "#!/bin/sh\ncat >/dev/null\nprintf 'sat\\nunparseable_atom\\n'\n").expect("write");
+        let mut perms = std::fs::metadata(&mock_z3).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_z3, perms).expect("chmod");
+        let mut cfg_mock = LadderConfig::default();
+        cfg_mock.smt.z3_bin = Some(mock_z3.to_string_lossy().into_owned());
+        let pre_trap_src = "fn pre_trap_bug(x: u64) -> u64 requires 1u64 / x > 0u64 ensures |out| out == x { x }";
+        let prog_pt = lower_source(pre_trap_src, "pre_trap_bug", PointerBits::W64, None).expect("lowers");
+        let smt_out = slime_verify::verify_with_smt(&prog_pt, &cfg_mock.smt);
+        let _ = std::fs::remove_dir_all(&mock_dir);
+        assert!(
+            matches!(smt_out, slime_verify::SmtOutcome::Unknown { .. }),
+            "unparseable pre_traps sat must return Unknown (never Proved), got {smt_out:?}"
+        );
+    }
+}

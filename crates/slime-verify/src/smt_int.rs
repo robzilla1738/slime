@@ -42,7 +42,15 @@ pub(crate) fn prefers_int_solver(f: &VFunction) -> bool {
             VExprKind::Binary { op, lhs, rhs } => { f(*op); walk_expr(lhs, f, has_quant); walk_expr(rhs, f, has_quant); }
             VExprKind::Unary { expr, .. } | VExprKind::Old(expr) | VExprKind::Cast { expr, .. }
             | VExprKind::IsSome(expr) | VExprKind::IsNone(expr) | VExprKind::OptionSome(expr)
+            | VExprKind::IsOk(expr) | VExprKind::IsErr(expr) | VExprKind::ResultOk(expr)
+            | VExprKind::ResultErr(expr) | VExprKind::Field { base: expr, .. }
             | VExprKind::Unwrap(expr) => walk_expr(expr, f, has_quant),
+            VExprKind::StructLit { fields, .. } => {
+                for (_, fe) in fields { walk_expr(fe, f, has_quant); }
+            }
+            VExprKind::EnumLit { payload, .. } => {
+                for pe in payload { walk_expr(pe, f, has_quant); }
+            }
             VExprKind::If { cond, then_expr, else_expr } => {
                 walk_expr(cond, f, has_quant); walk_expr(then_expr, f, has_quant); walk_expr(else_expr, f, has_quant);
             }
@@ -193,11 +201,15 @@ pub(crate) fn verify_with_smt_int(
     let script = q.render(&q.vcs);
     match run_z3_raw(z3_path, &script, timeout_ms) {
         Z3RawStatus::Unsat => {
-            let vac_script = q.render_vacuity();
-            let vacuous = matches!(
-                run_z3_raw(z3_path, &vac_script, timeout_ms.min(2_000)),
-                Z3RawStatus::Unsat
-            );
+            let vacuous = if q.preconds.is_empty() {
+                false
+            } else {
+                let vac_script = q.render_vacuity();
+                matches!(
+                    run_z3_raw(z3_path, &vac_script, timeout_ms.min(2_000)),
+                    Z3RawStatus::Unsat
+                )
+            };
             Some(SmtOutcome::Proved {
                 vacuous_precondition: vacuous,
                 termination_proved: q.all_loops_terminate,
@@ -227,6 +239,9 @@ enum Sym {
     Scalar(String),
     Slice { data: String, len: String },
     Option { is_some: String, payload: Box<Sym> },
+    Result { is_ok: String, ok: Box<Sym>, err: Box<Sym> },
+    Struct { fields: Vec<(String, Sym)> },
+    Enum { tag: String, payloads: Vec<Vec<Sym>> },
 }
 
 impl Sym {
@@ -368,6 +383,35 @@ impl<'a> IntEnc<'a> {
         format!("{p}_{id}")
     }
 
+    fn default_sym(&mut self, ty: &Ty) -> Result<Sym, ()> {
+        match ty {
+            Ty::Unit => Ok(Sym::Scalar("true".to_owned())),
+            Ty::Bool => Ok(Sym::Scalar("false".to_owned())),
+            Ty::Int { .. } => Ok(Sym::Scalar("0".to_owned())),
+            Ty::Struct(name) => {
+                let sdef = self.prog.structs.get(name).cloned().ok_or(())?;
+                let mut fs = Vec::with_capacity(sdef.fields.len());
+                for (fname, fty) in &sdef.fields {
+                    fs.push((fname.clone(), self.default_sym(fty)?));
+                }
+                Ok(Sym::Struct { fields: fs })
+            }
+            Ty::Enum(name) => {
+                let edef = self.prog.enums.get(name).cloned().ok_or(())?;
+                let mut payloads = Vec::with_capacity(edef.variants.len());
+                for vdef in &edef.variants {
+                    let mut row = Vec::with_capacity(vdef.payload.len());
+                    for pty in &vdef.payload {
+                        row.push(self.default_sym(pty)?);
+                    }
+                    payloads.push(row);
+                }
+                Ok(Sym::Enum { tag: "0".to_owned(), payloads })
+            }
+            _ => Err(()),
+        }
+    }
+
     fn emit_dec_axioms(&mut self) {
         if self.dec_emitted {
             return;
@@ -435,6 +479,29 @@ impl<'a> IntEnc<'a> {
                 ));
                 Ok(Sym::Slice { data, len })
             }
+            Ty::Struct(name) => {
+                let sdef = self.prog.structs.get(name).cloned().ok_or(())?;
+                let mut fs = Vec::with_capacity(sdef.fields.len());
+                for (fname, fty) in &sdef.fields {
+                    fs.push((fname.clone(), self.decl(fty, &format!("{hint}_{fname}"))?));
+                }
+                Ok(Sym::Struct { fields: fs })
+            }
+            Ty::Enum(name) => {
+                let edef = self.prog.enums.get(name).cloned().ok_or(())?;
+                let tag = self.fresh(&format!("{hint}_tag"));
+                self.decls.push(format!("(declare-const {tag} Int)"));
+                self.axioms.push(format!("(and (>= {tag} 0) (< {tag} {}))", edef.variants.len()));
+                let mut payloads = Vec::with_capacity(edef.variants.len());
+                for (vi, vdef) in edef.variants.iter().enumerate() {
+                    let mut row = Vec::with_capacity(vdef.payload.len());
+                    for (pi, pty) in vdef.payload.iter().enumerate() {
+                        row.push(self.decl(pty, &format!("{hint}_v{vi}_{pi}"))?);
+                    }
+                    payloads.push(row);
+                }
+                Ok(Sym::Enum { tag, payloads })
+            }
             _ => Err(()),
         }
     }
@@ -474,10 +541,15 @@ impl<'a> IntEnc<'a> {
             }
         }
         for (rc, rv, penv) in st.returns {
-            let mut post = penv;
-            post.insert(f.contract.ensures_binder.clone(), rv);
             let mut post_hyp = rc.clone();
-            for ens in &f.contract.ensures {
+            for (idx, ens) in f.contract.ensures.iter().enumerate() {
+                let binder = f
+                    .contract
+                    .ensures_binders
+                    .get(idx)
+                    .unwrap_or(&f.contract.ensures_binder);
+                let mut post = penv.clone();
+                post.insert(binder.clone(), rv.clone());
                 let eb = self.enc(ens, &post, &st.old_env, &post_hyp)?.scalar()?;
                 self.vcs.push((
                     FailureKind::PostconditionViolated,
@@ -507,6 +579,43 @@ impl<'a> IntEnc<'a> {
         Ok(())
     }
 
+    fn exec_scoped_stmts(&mut self, stmts: &[VStmt], st: &mut State) -> Result<(), ()> {
+        let mut shadowed: BTreeMap<String, (Option<Sym>, Option<Ty>)> = BTreeMap::new();
+        let res = (|| -> Result<(), ()> {
+            for s in stmts {
+                if st.active == "false" {
+                    break;
+                }
+                if let VStmt::Let { name, .. } = s {
+                    shadowed
+                        .entry(name.clone())
+                        .or_insert_with(|| (st.env.get(name).cloned(), st.var_tys.get(name).cloned()));
+                }
+                self.exec_stmt(s, st)?;
+            }
+            Ok(())
+        })();
+        for (k, (prev_v, prev_t)) in shadowed {
+            match prev_v {
+                Some(v) => {
+                    st.env.insert(k.clone(), v);
+                }
+                None => {
+                    st.env.remove(&k);
+                }
+            }
+            match prev_t {
+                Some(t) => {
+                    st.var_tys.insert(k, t);
+                }
+                None => {
+                    st.var_tys.remove(&k);
+                }
+            }
+        }
+        res
+    }
+
     fn exec_stmt(&mut self, stmt: &VStmt, st: &mut State) -> Result<(), ()> {
         match stmt {
             VStmt::Let { name, ty, init } => {
@@ -520,6 +629,14 @@ impl<'a> IntEnc<'a> {
                 st.env.insert(name.clone(), v);
                 Ok(())
             }
+            VStmt::Assign { target: t @ AssignTarget::Field { .. }, value } => {
+                let v = self.enc(value, &st.env, &st.old_env, &st.active)?;
+                let root = t.root_var().to_owned();
+                let cur = st.env.get(&root).cloned().ok_or(())?;
+                let updated = set_field_path(cur, t, v)?;
+                st.env.insert(root, updated);
+                Ok(())
+            }
             VStmt::If { cond, then_body, else_body } => {
                 let c = self.enc(cond, &st.env, &st.old_env, &st.active)?.scalar()?;
                 let pre_act = st.active.clone();
@@ -530,7 +647,7 @@ impl<'a> IntEnc<'a> {
                     active: and_s(&pre_act, &c),
                     returns: Vec::new(),
                 };
-                self.exec_stmts(then_body, &mut t)?;
+                self.exec_scoped_stmts(then_body, &mut t)?;
                 let mut e = State {
                     env: st.env.clone(),
                     var_tys: st.var_tys.clone(),
@@ -538,7 +655,7 @@ impl<'a> IntEnc<'a> {
                     active: and_s(&pre_act, &format!("(not {c})")),
                     returns: Vec::new(),
                 };
-                self.exec_stmts(else_body, &mut e)?;
+                self.exec_scoped_stmts(else_body, &mut e)?;
                 st.returns.extend(t.returns);
                 st.returns.extend(e.returns);
                 st.active = or_s(&t.active, &e.active);
@@ -607,7 +724,7 @@ impl<'a> IntEnc<'a> {
                     active: iter_act,
                     returns: Vec::new(),
                 };
-                self.exec_stmts(body, &mut b_st)?;
+                self.exec_scoped_stmts(body, &mut b_st)?;
                 st.returns.extend(b_st.returns);
                 if b_st.active != "false" {
                     let mut pres_hyp = b_st.active.clone();
@@ -651,6 +768,7 @@ impl<'a> IntEnc<'a> {
                 ty,
                 start,
                 end,
+                inclusive,
                 invariants,
                 decreases,
                 body,
@@ -660,6 +778,8 @@ impl<'a> IntEnc<'a> {
                 }
                 let start_s = self.enc(start, &st.env, &st.old_env, &st.active)?;
                 let end_s = self.enc(end, &st.env, &st.old_env, &st.active)?;
+                let saved_var = st.env.get(var).cloned();
+                let saved_var_ty = st.var_tys.get(var).cloned();
                 let end_name = self.fresh("__for_end");
                 st.env.insert(var.clone(), start_s);
                 st.var_tys.insert(var.clone(), ty.clone());
@@ -700,7 +820,11 @@ impl<'a> IntEnc<'a> {
                 }
                 let cur_v = havoc.get(var).ok_or(())?.scalar()?;
                 let end_v = havoc.get(&end_name).ok_or(())?.scalar()?;
-                let guard = format!("(< {cur_v} {end_v})");
+                let guard = if *inclusive {
+                    format!("(<= {cur_v} {end_v})")
+                } else {
+                    format!("(< {cur_v} {end_v})")
+                };
                 let iter_act = and_s(&and_s(&entry_active, &inv_h), &guard);
                 let dec_before = match decreases {
                     Some(d) => Some(self.enc(d, &havoc, &st.old_env, &iter_act)?.scalar()?),
@@ -713,34 +837,39 @@ impl<'a> IntEnc<'a> {
                     active: iter_act,
                     returns: Vec::new(),
                 };
-                self.exec_stmts(body, &mut b_st)?;
+                self.exec_scoped_stmts(body, &mut b_st)?;
                 st.returns.extend(b_st.returns);
-                if b_st.active != "false" {
+                let cont_act = if *inclusive {
+                    and_s(&b_st.active, &format!("(distinct {cur_v} {end_v})"))
+                } else {
+                    b_st.active.clone()
+                };
+                if cont_act != "false" {
                     let cur_after = b_st.env.get(var).ok_or(())?.scalar()?;
                     let step_next = format!("(+ {cur_after} 1)");
                     b_st.env.insert(var.clone(), Sym::Scalar(step_next));
-                    let mut pres_hyp = b_st.active.clone();
+                    let mut pres_hyp = cont_act.clone();
                     for (i, inv) in invariants.iter().enumerate() {
                         let iv = self.enc(inv, &b_st.env, &st.old_env, &pres_hyp)?.scalar()?;
                         self.vcs.push((
                             FailureKind::LoopInvariantViolated,
                             format!("loop invariant #{i} not preserved"),
-                            imp(&b_st.active, &iv),
+                            imp(&cont_act, &iv),
                         ));
                         pres_hyp = and_s(&pres_hyp, &iv);
                     }
                     if let (Some(d), Some(before_v)) = (decreases, dec_before) {
-                        let after_v = self.enc(d, &b_st.env, &st.old_env, &b_st.active)?.scalar()?;
+                        let after_v = self.enc(d, &b_st.env, &st.old_env, &cont_act)?.scalar()?;
                         self.vcs.push((
                             FailureKind::TerminationViolated,
                             "loop variant failed".to_owned(),
-                            imp(&b_st.active, &format!("(and (>= {before_v} 0) (< {after_v} {before_v}))")),
+                            imp(&cont_act, &format!("(and (>= {before_v} 0) (< {after_v} {before_v}))")),
                         ));
                     } else {
                         self.vcs.push((
                             FailureKind::TerminationViolated,
                             "for loop variant".to_owned(),
-                            imp(&b_st.active, &format!("(< (- {end_v} (+ {cur_v} 1)) (- {end_v} {cur_v}))")),
+                            imp(&cont_act, &format!("(< (- {end_v} (+ {cur_v} 1)) (- {end_v} {cur_v}))")),
                         ));
                     }
                 }
@@ -759,6 +888,24 @@ impl<'a> IntEnc<'a> {
                 let ev = exit_env.get(var).ok_or(())?.scalar()?;
                 let ee = exit_env.get(&end_name).ok_or(())?.scalar()?;
                 st.active = and_s(&entry_active, &and_s(&exit_h, &format!("(>= {ev} {ee})")));
+                exit_env.remove(&end_name);
+                st.var_tys.remove(&end_name);
+                match saved_var {
+                    Some(v) => {
+                        exit_env.insert(var.clone(), v);
+                    }
+                    None => {
+                        exit_env.remove(var);
+                    }
+                }
+                match saved_var_ty {
+                    Some(t) => {
+                        st.var_tys.insert(var.clone(), t);
+                    }
+                    None => {
+                        st.var_tys.remove(var);
+                    }
+                }
                 st.env = exit_env;
                 Ok(())
             }
@@ -901,8 +1048,85 @@ impl<'a> IntEnc<'a> {
                     self.vcs.push((FailureKind::UnwrapFailed, "unwrap on None".to_owned(), imp(active, &is_some)));
                     Ok(*payload)
                 }
+                Sym::Result { is_ok, ok, .. } => {
+                    self.vcs.push((FailureKind::UnwrapFailed, "unwrap on Err".to_owned(), imp(active, &is_ok)));
+                    Ok(*ok)
+                }
                 _ => Err(()),
             },
+            VExprKind::ResultOk(e) => {
+                let ok = self.enc(e, env, old, active)?;
+                let err_ty = match &expr.ty {
+                    Ty::Result(_, et) => et.as_ref().clone(),
+                    _ => return Err(()),
+                };
+                let err = self.default_sym(&err_ty)?;
+                Ok(Sym::Result {
+                    is_ok: "true".to_owned(),
+                    ok: Box::new(ok),
+                    err: Box::new(err),
+                })
+            }
+            VExprKind::ResultErr(e) => {
+                let err = self.enc(e, env, old, active)?;
+                let ok_ty = match &expr.ty {
+                    Ty::Result(ot, _) => ot.as_ref().clone(),
+                    _ => return Err(()),
+                };
+                let ok = self.default_sym(&ok_ty)?;
+                Ok(Sym::Result {
+                    is_ok: "false".to_owned(),
+                    ok: Box::new(ok),
+                    err: Box::new(err),
+                })
+            }
+            VExprKind::IsOk(e) => match self.enc(e, env, old, active)? {
+                Sym::Result { is_ok, .. } => Ok(Sym::Scalar(is_ok)),
+                _ => Err(()),
+            },
+            VExprKind::IsErr(e) => match self.enc(e, env, old, active)? {
+                Sym::Result { is_ok, .. } => Ok(Sym::Scalar(format!("(not {is_ok})"))),
+                _ => Err(()),
+            },
+            VExprKind::Field { base, name } => match self.enc(base, env, old, active)? {
+                Sym::Struct { fields } => fields
+                    .into_iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v)
+                    .ok_or(()),
+                _ => Err(()),
+            },
+            VExprKind::StructLit { fields, .. } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (fname, fe) in fields {
+                    out.push((fname.clone(), self.enc(fe, env, old, active)?));
+                }
+                Ok(Sym::Struct { fields: out })
+            }
+            VExprKind::EnumLit { name, variant, payload } => {
+                let edef = self.prog.enums.get(name).cloned().ok_or(())?;
+                let vidx = edef.variants.iter().position(|v| v.name == *variant).ok_or(())?;
+                let mut payloads = Vec::with_capacity(edef.variants.len());
+                for (i, vdef) in edef.variants.iter().enumerate() {
+                    if i == vidx {
+                        let mut row = Vec::with_capacity(payload.len());
+                        for pe in payload {
+                            row.push(self.enc(pe, env, old, active)?);
+                        }
+                        payloads.push(row);
+                    } else {
+                        let mut row = Vec::with_capacity(vdef.payload.len());
+                        for pty in &vdef.payload {
+                            row.push(self.default_sym(pty)?);
+                        }
+                        payloads.push(row);
+                    }
+                }
+                Ok(Sym::Enum {
+                    tag: vidx.to_string(),
+                    payloads,
+                })
+            }
             VExprKind::Sorted(slice) => match self.enc(slice, env, old, active)? {
                 Sym::Slice { data, len } => {
                     let qi = self.fresh("si");
@@ -953,34 +1177,34 @@ impl<'a> IntEnc<'a> {
                 Ok(Sym::Scalar(format!("(exists (({q} Int)) (and {qguard} {body_s}))")))
             }
             VExprKind::AllDigits { bytes, start, end } => match self.enc(bytes, env, old, active)? {
-                Sym::Slice { data, .. } => {
+                Sym::Slice { data, len } => {
                     let st = self.enc(start, env, old, active)?.scalar()?;
                     let en = self.enc(end, env, old, active)?.scalar()?;
                     let q = self.fresh("di");
                     Ok(Sym::Scalar(format!(
-                        "(forall (({q} Int)) (! (=> (and (<= {st} {q}) (< {q} {en})) (and (>= (select {data} {q}) 48) (<= (select {data} {q}) 57))) :pattern ((select {data} {q}))))"
+                        "(and (<= 0 {st}) (<= {st} {en}) (<= {en} {len}) (forall (({q} Int)) (! (=> (and (<= {st} {q}) (< {q} {en})) (and (>= (select {data} {q}) 48) (<= (select {data} {q}) 57))) :pattern ((select {data} {q})))))"
                     )))
                 }
                 _ => Err(()),
             },
             VExprKind::DecFitsU64 { bytes, start, end } => {
                 self.emit_dec_axioms();
-                let Sym::Slice { data, .. } = self.enc(bytes, env, old, active)? else {
+                let Sym::Slice { data, len } = self.enc(bytes, env, old, active)? else {
                     return Err(());
                 };
                 let st = self.enc(start, env, old, active)?.scalar()?;
                 let en = self.enc(end, env, old, active)?.scalar()?;
-                Ok(Sym::Scalar(format!("(<= (dec_val {data} {st} {en}) {})", u64::MAX)))
+                Ok(Sym::Scalar(format!("(and (<= 0 {st}) (<= {st} {en}) (<= {en} {len}) (<= (dec_val {data} {st} {en}) {}))", u64::MAX)))
             }
             VExprKind::DecEq { bytes, start, end, target } => {
                 self.emit_dec_axioms();
-                let Sym::Slice { data, .. } = self.enc(bytes, env, old, active)? else {
+                let Sym::Slice { data, len } = self.enc(bytes, env, old, active)? else {
                     return Err(());
                 };
                 let st = self.enc(start, env, old, active)?.scalar()?;
                 let en = self.enc(end, env, old, active)?.scalar()?;
                 let tgt = self.enc(target, env, old, active)?.scalar()?;
-                Ok(Sym::Scalar(format!("(= (dec_val {data} {st} {en}) {tgt})")))
+                Ok(Sym::Scalar(format!("(and (<= 0 {st}) (<= {st} {en}) (<= {en} {len}) (= (dec_val {data} {st} {en}) {tgt}))")))
             }
             VExprKind::If { cond, then_expr, else_expr } => {
                 let c = self.enc(cond, env, old, active)?.scalar()?;
@@ -990,26 +1214,42 @@ impl<'a> IntEnc<'a> {
             }
             VExprKind::Match { scrutinee, arms } => {
                 let sv = self.enc(scrutinee, env, old, active)?;
-                let mut acc: Option<Sym> = None;
-                for arm in arms.iter().rev() {
+                let mut unmatched = "true".to_owned();
+                let mut enc_arms: Vec<(String, Sym)> = Vec::with_capacity(arms.len());
+                for arm in arms {
                     let mut aenv = env.clone();
                     let pc = match (&arm.pattern, &sv) {
                         (VPattern::Wildcard, _) => "true".to_owned(),
                         (VPattern::Bind(n), _) => { aenv.insert(n.clone(), sv.clone()); "true".to_owned() }
                         (VPattern::OptionNone, Sym::Option { is_some, .. }) => format!("(not {is_some})"),
                         (VPattern::OptionSome(inner), Sym::Option { is_some, payload }) => {
-                            if let VPattern::Bind(n) = inner.as_ref() { aenv.insert(n.clone(), (**payload).clone()); }
+                            match inner.as_ref() {
+                                VPattern::Wildcard => {}
+                                VPattern::Bind(n) => { aenv.insert(n.clone(), (**payload).clone()); }
+                                _ => return Err(()),
+                            }
                             is_some.clone()
                         }
                         _ => return Err(()),
                     };
-                    let bv = self.enc(&arm.body, &aenv, old, &and_s(active, &pc))?;
-                    acc = Some(match acc {
-                        None => bv,
-                        Some(p) => ite_s(&pc, &bv, &p)?,
-                    });
+                    let taken = and_s(&unmatched, &pc);
+                    let bv = self.enc(&arm.body, &aenv, old, &and_s(active, &taken))?;
+                    enc_arms.push((taken, bv));
+                    unmatched = and_s(&unmatched, &format!("(not {pc})"));
                 }
-                acc.ok_or(())
+                if unmatched != "false" {
+                    self.vcs.push((
+                        FailureKind::AssertionFailed,
+                        "non-exhaustive match".to_owned(),
+                        imp(active, &format!("(not {unmatched})")),
+                    ));
+                }
+                let mut it = enc_arms.into_iter().rev();
+                let (_, mut acc) = it.next().ok_or(())?;
+                for (c, v) in it {
+                    acc = ite_s(&c, &v, &acc)?;
+                }
+                Ok(acc)
             }
             _ => Err(()),
         }
@@ -1067,6 +1307,63 @@ fn ite_s(c: &str, t: &Sym, e: &Sym) -> Result<Sym, ()> {
             is_some: format!("(ite {c} {a} {b})"),
             payload: Box::new(ite_s(c, pa, pb)?),
         }),
+        (Sym::Result { is_ok: a, ok: oka, err: ea }, Sym::Result { is_ok: b, ok: okb, err: eb }) => Ok(Sym::Result {
+            is_ok: format!("(ite {c} {a} {b})"),
+            ok: Box::new(ite_s(c, oka, okb)?),
+            err: Box::new(ite_s(c, ea, eb)?),
+        }),
+        (Sym::Struct { fields: fa }, Sym::Struct { fields: fb }) if fa.len() == fb.len() => {
+            let mut fs = Vec::with_capacity(fa.len());
+            for ((ka, va), (_, vb)) in fa.iter().zip(fb) {
+                fs.push((ka.clone(), ite_s(c, va, vb)?));
+            }
+            Ok(Sym::Struct { fields: fs })
+        }
+        (Sym::Enum { tag: ta, payloads: pa }, Sym::Enum { tag: tb, payloads: pb }) if pa.len() == pb.len() => {
+            let mut ps = Vec::with_capacity(pa.len());
+            for (ra, rb) in pa.iter().zip(pb) {
+                let mut row = Vec::with_capacity(ra.len());
+                for (va, vb) in ra.iter().zip(rb) {
+                    row.push(ite_s(c, va, vb)?);
+                }
+                ps.push(row);
+            }
+            Ok(Sym::Enum {
+                tag: if ta == tb { ta.clone() } else { format!("(ite {c} {ta} {tb})") },
+                payloads: ps,
+            })
+        }
         _ => Err(()),
+    }
+}
+
+fn set_field_path(cur: Sym, target: &AssignTarget, val: Sym) -> Result<Sym, ()> {
+    match target {
+        AssignTarget::Var(_) => Ok(val),
+        AssignTarget::Field { base, name } => {
+            let parent = get_field_path(&cur, base)?;
+            let Sym::Struct { mut fields } = parent else {
+                return Err(());
+            };
+            let slot = fields.iter_mut().find(|(k, _)| k == name).ok_or(())?;
+            slot.1 = val;
+            set_field_path(cur, base, Sym::Struct { fields })
+        }
+        AssignTarget::Index { .. } => Err(()),
+    }
+}
+
+fn get_field_path(cur: &Sym, target: &AssignTarget) -> Result<Sym, ()> {
+    match target {
+        AssignTarget::Var(_) => Ok(cur.clone()),
+        AssignTarget::Field { base, name } => match get_field_path(cur, base)? {
+            Sym::Struct { fields } => fields
+                .into_iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v)
+                .ok_or(()),
+            _ => Err(()),
+        },
+        AssignTarget::Index { .. } => Err(()),
     }
 }

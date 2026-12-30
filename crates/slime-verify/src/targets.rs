@@ -436,6 +436,49 @@ fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
         debit_ov,
     ));
 
+    let reserve_ov = ContractOverride {
+        requires: vec![
+            "self.item.reserved <= 4294967295u32 - qty".to_owned(),
+            "qty.to_u64() == 0u64 || self.item.price_cents <= 18446744073709551615u64 / qty.to_u64()".to_owned(),
+        ],
+        ensures_binder: Some("out".to_owned()),
+        ensures: vec![
+            "self.item.stock.to_u64() + self.item.reserved.to_u64() == old(self).item.stock.to_u64() + old(self).item.reserved.to_u64()".to_owned(),
+            "implies(out.is_ok(), self.item.stock == old(self).item.stock - qty && self.item.reserved == old(self).item.reserved + qty && out.unwrap().total_cents == qty.to_u64() * old(self).item.price_cents)".to_owned(),
+            "implies(out.is_err(), self.item.stock == old(self).item.stock && self.item.reserved == old(self).item.reserved)".to_owned(),
+        ],
+        replace: true,
+        ..ContractOverride::default()
+    };
+    out.push((
+        TargetSpec {
+            id: "shop.reserve",
+            file: "apps/slime_shop/src/lib.slime",
+            function: "Shop::reserve",
+            expect_failure: false,
+            inline_source: None,
+        },
+        reserve_ov,
+    ));
+
+    // Real failing control on `apps/slime_shop/src/lib.slime:87`: missing price*qty overflow precondition.
+    out.push((
+        TargetSpec {
+            id: "control_fail.shop_reserve_price_overflow",
+            file: "apps/slime_shop/src/lib.slime",
+            function: "Shop::reserve",
+            expect_failure: true,
+            inline_source: None,
+        },
+        ContractOverride {
+            requires: vec!["self.item.reserved <= 4294967295u32 - qty".to_owned()],
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["true".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
     // ------------------------------------------------------------------
     // 5. Parser (`std/http.slime`: `parse_content_length` & `std/sql.slime` failing control)
     // ------------------------------------------------------------------

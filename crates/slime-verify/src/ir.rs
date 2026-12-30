@@ -19,6 +19,8 @@ pub struct StructDef {
     pub name: String,
     /// Ordered field `(name, type)` list.
     pub fields: Vec<(String, Ty)>,
+    /// Fields originally declared as `usize` / `isize`.
+    pub field_is_size: BTreeMap<String, bool>,
 }
 
 /// Enum variant definition.
@@ -50,6 +52,8 @@ pub struct VParam {
     pub is_mut: bool,
     /// Original surface was `usize`/`isize`.
     pub is_size: bool,
+    /// Original surface was `Vec<T>` (rather than a slice `[T]`).
+    pub is_vec: bool,
 }
 
 /// Verification-level binary operators distinguishing trapping vs wrapping/saturating arithmetic.
@@ -459,7 +463,7 @@ pub enum VStmt {
         /// Loop body statements.
         body: Vec<VStmt>,
     },
-    /// `for var in start..end` loop.
+    /// `for var in start..end` (or `start..=end`) loop.
     ForRange {
         /// Loop variable (`usize` or matching bound type).
         var: String,
@@ -467,8 +471,10 @@ pub enum VStmt {
         ty: Ty,
         /// Inclusive start.
         start: VExpr,
-        /// Exclusive end (already adjusted for `..=`).
+        /// End bound (exclusive unless `inclusive` is true).
         end: VExpr,
+        /// Whether the upper bound is inclusive (`..=`).
+        inclusive: bool,
         /// Loop invariants.
         invariants: Vec<VExpr>,
         /// Termination measure (defaults to `end - var` when provable).
@@ -495,6 +501,8 @@ pub struct VContract {
     pub requires: Vec<VExpr>,
     /// Optional return binder for `ensures` (defaults to `"out"`).
     pub ensures_binder: String,
+    /// Per-clause return binder aligned with `ensures` (falls back to `ensures_binder`).
+    pub ensures_binders: Vec<String>,
     /// Postconditions (`ensures`).
     pub ensures: Vec<VExpr>,
     /// Function-header loop invariants (`invariant`), attached when unambiguous.
@@ -789,16 +797,19 @@ impl<'a> LowerCtx<'a> {
 
     fn resolve_struct_def(&self, s: &slime_syntax::ast::StructItem) -> Result<StructDef, String> {
         let mut fields = Vec::new();
+        let mut field_is_size = BTreeMap::new();
         match &s.body {
             slime_syntax::ast::StructBody::Named(named) => {
                 for f in named {
-                    let (ty, _) = self.resolve_type(&f.ty)?;
+                    let (ty, is_sz) = self.resolve_type(&f.ty)?;
+                    field_is_size.insert(f.name.name.clone(), is_sz);
                     fields.push((f.name.name.clone(), ty));
                 }
             }
             slime_syntax::ast::StructBody::Tuple(tup) => {
                 for (i, f) in tup.iter().enumerate() {
-                    let (ty, _) = self.resolve_type(&f.ty)?;
+                    let (ty, is_sz) = self.resolve_type(&f.ty)?;
+                    field_is_size.insert(i.to_string(), is_sz);
                     fields.push((i.to_string(), ty));
                 }
             }
@@ -807,6 +818,7 @@ impl<'a> LowerCtx<'a> {
         Ok(StructDef {
             name: s.name.name.clone(),
             fields,
+            field_is_size,
         })
     }
 
@@ -845,7 +857,9 @@ impl<'a> LowerCtx<'a> {
                 Ok((Ty::Slice(Box::new(it)), false))
             }
             TypeKind::Attributed { inner, .. } => self.resolve_type(inner),
-            TypeKind::Refined { base, .. } => self.resolve_type(base),
+            TypeKind::Refined { .. } => {
+                Err("refined type predicates are not yet supported in verifier".to_owned())
+            }
             TypeKind::Path(path) => {
                 let seg = path
                     .segments
@@ -931,16 +945,17 @@ impl<'a> LowerCtx<'a> {
         let mut params = Vec::new();
         let mut env: BTreeMap<String, (Ty, bool)> = BTreeMap::new();
         for p in &f.params {
-            let (ty, is_size) = if p.is_self && p.ty.is_none() {
+            let (ty, is_size, is_vec) = if p.is_self && p.ty.is_none() {
                 let sname = self_ty
                     .ok_or_else(|| "`self` parameter without enclosing impl type".to_owned())?;
-                (Ty::Struct(sname.to_owned()), false)
+                (Ty::Struct(sname.to_owned()), false, false)
             } else {
                 let pty = p
                     .ty
                     .as_ref()
                     .ok_or_else(|| format!("parameter `{}` missing type annotation", p.name.name))?;
-                self.resolve_type(pty)?
+                let (t, sz) = self.resolve_type(pty)?;
+                (t, sz, type_expr_is_vec(pty))
             };
             let is_mut = p.mode == ParamMode::Mut;
             env.insert(p.name.name.clone(), (ty.clone(), is_size));
@@ -949,6 +964,7 @@ impl<'a> LowerCtx<'a> {
                 ty,
                 is_mut,
                 is_size,
+                is_vec,
             });
         }
 
@@ -983,14 +999,13 @@ impl<'a> LowerCtx<'a> {
                             contract.requires.push(e);
                         }
                         ContractKind::Ensures => {
-                            if let Some(b) = &clause.binder {
-                                contract.ensures_binder = b.name.clone();
-                            }
+                            let binder = clause
+                                .binder
+                                .as_ref()
+                                .map(|b| b.name.clone())
+                                .unwrap_or_else(|| contract.ensures_binder.clone());
                             let mut post_env = env.clone();
-                            post_env.insert(
-                                contract.ensures_binder.clone(),
-                                (ret_ty.clone(), ret_is_size),
-                            );
+                            post_env.insert(binder.clone(), (ret_ty.clone(), ret_is_size));
                             self.in_ensures = true;
                             let e = self.lower_expr(
                                 &clause.expr,
@@ -1001,6 +1016,7 @@ impl<'a> LowerCtx<'a> {
                             self.in_ensures = false;
                             let e = e?;
                             ensure_bool(&e, "ensures")?;
+                            contract.ensures_binders.push(binder);
                             contract.ensures.push(e);
                         }
                         ContractKind::Invariant => {
@@ -1039,6 +1055,7 @@ impl<'a> LowerCtx<'a> {
                     self.in_ensures = false;
                     let e = e?;
                     ensure_bool(&e, "ensures")?;
+                    contract.ensures_binders.push(contract.ensures_binder.clone());
                     contract.ensures.push(e);
                 }
             }
@@ -1507,28 +1524,7 @@ impl<'a> LowerCtx<'a> {
                     let start_v = self.lower_expr(start_e, env, None, false)?;
                     let var_ty = start_v.ty.clone();
                     let var_sz = expr_is_size(start_e, env);
-                    let mut end_v = self.lower_expr(end_e, env, Some(&var_ty), var_sz)?;
-                    if *inclusive {
-                        end_v = VExpr::new(
-                            VExprKind::Binary {
-                                op: VBinOp::Add,
-                                lhs: Box::new(end_v),
-                                rhs: Box::new(VExpr::new(
-                                    VExprKind::Lit(Value::int(
-                                        matches!(var_ty, Ty::Int { signed: true, .. }),
-                                        match var_ty {
-                                            Ty::Int { bits, .. } => bits,
-                                            _ => 64,
-                                        },
-                                        1,
-                                        var_sz,
-                                    ).ok_or_else(|| "invalid loop bound".to_owned())?),
-                                    var_ty.clone(),
-                                )),
-                            },
-                            var_ty.clone(),
-                        );
-                    }
+                    let end_v = self.lower_expr(end_e, env, Some(&var_ty), var_sz)?;
                     let loop_idx = self.loop_counter;
                     self.loop_counter += 1;
                     self.header_loops_seen += 1;
@@ -1552,6 +1548,7 @@ impl<'a> LowerCtx<'a> {
                         ty: var_ty,
                         start: start_v,
                         end: end_v,
+                        inclusive: *inclusive,
                         invariants,
                         decreases,
                         body: b_stmts,
@@ -1833,14 +1830,24 @@ impl<'a> LowerCtx<'a> {
                     .get(&sname)
                     .cloned()
                     .ok_or_else(|| format!("unknown struct `{sname}`"))?;
+                let mut seen_fields = BTreeSet::new();
+                for sf in fields {
+                    if !sdef.fields.iter().any(|(n, _)| n == &sf.name.name) {
+                        return Err(format!("unknown field `{}` in `{sname}` literal", sf.name.name));
+                    }
+                    if !seen_fields.insert(sf.name.name.clone()) {
+                        return Err(format!("duplicate field `{}` in `{sname}` literal", sf.name.name));
+                    }
+                }
                 let mut lowered = Vec::new();
                 for (fname, fty) in &sdef.fields {
                     let f = fields
                         .iter()
                         .find(|sf| sf.name.name == *fname)
                         .ok_or_else(|| format!("missing field `{fname}` in `{sname}` literal"))?;
+                    let fsz = sdef.field_is_size.get(fname).copied().unwrap_or(false);
                     let val_v = match &f.value {
-                        Some(ve) => self.lower_expr(ve, env, Some(fty), false)?,
+                        Some(ve) => self.lower_expr(ve, env, Some(fty), fsz)?,
                         None => {
                             let (vt, _) = env
                                 .get(fname)
@@ -2429,6 +2436,13 @@ impl<'a> LowerCtx<'a> {
                     _ => VBinOp::SaturatingSub,
                 };
                 let rhs = self.lower_expr(&args[0].value, env, Some(&bv.ty), false)?;
+                if rhs.ty != bv.ty {
+                    return Err(format!(
+                        "method `{method}` type mismatch: expected `{}`, got `{}`",
+                        bv.ty.slime_name(),
+                        rhs.ty.slime_name()
+                    ));
+                }
                 let ty = bv.ty.clone();
                 Ok(VExpr::new(
                     VExprKind::Binary {
@@ -2643,6 +2657,17 @@ impl<'a> LowerCtx<'a> {
             }
             other => Err(format!("unsupported match pattern `{other:?}`")),
         }
+    }
+}
+
+fn type_expr_is_vec(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeKind::Attributed { inner, .. } => type_expr_is_vec(inner),
+        TypeKind::Path(path) => path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident.name == "Vec"),
+        _ => false,
     }
 }
 

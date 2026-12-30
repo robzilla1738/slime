@@ -104,13 +104,22 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
             (&emit_test, &report.verdict)
         {
             if !emitted_test.is_empty() {
-                if let Some(parent) = Path::new(dest).parent() {
+                let out_path = if targets.len() == 1 {
+                    Path::new(dest).to_path_buf()
+                } else {
+                    let p = Path::new(dest);
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("counterexample");
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("slime");
+                    let safe_fn = name.replace("::", "_");
+                    p.with_file_name(format!("{stem}_{safe_fn}.{ext}"))
+                };
+                if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
                         let _ = std::fs::create_dir_all(parent);
                     }
                 }
-                std::fs::write(dest, emitted_test)
-                    .map_err(|e| format!("failed writing emitted test `{dest}`: {e}"))?;
+                std::fs::write(&out_path, emitted_test)
+                    .map_err(|e| format!("failed writing emitted test `{}`: {e}", out_path.display()))?;
             }
         }
         match &report.verdict {

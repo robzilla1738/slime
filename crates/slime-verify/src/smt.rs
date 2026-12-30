@@ -87,13 +87,27 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         };
     };
 
+    let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
+    let rem_ms = || -> u64 {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64
+    };
+
     // Prefer the exact pure-Int+Array encoder when decimal-parser ghost specs appear
     // or non-bitwise unsigned multiplication+division triggers BV bit-blast blowup.
     // Every `uW`/`iW` variable keeps exact `[min, max]` range bounds and no-trap VCs.
     if crate::smt_int::uses_dec_ghost(&program.target)
         || crate::smt_int::prefers_int_solver(&program.target)
     {
-        if let Some(outcome) = verify_with_smt_int(program, &z3_path, cfg.timeout_ms) {
+        let budget = rem_ms();
+        if budget == 0 {
+            return SmtOutcome::Timeout {
+                limit_ms: cfg.timeout_ms,
+                query: String::new(),
+            };
+        }
+        if let Some(outcome) = verify_with_smt_int(program, &z3_path, budget) {
             if matches!(outcome, SmtOutcome::Proved { .. } | SmtOutcome::Timeout { .. }) {
                 return outcome;
             }
@@ -108,11 +122,19 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
 
     // 1. Check `requires` well-formedness (does a precondition itself trap?).
     if !encoded.pre_traps.is_empty() {
+        let budget = rem_ms();
+        if budget == 0 {
+            return SmtOutcome::Timeout {
+                limit_ms: cfg.timeout_ms,
+                query: String::new(),
+            };
+        }
         let script = encoded.render_check(&encoded.pre_traps, true, false);
-        match run_z3(&z3_path, &script, cfg.timeout_ms) {
+        match run_z3(&z3_path, &script, budget) {
             Z3Run::Sat(model) => {
+                let iso_budget = rem_ms().max(1);
                 if let Some((kind, detail, w)) =
-                    isolate_first_failure(&z3_path, &encoded, &encoded.pre_traps, true, cfg.timeout_ms, &model)
+                    isolate_first_failure(&z3_path, &encoded, &encoded.pre_traps, true, iso_budget, &model)
                 {
                     return SmtOutcome::Counterexample {
                         kind: FailureKind::ContractTrap,
@@ -121,6 +143,10 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
                         query: script,
                     };
                 }
+                return SmtOutcome::Unknown {
+                    reason: "solver returned sat for precondition trap check but model could not be parsed cleanly".to_owned(),
+                    query: script,
+                };
             }
             Z3Run::Timeout => {
                 return SmtOutcome::Timeout {
@@ -140,11 +166,24 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
 
     // 2. Main proof query: assert all preconditions and negate conjunction of all VCs.
     let combined_script = encoded.render_check(&encoded.vcs, false, true);
-    match run_z3(&z3_path, &combined_script, cfg.timeout_ms) {
+    let main_budget = rem_ms();
+    if main_budget == 0 {
+        return SmtOutcome::Timeout {
+            limit_ms: cfg.timeout_ms,
+            query: combined_script,
+        };
+    }
+    match run_z3(&z3_path, &combined_script, main_budget) {
         Z3Run::Unsat => {
             // 3. Vacuity check: warn honestly if `requires` itself is unsatisfiable!
-            let vacuous_script = encoded.render_vacuity_check();
-            let vacuous = matches!(run_z3(&z3_path, &vacuous_script, cfg.timeout_ms.min(2_000)), Z3Run::Unsat);
+            let vacuous = if encoded.preconds.is_empty() {
+                false
+            } else {
+                let vacuous_script = encoded.render_vacuity_check();
+                let vac_budget = rem_ms().min(2_000);
+                vac_budget > 0
+                    && matches!(run_z3(&z3_path, &vacuous_script, vac_budget), Z3Run::Unsat)
+            };
             SmtOutcome::Proved {
                 vacuous_precondition: vacuous,
                 termination_proved: encoded.all_loops_terminate,
@@ -152,8 +191,9 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
             }
         }
         Z3Run::Sat(model) => {
+            let iso_budget = rem_ms().max(1);
             if let Some((kind, detail, witness)) =
-                isolate_first_failure(&z3_path, &encoded, &encoded.vcs, false, cfg.timeout_ms, &model)
+                isolate_first_failure(&z3_path, &encoded, &encoded.vcs, false, iso_budget, &model)
             {
                 SmtOutcome::Counterexample {
                     kind,
@@ -169,8 +209,11 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
             }
         }
         Z3Run::Timeout => {
-            if let Some(outcome) = verify_with_smt_int(program, &z3_path, cfg.timeout_ms) {
-                return outcome;
+            let fb_budget = rem_ms();
+            if fb_budget > 0 {
+                if let Some(outcome) = verify_with_smt_int(program, &z3_path, fb_budget) {
+                    return outcome;
+                }
             }
             SmtOutcome::Timeout {
                 limit_ms: cfg.timeout_ms,
@@ -247,6 +290,22 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
         }
     }
 
+    // Drain stdout and stderr concurrently so large Z3 models (>64 KiB) never deadlock the pipe.
+    let out_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(500));
     loop {
         match child.try_wait() {
@@ -255,6 +314,12 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = out_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_handle {
+                        let _ = h.join();
+                    }
                     return Z3Run::Timeout;
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -267,18 +332,18 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
         }
     }
 
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
+    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let first = stdout.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     match first {
         "unsat" => Z3Run::Unsat,
-        "sat" => Z3Run::Sat(stdout),
+        "sat" => {
+            if stdout.contains("(error ") {
+                Z3Run::Unknown(format!("z3 returned error after sat: {}", stdout.trim()))
+            } else {
+                Z3Run::Sat(stdout)
+            }
+        }
         "timeout" => Z3Run::Timeout,
         "unknown" => Z3Run::Unknown(if stderr.is_empty() {
             "z3 returned unknown".to_owned()
@@ -698,18 +763,24 @@ impl<'a> Encoder<'a> {
             state.active = "false".to_owned();
         }
 
-        // Postconditions on EVERY return path!
+        // Postconditions on EVERY return path, each clause bound to its own binder and chained sequentially.
         for (ret_cond, ret_val, post_env) in state.returns {
-            let mut penv = post_env;
-            penv.insert(f.contract.ensures_binder.clone(), ret_val);
-            for ens in &f.contract.ensures {
+            let mut post_hyp = ret_cond.clone();
+            for (idx, ens) in f.contract.ensures.iter().enumerate() {
+                let binder = f
+                    .contract
+                    .ensures_binders
+                    .get(idx)
+                    .unwrap_or(&f.contract.ensures_binder);
+                let mut penv = post_env.clone();
+                penv.insert(binder.clone(), ret_val.clone());
                 let mut traps = Vec::new();
-                let ev = self.enc_expr(ens, &penv, &state.old_env, &ret_cond, &mut traps)?;
+                let ev = self.enc_expr(ens, &penv, &state.old_env, &post_hyp, &mut traps)?;
                 for (k, d, cond) in traps {
                     self.vcs.push(Vc {
                         kind: FailureKind::ContractTrap,
                         detail: format!("ensures trap ({}): {d}", k.as_str()),
-                        formula: format!("(=> {ret_cond} {cond})"),
+                        formula: format!("(=> {post_hyp} {cond})"),
                     });
                 }
                 let eb = ev.as_scalar()?;
@@ -718,6 +789,7 @@ impl<'a> Encoder<'a> {
                     detail: "ensures postcondition violated".to_owned(),
                     formula: format!("(=> {ret_cond} {eb})"),
                 });
+                post_hyp = and_bool(&post_hyp, &eb);
             }
         }
 
@@ -747,6 +819,48 @@ impl<'a> Encoder<'a> {
             self.exec_stmt(s, state, in_loop)?;
         }
         Ok(())
+    }
+
+    fn exec_scoped_stmts(
+        &mut self,
+        stmts: &[VStmt],
+        state: &mut ExecState,
+        in_loop: bool,
+    ) -> Result<(), String> {
+        let mut shadowed: BTreeMap<String, (Option<SymVal>, Option<Ty>)> = BTreeMap::new();
+        let res = (|| -> Result<(), String> {
+            for s in stmts {
+                if state.active == "false" {
+                    break;
+                }
+                if let VStmt::Let { name, .. } = s {
+                    shadowed
+                        .entry(name.clone())
+                        .or_insert_with(|| (state.env.get(name).cloned(), state.var_tys.get(name).cloned()));
+                }
+                self.exec_stmt(s, state, in_loop)?;
+            }
+            Ok(())
+        })();
+        for (k, (prev_v, prev_t)) in shadowed {
+            match prev_v {
+                Some(v) => {
+                    state.env.insert(k.clone(), v);
+                }
+                None => {
+                    state.env.remove(&k);
+                }
+            }
+            match prev_t {
+                Some(t) => {
+                    state.var_tys.insert(k, t);
+                }
+                None => {
+                    state.var_tys.remove(&k);
+                }
+            }
+        }
+        res
     }
 
     fn exec_stmt(
@@ -786,7 +900,7 @@ impl<'a> Encoder<'a> {
                     active: and_bool(&pre_active, &c),
                     returns: Vec::new(),
                 };
-                self.exec_stmts(then_body, &mut then_st, in_loop)?;
+                self.exec_scoped_stmts(then_body, &mut then_st, in_loop)?;
 
                 let mut else_st = ExecState {
                     env: pre_env,
@@ -795,7 +909,7 @@ impl<'a> Encoder<'a> {
                     active: and_bool(&pre_active, &format!("(not {c})")),
                     returns: Vec::new(),
                 };
-                self.exec_stmts(else_body, &mut else_st, in_loop)?;
+                self.exec_scoped_stmts(else_body, &mut else_st, in_loop)?;
 
                 state.returns.extend(then_st.returns);
                 state.returns.extend(else_st.returns);
@@ -839,6 +953,7 @@ impl<'a> Encoder<'a> {
                 ty,
                 start,
                 end,
+                inclusive,
                 invariants,
                 decreases,
                 body,
@@ -851,6 +966,8 @@ impl<'a> Encoder<'a> {
                 }
                 let start_v = self.enc_expr_in(start, state)?;
                 let end_v = self.enc_expr_in(end, state)?;
+                let saved_var = state.env.get(var).cloned();
+                let saved_var_ty = state.var_tys.get(var).cloned();
                 let end_var = self.fresh("__for_end");
                 state.env.insert(var.clone(), start_v);
                 state.var_tys.insert(var.clone(), ty.clone());
@@ -863,16 +980,16 @@ impl<'a> Encoder<'a> {
                     Ty::Int { bits, .. } => *bits,
                     _ => self.ptr_w(),
                 };
+                let cond_op = if *inclusive { VBinOp::Le } else { VBinOp::Lt };
                 let cond_e = VExpr::new(
                     VExprKind::Binary {
-                        op: VBinOp::Lt,
+                        op: cond_op,
                         lhs: Box::new(VExpr::new(VExprKind::Var(var.clone()), ty.clone())),
                         rhs: Box::new(VExpr::new(VExprKind::Var(end_var.clone()), ty.clone())),
                     },
                     Ty::Bool,
                 );
-                let mut step_body = body.clone();
-                step_body.push(VStmt::Assign {
+                let inc_stmt = VStmt::Assign {
                     target: AssignTarget::Var(var.clone()),
                     value: VExpr::new(
                         VExprKind::Binary {
@@ -890,25 +1007,68 @@ impl<'a> Encoder<'a> {
                         },
                         ty.clone(),
                     ),
-                });
+                };
+                let mut step_body = body.clone();
+                if !*inclusive {
+                    step_body.push(inc_stmt);
+                } else {
+                    // For inclusive `lo..=hi`, only increment when `var < end_var` so `MAX..=MAX` never overflows.
+                    step_body.push(VStmt::If {
+                        cond: VExpr::new(
+                            VExprKind::Binary {
+                                op: VBinOp::Lt,
+                                lhs: Box::new(VExpr::new(VExprKind::Var(var.clone()), ty.clone())),
+                                rhs: Box::new(VExpr::new(VExprKind::Var(end_var.clone()), ty.clone())),
+                            },
+                            Ty::Bool,
+                        ),
+                        then_body: vec![inc_stmt],
+                        else_body: Vec::new(),
+                    });
+                }
                 let default_dec = decreases.clone().unwrap_or_else(|| {
                     VExpr::new(
                         VExprKind::Binary {
                             op: VBinOp::Sub,
-                            lhs: Box::new(VExpr::new(VExprKind::Var(end_var), ty.clone())),
+                            lhs: Box::new(VExpr::new(VExprKind::Var(end_var.clone()), ty.clone())),
                             rhs: Box::new(VExpr::new(VExprKind::Var(var.clone()), ty.clone())),
                         },
                         ty.clone(),
                     )
                 });
-                self.encode_hoare_loop(
+                let cont_filter = if *inclusive {
+                    Some((var.clone(), end_var.clone()))
+                } else {
+                    None
+                };
+                let loop_res = self.encode_hoare_loop_ex(
                     &cond_e,
                     invariants,
                     Some(&default_dec),
                     &step_body,
                     &modified,
+                    cont_filter.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
                     state,
-                )
+                );
+                state.env.remove(&end_var);
+                state.var_tys.remove(&end_var);
+                match saved_var {
+                    Some(v) => {
+                        state.env.insert(var.clone(), v);
+                    }
+                    None => {
+                        state.env.remove(var);
+                    }
+                }
+                match saved_var_ty {
+                    Some(t) => {
+                        state.var_tys.insert(var.clone(), t);
+                    }
+                    None => {
+                        state.var_tys.remove(var);
+                    }
+                }
+                loop_res
             }
             VStmt::Return(opt) => {
                 let v = match opt {
@@ -947,6 +1107,20 @@ impl<'a> Encoder<'a> {
         decreases: Option<&VExpr>,
         body: &[VStmt],
         modified: &BTreeSet<String>,
+        state: &mut ExecState,
+    ) -> Result<(), String> {
+        self.encode_hoare_loop_ex(cond, invariants, decreases, body, modified, None, state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_hoare_loop_ex(
+        &mut self,
+        cond: &VExpr,
+        invariants: &[VExpr],
+        decreases: Option<&VExpr>,
+        body: &[VStmt],
+        modified: &BTreeSet<String>,
+        inclusive_stop: Option<(&str, &str)>,
         state: &mut ExecState,
     ) -> Result<(), String> {
         let entry_active = state.active.clone();
@@ -1020,47 +1194,61 @@ impl<'a> Encoder<'a> {
 
         // Execute loop body once symbolically.
         let mut body_st = ExecState {
-            env: havoc_env,
+            env: havoc_env.clone(),
             var_tys: state.var_tys.clone(),
             old_env: state.old_env.clone(),
             active: iter_active,
             returns: Vec::new(),
         };
-        self.exec_stmts(body, &mut body_st, true)?;
+        self.exec_scoped_stmts(body, &mut body_st, true)?;
 
         // Forward any early returns out of the loop body!
         state.returns.extend(body_st.returns);
 
+        // For inclusive `for var in lo..=hi`, when `var == end` at iteration start the body
+        // executes once and exits cleanly without another step or decrement check.
+        let cont_active = if let Some((iv, ev)) = inclusive_stop {
+            if let (Some(SymVal::Scalar(isym)), Some(SymVal::Scalar(esym))) =
+                (havoc_env.get(iv), havoc_env.get(ev))
+            {
+                and_bool(&body_st.active, &format!("(distinct {isym} {esym})"))
+            } else {
+                body_st.active.clone()
+            }
+        } else {
+            body_st.active.clone()
+        };
+
         // 3. Preservation on continuing paths!
-        if body_st.active != "false" {
+        if cont_active != "false" {
             for (i, inv) in invariants.iter().enumerate() {
                 let mut traps = Vec::new();
                 let iv = self
-                    .enc_expr(inv, &body_st.env, &state.old_env, &body_st.active, &mut traps)?
+                    .enc_expr(inv, &body_st.env, &state.old_env, &cont_active, &mut traps)?
                     .as_scalar()?;
                 for (k, d, c) in traps {
                     self.vcs.push(Vc {
                         kind: k,
                         detail: format!("loop invariant #{i} trap after body: {d}"),
-                        formula: implies(&body_st.active, &c),
+                        formula: implies(&cont_active, &c),
                     });
                 }
                 self.vcs.push(Vc {
                     kind: FailureKind::LoopInvariantViolated,
                     detail: format!("loop invariant #{i} not preserved by loop body"),
-                    formula: implies(&body_st.active, &iv),
+                    formula: implies(&cont_active, &iv),
                 });
             }
             if let (Some(dec), Some((dv_before, dec_ty))) = (decreases, dec_before) {
                 let mut dec_traps = Vec::new();
                 let dv_after = self
-                    .enc_expr(dec, &body_st.env, &state.old_env, &body_st.active, &mut dec_traps)?
+                    .enc_expr(dec, &body_st.env, &state.old_env, &cont_active, &mut dec_traps)?
                     .as_scalar()?;
                 for (k, d, c) in dec_traps {
                     self.vcs.push(Vc {
                         kind: k,
                         detail: format!("decreases measure trap after body: {d}"),
-                        formula: implies(&body_st.active, &c),
+                        formula: implies(&cont_active, &c),
                     });
                 }
                 let Ty::Int { signed, bits } = dec_ty else {
@@ -1077,7 +1265,7 @@ impl<'a> Encoder<'a> {
                 self.vcs.push(Vc {
                     kind: FailureKind::TerminationViolated,
                     detail: "loop termination measure did not strictly decrease".to_owned(),
-                    formula: implies(&body_st.active, &strictly_smaller),
+                    formula: implies(&cont_active, &strictly_smaller),
                 });
             }
         }
@@ -1146,15 +1334,16 @@ impl<'a> Encoder<'a> {
             AssignTarget::Index { base, index } => {
                 let bv = self.read_target_sym(base, state)?;
                 let iv = self.enc_expr_in(index, state)?.as_scalar()?;
+                let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
                 let SymVal::Slice { data, len } = bv else {
                     return Err("index assign on non-slice".to_owned());
                 };
                 self.vcs.push(Vc {
                     kind: FailureKind::IndexOutOfBounds,
                     detail: "slice index may be out of bounds".to_owned(),
-                    formula: implies(&state.active, &format!("(bvult {iv} {len})")),
+                    formula: implies(&state.active, &format!("(bvult {iv_pw} {len})")),
                 });
-                Ok(SymVal::Scalar(format!("(select {data} {iv})")))
+                Ok(SymVal::Scalar(format!("(select {data} {iv_pw})")))
             }
         }
     }
@@ -1176,17 +1365,18 @@ impl<'a> Encoder<'a> {
             AssignTarget::Index { base, index } => {
                 let parent = self.read_target_sym(base, state)?;
                 let iv = self.enc_expr_in(index, state)?.as_scalar()?;
+                let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
                 let SymVal::Slice { data, len } = parent.clone() else {
                     return Err("index assign on non-slice".to_owned());
                 };
                 self.vcs.push(Vc {
                     kind: FailureKind::IndexOutOfBounds,
                     detail: "slice write index may be out of bounds".to_owned(),
-                    formula: implies(&state.active, &format!("(bvult {iv} {len})")),
+                    formula: implies(&state.active, &format!("(bvult {iv_pw} {len})")),
                 });
                 let elem_bv = pack_sym_to_bv(&new_val)?;
                 let updated = SymVal::Slice {
-                    data: format!("(store {data} {iv} {elem_bv})"),
+                    data: format!("(store {data} {iv_pw} {elem_bv})"),
                     len,
                 };
                 self.update_target_sym(base, parent, updated, state)
@@ -1477,30 +1667,53 @@ impl<'a> Encoder<'a> {
             }
             VExprKind::Match { scrutinee, arms } => {
                 let sv = self.enc_expr(scrutinee, env, old_env, active, traps)?;
-                let mut remaining = "true".to_owned();
-                let mut acc: Option<SymVal> = None;
-                for arm in arms.iter().rev() {
+                let mut unmatched = "true".to_owned();
+                let mut encoded_arms: Vec<(String, SymVal)> = Vec::with_capacity(arms.len());
+                for arm in arms {
                     let mut aenv = env.clone();
                     let pat_cond = enc_pattern(&arm.pattern, &sv, &mut aenv)?;
                     let gcond = match &arm.guard {
                         Some(g) => {
-                            let gv = self.enc_expr(g, &aenv, old_env, &and_bool(active, &pat_cond), traps)?.as_scalar()?;
+                            let mut gtraps = Vec::new();
+                            let guard_act = and_bool(active, &and_bool(&unmatched, &pat_cond));
+                            let gv = self
+                                .enc_expr(g, &aenv, old_env, &guard_act, &mut gtraps)?
+                                .as_scalar()?;
+                            for (k, d, f) in gtraps {
+                                traps.push((k, d, implies(&and_bool(&unmatched, &pat_cond), &f)));
+                            }
                             and_bool(&pat_cond, &gv)
                         }
                         None => pat_cond,
                     };
+                    let arm_taken = and_bool(&unmatched, &gcond);
                     let mut atraps = Vec::new();
-                    let bv = self.enc_expr(&arm.body, &aenv, old_env, &and_bool(active, &gcond), &mut atraps)?;
+                    let bv = self.enc_expr(
+                        &arm.body,
+                        &aenv,
+                        old_env,
+                        &and_bool(active, &arm_taken),
+                        &mut atraps,
+                    )?;
                     for (k, d, f) in atraps {
-                        traps.push((k, d, implies(&gcond, &f)));
+                        traps.push((k, d, implies(&arm_taken, &f)));
                     }
-                    acc = Some(match acc {
-                        None => bv,
-                        Some(prev) => ite_sym(&gcond, &bv, &prev)?,
-                    });
-                    let _ = &mut remaining;
+                    encoded_arms.push((arm_taken, bv));
+                    unmatched = and_bool(&unmatched, &format!("(not {gcond})"));
                 }
-                acc.ok_or_else(|| "empty match".to_owned())
+                if unmatched != "false" {
+                    traps.push((
+                        FailureKind::AssertionFailed,
+                        "non-exhaustive match".to_owned(),
+                        format!("(not {unmatched})"),
+                    ));
+                }
+                let mut iter = encoded_arms.into_iter().rev();
+                let (_, mut acc) = iter.next().ok_or_else(|| "empty match".to_owned())?;
+                for (cond, val) in iter {
+                    acc = ite_sym(&cond, &val, &acc)?;
+                }
+                Ok(acc)
             }
             VExprKind::Call { name, args } => {
                 if self.inline_stack.contains(name) {
@@ -1614,7 +1827,7 @@ impl<'a> Encoder<'a> {
                 )))
             }
             VExprKind::AllDigits { bytes, start, end } => {
-                let SymVal::Slice { data, .. } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("all_digits() on non-slice".to_owned());
                 };
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
@@ -1622,18 +1835,18 @@ impl<'a> Encoder<'a> {
                 let pw = self.ptr_w();
                 let qi = self.fresh("di");
                 Ok(SymVal::Scalar(format!(
-                    "(forall (({qi} (_ BitVec {pw}))) (=> (and (bvule {st} {qi}) (bvult {qi} {en})) (and (bvuge (select {data} {qi}) (_ bv48 8)) (bvule (select {data} {qi}) (_ bv57 8)))))"
+                    "(and (bvule {st} {en}) (bvule {en} {len}) (forall (({qi} (_ BitVec {pw}))) (=> (and (bvule {st} {qi}) (bvult {qi} {en})) (and (bvuge (select {data} {qi}) (_ bv48 8)) (bvule (select {data} {qi}) (_ bv57 8))))))"
                 )))
             }
             VExprKind::DecFitsU64 { bytes, start, end } => {
                 self.ensure_dec_val_axioms();
-                let SymVal::Slice { data, .. } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("dec_fits_u64() on non-slice".to_owned());
                 };
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
                 let en = self.enc_expr(end, env, old_env, active, traps)?.as_scalar()?;
                 Ok(SymVal::Scalar(format!(
-                    "(<= (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) {})",
+                    "(and (bvule {st} {en}) (bvule {en} {len}) (<= (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) {}))",
                     u64::MAX
                 )))
             }
@@ -1644,14 +1857,14 @@ impl<'a> Encoder<'a> {
                 target,
             } => {
                 self.ensure_dec_val_axioms();
-                let SymVal::Slice { data, .. } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("dec_eq() on non-slice".to_owned());
                 };
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
                 let en = self.enc_expr(end, env, old_env, active, traps)?.as_scalar()?;
                 let tgt = self.enc_expr(target, env, old_env, active, traps)?.as_scalar()?;
                 Ok(SymVal::Scalar(format!(
-                    "(= (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) (ubv_to_int {tgt}))"
+                    "(and (bvule {st} {en}) (bvule {en} {len}) (= (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) (ubv_to_int {tgt})))"
                 )))
             }
             VExprKind::DecCmp {
@@ -1662,7 +1875,7 @@ impl<'a> Encoder<'a> {
                 target,
             } => {
                 self.ensure_dec_val_axioms();
-                let SymVal::Slice { data, .. } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("dec_cmp() on non-slice".to_owned());
                 };
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
@@ -1677,7 +1890,7 @@ impl<'a> Encoder<'a> {
                     _ => return Err("unsupported dec_cmp operator".to_owned()),
                 };
                 Ok(SymVal::Scalar(format!(
-                    "({sop} (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) (ubv_to_int {tgt}))"
+                    "(and (bvule {st} {en}) (bvule {en} {len}) ({sop} (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) (ubv_to_int {tgt})))"
                 )))
             }
             VExprKind::Sum(_) => Err("slice `.sum()` over unbounded symbolic length requires explicit invariant/axiom".to_owned()),
@@ -1740,7 +1953,7 @@ impl<'a> Encoder<'a> {
     }
 
     fn enc_binary(
-        &self,
+        &mut self,
         op: VBinOp,
         lv: &SymVal,
         rv: &SymVal,
@@ -1748,11 +1961,14 @@ impl<'a> Encoder<'a> {
         rty: &Ty,
         traps: &mut Vec<(FailureKind, String, String)>,
     ) -> Result<SymVal, String> {
+        let pw = self.ptr_w();
         if op == VBinOp::Eq {
-            return Ok(SymVal::Scalar(eq_sym(lv, rv)?));
+            let mut next = |p: &str| self.fresh(p);
+            return Ok(SymVal::Scalar(eq_sym(lv, rv, pw, &mut next)?));
         }
         if op == VBinOp::Ne {
-            return Ok(SymVal::Scalar(format!("(not {})", eq_sym(lv, rv)?)));
+            let mut next = |p: &str| self.fresh(p);
+            return Ok(SymVal::Scalar(format!("(not {})", eq_sym(lv, rv, pw, &mut next)?)));
         }
         let (l, r) = (lv.as_scalar()?, rv.as_scalar()?);
         let Ty::Int { signed, bits } = *lty else {
@@ -2056,34 +2272,63 @@ fn sym_set_field(base: SymVal, name: &str, val: SymVal) -> Result<SymVal, String
     }
 }
 
-fn eq_sym(a: &SymVal, b: &SymVal) -> Result<String, String> {
+fn eq_sym(a: &SymVal, b: &SymVal, pw: u16, fresh: &mut impl FnMut(&str) -> String) -> Result<String, String> {
     match (a, b) {
         (SymVal::Scalar(x), SymVal::Scalar(y)) => Ok(format!("(= {x} {y})")),
         (SymVal::Slice { data: dx, len: lx }, SymVal::Slice { data: dy, len: ly }) => {
-            Ok(format!("(and (= {lx} {ly}) (= {dx} {dy}))"))
+            if dx == dy {
+                Ok(format!("(= {lx} {ly})"))
+            } else {
+                let qi = fresh("eq_i");
+                Ok(format!(
+                    "(and (= {lx} {ly}) (forall (({qi} (_ BitVec {pw}))) (=> (bvult {qi} {lx}) (= (select {dx} {qi}) (select {dy} {qi})))))"
+                ))
+            }
         }
         (SymVal::Tuple(xs), SymVal::Tuple(ys)) => {
-            let parts: Vec<String> = xs.iter().zip(ys).map(|(p, q)| eq_sym(p, q)).collect::<Result<_, _>>()?;
+            let parts: Vec<String> = xs.iter().zip(ys).map(|(p, q)| eq_sym(p, q, pw, fresh)).collect::<Result<_, _>>()?;
             Ok(format!("(and {})", parts.join(" ")))
         }
         (SymVal::Struct { fields: fx, .. }, SymVal::Struct { fields: fy, .. }) => {
-            let parts: Vec<String> = fx.iter().zip(fy).map(|((_, p), (_, q))| eq_sym(p, q)).collect::<Result<_, _>>()?;
+            let parts: Vec<String> = fx.iter().zip(fy).map(|((_, p), (_, q))| eq_sym(p, q, pw, fresh)).collect::<Result<_, _>>()?;
             Ok(format!("(and {})", parts.join(" ")))
         }
         (SymVal::Option { is_some: ax, payload: px }, SymVal::Option { is_some: ay, payload: py }) => {
             Ok(format!(
                 "(and (= {ax} {ay}) (=> {ax} {}))",
-                eq_sym(px, py)?
+                eq_sym(px, py, pw, fresh)?
             ))
         }
         (SymVal::Result { is_ok: ax, ok: okx, err: errx }, SymVal::Result { is_ok: ay, ok: oky, err: erry }) => {
             Ok(format!(
                 "(and (= {ax} {ay}) (ite {ax} {} {}))",
-                eq_sym(okx, oky)?,
-                eq_sym(errx, erry)?
+                eq_sym(okx, oky, pw, fresh)?,
+                eq_sym(errx, erry, pw, fresh)?
             ))
         }
-        (SymVal::Enum { tag: tx, .. }, SymVal::Enum { tag: ty, .. }) => Ok(format!("(= {tx} {ty})")),
+        (SymVal::Enum { tag: tx, payloads: px, .. }, SymVal::Enum { tag: ty, payloads: py, .. }) => {
+            let mut parts = vec![format!("(= {tx} {ty})")];
+            for (vidx, (vps, vqs)) in px.iter().zip(py).enumerate() {
+                if !vps.is_empty() {
+                    let peqs: Vec<String> = vps
+                        .iter()
+                        .zip(vqs)
+                        .map(|(p, q)| eq_sym(p, q, pw, fresh))
+                        .collect::<Result<_, _>>()?;
+                    let body = if peqs.len() == 1 {
+                        peqs[0].clone()
+                    } else {
+                        format!("(and {})", peqs.join(" "))
+                    };
+                    parts.push(format!("(=> (= {tx} (_ bv{vidx} 32)) {body})"));
+                }
+            }
+            Ok(if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("(and {})", parts.join(" "))
+            })
+        }
         _ => Err("incompatible SMT values in equality".to_owned()),
     }
 }
@@ -2406,9 +2651,10 @@ fn decode_sym_value(
             let mut items = Vec::with_capacity(n);
             let arr_expr = defs.get(data);
             for i in 0..n {
-                let raw = arr_expr
-                    .and_then(|ae| eval_array_select(ae, i as u128))
-                    .unwrap_or(0);
+                let raw = match arr_expr {
+                    Some(ae) => eval_array_select(ae, i as u128)?,
+                    None => 0,
+                };
                 items.push(decode_packed_bv(raw, elem)?);
             }
             Some(Value::Slice(items))
@@ -2457,7 +2703,8 @@ fn decode_sym_value(
             let mut out = Vec::with_capacity(fields.len());
             for (k, fsym) in fields {
                 let fty = sdef.fields.iter().find(|(n, _)| n == k).map(|(_, t)| t)?;
-                let v = decode_sym_value(prog, fsym, fty, false, defs, allow_huge_slices)?;
+                let fsz = sdef.field_is_size.get(k).copied().unwrap_or(false);
+                let v = decode_sym_value(prog, fsym, fty, fsz, defs, allow_huge_slices)?;
                 out.push((k.clone(), v));
             }
             Some(Value::Struct {

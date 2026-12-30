@@ -79,7 +79,7 @@ impl<'a> Parser<'a> {
                 self.cur_kind(),
                 TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi
             )
-            || matches!(self.cur_kind(), TokenKind::Ident(s) if ContractKind::from_keyword(s).is_some())
+            || self.starts_next_contract_clause()
         {
             self.error_msg(
                 "E0217",
@@ -105,6 +105,48 @@ impl<'a> Parser<'a> {
             binder,
             expr,
             span,
+        }
+    }
+
+    fn starts_next_contract_clause(&self) -> bool {
+        let TokenKind::Ident(s) = self.cur_kind() else {
+            return false;
+        };
+        if ContractKind::from_keyword(s).is_none() {
+            return false;
+        }
+        // Only treat a contract keyword as starting the next clause when the
+        // following token cannot continue an identifier expression (so e.g.
+        // `requires ensures >= 0` parses `ensures` as a variable name).
+        match self.peek_at(1).map(|t| &t.kind) {
+            None
+            | Some(TokenKind::LBrace)
+            | Some(TokenKind::RBrace)
+            | Some(TokenKind::Semi) => true,
+            Some(
+                TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::PipePipe
+                | TokenKind::Caret
+                | TokenKind::Shl
+                | TokenKind::Shr
+                | TokenKind::Dot
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::Question,
+            ) => false,
+            Some(_) => true,
         }
     }
 

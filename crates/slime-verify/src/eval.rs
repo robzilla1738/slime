@@ -90,9 +90,14 @@ pub fn eval_call(program: &VProgram, args: &[Value], max_steps: usize) -> EvalOu
     };
 
     // 3. Evaluate `ensures` postconditions against post-state `env`, `old_env`, and return value.
-    let mut post_env = env.clone();
-    post_env.insert(f.contract.ensures_binder.clone(), ret_val.clone());
-    for ens in &f.contract.ensures {
+    for (idx, ens) in f.contract.ensures.iter().enumerate() {
+        let binder = f
+            .contract
+            .ensures_binders
+            .get(idx)
+            .unwrap_or(&f.contract.ensures_binder);
+        let mut post_env = env.clone();
+        post_env.insert(binder.clone(), ret_val.clone());
         match ev.eval_expr(ens, &mut post_env) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => {
@@ -168,6 +173,36 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn exec_scoped(
+        &mut self,
+        stmts: &[VStmt],
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<(), Flow> {
+        let mut shadowed: BTreeMap<String, Option<Value>> = BTreeMap::new();
+        let res = (|| -> Result<(), Flow> {
+            for s in stmts {
+                if let VStmt::Let { name, .. } = s {
+                    shadowed
+                        .entry(name.clone())
+                        .or_insert_with(|| env.get(name).cloned());
+                }
+                self.exec_stmt(s, env)?;
+            }
+            Ok(())
+        })();
+        for (k, prev) in shadowed {
+            match prev {
+                Some(v) => {
+                    env.insert(k, v);
+                }
+                None => {
+                    env.remove(&k);
+                }
+            }
+        }
+        res
+    }
+
     fn exec_stmt(&mut self, stmt: &VStmt, env: &mut BTreeMap<String, Value>) -> Result<(), Flow> {
         self.tick()?;
         match stmt {
@@ -192,10 +227,7 @@ impl<'a> Evaluator<'a> {
                     })
                 })?;
                 let branch = if cv { then_body } else { else_body };
-                for s in branch {
-                    self.exec_stmt(s, env)?;
-                }
-                Ok(())
+                self.exec_scoped(branch, env)
             }
             VStmt::While { cond, body, .. } => loop {
                 self.tick()?;
@@ -208,8 +240,15 @@ impl<'a> Evaluator<'a> {
                 if !cv {
                     break Ok(());
                 }
+                let mut shadowed: BTreeMap<String, Option<Value>> = BTreeMap::new();
                 let mut broke = false;
+                let mut flow_err = None;
                 for s in body {
+                    if let VStmt::Let { name, .. } = s {
+                        shadowed
+                            .entry(name.clone())
+                            .or_insert_with(|| env.get(name).cloned());
+                    }
                     match self.exec_stmt(s, env) {
                         Ok(()) => {}
                         Err(Flow::Break) => {
@@ -217,8 +256,24 @@ impl<'a> Evaluator<'a> {
                             break;
                         }
                         Err(Flow::Continue) => break,
-                        Err(other) => return Err(other),
+                        Err(other) => {
+                            flow_err = Some(other);
+                            break;
+                        }
                     }
+                }
+                for (k, prev) in shadowed {
+                    match prev {
+                        Some(v) => {
+                            env.insert(k, v);
+                        }
+                        None => {
+                            env.remove(&k);
+                        }
+                    }
+                }
+                if let Some(other) = flow_err {
+                    return Err(other);
                 }
                 if broke {
                     break Ok(());
@@ -228,6 +283,7 @@ impl<'a> Evaluator<'a> {
                 var,
                 start,
                 end,
+                inclusive,
                 body,
                 ..
             } => {
@@ -241,29 +297,64 @@ impl<'a> Evaluator<'a> {
                         detail: "for-range bounds must be integers".to_owned(),
                     }));
                 };
-                while cur < lim {
-                    self.tick()?;
-                    if let Some(iv) = Value::int(signed, bits, cur, is_size) {
-                        env.insert(var.clone(), iv);
-                    }
-                    let mut broke = false;
-                    for s in body {
-                        match self.exec_stmt(s, env) {
-                            Ok(()) => {}
-                            Err(Flow::Break) => {
-                                broke = true;
-                                break;
-                            }
-                            Err(Flow::Continue) => break,
-                            Err(other) => return Err(other),
+                let saved_var = env.get(var).cloned();
+                let loop_res = (|| -> Result<(), Flow> {
+                    while if *inclusive { cur <= lim } else { cur < lim } {
+                        self.tick()?;
+                        if let Some(iv) = Value::int(signed, bits, cur, is_size) {
+                            env.insert(var.clone(), iv);
                         }
+                        let mut shadowed: BTreeMap<String, Option<Value>> = BTreeMap::new();
+                        let mut broke = false;
+                        let mut flow_err = None;
+                        for s in body {
+                            if let VStmt::Let { name, .. } = s {
+                                shadowed
+                                    .entry(name.clone())
+                                    .or_insert_with(|| env.get(name).cloned());
+                            }
+                            match self.exec_stmt(s, env) {
+                                Ok(()) => {}
+                                Err(Flow::Break) => {
+                                    broke = true;
+                                    break;
+                                }
+                                Err(Flow::Continue) => break,
+                                Err(other) => {
+                                    flow_err = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        for (k, prev) in shadowed {
+                            match prev {
+                                Some(v) => {
+                                    env.insert(k, v);
+                                }
+                                None => {
+                                    env.remove(&k);
+                                }
+                            }
+                        }
+                        if let Some(other) = flow_err {
+                            return Err(other);
+                        }
+                        if broke || (*inclusive && cur == lim) {
+                            break;
+                        }
+                        cur += 1;
                     }
-                    if broke {
-                        break;
+                    Ok(())
+                })();
+                match saved_var {
+                    Some(v) => {
+                        env.insert(var.clone(), v);
                     }
-                    cur += 1;
+                    None => {
+                        env.remove(var);
+                    }
                 }
-                Ok(())
+                loop_res
             }
             VStmt::Return(opt) => {
                 let v = match opt {
@@ -1387,10 +1478,13 @@ impl Rng {
                 let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     if digit_mode {
-                        let b = if self.next_u64() % 12 == 0 {
-                            b'x'
-                        } else {
-                            b'0' + (self.next_u64() % 10) as u8
+                        let b = match self.next_u64() % 20 {
+                            0 => b'/',
+                            1 => b':',
+                            2 => b'-',
+                            3 => b' ',
+                            4 => b'x',
+                            _ => b'0' + (self.next_u64() % 10) as u8,
                         };
                         items.push(Value::Int {
                             signed: false,
@@ -1522,7 +1616,7 @@ fn small_domain(
         Ty::Slice(elem) => {
             let (elems, _) = small_domain(prog, elem, false, bound.min(2), 4);
             let alphabet: Vec<Value> = if matches!(**elem, Ty::Int { signed: false, bits: 8 }) {
-                b"09a".iter().copied()
+                b"09/:".iter().copied()
                     .filter_map(|c| Value::int(false, 8, c as i128, false))
                     .collect()
             } else {
@@ -1805,16 +1899,35 @@ pub fn render_slime_test(
 ) -> String {
     let f: &VFunction = &prog.target;
     let short_name = f.name.replace("::", "_");
+    let safe_detail = detail.replace('\r', " ").replace('\n', "\\n");
     let mut out = format!(
-        "// Auto-generated by slime-verify (C05) — {} ({} -bit model)\n// Failure: {} — {detail}\n",
+        "// Auto-generated by slime-verify (C05) — {} ({}-bit model)\n// Failure: {} — {safe_detail}\n",
         f.name,
         ptr_bits.bits(),
         kind.as_str()
     );
     let mut setup = String::new();
     let mut call_args = Vec::new();
-    for (p, (_, v)) in f.params.iter().zip(witness) {
-        if p.is_mut || matches!(p.ty, Ty::Slice(_)) {
+    let is_method = f.name.contains("::");
+    for (idx, (p, (_, v))) in f.params.iter().zip(witness).enumerate() {
+        let is_receiver = is_method && idx == 0;
+        if p.is_vec {
+            let var_name = format!("arg_{}", p.name);
+            let vec_ty = match &p.ty {
+                Ty::Slice(elem) => format!("Vec<{}>", elem.slime_name()),
+                other => other.slime_name(),
+            };
+            setup.push_str(&format!("    let mut {var_name}: {vec_ty} = Vec.new()\n"));
+            if let Value::Slice(items) = v {
+                for item in items {
+                    setup.push_str(&format!("    {var_name}.push({})\n", item.to_slime_literal()));
+                }
+            } else if let Value::SymbolicSlice { len, elem_ty } = v {
+                setup.push_str(&format!("    // symbolic Vec<{elem_ty}> of len {len}\n"));
+            }
+            let prefix = if p.is_mut { "mut " } else { "" };
+            call_args.push(format!("{prefix}{var_name}"));
+        } else if p.is_mut || matches!(p.ty, Ty::Slice(_)) || is_receiver {
             let lit = v.to_slime_literal();
             if p.is_mut {
                 setup.push_str(&format!("    let mut arg_{} = {lit}\n", p.name));

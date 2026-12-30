@@ -57,3 +57,26 @@ fn malformed_contract_clauses_emit_diagnostics_without_panicking() {
         );
     }
 }
+
+#[test]
+fn contextual_contract_keywords_work_as_first_expr_token() {
+    let src = r#"
+fn requires(ensures: i32, invariant: i32) -> i32
+    requires ensures >= 0
+    requires invariant >= 0
+    ensures |out| out >= 0
+{
+    ensures + invariant
+}
+"#;
+    let p = parse(FileId(0), src);
+    assert!(
+        !p.diagnostics.has_errors(),
+        "contextual contract keyword as expr failed: {:?}",
+        p.diagnostics
+    );
+    let slime_syntax::ast::ItemKind::Fn(f) = &p.module.items[0].kind else {
+        panic!("expected fn");
+    };
+    assert_eq!(f.contracts.len(), 3);
+}
