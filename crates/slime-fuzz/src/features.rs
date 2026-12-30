@@ -693,7 +693,7 @@ pub const FEATURE_TABLE: &[FeatureRow] = &[
         family: "refusal",
         description: "Replacing the parent of a live label is refused.",
         markers: &["stock.product = RejProduct"],
-        refusal_code: Some("E0409"),
+        refusal_code: Some("E0404"),
     },
     FeatureRow {
         key: "feature.refusal_linear_unconsumed",

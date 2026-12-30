@@ -2212,6 +2212,21 @@ fn inconclusive_report(
     }
 }
 
+fn is_seq_contiguous(events: &[RequestEvent]) -> bool {
+    events
+        .iter()
+        .enumerate()
+        .all(|(i, ev)| ev.seq == (i + 1) as u64)
+}
+
+fn renumber_if_pruned(events: &mut [RequestEvent], orig_contiguous: bool, orig_len: usize) {
+    if orig_contiguous && events.len() < orig_len {
+        for (i, ev) in events.iter_mut().enumerate() {
+            ev.seq = (i + 1) as u64;
+        }
+    }
+}
+
 /// Minimize event history while strictly preserving causal dependencies (`TxPrestate`,
 /// `RequestStart`, `HandleOpen` for referenced handles, `TxCommitIntent`/`TxOutcome` pairs)
 /// and preserving the exact failure signature produced by `predicate`.
@@ -2219,6 +2234,8 @@ pub fn minimize_request_archive(
     archive: &RequestArchive,
     mut predicate: impl FnMut(&RequestArchive) -> Option<String>,
 ) -> RequestArchive {
+    let orig_contiguous = is_seq_contiguous(&archive.events);
+    let orig_len = archive.events.len();
     let Some(target_sig) = predicate(archive) else {
         return archive.clone();
     };
@@ -2258,6 +2275,7 @@ pub fn minimize_request_archive(
                     || (ev.kind == RunEventKind::HandleOpen
                         && ev.handle.is_some_and(|h| needed_handles.contains(&h)))
             });
+            renumber_if_pruned(&mut trial.events, orig_contiguous, orig_len);
             if predicate(&trial).as_deref() == Some(target_sig.as_str()) {
                 kept_reqs.drain(i..end);
                 removed = true;
@@ -2278,6 +2296,7 @@ pub fn minimize_request_archive(
             || ev.request_id.is_empty()
             || final_reqs.contains(ev.request_id.as_str())
     });
+    renumber_if_pruned(&mut out.events, orig_contiguous, orig_len);
     out
 }
 
@@ -2289,21 +2308,71 @@ fn reduce_optional_gets(
     contract: &ProofContract,
     selected: &BTreeSet<&str>,
 ) -> RequestArchive {
-    use RunEventKind::{HandleClose, HandleOpen, RequestStart, ResponseSent};
+    use RunEventKind::{ClientDisconnect, HandleClose, HandleOpen, RequestStart, ResponseSent};
     let mut ids = BTreeMap::new();
-    let mut handles = BTreeMap::new();
+    let mut net_handles = BTreeMap::new();
+    let mut open_net = BTreeSet::new();
+    let mut open_other = BTreeMap::<LogicalHandle, BTreeMap<&str, usize>>::new();
     for event in &archive.events {
         if event.kind == RunEventKind::RecordGap {
             return archive.clone();
         }
         *ids.entry(event.request_id.as_str()).or_insert(0usize) += 1;
-        if let Some(handle) = event.handle {
-            *handles.entry(handle).or_insert(0usize) += 1;
+        let Some(handle) = event.handle else { continue };
+        let kind = event.payload.get("handle_kind").and_then(Json::as_str);
+        let is_net = matches!(event.kind, RequestStart | ResponseSent | ClientDisconnect)
+            || kind == Some("NetConn");
+        let is_other = kind.is_some_and(|k| k != "NetConn");
+        if event.kind == HandleOpen {
+            if kind == Some("NetConn") {
+                open_net.insert(handle);
+            } else if let Some(other) = kind {
+                *open_other
+                    .entry(handle)
+                    .or_default()
+                    .entry(other)
+                    .or_insert(0usize) += 1;
+            }
+        }
+        // Separate handle tables reuse (gen, slot). Only ignore events provably
+        // scoped to another open family (DbConn/DbStmt/DbTx) — either via
+        // `handle_kind != "NetConn"` or DB-specific event/payload fields from
+        // `slime-rt-record` — never an unattributed event while `DbConn` is open.
+        let is_db_event = matches!(
+            event.kind,
+            RunEventKind::TxPrestate | RunEventKind::TxCommitIntent | RunEventKind::TxOutcome
+        ) || (event.kind == RunEventKind::CapCall
+            && event.payload.get("stmt").is_some()
+            && event.payload.get("tx").is_some()
+            && event.payload.get("db_err").is_some());
+        let is_proven_other = is_other
+            || (!open_net.contains(&handle)
+                && open_other.contains_key(&handle)
+                && is_db_event);
+        if is_net || !is_proven_other {
+            *net_handles.entry(handle).or_insert(0usize) += 1;
+        }
+        if event.kind == HandleClose {
+            if kind == Some("NetConn") {
+                open_net.remove(&handle);
+            } else if let Some(other) = kind {
+                if let Some(families) = open_other.get_mut(&handle) {
+                    if let Some(depth) = families.get_mut(other) {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            families.remove(other);
+                        }
+                    }
+                    if families.is_empty() {
+                        open_other.remove(&handle);
+                    }
+                }
+            }
         }
     }
 
     let mut remove = BTreeSet::new();
-    for events in archive.events.windows(4) {
+    for (i, events) in archive.events.windows(4).enumerate() {
         let [open, start, reply, close] = events else { continue };
         let Some(handle) = open.handle else { continue };
         let id = start.request_id.as_str();
@@ -2311,7 +2380,7 @@ fn reduce_optional_gets(
             || reply.kind != ResponseSent || close.kind != HandleClose
             || !open.request_id.is_empty() || id.is_empty() || selected.contains(id)
             || reply.request_id != id || close.request_id != id || ids[id] != 3
-            || handles[&handle] != 4 || events.iter().any(|e| e.handle != Some(handle))
+            || net_handles[&handle] != 4 || events.iter().any(|e| e.handle != Some(handle))
             || [open, close].iter().any(|e| e.payload.get("handle_kind").and_then(Json::as_str) != Some("NetConn"))
         {
             continue;
@@ -2325,11 +2394,16 @@ fn reduce_optional_gets(
         if reply.payload.get("status").and_then(Json::as_i64) == Some(*status)
             && !contract.expected_response_contains.iter().any(|needle| response.contains(needle))
         {
-            remove.insert(handle);
+            remove.extend(i..i + 4);
         }
     }
     let mut out = archive.clone();
-    out.events.retain(|event| !event.handle.is_some_and(|h| remove.contains(&h)));
+    let mut idx = 0usize;
+    out.events.retain(|_| {
+        let keep = !remove.contains(&idx);
+        idx += 1;
+        keep
+    });
     out
 }
 
@@ -2557,12 +2631,15 @@ pub fn preserve_contract_causal_requests(
     if kept_reqs.is_empty() {
         return archive.clone();
     }
+    let orig_contiguous = is_seq_contiguous(&archive.events);
+    let orig_len = archive.events.len();
     let mut out = archive.clone();
     out.events.retain(|ev| {
         ev.kind == RunEventKind::TxPrestate
             || ev.request_id.is_empty()
             || kept_reqs.contains(&ev.request_id)
     });
+    renumber_if_pruned(&mut out.events, orig_contiguous, orig_len);
     out
 }
 

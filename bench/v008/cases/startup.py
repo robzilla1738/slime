@@ -19,8 +19,9 @@ def run(slime, work):
     # The writer and listener both wait for readiness. No sender can make progress.
     source = work / "stalled.slime"
     source.write_text(src.replace(ready, '''    Console.eprintln("private-payload")
-    let _ = ready_ch.recv_wait(max_dl)
+    let _ = ready_ch.recv_wait(Clock.deadline_after_ns(60000000000u64))
 ''' + ready))
+    (work / "slime.toml").write_text('[package]\nname = "stalled"\nedition = "0.4"\n')
     subprocess.run([slime, "build", source, "--backend", "native", "--release",
                     "--record-runtime", "-o", work], check=True, timeout=180)
     result = subprocess.run(
