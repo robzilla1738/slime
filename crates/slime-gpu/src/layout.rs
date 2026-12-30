@@ -1171,7 +1171,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         .map(|stage| referenced_globals_for_stage(module, Some(stage)));
     let entry_globals: Vec<_> = module.functions.iter().enumerate()
         .filter(|(_, f)| f.stage.is_some())
-        .map(|(index, f)| (f.name.clone(), referenced_globals_from(module, vec![GpuFuncId(index as u32)])))
+        .map(|(index, f)| (unmangle_entry_name(&f.name), referenced_globals_from(module, vec![GpuFuncId(index as u32)])))
         .collect();
     let mut uniforms = Vec::new();
     let mut storage_columns = Vec::new();

@@ -317,6 +317,43 @@ fn cancel_if_parent_stopped(ctx: *mut JitContext, scope: &ScopeRuntime) {
     }
 }
 
+// A parent fiber waiting in a nested `tasks` block yields back to the pool, so
+// it cannot wake to lend itself workers if synchronous children occupy every
+// pool thread. The root driver (`fiber_tid.is_none()`) monitors all live scopes.
+fn lend_stalled_scope_workers(
+    sync: &Arc<JitSyncState>,
+    current: &Arc<ScopeRuntime>,
+    progress: &mut HashMap<u64, (usize, Instant)>,
+    extra_workers: &mut Vec<std::thread::JoinHandle<()>>,
+) -> Result<(), &'static str> {
+    let mut scopes = snapshot_scopes(sync, current);
+    scopes.sort_unstable_by_key(|a| std::cmp::Reverse(a.id));
+    progress.retain(|id, _| scopes.iter().any(|s| s.id == *id));
+    let now = Instant::now();
+    for s in scopes {
+        let inner = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.live == 0 {
+            continue;
+        }
+        let entry = progress.entry(s.id).or_insert((inner.live, now));
+        if entry.0 != inner.live {
+            *entry = (inner.live, now);
+            continue;
+        }
+        if now.duration_since(entry.1) < Duration::from_millis(2) {
+            continue;
+        }
+        entry.1 = now;
+        if let Some(task_scope) = inner.scope.as_ref().filter(|ts| ts.has_queued_tasks()) {
+            let handle = task_scope
+                .spawn_scope_worker()
+                .map_err(|_| "task deadlock: could not start an extra task worker")?;
+            extra_workers.push(handle);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn close_scope_and_finalize(
     ctx: *mut JitContext,
@@ -328,6 +365,8 @@ fn close_scope_and_finalize(
     fiber_tid: Option<TaskId>,
     extra_join: &str,
 ) -> i32 {
+    let mut extra_workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut scope_progress: HashMap<u64, (usize, Instant)> = HashMap::new();
     loop {
         let (live, wait_gen) = {
             let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,14 +377,25 @@ fn close_scope_and_finalize(
         }
         if fiber_tid.is_some() {
             cancel_if_parent_stopped(ctx, &scope);
-        } else if scope.failed.load(Ordering::Acquire) == 0 {
-            if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, extra_join) {
-                abort_deadlock(&sync, &scope, &report);
+        } else {
+            if scope.failed.load(Ordering::Acquire) == 0 {
+                if let Some(report) = detect_task_deadlock(&sync, &scope, wait_gen, extra_join) {
+                    abort_deadlock(&sync, &scope, &report);
+                    continue;
+                }
+            }
+            if let Err(msg) =
+                lend_stalled_scope_workers(&sync, &scope, &mut scope_progress, &mut extra_workers)
+            {
+                abort_deadlock(&sync, &scope, msg);
                 continue;
             }
         }
         let label = format!("join of scope #{scope_id}");
         park_scope_tick(ctx, &scope, fiber_tid, &label, wait_gen);
+    }
+    for handle in extra_workers {
+        let _ = handle.join();
     }
     let task_scope = {
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());

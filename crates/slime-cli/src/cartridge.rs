@@ -249,20 +249,34 @@ struct AppleSlice {
     name: &'static str,
     triple: &'static str,
     sdk_path: String,
+    is_host: bool,
 }
 
-fn detect_apple_slices() -> Vec<AppleSlice> {
-    let candidates = [
-        ("macos-arm64", "macosx", "arm64-apple-macos14.0"),
-        ("ios-arm64", "iphoneos", "arm64-apple-ios16.0"),
+fn apple_host_slice(is_x86_64: bool) -> (&'static str, &'static str, &'static str) {
+    if is_x86_64 {
+        ("macos-x86_64", "macosx", "x86_64-apple-macos14.0")
+    } else {
+        ("macos-arm64", "macosx", "arm64-apple-macos14.0")
+    }
+}
+
+fn apple_slice_candidates(is_x86_64: bool) -> [(&'static str, &'static str, &'static str, bool); 3] {
+    let (name, sdk, triple) = apple_host_slice(is_x86_64);
+    [
+        (name, sdk, triple, true),
+        ("ios-arm64", "iphoneos", "arm64-apple-ios16.0", false),
         (
             "ios-arm64-simulator",
             "iphonesimulator",
             "arm64-apple-ios16.0-simulator",
+            false,
         ),
-    ];
+    ]
+}
+
+fn detect_apple_slices() -> Vec<AppleSlice> {
     let mut slices = Vec::new();
-    for (name, sdk, triple) in candidates {
+    for (name, sdk, triple, is_host) in apple_slice_candidates(cfg!(target_arch = "x86_64")) {
         if let Ok(out) = ProcessCommand::new("xcrun")
             .args(["--sdk", sdk, "--show-sdk-path"])
             .output()
@@ -274,12 +288,23 @@ fn detect_apple_slices() -> Vec<AppleSlice> {
                         name,
                         triple,
                         sdk_path,
+                        is_host,
                     });
                 }
             }
         }
     }
     slices
+}
+
+#[test]
+fn apple_slices_match_host_macos_arch() {
+    let arm64 = apple_slice_candidates(false);
+    assert_eq!(arm64[0], ("macos-arm64", "macosx", "arm64-apple-macos14.0", true));
+    assert!(!arm64[1].3 && !arm64[2].3);
+    let x86_64 = apple_slice_candidates(true);
+    assert_eq!(x86_64[0], ("macos-x86_64", "macosx", "x86_64-apple-macos14.0", true));
+    assert!(!x86_64[1].3 && !x86_64[2].3);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,7 +365,7 @@ pub(crate) fn build_swift_cartridge(
             let hdir = sdir.join("headers");
             fs::create_dir_all(&hdir)
                 .map_err(|e| format!("failed to create slice dir {}: {e}", hdir.display()))?;
-            let slice_cpu = if target_cpu == slime_llvm::TargetCpu::Native && slice.name != "macos-arm64" {
+            let slice_cpu = if target_cpu == slime_llvm::TargetCpu::Native && !slice.is_host {
                 slime_llvm::TargetCpu::Generic
             } else {
                 target_cpu
@@ -370,7 +395,7 @@ pub(crate) fn build_swift_cartridge(
             let ll = sdir.join(format!("{stem}.ll"));
             fs::write(&ll, &lib_ir)
                 .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
-            if emit_llvm && slice.name == "macos-arm64" {
+            if emit_llvm && slice.is_host {
                 let out_ll = out_dir.join(format!("{stem}.ll"));
                 fs::write(&out_ll, &lib_ir)
                     .map_err(|e| format!("failed to write {}: {e}", out_ll.display()))?;
@@ -437,7 +462,7 @@ pub(crate) fn build_swift_cartridge(
                 .arg("-headers")
                 .arg(&hdir);
 
-            if primary_obj.is_none() || slice.name == "macos-arm64" {
+            if primary_obj.is_none() || slice.is_host {
                 let saved = out_dir.join(format!("lib{stem}.o"));
                 fs::copy(&obj, &saved)
                     .map_err(|e| format!("failed to copy {}: {e}", saved.display()))?;

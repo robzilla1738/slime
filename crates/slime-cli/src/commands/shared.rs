@@ -631,7 +631,10 @@ pub(crate) fn build_native_harness(
 }
 
 pub(crate) fn inject_native_runtime_init(harness: String, llvm_ir: &str, record: bool) -> String {
-    let uses_process = llvm_ir.contains("@slime_cap_process_");
+    let uses_process = slime_llvm::driver::ir_referenced_symbols(llvm_ir)
+        .range("slime_cap_process_"..)
+        .next()
+        .is_some_and(|sym| sym.starts_with("slime_cap_process_"));
     if (!uses_process && !record) || harness.is_empty() {
         return harness;
     }
