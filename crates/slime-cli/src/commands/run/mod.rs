@@ -16,7 +16,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
       --grant-fs-ro               Make the preceding --grant-fs read-only
       --grant-net SPEC            Allow loopback, 127.0.0.1:PORT, listen:IP:PORT|*, or connect:HOST:PORT|* (repeatable)
       --grant-db PATH             Allow one database, a directory ending in / or :memory:
-      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --io-mode os|memory|recorded|failing  OS by default. Non-OS modes require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)
       --replay-io PATH            Supply the transcript for --io-mode recorded
     Examples
@@ -43,7 +43,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--record-out"##], value: Some(r##"PATH"##), help: r##"Recording output path"## },
         OptionSpec { flags: &[r##"--record-clock"##], value: None, help: r##"Record VM clock reads"## },
         OptionSpec { flags: &[r##"--no-record"##], value: None, help: r##"Disable automatic crash recording"## },
-        OptionSpec { flags: &[r##"--io-mode"##], value: Some(r##"os|memory|recorded"##), help: r##"Provider I/O mode"## },
+        OptionSpec { flags: &[r##"--io-mode"##], value: Some(r##"os|memory|recorded|failing"##), help: r##"Provider I/O mode"## },
         OptionSpec { flags: &[r##"--grant-fs"##], value: Some(r##"DIR"##), help: r##"Read-write filesystem grant"## },
         OptionSpec { flags: &[r##"--grant-fs-ro"##], value: None, help: r##"Make preceding filesystem grant read-only"## },
         OptionSpec { flags: &[r##"--grant-net"##], value: Some(r##"SPEC"##), help: r##"Network grant (repeatable)"## },

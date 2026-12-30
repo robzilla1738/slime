@@ -390,3 +390,93 @@ fn one_slime_parser_runs_across_memory_file_network_and_replay() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn slime_fix_edition_05_rewrites_console_uses_idempotently() {
+    let dir = std::env::temp_dir().join(format!("slime_l06_fix_console_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"console_mig\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write manifest");
+    fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    let lib = dir.join("src/lib.slime");
+    fs::write(
+        &lib,
+        r#"struct Logger {}
+impl Logger {
+    fn emit(self) {
+        println("hi")
+    }
+}
+
+pub fn greet() {
+    println("hello")
+}
+
+pub fn via_method(l: Logger) {
+    l.emit()
+}
+
+pub fn pure_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+"#,
+    )
+    .expect("write lib");
+
+    // Fails Edition 0.5 check before `slime fix --edition 0.5`.
+    let before = Command::new(slime_bin())
+        .args(["check", dir.to_str().expect("utf8")])
+        .output()
+        .expect("check before");
+    assert!(
+        !before.status.success(),
+        "expected Console E0315 before fix: {}{}",
+        String::from_utf8_lossy(&before.stdout),
+        String::from_utf8_lossy(&before.stderr)
+    );
+
+    // Run `slime fix --edition 0.5`.
+    let fixed = Command::new(slime_bin())
+        .args(["fix", lib.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix");
+    assert!(
+        fixed.status.success(),
+        "slime fix failed: {}{}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    let after_src = fs::read_to_string(&lib).expect("read fixed lib");
+    assert!(
+        after_src.contains("pub fn greet() uses { Console }")
+            && after_src.contains("pub fn via_method(l: Logger) uses { Console }")
+            && after_src.contains("pub fn pure_add(a: i32, b: i32) -> i32 {"),
+        "unexpected rewritten source:\n{after_src}"
+    );
+
+    // Second run must be a no-op (idempotent).
+    let second = Command::new(slime_bin())
+        .args(["fix", lib.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix second");
+    assert!(second.status.success());
+    assert_eq!(fs::read_to_string(&lib).expect("read second"), after_src);
+
+    // Package now passes Edition 0.5 check cleanly.
+    let after = Command::new(slime_bin())
+        .args(["check", dir.to_str().expect("utf8")])
+        .output()
+        .expect("check after");
+    assert!(
+        after.status.success(),
+        "expected clean Edition 0.5 check after fix: {}{}",
+        String::from_utf8_lossy(&after.stdout),
+        String::from_utf8_lossy(&after.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

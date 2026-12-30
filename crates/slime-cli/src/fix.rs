@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use slime_db::SlimeDb;
 use slime_diagnostics::{
     apply_non_overlapping_edits, synthesize_edition_05_brace_edits, synthesize_suggestions,
-    Diagnostic, FixContext, Severity, SourceMap, Suggestion,
+    Applicability, Diagnostic, FixContext, Severity, SourceMap, Span, Suggestion,
 };
 use slime_lower::BuildProfile;
 use slime_syntax::Edition;
@@ -355,6 +355,28 @@ fn fix_with_checker(
                 } else {
                     skipped += accepted.len();
                 }
+            }
+        }
+        let (console_candidate, console_edits) =
+            slime_check::rewrite_console_uses(&current, Edition::V05);
+        if !console_edits.is_empty() && console_candidate != current {
+            let (_, cand_diags) = check_fn(&console_candidate);
+            let cand_errors = error_count(&cand_diags);
+            if cand_errors <= current_errors {
+                let mut csm = SourceMap::new();
+                let cfid = csm.add_file(file_name, &current);
+                edition_edits += console_edits.len();
+                applied.extend(console_edits.into_iter().map(|e| Suggestion {
+                    span: Span::new(cfid, e.span.start, e.span.end),
+                    replacement: e.replacement,
+                    message: format!("add `Console` effect to `pub fn {}`", e.fn_name),
+                    applicability: Applicability::MachineApplicable,
+                }));
+                current = console_candidate;
+                current_diags = cand_diags;
+                current_errors = cand_errors;
+            } else {
+                skipped += console_edits.len();
             }
         }
     }
