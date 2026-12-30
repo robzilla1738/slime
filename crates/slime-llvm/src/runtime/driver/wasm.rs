@@ -212,19 +212,13 @@ fn link_wasm(
         }
         Ok(obj)
     };
-    // LLVM can also recognize a checked multiply from a plain mul and
-    // division guard, introducing __multi3 during optimization. The linker
-    // garbage-collects the helper when the final code does not need it.
-    if llvm_ir.contains(" mul i64 ")
-        || ["smul", "umul"].iter().any(|op| {
-            llvm_ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64("))
-        })
-    {
-        let helper = tmp.join("wasm_multi3.c");
-        fs::write(&helper, include_bytes!("../../wasm_multi3.c"))
-            .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
-        cmd.arg(compile_c(&helper, &[])?);
-    }
+    // Always stage wasm_multi3.c: LLVM can introduce __multi3 from mul nuw/nsw,
+    // i128 arithmetic, or optimizer-recognized checked multiplies (e.g. par for
+    // over u64). wasm-ld --gc-sections drops the helper when unused.
+    let helper = tmp.join("wasm_multi3.c");
+    fs::write(&helper, include_bytes!("../../wasm_multi3.c"))
+        .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
+    cmd.arg(compile_c(&helper, &[])?);
     let (cr_sources, cr_flags) = crate::wasm_math::prepare_cr(&tmp, llvm_ir)
         .map_err(|e| CodegenError::new(format!("cannot stage wasm math sources: {e}")))?;
     for src in cr_sources {

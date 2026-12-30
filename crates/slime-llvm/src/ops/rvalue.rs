@@ -642,7 +642,7 @@ impl<'a> FnEmitter<'a> {
                 let elem_ty = self.m.table_types[etid.index()].elem_ty.clone();
                 if matches!(elem_ty, Type::Struct(_)) {
                     return Err(CodegenError::new(
-                        "TableGetMut on multi-column SoA struct tables requires TableRetainMut or TablePairMut in v0.1 LLVM emitter",
+                        "E0426: TableGetMut on multi-column SoA struct tables requires TableRetainMut or TablePairMut in v0.1 LLVM emitter",
                     ));
                 }
                 let (h, _) = self.eval_operand(handle)?;

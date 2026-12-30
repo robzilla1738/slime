@@ -6,6 +6,7 @@ pub(crate) mod place;
 pub(crate) mod rvalue;
 pub(crate) mod slow_loop;
 pub(crate) mod stmt;
+pub(crate) mod table_gen;
 pub(crate) mod term;
 pub(crate) mod traps;
 pub(crate) mod view;
