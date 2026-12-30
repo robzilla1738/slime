@@ -270,6 +270,12 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Const(self.lower_literal(lit, inner.id, expr.span, true));
         }
         let operand = self.lower_expr(bc, inner);
+        let source = self.check.expr_types.get(&inner.id);
+        if *op == UnaryOp::Neg {
+            if let Some(is_bf16) = numeric::half_float::is_half_ty(source) {
+                return self.half_neg(bc, is_bf16, operand, span);
+            }
+        }
         let ty = self.operand_ty(&bc.func, &operand);
         let uop = match op {
             UnaryOp::Neg if ty.is_float() => UnOp::FNeg,
@@ -278,7 +284,6 @@ impl<'a> MirLowerCtx<'a> {
             UnaryOp::Not => UnOp::Not,
             UnaryOp::BitNot => UnOp::BitNot,
         };
-        let source = self.check.expr_types.get(&inner.id);
         if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source, &ty) {
             return vectors::unary(bc, *elem.clone(), *n, uop, operand, span);
         }
@@ -479,6 +484,23 @@ impl<'a> MirLowerCtx<'a> {
         }
         let l = self.lower_expr(bc, lhs);
         let r = self.lower_expr(bc, rhs);
+        if let Some(is_bf16) = numeric::half_float::is_half_ty(l_chk.as_ref()) {
+            let bop = match op {
+                BinaryOp::Add => BinOp::FAdd,
+                BinaryOp::Sub => BinOp::FSub,
+                BinaryOp::Mul => BinOp::FMul,
+                BinaryOp::Div => BinOp::FDiv,
+                BinaryOp::Rem => BinOp::FRem,
+                BinaryOp::Eq => BinOp::Eq,
+                BinaryOp::Ne => BinOp::Ne,
+                BinaryOp::Lt => BinOp::Lt,
+                BinaryOp::Le => BinOp::Le,
+                BinaryOp::Gt => BinOp::Gt,
+                BinaryOp::Ge => BinOp::Ge,
+                _ => return self.unsupported_value(span, "unsupported operator on half float"),
+            };
+            return self.half_binary(bc, is_bf16, bop, l, r, span);
+        }
         let lty = self.operand_ty(&bc.func, &l);
         let rty = self.operand_ty(&bc.func, &r);
         if *op == BinaryOp::Mul {

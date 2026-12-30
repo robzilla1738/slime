@@ -438,6 +438,7 @@ impl Checker<'_> {
                 }
                 (Ty::Float(fty), "from_bits") => {
                     let expected = match fty {
+                        FloatTy::F16 | FloatTy::Bf16 => Ty::Int(IntTy::U16),
                         FloatTy::F32 => Ty::Int(IntTy::U32),
                         FloatTy::F64 => Ty::Int(IntTy::U64),
                     };
@@ -870,7 +871,7 @@ impl Checker<'_> {
             | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" | "to_u32");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
-        let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f32" | "to_f64");
+        let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f16" | "to_bf16" | "to_f32" | "to_f64");
         if (float_method && float_receiver) || (scalar_method && (integer_receiver || float_receiver)) {
             let arity = match method {
                 "pow" | "min" | "max" | "atan2" | "hypot" => 1,
@@ -894,6 +895,8 @@ impl Checker<'_> {
             return match method {
                 "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" => Ty::Int(IntTy::I32),
                 "to_u32" => Ty::Int(IntTy::U32),
+                "to_f16" => Ty::Float(FloatTy::F16),
+                "to_bf16" => Ty::Float(FloatTy::Bf16),
                 "to_f32" => Ty::Float(FloatTy::F32),
                 "to_f64" => Ty::Float(FloatTy::F64),
                 _ => resolved,

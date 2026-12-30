@@ -557,7 +557,17 @@ impl<'a> MirLowerCtx<'a> {
                             let cur_ty = self.place_ty(&bc.func, &place);
                             let rhs_ty = self.operand_ty(&bc.func, &rhs);
                             let source_ty = self.check.expr_types.get(&target.id);
-                            if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source_ty, &cur_ty) {
+                            if let Some(is_bf16) = numeric::half_float::is_half_ty(source_ty) {
+                                let bop = match other {
+                                    AssignOp::AddAssign => BinOp::FAdd,
+                                    AssignOp::SubAssign => BinOp::FSub,
+                                    AssignOp::MulAssign => BinOp::FMul,
+                                    AssignOp::DivAssign => BinOp::FDiv,
+                                    AssignOp::RemAssign => BinOp::FRem,
+                                    _ => return,
+                                };
+                                self.half_binary(bc, is_bf16, bop, cur_op, rhs, span)
+                            } else if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source_ty, &cur_ty) {
                                 let bop = assign_op_to_binop(*other, elem, elem);
                                 vectors::binary(bc, *elem.clone(), *n, bop, (cur_op, cur_ty), (rhs, rhs_ty), span)
                             } else {
@@ -811,8 +821,14 @@ impl<'a> MirLowerCtx<'a> {
                 // Parse the unsigned magnitude and apply the sign before
                 // conversion, so -2^63 never needs a positive i64 temporary.
                 let magnitude = u64::from_str_radix(&text.replace('_', ""), base.radix()).ok();
-                if magnitude == Some(0) && matches!(ty, Ty::Float(FloatTy::F32)) {
-                    return ConstValue::F32(if negated { -0.0 } else { 0.0 });
+                if magnitude == Some(0) {
+                    match ty {
+                        Ty::Float(FloatTy::F16) => return ConstValue::U32(if negated { 0x8000 } else { 0 }),
+                        Ty::Float(FloatTy::Bf16) => return ConstValue::U32(if negated { 0x8000 } else { 0 }),
+                        Ty::Float(FloatTy::F32) => return ConstValue::F32(if negated { -0.0 } else { 0.0 }),
+                        Ty::Float(FloatTy::F64) => return ConstValue::F64(if negated { -0.0 } else { 0.0 }),
+                        _ => {}
+                    }
                 }
                 let value = magnitude.and_then(|m| {
                     let n = if negated { -i128::from(m) } else { i128::from(m) };
@@ -839,7 +855,15 @@ impl<'a> MirLowerCtx<'a> {
             }
             Literal::Float { text, suffix } => {
                 let clean = text.replace('_', "");
-                if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
+                if matches!(suffix.as_deref(), Some("f16" | "bf16"))
+                    || matches!(ty, Ty::Float(FloatTy::F16 | FloatTy::Bf16))
+                {
+                    let is_bf16 = suffix.as_deref() == Some("bf16")
+                        || matches!(ty, Ty::Float(FloatTy::Bf16));
+                    let value = clean.parse::<f64>().unwrap_or(0.0);
+                    let signed = if negated { -value } else { value };
+                    ConstValue::U32(numeric::half_float::f64_to_half_bits(signed, is_bf16))
+                } else if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
                     let value = clean.parse::<f64>().unwrap_or(0.0);
                     ConstValue::F64(if negated { -value } else { value })
                 } else {

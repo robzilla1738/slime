@@ -118,6 +118,18 @@ impl<'a> MirLowerCtx<'a> {
             && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_)))
         {
             match self.check.expr_types.get(&call_hir_id) {
+                Some(Ty::Float(FloatTy::F16 | FloatTy::Bf16)) => {
+                    let val = self.lower_expr(bc, &args[0].value);
+                    return bc.value(
+                        Type::U32,
+                        Rvalue::BinaryOp {
+                            op: BinOp::BitAnd,
+                            lhs: val,
+                            rhs: Operand::Const(ConstValue::U32(0xffff)),
+                        },
+                        span,
+                    );
+                }
                 Some(Ty::Float(FloatTy::F32)) => {
                     let val = self.lower_expr(bc, &args[0].value);
                     return emit_cast(bc, CastKind::BitsToF32, val, Type::F32, span);
@@ -1153,6 +1165,13 @@ impl<'a> MirLowerCtx<'a> {
         // Vector, wrapping, saturating, checked, math, and Option/Result instance methods.
         // Share comparison semantics and left-to-right evaluation with the
         // free functions, including when a later argument mutates the receiver.
+        if let Some(is_bf16) = numeric::half_float::is_half_ty(self.check.expr_types.get(&base.id)) {
+            let recv = self.lower_expr(bc, base);
+            if let Some(value) = self.lower_half_method(bc, is_bf16, method, recv, args, span) {
+                return value;
+            }
+            return self.unsupported_value(span, &format!("unsupported half-float method `{method}`"));
+        }
         if matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(_) | Ty::Float(_))) {
             if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnAtan
@@ -1327,6 +1346,9 @@ impl<'a> MirLowerCtx<'a> {
                     };
                     return self.lower_display_value(bc, recv, rty, &inner, span);
                 }
+            }
+            ("to_f16" | "to_bf16", t) if (t.is_float() || t.is_int()) && args.is_empty() => {
+                return self.lower_to_half(bc, method == "to_bf16", recv, rty, span);
             }
             ("to_f32", Type::F32) | ("to_f64", Type::F64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),

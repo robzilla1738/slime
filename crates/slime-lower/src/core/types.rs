@@ -388,6 +388,7 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::I64 => Type::I64,
                     BuiltinSym::U8 | BuiltinSym::U16 | BuiltinSym::U32 | BuiltinSym::Usize => Type::U32,
                     BuiltinSym::U64 => Type::U64,
+                    BuiltinSym::F16 | BuiltinSym::Bf16 => Type::U32,
                     BuiltinSym::F32 => Type::F32,
                     BuiltinSym::F64 => Type::F64,
                     BuiltinSym::Vec2f | BuiltinSym::Vec2i | BuiltinSym::Vec2u
@@ -670,6 +671,7 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Int(IntTy::I64) => Type::I64,
             Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::Usize) => Type::U32,
             Ty::Int(IntTy::U64) => Type::U64,
+            Ty::Float(FloatTy::F16 | FloatTy::Bf16) => Type::U32,
             Ty::Float(FloatTy::F32) => Type::F32,
             Ty::Float(FloatTy::F64) => Type::F64,
             Ty::Vec(slime_check::VecElem::I32, n) => Type::Array(Box::new(Type::I32), u32::from(*n)),

@@ -1,5 +1,6 @@
 //! Preserve the declared bit width when MIR uses a wider carrier.
 use super::*;
+pub(crate) mod half_float;
 pub(crate) mod int_methods;
 pub(crate) mod ops;
 

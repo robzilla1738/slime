@@ -822,10 +822,11 @@ impl MirLowerCtx<'_> {
                     |b| b.value(Type::F64, Rvalue::UnaryOp { op: UnOp::FNeg, operand: Operand::copy_local(acc) }, span),
                     |_| Operand::copy_local(acc),
                 );
-                let final_f = if *ft == FloatTy::F64 {
-                    signed_f
-                } else {
-                    emit_cast(bc, CastKind::F64ToF32, signed_f, Type::F32, span)
+                let final_f = match *ft {
+                    FloatTy::F64 => signed_f,
+                    FloatTy::F32 => emit_cast(bc, CastKind::F64ToF32, signed_f, Type::F32, span),
+                    FloatTy::F16 => self.f64_to_half(bc, false, signed_f, span),
+                    FloatTy::Bf16 => self.f64_to_half(bc, true, signed_f, span),
                 };
                 bc.emit(Statement::Assign { place: Place::local(parsed), rvalue: Rvalue::Use(final_f), span });
                 bc.jumps(ok_bb);

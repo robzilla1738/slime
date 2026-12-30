@@ -136,6 +136,10 @@ impl IntTy {
 /// Floating-point primitive widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatTy {
+    /// `f16` (IEEE-754 binary16)
+    F16,
+    /// `bf16` (bfloat16)
+    Bf16,
     /// `f32`
     F32,
     /// `f64`
@@ -146,6 +150,8 @@ impl FloatTy {
     /// Returns the Slime surface name.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::F16 => "f16",
+            Self::Bf16 => "bf16",
             Self::F32 => "f32",
             Self::F64 => "f64",
         }
@@ -154,6 +160,8 @@ impl FloatTy {
     /// Parses a float literal suffix.
     pub fn from_suffix(s: &str) -> Option<Self> {
         match s {
+            "f16" => Some(Self::F16),
+            "bf16" => Some(Self::Bf16),
             "f32" => Some(Self::F32),
             "f64" => Some(Self::F64),
             _ => None,
@@ -561,6 +569,8 @@ impl Ty {
             BuiltinSym::U32 => Self::Int(IntTy::U32),
             BuiltinSym::U64 => Self::Int(IntTy::U64),
             BuiltinSym::Usize => Self::Int(IntTy::Usize),
+            BuiltinSym::F16 => Self::Float(FloatTy::F16),
+            BuiltinSym::Bf16 => Self::Float(FloatTy::Bf16),
             BuiltinSym::F32 => Self::Float(FloatTy::F32),
             BuiltinSym::F64 => Self::Float(FloatTy::F64),
             BuiltinSym::Char => Self::Char,
@@ -1460,6 +1470,8 @@ pub fn builtin_method_owner(ty: &Ty) -> Option<(BuiltinSym, Vec<Ty>)> {
             },
             Vec::new(),
         ),
+        Ty::Float(FloatTy::F16) => (BuiltinSym::F16, Vec::new()),
+        Ty::Float(FloatTy::Bf16) => (BuiltinSym::Bf16, Vec::new()),
         Ty::Float(FloatTy::F32) => (BuiltinSym::F32, Vec::new()),
         Ty::Float(FloatTy::F64) => (BuiltinSym::F64, Vec::new()),
         Ty::Vec(VecElem::F32, 2) => (BuiltinSym::Vec2f, Vec::new()),

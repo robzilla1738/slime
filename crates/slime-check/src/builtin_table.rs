@@ -150,6 +150,8 @@ impl Checker<'_> {
             "U32" | "u32" => Ty::Int(IntTy::U32),
             "U64" | "u64" => Ty::Int(IntTy::U64),
             "Usize" | "usize" => Ty::Int(IntTy::Usize),
+            "F16" | "f16" => Ty::Float(FloatTy::F16),
+            "Bf16" | "bf16" => Ty::Float(FloatTy::Bf16),
             "F32" | "f32" => Ty::Float(FloatTy::F32),
             "F64" | "f64" => Ty::Float(FloatTy::F64),
             "Self" => b.self_ty.clone(),

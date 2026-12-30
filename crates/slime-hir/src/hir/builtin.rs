@@ -70,6 +70,10 @@ pub enum BuiltinSym {
     U64,
     /// `usize`
     Usize,
+    /// `f16` (IEEE-754 binary16)
+    F16,
+    /// `bf16` (bfloat16)
+    Bf16,
     /// `f32`
     F32,
     /// `f64`
@@ -405,6 +409,8 @@ impl BuiltinSym {
             "u32" => Self::U32,
             "u64" => Self::U64,
             "usize" => Self::Usize,
+            "f16" => Self::F16,
+            "bf16" => Self::Bf16,
             "f32" => Self::F32,
             "f64" => Self::F64,
             "char" => Self::Char,
