@@ -138,6 +138,28 @@ pub(crate) fn cmd_bind(
     Ok(0)
 }
 
+pub(crate) fn cmd_verify(
+    target: Option<&str>,
+    strict: bool,
+    forbid_trusted: bool,
+    json: bool,
+) -> Result<i32, String> {
+    let path = Path::new(target.unwrap_or("."));
+    let report = slime_pkg::verify_trust_path(
+        path,
+        slime_pkg::TrustVerifyOptions {
+            strict,
+            forbid_trusted,
+        },
+    )?;
+    if json {
+        print!("{}", slime_pkg::format_trust_verify_json(&report));
+    } else {
+        print!("{}", slime_pkg::format_trust_verify_human(&report));
+    }
+    Ok(if report.passed(strict) { 0 } else { 1 })
+}
+
 pub(crate) fn cmd_audit(target: Option<&str>, json: bool) -> Result<i32, String> {
     let path = target.unwrap_or(".");
     let (report, links) = audit_target_with_links(path)?;

@@ -172,3 +172,84 @@ fn workspace_forbid_trusted_and_audit_counts_enforced() {
     assert!(audit_out.contains("\"trusted_package_count\": 1"), "{audit_out}");
     assert!(audit_out.contains("\"total_raw_ptr_count\": 1"), "{audit_out}");
 }
+
+#[test]
+fn safe_wrapper_package_isolates_trusted_linear_handle_from_ordinary_consumer() {
+    let tmp = TempDir::new("safe_wrapper");
+    let wrapper = tmp.0.join("ring_wrap");
+    write_file(
+        &wrapper.join("slime.toml"),
+        "[package]\nname = \"ring_wrap\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\n",
+    );
+    write_file(
+        &wrapper.join("src/lib.slime"),
+        concat!(
+            "// @slime-obligation(id=\"wrap.dma\", kind=\"dma_handoff\", expr=\"from=CPU_OWNED,to=DEVICE_SUBMITTED\")\n",
+            "// @slime-obligation(id=\"wrap.linear\", kind=\"pinning\", expr=\"linear handle prevents stale close\", witness=\"close_ring\")\n",
+            "@linear\n",
+            "pub struct RingHandle { id: u64 }\n",
+            "pub fn open_ring(id: u64) -> RingHandle { RingHandle { id: id } }\n",
+            "pub fn close_ring(take h: RingHandle) -> u64 { let RingHandle { id } = h; id }\n",
+        ),
+    );
+
+    let consumer_ok = tmp.0.join("app_ok");
+    write_file(
+        &consumer_ok.join("slime.toml"),
+        "[package]\nname = \"app_ok\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[dependencies.ring_wrap]\npath = \"../ring_wrap\"\nallow_trusted = true\n",
+    );
+    write_file(
+        &consumer_ok.join("src/lib.slime"),
+        "use ring_wrap.{open_ring, close_ring}\npub fn main() -> i32 { let h = open_ring(7u64); if close_ring(take h) == 7u64 { 0 } else { 1 } }\n",
+    );
+    let ok = Command::new(slime_bin())
+        .args(["verify", p(&consumer_ok), "--strict", "--json"])
+        .output()
+        .expect("verify safe consumer");
+    assert!(
+        ok.status.success(),
+        "safe consumer failed verify:\n{}\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_json = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_json.contains("\"total_trusted_packages\": 1"), "{ok_json}");
+    assert!(ok_json.contains("\"proven_count\": 1"), "{ok_json}");
+    assert!(ok_json.contains("\"runtime_checked_count\": 1"), "{ok_json}");
+
+    // Forbid-trusted flag blocks even allowed trusted dependencies.
+    let banned = Command::new(slime_bin())
+        .args(["verify", p(&consumer_ok), "--forbid-trusted", "--json"])
+        .output()
+        .expect("verify with --forbid-trusted");
+    assert!(!banned.status.success(), "--forbid-trusted must fail");
+
+    // Consumer without allow_trusted fails E0221.
+    let consumer_denied = tmp.0.join("app_denied");
+    write_file(
+        &consumer_denied.join("slime.toml"),
+        "[package]\nname = \"app_denied\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[dependencies.ring_wrap]\npath = \"../ring_wrap\"\n",
+    );
+    write_file(
+        &consumer_denied.join("src/lib.slime"),
+        "use ring_wrap.{open_ring, close_ring}\npub fn main() -> i32 { 0 }\n",
+    );
+    let denied = Command::new(slime_bin())
+        .args(["verify", p(&consumer_denied), "--json"])
+        .output()
+        .expect("verify denied consumer");
+    let denied_out = String::from_utf8_lossy(&denied.stdout);
+    assert!(!denied.status.success(), "missing allow_trusted must fail");
+    assert!(denied_out.contains("E0221"), "{denied_out}");
+
+    // Verifying the C primitives header directly discharges all static obligations.
+    let hdr = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime/slime-rt-c/slime_primitives.h");
+    let hdr_out = Command::new(slime_bin())
+        .args(["verify", p(&hdr), "--json"])
+        .output()
+        .expect("verify slime_primitives.h");
+    let hdr_json = String::from_utf8_lossy(&hdr_out.stdout);
+    assert!(hdr_out.status.success(), "slime_primitives.h verify failed:\n{hdr_json}\n{}", String::from_utf8_lossy(&hdr_out.stderr));
+    assert!(hdr_json.contains("\"failed_count\": 0"), "{hdr_json}");
+}

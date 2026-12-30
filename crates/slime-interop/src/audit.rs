@@ -109,10 +109,14 @@ pub struct AuditPackage {
 pub struct AuditReport {
     /// Always [`AUDIT_SCHEMA_VERSION`].
     pub schema_version: u32,
+    /// Number of trusted or FFI-bearing packages included in this report.
+    pub trusted_package_count: usize,
     /// Packages declaring `trusted = true` or exposing raw FFI symbols.
     pub trusted_packages: Vec<AuditPackage>,
     /// Total audited `extern "c"` symbol count.
     pub total_symbols: usize,
+    /// Total raw pointer (`Ptr<T>`, `MutPtr<T>`) and callback slots across audited symbols.
+    pub total_raw_ptr_count: usize,
     /// Symbols whose boundary values are fully loggable.
     pub value_logged_count: usize,
     /// Symbols tainting replay fidelity via `MutPtr<T>` or C callbacks.
@@ -130,6 +134,7 @@ pub fn build_audit_report(packages: Vec<AuditPackage>) -> AuditReport {
     trusted_packages.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut total_symbols = 0usize;
+    let mut total_raw_ptr_count = 0usize;
     let mut value_logged_count = 0usize;
     let mut boundary_tainted_count = 0usize;
     let mut overall_fidelity = AuditFidelity::ValueLogged;
@@ -137,6 +142,7 @@ pub fn build_audit_report(packages: Vec<AuditPackage>) -> AuditReport {
     for pkg in &trusted_packages {
         for sym in &pkg.symbols {
             total_symbols += 1;
+            total_raw_ptr_count += sym.raw_ptr_count;
             match sym.fidelity {
                 AuditFidelity::ValueLogged => value_logged_count += 1,
                 AuditFidelity::BoundaryTainted => {
@@ -149,8 +155,10 @@ pub fn build_audit_report(packages: Vec<AuditPackage>) -> AuditReport {
 
     AuditReport {
         schema_version: AUDIT_SCHEMA_VERSION,
+        trusted_package_count: trusted_packages.len(),
         trusted_packages,
         total_symbols,
+        total_raw_ptr_count,
         value_logged_count,
         boundary_tainted_count,
         overall_fidelity,
@@ -168,9 +176,10 @@ pub fn format_audit_human(report: &AuditReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Trusted packages: {} | extern \"c\" symbols: {} (value_logged={}, boundary_tainted={})",
-        report.trusted_packages.len(),
+        "Trusted packages: {} | extern \"c\" symbols: {} | raw pointers: {} (value_logged={}, boundary_tainted={})",
+        report.trusted_package_count,
         report.total_symbols,
+        report.total_raw_ptr_count,
         report.value_logged_count,
         report.boundary_tainted_count
     );
@@ -226,7 +235,17 @@ pub fn format_audit_json(report: &AuditReport) -> String {
         "  \"overall_fidelity\": \"{}\",",
         report.overall_fidelity.as_str()
     );
+    let _ = writeln!(
+        out,
+        "  \"trusted_package_count\": {},",
+        report.trusted_package_count
+    );
     let _ = writeln!(out, "  \"total_symbols\": {},", report.total_symbols);
+    let _ = writeln!(
+        out,
+        "  \"total_raw_ptr_count\": {},",
+        report.total_raw_ptr_count
+    );
     let _ = writeln!(
         out,
         "  \"value_logged_count\": {},",

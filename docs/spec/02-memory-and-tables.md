@@ -793,3 +793,32 @@ All resource APIs compile cleanly under `-std=c11 -Wall -Wextra -Werror -pedanti
   - `box_dyn` (`Box<dyn Trait>` heap allocation and dynamic dispatch).
 - `slime inspect layout` reports `is_zst` (`true` when `cpu_size_bytes == 0`).
 - **Proposed surface syntax (not yet accepted in parser/checker):** passing an explicit `alloc: Alloc` memory-resource parameter directly in `.slime` function signatures and `arena`/`pool` block syntax remains **proposed**; today explicit allocation choices use the C runtime APIs above, `with_capacity`, `try_push`, `try_insert`, `fmt_into`, and `@no_alloc`.
+
+---
+
+## 8. Trusted Systems Primitives, Obligations & Workspace Bans (`L13`)
+
+Low-level systems code lives behind declared trust boundaries (`trusted = true` in `slime.toml` and explicit `allow_trusted = true` on parent dependency edges). Ordinary packages cannot introduce `extern "c"`, `Ptr<T>`, `MutPtr<T>`, `@!trusted`, `links`, or native inputs (`E0221`).
+
+### 8.1 Freestanding C11 Primitive Interface (`runtime/slime-rt-c/slime_primitives.h`)
+
+Compiles standalone under `-std=c11 -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding` with zero libc imports (`nm -u` empty), zero process-global mutable state, and C++17 header compatibility:
+
+- **Allocator identity (`SlimeAllocId`):** non-zero resource token matched before free/realloc/DMA (`SLIME_PRIM_ERR_ALLOC_MISMATCH`).
+- **Alignment:** power-of-2 checks and overflow-safe `slime_prim_align_up` (`SLIME_PRIM_ERR_INVALID_ALIGN`, `SLIME_PRIM_ERR_OVERFLOW`).
+- **Disjoint byte ranges (`SlimeByteRange`):** overflow-safe interval checks, `slime_prim_split_range`, and non-overlapping `slime_prim_copy_disjoint` (`SLIME_PRIM_ERR_OVERLAP`).
+- **Provenance & pinning (`SlimeProvTable`, `SlimeProvToken`):** zero-heap generational slot table with permanent retirement on `UINT32_MAX`, derived sub-ranges invalidated immediately on root revocation, and pin counts blocking revocation (`SLIME_PRIM_ERR_STALE_PROV`, `SLIME_PRIM_ERR_PINNED`).
+- **Typed initialization (`SlimeInitSlot`):** `UNINIT -> VALID -> DROPPED` / `FAILED` state machine with `type_tag` matching, single-drop execution, and safe rollback on initialization failure (`SLIME_PRIM_ERR_UNINIT`, `SLIME_PRIM_ERR_ALREADY_INIT`, `SLIME_PRIM_ERR_DOUBLE_DROP`).
+- **Atomic ordering (`SlimeMemOrder`):** C11 memory-order validation for load, store, RMW, CAS (`failure` order validity and strength), and fences over aligned pointers (`SLIME_PRIM_ERR_BAD_ORDER`).
+- **DMA handoff (`SlimeDmaDesc`):** `CPU_OWNED -> DEVICE_SUBMITTED -> DEVICE_COMPLETE|DEVICE_CANCELLED -> RECLAIMED` with provenance/`SlimePin` pinning, `RELEASE`/`ACQUIRE` fences, exclusive CPU lockout while submitted (`SLIME_PRIM_ERR_DMA_BUSY`), exact sequence matching (`SLIME_PRIM_ERR_DMA_STALE_SEQ`), and deterministic unpin on reclaim.
+- **Volatile MMIO, checked bit fields, tagged union slots, exact layout, and compiler barrier:** `SlimeMmioRegion`, `slime_prim_bitfield_{get,set}_u64`, `SlimeUnionSlot`, `_Static_assert` layout checks, and `slime_prim_compiler_barrier`.
+- **Remaining trusted operations registry:** `slime_prim_obligation_count()` and `slime_prim_obligation_at(i)` enumerate all 18 remaining trusted operations, their preconditions, check modes, and mapped `SlimeTrapCode` values.
+
+### 8.2 Workspace Policy, Counts & `slime verify`
+
+- `[workspace] forbid_trusted = true` bans `trusted = true`, `@!trusted`, `extern "c"`, raw pointers, `links`, and native inputs across the workspace and its transitive closure (`E0221`).
+- `[workspace] max_trusted = N` caps the total count of trusted or foreign-code packages.
+- `slime audit [<file|pkg>] [--json]` reports `trusted_package_count`, `total_symbols`, and `total_raw_ptr_count` alongside replay fidelity.
+- `slime verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]` verifies trust boundaries, prints per-package counts, enforces workspace bans, and checks machine-readable `@slime-obligation(...)` comments (`alignment`, `atomic_ordering`, `disjoint`, `bitfield`, `exact_layout`, `dma_handoff`, `union_tag` discharged statically; `init`, `provenance`, `pinning`, `allocator_id`, `volatile`, `inline_asm`, `ffi_boundary` backed by verified target witnesses or marked `unproven`).
+- **MIR verification:** `slime-mir` checks `extern "c"` symbol hygiene, declaration-to-stub signature parity, and `MirIntrinsic::ExternCall` slice/`ScalarRef` mutability and element type matching (`E_BAD_EXTERN_FN`).
+- **Proposed surface syntax (not yet accepted in parser/checker):** inline `.slime` `trusted { ... }` blocks, native `.slime` union declarations, bit-field syntax, and inline assembly syntax remain **proposed** (parser/checker work is gated on concurrent frontend ownership). Today trusted systems primitives live behind `trusted = true` packages, `@linear` safe wrappers, and `runtime/slime-rt-c/slime_primitives.h`.
