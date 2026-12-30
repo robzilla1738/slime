@@ -29,7 +29,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,12 +43,6 @@ static uint64_t monotonic_now_ns(void) {
 }
 
 uint64_t slime_io_v1_clock_now_ns(void) { return monotonic_now_ns(); }
-
-uint64_t slime_io_v1_clock_unix_ms(void) {
-    struct timeval tv;
-    if (gettimeofday(&tv, NULL) != 0) return 0;
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
-}
 
 uint64_t slime_io_v1_clock_deadline_after_ns(uint64_t now_ns, uint64_t duration_ns) {
     return (duration_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + duration_ns);

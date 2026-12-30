@@ -357,8 +357,6 @@ int slime_chan_send_wait_blocking(
     const void *item,
     uint64_t deadline_ns,
     void *out_rejected);
-/* Returns true if an unaccepted payload was removed and copied to out_rejected. */
-bool slime_chan_cancel_send_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected);
 /* Returns true if a rendezvous handoff had already committed and was copied to out_item. */
 bool slime_chan_cancel_recv_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_item);
 size_t slime_chan_expire_waiters(slime_chan_t *chan, uint64_t now_ns);
