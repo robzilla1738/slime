@@ -63,11 +63,11 @@ fn all_mir_ops_have_unique_complete_metadata() {
     assert_eq!(BINOP_TABLE.len(), 42);
     assert_eq!(UNOP_TABLE.len(), 22);
     assert_eq!(CAST_TABLE.len(), 34);
-    assert_eq!(RVALUE_TABLE.len(), 34);
-    assert_eq!(STATEMENT_TABLE.len(), 27);
+    assert_eq!(RVALUE_TABLE.len(), 35);
+    assert_eq!(STATEMENT_TABLE.len(), 28);
     assert_eq!(TERMINATOR_TABLE.len(), 7);
-    assert_eq!(INTRINSIC_TABLE.len(), 47);
-    assert_eq!(count, 213);
+    assert_eq!(INTRINSIC_TABLE.len(), 53);
+    assert_eq!(count, 221);
     assert_eq!(simple_count, 73, "24 BinOp + 19 UnOp + 30 CastKind generated as simple ops");
 }
 

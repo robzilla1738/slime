@@ -61,3 +61,72 @@ fn wasm32_rejects_parked_chan_waits_with_table_code_e0426() {
         );
     }
 }
+
+#[test]
+fn llvm_emit_tags_multicolumn_struct_table_get_mut_with_e0426() {
+    let span = Span::synthetic();
+    let mut m = Module::new("v01_llvm_soa_get_mut");
+    let sid = slime_mir::StructId(0);
+    m.structs.push(slime_mir::StructDef {
+        id: sid,
+        name: "Row".into(),
+        fields: vec![
+            slime_mir::FieldDef { name: "x".into(), ty: Type::I32, span, default_value: None },
+            slime_mir::FieldDef { name: "y".into(), ty: Type::I32, span, default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span,
+    });
+    let etid = slime_mir::ElemTypeId(0);
+    m.table_types.push(slime_mir::TableTypeDef {
+        buffer: None,
+        id: etid,
+        name: "Row".into(),
+        elem_ty: Type::Struct(sid),
+    });
+    let tid = slime_mir::TableId(0);
+    m.tables.push(slime_mir::TableDef { id: tid, name: "rows".into(), elem_type: etid });
+
+    let mut f = Function::new("main", Type::I32, span);
+    f.id = FuncId(0);
+    f.is_pub = true;
+    let tbl = f.add_local("tbl", Type::Table(etid), true, span);
+    let h = f.add_local("h", Type::Handle(tid), true, span);
+    let r = f.add_local("r", Type::Ref { mutable: true, inner: Box::new(Type::Struct(sid)) }, true, span);
+    let b = f.add_block();
+    f.block_mut(b).push(slime_mir::Statement::Assign {
+        place: slime_mir::Place::local(tbl),
+        rvalue: slime_mir::Rvalue::TableNew { table_id: tid, capacity: Operand::Const(ConstValue::U32(4)) },
+        span,
+    });
+    f.block_mut(b).push(slime_mir::Statement::Assign {
+        place: slime_mir::Place::local(h),
+        rvalue: slime_mir::Rvalue::TableInsert {
+            table: slime_mir::Place::local(tbl),
+            value: Operand::Const(ConstValue::Unit),
+        },
+        span,
+    });
+    f.block_mut(b).push(slime_mir::Statement::Assign {
+        place: slime_mir::Place::local(r),
+        rvalue: slime_mir::Rvalue::TableGetMut {
+            table: slime_mir::Place::local(tbl),
+            handle: Operand::Copy(slime_mir::Place::local(h)),
+        },
+        span,
+    });
+    f.block_mut(b).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    m.functions.push(f);
+    m.entry_points.push(FuncId(0));
+
+    for target in [Target::Native, Target::Wasm32] {
+        let opts = CodegenOptions { target, ..Default::default() };
+        let err = emit_module(&m, &opts).expect_err("LLVM must reject multi-column TableGetMut");
+        assert!(
+            err.message.contains("E0426") && err.message.contains("TableGetMut"),
+            "expected E0426 TableGetMut for {target:?}, got: {}",
+            err.message
+        );
+    }
+}

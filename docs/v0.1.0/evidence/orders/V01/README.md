@@ -1,11 +1,12 @@
 # V01 — One meaning, many backends
 
 - **Agent:** `v01-builder`
-- **Base branch:** `v0.1.0/integration` (started from `6f89b044cf20597da4b429d96530274a04371033`, merged `feee0976fa654c39e08f3872df3560c0b8f779fd` / `T06`, then merged `27485e45b2c7b8d8a1c83612ab609828fb0b2f4c` / `L05`)
+- **Base branch:** `v0.1.0/integration` (started from `6f89b044cf20597da4b429d96530274a04371033`, merged `feee0976fa654c39e08f3872df3560c0b8f779fd` / `T06`, `27485e45b2c7b8d8a1c83612ab609828fb0b2f4c` / `L05`, `e21f1bc2eaa6a3fcd34d3c2595b995b5de5d298d` / `Y01`, and `0d17ea9b72341b8f9709cdfdec82b11bd780bd9b` / `L03`)
 - **Work branch:** `v0.1.0/work/V01-one-meaning-many-backends`
-- **Code commit measured:** `141c8fec6a13c5ff06e6ff71c0dd3be3a03a9d31` (V01 commit `51a493b6` + merge of `origin/v0.1.0/integration` `27485e45`)
-- **Evidence commit:** the commit adding this file
-- **Overlap isolation:** Strictly disjoint from `L03`, `L05`, `L06`, `D03`, and `T06`. Zero edits to `crates/slime-mir/src/ops/function.rs`, `crates/slime-mir/src/semantics.rs`, `crates/slime-vm/src/vm.rs`, `crates/slime-cranelift/src/lower.rs`, `crates/slime-cli/src/commands/run/mod.rs`, `crates/slime-cli/tests/golden/help.txt`, `Cargo.toml`, or `Cargo.lock`; zero new dependencies.
+- **Round 1 code commit measured (paired Linux perf/size + full 4,192-cell conformance):** `141c8fec6a13c5ff06e6ff71c0dd3be3a03a9d31` (Round 1 submitted at `f710cf9f`)
+- **Round 2 code commit:** checkpoint `f7f603ab` + `Y01` merge `b7aca47c` + `L03` merge & final `rvalue.rs:643` / `table.rs` (`221` ops) commit (see PR #81 head)
+- **Evidence commit:** the commit updating this file
+- **Overlap isolation:** Strictly disjoint from `L05`, `L06`, `D03`, `T06`, `Y01`, and `L03` (`L03` merged at `0d17ea9b` before V01 reclaimed `rvalue.rs` / `rvalues.rs` / `verify/rvalues.rs`). Zero edits to `crates/slime-mir/src/ops/function.rs`, `crates/slime-mir/src/semantics.rs`, `crates/slime-vm/src/vm.rs`, `crates/slime-cranelift/src/lower.rs`, `crates/slime-cli/src/commands/run/mod.rs`, `crates/slime-cli/tests/golden/help.txt`, `Cargo.toml`, or `Cargo.lock`; zero new dependencies.
 
 ## Summary of changes
 
@@ -13,8 +14,9 @@
 
 1. **Single authoritative MIR operation table (`crates/slime-mir/src/ops/`):**
    - `table_defs.rs`: `#[macro_export]` definitions `for_each_simple_binop!` (24), `for_each_binop!` (42), `for_each_simple_unop!` (19), `for_each_unop!` (22), `for_each_simple_cast!` (30), and `for_each_cast!` (34).
-   - `table.rs`: defines `OpFamily`, `OpLowering` (`Simple` vs `Complex`), `OpEffects`, `BackendSupport` (`Supported` / `Partial` / `Unsupported { code, reason }`), `BackendSupportMatrix`, `BinOpTypeRule`, `UnOpTypeRule`, `OpSpec`, all 7 tables (**213 MIR ops** total: 42 `BinOp`, 22 `UnOp`, 34 `CastKind`, 34 `Rvalue`, 27 `Statement`, 7 `Terminator`, 47 `MirIntrinsic`; **73 `Simple`** generated ops), exhaustive lookup functions with no wildcard fallthrough, `binop_type_rule`/`unop_type_rule`/`cast_type_rule`, `format_op_table_markdown()`, and `format_op_table_json()`.
-   - `check.rs`: `check_module_backend_ops(module, backend)` and `check_backend_support(module, backend, profile)` (runs `release_roots` + `check_release_invariants` + `tree_shake` when `profile == BuildProfile::Release`).
+   - `table.rs`: defines `OpFamily`, `OpLowering` (`Simple` vs `Complex`), `OpEffects`, `BackendSupport` (`Supported` / `Partial` / `Unsupported { code, reason }`), `BackendSupportMatrix`, `BinOpTypeRule`, `UnOpTypeRule`, `OpSpec`, all 7 tables (**221 MIR ops** total after merging `L03`: 42 `BinOp`, 22 `UnOp`, 34 `CastKind`, 35 `Rvalue` incl. `HandleParts`, 28 `Statement` incl. `TableTake`, 7 `Terminator`, 53 `MirIntrinsic` incl. 6 `Weak*`; **73 `Simple`** generated ops), exhaustive lookup functions with no wildcard fallthrough, `binop_type_rule`/`unop_type_rule`/`cast_type_rule`, `format_op_table_markdown()`, and `format_op_table_json()`.
+   - `table_defs.rs`: also exports `dispatch_binop!`, `dispatch_unop!`, and `dispatch_cast!` so all 4 backends exhaustively match `BinOp`/`UnOp`/`CastKind` with zero `_ =>` / `other =>` catch-alls.
+   - `check.rs`: `collect_reachable_functions(module)` (shared BFS worklist from `entry_points`, or `is_pub` when `entry_points` is empty), `check_module_backend_ops(module, backend)` (rejects reachable unbacked `extern "c"` / `ExternCall` with `E_JIT_SHARED_LIBRARY` on Cranelift and multi-column `Type::Struct(_)` `TableGetMut` with `E0426` on LLVM), and `check_backend_support(module, backend, profile)` (runs `release_roots` + `check_release_invariants` + `tree_shake` when `profile == BuildProfile::Release`).
    - `rvalues.rs` and `crates/slime-mir/src/passes/verify/rvalues.rs`: generate `BinOp`, `UnOp`, and `CastKind` enums and type checks directly from the table (`-88` and `-44` net lines respectively).
 2. **Generated simple-op lowering across all 4 backends:**
    - `crates/slime-vm/src/ops/mod.rs` + `numeric/ops.rs` (`-211` net lines) + `lib.rs`.
@@ -183,6 +185,49 @@ Deterministic size metrics (exact, byte-for-byte identical emitted artifacts and
 | `order_service.release_build_ms` | `4,352.01 -> 4,220.76` (`-3.02%`) | `4,764.19 -> 4,564.93` | `-4.18%` |
 
 Note on timing variance: `compare_release()` flagged 3 noisy cells on the 3x shared-VM median (`hello.check_ms: +11.1%`, `dispatch.release_build_ms: +5.1%`, `shop.check_ms: +3.8%`), while the initial pair improved all 3 of `hello.check_ms` (`-0.46%`), `dispatch.release_build_ms` (`-39.73%`), and `shop.check_ms` (`-14.30%`). Default `slime check` does not invoke `check_backend_support` when neither `--target` nor `--release` is passed, so its execution path is unchanged relative to `27485e45`, and every emitted binary and cache is byte-for-byte identical.
+
+## Round 2 review fixes (`#340` items 1–6) and final verification on `0d17ea9b`
+
+All 6 defects returned in Round 1 (`#340`) were fixed at root cause with regression tests (items 1, 2, 3, 4, 6 + `check.rs` half of 5 verified clean by `@v01-reviewer` on `f7f603ab` in `#358`; item 5's `rvalue.rs:643` `"E0426: "` prefix + `L03`'s 8 new MIR op entries added after `L03` merged at `0d17ea9b`):
+
+1. **Called unbacked `extern "c"` in JIT (`E_JIT_SHARED_LIBRARY`):** `check_module_backend_ops` checks reachable `extern_c`/`ExternCall` entries with `library.is_none()` for `BackendKind::Cranelift` and emits `E_JIT_SHARED_LIBRARY`, matching `slime-cranelift/src/session/mod.rs` (both call sites emit `"E_JIT_SHARED_LIBRARY: ..."`).
+2. **Dead helper calling unbacked `extern "c"` in JIT:** `collect_referenced_externs` now reuses `slime_mir::ops::collect_reachable_functions(module)` (worklist walk from `entry_points`, including `HandleParts` and `TableTake` from `L03`).
+3. **User `pub fn` with non-ABI type on `slime check --target web [--release]` (`E0611`):** `commands/check/mod.rs` runs `slime_lower::lower_to_interop` (using `interop_module_name(&stem)`) for `LlvmWasm32` and `lower_exports_to_interop` otherwise, and passes `AbiExports::PublicFallback` for `TargetKind::Web` package checks (matching `commands/build/mod.rs`).
+4. **`par for` over `u64` range on Wasm32 (`__multi3`):** `crates/slime-llvm/src/runtime/driver/wasm.rs` unconditionally stages and compiles the 29-line `wasm_multi3.c` helper (`wasm-ld --gc-sections` drops it when unused; `@v01-reviewer` confirmed `verify_std_verify.wasm` stays `12,136 B`).
+5. **Multi-column SoA struct `TableGetMut` on LLVM (`E0426`):** `check_module_backend_ops` rejects `Rvalue::TableGetMut` on `Type::Struct(_)` tables for `LlvmNative | LlvmWasm32` with `E0426`, and `crates/slime-llvm/src/ops/rvalue.rs:643` prefixes the matching `CodegenError` with `"E0426: "`.
+6. **Exhaustive backend dispatch + real `test_ref` + `Vec`/`Mat4` + trap parity:** Removed all `_ =>` / `other =>` fallthroughs on `BinOp`/`UnOp`/`CastKind` in VM, Cranelift, and LLVM via `dispatch_binop!` / `dispatch_unop!` / `dispatch_cast!`; aligned `t10_shared_dyn_closures_llvm` / `t12b_concurrency_llvm` / `l03_recursive_structures` and all 10 `v01_op_table_parity::*` `test_ref` names (enforced by `all_test_refs_point_to_existing_tests_or_conformance_rows`); expanded `v01_op_table_parity.rs` to 13 tests covering all 98 ops (incl. `Vec*`, `MatVecMul`, and all 16 `MatMul` lanes across all 4 backends with literal expected bit patterns), 13 traps across VM/JIT/native/Wasm32, and all 4 `#340` CLI E2E regressions.
+
+Final verification (macOS ARM64, `rustc 1.100.1`, `clang 23.1.8`, `node v26.15.1`, after merging `Y01` `e21f1bc2` and `L03` `0d17ea9b`):
+
+```sh
+export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test --locked --offline -p slime-mir --lib --quiet
+cargo test --locked --offline -p slime-mir --test v01_op_table --quiet
+cargo test --locked --offline -p slime-vm --lib --quiet
+cargo test --locked --offline -p slime-cranelift --test v01_unused_extern_jit --test differential --test t10_t13b_jit --quiet
+cargo test --locked --offline -p slime-llvm --test v01_backend_check --test differential --quiet
+cargo build --locked --offline -p slime-cli --bin slime
+cargo test --locked --offline -p slime-cli --test v01_op_table_parity --test ticket17_multifile_abi --test cli_registry_contract --test contracts_v007_sync --quiet
+python3 -B -m unittest discover -s conformance -p 'test_*.py'
+python3 -B conformance/verify.py --slime target/debug/slime --row feature.verify_std_verify --row feature.tooling_extern_c --row library.op.408 --row library.op.409 --row library.builtin.builtin.dbg.free --jobs 2
+cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check origin/v0.1.0/integration...HEAD
+```
+
+Observed:
+- `slime-mir`: lib **18/18** (`0.09s`), `v01_op_table` **7/7** (`0.02s`, `221` ops / `73` `Simple`, incl. `jit_check_rejects_called_unbacked_extern_and_allows_dead_caller`, `llvm_check_rejects_multicolumn_struct_table_get_mut`, `all_test_refs_point_to_existing_tests_or_conformance_rows`).
+- `slime-vm`: lib **6/6** (`0.00s`).
+- `slime-cranelift`: `differential` **15/15** (`0.17s`), `t10_t13b_jit` **3/3** (`0.08s`), `v01_unused_extern_jit` **3/3** (`0.01s`).
+- `slime-llvm`: `differential` **15/15** (`1.92s`), `v01_backend_check` **2/2** (`0.00s`, incl. `llvm_emit_tags_multicolumn_struct_table_get_mut_with_e0426`).
+- `slime-cli`: `cli_registry_contract` **3/3** (`1.31s`), `contracts_v007_sync` **4/4** (`11.52s`), `ticket17_multifile_abi` **4/4** (`0.48s`), `v01_op_table_parity` **13/13** (`2.01s`).
+- `conformance`: `unittest` **29/29 OK** (`9.833s`), 5-row verification **20 cells** (`works: 17`, `refused:E0426: 2`, `refused:E_RELEASE_DEV_CAP: 1`, `Conformance table verified.`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (`26.62s`).
+- `bash tools/check_docs_codeblocks.sh`: **92/92 passed** (`check=11, run=44, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
+- `swarm.py verify --against origin/v0.1.0/integration`: clean (`57 accepted, 0 in review, 3 active`).
+- `git diff --check origin/v0.1.0/integration...HEAD`: clean.
 
 ## Remaining risks and open items
 

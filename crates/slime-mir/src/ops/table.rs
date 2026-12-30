@@ -450,6 +450,7 @@ complex_ops!(
         (31, Rvalue::TableIntoColumns { .. }, "rvalue.table_into_columns", "Table<E> -> Columns<E>", &[TrapCode::WrongTable], EFF_WRITE, "Move table dense columns into handle-free columns store.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (32, Rvalue::ColumnsIntoTable { .. }, "rvalue.columns_into_table", "(Columns<E>, TableId) -> Table<E>", &[TrapCode::OutOfMemory, TrapCode::GenerationExhausted], EFF_ALLOC, "Move columns store into generational table.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (33, Rvalue::Alloc { .. }, "rvalue.alloc", "(Type, U32) -> &mut T", &[TrapCode::OutOfMemory, TrapCode::IntegerOverflow], EFF_ALLOC, "Explicit heap allocation returning owned mutable ref.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
+        (34, Rvalue::HandleParts(_), "rvalue.handle_parts", "Handle<T> -> (U32, U32, U32)", &[], OpEffects::PURE, "Extract (table_id, slot, generation) from a generational handle.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
     ]
 );
 
@@ -486,6 +487,7 @@ complex_ops!(
         (24, Statement::StorageDead { .. }, "stmt.storage_dead", "LocalId", &[], OpEffects::PURE, "End local slot lifetime.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
         (25, Statement::Assert { .. }, "stmt.assert", "(Bool, TrapCode)", &[TrapCode::AssertFailed, TrapCode::Panic], EFF_TRAP, "Trap with given TrapCode when condition is false.", BackendSupportMatrix::ALL, "conformance::feature.types_scalars_math"),
         (26, Statement::Nop { .. }, "stmt.nop", "()", &[], OpEffects::PURE, "No-operation placeholder.", BackendSupportMatrix::ALL, "conformance::feature.types_scalars_math"),
+        (27, Statement::TableTake { .. }, "stmt.table_take", "(mut Table<E>, Handle<T>, bool, mut E)", &[TrapCode::StaleHandle, TrapCode::WrongTable], EFF_WRITE, "Move live row at handle into dst and remove slot without running element drop.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
     ]
 );
 
@@ -558,6 +560,12 @@ complex_ops!(
         (44, MirIntrinsic::FAsinF64, "intrinsic.fasin_f64", "(F64) -> F64", &[], OpEffects::PURE, "Correctly-rounded asin(f64) with canonical qNaN.", BackendSupportMatrix::ALL, "t18_asin_acos_parity"),
         (45, MirIntrinsic::FAcosF64, "intrinsic.facos_f64", "(F64) -> F64", &[], OpEffects::PURE, "Correctly-rounded acos(f64) with canonical qNaN.", BackendSupportMatrix::ALL, "t18_asin_acos_parity"),
         (46, MirIntrinsic::ExternCall { .. }, "intrinsic.extern_call", "(ExternFnId, args...) -> R", &[TrapCode::MissingCapability, TrapCode::Panic], EFF_CAP, "Scoped single-call extern \"c\" invocation.", BackendSupportMatrix::ALL, "t13b_llvm_extern_c"),
+        (47, MirIntrinsic::WeakDowngrade { .. }, "intrinsic.weak_downgrade", "(Shared<T>) -> Weak<T>", &[TrapCode::StaleHandle], EFF_WRITE, "Increment weak refcount of a live Shared<T> and return Weak<T>.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (48, MirIntrinsic::WeakClone { .. }, "intrinsic.weak_clone", "(Weak<T>) -> Weak<T>", &[TrapCode::StaleHandle], EFF_WRITE, "Increment weak refcount of a live Weak<T>.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (49, MirIntrinsic::WeakUpgrade { .. }, "intrinsic.weak_upgrade", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_WRITE, "Attempt to upgrade Weak<T> to Shared<T>; returns 0 if expired.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (50, MirIntrinsic::WeakStrongCount { .. }, "intrinsic.weak_strong_count", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_TRAP, "Acquire load of live strong refcount.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (51, MirIntrinsic::WeakWeakCount { .. }, "intrinsic.weak_weak_count", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_TRAP, "Acquire load of live weak refcount excluding implicit strong ref.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (52, MirIntrinsic::WeakDrop { .. }, "intrinsic.weak_drop", "(Weak<T>) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Decrement weak refcount; frees control block at 0.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
     ]
 );
 

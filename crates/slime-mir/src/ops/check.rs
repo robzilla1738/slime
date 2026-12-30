@@ -121,6 +121,7 @@ pub fn collect_reachable_functions(module: &Module) -> HashSet<FuncId> {
                         | Rvalue::TableGetMut { handle: op, .. }
                         | Rvalue::TableGetAt { dense_index: op, .. }
                         | Rvalue::TableHandleAt { dense_index: op, .. }
+                        | Rvalue::HandleParts(op)
                         | Rvalue::ColumnsGetAt { index: op, .. } => mark_op(op, &mut visited, &mut queue),
                         Rvalue::BinaryOp { lhs, rhs, .. }
                         | Rvalue::Subslice { start: lhs, end: rhs, .. } => {
@@ -140,6 +141,7 @@ pub fn collect_reachable_functions(module: &Module) -> HashSet<FuncId> {
                     | Statement::ColumnsPush { value: op, .. }
                     | Statement::TableRemove { handle: op, .. }
                     | Statement::TableSwapRemove { handle: op, .. }
+                    | Statement::TableTake { handle: op, .. }
                     | Statement::Assert { cond: op, .. } => mark_op(op, &mut visited, &mut queue),
                     Statement::TableSet { handle, value, .. }
                     | Statement::TableSetAt { dense_index: handle, value, .. }
