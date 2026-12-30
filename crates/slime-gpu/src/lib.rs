@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 pub mod cost;
 pub mod error;
+pub mod exact;
 pub mod exclusivity;
 mod glsl_es;
 pub use glsl_es::{GlslEsBinding, GlslEsEntry, GlslEsShader};
@@ -37,6 +38,11 @@ pub use cost::{
     analyze_gpu_cost, GpuBottleneckKind, GpuCostConfig, GpuCostReport, GpuPassCost,
 };
 pub use error::{GpuError, GpuErrorKind};
+pub use exact::{
+    validate_precision_flow, ChipExactnessProfile, ChipProofCertificate, ExactnessOp,
+    FloatPrecision, OpStartupResult, OpStrategy, PrecisionAnnotations, ProofScope,
+    SoftwareGpuModel, StartupTestReport,
+};
 pub use exclusivity::{
     validate_entry_access, DirtyMask, GpuAccessMode, GpuBindingExclusivity, GpuDispatchPlan,
     GpuDispatchSpec, GpuHazardKind, GpuResourceBinding, GpuResourceHazard, GpuResourceTarget,
