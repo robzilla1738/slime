@@ -1,0 +1,210 @@
+//! Shared `@no_alloc` table-decoding and UTF-8 scalar helpers for `std/text`.
+
+use std.utf8.{Utf8Decoder, Utf8Error, Utf8Policy}
+
+/// Decodes one URL-safe Base64 character (`A-Z`, `a-z`, `0-9`, `-`, `_`) to `0..=63`.
+@no_alloc
+pub fn b64_val(b: u8) -> u32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_u32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 71u8).to_u32() }
+    if b >= 48u8 && b <= 57u8 { return (b + 4u8).to_u32() }
+    if b == 45u8 { return 62u32 }
+    63u32
+}
+
+/// Decodes a 21-bit Unicode scalar packed in 4 Base64 chars at `tbl[off..off+4]`.
+@no_alloc
+pub fn b64_u21(tbl: [u8], off: usize) -> u32 {
+    ((b64_val(tbl[off]) << 18u32) |
+        (b64_val(tbl[off + 1usize]) << 12u32) |
+        (b64_val(tbl[off + 2usize]) << 6u32) |
+        b64_val(tbl[off + 3usize])) & 0x1fffffu32
+}
+
+/// Binary searches a sorted table of 5-char `(start:21, len_m1:9)` boolean ranges.
+@no_alloc
+pub fn has_range5(tbl: [u8], count: usize, cp: u32) -> bool {
+    let mut lo = 0usize
+    let mut hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let o = mid * 5usize
+        let v = (b64_val(tbl[o]) << 24u32) |
+            (b64_val(tbl[o + 1usize]) << 18u32) |
+            (b64_val(tbl[o + 2usize]) << 12u32) |
+            (b64_val(tbl[o + 3usize]) << 6u32) |
+            b64_val(tbl[o + 4usize])
+        let s = v >> 9u32
+        let e = s + (v & 511u32)
+        if cp < s {
+            hi = mid
+        } else if cp > e {
+            lo = mid + 1usize
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Binary searches 9-char run records `(start:21, count_m1:8, step_is_2:1, delta_biased:22)`.
+/// Returns the mapped scalar, or `cp` unchanged if absent.
+@no_alloc
+pub fn find_run_map(tbl: [u8], count: usize, cp: u32) -> u32 {
+    let mut lo = 0usize
+    let mut hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let o = mid * 9usize
+        let w = (b64_val(tbl[o]).to_u64() << 48u32) |
+            (b64_val(tbl[o + 1usize]).to_u64() << 42u32) |
+            (b64_val(tbl[o + 2usize]).to_u64() << 36u32) |
+            (b64_val(tbl[o + 3usize]).to_u64() << 30u32) |
+            (b64_val(tbl[o + 4usize]).to_u64() << 24u32) |
+            (b64_val(tbl[o + 5usize]).to_u64() << 18u32) |
+            (b64_val(tbl[o + 6usize]).to_u64() << 12u32) |
+            (b64_val(tbl[o + 7usize]).to_u64() << 6u32) |
+            b64_val(tbl[o + 8usize]).to_u64()
+        let s = ((w >> 31u32) & 0x1fffffu64).to_u32()
+        let cnt = ((w >> 23u32) & 0xffu64).to_u32()
+        let step2 = ((w >> 22u32) & 1u64) == 1u64
+        let end = if step2 { s + cnt * 2u32 } else { s + cnt }
+        if cp < s {
+            hi = mid
+        } else if cp > end {
+            lo = mid + 1usize
+        } else {
+            let diff = cp - s
+            if step2 && (diff & 1u32) != 0u32 {
+                return cp
+            }
+            let delta = (w & 0x3fffffu64).to_i64() - 2097152i64
+            return (cp.to_i64() + delta).to_u32()
+        }
+    }
+    cp
+}
+
+/// Binary searches 6-char multi-scalar records `(cp:21, off:12, len:3)` with 4-char scalar pool.
+/// Writes matched scalars into `out[..n]` and returns `n` (0 on miss).
+@no_alloc
+pub fn find_multi_map(idx: [u8], count: usize, pool: [u8], cp: u32, mut out: [u32]) -> usize {
+    let mut lo = 0usize
+    let mut hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let o = mid * 6usize
+        let hw = (b64_val(idx[o]) << 12u32) | (b64_val(idx[o + 1usize]) << 6u32) | b64_val(idx[o + 2usize])
+        let lw = (b64_val(idx[o + 3usize]) << 12u32) | (b64_val(idx[o + 4usize]) << 6u32) | b64_val(idx[o + 5usize])
+        let k = (hw << 3u32) | (lw >> 15u32)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1usize
+        } else {
+            let poff = ((lw >> 3u32) & 4095u32).to_usize()
+            let plen = (lw & 7u32).to_usize()
+            for i in 0usize..plen {
+                out[i] = b64_u21(pool, (poff + i) * 4usize)
+            }
+            return plen
+        }
+    }
+    0usize
+}
+
+/// Decodes UTF-8 bytes into Unicode scalar values using replacement policy for invalid bytes.
+pub fn decode_scalars_lossy(s: str) -> Vec<u32> {
+    let bytes = s.as_bytes()
+    let mut out: Vec<u32> = Vec.new()
+    let mut dec = Utf8Decoder.new(Utf8Policy.Replace)
+    for i in 0usize..bytes.len() {
+        let mut step = dec.feed_u8(bytes[i])
+        loop {
+            match step {
+                .Codepoint(cp) => { out.push(cp) },
+                _ => {},
+            }
+            if !dec.has_pending_byte() { break }
+            step = dec.drain_pending()
+        }
+    }
+    match dec.finish() {
+        .Codepoint(cp) => { out.push(cp) },
+        _ => {},
+    }
+    out
+}
+
+/// Decodes UTF-8 bytes strictly into Unicode scalar values, returning the first error.
+pub fn decode_scalars_strict(s: str) -> Result<Vec<u32>, Utf8Error> {
+    let bytes = s.as_bytes()
+    let mut out: Vec<u32> = Vec.new()
+    let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
+    for i in 0usize..bytes.len() {
+        let mut step = dec.feed_u8(bytes[i])
+        loop {
+            match step {
+                .Codepoint(cp) => { out.push(cp) },
+                .Invalid(err) => return Err(err),
+                .NeedMore => {},
+            }
+            if !dec.has_pending_byte() { break }
+            step = dec.drain_pending()
+        }
+    }
+    match dec.finish() {
+        .Codepoint(cp) => { out.push(cp) },
+        .Invalid(err) => return Err(err),
+        .NeedMore => {},
+    }
+    Ok(out)
+}
+
+/// Decodes UTF-8 bytes lossily while recording exact starting byte offsets in `s`
+/// (with trailing sentinel `s.len()`), so spans stay accurate even on invalid UTF-8.
+pub fn decode_scalars_with_offsets(s: str) -> (Vec<u32>, Vec<usize>) {
+    let bytes = s.as_bytes()
+    let mut cps: Vec<u32> = Vec.new()
+    let mut offs: Vec<usize> = Vec.new()
+    let mut dec = Utf8Decoder.new(Utf8Policy.Replace)
+    let mut sc_start = 0usize
+    for i in 0usize..bytes.len() {
+        if !dec.is_mid_sequence() {
+            sc_start = i
+        }
+        let mut step = dec.feed_u8(bytes[i])
+        loop {
+            match step {
+                .Codepoint(cp) => {
+                    cps.push(cp)
+                    offs.push(sc_start)
+                    if dec.has_pending_byte() {
+                        sc_start = i
+                    }
+                },
+                _ => {},
+            }
+            if !dec.has_pending_byte() { break }
+            step = dec.drain_pending()
+        }
+    }
+    match dec.finish() {
+        .Codepoint(cp) => {
+            cps.push(cp)
+            offs.push(sc_start)
+        },
+        _ => {},
+    }
+    offs.push(bytes.len())
+    (cps, offs)
+}
+
+/// Encodes a slice of Unicode scalar values into a UTF-8 `String`.
+pub fn encode_scalars(cps: [u32]) -> String {
+    let mut out = String.with_capacity(cps.len())
+    for i in 0usize..cps.len() {
+        let _ = out.push_scalar(cps[i])
+    }
+    out
+}
