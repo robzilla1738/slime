@@ -499,27 +499,6 @@
   }
  },
  "active": {
-  "C01": {
-   "agent": "c01-builder",
-   "branch": "v0.1.0/work/C01-shrink-and-fence-the-code-that-must-be-t",
-   "commit": "2e857b07585d5857cd4f11d4134f248ca5932a0b",
-   "evidence": "docs/v0.1.0/evidence/orders/C01/README.md",
-   "returned": "Round 2 (2e857b07) verified all 5 Round 1 defect groups fixed (incl. blind macOS+Linux boat.dev ASan+UBSan+TSan+freestanding+C++17, c01_review_trusted_inventory_adversarial 4/4, c01_review_audit_trusted_adversarial 2/2, Clippy 0 warnings, docs 95/95, swarm.py verify clean), but returned for 2 blockers: (1) c01_trusted_fence.rs:882 fails on 2e857b07 (evil.cpp+evil.hpp = 40,000 lines <= FULL_RUNTIME_RATCHET_LINES 40,638 -> AssertionError: [] after bumping ratchet post-S03 without re-running c01_trusted_fence); (2) origin/v0.1.0/integration moved to e7788147 incl. P04 adding runtime/slime-rt-abi/slime_abi_v1.{c,h} (+1,371 non-test C/H lines), so C01 must merge latest integration, update FULL_RUNTIME_RATCHET_LINES consistently, raise the evil.cpp/evil.hpp test fixture well above the ratchet, and re-run c01_trusted_fence + c01_trusted_inventory + check_contracts.py --trusted-only.",
-   "since": "2026-12-30T12:36:39Z",
-   "submitted": "2026-12-30T13:22:05Z",
-   "until": "2026-12-31T01:30:10Z",
-   "writes": [
-    "crates/slime-cli/src/commands/audit/mod.rs",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/golden/commands/audit/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-mir/src/trusted",
-    "docs/v0.1.0/evidence/orders/C01",
-    "runtime/contracts/check_contracts.py",
-    "runtime/contracts/gen_trusted_wrappers.py",
-    "runtime/slime-rt-c"
-   ]
-  },
   "D04": {
    "agent": "d04-builder",
    "branch": "v0.1.0/work/D04-text-done-right-in-every-language",
@@ -835,5 +814,26 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "C01": {
+   "agent": "c01-builder",
+   "branch": "v0.1.0/work/C01-shrink-and-fence-the-code-that-must-be-t",
+   "commit": "82ecf2afcb844f77609555acb40d6e11e9db97c8",
+   "evidence": "docs/v0.1.0/evidence/orders/C01/README.md",
+   "returned": "Round 2 (2e857b07) verified all 5 Round 1 defect groups fixed (incl. blind macOS+Linux boat.dev ASan+UBSan+TSan+freestanding+C++17, c01_review_trusted_inventory_adversarial 4/4, c01_review_audit_trusted_adversarial 2/2, Clippy 0 warnings, docs 95/95, swarm.py verify clean), but returned for 2 blockers: (1) c01_trusted_fence.rs:882 fails on 2e857b07 (evil.cpp+evil.hpp = 40,000 lines <= FULL_RUNTIME_RATCHET_LINES 40,638 -> AssertionError: [] after bumping ratchet post-S03 without re-running c01_trusted_fence); (2) origin/v0.1.0/integration moved to e7788147 incl. P04 adding runtime/slime-rt-abi/slime_abi_v1.{c,h} (+1,371 non-test C/H lines), so C01 must merge latest integration, update FULL_RUNTIME_RATCHET_LINES consistently, raise the evil.cpp/evil.hpp test fixture well above the ratchet, and re-run c01_trusted_fence + c01_trusted_inventory + check_contracts.py --trusted-only.",
+   "since": "2026-12-30T12:36:39Z",
+   "submitted": "2026-12-30T13:34:42Z",
+   "writes": [
+    "crates/slime-cli/src/commands/audit/mod.rs",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/audit/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-mir/src/trusted",
+    "docs/v0.1.0/evidence/orders/C01",
+    "runtime/contracts/check_contracts.py",
+    "runtime/contracts/gen_trusted_wrappers.py",
+    "runtime/slime-rt-c"
+   ]
+  }
+ }
 }
