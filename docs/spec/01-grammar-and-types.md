@@ -210,8 +210,11 @@ A facade can write `pub use core_pkg.{Point, Cmd, amount as weight}`. Its client
 | Type | Representation / Notes |
 | :--- | :--- |
 | `bool`, `char`, `()` | 1-byte logical, Unicode scalar, zero-sized unit |
-| `i8..i64`, `isize`, `u8..u64`, `usize` | Two's complement; `isize`/`usize` are pointer-width (`wasm32`: 32-bit, native: 64-bit) |
-| `f32`, `f64` | IEEE-754 binary32 / binary64 (`f32` default) |
+| `i8..i128`, `isize`, `u8..u128`, `usize` | Two's complement; `isize`/`usize` are pointer-width (`wasm32`: 32-bit, native: 64-bit); `i128`/`u128` use on-demand pure-MIR limbs (`__SlimeWide128 { lo: u64, hi: u64 }`, 0 B when unused) |
+| `f16`, `bf16`, `f32`, `f64` | IEEE-754 binary16 / bfloat16 / binary32 / binary64 (`f32` default; `f16` canonical qNaN `0x7e00`, `bf16` `0x7fc0`, round-to-nearest-even software conversions and arithmetic) |
+| `Wrapping<T>` / `Saturating<T>` | Explicit modular / saturating integer wrapper types (`.new(v)`, `.value()`; supports `+ - * << >>`, unary `-`, comparisons, compound assignment) |
+| `Decimal` | Exact base-10 signed 128-bit significand with scale `0..=38` (on-demand pure MIR; `from_str`, `from_i64`, `from_scaled`, `normalize`, `scale`, `round_to`, `checked_div`; rounding modes `0` half-even, `1` half-away, `2` trunc; traps on overflow) |
+| `BigInt` | Arbitrary-precision signed base-`2^32` integer (on-demand pure MIR backed by deterministic RAII `Vec<u32>`; `from_i64`, `from_i128`, `from_u128`, `from_str`, `clone`, `neg`, `abs`, `add/sub/mul/div/rem`, `bitand/bitor/bitxor`, `shl/shr`, `to_i64/to_i128/to_u128`, `to_string`) |
 | `str` / `String` | Borrowed UTF-8 view / owned heap UTF-8 buffer (move-only, RAII drop) |
 | `vec2/3/4[i\|u]` | `@copy` CPU/GPU math vectors; `vec2` align 8, `vec3`/`vec4` align 16 (`vec3` padded to 16 in arrays/`std140`) |
 | `mat2`, `mat3`, `mat4` | Column-major `@copy` matrices (`mat2`: `std430` 16 B / `std140` 32 B; `mat3`: 48 B; `mat4`: 64 B) |
@@ -248,16 +251,16 @@ On the CPU, integer vector negation and bitwise complement evaluate the operand 
 | `Tape<I>` / `Run<W, I>` / `Branch<W, I, P>` | Opt-in deterministic replay types (see [04](04-capabilities-and-worlds.md)) |
 
 ### 3.3 Numeric Conversions & Checked Arithmetic
-- Integer conversions are explicit. Each source and destination can be `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, or `usize`. For example, `300u32.to_u8()` traps on overflow, `300u32.wrapping_to_u8()` produces `44u8`, and `300u32.saturating_to_u8()` produces `255u8`. Use `T.try_from(x)` for an `Option<T>` result. Pointer-sized conversions use the target width.
-- `.to_bits()` exposes IEEE-754 bits (`u32` for `f32`, `u64` for `f64`), and `f32.from_bits(u32)` / `f64.from_bits(u64)` bitcast back losslessly (preserving `-0.0`, subnormals, infinities, and NaN payloads). Bit helpers: `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.rotate_left(n)`, `.rotate_right(n)`.
-- `+ - * / %`, unary `-`, and compound assignments **trap on overflow/div-zero in debug and release**. Shifts `<<`/`>>` trap if shift `>= bit_width`. Signed integer `abs` traps on minimum value; unsigned unary `-` traps on nonzero values. A release check may be elided only when the compiler proves statically that the operation cannot overflow or divide by zero.
-- Explicit alternatives: `.wrapping_add/sub/mul/neg/shl/shr`, `.saturating_add/sub/mul`, `.checked_add/sub/mul/div/rem -> Option<T>`.
-- **Endianness & byte conversions:** Integer wire encoding is explicit (little-endian or big-endian, never host-dependent). Fixed-width bit-pattern conversions preserve two's-complement bits for integers and IEEE-754 bits for floats; `std.wire` defines compact LEB128/zigzag encoding independent of host endianness.
+- Integer conversions are explicit. Each source and destination can be `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, or `usize`. For example, `300u32.to_u8()` traps on overflow, `300u32.wrapping_to_u8()` produces `44u8`, and `300u32.saturating_to_u8()` produces `255u8`. Use `T.try_from(x)` for an `Option<T>` result. Pointer-sized conversions use the target width.
+- `.to_bits()` exposes IEEE-754 bits (`u16` for `f16`/`bf16`, `u32` for `f32`, `u64` for `f64`), and `f16.from_bits(u16)` / `bf16.from_bits(u16)` / `f32.from_bits(u32)` / `f64.from_bits(u64)` bitcast back losslessly (preserving `-0.0`, subnormals, infinities, and NaN payloads). Cross-width float conversions include `.to_f16()`, `.to_bf16()`, `.to_f32()`, and `.to_f64()`. Bit helpers: `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.rotate_left(n)`, `.rotate_right(n)`.
+- `+ - * / %`, unary `-`, and compound assignments **trap on overflow/div-zero in debug and release**. Shifts `<<`/`>>` trap if shift `>= bit_width`. Signed integer `abs` traps on minimum value; unsigned unary `-` traps on nonzero values. A release check may be elided only when the compiler proves statically (via interval/induction analysis) that the operation cannot overflow or divide by zero.
+- Explicit alternatives: `.wrapping_add/sub/mul/neg/shl/shr`, `.saturating_add/sub/mul`, `.checked_add/sub/mul/div/rem/neg -> Option<T>`, and the typed wrappers `Wrapping<T>` and `Saturating<T>`.
+- **Endianness & byte conversions:** Integer wire encoding is explicit (little-endian or big-endian, never host-dependent): every integer type provides `.swap_bytes()`, `.to_le_bytes()`, `.to_be_bytes()`, `T.from_le_bytes(bytes)`, and `T.from_be_bytes(bytes)`. Fixed-width bit-pattern conversions preserve two's-complement bits for integers and IEEE-754 bits for floats; `std.wire` defines compact LEB128/zigzag encoding independent of host endianness.
 - Indexing `a[i]` traps with `BOUNDS` if out of range unless LLVM `ScalarEvolution` proves safety; `.get(i)` returns `Option<T>`.
 
 An unsuffixed numeric literal can take its type from a later use, including a function return reached through generic calls. Unconstrained integers default to `i32` and floats to `f32`. A suffix fixes the type immediately. Range checks use the inferred type and the target pointer width.
 
-Integer methods such as `i.to_f32()` work on unsuffixed counters and range variables without fixing their width early. For scalar integers and floats, `x.min(y)`, `x.max(y)` and `x.clamp(lo, hi)` evaluate the receiver and arguments once in order and have the same behavior as `min(x, y)`, `max(x, y)` and `clamp(x, lo, hi)`. All operands must have the same type.
+Integer and float methods such as `i.to_f32()`, `1.5.to_bits()`, `(-1.5).to_bits()`, and `1.5.to_i64()` work on unsuffixed literals, counters, and range variables without fixing their width early (defaulting unconstrained integers to `i32` and floats to `f32`). For scalar integers and floats, `x.min(y)`, `x.max(y)` and `x.clamp(lo, hi)` evaluate the receiver and arguments once in order and have the same behavior as `min(x, y)`, `max(x, y)` and `clamp(x, lo, hi)`. All operands must have the same type.
 
 ```slime,run
 fn identity<T>(value: T) -> T { value }
