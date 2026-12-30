@@ -10,13 +10,13 @@ lines, all generated-corpus results and traps match the base build, and
 
 ## Revisions and build identity
 
-- Base: `277f87ad33db70de63874a77c860d5663b1f65c0` (`origin/v0.1.0/integration`,
-  R19 repaired base with qualification test-harness fixes), merged into this
-  branch at `e7e39fd9a8055414d572ce2e2f8992288a11bbc7`.
+- Base: `3d0dca12b504af23994f5f674a8b4f2900856fd9` (`origin/v0.1.0/integration`,
+  R19 final re-accepted base), merged into this branch at
+  `e05078d6c0940b210ecd386472a43567969cb2c9`.
 - Operation split implementation: `1b83a0dbf53bcb3891e7b49eba971d9971eaf41c`.
 - Whitespace-only fix: `e1483f56c7b703585a9880762fea677f1a39b8ff`.
 - Build source commit for every release-binary, corpus, guard and focused
-  measurement below: `e1483f56c7b703585a9880762fea677f1a39b8ff`. The final
+  measurement below: `e05078d6c0940b210ecd386472a43567969cb2c9`. The final
   submitted commit adds only this evidence README on top of that source
   commit (the compiler source tree is identical).
 - Machine: macOS 27.3.1 (Darwin 27.3.0 arm64, 18 logical CPUs), shared Apple
@@ -25,6 +25,11 @@ lines, all generated-corpus results and traps match the base build, and
   (3acc79c0c 2026-11-05)`, Homebrew clang/LLD 23.1.8, Node v26.15.1,
   Python 3.15.3. `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0` was set for
   all builds and tests.
+
+The base refresh `277f87ad..3d0dca12` changed only
+`runtime/slime-rt-tasks/slime_tasks.c`, `bench/v008/ci/audit.py`,
+`bench/v03/w7/public-pin.json`, R19 evidence and a Node test; no file under
+`crates/slime-vm/` or `crates/slime-cranelift/` changed.
 
 ## Layout, line limits and whitespace
 
@@ -43,7 +48,7 @@ The seven operation directories exist at the source root of both crates:
 `gpu_oracle.rs` remains the public VM path as a thin re-export into `gpu/`;
 the Cranelift GPU folder owns the verification gate on the compile path.
 
-Files over 1,500 lines at base `277f87ad`:
+Files over 1,500 lines at base `3d0dca12`:
 
 ```text
 5127 crates/slime-vm/src/vm.rs
@@ -56,7 +61,7 @@ Files over 1,500 lines at base `277f87ad`:
 2096 crates/slime-cranelift/tests/differential.rs
 ```
 
-After `e1483f56`, the largest `.rs` file in either owned crate is
+After `e05078d6`, the largest `.rs` file in either owned crate is
 `crates/slime-cranelift/src/lower.rs` at 1,478 lines; no file exceeds 1,500
 lines (largest VM file: `crates/slime-vm/src/vm.rs`, 1,269 lines). Owned
 Rust sources changed from 37,403 lines in 48 files to 38,567 lines in 109
@@ -75,18 +80,18 @@ git diff --check origin/v0.1.0/integration...HEAD
 # expected and observed: no output, exit 0
 ```
 
-## Proof tied to build `e1483f56`
+## Proof tied to build `e05078d6`
 
 Release binaries were built with `cargo build --locked --offline --release -p
-slime-cli` on the same host: base binary from `277f87ad`, after binary from
-`e1483f56`.
+slime-cli` on the same host: base binary from `3d0dca12`, after binary from
+`e05078d6`.
 
 - Base binary: 26,521,184 B, SHA-256
-  `71d8f6ddee750a93d020c8761aa0df4a37455d7057635c12382ca16816d4ec7a`
-  (release build 113.46 s).
-- After binary (`e1483f56`): 26,521,936 B, SHA-256
-  `8d2879e74cc62fb8f27bbc7cb684c0a7b5a08614d886638357931df3bbc4939d`
-  (release build 69.22 s). Delta +752 B (+0.003%, under the 1% growth limit).
+  `e1e7277d3d7715996fa9322b8b254c79442e580506eb2944938f733c9cfd46c4`
+  (release build 202.36 s).
+- After binary (`e05078d6`): 26,521,936 B, SHA-256
+  `606ac52c3cad385aabfc8c6cadcb79c5cb602211e510c1bd90703cb5f30c94a4`
+  (release build 115.21 s). Delta +752 B (+0.003%, under the 1% growth limit).
 
 ```sh
 cargo build --locked --offline --release -p slime-cli
@@ -98,15 +103,17 @@ cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml
 SLIME_ENFORCE_TIMING=1 RUST_TEST_THREADS=1 \
   cargo test --locked --offline --release -p slime-cranelift --test differential \
   diff_table_ops_extended_and_callback_hot_swap -- --exact --nocapture
+node --test tools/tests/r19_cedar_fiber_recording_flush.test.mjs
 ```
 
-Observed on `e1483f56`:
+Observed on `e05078d6`:
 
-- `slime-vm` and `slime-cranelift` tests: passed (22.75 s).
-- Strict Clippy for both owned crates: passed, zero warnings (7.97 s).
-- `slime-wasm` standalone tests: 10 passed, 0 failed (5.17 s).
+- `slime-vm` and `slime-cranelift` tests: passed (44.52 s).
+- Strict Clippy for both owned crates: passed, zero warnings (35.53 s).
+- `slime-wasm` standalone tests: 10 passed, 0 failed (5.60 s).
 - JIT performance guard: 1 passed, 0 failed; callback hot-swap
-  `total=284.416µs` (20 ms limit) (19.28 s including release test compile).
+  `total=318.209µs` (20 ms limit) (28.17 s including release test compile).
+- R19 fiber-recording Node regression: 2 passed, 0 failed.
 
 Generator corpus proof, run with both exact release binaries (H07
 `slime-fuzz` crate from `v0.1.0/next`):
@@ -150,49 +157,53 @@ for f in target/h11/corpus/*/*.slime; do
 done
 ```
 
-A failing control at base `277f87ad` is the line-limit command above: it
+A failing control at base `3d0dca12` is the line-limit command above: it
 reports 8 files over 1,500 lines (maximum 5,127). The passing control is the
-same command on `e1483f56` (no rows), `git diff --check
+same command on `e05078d6` (no rows), `git diff --check
 origin/v0.1.0/integration...HEAD` (exit 0), and the matching base/after
 corpus checks. Trap and rejection controls must fail and do fail with
 nonzero exit status on both builds (31 of 63 runs).
 
-Full offline workspace suite on the exact build source `e1483f56`:
+Full offline workspace suite on `e1483f56` (the split/whitespace source
+immediately before the `3d0dca12` base refresh; exit 0, 0 failed targets,
+1443.17 s real) passed with:
 
 ```sh
 SLIME_ENFORCE_TIMING=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
   cargo test --locked --offline --workspace --no-fail-fast
 ```
 
-Observed: exit 0, 0 failed targets, 1443.17 s real.
+After merging `3d0dca12`, the focused tests above were rerun on `e05078d6`;
+the base refresh changed no owned crate source.
 
 ## Costs, artifacts and risks
 
-- Wall time on the final build: base release build 113.46 s; after release
-  build 69.22 s; owned crate tests 22.75 s; strict Clippy 7.97 s; wasm tests
-  5.17 s; JIT guard 19.28 s. Source growth +1,164 Rust lines across 61
+- Wall time on the final build: base release build 202.36 s; after release
+  build 115.21 s; owned crate tests 44.52 s; strict Clippy 35.53 s; wasm
+  tests 5.60 s; JIT guard 28.17 s. Source growth +1,164 Rust lines across 61
   additional `.rs` files; binary growth +752 B (+0.003%).
 - Performance guard files under `tools/` and CI workflows were not changed.
 - Large logs are kept outside Git (SHA-256 recorded here):
-  - `compare-corpus-final.log`: `0cb6e34f0fac5b448cd827c6573862ae7cb4a640b36b56ae0418f85a60bcaed3`
-  - `fuzzcheck-final/*.log` combined in sorted order:
-    `f149ddf0ff7cf8777594b4c57d5a1a9fd1aa3e81768518cc026b5096f064ffa0`
-  - `crate-tests-final2.log`: `696357a5a416a67a4727526f01b87911737a99b779ea6a966ee2f4bff5974fac`
-  - `clippy-final2.log`: `50a6f6f51f8433e304394daabc95109286028f476e00704c00f9117fc4e4bb71`
-  - `perf-guard-final2.log`: `a9ccc04023be74c139f06e3094de194a33b0bac72f1f6261b8940a5fd64969f8`
-  - `wasm-tests-final2.log`: `b9828782f65403829b9c7adce17c00616ab2266a8e6329332b37cea79ef85ab9`
-  - `base-277f87ad-build.log`: `6d9395ebb33e5d8121d5737d5658b5acf9d6ca4d6a1ec4c6cd1824fd682316c5`
-  - `after-e1483f56-build.log`: `a444569dab59143deb52664f37cddb7eb8309e33960abb841c7d9a5ba543dfaf`
-  - `line-counts-before-277f87ad.txt`: `d4d9931cff418977e5953edd38c07be4ed8c1cf866fe6c0c9ed05313e9f26127`
-  - `line-counts-after-e1483f56.txt`: `f94da047b2a89db39785df67c4cbafc82d11c05240415d301f19e3b4c1739f36`
-  - `workspace-tests-final2.log`: a7d7794383dc75850cc6c8163317efee3049e6ab77245b9b901c6f3897e1ccc9
+  - `compare-corpus-final3.log`: `0cb6e34f0fac5b448cd827c6573862ae7cb4a640b36b56ae0418f85a60bcaed3`
+  - `fuzzcheck-final3/*.log` combined in sorted order:
+    `33d60d41c069969bc4746f41f33e1faf9457d29131ff63dbd6821382925ab6fd`
+  - `crate-tests-final3.log`: `5bf2f9a55c793528fc62309a6a44352b5f004c005dec0d8d457ab2970e36391e`
+  - `clippy-final3.log`: `c9d0ec22c2c9ae2451b54ad684588029d334c6b67a8bda27a0f87e01a4ff717c`
+  - `perf-guard-final3.log`: `f21eb69c932ed82ba9d3ec93bf3597d61d63611e772f72459022f49c64953b58`
+  - `wasm-tests-final3.log`: `394790d8889d99177df1c531c489c7422bbae7b61afd5940783d6316a2c38c56`
+  - `r19-cedar-test.log`: `0f70d9e7783bcb4714c240547fc57dbb84f02e6a04531d8f80b44a6ba3ea0843`
+  - `base-3d0dca12-build.log`: `abd5daa729f6b5b4456eb75de2b7db16308ed28f83b8e8c9417e354fc7045508`
+  - `after-e05078d6-build.log`: `2c9d9fd75c63fa92d1981ba8d8dcc381089a442d212726294ed4205176c2d881`
+  - `line-counts-before-3d0dca12.txt`: `d4d9931cff418977e5953edd38c07be4ed8c1cf866fe6c0c9ed05313e9f26127`
+  - `line-counts-after-e05078d6.txt`: `f94da047b2a89db39785df67c4cbafc82d11c05240415d301f19e3b4c1739f36`
+  - `workspace-tests-final2.log`: `a7d7794383dc75850cc6c8163317efee3049e6ab77245b9b901c6f3897e1ccc9`
 - Remaining risk / still not true: H09 had not yet pushed its branch when
   this order completed; the seven top-level operation directory names match
   H09.md, but intra-folder filenames are independent. Cranelift still has
   no GPU kernel lowering, so its `gpu/` entry is the `@gpu` subset verifier
   used by full JIT verification. The full `tools/ci.sh` 22-gate run was not
   repeated end-to-end on this shared host; the full offline workspace suite
-  passed on `e1483f56` (1443.17 s, exit 0), with strict Clippy, standalone
-  Wasm tests and the JIT guard also passing on that source. The ledger's
-  pre-existing open checks (R18 timing misses, E01/E08/R02/R12/R19) are
-  unchanged and not claimed as closed by H11.
+  passed on `e1483f56`, and the focused tests, exact-build corpus and JIT
+  guard passed on `e05078d6`. The ledger's pre-existing open checks (R18
+  timing misses, E01/E08/R02/R12/R19) are unchanged and not claimed as
+  closed by H11.
