@@ -1,0 +1,42 @@
+@copy
+enum TempUnit { C, F, K }
+
+@copy
+enum DistUnit { Km, Mi }
+
+fn to_celsius(val: f64, unit: TempUnit) -> f64 {
+    match unit {
+        TempUnit.C => val,
+        TempUnit.F => (val - 32.0f64) * 5.0f64 / 9.0f64,
+        TempUnit.K => val - 273.15f64,
+    }
+}
+
+fn convert_temp(val: f64, from: TempUnit, to: TempUnit) -> f64 {
+    let c = to_celsius(val, from)
+    match to {
+        TempUnit.C => c,
+        TempUnit.F => c * 9.0f64 / 5.0f64 + 32.0f64,
+        TempUnit.K => c + 273.15f64,
+    }
+}
+
+fn convert_dist(val: f64, from: DistUnit, to: DistUnit) -> f64 {
+    match (from, to) {
+        (DistUnit.Km, DistUnit.Km) => val,
+        (DistUnit.Mi, DistUnit.Mi) => val,
+        (DistUnit.Km, DistUnit.Mi) => val * 0.621371f64,
+        (DistUnit.Mi, DistUnit.Km) => val * 1.609344f64,
+    }
+}
+
+pub fn main() {
+    let f = convert_temp(100.0f64, TempUnit.C, TempUnit.F)
+    let k = convert_temp(0.0f64, TempUnit.C, TempUnit.K)
+    let mi = convert_dist(10.0f64, DistUnit.Km, DistUnit.Mi)
+    let km = convert_dist(5.0f64, DistUnit.Mi, DistUnit.Km)
+    println(f.round().to_i64())
+    println((k * 100.0f64).round().to_i64())
+    println((mi * 100.0f64).round().to_i64())
+    println((km * 100.0f64).round().to_i64())
+}

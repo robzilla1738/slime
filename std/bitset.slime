@@ -1,0 +1,241 @@
+//! Layer 2 compact bitset backed by `Vec<u64>`.
+//!
+//! Invariant: bits at or above the requested universe never remain set; trailing
+//! unset words are kept zeroed so equality and `is_empty` are exact.
+//! Complexity: `set`/`clear_bit`/`toggle`/`contains` O(1) (growing linearly when
+//! extending past current words), bulk set algebra O(words), `next_set_bit`
+//! O(words) worst / O(1) when dense, `to_vec` deterministic ascending order.
+
+pub struct BitSet {
+    words: Vec<u64>,
+    live: usize,
+}
+
+@no_alloc
+fn popcount64(x_in: u64) -> usize {
+    let mut x = x_in
+    let mut c = 0usize
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        c += 1usize
+    }
+    c
+}
+
+impl BitSet {
+    pub fn new() -> BitSet {
+        BitSet { words: Vec.new(), live: 0usize }
+    }
+
+    pub fn with_capacity_bits(bits: usize) -> BitSet {
+        let cap = if bits == 0usize { 0usize } else { (bits + 63usize) / 64usize }
+        BitSet { words: Vec.with_capacity(cap), live: 0usize }
+    }
+
+    fn ensure_word(mut self, word_idx: usize) {
+        while self.words.len() <= word_idx {
+            self.words.push(0u64)
+        }
+    }
+
+    @no_alloc
+    pub fn len(self) -> usize {
+        self.live
+    }
+
+    @no_alloc
+    pub fn is_empty(self) -> bool {
+        self.live == 0usize
+    }
+
+    @no_alloc
+    pub fn contains(self, bit: usize) -> bool {
+        let w = bit / 64usize
+        if w >= self.words.len() {
+            return false
+        }
+        let mask = 1u64 << (bit % 64usize).to_u32()
+        (self.words[w] & mask) != 0u64
+    }
+
+    /// Inserts `bit`; returns `true` if newly inserted.
+    pub fn set(mut self, bit: usize) -> bool {
+        let w = bit / 64usize
+        self.ensure_word(w)
+        let mask = 1u64 << (bit % 64usize).to_u32()
+        let cur = self.words[w]
+        if (cur & mask) != 0u64 {
+            return false
+        }
+        self.words[w] = cur | mask
+        self.live += 1usize
+        true
+    }
+
+    /// Removes `bit`; returns `true` if previously present.
+    @no_alloc
+    pub fn clear_bit(mut self, bit: usize) -> bool {
+        let w = bit / 64usize
+        if w >= self.words.len() {
+            return false
+        }
+        let mask = 1u64 << (bit % 64usize).to_u32()
+        let cur = self.words[w]
+        if (cur & mask) == 0u64 {
+            return false
+        }
+        self.words[w] = cur & (mask ^ 0xffffffffffffffffu64)
+        self.live -= 1usize
+        true
+    }
+
+    pub fn toggle(mut self, bit: usize) -> bool {
+        if self.contains(bit) {
+            let _ = self.clear_bit(bit)
+            false
+        } else {
+            let _ = self.set(bit)
+            true
+        }
+    }
+
+    @no_alloc
+    pub fn clear(mut self) {
+        let mut i = 0usize
+        while i < self.words.len() {
+            self.words[i] = 0u64
+            i += 1usize
+        }
+        self.live = 0usize
+    }
+
+    pub fn union(self, other: BitSet) -> BitSet {
+        let n = if self.words.len() > other.words.len() { self.words.len() } else { other.words.len() }
+        let mut out: Vec<u64> = Vec.with_capacity(n)
+        let mut live = 0usize
+        let mut i = 0usize
+        while i < n {
+            let a = if i < self.words.len() { self.words[i] } else { 0u64 }
+            let b = if i < other.words.len() { other.words[i] } else { 0u64 }
+            let w = a | b
+            out.push(w)
+            live += popcount64(w)
+            i += 1usize
+        }
+        BitSet { words: out, live: live }
+    }
+
+    pub fn intersection(self, other: BitSet) -> BitSet {
+        let n = if self.words.len() < other.words.len() { self.words.len() } else { other.words.len() }
+        let mut out: Vec<u64> = Vec.with_capacity(n)
+        let mut live = 0usize
+        let mut i = 0usize
+        while i < n {
+            let w = self.words[i] & other.words[i]
+            out.push(w)
+            live += popcount64(w)
+            i += 1usize
+        }
+        BitSet { words: out, live: live }
+    }
+
+    pub fn difference(self, other: BitSet) -> BitSet {
+        let n = self.words.len()
+        let mut out: Vec<u64> = Vec.with_capacity(n)
+        let mut live = 0usize
+        let mut i = 0usize
+        while i < n {
+            let b = if i < other.words.len() { other.words[i] } else { 0u64 }
+            let w = self.words[i] & (b ^ 0xffffffffffffffffu64)
+            out.push(w)
+            live += popcount64(w)
+            i += 1usize
+        }
+        BitSet { words: out, live: live }
+    }
+
+    pub fn symmetric_difference(self, other: BitSet) -> BitSet {
+        let n = if self.words.len() > other.words.len() { self.words.len() } else { other.words.len() }
+        let mut out: Vec<u64> = Vec.with_capacity(n)
+        let mut live = 0usize
+        let mut i = 0usize
+        while i < n {
+            let a = if i < self.words.len() { self.words[i] } else { 0u64 }
+            let b = if i < other.words.len() { other.words[i] } else { 0u64 }
+            let w = a ^ b
+            out.push(w)
+            live += popcount64(w)
+            i += 1usize
+        }
+        BitSet { words: out, live: live }
+    }
+
+    @no_alloc
+    pub fn is_subset(self, other: BitSet) -> bool {
+        let mut i = 0usize
+        while i < self.words.len() {
+            let b = if i < other.words.len() { other.words[i] } else { 0u64 }
+            if (self.words[i] & (b ^ 0xffffffffffffffffu64)) != 0u64 {
+                return false
+            }
+            i += 1usize
+        }
+        true
+    }
+
+    @no_alloc
+    pub fn next_set_bit(self, from: usize) -> Option<usize> {
+        let mut w = from / 64usize
+        let mut offset = from % 64usize
+        while w < self.words.len() {
+            let shifted = self.words[w] >> offset.to_u32()
+            if shifted != 0u64 {
+                let mut bit = offset
+                let mut v = shifted
+                while (v & 1u64) == 0u64 {
+                    v = v >> 1u32
+                    bit += 1usize
+                }
+                return Some(w * 64usize + bit)
+            }
+            w += 1usize
+            offset = 0usize
+        }
+        None
+    }
+
+    pub fn to_vec(self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec.with_capacity(self.live)
+        let mut cur = self.next_set_bit(0usize)
+        while true {
+            match cur {
+                Some(bit) => {
+                    out.push(bit)
+                    cur = self.next_set_bit(bit + 1usize)
+                }
+                None => break
+            }
+        }
+        out
+    }
+}
+
+test "bitset operations algebra and ascending order" {
+    let mut a = BitSet.new()
+    assert a.set(0usize)
+    assert !a.set(0usize)
+    assert a.set(63usize)
+    assert a.set(130usize)
+    let mut b = BitSet.new()
+    assert b.set(63usize)
+    assert b.set(64usize)
+    assert a.len() == 3usize
+    assert a.union(b).len() == 4usize
+    assert a.intersection(b).to_vec().len() == 1usize
+    assert a.difference(b).len() == 2usize
+    assert a.symmetric_difference(b).len() == 3usize
+    assert a.intersection(b).is_subset(a)
+    assert a.clear_bit(63usize)
+    assert !a.contains(63usize)
+    assert a.next_set_bit(1usize) == Some(130usize)
+}

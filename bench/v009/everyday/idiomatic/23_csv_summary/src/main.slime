@@ -1,0 +1,38 @@
+pub fn main() {
+    let data = "item,qty,price_cents\npen,10,150\nnotebook,4,600\npen,5,150\neraser,8,75\nnotebook,2,600\n"
+    let mut totals: Map<String, i64> = Map.new()
+    let mut first = true
+    let mut grand_total = 0i64
+
+    for line in data.lines() {
+        if first {
+            first = false
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.len() == 0usize { continue }
+        let mut cols = trimmed.split(",")
+        let Some(item) = cols.next() else { continue }
+        let Some(qty_s) = cols.next() else { continue }
+        let Some(price_s) = cols.next() else { continue }
+        let qty = match qty_s.parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+        let price = match price_s.parse.<i64>() { Ok(v) => v, Err(_) => 0i64 }
+        let rev = qty * price
+        let prev = match totals.get(item) { Some(v) => v, None => 0i64 }
+        totals.insert(String.from(item), prev + rev)
+        grand_total += rev
+    }
+
+    let items = ["pen", "notebook", "eraser"]
+    let mut best_name = ""
+    let mut best_rev = -1i64
+    for name in items {
+        let rev = match totals.get(name) { Some(v) => v, None => 0i64 }
+        println("{name}={rev}")
+        if rev > best_rev {
+            best_rev = rev
+            best_name = name
+        }
+    }
+    println("top={best_name} total={grand_total}")
+}

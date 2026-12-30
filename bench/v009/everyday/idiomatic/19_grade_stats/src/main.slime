@@ -1,0 +1,62 @@
+fn letter(score: i32) -> String {
+    if score >= 90 { String.from("A") }
+    else if score >= 80 { String.from("B") }
+    else if score >= 70 { String.from("C") }
+    else if score >= 60 { String.from("D") }
+    else { String.from("F") }
+}
+
+pub fn main() {
+    let mut scores: Vec<i32> = Vec.new()
+    scores.push(88)
+    scores.push(95)
+    scores.push(72)
+    scores.push(64)
+    scores.push(91)
+    scores.push(83)
+    scores.push(55)
+    scores.push(77)
+
+    // Insertion sort ascending
+    for i in 1usize..scores.len() {
+        let key = scores[i]
+        let mut j = i
+        while j > 0usize && scores[j - 1usize] > key {
+            scores[j] = scores[j - 1usize]
+            j -= 1usize
+        }
+        scores[j] = key
+    }
+
+    let n = scores.len()
+    let mut sum = 0i32
+    let mut grades: Map<String, i32> = Map.new()
+    grades.insert(String.from("A"), 0)
+    grades.insert(String.from("B"), 0)
+    grades.insert(String.from("C"), 0)
+    grades.insert(String.from("D"), 0)
+    grades.insert(String.from("F"), 0)
+
+    for s in scores {
+        sum += s
+        let g = letter(s)
+        let prev = match grades.get(g.as_str()) {
+            Some(c) => c,
+            None => 0,
+        }
+        grades.insert(g, prev + 1)
+    }
+
+    let median2 = if n % 2usize == 1usize {
+        scores[n / 2usize] * 2
+    } else {
+        scores[n / 2usize - 1usize] + scores[n / 2usize]
+    }
+    let avg = sum.to_f64() / n.to_f64()
+    println("count={n} min={scores[0usize]} max={scores[n - 1usize]} avg={avg:.2} median={median2.to_f64() / 2.0f64:.1}")
+    let keys = ["A", "B", "C", "D", "F"]
+    for k in keys {
+        let c = match grades.get(k) { Some(v) => v, None => 0 }
+        println("{k}:{c}")
+    }
+}

@@ -1,0 +1,14 @@
+use std.time.{CivilDate, civil_from_days, day_of_year, days_from_civil, is_leap_year}
+
+fn add_days(d: CivilDate, n: i64) -> CivilDate {
+    civil_from_days(days_from_civil(d) + n)
+}
+
+pub fn main() {
+    let d1 = CivilDate { year: 2024i64, month: 2u32, day: 28u32 }
+    let d2 = add_days(d1, 2i64)
+    let d3 = add_days(CivilDate { year: 2026i64, month: 12u32, day: 30u32 }, 5i64)
+    println("leap2024={is_leap_year(2024i64)} leap1900={is_leap_year(1900i64)} leap2000={is_leap_year(2000i64)}")
+    println("d2={d2.year}-{d2.month}-{d2.day} doy={day_of_year(d2)}")
+    println("d3={d3.year}-{d3.month}-{d3.day} doy={day_of_year(d3)}")
+}

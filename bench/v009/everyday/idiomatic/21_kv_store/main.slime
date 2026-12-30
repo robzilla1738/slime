@@ -1,0 +1,42 @@
+fn run_cmd(mut db: Map<String, String>, line: str) -> String {
+    if let Some((op, rest)) = line.split_once(" ") {
+        if op == "PUT" {
+            if let Some((k, v)) = rest.split_once("=") {
+                db.insert(String.from(k), String.from(v))
+                return String.from("OK")
+            }
+            return String.from("ERR")
+        } else if op == "GET" {
+            return match db.get(rest) {
+                Some(v) => String.from(v),
+                None => String.from("MISS"),
+            }
+        } else if op == "DEL" {
+            return match db.remove(rest) {
+                Some(_) => String.from("DELETED"),
+                None => String.from("MISS"),
+            }
+        }
+    } else if line == "COUNT" {
+        return db.len().to_string()
+    }
+    String.from("ERR")
+}
+
+pub fn main() {
+    let mut db: Map<String, String> = Map.new()
+    let cmds = [
+        "PUT host=localhost",
+        "PUT port=8080",
+        "GET host",
+        "GET missing",
+        "PUT host=127.0.0.1",
+        "GET host",
+        "DEL port",
+        "DEL port",
+        "COUNT",
+    ]
+    for cmd in cmds {
+        println(run_cmd(mut db, cmd))
+    }
+}
