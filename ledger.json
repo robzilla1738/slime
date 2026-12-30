@@ -359,7 +359,7 @@
    "agent": "l04-builder",
    "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
    "since": "2026-12-30T07:05:35Z",
-   "until": "2026-12-30T19:38:43Z",
+   "until": "2026-12-30T19:44:55Z",
    "writes": [
     "crates/slime-check/src/calls/methods.rs",
     "crates/slime-check/src/calls/mod.rs",
@@ -372,6 +372,8 @@
     "crates/slime-check/src/traits/coherence.rs",
     "crates/slime-check/src/traits/mod.rs",
     "crates/slime-check/src/ty.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/src/patch.rs",
     "crates/slime-hir/src/attrs.rs",
     "crates/slime-hir/src/const_norm.rs",
     "crates/slime-hir/src/forms/item/functions.rs",
