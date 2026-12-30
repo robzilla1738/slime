@@ -538,3 +538,237 @@ fn nonalias_range_facts_and_stable_slot_validation_are_conservative_and_exact() 
     assert_eq!(errs.len(), 2, "{errs:?}");
     assert!(errs.iter().all(|e| e.code == "E_GRAPH_SHAPE"));
 }
+
+#[test]
+fn round1_review_regressions_are_all_enforced() {
+    use slime_mir::{BlockId, FuncSigId};
+
+    // 1. Field type change under identical size/align/offset changes digest & fails external stability.
+    let mut m = Module::new("g02_r1_ty");
+    let sid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Box".into(),
+        fields: vec![FieldDef { name: "val".into(), ty: Type::F32, default_value: None, span: sp() }],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let f32_desc = describe_layout(&m, "Box", &Type::Struct(sid), StorageLayoutKind::Row { rule: LayoutRule::Std140 }, LayoutVisibility::ExternalAbi, None).expect("f32");
+    m.structs[sid.index()].fields[0].ty = Type::I32;
+    let i32_desc = describe_layout(&m, "Box", &Type::Struct(sid), StorageLayoutKind::Row { rule: LayoutRule::Std140 }, LayoutVisibility::ExternalAbi, None).expect("i32");
+    assert_ne!(f32_desc.digest, i32_desc.digest);
+    assert!(check_external_layout_stability(&f32_desc, &i32_desc).is_err());
+
+    // 2. Nested struct internal padding is reported and tracked in digest/stability.
+    let mut mn = Module::new("g02_r1_nested");
+    let inner_id = mn.add_struct(StructDef {
+        id: StructId(0),
+        name: "Inner".into(),
+        fields: vec![
+            FieldDef { name: "a".into(), ty: Type::Bool, default_value: None, span: sp() },
+            FieldDef { name: "b".into(), ty: Type::F32, default_value: None, span: sp() },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let outer_id = mn.add_struct(StructDef {
+        id: StructId(0),
+        name: "Outer".into(),
+        fields: vec![
+            FieldDef { name: "inner".into(), ty: Type::Struct(inner_id), default_value: None, span: sp() },
+            FieldDef { name: "tail".into(), ty: Type::F32, default_value: None, span: sp() },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let o_before = describe_layout(&mn, "Outer", &Type::Struct(outer_id), StorageLayoutKind::Row { rule: LayoutRule::Abi }, LayoutVisibility::ExternalAbi, None).expect("o_before");
+    assert_eq!(o_before.padding_bytes, 3);
+    assert_eq!(o_before.padding_regions.len(), 1);
+    assert_eq!(o_before.padding_regions[0].offset, 1);
+    mn.structs[inner_id.index()].fields.swap(0, 1);
+    let o_after = describe_layout(&mn, "Outer", &Type::Struct(outer_id), StorageLayoutKind::Row { rule: LayoutRule::Abi }, LayoutVisibility::ExternalAbi, None).expect("o_after");
+    assert_eq!(o_after.padding_regions[0].offset, 5);
+    assert_ne!(o_before.digest, o_after.digest);
+    assert!(check_external_layout_stability(&o_before, &o_after).is_err());
+
+    // 3. Column { flattened_vecs: true } expands vec2/vec3/vec4 into scalar f32 lanes.
+    let (mp, psid, petid, ptid) = particle_module();
+    let flat = describe_table_layout(&mp, petid, StorageLayoutKind::Column { flattened_vecs: true }, LayoutVisibility::Private, None).expect("flat");
+    let lane_names: Vec<&str> = flat.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(lane_names, vec!["alive", "pos.x", "pos.y", "life", "cold_debug.x", "cold_debug.y", "cold_debug.z", "cold_debug.w"]);
+    assert!(flat.fields.iter().skip(1).all(|f| f.ty == Type::F32 && f.size == 4));
+
+    // 4. Contiguous Row upload byte accounting transfers full row_bytes when any field is live.
+    let mut mr = Module::new("g02_r1_row_up");
+    let rsid = mr.add_struct(StructDef {
+        id: StructId(0),
+        name: "Pair".into(),
+        fields: vec![
+            FieldDef { name: "a".into(), ty: Type::F32, default_value: None, span: sp() },
+            FieldDef { name: "b".into(), ty: Type::Vec3, default_value: None, span: sp() },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let mut cb = Function::new("use_b", Type::Unit, sp());
+    let rp = cb.add_param("p", Type::Ref { mutable: false, inner: Box::new(Type::Struct(rsid)) }, false, sp());
+    let tmp = cb.add_local("tmp", Type::Vec3, false, sp());
+    let bb = cb.add_block();
+    cb.entry_block = bb;
+    cb.block_mut(bb).push(Statement::Assign {
+        place: Place::local(tmp),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(rp).deref().field(1))),
+        span: sp(),
+    });
+    cb.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    let usage = analyze_field_usage(&mr, &Type::Struct(rsid), &[&cb]);
+    let row_desc = describe_layout(&mr, "Pair", &Type::Struct(rsid), StorageLayoutKind::Row { rule: LayoutRule::Std140 }, LayoutVisibility::Private, Some(&usage)).expect("row_desc");
+    assert_eq!(row_desc.row_bytes, 32);
+    assert_eq!(row_desc.steady_upload_bytes_per_row, 32);
+    assert_eq!(row_desc.saved_upload_bytes_per_row, 0);
+
+    // 5. Observability: field borrow, ColumnsSetAt/TableSetAt/ColumnsPop, and Handle with elem_type_id=None.
+    let mut mo_field = mp.clone();
+    let mut ff = Function::new("borrow_field", Type::Unit, sp());
+    let fl = ff.add_local("p", Type::Struct(psid), false, sp());
+    let fr = ff.add_local("r", Type::Ref { mutable: true, inner: Box::new(Type::Vec2) }, false, sp());
+    let fbb = ff.add_block();
+    ff.entry_block = fbb;
+    ff.block_mut(fbb).push(Statement::Assign {
+        place: Place::local(fr),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(fl).field(1) },
+        span: sp(),
+    });
+    ff.block_mut(fbb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    mo_field.add_function(ff);
+    let obs_fb = derive_layout_observability(&mo_field, &Type::Struct(psid), Some(petid));
+    assert!(obs_fb.address_observed && !obs_fb.can_change_private_rep());
+
+    let mut mo_ord = mp.clone();
+    let mut fo = Function::new("cols_set", Type::Unit, sp());
+    let fc = fo.add_local("c", Type::Columns(petid), false, sp());
+    let fv = fo.add_local("v", Type::Struct(psid), false, sp());
+    let obb = fo.add_block();
+    fo.entry_block = obb;
+    fo.block_mut(obb).push(Statement::ColumnsSetAt {
+        columns: Place::local(fc),
+        index: Operand::Const(ConstValue::U32(0)),
+        value: Operand::copy_local(fv),
+        span: sp(),
+    });
+    fo.block_mut(obb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    mo_ord.add_function(fo);
+    let obs_ord = derive_layout_observability(&mo_ord, &Type::Struct(psid), Some(petid));
+    assert!(obs_ord.ordering_observed && !obs_ord.can_change_private_rep());
+
+    let mut mo_h = mp.clone();
+    let mut fh = Function::new("hold_h", Type::Unit, sp());
+    fh.add_local("h", Type::Handle(ptid), false, sp());
+    let hbb = fh.add_block();
+    fh.entry_block = hbb;
+    fh.block_mut(hbb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    mo_h.add_function(fh);
+    let obs_h = derive_layout_observability(&mo_h, &Type::Struct(psid), None);
+    assert!(obs_h.identity_observed && !obs_h.can_change_private_rep());
+
+    // 6. Nonalias: indirect call suppresses DistinctLocalMut; copying Columns local suppresses DistinctColumnBuffers.
+    let mut mn_alias = mp.clone();
+    let mut fi = Function::new("indirect_ext", Type::Unit, sp());
+    let pa = fi.add_param("a", Type::Ref { mutable: true, inner: Box::new(Type::I32) }, true, sp());
+    let pb = fi.add_param("b", Type::Ref { mutable: true, inner: Box::new(Type::I32) }, true, sp());
+    let fp = fi.add_param("fp", Type::Func(FuncSigId(0)), false, sp());
+    let c1 = fi.add_local("c1", Type::Columns(petid), false, sp());
+    let c2 = fi.add_local("c2", Type::Columns(petid), false, sp());
+    let ibb = fi.add_block();
+    let ibb_ret = fi.add_block();
+    fi.entry_block = ibb;
+    fi.block_mut(ibb).push(Statement::Assign {
+        place: Place::local(c2),
+        rvalue: Rvalue::Use(Operand::copy_local(c1)),
+        span: sp(),
+    });
+    fi.block_mut(ibb).set_term(Terminator::Call {
+        callee: Operand::copy_local(fp),
+        args: vec![Operand::copy_local(pa), Operand::copy_local(pb)],
+        dst: None,
+        next: ibb_ret,
+        span: sp(),
+    });
+    fi.block_mut(ibb_ret).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    let nf = derive_layout_facts(&mn_alias, &fi);
+    assert!(!nf.nonalias.iter().any(|n| n.kind == NonaliasKind::DistinctLocalMut));
+    assert!(!nf.nonalias.iter().any(|n| n.kind == NonaliasKind::DistinctColumnBuffers));
+
+    // 7. Range facts: borrow+deref invalidates AssertGuard; reassigned ModuloBound dropped; NarrowField array signedness; BranchGuard scoped.
+    let arr_sid = mn_alias.add_struct(StructDef {
+        id: StructId(0),
+        name: "NarrowArr".into(),
+        fields: vec![FieldDef { name: "xs".into(), ty: Type::Array(Box::new(Type::I32), 4), default_value: None, span: sp() }],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    mn_alias.narrow_fields.insert((arr_sid, 0), 8);
+    let mut frf = Function::new("ranges_r1", Type::Unit, sp());
+    let i_loc = frf.add_local("i", Type::U32, false, sp());
+    let p_loc = frf.add_local("p", Type::Ref { mutable: true, inner: Box::new(Type::U32) }, false, sp());
+    let c_loc = frf.add_local("c", Type::Bool, false, sp());
+    let x_loc = frf.add_local("x", Type::U32, false, sp());
+    let arr_loc = frf.add_local("na", Type::Struct(arr_sid), false, sp());
+    let _ = arr_loc;
+    let b0 = frf.add_block();
+    let b_then = frf.add_block();
+    let b_else = frf.add_block();
+    frf.entry_block = b0;
+    frf.block_mut(b0).push(Statement::Assign {
+        place: Place::local(x_loc),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedRem, lhs: Operand::copy_local(i_loc), rhs: Operand::Const(ConstValue::U32(4)) },
+        span: sp(),
+    });
+    frf.block_mut(b0).push(Statement::Assign {
+        place: Place::local(x_loc),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1000))),
+        span: sp(),
+    });
+    frf.block_mut(b0).push(Statement::Assign {
+        place: Place::local(c_loc),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i_loc), rhs: Operand::Const(ConstValue::U32(10)) },
+        span: sp(),
+    });
+    frf.block_mut(b0).push(Statement::Assign {
+        place: Place::local(p_loc),
+        rvalue: Rvalue::Borrow { mutable: true, place: Place::local(i_loc) },
+        span: sp(),
+    });
+    frf.block_mut(b0).push(Statement::Assign {
+        place: Place::local(p_loc).deref(),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(999))),
+        span: sp(),
+    });
+    frf.block_mut(b0).push(Statement::Assert { cond: Operand::copy_local(c_loc), code: TrapCode::OutOfBounds, span: sp() });
+    frf.block_mut(b0).push(Statement::Assign {
+        place: Place::local(c_loc),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i_loc), rhs: Operand::Const(ConstValue::U32(10)) },
+        span: sp(),
+    });
+    frf.block_mut(b0).set_term(Terminator::Branch {
+        cond: Operand::copy_local(c_loc),
+        then_block: b_then,
+        else_block: b_else,
+        span: sp(),
+    });
+    frf.block_mut(b_then).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    frf.block_mut(b_else).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+    let rf = derive_layout_facts(&mn_alias, &frf);
+    assert!(!rf.ranges.iter().any(|r| r.subject == "x" && r.origin == RangeOrigin::ModuloBound));
+    assert!(!rf.ranges.iter().any(|r| r.subject == "i" && r.origin == RangeOrigin::AssertGuard));
+    let na = rf.ranges.iter().find(|r| r.subject == "na.xs").expect("narrow array");
+    assert_eq!((na.min, na.max), (-128, 127));
+    let bg = rf.ranges.iter().find(|r| r.subject == "i" && r.origin == RangeOrigin::BranchGuard).expect("branch guard");
+    assert_eq!(bg.valid_block, Some(b_then));
+    assert_ne!(bg.valid_block, Some(b_else));
+    let _ = BlockId(0);
+}

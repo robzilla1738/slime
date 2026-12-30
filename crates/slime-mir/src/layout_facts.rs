@@ -10,7 +10,7 @@ use crate::ir::{
 };
 use crate::layout::{LayoutDescriptor, LayoutDiagnostic};
 use crate::span::Span;
-use crate::types::{LocalId, Type};
+use crate::types::{BlockId, LocalId, Type};
 
 /// Read/write usage for one field or column across a set of kernels/callbacks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -455,6 +455,7 @@ pub struct RangeFact {
     pub max: i128,
     pub origin: RangeOrigin,
     pub proves_inbounds: bool,
+    pub valid_block: Option<BlockId>,
     pub span: Span,
 }
 
@@ -483,49 +484,112 @@ fn is_plain_leaf_col(ty: &Type) -> bool {
     )
 }
 
-fn fn_escapes_local(func: &Function, local: LocalId) -> bool {
-    for bb in &func.blocks {
-        for stmt in &bb.stmts {
-            match stmt {
-                Statement::Assign {
-                    rvalue:
-                        Rvalue::Borrow { place, .. }
-                        | Rvalue::BufferView { table: place, .. }
-                        | Rvalue::FreezeBuffer { table: place },
-                    ..
-                } if place.local == local => return true,
-                Statement::CapabilityCall { args, .. }
-                    if args.iter().any(|a| matches!(a, Operand::Copy(p) | Operand::Move(p) if p.local == local)) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
+fn callee_may_be_extern(module: &Module, fid: crate::types::FuncId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![fid];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
         }
-        if let Terminator::Call { args, .. } = &bb.terminator {
-            if args.iter().any(|a| matches!(a, Operand::Copy(p) | Operand::Move(p) if p.local == local))
-                && func.extern_c.is_some()
-            {
-                return true;
+        let Some(f) = module.functions.get(cur.index()) else {
+            return true;
+        };
+        if f.extern_c.is_some() || matches!(f.intrinsic, Some(MirIntrinsic::ExternCall { .. })) {
+            return true;
+        }
+        for bb in &f.blocks {
+            if let Terminator::Call { callee, .. } = &bb.terminator {
+                match callee {
+                    Operand::FuncRef(next) => stack.push(*next),
+                    _ => return true,
+                }
             }
         }
     }
     false
 }
 
+fn fn_may_call_extern(module: &Module, func: &Function) -> bool {
+    if func.extern_c.is_some() || matches!(func.intrinsic, Some(MirIntrinsic::ExternCall { .. })) {
+        return true;
+    }
+    func.blocks.iter().any(|bb| match &bb.terminator {
+        Terminator::Call { callee: Operand::FuncRef(fid), .. } => callee_may_be_extern(module, *fid),
+        Terminator::Call { .. } => true,
+        _ => false,
+    })
+}
+
+fn escaped_or_aliased_locals(module: &Module, func: &Function) -> BTreeSet<LocalId> {
+    let mut escaped = BTreeSet::new();
+    let is_aliasable = |lid: LocalId| {
+        func.locals
+            .get(lid.index())
+            .is_some_and(|l| matches!(l.ty, Type::Ref { .. } | Type::Columns(_) | Type::Table(_)))
+    };
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => match rvalue {
+                    Rvalue::Borrow { place: src, .. }
+                    | Rvalue::BufferView { table: src, .. }
+                    | Rvalue::FreezeBuffer { table: src } => {
+                        escaped.insert(src.local);
+                        if is_aliasable(place.local) {
+                            escaped.insert(place.local);
+                        }
+                    }
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                    | Rvalue::Cast { operand: Operand::Copy(src) | Operand::Move(src), .. }
+                        if src.projections.is_empty() && (is_aliasable(src.local) || is_aliasable(place.local)) =>
+                    {
+                        escaped.insert(src.local);
+                        escaped.insert(place.local);
+                    }
+                    _ => {}
+                },
+                Statement::CapabilityCall { args, .. } => {
+                    for a in args {
+                        if let Operand::Copy(p) | Operand::Move(p) = a {
+                            escaped.insert(p.local);
+                        }
+                    }
+                }
+                Statement::Swap { a, b, .. } if is_aliasable(a.local) || is_aliasable(b.local) => {
+                    escaped.insert(a.local);
+                    escaped.insert(b.local);
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Call { callee, args, .. } = &bb.terminator {
+            let may_extern = match callee {
+                Operand::FuncRef(fid) => callee_may_be_extern(module, *fid),
+                _ => true,
+            };
+            if may_extern {
+                for a in args {
+                    if let Operand::Copy(p) | Operand::Move(p) = a {
+                        escaped.insert(p.local);
+                    }
+                }
+            }
+        }
+    }
+    escaped
+}
+
 /// Derive strictly legal nonalias facts from ownership rules in `func`.
 pub fn derive_nonalias_facts(module: &Module, func: &Function) -> Vec<NonaliasFact> {
     let mut facts = Vec::new();
-    let has_extern_call = func.blocks.iter().any(|bb| {
-        matches!(&bb.terminator, Terminator::Call { callee: Operand::FuncRef(fid), .. }
-            if module.functions.get(fid.index()).is_some_and(|f| f.extern_c.is_some() || matches!(f.intrinsic, Some(MirIntrinsic::ExternCall { .. }))))
-    });
+    let has_extern_call = fn_may_call_extern(module, func);
+    let escaped = escaped_or_aliased_locals(module, func);
 
     // 1. Distinct `&mut` parameters are exclusive under Slime's Law of Exclusivity.
     let mut_params: Vec<_> = func
         .param_locals()
         .iter()
-        .filter(|l| matches!(l.ty, Type::Ref { mutable: true, .. }) && !fn_escapes_local(func, l.id))
+        .filter(|l| matches!(l.ty, Type::Ref { mutable: true, .. }) && !escaped.contains(&l.id))
         .collect();
     if !has_extern_call {
         for i in 0..mut_params.len() {
@@ -569,7 +633,7 @@ pub fn derive_nonalias_facts(module: &Module, func: &Function) -> Vec<NonaliasFa
                     ..
                 } => {
                     let unique: BTreeSet<u32> = fields.iter().copied().collect();
-                    if unique.len() == fields.len() && !fn_escapes_local(func, columns.local) {
+                    if unique.len() == fields.len() && !escaped.contains(&columns.local) {
                         let list: Vec<u32> = unique.into_iter().collect();
                         for i in 0..list.len() {
                             for j in (i + 1)..list.len() {
@@ -596,7 +660,7 @@ pub fn derive_nonalias_facts(module: &Module, func: &Function) -> Vec<NonaliasFa
             _ => None,
         };
         let Some(id) = etid else { continue };
-        if fn_escapes_local(func, local.id) {
+        if escaped.contains(&local.id) {
             continue;
         }
         let Some(tt) = module.table_types.get(id.index()) else { continue };
@@ -663,6 +727,48 @@ fn const_int(op: &Operand) -> Option<i128> {
 /// narrow fields, and explicit `Assert`/`Branch` bounds checks in `func`.
 pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
     let mut facts = Vec::new();
+    let mut write_counts: BTreeMap<LocalId, usize> = BTreeMap::new();
+    let mut mut_borrowed: BTreeSet<LocalId> = BTreeSet::new();
+    let mut pred_counts: BTreeMap<BlockId, usize> = BTreeMap::new();
+    if let Some(entry) = func.blocks.get(func.entry_block.index()) {
+        *pred_counts.entry(entry.id).or_insert(0) += 1;
+    }
+    for bb in &func.blocks {
+        for succ in bb.terminator.successors() {
+            *pred_counts.entry(succ).or_insert(0) += 1;
+        }
+        for stmt in &bb.stmts {
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => {
+                    *write_counts.entry(place.local).or_insert(0) += 1;
+                    if let Rvalue::Borrow { mutable: true, place: src } = rvalue {
+                        mut_borrowed.insert(src.local);
+                    }
+                }
+                Statement::Swap { a, b, .. } => {
+                    *write_counts.entry(a.local).or_insert(0) += 1;
+                    *write_counts.entry(b.local).or_insert(0) += 1;
+                }
+                Statement::CapabilityCall { dst: Some(p), .. }
+                | Statement::TableRemove { dst: Some(p), .. }
+                | Statement::TableSwapRemove { dst: Some(p), .. }
+                | Statement::TableTake { dst: p, .. }
+                | Statement::ColumnsPop { dst: Some(p), .. }
+                | Statement::ColumnsRemove { dst: Some(p), .. }
+                | Statement::ColumnsSwapRemove { dst: Some(p), .. }
+                | Statement::ColumnsWithAt { dst: Some(p), .. } => {
+                    *write_counts.entry(p.local).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Call { dst: Some(p), .. } = &bb.terminator {
+            *write_counts.entry(p.local).or_insert(0) += 1;
+        }
+    }
+    let is_immutable_ssa = |lid: LocalId| {
+        write_counts.get(&lid).copied().unwrap_or(0) == 1 && !mut_borrowed.contains(&lid)
+    };
 
     for local in &func.locals {
         if let Type::Struct(sid) = local.ty {
@@ -670,7 +776,11 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                 for (fi, f) in def.fields.iter().enumerate() {
                     if let Some(&bits) = module.narrow_fields.get(&(sid, fi)) {
                         if (1..=63).contains(&bits) {
-                            let (min, max) = if f.ty.is_signed_int() {
+                            let elem_ty = match &f.ty {
+                                Type::Array(inner, _) => inner.as_ref(),
+                                other => other,
+                            };
+                            let (min, max) = if elem_ty.is_signed_int() {
                                 (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
                             } else {
                                 (0, (1i128 << bits) - 1)
@@ -682,6 +792,7 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                                 max,
                                 origin: RangeOrigin::NarrowField,
                                 proves_inbounds: false,
+                                valid_block: None,
                                 span: f.span,
                             });
                         }
@@ -699,7 +810,15 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
         for stmt in &bb.stmts {
             match stmt {
                 Statement::Assign { place, rvalue, span } => {
+                    if place.projections.iter().any(|pr| matches!(pr, Projection::Deref)) {
+                        // Writing through any live reference may mutate any borrowed target.
+                        cond_bounds.clear();
+                        continue;
+                    }
                     invalidate(&mut cond_bounds, place.local);
+                    if let Rvalue::Borrow { mutable: true, place: src } = rvalue {
+                        invalidate(&mut cond_bounds, src.local);
+                    }
                     if !place.is_plain_local() {
                         continue;
                     }
@@ -707,7 +826,7 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                     let name = func.locals.get(lid.index()).map_or_else(|| format!("l{}", lid.0), |l| l.name.clone());
                     let is_unsigned = func.locals.get(lid.index()).is_some_and(|l| l.ty.is_unsigned_int());
                     match rvalue {
-                        Rvalue::Use(op) => {
+                        Rvalue::Use(op) if is_immutable_ssa(lid) => {
                             if let Some(v) = const_int(op) {
                                 facts.push(RangeFact {
                                     subject: name,
@@ -716,11 +835,12 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                                     max: v,
                                     origin: RangeOrigin::Constant,
                                     proves_inbounds: false,
+                                    valid_block: None,
                                     span: *span,
                                 });
                             }
                         }
-                        Rvalue::BinaryOp { op: BinOp::BitAnd, lhs, rhs } if is_unsigned => {
+                        Rvalue::BinaryOp { op: BinOp::BitAnd, lhs, rhs } if is_unsigned && is_immutable_ssa(lid) => {
                             if let Some(mask) = const_int(rhs).or_else(|| const_int(lhs)).filter(|&m| m >= 0) {
                                 facts.push(RangeFact {
                                     subject: name,
@@ -729,11 +849,12 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                                     max: mask,
                                     origin: RangeOrigin::MaskBound,
                                     proves_inbounds: false,
+                                    valid_block: None,
                                     span: *span,
                                 });
                             }
                         }
-                        Rvalue::BinaryOp { op: BinOp::CheckedRem, rhs, .. } if is_unsigned => {
+                        Rvalue::BinaryOp { op: BinOp::CheckedRem, rhs, .. } if is_unsigned && is_immutable_ssa(lid) => {
                             if let Some(d) = const_int(rhs).filter(|&d| d > 0) {
                                 facts.push(RangeFact {
                                     subject: name,
@@ -742,6 +863,7 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                                     max: d - 1,
                                     origin: RangeOrigin::ModuloBound,
                                     proves_inbounds: true,
+                                    valid_block: None,
                                     span: *span,
                                 });
                             }
@@ -770,8 +892,13 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                 Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
                     invalidate(&mut cond_bounds, *local);
                 }
-                Statement::CapabilityCall { dst: Some(p), .. }
-                | Statement::TableRemove { dst: Some(p), .. }
+                Statement::CapabilityCall { dst, .. } => {
+                    cond_bounds.clear();
+                    if let Some(p) = dst {
+                        invalidate(&mut cond_bounds, p.local);
+                    }
+                }
+                Statement::TableRemove { dst: Some(p), .. }
                 | Statement::TableSwapRemove { dst: Some(p), .. }
                 | Statement::TableTake { dst: p, .. }
                 | Statement::ColumnsPop { dst: Some(p), .. }
@@ -794,6 +921,7 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                             max: *max,
                             origin: RangeOrigin::AssertGuard,
                             proves_inbounds: *inbounds && min >= 0,
+                            valid_block: Some(bb.id),
                             span: *span,
                         });
                     }
@@ -801,22 +929,25 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                 _ => {}
             }
         }
-        if let Terminator::Branch { cond: Operand::Copy(p) | Operand::Move(p), span, .. } = &bb.terminator {
-            if let Some((sname, target, max, inbounds)) = cond_bounds.get(&p.local) {
-                let min = if func.locals.get(target.index()).is_some_and(|l| l.ty.is_unsigned_int()) {
-                    0
-                } else {
-                    i128::from(i64::MIN)
-                };
-                facts.push(RangeFact {
-                    subject: sname.clone(),
-                    local: Some(*target),
-                    min,
-                    max: *max,
-                    origin: RangeOrigin::BranchGuard,
-                    proves_inbounds: *inbounds && min >= 0,
-                    span: *span,
-                });
+        if let Terminator::Branch { cond: Operand::Copy(p) | Operand::Move(p), then_block, span, .. } = &bb.terminator {
+            if pred_counts.get(then_block).copied().unwrap_or(0) == 1 {
+                if let Some((sname, target, max, inbounds)) = cond_bounds.get(&p.local) {
+                    let min = if func.locals.get(target.index()).is_some_and(|l| l.ty.is_unsigned_int()) {
+                        0
+                    } else {
+                        i128::from(i64::MIN)
+                    };
+                    facts.push(RangeFact {
+                        subject: sname.clone(),
+                        local: Some(*target),
+                        min,
+                        max: *max,
+                        origin: RangeOrigin::BranchGuard,
+                        proves_inbounds: *inbounds && min >= 0,
+                        valid_block: Some(*then_block),
+                        span: *span,
+                    });
+                }
             }
         }
     }
@@ -848,6 +979,7 @@ pub fn derive_tiled_range_facts(
             max: i128::from(tile_x - 1),
             origin: RangeOrigin::TileLane,
             proves_inbounds: true,
+            valid_block: None,
             span: Span::synthetic(),
         },
         RangeFact {
@@ -857,6 +989,7 @@ pub fn derive_tiled_range_facts(
             max: i128::from(tile_y - 1),
             origin: RangeOrigin::TileLane,
             proves_inbounds: true,
+            valid_block: None,
             span: Span::synthetic(),
         },
         RangeFact {
@@ -866,6 +999,7 @@ pub fn derive_tiled_range_facts(
             max: i128::from(tiles_x.saturating_sub(1)),
             origin: RangeOrigin::TileLane,
             proves_inbounds: tiles_x > 0,
+            valid_block: None,
             span: Span::synthetic(),
         },
         RangeFact {
@@ -875,6 +1009,7 @@ pub fn derive_tiled_range_facts(
             max: i128::from(tiles_y.saturating_sub(1)),
             origin: RangeOrigin::TileLane,
             proves_inbounds: tiles_y > 0,
+            valid_block: None,
             span: Span::synthetic(),
         },
     ];
@@ -886,6 +1021,7 @@ pub fn derive_tiled_range_facts(
             max: i128::from(width - 1),
             origin: RangeOrigin::TileLane,
             proves_inbounds: width.is_multiple_of(tile_x),
+            valid_block: None,
             span: Span::synthetic(),
         });
         facts.push(RangeFact {
@@ -895,6 +1031,7 @@ pub fn derive_tiled_range_facts(
             max: i128::from(height - 1),
             origin: RangeOrigin::TileLane,
             proves_inbounds: height.is_multiple_of(tile_y),
+            valid_block: None,
             span: Span::synthetic(),
         });
     }
@@ -916,6 +1053,7 @@ pub fn derive_stable_index_range_facts(
             max: i128::from(u32::MAX),
             origin: RangeOrigin::StableSlotInvariant,
             proves_inbounds: true,
+            valid_block: None,
             span: Span::synthetic(),
         },
         RangeFact {
@@ -925,6 +1063,7 @@ pub fn derive_stable_index_range_facts(
             max: i128::from(cap),
             origin: RangeOrigin::StableSlotInvariant,
             proves_inbounds: len <= cap,
+            valid_block: None,
             span: Span::synthetic(),
         },
         RangeFact {
@@ -934,6 +1073,7 @@ pub fn derive_stable_index_range_facts(
             max: i128::from(slot_cap),
             origin: RangeOrigin::StableSlotInvariant,
             proves_inbounds: slot_len <= slot_cap,
+            valid_block: None,
             span: Span::synthetic(),
         },
     ];
@@ -945,6 +1085,7 @@ pub fn derive_stable_index_range_facts(
             max: i128::from(len - 1),
             origin: RangeOrigin::StableSlotInvariant,
             proves_inbounds: len <= cap,
+            valid_block: None,
             span: Span::synthetic(),
         });
     }

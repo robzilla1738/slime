@@ -418,7 +418,270 @@ fn fnv_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn compute_descriptor_digest(desc: &LayoutDescriptor) -> u64 {
+fn hash_type(module: &Module, ty: &Type, h: &mut u64, visited: &mut BTreeSet<(u8, u32)>) {
+    match ty {
+        Type::Unit => fnv_update(h, &[1]),
+        Type::Bool => fnv_update(h, &[2]),
+        Type::I32 => fnv_update(h, &[3]),
+        Type::I64 => fnv_update(h, &[4]),
+        Type::U32 => fnv_update(h, &[5]),
+        Type::U64 => fnv_update(h, &[6]),
+        Type::F32 => fnv_update(h, &[7]),
+        Type::F64 => fnv_update(h, &[8]),
+        Type::Vec2 => fnv_update(h, &[9]),
+        Type::Vec3 => fnv_update(h, &[10]),
+        Type::Vec4 => fnv_update(h, &[11]),
+        Type::Mat4 => fnv_update(h, &[12]),
+        Type::Struct(sid) => {
+            fnv_update(h, &[13]);
+            fnv_update(h, &sid.0.to_le_bytes());
+            if visited.insert((0, sid.0)) {
+                if let Some(def) = module.structs.get(sid.index()) {
+                    fnv_update(h, def.name.as_bytes());
+                    fnv_update(h, &[0xff]);
+                    fnv_update(h, &(def.fields.len() as u32).to_le_bytes());
+                    for (fi, f) in def.fields.iter().enumerate() {
+                        fnv_update(h, f.name.as_bytes());
+                        fnv_update(h, &[0xff]);
+                        fnv_update(h, &module.narrow_fields.get(&(*sid, fi)).copied().unwrap_or(0).to_le_bytes());
+                        hash_type(module, &f.ty, h, visited);
+                    }
+                }
+                visited.remove(&(0, sid.0));
+            }
+        }
+        Type::Enum(eid) => {
+            fnv_update(h, &[14]);
+            fnv_update(h, &eid.0.to_le_bytes());
+            if visited.insert((1, eid.0)) {
+                if let Some(def) = module.enums.get(eid.index()) {
+                    fnv_update(h, def.name.as_bytes());
+                    fnv_update(h, &[0xff]);
+                    fnv_update(h, &(def.variants.len() as u32).to_le_bytes());
+                    for v in &def.variants {
+                        fnv_update(h, v.name.as_bytes());
+                        fnv_update(h, &[0xff]);
+                        fnv_update(h, &(v.payload.len() as u32).to_le_bytes());
+                        for p in &v.payload {
+                            hash_type(module, p, h, visited);
+                        }
+                    }
+                }
+                visited.remove(&(1, eid.0));
+            }
+        }
+        Type::Tuple(elems) => {
+            fnv_update(h, &[15]);
+            fnv_update(h, &(elems.len() as u32).to_le_bytes());
+            for e in elems {
+                hash_type(module, e, h, visited);
+            }
+        }
+        Type::Array(elem, len) => {
+            fnv_update(h, &[16]);
+            fnv_update(h, &len.to_le_bytes());
+            hash_type(module, elem, h, visited);
+        }
+        Type::Table(etid) => {
+            fnv_update(h, &[17]);
+            fnv_update(h, &etid.0.to_le_bytes());
+            if visited.insert((2, etid.0)) {
+                if let Some(def) = module.table_types.get(etid.index()) {
+                    hash_type(module, &def.elem_ty, h, visited);
+                }
+                visited.remove(&(2, etid.0));
+            }
+        }
+        Type::Columns(etid) => {
+            fnv_update(h, &[18]);
+            fnv_update(h, &etid.0.to_le_bytes());
+            if visited.insert((3, etid.0)) {
+                if let Some(def) = module.table_types.get(etid.index()) {
+                    hash_type(module, &def.elem_ty, h, visited);
+                }
+                visited.remove(&(3, etid.0));
+            }
+        }
+        Type::ColumnsView { mutable, elem_type, fields } => {
+            fnv_update(h, &[19, u8::from(*mutable)]);
+            fnv_update(h, &elem_type.0.to_le_bytes());
+            fnv_update(h, &(fields.len() as u32).to_le_bytes());
+            for fi in fields {
+                fnv_update(h, &fi.to_le_bytes());
+            }
+        }
+        Type::Handle(tid) => {
+            fnv_update(h, &[20]);
+            fnv_update(h, &tid.0.to_le_bytes());
+        }
+        Type::Ref { mutable, inner } => {
+            fnv_update(h, &[21, u8::from(*mutable)]);
+            hash_type(module, inner, h, visited);
+        }
+        Type::Slice { mutable, elem } => {
+            fnv_update(h, &[22, u8::from(*mutable)]);
+            hash_type(module, elem, h, visited);
+        }
+        Type::Func(sig) => {
+            fnv_update(h, &[23]);
+            fnv_update(h, &sig.0.to_le_bytes());
+        }
+    }
+}
+
+fn collect_nested_padding(
+    module: &Module,
+    ty: &Type,
+    rule: LayoutRule,
+    base_offset: u32,
+    out: &mut Vec<PaddingRegion>,
+    logical: &mut u32,
+    visited: &mut BTreeSet<(u8, u32)>,
+) -> Option<()> {
+    match ty {
+        Type::Struct(sid) if visited.insert((0, sid.0)) => {
+            let Some(def) = module.structs.get(sid.index()) else {
+                visited.remove(&(0, sid.0));
+                return None;
+            };
+            let mut off = 0u32;
+            let mut max_align = 1u32;
+            let res = (|| {
+                for (fi, field) in def.fields.iter().enumerate() {
+                    let (sz, al, width) = layout_field_size_align(module, ty, fi, &field.ty, rule)?;
+                    let aligned = checked_align_up(off, al)?;
+                    if aligned > off {
+                        out.push(PaddingRegion {
+                            offset: base_offset.checked_add(off)?,
+                            len: aligned - off,
+                        });
+                    }
+                    if width.is_some() {
+                        *logical = logical.checked_add(sz)?;
+                    } else {
+                        collect_nested_padding(
+                            module,
+                            &field.ty,
+                            rule,
+                            base_offset.checked_add(aligned)?,
+                            out,
+                            logical,
+                            visited,
+                        )?;
+                    }
+                    off = aligned.checked_add(sz)?;
+                    max_align = max_align.max(al);
+                }
+                if rule == LayoutRule::Std140 {
+                    max_align = max_align.max(16);
+                }
+                let total = checked_align_up(off, max_align)?;
+                if total > off {
+                    out.push(PaddingRegion {
+                        offset: base_offset.checked_add(off)?,
+                        len: total - off,
+                    });
+                }
+                Some(())
+            })();
+            visited.remove(&(0, sid.0));
+            res
+        }
+        Type::Tuple(elems) => {
+            let mut off = 0u32;
+            let mut max_align = 1u32;
+            for elem in elems {
+                let (sz, al) = type_size_align(module, elem, rule)?;
+                let aligned = checked_align_up(off, al)?;
+                if aligned > off {
+                    out.push(PaddingRegion {
+                        offset: base_offset.checked_add(off)?,
+                        len: aligned - off,
+                    });
+                }
+                collect_nested_padding(
+                    module,
+                    elem,
+                    rule,
+                    base_offset.checked_add(aligned)?,
+                    out,
+                    logical,
+                    visited,
+                )?;
+                off = aligned.checked_add(sz)?;
+                max_align = max_align.max(al);
+            }
+            if rule == LayoutRule::Std140 {
+                max_align = max_align.max(16);
+            }
+            let total = checked_align_up(off, max_align)?;
+            if total > off {
+                out.push(PaddingRegion {
+                    offset: base_offset.checked_add(off)?,
+                    len: total - off,
+                });
+            }
+            Some(())
+        }
+        Type::Array(elem, len) => {
+            let (elem_sz, elem_al) = type_size_align(module, elem, rule)?;
+            let stride = match rule {
+                LayoutRule::Std140 => checked_align_up(elem_sz, elem_al.max(16))?,
+                LayoutRule::Std430 | LayoutRule::Abi | LayoutRule::Wasm32Abi => {
+                    checked_align_up(elem_sz, elem_al)?
+                }
+            };
+            for i in 0..*len {
+                let elem_base = base_offset.checked_add(i.checked_mul(stride)?)?;
+                collect_nested_padding(module, elem, rule, elem_base, out, logical, visited)?;
+                if stride > elem_sz {
+                    out.push(PaddingRegion {
+                        offset: elem_base.checked_add(elem_sz)?,
+                        len: stride - elem_sz,
+                    });
+                }
+            }
+            Some(())
+        }
+        _ => {
+            let (sz, _) = type_size_align(module, ty, rule)?;
+            *logical = logical.checked_add(sz)?;
+            Some(())
+        }
+    }
+}
+
+fn expand_column_lanes(
+    raw_cols: Vec<(String, Type)>,
+    usage: Option<&FieldUsageSummary>,
+    flatten_vecs: bool,
+) -> Vec<(usize, String, Type, bool, bool)> {
+    let mut out = Vec::new();
+    for (idx, (fname, fty)) in raw_cols.into_iter().enumerate() {
+        let (live_read, live_write) = match usage {
+            Some(u) => (u.fields[idx].read, u.fields[idx].written),
+            None => (true, true),
+        };
+        if flatten_vecs {
+            let axes: &[&str] = match fty {
+                Type::Vec2 => &["x", "y"],
+                Type::Vec3 => &["x", "y", "z"],
+                Type::Vec4 => &["x", "y", "z", "w"],
+                _ => &[],
+            };
+            if !axes.is_empty() {
+                for axis in axes {
+                    out.push((idx, format!("{fname}.{axis}"), Type::F32, live_read, live_write));
+                }
+                continue;
+            }
+        }
+        out.push((idx, fname, fty, live_read, live_write));
+    }
+    out
+}
+
+fn compute_descriptor_digest(module: &Module, desc: &LayoutDescriptor) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let kind_tag: u8 = match desc.kind {
         StorageLayoutKind::Row { .. } => 1,
@@ -437,6 +700,7 @@ fn compute_descriptor_digest(desc: &LayoutDescriptor) -> u64 {
         LayoutVisibility::ExternalAbi => 1,
     };
     fnv_update(&mut h, &[kind_tag, rule_tag, vis_tag]);
+    hash_type(module, &desc.elem_ty, &mut h, &mut BTreeSet::new());
     fnv_update(&mut h, &desc.row_bytes.to_le_bytes());
     fnv_update(&mut h, &desc.row_align.to_le_bytes());
     fnv_update(&mut h, &desc.logical_bytes.to_le_bytes());
@@ -458,6 +722,7 @@ fn compute_descriptor_digest(desc: &LayoutDescriptor) -> u64 {
         fnv_update(&mut h, &(f.index as u32).to_le_bytes());
         fnv_update(&mut h, f.name.as_bytes());
         fnv_update(&mut h, &[0xff]);
+        hash_type(module, &f.ty, &mut h, &mut BTreeSet::new());
         fnv_update(&mut h, &f.offset.to_le_bytes());
         fnv_update(&mut h, &f.size.to_le_bytes());
         fnv_update(&mut h, &f.align.to_le_bytes());
@@ -502,17 +767,21 @@ pub fn describe_layout(
             ));
         }
     }
+    let flatten_vecs = matches!(kind, StorageLayoutKind::Column { flattened_vecs: true });
+    let expanded_cols = expand_column_lanes(raw_cols, usage, flatten_vecs);
+    let all_cold = usage.is_some() && expanded_cols.iter().all(|(_, _, _, r, w)| !*r && !*w);
 
     let mut offset = 0u32;
     let mut max_align = 1u32;
     let mut logical_bytes = 0u32;
+    let mut soa_row_bytes = 0u32;
     let mut padding_regions = Vec::new();
-    let mut fields = Vec::with_capacity(raw_cols.len());
+    let mut fields = Vec::with_capacity(expanded_cols.len());
     let mut steady_upload_bytes_per_row = 0u32;
     let mut saved_upload_bytes_per_row = 0u32;
 
-    for (idx, (fname, fty)) in raw_cols.into_iter().enumerate() {
-        let Some((size, align, width_bits)) = layout_field_size_align(module, elem_ty, idx, &fty, rule) else {
+    for (out_idx, (src_idx, fname, fty, live_read, live_write)) in expanded_cols.into_iter().enumerate() {
+        let Some((size, align, width_bits)) = layout_field_size_align(module, elem_ty, src_idx, &fty, rule) else {
             return Err(LayoutDiagnostic::new(
                 "E_LAYOUT_INVALID",
                 format!("cannot compute layout for `{name}.{fname}` under {rule:?}"),
@@ -520,12 +789,42 @@ pub fn describe_layout(
             )
             .with_field(fname));
         };
-        let (live_read, live_write) = match usage {
-            Some(u) => (u.fields[idx].read, u.fields[idx].written),
-            None => (true, true),
-        };
         let cold_unused = usage.is_some() && !live_read && !live_write;
         let field_offset = if kind.is_soa() {
+            if width_bits.is_some() {
+                logical_bytes = logical_bytes.checked_add(size).ok_or_else(|| {
+                    LayoutDiagnostic::new(
+                        "E_LAYOUT_INVALID",
+                        format!("logical byte size overflow in `{name}`"),
+                        Span::synthetic(),
+                    )
+                })?;
+            } else {
+                collect_nested_padding(
+                    module,
+                    &fty,
+                    rule,
+                    0,
+                    &mut padding_regions,
+                    &mut logical_bytes,
+                    &mut BTreeSet::new(),
+                )
+                .ok_or_else(|| {
+                    LayoutDiagnostic::new(
+                        "E_LAYOUT_INVALID",
+                        format!("byte size overflow at `{name}.{fname}`"),
+                        Span::synthetic(),
+                    )
+                    .with_field(fname.clone())
+                })?;
+            }
+            soa_row_bytes = soa_row_bytes.checked_add(size).ok_or_else(|| {
+                LayoutDiagnostic::new(
+                    "E_LAYOUT_INVALID",
+                    format!("row byte size overflow in `{name}`"),
+                    Span::synthetic(),
+                )
+            })?;
             0
         } else {
             let Some(aligned) = checked_align_up(offset, align) else {
@@ -542,6 +841,33 @@ pub fn describe_layout(
                     len: aligned - offset,
                 });
             }
+            if width_bits.is_some() {
+                logical_bytes = logical_bytes.checked_add(size).ok_or_else(|| {
+                    LayoutDiagnostic::new(
+                        "E_LAYOUT_INVALID",
+                        format!("logical byte size overflow in `{name}`"),
+                        Span::synthetic(),
+                    )
+                })?;
+            } else {
+                collect_nested_padding(
+                    module,
+                    &fty,
+                    rule,
+                    aligned,
+                    &mut padding_regions,
+                    &mut logical_bytes,
+                    &mut BTreeSet::new(),
+                )
+                .ok_or_else(|| {
+                    LayoutDiagnostic::new(
+                        "E_LAYOUT_INVALID",
+                        format!("byte size overflow at `{name}.{fname}`"),
+                        Span::synthetic(),
+                    )
+                    .with_field(fname.clone())
+                })?;
+            }
             offset = match aligned.checked_add(size) {
                 Some(v) => v,
                 None => {
@@ -555,22 +881,22 @@ pub fn describe_layout(
             };
             aligned
         };
-        logical_bytes = logical_bytes.checked_add(size).ok_or_else(|| {
-            LayoutDiagnostic::new(
-                "E_LAYOUT_INVALID",
-                format!("logical byte size overflow in `{name}`"),
-                Span::synthetic(),
-            )
-        })?;
         max_align = max_align.max(align);
-        let upload_bytes_per_row = if cold_unused { 0 } else { size };
-        if cold_unused {
-            saved_upload_bytes_per_row = saved_upload_bytes_per_row.saturating_add(size);
-        } else {
-            steady_upload_bytes_per_row = steady_upload_bytes_per_row.saturating_add(size);
+        let upload_bytes_per_row =
+            if (kind.is_soa() && cold_unused) || (!kind.is_soa() && all_cold) {
+                0
+            } else {
+                size
+            };
+        if kind.is_soa() {
+            if cold_unused {
+                saved_upload_bytes_per_row = saved_upload_bytes_per_row.saturating_add(size);
+            } else {
+                steady_upload_bytes_per_row = steady_upload_bytes_per_row.saturating_add(size);
+            }
         }
         fields.push(FieldDescriptor {
-            index: idx,
+            index: out_idx,
             name: fname,
             ty: fty,
             offset: field_offset,
@@ -585,7 +911,7 @@ pub fn describe_layout(
     }
 
     let (row_bytes, row_align, padding_bytes) = if kind.is_soa() {
-        (logical_bytes, max_align, 0)
+        (soa_row_bytes, max_align, soa_row_bytes.saturating_sub(logical_bytes))
     } else {
         if rule == LayoutRule::Std140 {
             max_align = max_align.max(16);
@@ -602,6 +928,14 @@ pub fn describe_layout(
                 offset,
                 len: total - offset,
             });
+        }
+        // Contiguous Row/Tiled buffers still transfer full row_bytes unless every field is cold.
+        if all_cold {
+            steady_upload_bytes_per_row = 0;
+            saved_upload_bytes_per_row = total;
+        } else {
+            steady_upload_bytes_per_row = total;
+            saved_upload_bytes_per_row = 0;
         }
         let pad = total.saturating_sub(logical_bytes);
         (total, max_align, pad)
@@ -650,7 +984,7 @@ pub fn describe_layout(
         fields,
         digest: 0,
     };
-    desc.digest = compute_descriptor_digest(&desc);
+    desc.digest = compute_descriptor_digest(module, &desc);
     Ok(desc)
 }
 
@@ -713,6 +1047,7 @@ pub fn check_external_layout_stability(
     } else {
         for (ef, af) in expected.fields.iter().zip(&actual.fields) {
             if ef.name != af.name
+                || ef.ty != af.ty
                 || ef.offset != af.offset
                 || ef.size != af.size
                 || ef.align != af.align
@@ -722,8 +1057,8 @@ pub fn check_external_layout_stability(
                     LayoutDiagnostic::new(
                         "E_LAYOUT_PADDING_DIFF",
                         format!(
-                            "external layout `{}` field `{}` shifted/reordered (name `{}`->`{}`, off {}->{}, size {}->{}, align {}->{}, width {:?}->{:?})",
-                            expected.name, ef.name, ef.name, af.name, ef.offset, af.offset, ef.size, af.size, ef.align, af.align, ef.width_bits, af.width_bits
+                            "external layout `{}` field `{}` shifted/reordered/retyped (name `{}`->`{}`, ty {:?}->{:?}, off {}->{}, size {}->{}, align {}->{}, width {:?}->{:?})",
+                            expected.name, ef.name, ef.name, af.name, ef.ty, af.ty, ef.offset, af.offset, ef.size, af.size, ef.align, af.align, ef.width_bits, af.width_bits
                         ),
                         Span::synthetic(),
                     )
@@ -793,6 +1128,20 @@ fn type_mentions(module: &Module, haystack: &Type, needle: &Type, etid: Option<E
         }
     }
     match haystack {
+        Type::Handle(tid) => {
+            if let Some(td) = module.tables.get(tid.index()) {
+                if etid == Some(td.elem_type) {
+                    return true;
+                }
+                if visited.insert((3, td.elem_type.0)) {
+                    return module
+                        .table_types
+                        .get(td.elem_type.index())
+                        .is_some_and(|d| type_mentions(module, &d.elem_ty, needle, etid, visited));
+                }
+            }
+            false
+        }
         Type::Ref { inner, .. } | Type::Slice { elem: inner, .. } | Type::Array(inner, _) => {
             type_mentions(module, inner, needle, etid, visited)
         }
@@ -843,10 +1192,25 @@ fn place_matches_target(
     elem_ty: &Type,
     etid: Option<ElemTypeId>,
 ) -> bool {
-    let Ok((ty, _)) = crate::verify::place_type(module, func, place) else {
-        return false;
-    };
-    type_mentions(module, &ty, elem_ty, etid, &mut BTreeSet::new())
+    let mut visited = BTreeSet::new();
+    if let Some(base) = func.locals.get(place.local.index()) {
+        if type_mentions(module, &base.ty, elem_ty, etid, &mut visited) {
+            return true;
+        }
+    }
+    for prefix_len in 1..=place.projections.len() {
+        let prefix = Place {
+            local: place.local,
+            projections: place.projections[..prefix_len].to_vec(),
+        };
+        if let Ok((ty, _)) = crate::verify::place_type(module, func, &prefix) {
+            visited.clear();
+            if type_mentions(module, &ty, elem_ty, etid, &mut visited) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Derive whether a type's address, ABI, ordering, or handle identity is observable in `module`.
@@ -883,15 +1247,18 @@ pub fn derive_layout_observability(
     }
 
     for func in &module.functions {
-        let public_or_gpu = func.is_pub || module.entry_points.contains(&func.id) || func.gpu_stage.is_some();
+        let public_or_gpu = func.is_pub
+            || func.extern_c.is_some()
+            || module.entry_points.contains(&func.id)
+            || func.gpu_stage.is_some();
         let sig_mentions = mentions(&func.ret_ty)
             || func.locals.iter().take(func.param_count).any(|l| mentions(&l.ty));
         if public_or_gpu && sig_mentions {
-            note_reason(&mut obs, ObsFlag::Abi, format!("public/gpu signature `{}`", func.name));
-            note_reason(&mut obs, ObsFlag::Ordering, format!("public/gpu layout `{}`", func.name));
+            note_reason(&mut obs, ObsFlag::Abi, format!("public/gpu/extern signature `{}`", func.name));
+            note_reason(&mut obs, ObsFlag::Ordering, format!("public/gpu/extern layout `{}`", func.name));
         }
         for local in &func.locals {
-            if matches!(&local.ty, Type::Handle(tid) if elem_type_id.is_some_and(|id| module.tables.get(tid.index()).is_some_and(|td| td.elem_type == id))) {
+            if matches!(&local.ty, Type::Handle(_)) && mentions(&local.ty) {
                 note_reason(&mut obs, ObsFlag::Identity, format!("handle local `{}` in `{}`", local.name, func.name));
             }
         }
@@ -967,18 +1334,26 @@ pub fn derive_layout_observability(
                     | Statement::TableSwapRemove { table, .. }
                     | Statement::TableTake { table, .. }
                     | Statement::TableSet { table, .. }
+                    | Statement::TableSetAt { table, .. }
                     | Statement::TablePairMut { table, .. }
                     | Statement::TableForEachPairMut { table, .. }
                     | Statement::TableRetainMut { table, .. }
                         if place_matches_target(module, func, table, elem_ty, elem_type_id) =>
                     {
                         note_reason(&mut obs, ObsFlag::Identity, format!("table handle op in `{}`", func.name));
-                        if matches!(stmt, Statement::TableRemove { .. } | Statement::TableRetainMut { .. }) {
+                        if matches!(
+                            stmt,
+                            Statement::TableRemove { .. }
+                                | Statement::TableRetainMut { .. }
+                                | Statement::TableSetAt { .. }
+                        ) {
                             note_reason(&mut obs, ObsFlag::Ordering, format!("stable table order in `{}`", func.name));
                         }
                     }
                     Statement::ColumnsRemove { columns, .. }
                     | Statement::ColumnsRetainMut { columns, .. }
+                    | Statement::ColumnsSetAt { columns, .. }
+                    | Statement::ColumnsPop { columns, .. }
                         if place_matches_target(module, func, columns, elem_ty, elem_type_id) =>
                     {
                         note_reason(&mut obs, ObsFlag::Ordering, format!("stable columns order in `{}`", func.name));
@@ -994,7 +1369,27 @@ pub fn derive_layout_observability(
                     _ => {}
                 }
             }
-            if let Terminator::Call { args, .. } = &bb.terminator {
+            if let Terminator::Call { callee, args, dst, .. } = &bb.terminator {
+                let extern_callee = matches!(
+                    callee,
+                    Operand::FuncRef(fid)
+                        if module.functions.get(fid.index()).is_some_and(|f| {
+                            f.extern_c.is_some()
+                                || matches!(f.intrinsic, Some(crate::ir::MirIntrinsic::ExternCall { .. }))
+                        })
+                );
+                if extern_callee {
+                    let arg_or_dst_matches = args.iter().any(|arg| {
+                        matches!(arg, Operand::Copy(p) | Operand::Move(p)
+                            if place_matches_target(module, func, p, elem_ty, elem_type_id))
+                    }) || dst.as_ref().is_some_and(|p| {
+                        place_matches_target(module, func, p, elem_ty, elem_type_id)
+                    });
+                    if arg_or_dst_matches {
+                        note_reason(&mut obs, ObsFlag::Abi, format!("extern call in `{}`", func.name));
+                        note_reason(&mut obs, ObsFlag::Ordering, format!("extern call order in `{}`", func.name));
+                    }
+                }
                 for arg in args {
                     if let Operand::Copy(p) | Operand::Move(p) = arg {
                         if let Ok((Type::Ref { .. }, _)) = crate::verify::place_type(module, func, p) {
