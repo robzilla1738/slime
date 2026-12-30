@@ -787,6 +787,16 @@
    "open": "hardware: an audio interface for the million block run",
    "reviewer": "g11-reviewer"
   },
+  "M01": {
+   "at": "2026-12-30T15:17:56Z",
+   "author": "m01-builder",
+   "commit": "6fea81c63b8c044828762a5e57dcf8ab76deed3c",
+   "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: 20/30 kernels exceed 1.3x cost in best available exact mode on Apple M5 Max Metal 4 (10/30 meet < 1.3x: k01-k07, k09, k11, k14; portable-only 6/30). Hardware/math-bound misses: k19-k30 pure-u32 emulated-f64 transcendentals (30.376x-156.764x) plus guarded basic ops k08 (1.382x) and k10 (1.999x) where Metal 4 lacks f64 and native ops fail exactness (metal::fma normal-scope FTZ bug). Follow-up optimization headroom remains on k12_dot3_sqrt (6.304x, native_guarded omitted), k13_normalize3 (33.940x, uses f64 sqrt/div), and k15-k18 (1.362x-2.850x guarded, repeated un-CSEd exprs). Exactness: 0/3,008 diffs on all 14/14 transcendentals vs 140-digit Decimal and 7/7 basic + 3/3 guarded vs exact Fraction; 21/21 fnv1a64 match Chrome 159/WebKit 27.2/Lavapipe. For owner decision.. Also open: hardware: real NVIDIA, AMD, Intel, Apple, Qualcomm and ARM graphics chips",
+   "reviewer": "m01-reviewer",
+   "second": "m01-second-reviewer"
+  },
   "P05": {
    "at": "2026-12-30T14:55:53Z",
    "author": "p05-builder",
@@ -849,33 +859,6 @@
   }
  },
  "review": {
-  "M01": {
-   "agent": "m01-builder",
-   "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
-   "commit": "44162fa05005d41e75cba02b7d65f6bad9a00076",
-   "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
-   "returned": "Round 1 blind adversarial review at ca6bfbf1 found 6 reproducible defects: (1) real 1-ULP IEEE-754 double-rounding in slime_exact_atan2 on Apple M5 Max Metal 4 causing CPU/GPU divergence vs slime_math::atan2f (atan2(0x00000003,2.0)->0x00000002 want 0x00000001; atan2(0x807fffff,2.0)->0x80400000 want 0x803fffff); (2) 4 @within(ulps) soundness bypasses in type_check.rs (2-pass Loop/For misses 3-var shift chain; Atomic, SubgroupShuffle/SubgroupCollective, MatrixUnitMulAdd unchecked; TextureStore checks fn_mode instead of target global); (3) CompileOptions::with_within_ulps(1) silently overrides explicit Exact annotations in naga_emit.rs and emits unbounded raw sin(); (4) from_startup_and_proofs ignores math_mode=='safe' doc contract and accepts tested_inputs=1, device_fingerprint/compute_digest collide across pipe chars, and build_startup_probes() scores 0/192 normal-scope diffs on Apple M5 Max broken metal::fma(safe); (5) SLMRUN01 GPUM trailer decode accepts contradictory exact+max_ulps=42, within_4_ulps+max_ulps=0, unknown mode, exact_chip_native without proof_sha256, and portable=true with within_4_ulps; (6) exact Normalize still emits raw metal::length/precise::sqrt and parse_within_attr accepts '+4'.",
-   "since": "2026-12-30T14:10:20Z",
-   "submitted": "2026-12-30T15:12:21Z",
-   "writes": [
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-gpu/examples/emit_m01_suite.rs",
-    "crates/slime-gpu/src/error.rs",
-    "crates/slime-gpu/src/exact",
-    "crates/slime-gpu/src/ir.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/naga_emit.rs",
-    "crates/slime-gpu/src/ptx.rs",
-    "crates/slime-gpu/src/validate.rs",
-    "crates/slime-gpu/tests/t22_gpu_core.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/slimerun.rs",
-    "crates/slime-vm/src/gpu/eval.rs",
-    "docs/v0.1.0/evidence/orders/M01",
-    "runtime/gpu-tests"
-   ]
-  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
