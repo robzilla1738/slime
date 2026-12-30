@@ -12,8 +12,10 @@ pub mod lang_gen;
 pub mod mini_json;
 pub mod multicore;
 pub mod native_lifecycle;
+pub mod observability;
 pub mod policy;
 pub mod privacy;
+pub mod profiler;
 pub mod prop;
 pub mod provider;
 pub mod releases;
@@ -64,6 +66,17 @@ pub use compact_ring::{
     recover_ring, CompactRingWriter, RecoveredRing, RingHeader, RING_DATA_OFFSET,
     RING_FLAG_COMPLETE, RING_FLAG_CRASH_DUMP, RING_FLAG_WRAPPED, RING_HEADER_SLOT_BYTES,
     RING_RECORD_HEADER_BYTES, SLMRNG01_MAGIC, SLMRNG01_VERSION,
+};
+pub use observability::{
+    derive_telemetry, load_recording_archive, scan_raw_telemetry_bytes, verify_telemetry_isolation,
+    CrossTenantLeak, DerivedLog, DerivedMetrics, DerivedSpan, DerivedTelemetry, IsolationReport,
+    ObservabilityConfig, RecordingRef, SpanStatus, DEFAULT_MAX_TENANT_CARDINALITY,
+    DEFAULT_SLOW_REQUEST_MS,
+};
+pub use profiler::{
+    profile_report, suggest_causes, verify_change, AllocEntry, CacheEntry, CauseKind,
+    CauseSuggestion, ChangeVerification, GpuEntry, LockEntry, ProfileReport, ProfileTrace,
+    ProfileView, TimeEntry,
 };
 pub use policy::{
     BackpressurePolicy, CaptureTier, RecordMode, RecordPolicy, RetentionPolicy, REDACTED_MARKER,
