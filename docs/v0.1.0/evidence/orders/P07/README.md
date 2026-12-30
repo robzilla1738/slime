@@ -1,7 +1,7 @@
 # P07 — Make Slime a library for other ecosystems
 
 **Agent:** `p07-builder`
-**Base:** `v0.1.0/integration` at `bb4571bf4be0959c679b98d840d0baf14eb8f17e` (merged latest `origin/v0.1.0/integration` at `3782d51a252614b444c7e8deb9d1a4a8e3266633`, including `opt-stdlib-dedup`, `G03`, `C01`, `G06`, `D04`, and `D05`)
+**Base:** `v0.1.0/integration` at `bb4571bf4be0959c679b98d840d0baf14eb8f17e` (merged latest `origin/v0.1.0/integration` at `4d2f916513926c98cecec934071f3fae9361b367`, including `opt-stdlib-dedup`, `G03`, `C01`, `G06`, `D04`, `D05`, `D07`, `S06`, `P05`, and `G11`)
 **Work branch:** `v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem`
 **Proof-first failing commit:** `1293b664`
 **Hosts / toolchains:**
@@ -124,7 +124,7 @@ Observed results (sandbox `bx_tw8tycxt`, deleted; `boat list` verified zero P07 
    - Added real dual-side round-trip verification inside `p07_bind_cpp_header_and_debug_shims_compile`: compiles generated `calc_shim.cpp` with `clang++ -std=c++17 -O2 -Wall -Wextra -Werror`, links `libcalc_cpp`, runs `slime check` on generated `slime_source`, and executes `slime run --backend native` verifying `CPP_SLIME_RT=0,42,0,12` (`free_add(19, 23)` and non-const `free_bump(&mut acc)`).
 2. **Real Slime `extern "c"` call-cost parity (`p07_direct_call_cost_parity_probe`):**
    - Replaced the hand-written `noinline` C wrapper with a real Slime-compiled native executable (`slime build --release`, linked to `-lz`) calling `extern "c" crc32` chained across `10,000,000` iterations, timed in-process with `CLOCK_MONOTONIC` (`DIRECT_NS=38.73–38.91` vs `SLIME_EXTERN_C_NS=39.12–39.40`, **`RATIO=1.005–1.017x`**, exact non-zero checksum `SINK=3435230903`; ARM64 hot loop is 5 instructions: `mov x1, x19; mov w2, #0x3f; bl _crc32; subs w20, w20, #0x1; b.ne`).
-3. **Full-runtime ratchet (`check_contracts.py`):** pending `S04` PR #110 releasing `runtime/contracts/check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` (P07 adds `+1,167` lines in `runtime/slime-rt-abi/`; core `runtime/slime-rt-c/` untouched at `4,126`).
+3. **Full-runtime ratchet (`check_contracts.py` & `trusted/mod.rs`):** merged `4d2f9165` (`G11`, ratchet `44,062`) and updated `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` strictly by P07's `+1,167` lines in `runtime/slime-rt-abi/` (`44,062 -> 45,229`; core `runtime/slime-rt-c/` untouched at `4,126`).
 
 ## Direct C vs real Slime `extern "c"` call-cost parity (macOS ARM64, 10M chained calls, `-O2` / `--release`)
 
@@ -173,7 +173,7 @@ No `SLIME_PERF_OVERRIDE` was used.
 
 ## Disclosed open items (honest gaps)
 
-- **Post-`C01`/`G06` full-runtime ratchet (`check_contracts.py`):** P07 adds `+1,167` non-test lines under `runtime/slime-rt-abi/` (`slime_ownership_debug.{h,c}` `563` + `slime_sandbox.{h,c}` `604`; core `runtime/slime-rt-c/` stays untouched at `4,126`). `G06` merged at `ecfcb32e` (`43,958`), and `runtime/contracts/check_contracts.py` + `crates/slime-mir/src/trusted/mod.rs` are currently held by `S04` (PR #110, bumping to `45,078`), so P07 leaves both files untouched pending coordinator ratchet slot.
+- **Post-`C01`/`G06`/`G11` full-runtime ratchet (`check_contracts.py`):** resolved in Round 3 — `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` bumped strictly from `44,062` to `45,229` (`+1,167` non-test lines under `runtime/slime-rt-abi/`: `slime_ownership_debug.{h,c}` `563` + `slime_sandbox.{h,c}` `604`; core `runtime/slime-rt-c/` stays untouched at `4,126`). `python3 runtime/contracts/check_contracts.py --trusted-only` passes.
 - **Sandbox confinement & ownership tracker thread affinity:** `slime_sandbox.c` provides process isolation, inherited-FD closing, POSIX rlimits, and process-group crash/timeout containment only — it does **not** install OS filesystem or network confinement (`seccomp`, Landlock, or `sandbox-exec`). In `slime_ownership_debug.c`, `slime_owner_consume` cross-thread rejection requires calling `slime_owner_tracker_set_thread_affinity` explicitly.
 - **Emitter type-coverage boundaries:** `python_emit.rs`, `go_emit.rs`, `kotlin_emit.rs`, and `csharp_emit.rs` explicitly return `Err` for ABI types they do not yet marshal (`Result`/`Option`/`Tuple`/payload `Enum`/`Callback`/`AsyncCompletion`, plus `Struct` in `kotlin_emit.rs`) rather than emitting silent ABI corruption; full WASM-to-JS callback trampolines remain dispatched via `module.callbacks.{invoke,drop}`.
 - **Direct call-cost probe:** Round 3 upgraded `p07_direct_call_cost_parity_probe` to measure a real Slime-compiled native `extern "c"` `crc32` call (`1.005–1.017x` parity on 10M chained calls, macOS ARM64).

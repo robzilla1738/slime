@@ -1,6 +1,6 @@
 /*
  * Independent blind adversarial KAT, misuse, overlap, zeroize, and strict
- * curve-validation tests for std/crypto/native/slime_crypto_openssl.c.
+ * curve-validation tests for native/crypto_openssl/slime_crypto_openssl.c.
  */
 #include "../slime_crypto.h"
 

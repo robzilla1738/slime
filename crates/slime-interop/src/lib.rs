@@ -27,6 +27,7 @@ pub mod kotlin_emit;
 mod macho_size;
 pub mod pkg_emit;
 pub mod python_emit;
+pub mod rust_bind;
 pub mod rust_emit;
 pub mod size_report;
 mod slime_wasm;
@@ -86,6 +87,14 @@ pub use cost_report::{
 };
 pub use elf_size::{parse_elf_size, ElfSection, ElfSizeError, ElfSizeReport};
 pub use macho_size::parse_macho_size;
+pub use rust_bind::{
+    bind_rust_crate_from_json, RustBindError, RustBindOptions, RustBindReport, RustBoundCrate,
+    RustSkippedItem, R_BIND_CLOSURE_PARAM, R_BIND_CONST_GENERIC, R_BIND_C_VARIADIC,
+    R_BIND_DECL_MACRO, R_BIND_DYN_TRAIT, R_BIND_EXTERN_TYPE, R_BIND_GAT, R_BIND_GENERIC_FN,
+    R_BIND_GENERIC_TYPE, R_BIND_HRTB, R_BIND_I128, R_BIND_LIFETIME_RETURN, R_BIND_NO_PUBLIC_ITEMS,
+    R_BIND_OPAQUE_IMPL_TRAIT, R_BIND_PROC_MACRO, R_BIND_RAW_PTR, R_BIND_TRAIT_FEATURE,
+    R_BIND_UNSAFE_ITEM,
+};
 pub use rust_emit::{emit_rust_cartridge, RustCartridgeFiles, RustEmitOptions};
 pub use size_report::{
     build_byte_ledger, diff_size_reports, evaluate_budgets, evaluate_byte_budgets,
