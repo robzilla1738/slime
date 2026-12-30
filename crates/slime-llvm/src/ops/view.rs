@@ -45,7 +45,7 @@ impl FnEmitter<'_> {
     pub(crate) fn index_address(
         &mut self,
         elem: &Type,
-        width: Option<u32>,
+        shape: Option<&NarrowShape>,
         descriptor: Option<&str>,
         data: &str,
         index: &str,
@@ -63,7 +63,7 @@ impl FnEmitter<'_> {
             let _ = writeln!(
                 self.out,
                 "  {result} = getelementptr inbounds {}, ptr {data}, i64 {index}",
-                storage_type(self.m, elem, width)
+                shaped_storage_type(self.m, elem, shape)
             );
         }
         result
@@ -72,7 +72,7 @@ impl FnEmitter<'_> {
     pub(crate) fn make_view(
         &mut self,
         elem: &Type,
-        width: Option<u32>,
+        shape: Option<&NarrowShape>,
         descriptor: Option<&str>,
         base: &str,
         length: &str,
@@ -83,7 +83,7 @@ impl FnEmitter<'_> {
                 let _ = writeln!(self.out, "  {inherited} = load %slime.View, ptr {source}");
                 inherited
             } else {
-                let (size, align) = storage_layout(self.m, elem, self.opts.target, width);
+                let (size, align) = shaped_storage_layout(self.m, elem, self.opts.target, shape);
                 format!(
                     "{{ ptr null, i64 0, i64 {size}, i64 {}, ptr null, ptr null, ptr null }}",
                     align - 1
@@ -153,16 +153,12 @@ impl FnEmitter<'_> {
         &mut self,
         mut write: Writeback,
         access: Access,
-        place: &Place,
         ptr: &str,
         ty: &Type,
     ) {
         if access == Access::BorrowMut {
             if ty != &write.element {
-                write.projection = Some((
-                    ptr.into(),
-                    storage_type(self.m, ty, self.place_width(place)),
-                ));
+                write.projection = Some((ptr.into(), llvm_type(self.m, ty)));
             }
             self.borrow_writes.push(write);
         } else {
@@ -255,7 +251,7 @@ impl FnEmitter<'_> {
         ptr: &str,
         elem: &Type,
         len: u32,
-        width: Option<u32>,
+        shape: Option<&NarrowShape>,
     ) -> String {
         let result = self.next_tmp();
         let _ = writeln!(self.scratch, "  {result} = alloca %slime.View");
@@ -269,7 +265,7 @@ impl FnEmitter<'_> {
             self.out,
             "  br i1 {native}, label %{raw}, label %{project}\n{raw}:"
         );
-        let (size, align) = storage_layout(self.m, elem, self.opts.target, width);
+        let (size, align) = shaped_storage_layout(self.m, elem, self.opts.target, shape);
         let _=writeln!(self.out,"  store %slime.View {{ ptr null, i64 {len}, i64 {size}, i64 {}, ptr null, ptr null, ptr null }}, ptr {result}",align-1);
         let _ = writeln!(self.out, "  store ptr {ptr}, ptr {result}");
         let _ = writeln!(self.out, "  br label %{done}\n{project}:");
@@ -307,8 +303,8 @@ pub(crate) struct BorrowStorage {
     pub original: String,
     pub argument: String,
     pub ty: Type,
-    pub source: Option<u32>,
-    pub target: Option<u32>,
+    pub source: Option<NarrowShape>,
+    pub target: Option<NarrowShape>,
 }
 
 impl FnEmitter<'_> {
@@ -329,22 +325,25 @@ impl FnEmitter<'_> {
         else {
             return value;
         };
-        let Some(&source) = self.borrow_widths.get(&p.local) else {
+        let Some(source) = self.borrow_shapes.get(&p.local).cloned() else {
             return value;
         };
         let func = &self.m.functions[fid.index()];
-        let target = func
-            .narrow_views
-            .get(&func.param_locals()[index].id)
-            .copied();
-        if source == target || !(inner.is_int() || matches!(&**inner, Type::Array(..))) {
+        let target = if self.opts.target == Target::Native {
+            func.local_narrow_shape(func.param_locals()[index].id)
+        } else {
+            None
+        };
+        if source == target
+            || !(inner.is_int_or_int_array() || matches!(&**inner, Type::Array(..) | Type::Tuple(_)))
+        {
             return value;
         }
         let argument = self.next_tmp();
         let _ = writeln!(
             self.scratch,
             "  {argument} = alloca {}",
-            storage_type(self.m, inner, target)
+            shaped_storage_type(self.m, inner, target.as_ref())
         );
         let borrow = BorrowStorage {
             original: value,
@@ -377,22 +376,22 @@ impl FnEmitter<'_> {
         let _ = writeln!(
             self.out,
             "  {loaded} = load {}, ptr {from}",
-            storage_type(self.m, ty, *source)
+            shaped_storage_type(self.m, ty, source.as_ref())
         );
-        let wide = if let Some(bits) = source {
-            self.convert_storage(&loaded, ty, *bits, true)
+        let wide = if let Some(ref shape) = source {
+            self.convert_storage_shape(&loaded, ty, shape, true)
         } else {
             loaded
         };
-        let stored = if let Some(bits) = target {
-            self.convert_storage(&wide, ty, *bits, false)
+        let stored = if let Some(ref shape) = target {
+            self.convert_storage_shape(&wide, ty, shape, false)
         } else {
             wide
         };
         let _ = writeln!(
             self.out,
             "  store {} {stored}, ptr {to}",
-            storage_type(self.m, ty, *target)
+            shaped_storage_type(self.m, ty, target.as_ref())
         );
     }
 }

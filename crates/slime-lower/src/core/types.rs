@@ -1,4 +1,5 @@
 use super::*;
+use slime_mir::NarrowShape;
 
 impl<'a> MirLowerCtx<'a> {
     pub(crate) fn new(name: &str, hir: &'a HirModule, check: &'a CheckResult) -> Self {
@@ -108,8 +109,8 @@ impl<'a> MirLowerCtx<'a> {
             let mut fmap = HashMap::new();
             for (idx, f) in s.fields.iter().enumerate() {
                 let fty = self.lower_hir_type(&f.ty);
-                if let Some(bits) = self.storage_bits(&f.ty) {
-                    self.module.narrow_fields.insert((sid, idx), bits);
+                if let Some(shape) = self.storage_shape(&f.ty) {
+                    insert_field_shape(&mut self.module, sid, idx, shape);
                 }
                 fmap.insert(f.name.clone(), idx);
                 fields.push(FieldDef {
@@ -412,24 +413,79 @@ impl<'a> MirLowerCtx<'a> {
         (etid, tid)
     }
 
-    pub(crate) fn view_bits(&self, ty: &HirType) -> Option<u32> {
+    pub(crate) fn view_shape(&self, ty: &HirType) -> Option<NarrowShape> {
         match &ty.kind {
-            HirTypeKind::Slice(elem) | HirTypeKind::Array { elem, .. } => self.lower_scalar_bits(elem),
-            HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::Str), .. } => Some(8),
+            HirTypeKind::Slice(elem) | HirTypeKind::Array { elem, .. } => {
+                if let Some(bits) = self.array_scalar_bits(elem) {
+                    Some(NarrowShape::Bits(bits))
+                } else {
+                    self.tuple_array_shape(elem)
+                        .map(|inner| NarrowShape::Array(Box::new(inner)))
+                }
+            }
+            HirTypeKind::Tuple(_) => self.tuple_array_shape(ty),
+            HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::Str), .. } => {
+                Some(NarrowShape::Bits(8))
+            }
+            HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::View | BuiltinSym::MutView), args, .. } => {
+                self.view_shape(args.first()?)
+            }
             HirTypeKind::Named { res: Resolution::Def(id), .. } => {
-                self.view_bits(self.hir.type_aliases.get(id)?.target.as_ref()?)
+                self.view_shape(self.hir.type_aliases.get(id)?.target.as_ref()?)
             }
             _ => None,
         }
     }
 
-    pub(crate) fn storage_bits(&self, ty: &HirType) -> Option<u32> {
+    pub(crate) fn array_scalar_bits(&self, ty: &HirType) -> Option<u32> {
         match &ty.kind {
-            HirTypeKind::Array { elem, .. } => self.lower_scalar_bits(elem),
+            HirTypeKind::Array { elem, .. } => self.array_scalar_bits(elem),
             HirTypeKind::Named { res: Resolution::Def(id), .. } => {
-                self.storage_bits(self.hir.type_aliases.get(id)?.target.as_ref()?)
+                self.array_scalar_bits(self.hir.type_aliases.get(id)?.target.as_ref()?)
             }
             _ => self.lower_scalar_bits(ty),
+        }
+    }
+
+    pub(crate) fn storage_shape(&self, ty: &HirType) -> Option<NarrowShape> {
+        match &ty.kind {
+            HirTypeKind::Array { elem, .. } => {
+                if let Some(bits) = self.array_scalar_bits(elem) {
+                    Some(NarrowShape::Bits(bits))
+                } else {
+                    self.tuple_array_shape(elem)
+                        .map(|inner| NarrowShape::Array(Box::new(inner)))
+                }
+            }
+            HirTypeKind::Tuple(_) => self.tuple_array_shape(ty),
+            HirTypeKind::Named { res: Resolution::Def(id), .. } => {
+                self.storage_shape(self.hir.type_aliases.get(id)?.target.as_ref()?)
+            }
+            _ => self.lower_scalar_bits(ty).map(NarrowShape::Bits),
+        }
+    }
+
+    /// Tuple fields only record narrow shapes for nested narrow arrays (keeping
+    /// scalar `u8`/`u16` tuple elements wide so C tuple ABI stays unchanged).
+    fn tuple_array_shape(&self, ty: &HirType) -> Option<NarrowShape> {
+        match &ty.kind {
+            HirTypeKind::Array { elem, .. } => {
+                if let Some(bits) = self.array_scalar_bits(elem) {
+                    Some(NarrowShape::Bits(bits))
+                } else {
+                    self.tuple_array_shape(elem)
+                        .map(|inner| NarrowShape::Array(Box::new(inner)))
+                }
+            }
+            HirTypeKind::Tuple(elems) => {
+                let parts: Vec<Option<NarrowShape>> =
+                    elems.iter().map(|e| self.tuple_array_shape(e)).collect();
+                parts.iter().any(Option::is_some).then_some(NarrowShape::Tuple(parts))
+            }
+            HirTypeKind::Named { res: Resolution::Def(id), .. } => {
+                self.tuple_array_shape(self.hir.type_aliases.get(id)?.target.as_ref()?)
+            }
+            _ => None,
         }
     }
 
@@ -443,6 +499,90 @@ impl<'a> MirLowerCtx<'a> {
             _ => None,
         }
     }
+}
+
+pub(crate) fn insert_field_shape(
+    module: &mut Module,
+    sid: StructId,
+    idx: usize,
+    shape: NarrowShape,
+) {
+    match shape {
+        NarrowShape::Bits(bits) => {
+            module.narrow_fields.insert((sid, idx), bits);
+        }
+        other => {
+            module.narrow_field_shapes.insert((sid, idx), other);
+        }
+    }
+}
+
+pub(crate) fn insert_local_shape(func: &mut Function, local: LocalId, shape: NarrowShape) {
+    match shape {
+        NarrowShape::Bits(bits) => {
+            func.narrow_views.insert(local, bits);
+        }
+        other => {
+            func.narrow_local_shapes.insert(local, other);
+        }
+    }
+}
+
+pub(crate) fn ty_array_scalar_bits(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Array(elem, _) => ty_array_scalar_bits(elem),
+        other => narrow_width(Some(other)),
+    }
+}
+
+fn ty_tuple_array_shape(ty: &Ty) -> Option<NarrowShape> {
+    match ty {
+        Ty::Array(elem, _) => {
+            if let Some(bits) = ty_array_scalar_bits(elem) {
+                Some(NarrowShape::Bits(bits))
+            } else {
+                ty_tuple_array_shape(elem).map(|inner| NarrowShape::Array(Box::new(inner)))
+            }
+        }
+        Ty::Tuple(elems) => {
+            let parts: Vec<Option<NarrowShape>> = elems.iter().map(ty_tuple_array_shape).collect();
+            parts.iter().any(Option::is_some).then_some(NarrowShape::Tuple(parts))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn ty_storage_shape(ty: &Ty) -> Option<NarrowShape> {
+    match ty {
+        Ty::Array(elem, _) => {
+            if let Some(bits) = ty_array_scalar_bits(elem) {
+                Some(NarrowShape::Bits(bits))
+            } else {
+                ty_tuple_array_shape(elem).map(|inner| NarrowShape::Array(Box::new(inner)))
+            }
+        }
+        Ty::Tuple(_) => ty_tuple_array_shape(ty),
+        other => narrow_width(Some(other)).map(NarrowShape::Bits),
+    }
+}
+
+pub(crate) fn ty_view_shape(ty: &Ty) -> Option<NarrowShape> {
+    match ty {
+        Ty::View(inner) | Ty::MutView(inner) => ty_view_shape(inner),
+        Ty::Slice(elem) | Ty::Array(elem, _) => {
+            if let Some(bits) = ty_array_scalar_bits(elem) {
+                Some(NarrowShape::Bits(bits))
+            } else {
+                ty_tuple_array_shape(elem).map(|inner| NarrowShape::Array(Box::new(inner)))
+            }
+        }
+        Ty::Tuple(_) => ty_tuple_array_shape(ty),
+        Ty::Str => Some(NarrowShape::Bits(8)),
+        _ => None,
+    }
+}
+
+impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn lower_hir_type(&mut self, hty: &HirType) -> Type {
         match &hty.kind {
@@ -1112,8 +1252,8 @@ impl<'a> MirLowerCtx<'a> {
                 p.mode == ParamMode::Mut,
                 Self::mir_span(p.span),
             );
-            if let Some(bits) = p.ty.as_ref().and_then(|ty| self.view_bits(ty)) {
-                mfn.narrow_views.insert(param, bits);
+            if let Some(shape) = p.ty.as_ref().and_then(|ty| self.view_shape(ty)) {
+                insert_local_shape(&mut mfn, param, shape);
             }
         }
         mfn

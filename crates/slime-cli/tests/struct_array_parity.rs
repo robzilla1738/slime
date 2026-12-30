@@ -77,6 +77,39 @@ struct NonCopyMixed {
 
 type Byte4 = [u8; 4]
 
+@copy struct GenArr<T> {
+    head: u8,
+    arr: [T; 4],
+    tail: u16,
+}
+
+@copy struct Wrap {
+    grid: [Byte4; 2],
+}
+
+@copy struct Mat {
+    rows: [[u8; 4]; 2],
+}
+
+@copy struct TupleHolder {
+    t: (u8, [u8; 4]),
+}
+
+struct NonCopyBytes {
+    tag: u8,
+    bytes: [u8; 4],
+}
+
+enum ByteEnum {
+    Empty,
+    Bytes([u8; 4]),
+}
+
+enum NonCopyEnum {
+    None,
+    Pair(NonCopyBytes, [u8; 4]),
+}
+
 @copy struct AliasedNested {
     tag: u8,
     grid: [Byte4; 2],
@@ -105,6 +138,68 @@ fn bump_u8(mut x: u8, delta: u8) {
 
 fn sum_bytes(b: [u8; 4]) -> u64 {
     b[0].to_u64() + b[1].to_u64() * 3u64 + b[2].to_u64() * 7u64 + b[3].to_u64() * 13u64
+}
+
+fn sum_u8(s: [u8]) -> u64 {
+    let mut h = 14695981039346656037u64
+    for i in 0usize..s.len() {
+        h = mix(h, s[i].to_u64())
+    }
+    h
+}
+
+fn sum_i8(s: [i8]) -> u64 {
+    let mut h = 14695981039346656037u64
+    for i in 0usize..s.len() {
+        h = mix_i64(h, s[i].to_i64())
+    }
+    h
+}
+
+fn sum_u16(s: [u16]) -> u64 {
+    let mut h = 14695981039346656037u64
+    for i in 0usize..s.len() {
+        h = mix(h, s[i].to_u64())
+    }
+    h
+}
+
+fn sum_i16(s: [i16]) -> u64 {
+    let mut h = 14695981039346656037u64
+    for i in 0usize..s.len() {
+        h = mix_i64(h, s[i].to_i64())
+    }
+    h
+}
+
+fn sum_u32(s: [u32]) -> u64 {
+    let mut h = 14695981039346656037u64
+    for i in 0usize..s.len() {
+        h = mix(h, s[i].to_u64())
+    }
+    h
+}
+
+fn mutate_u8_slice(mut s: [u8], base: u8) -> u64 {
+    for i in 0usize..s.len() {
+        s[i] = base.wrapping_add(i.to_u8())
+    }
+    sum_u8(s)
+}
+
+fn mutate_i16_slice(mut s: [i16], base: i16) -> u64 {
+    for i in 0usize..s.len() {
+        s[i] = base.wrapping_add((i.to_i32() * -37).to_i16())
+    }
+    sum_i16(s)
+}
+
+fn get_tuple_slice(mut t: (u8, [u8; 4])) -> [u8] from t {
+    t.1[0usize..4usize]
+}
+
+fn get_nc_tuple_slice(t: (NonCopyBytes, [u8; 4])) -> [u8] from t {
+    t.1[0usize..4usize]
 }
 
 fn mk_jpeg(c: u32) -> JpegComp {
@@ -351,6 +446,148 @@ pub fn lengths_one_to_eight() -> u64 {
     for i in 0u32..8u32 { h = mix(h, read_jpeg_id(a8[i])) }
     h
 }
+
+pub fn n1_gb4() -> u64 {
+    let mut h = 14695981039346656037u64
+    let z_b4: Byte4 = [0u8, 0u8, 0u8, 0u8]
+    let z_ga = GenArr { head: 1u8, arr: [z_b4, z_b4, z_b4, z_b4], tail: 2u16 }
+    let mut g_b4: [GenArr<Byte4>; 2] = [z_ga, z_ga]
+    g_b4[1].head = 77u8
+    g_b4[1].tail = 999u16
+    h = mix(h, mutate_u8_slice(mut g_b4[1].arr[2][0usize..4usize], 0x41u8))
+    h = mix(h, sum_u8(g_b4[1].arr[2][0usize..4usize]))
+    h = mix(h, g_b4[1].head.to_u64())
+    h = mix(h, g_b4[1].tail.to_u64())
+    h
+}
+
+pub fn n2_local_nd() -> u64 {
+    let mut h = 14695981039346656037u64
+    let mut m: [[u8; 4]; 2] = [[1u8, 2u8, 3u8, 4u8], [10u8, 20u8, 30u8, 40u8]]
+    h = mix(h, sum_u8(m[1][0usize..4usize]))
+    h = mix(h, mutate_u8_slice(mut m[0][1usize..4usize], 0x80u8))
+    h = mix(h, m[0][2].to_u64())
+
+    let mut mi8: [[i8; 4]; 2] = [[-1i8, -2i8, 3i8, -120i8], [-10i8, 20i8, -30i8, 40i8]]
+    h = mix(h, sum_i8(mi8[1][0usize..4usize]))
+    mi8[0][3] = -5i8
+    h = mix(h, sum_i8(mi8[0][0usize..4usize]))
+
+    let mut mu16: [[u16; 3]; 2] = [[100u16, 200u16, 300u16], [1000u16, 2000u16, 65000u16]]
+    h = mix(h, sum_u16(mu16[1][0usize..3usize]))
+    mu16[1][1] = 43210u16
+    h = mix(h, sum_u16(mu16[1][0usize..3usize]))
+
+    let mut mi16: [[i16; 3]; 2] = [[-10i16, 20i16, -30000i16], [111i16, -222i16, 333i16]]
+    h = mix(h, sum_i16(mi16[0][0usize..3usize]))
+    h = mix(h, mutate_i16_slice(mut mi16[1][0usize..3usize], -100i16))
+
+    let mut m3: [[[u8; 2]; 3]; 4] = [
+        [[1u8, 2u8], [3u8, 4u8], [5u8, 6u8]],
+        [[7u8, 8u8], [9u8, 10u8], [11u8, 12u8]],
+        [[13u8, 14u8], [15u8, 16u8], [17u8, 18u8]],
+        [[19u8, 20u8], [21u8, 22u8], [23u8, 24u8]],
+    ]
+    h = mix(h, sum_u8(m3[2][1][0usize..2usize]))
+    h = mix(h, mutate_u8_slice(mut m3[3][2][0usize..2usize], 0x90u8))
+    h = mix(h, m3[3][2][1].to_u64())
+    h
+}
+
+pub fn n3_struct_nested() -> u64 {
+    let mut h = 14695981039346656037u64
+    let w = Wrap { grid: [[5u8, 6u8, 7u8, 8u8], [15u8, 16u8, 17u8, 18u8]] }
+    h = mix(h, sum_u8(w.grid[1][0usize..4usize]))
+    let mat = Mat { rows: [[9u8, 10u8, 11u8, 12u8], [29u8, 30u8, 31u8, 32u8]] }
+    h = mix(h, sum_u8(mat.rows[1][0usize..4usize]))
+    let ms = mat.rows[1][0usize..4usize]
+    h = mix(h, ms[2].to_u64())
+    h
+}
+
+pub fn n4_tuple_slices() -> u64 {
+    let mut h = 14695981039346656037u64
+    let mut t: (u8, [u8; 4]) = (1u8, [10u8, 20u8, 30u8, 40u8])
+    h = mix(h, sum_u8(t.1[0usize..4usize]))
+    let ts = t.1[0usize..4usize]
+    h = mix(h, ts[2].to_u64())
+    let (ttag, tbytes) = t
+    h = mix(h, ttag.to_u64())
+    h = mix(h, sum_u8(tbytes[0usize..4usize]))
+    let t_got = get_tuple_slice(mut t)
+    h = mix(h, sum_u8(t_got))
+    h = mix(h, mutate_u8_slice(mut t.1[0usize..4usize], 0x55u8))
+    h = mix(h, sum_u8(t.1[0usize..4usize]))
+    h = mix(h, t.1[3].to_u64())
+
+    let nc_t: (NonCopyBytes, [u8; 4]) = (NonCopyBytes { tag: 8u8, bytes: [1u8, 2u8, 3u8, 4u8] }, [91u8, 92u8, 93u8, 94u8])
+    let nc_got = get_nc_tuple_slice(nc_t)
+    h = mix(h, sum_u8(nc_got))
+
+    let pair_u8: (u8, [u8; 4]) = (7u8, [1u8, 2u8, 3u8, 4u8])
+    let pair_u32: (u8, [u32; 4]) = (7u8, [1u32, 2u32, 3u32, 4u32])
+    h = mix(h, sum_u8(pair_u8.1[0usize..4usize]))
+    h = mix(h, sum_u32(pair_u32.1[0usize..4usize]))
+    h
+}
+
+pub fn n5_tuple_containers() -> u64 {
+    let mut h = 14695981039346656037u64
+    let mut t_arr: [(u8, [u8; 4]); 2] = [(1u8, [2u8, 3u8, 4u8, 5u8]), (6u8, [7u8, 8u8, 9u8, 10u8])]
+    h = mix(h, sum_u8(t_arr[1].1[0usize..4usize]))
+    h = mix(h, mutate_u8_slice(mut t_arr[0].1[0usize..4usize], 0x20u8))
+    h = mix(h, t_arr[0].1[1].to_u64())
+
+    let th = TupleHolder { t: (9u8, [11u8, 22u8, 33u8, 44u8]) }
+    h = mix(h, sum_u8(th.t.1[0usize..4usize]))
+    h
+}
+
+pub fn n6_enum_payloads() -> u64 {
+    let mut h = 14695981039346656037u64
+    let opt_t: Option<(u8, [u8; 4])> = Some((3u8, [41u8, 42u8, 43u8, 44u8]))
+    match opt_t {
+        Some(pair) => { h = mix(h, sum_u8(pair.1[0usize..4usize])) }
+        None => { h = mix(h, 0u64) }
+    }
+    let be = ByteEnum.Bytes([51u8, 52u8, 53u8, 54u8])
+    match be {
+        ByteEnum.Bytes(arr) => { h = mix(h, sum_u8(arr[0usize..4usize])) }
+        ByteEnum.Empty => { h = mix(h, 0u64) }
+    }
+    let nce = NonCopyEnum.Pair(NonCopyBytes { tag: 5u8, bytes: [61u8, 62u8, 63u8, 64u8] }, [71u8, 72u8, 73u8, 74u8])
+    match nce {
+        NonCopyEnum.Pair(nc, arr) => {
+            h = mix(h, nc.tag.to_u64())
+            h = mix(h, sum_u8(nc.bytes[0usize..4usize]))
+            h = mix(h, sum_u8(arr[0usize..4usize]))
+        }
+        NonCopyEnum.None => { h = mix(h, 0u64) }
+    }
+    h
+}
+
+pub fn n7_vec_bytes() -> u64 {
+    let mut h = 14695981039346656037u64
+    let mut vb: Vec<[u8; 4]> = Vec.new()
+    vb.push([1u8, 2u8, 3u8, 4u8])
+    vb.push([10u8, 20u8, 30u8, 40u8])
+    h = mix(h, sum_u8(vb[1][0usize..4usize]))
+    h = mix(h, mutate_u8_slice(mut vb[0][0usize..4usize], 0x70u8))
+    h = mix(h, vb[0][2].to_u64())
+    h
+}
+
+pub fn n8_vec_tuples() -> u64 {
+    let mut h = 14695981039346656037u64
+    let mut vt: Vec<(u8, [u8; 4])> = Vec.new()
+    vt.push((1u8, [5u8, 6u8, 7u8, 8u8]))
+    vt.push((2u8, [15u8, 16u8, 17u8, 18u8]))
+    h = mix(h, sum_u8(vt[1].1[0usize..4usize]))
+    h = mix(h, mutate_u8_slice(mut vt[0].1[0usize..4usize], 0x33u8))
+    h = mix(h, vt[0].1[3].to_u64())
+    h
+}
 "#;
 
 const EXPORTS: &[&str] = &[
@@ -358,6 +595,14 @@ const EXPORTS: &[&str] = &[
     "layouts_and_updates",
     "nested_and_borrows",
     "lengths_one_to_eight",
+    "n1_gb4",
+    "n2_local_nd",
+    "n3_struct_nested",
+    "n4_tuple_slices",
+    "n5_tuple_containers",
+    "n6_enum_payloads",
+    "n7_vec_bytes",
+    "n8_vec_tuples",
 ];
 
 struct CleanDir(PathBuf);
@@ -428,12 +673,27 @@ extern uint64_t jpeg_bug816(void);
 extern uint64_t layouts_and_updates(void);
 extern uint64_t nested_and_borrows(void);
 extern uint64_t lengths_one_to_eight(void);
+extern uint64_t n1_gb4(void);
+extern uint64_t n2_local_nd(void);
+extern uint64_t n3_struct_nested(void);
+extern uint64_t n4_tuple_slices(void);
+extern uint64_t n5_tuple_containers(void);
+extern uint64_t n6_enum_payloads(void);
+extern uint64_t n7_vec_bytes(void);
+extern uint64_t n8_vec_tuples(void);
 int main(void) {
-  printf("%llu\n%llu\n%llu\n%llu\n",
-    (unsigned long long)jpeg_bug816(),
-    (unsigned long long)layouts_and_updates(),
-    (unsigned long long)nested_and_borrows(),
-    (unsigned long long)lengths_one_to_eight());
+  printf("%llu\n", (unsigned long long)jpeg_bug816()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)layouts_and_updates()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)nested_and_borrows()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)lengths_one_to_eight()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n1_gb4()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n2_local_nd()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n3_struct_nested()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n4_tuple_slices()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n5_tuple_containers()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n6_enum_payloads()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n7_vec_bytes()); fflush(stdout);
+  printf("%llu\n", (unsigned long long)n8_vec_tuples()); fflush(stdout);
   return 0;
 }
 "#;

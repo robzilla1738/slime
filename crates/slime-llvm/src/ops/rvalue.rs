@@ -73,9 +73,9 @@ impl<'a> FnEmitter<'a> {
                         let sty = format!("%struct.S{}", sid.0);
                         let mut acc = "undef".to_string();
                         for (i, (v, vt)) in vals.iter().enumerate() {
-                            let width = field_width(self.m, *sid, i, self.opts.target);
-                            let lty = storage_type(self.m, vt, width);
-                            let v = width.map_or_else(|| v.clone(), |bits| self.convert_storage(v, vt, bits, false));
+                            let shape = field_narrow_shape(self.m, *sid, i, self.opts.target);
+                            let lty = shaped_storage_type(self.m, vt, shape.as_ref());
+                            let v = shape.as_ref().map_or_else(|| v.clone(), |s| self.convert_storage_shape(v, vt, s, false));
                             let next = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -282,18 +282,20 @@ impl<'a> FnEmitter<'a> {
                 let mut projection = None;
                 let base_ty = place_type(self.m, self.f, place).map_err(CodegenError::new)?.0;
                 let mode = if base_ty.is_slice() { view::Access::Read } else { view::Access::Array };
-                let (ptr, ty) = self.resolve_place(place, mode, &mut projection)?;
+                let (ptr, ty, place_shape) = self.resolve_place_shaped(place, mode, &mut projection)?;
                 let projected = projection.is_some();
                 let (data, len, elem, descriptor) = match ty {
                     Type::Array(elem, n) => if let Some(path) = projection {
-                        let header = self.project_array(path, &ptr, &elem, n, self.place_width(place));
+                        let arr_elem_shape = place_shape.as_ref().and_then(|s| s.elem_shape(&elem));
+                        let header = self.project_array(path, &ptr, &elem, n, arr_elem_shape.as_ref());
                         (self.view_field(&header, 0, "ptr"), n.to_string(), elem, Some(header))
                     } else { (ptr, n.to_string(), elem, None) },
                     Type::Slice { elem, .. } => {
                         let cache_key = (place.projections.is_empty()
                             || matches!(place.projections.as_slice(), [Projection::Deref]))
                         .then_some(place.local);
-                        let (data, len, _) = self.emit_validate_slice(&ptr, &elem, self.view_widths[place.local.index()], cache_key);
+                        let slice_elem_shape = place_shape.as_ref().and_then(|s| s.elem_shape(&elem));
+                        let (data, len, _) = self.emit_validate_slice(&ptr, &elem, slice_elem_shape.as_ref(), cache_key);
                         (data, len, elem, Some(ptr))
                     }
                     _ => return Err(CodegenError::new("subslice requires contiguous storage")),
@@ -326,9 +328,9 @@ impl<'a> FnEmitter<'a> {
                     self.emit_trap(TrapCode::OutOfBounds);
                 }
                 let _ = writeln!(self.out, "{ok}:");
-                let width = self.place_width(place);
+                let elem_shape = place_shape.as_ref().and_then(|s| s.elem_shape(&elem));
                 let physical = descriptor.as_deref().filter(|_| projected || self.m.adapted_slice_elements.contains(&elem));
-                let base = self.index_address(&elem, width, physical, &data, &lo);
+                let base = self.index_address(&elem, elem_shape.as_ref(), physical, &data, &lo);
                 let count = self.next_tmp();
                 let _ = writeln!(self.out, "  {count} = sub i64 {hi}, {lo}");
                 let length = if self.opts.target == Target::Wasm32 {
@@ -338,7 +340,7 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     format!("i64 {count}")
                 };
-                Ok(self.make_view(&elem, width, descriptor.as_deref(), &base, &length))
+                Ok(self.make_view(&elem, elem_shape.as_ref(), descriptor.as_deref(), &base, &length))
             }
             Rvalue::Len(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
@@ -374,7 +376,8 @@ impl<'a> FnEmitter<'a> {
                         let cache_key = (place.projections.is_empty()
                             || matches!(place.projections.as_slice(), [Projection::Deref]))
                         .then_some(place.local);
-                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()], cache_key);
+                        let slice_elem_shape = self.place_narrow_shape(place).and_then(|s| s.elem_shape(elem));
+                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem, slice_elem_shape.as_ref(), cache_key);
                         Ok(len_i32)
                     }
                     _ => Err(CodegenError::new("Len on unsupported type")),
@@ -415,7 +418,8 @@ impl<'a> FnEmitter<'a> {
                             let cache_key = (p.projections.is_empty()
                                 || matches!(p.projections.as_slice(), [Projection::Deref]))
                             .then_some(p.local);
-                            let (data, len, _) = this.emit_validate_slice(ptr, &elem, this.view_widths[p.local.index()], cache_key);
+                            let slice_elem_shape = this.place_narrow_shape(p).and_then(|s| s.elem_shape(&elem));
+                            let (data, len, _) = this.emit_validate_slice(ptr, &elem, slice_elem_shape.as_ref(), cache_key);
                             Ok((data, len, *elem, Some(ptr.to_owned())))
                         }
                         _ => Err(CodegenError::new("SliceOffset requires slice or array")),
@@ -450,7 +454,8 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     None
                 };
-                let static_step = u64::from(storage_layout(self.m, &b_elem, self.opts.target, self.place_width(base)).0.max(1));
+                let base_elem_shape = self.place_narrow_shape(base).and_then(|s| s.elem_shape(&b_elem));
+                let static_step = u64::from(shaped_storage_layout(self.m, &b_elem, self.opts.target, base_elem_shape.as_ref()).0.max(1));
                 let off = if stride_val.is_none() && static_step == 1 {
                     diff
                 } else {
@@ -499,7 +504,15 @@ impl<'a> FnEmitter<'a> {
                 let Type::Slice { elem, .. } = _dst_ty else {
                     return Err(CodegenError::new("buffer view requires slice destination"));
                 };
-                Ok(self.make_view(elem, self.place_width(table), None, &data, &length))
+                let buf_shape = if self.opts.target == Target::Native {
+                    place_type(self.m, self.f, table).ok().and_then(|(t, _)| match t {
+                        Type::Table(id) => self.m.buffer_narrow_shape(id),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                Ok(self.make_view(elem, buf_shape.as_ref(), None, &data, &length))
             }
             Rvalue::TableLen { table } => {
                 let (tptr, _) = self.emit_place_ptr(table)?;
@@ -846,8 +859,8 @@ impl<'a> FnEmitter<'a> {
                 let fi = fields[*field_pos as usize] as usize;
                 let elem_struct = self.m.table_types[elem_type.index()].elem_ty.clone();
                 let col_ty = self.m.soa_columns_for(&elem_struct)[fi].1.clone();
-                let width = match elem_struct {
-                    Type::Struct(id) => field_width(self.m, id, fi, self.opts.target),
+                let elem_shape = match elem_struct {
+                    Type::Struct(id) => field_narrow_shape(self.m, id, fi, self.opts.target),
                     _ => None,
                 };
                 let cp = self.next_tmp();
@@ -865,7 +878,7 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     format!("i32 {len}")
                 };
-                Ok(self.make_view(&col_ty, width, None, &col, &length))
+                Ok(self.make_view(&col_ty, elem_shape.as_ref(), None, &col, &length))
             }
             Rvalue::TableIntoColumns { table } => {
                 let (tptr, Type::Table(etid)) = self.emit_place_ptr(table)? else {

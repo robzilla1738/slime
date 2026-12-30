@@ -180,15 +180,17 @@ impl<'a> MirLowerCtx<'a> {
             let ml = bc.func.add_param(p.name.clone(), pty, p.mode == ParamMode::Mut, span);
             // A generic slice's stride comes from this specialization, even
             // when MIR widens its element to u32 or i32 for arithmetic.
-            let width = p.ty.as_ref().and_then(|ty| self.view_bits(ty).or_else(|| {
-                match slime_check::resolve_hir_type(self.hir, ty) {
-                    Ty::Array(elem, _) | Ty::Slice(elem) =>
-                        narrow_width(Some(&slime_check::ty::subst_ty(&elem, &type_args))),
-                    _ => None,
-                }
-            }));
-            if let Some(bits) = width {
-                bc.func.narrow_views.insert(ml, bits);
+            let shape = p.ty.as_ref().and_then(|ty| {
+                self.view_shape(ty).or_else(|| {
+                    let concrete = slime_check::ty::subst_ty(
+                        &slime_check::resolve_hir_type(self.hir, ty),
+                        &type_args,
+                    );
+                    crate::mir_lower::core::types::ty_view_shape(&concrete)
+                })
+            });
+            if let Some(shape) = shape {
+                crate::mir_lower::core::types::insert_local_shape(&mut bc.func, ml, shape);
             }
             bc.locals.insert(p.local, ml);
             if is_ref {
