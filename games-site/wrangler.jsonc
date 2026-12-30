@@ -1,6 +1,8 @@
 {
   // Two addresses, one Worker: the site, and a separate host that shared games run on.
   "name": "slime-games",
+  "workers_dev": false,
+  "preview_urls": false,
   "main": "worker/index.js",
   "compatibility_date": "2026-08-01",
   "assets": { "directory": "web", "binding": "ASSETS", "run_worker_first": true },
@@ -8,8 +10,7 @@
     { "pattern": "games.slimelang.org", "custom_domain": true },
     { "pattern": "play.slimelang.org", "custom_domain": true }
   ],
-  "vars": { "SITE_HOST": "games.slimelang.org", "PLAY_HOST": "play.slimelang.org", "ADMINS": "135086771" },
+  "vars": { "SITE_HOST": "games.slimelang.org", "PLAY_HOST": "play.slimelang.org", "OWNER_CLERK_ID": "" },
   "d1_databases": [{ "binding": "DB", "database_name": "slime-games", "database_id": "f138f586-785b-4bf2-999b-8c5dd9a59455" }],
   "r2_buckets": [{ "binding": "STORE", "bucket_name": "slime-games" }]
-  // Secrets, set with `wrangler secret put`: GITHUB_ID, GITHUB_SECRET, SESSION_KEY
 }

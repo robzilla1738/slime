@@ -1,4 +1,6 @@
-// Runs the Worker in miniflare with a stand-in for GitHub.
+import { build } from "esbuild";
+import { generateKeyPair, exportJWK, SignJWT } from "jose";
+// Runs the Worker in miniflare with a local Clerk signing key.
 //   npm ci && node tests/worker.mjs
 import { createRequire } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
@@ -7,19 +9,19 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 const { Miniflare, convertV4MiniflareOptions = o => o, Response, FormData, File = globalThis.File } = createRequire(import.meta.url)("miniflare");
 const root = fileURLToPath(new URL("..", import.meta.url));
-const admin = readFileSync(root + "wrangler.jsonc", "utf8").match(/"ADMINS": "(\d+)"/)[1];
-const people = { boss: { id: +admin, login: "robzilla1738" }, ann: { id: 2, login: "ann" }, bo: { id: 3, login: "bo" } };
+const issuer = "https://clerk.slimelang.org";
+const { publicKey, privateKey } = await generateKeyPair("RS256");
+const key = { ...await exportJWK(publicKey), kid: "test" };
+const bundle = await build({ entryPoints: [root + "worker/index.js"], bundle: true, format: "esm", write: false });
 
 const mf = new Miniflare(convertV4MiniflareOptions({
-  modulesRoot: root, modules: ["worker/index.js", "web/store.js"].map(p => ({ type: "ESModule", path: root + p })),
+  modulesRoot: root, modules: [{ type: "ESModule", path: root + "worker/index.js", contents: bundle.outputFiles[0].text }],
   compatibilityDate: "2026-08-01",
-  bindings: { SITE_HOST: "games.test", PLAY_HOST: "play.test", ADMINS: admin, GITHUB_ID: "cid", GITHUB_SECRET: "sec", SESSION_KEY: "k".repeat(32) },
+  bindings: { SITE_HOST: "games.test", PLAY_HOST: "play.test", OWNER_CLERK_ID: "user_boss" },
   d1Databases: ["DB"], r2Buckets: ["STORE"],
   serviceBindings: { ASSETS: r => new Response("page " + new URL(r.url).pathname, { headers: { "content-type": "text/html" } }) },
   outboundService: async r => {
-    const u = new URL(r.url);
-    if (u.pathname === "/login/oauth/access_token") return Response.json({ access_token: (await r.json()).code });
-    if (u.hostname === "api.github.com") return Response.json(people[r.headers.get("authorization").slice(7)] || {});
+    if (r.url === issuer + "/.well-known/jwks.json") return Response.json({ keys: [key] });
     return new Response("no", { status: 500 });
   },
 }));
@@ -28,19 +30,12 @@ for (const q of readFileSync(root + "worker/schema.sql", "utf8").replace(/--.*/g
 for (const q of execFileSync("python3", [root + "seed.py", "sql"], { encoding: "utf8" }).split(/;\n/).filter(s => s.trim())) await db.prepare(q).run();
 
 const S = "https://games.test";
-const go = (path, o = {}) => mf.dispatchFetch(path.startsWith("http") ? path : S + path, { redirect: "manual", ...o, headers: { origin: S, ...(o.as ? { cookie: o.as } : {}), ...o.headers } });
+const go = (path, o = {}) => mf.dispatchFetch(path.startsWith("http") ? path : S + path, { redirect: "manual", ...o, headers: { origin: S, ...(o.as ? { authorization: "Bearer " + o.as } : {}), ...o.headers } });
 const post = (path, as, body, h) => go(path, { method: "POST", as, body: JSON.stringify(body || {}), headers: { "content-type": "application/json", ...h } });
 const board = async as => (await go("/api/games", { as })).json();
-async function signIn(name) {
-  const a = await go("/auth/github?back=%23share");
-  const to = new URL(a.headers.get("location"));
-  assert.equal(to.searchParams.get("scope"), null);
-  const c = a.headers.get("set-cookie").split(";")[0];
-  const b = await go(`/auth/callback?code=${name}&state=${to.searchParams.get("state")}`, { headers: { cookie: c } });
-  assert.equal(b.headers.get("location"), "/#share");
-  const mine = b.headers.getSetCookie().find(c => c.startsWith("__Host-me="));
-  assert.match(mine, /HttpOnly; Secure; SameSite=Lax/);
-  return mine.split(";")[0];
+async function signIn(name, overrides = {}) {
+  return new SignJWT({ azp: S, sid: "sess_test", sub: "user_" + name, iss: issuer, exp: Math.floor(Date.now()/1000) + 300, ...overrides })
+    .setProtectedHeader({ alg: "RS256", kid: "test" }).setIssuedAt().sign(privateKey);
 }
 const jpeg = new Uint8Array([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1]);
 const good = { title: "Goo Golf", tagline: "Nine holes and one blob.", about: "", genre: "Puzzle", controls: ["Touch", "Mind"], needs: "any", source: "", url: "https://golf.example/" };
@@ -60,13 +55,18 @@ const tests = {
     assert.deepEqual(d.games.map(g => [g.id, g.votes]), ["slimeworld", "leyfall", "formula-slime", "apex-vela", "slimefall"].map(i => [i, 0]));
     assert.equal(d.games[0].maker, "robzilla1738");
   },
-  async "signing in works, and a forged or replayed cookie doesn't"() {
-    [boss, ann, bo] = [await signIn("boss"), await signIn("ann"), await signIn("bo")];
-    assert.deepEqual((await board(ann)).me, { id: 2, name: "ann", admin: false });
-    assert.equal((await board(boss)).me.admin, true);
-    assert.equal((await board(ann.replace("=2.", `=${admin}.`))).me, null);
-    const r = await go("/auth/callback?code=ann&state=wrong", { headers: { cookie: "__Host-in=right.share" } });
-    assert(!r.headers.getSetCookie().some(c => c.startsWith("__Host-me")));
+  async "Clerk sessions are scoped to this site and keep email private"() {
+    const to = new URL((await go("/auth/sign-in?back=%23share")).headers.get("location"));
+    assert.equal(to.searchParams.get("redirect_url"), S + "/#share");
+    [boss, ann, bo] = await Promise.all(["boss", "ann", "bo"].map(name => signIn(name)));
+    const player = (await board(ann)).me;
+    assert.match(player.name, /^Player-/);
+    assert.equal(player.admin, false);
+    assert.deepEqual((await board(ann)).me, player);
+    assert.deepEqual((await board(boss)).me, { id: 135086771, name: "robzilla1738", admin: true });
+    for (const claims of [{ azp: "https://play.test" }, { exp: 1 }, { iss: "https://other.test" }, { sts: "pending" }])
+      assert.equal((await board(await signIn("boss", claims))).me, null);
+    assert.equal((await board("invalid")).me, null);
   },
   async "votes count once for each person and come back"() {
     assert.equal((await post("/api/games/leyfall/vote", "", { on: true })).status, 401);
@@ -104,14 +104,17 @@ const tests = {
     assert.equal(r.status, 200); assert.match(await r.text(), /<script>/);
     assert.match(csp, /^sandbox allow-scripts/); assert(!csp.includes("allow-same-origin")); assert.match(csp, /frame-ancestors https:\/\/games\.test/);
     assert.equal(await (await go(new URL(g.play.url).pathname)).text().then(t => t.includes("<script>")), false);
+    assert(csp.includes("default-src 'none'"));
+    assert(csp.includes("connect-src data: blob:"));
     assert.equal((await go("https://play.test/api/games")).status, 404);
+    assert.equal((await go("https://other.test/api/games")).status, 404);
     assert.match((await go("/games/apex-vela.html")).headers.get("content-security-policy"), /^sandbox/);
     assert.match((await go("/")).headers.get("content-security-policy"), /frame-ancestors 'none'/);
     assert.equal((await go(g.cover)).headers.get("content-type"), "image/jpeg");
   },
   async "the page may use everything it needs, and nothing from elsewhere"() {
     const csp = (await go("/")).headers.get("content-security-policy");
-    for (const rule of ["script-src 'self' 'wasm-unsafe-eval'", "media-src 'self'", "font-src 'self'", "connect-src 'self'"]) assert(csp.includes(rule + ";"), rule);
+    for (const rule of ["script-src 'self' 'wasm-unsafe-eval' https://clerk.slimelang.org", "media-src 'self'", "font-src 'self'", "connect-src 'self' https://clerk.slimelang.org"]) assert(csp.includes(rule + ";"), rule);
     assert(!/fonts\.g/.test(csp));
   },
   async "the film comes in parts, the way Safari asks for it"() {
@@ -130,7 +133,7 @@ const tests = {
     await post("/api/games/leyfall/comments", ann, { text: "Good magic." });
     assert.equal((await post("/api/games/leyfall/comments", ann, { text: " " })).status, 400);
     const [c] = (await (await go("/api/games/leyfall/comments", { as: ann })).json()).comments;
-    assert.equal(c.name, "ann"); assert.equal(c.mine, true);
+    assert.equal(c.name, (await board(ann)).me.name); assert.equal(c.mine, true);
     await go("/api/comments/" + c.id, { method: "DELETE", as: bo });
     assert.equal((await board()).games.find(g => g.id === "leyfall").comments, 1);
     await go("/api/comments/" + c.id, { method: "DELETE", as: ann });
@@ -154,7 +157,7 @@ const tests = {
     assert.equal(last.status, 429);
     for (let i = 0; i < 31; i++) last = await post("/api/games/leyfall/comments", bo, { text: "hi" });
     assert.equal(last.status, 429);
-    await db.prepare("update users set blocked = 1 where id = 3").run();
+    await db.prepare("update users set blocked = 1 where clerk_id = 'user_bo'").run();
     assert.equal((await post("/api/games/leyfall/vote", bo, { on: true })).status, 401);
   },
 };

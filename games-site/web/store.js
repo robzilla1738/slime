@@ -157,14 +157,34 @@ async function page() {
 
 // ---------------------------------------------------------------- real site
 
+async function loadClerk() {
+  const host = "clerk.slimelang.org";
+  const script = document.createElement("script");
+  script.crossOrigin = "anonymous";
+  script.dataset.clerkPublishableKey = "pk_live_" + btoa(host + "$").replace(/=+$/, "");
+  script.src = "https://" + host + "/npm/@clerk/clerk-js@6/dist/clerk.browser.js";
+  await new Promise((resolve, reject) => {
+    script.onload = resolve;
+    script.onerror = () => reject(new Error("Could not load Clerk."));
+    document.head.append(script);
+  });
+  await window.Clerk.load({ ui: false });
+  return window.Clerk;
+}
+
 async function http() {
-  const store = { preview: false, state: "loading", me: null, games: [], signIn: "/auth/github" };
+  let clerk;
+  const store = { preview: false, state: "loading", me: null, games: [], signIn: "/auth/sign-in" };
   const changed = emitter(store);
   const talk = {};
   let reports = [];
   const call = async (path, method = "GET", body) => {
     const form = body instanceof FormData;
-    const r = await fetch("/api" + path, { method, credentials: "same-origin", headers: body && !form ? { "content-type": "application/json" } : {}, body: body && !form ? JSON.stringify(body) : body });
+    const headers = new Headers();
+    if (body && !form) headers.set("content-type", "application/json");
+    const token = await clerk?.session?.getToken();
+    if (token) headers.set("authorization", "Bearer " + token);
+    const r = await fetch("/api" + path, { method, credentials: "omit", headers, body: body && !form ? JSON.stringify(body) : body });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw Object.assign(new Error(d.error || "That didn't work. Try again in a moment."), { status: r.status, field: d.field });
     return d;
@@ -210,7 +230,22 @@ async function http() {
   };
   store.source = async g => ({ src: g.play.url });
 
-  load().catch(() => { store.state = "off"; changed(); });
+  store.signOut = () => clerk.signOut({ redirectUrl: location.origin });
+  const refresh = () => load().catch(() => { store.state = "off"; changed(); });
+  const initial = refresh();
+  if (location.hostname === "games.slimelang.org") {
+    loadClerk().then(async instance => {
+      clerk = instance;
+      await initial;
+      let session;
+      clerk.addListener(state => {
+        if (session !== state.session?.id) {
+          session = state.session?.id;
+          refresh();
+        }
+      });
+    }).catch(error => console.error("Email sign-in unavailable", error));
+  }
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load().catch(() => {}); });
   return store;
 }

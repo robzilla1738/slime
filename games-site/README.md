@@ -14,7 +14,7 @@ A place to share, find, vote for and play games made with Slime. "Slime Games" i
   `SLIME=path/to/slime sh slime/build.sh` rebuilds `web/show/`.
 - `footage/` says how the film and the frame in layers were made.
 - `measurements/race.py` runs the Slime and Rust race on the page of numbers, and `race.json` holds the last run.
-- `worker/` is the real site: GitHub sign-in, D1 for games, votes and comments, R2 for pictures and game files.
+- `worker/` is the real site: Clerk email sign-in, D1 for games, votes and comments, R2 for pictures and game files.
 - `seed.py` holds the five games the board starts with. No votes or comments are made up.
 
 ## Shared games are strangers' code

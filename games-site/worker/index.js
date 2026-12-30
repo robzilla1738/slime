@@ -1,3 +1,4 @@
+import { createRemoteJWKSet, errors, jwtVerify } from "jose";
 // The real site: accounts, games, votes, comments and the host shared games
 // run on. The page itself is the static files in ../web.
 
@@ -18,51 +19,43 @@ const text = (v, low, high, field, words) => {
 
 const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const random = n => b64(crypto.getRandomValues(new Uint8Array(n)));
-async function sign(env, words) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.SESSION_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return b64(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(words))));
-}
-function same(a, b) {
-  let d = a.length ^ b.length;
-  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i % (b.length || 1));
-  return d === 0;
-}
-const cookie = (req, name) => (req.headers.get("cookie") || "").split(/;\s*/).find(c => c.startsWith(name + "="))?.slice(name.length + 1) || "";
-const setCookie = (name, value, age) => `${name}=${value}; Path=/; Max-Age=${age}; HttpOnly; Secure; SameSite=Lax`;
+const issuer = "https://clerk.slimelang.org";
+const keys = createRemoteJWKSet(new URL("/.well-known/jwks.json", issuer));
 
 async function who(req, env) {
-  const [id, until, mark] = cookie(req, "__Host-me").split(".");
-  if (!mark || +until < Date.now() || !same(await sign(env, `me.${id}.${until}`), mark)) return null;
-  const u = await env.DB.prepare("select id, login, blocked from users where id = ?").bind(+id).first();
-  return u && !u.blocked ? { id: u.id, name: u.login, admin: String(env.ADMINS || "").split(/[\s,]+/).includes(String(u.id)) } : null;
+  const token = req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
+  if (!token) return null;
+  let claims;
+  try {
+    const verified = await jwtVerify(token, keys, {
+      issuer, algorithms: ["RS256"], requiredClaims: ["sub", "exp", "iat", "sid", "azp"],
+    });
+    claims = verified.payload;
+  } catch (error) {
+    if (error instanceof errors.JOSEError) return null;
+    throw error;
+  }
+  if (claims.act || claims.azp !== "https://" + env.SITE_HOST || claims.sts === "pending" || !/^user_[a-zA-Z0-9]+$/.test(claims.sub)) return null;
+
+  // Only a verified Clerk subject configured by the operator can claim the seeded games.
+  const admin = claims.sub === env.OWNER_CLERK_ID;
+  const lookup = admin
+    ? env.DB.prepare("select * from users where id = 135086771")
+    : env.DB.prepare("select * from users where clerk_id = ?").bind(claims.sub);
+  let user = await lookup.first();
+  if (!user && !admin) {
+    await env.DB.prepare("insert into users (clerk_id, login, at) values (?, ?, ?) on conflict(clerk_id) do nothing")
+      .bind(claims.sub, "Player-" + random(6), new Date().toISOString()).run();
+    user = await lookup.first();
+  }
+  return user && !user.blocked ? { id: user.id, name: user.login, admin } : null;
 }
 
-async function auth(url, req, env) {
-  if (url.pathname === "/auth/github") {
-    const state = random(18), back = /^#[\w-]{0,80}$/.test(url.searchParams.get("back") || "") ? url.searchParams.get("back") : "#games";
-    const to = new URL("https://github.com/login/oauth/authorize");
-    // No scope: GitHub then hands over the public profile and nothing else.
-    to.search = new URLSearchParams({ client_id: env.GITHUB_ID, redirect_uri: url.origin + "/auth/callback", state });
-    return new Response(null, { status: 302, headers: { location: to.href, "set-cookie": setCookie("__Host-in", `${state}.${back.slice(1)}`, 600) } });
-  }
-  if (url.pathname === "/auth/callback") {
-    const [state, back] = cookie(req, "__Host-in").split(".");
-    const home = (h, ...cookies) => {
-      const r = new Response(null, { status: 302, headers: { location: "/#" + h } });
-      cookies.forEach(c => r.headers.append("set-cookie", c));
-      return r;
-    };
-    if (!state || !same(url.searchParams.get("state") || "", state) || !url.searchParams.get("code")) return home("games", setCookie("__Host-in", "", 0));
-    const got = await fetch("https://github.com/login/oauth/access_token", { method: "POST", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify({ client_id: env.GITHUB_ID, client_secret: env.GITHUB_SECRET, code: url.searchParams.get("code") }) }).then(r => r.json());
-    if (!got.access_token) return home("games", setCookie("__Host-in", "", 0));
-    const p = await fetch("https://api.github.com/user", { headers: { authorization: "Bearer " + got.access_token, "user-agent": "slime-games" } }).then(r => r.json());
-    if (!Number.isInteger(p.id)) return home("games", setCookie("__Host-in", "", 0));
-    await env.DB.prepare("insert into users (id, login, at) values (?, ?, ?) on conflict(id) do update set login = excluded.login").bind(p.id, String(p.login), new Date().toISOString()).run();
-    const until = Date.now() + 60 * DAY;
-    return home(back || "games", setCookie("__Host-in", "", 0), setCookie("__Host-me", `${p.id}.${until}.${await sign(env, `me.${p.id}.${until}`)}`, 60 * 86400));
-  }
-  if (url.pathname === "/auth/logout" && req.method === "POST") return new Response(null, { status: 204, headers: { "set-cookie": setCookie("__Host-me", "", 0) } });
-  throw new Bad(404, "Not found");
+function signIn(url, env) {
+  const back = url.searchParams.get("back");
+  const to = new URL("https://accounts.slimelang.org/sign-in");
+  to.searchParams.set("redirect_url", "https://" + env.SITE_HOST + "/" + (/^#[a-zA-Z0-9_-]{1,80}$/.test(back) ? back : "#games"));
+  return Response.redirect(to.href, 302);
 }
 
 // --------------------------------------------------------------------- api
@@ -98,6 +91,7 @@ async function add(req, env, me) {
   const form = await req.formData().catch(() => { throw new Bad(400, "That didn't arrive whole. Try again."); });
   let d;
   try { d = JSON.parse(form.get("game")); } catch { throw new Bad(400, "That didn't arrive whole. Try again."); }
+  if (!d || typeof d !== "object") throw new Bad(400, "Expected game details.");
   const title = text(d.title, 2, 40, "title", "Give the game a name of 2 to 40 letters.");
   const tagline = text(d.tagline, 10, 100, "tagline", "Say what it is in 10 to 100 letters.");
   const about = text(d.about ?? "", 0, 2000, "about", "That's over 2,000 letters.");
@@ -193,12 +187,13 @@ async function api(url, req, env) {
 // A shared game is a stranger's page. `sandbox` puts it in an origin of its
 // own even when it is opened directly, so it never holds this site's cookies.
 const SEALED = "sandbox allow-scripts allow-pointer-lock; form-action 'none'; base-uri 'none'";
+const UPLOAD = SEALED + "; default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; worker-src blob:; connect-src data: blob:";
 
 async function play(url, env) {
   const key = url.pathname.match(/^\/g\/([\w-]{20,40})$/)?.[1];
   const o = key && await env.STORE.get("game/" + key);
   if (!o) return new Response("Not found", { status: 404 });
-  return new Response(o.body, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": `${SEALED}; frame-ancestors https://${env.SITE_HOST}`, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex", "cache-control": "public, max-age=300" } });
+  return new Response(o.body, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": `${UPLOAD}; frame-ancestors https://${env.SITE_HOST}`, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex", "cache-control": "public, max-age=300" } });
 }
 
 /** One stretch of a file, as a `Range` header asks for it. Anything unusual gets the whole file. */
@@ -226,7 +221,7 @@ async function site(url, req, env) {
   if (film) r.headers.set("accept-ranges", "bytes");
   if (page.ok && /^\/(film|frame|art|covers|font)\//.test(url.pathname)) r.headers.set("cache-control", "public, max-age=86400");
   const csp = url.pathname.startsWith("/games/") ? `${SEALED}; frame-ancestors 'self'`
-    : `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' https://${env.PLAY_HOST}; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'`;
+    : `default-src 'none'; script-src 'self' 'wasm-unsafe-eval' ${issuer}; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; img-src 'self' data: blob:; connect-src 'self' ${issuer}; frame-src 'self' https://${env.PLAY_HOST}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
   r.headers.set("content-security-policy", csp);
   r.headers.set("x-content-type-options", "nosniff");
   r.headers.set("referrer-policy", "strict-origin-when-cross-origin");
@@ -239,7 +234,8 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.host === env.PLAY_HOST) return await play(url, env);
-      if (url.pathname.startsWith("/auth/")) return await auth(url, req, env);
+      if (url.hostname !== env.SITE_HOST && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return new Response("Not found", { status: 404 });
+      if (url.pathname === "/auth/sign-in") return signIn(url, env);
       if (url.pathname.startsWith("/api/")) return await api(url, req, env);
       return await site(url, req, env);
     } catch (e) {

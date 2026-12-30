@@ -1,8 +1,7 @@
 # Putting Slime Games online
 
 For whoever takes this folder live at **https://games.slimelang.org**: a person, or an agent
-working for one. Follow it from the top. Nothing here has been deployed yet, and none of the
-Cloudflare or GitHub pieces below exist until you make them.
+working for one. Follow it from the top. Check for existing resources before creating any.
 
 **The owner** is the person who owns slimelang.org. Steps marked **Owner** are theirs: stop, say
 what you need in one or two lines, and wait. Don't do these for them, and don't ask them to send
@@ -17,7 +16,7 @@ What you'll end up with:
 | Address | `play.slimelang.org` | games people upload, kept apart from the site on purpose |
 | D1 database | `slime-games` | people, games, votes, comments, reports |
 | R2 bucket | `slime-games` | pictures and uploaded game files |
-| GitHub OAuth app | Slime Games | signing in |
+| Clerk application | Slime Games | signing in |
 
 **Leave slimelang.org itself alone.** It runs on the Cloudflare Pages project `slimelang`,
 deployed from `main`. This needs no change to its DNS records, its workflow or `main`.
@@ -70,38 +69,26 @@ npx wrangler r2 bucket create slime-games
 - **Owner:** if the second command says R2 isn't turned on, they turn it on in the Cloudflare
   dashboard under R2. Cloudflare asks for a payment method there, even for free use.
 
-## 3. Owner: make the GitHub sign-in
+## 3. Configure Clerk
 
-They go to https://github.com/settings/developers, then **OAuth Apps**, then **New OAuth App**:
+In the Slime Games production instance, use email codes for sign-up and sign-in.
+Require verification at sign-up. Leave passwords and social providers disabled.
+Set the application URL to https://games.slimelang.org. Verify the DNS records Clerk
+lists for the frontend API, Account Portal and email. Keep the CNAMEs DNS-only.
+Leave existing records alone. Wait for Clerk to issue certificates.
 
-| Field | Value |
-|---|---|
-| Application name | `Slime Games` |
-| Homepage URL | `https://games.slimelang.org` |
-| Authorization callback URL | `https://games.slimelang.org/auth/callback` |
+The site sends visitors to https://accounts.slimelang.org/sign-in. Clerk JS
+refreshes their sessions. The Worker verifies the signature against the public
+keys at https://clerk.slimelang.org/.well-known/jwks.json and checks the issuer,
+expiry and requesting origin. No Worker secrets are required for authentication.
 
-Leave Device Flow off. They register it, then press **Generate a new client secret** and keep that
-page open for the next step. The site asks GitHub for no permissions: it sees a public
-profile and nothing else.
+## 4. Link the owner
 
-## 4. Put the three secrets in Cloudflare
-
-They live only in the Worker's settings. Never in a file, a commit, a chat or a command's text.
-
-```sh
-openssl rand -base64 32 | npx wrangler secret put SESSION_KEY
-```
-
-**Owner** runs these two in their own terminal, in this folder, with the same
-`CLOUDFLARE_ACCOUNT_ID` set, and pastes each value when asked:
-
-```sh
-npx wrangler secret put GITHUB_ID        # the Client ID
-npx wrangler secret put GITHUB_SECRET    # the client secret
-```
-
-The first time, wrangler says there's no Worker called `slime-games` and offers to make one. Say yes.
-`npx wrangler secret list` should then show all three names.
+Leave `OWNER_CLERK_ID` empty until the owner has signed in. In the production
+Clerk Users page, confirm the owner's verified email and copy their stable
+`user_...` ID to `OWNER_CLERK_ID` in wrangler.jsonc. Redeploy before the owner
+votes or posts. Only that identity can use the existing robzilla1738 profile
+and moderate submissions. Other players get a public alias and keep their email private.
 
 ## 5. Fill the database
 
@@ -138,7 +125,7 @@ or on a real phone when this was written, so this step matters.
 - [ ] The metal S on the front page moves, stays smooth, and its three sliders work.
 - [ ] Nothing runs off the side of the screen, on a phone or a wide window.
 - [ ] Apex Vela and Slimefall start inside the site. The other three open their own sites.
-- [ ] **Owner:** sign in with GitHub, vote for a game, reload, and see the vote still there.
+- [ ] **Owner:** sign in by email, vote for a game, reload, and see the vote still there.
 - [ ] **Owner:** share a small test game as an HTML file, play it, then delete it from its page.
       It should run from `play.slimelang.org`.
 
@@ -146,8 +133,8 @@ If something fails: `npx wrangler tail` shows errors as they happen.
 
 | What you see | Usually |
 |---|---|
-| GitHub says the redirect address doesn't match | the callback in step 3 has a typo |
-| Signing in comes back signed out | `GITHUB_SECRET` is wrong. Put it again |
+| The sign-in page fails to load | check the Account Portal domain and certificate |
+| Signing in comes back signed out | check the Clerk frontend domain, session issuer and authorized origin |
 | "Something broke on our side" on the board | step 5 didn't run, or `database_id` is wrong |
 | The address doesn't answer | wait ten minutes, then look at the Worker's Domains in the dashboard |
 
@@ -159,12 +146,11 @@ If something fails: `npx wrangler tail` shows errors as they happen.
   away everything after that time, so ask the owner first.
 - **Take the site down:** `npx wrangler delete` removes the Worker and both addresses. The database
   and the bucket stay. Ask the owner first.
-- **Sign everyone out:** put a new `SESSION_KEY`.
+- **Sign everyone out:** revoke active sessions in Clerk.
 
 ## Looking after it
 
-- Whoever has the GitHub number in `ADMINS` in `wrangler.jsonc` runs the site. It's robzilla1738's. A person's
-  first game waits until an admin allows it, at `https://games.slimelang.org/#review`.
+- The owner set in step 4 can review first submissions at https://games.slimelang.org/#review.
 - To block someone:
   `npx wrangler d1 execute slime-games --remote --command "update users set blocked = 1 where login = '...'"`
 - Uploaded games are strangers' code. They run sealed on `play.slimelang.org`. Don't move them to the

@@ -32,11 +32,16 @@ const checks = {
     const r = await get("/games/slimefall.html", { redirect: "follow" });
     assert.equal(r.status, 200); assert.match(r.headers.get("content-security-policy"), /^sandbox /); await r.text();
   },
-  async "signing in goes to GitHub and would come back here"() {
-    const r = await get("/auth/github"), to = new URL(r.headers.get("location"));
-    assert.equal(to.origin, "https://github.com"); assert(to.searchParams.get("client_id") && to.searchParams.get("client_id") !== "undefined", "GITHUB_ID isn't set");
-    assert(to.searchParams.get("redirect_uri").endsWith("/auth/callback")); console.log("     GitHub's callback has to be exactly " + to.searchParams.get("redirect_uri"));
-    assert.equal(to.searchParams.get("scope"), null);
+  async "Clerk sign-in returns to the games board"() {
+    const r = await get("/auth/sign-in"), to = new URL(r.headers.get("location"));
+    assert.equal(to.origin + to.pathname, "https://accounts.slimelang.org/sign-in");
+    assert.equal(to.searchParams.get("redirect_url"), "https://games.slimelang.org/#games");
+    if (play) {
+      const portal = await fetch(to);
+      assert.equal(portal.status, 200);
+      const keys = await fetch("https://clerk.slimelang.org/.well-known/jwks.json");
+      assert((await keys.json()).keys.length > 0);
+    }
   },
   async "nobody votes without signing in"() {
     const r = await get("/api/games/slimefall/vote", { method: "POST", headers: { origin: site, "content-type": "application/json" }, body: '{"on":true}' });

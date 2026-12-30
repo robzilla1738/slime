@@ -1,5 +1,6 @@
 create table if not exists users (
-  id integer primary key,          -- the GitHub account's number, which never changes
+  id integer primary key,
+  clerk_id text unique,
   login text not null,
   blocked integer not null default 0,
   at text not null

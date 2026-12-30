@@ -200,7 +200,7 @@ function gamePage(id) {
   };
 }
 function talkForm() {
-  if (store.signIn && !store.me) return `<form action="${store.signIn}"><input type="hidden" name="back" value="${esc(location.hash)}"><button class="button glass">Sign in with GitHub to comment</button></form>`;
+  if (store.signIn && !store.me) return `<form action="${store.signIn}"><input type="hidden" name="back" value="${esc(location.hash)}"><button class="button glass">Sign in with email to comment</button></form>`;
   return `<form id="comment-form" novalidate>
     ${store.preview ? `<div class="field"><label for="comment-name">Your name</label><input type="text" id="comment-name" maxlength="40" autocomplete="nickname" value="${esc(remember.get("name") || "")}"></div>` : ""}
     <div class="field"><label for="comment-text">Your comment</label><textarea id="comment-text" maxlength="1000" style="min-height:104px"></textarea></div>
@@ -262,7 +262,7 @@ let draft = { ...blank(), ...(remember.get("draft") || {}) }, picture = null, fi
 
 function sharePage() {
   if (store.signIn && !store.me && store.state === "ready") {
-    view.innerHTML = `<section class="page wrap"><h1>Share a game</h1><p class="intro">Sign in first, so people know who made it. GitHub only tells us your public name.</p><form action="${store.signIn}" style="margin-top:26px"><input type="hidden" name="back" value="#share"><button class="button bright">Sign in with GitHub</button></form></section>`;
+    view.innerHTML = `<section class="page wrap"><h1>Share a game</h1><p class="intro">We'll email you a sign-in code. Your games and comments show a player name. Your email stays private.</p><form action="${store.signIn}" style="margin-top:26px"><input type="hidden" name="back" value="#share"><button class="button bright">Sign in with email</button></form></section>`;
     return;
   }
   const pick = (name, type, all, on) => all.map(([v, t]) => `<label class="pick"><input type="${type}" name="${name}" value="${v}"${on(v) ? " checked" : ""}><span>${t}</span></label>`).join("");
@@ -550,7 +550,7 @@ document.addEventListener("click", async e => {
   else if (d.file) { await sourcePage(d.file); view.querySelector(`[data-file="${d.file}"]`)?.focus({ preventScroll: true }); }
   else if (d.act === "clear") { look.genre = "All"; look.find = ""; gamesPage(); }
   else if (d.act === "reload") location.reload();
-  else if (d.act === "signout") fetch("/auth/logout", { method: "POST" }).finally(() => location.reload());
+  else if (d.act === "signout") store.signOut().catch(() => say("Couldn’t sign out. Try again."));
   else if (d.act === "report") ask("What's wrong with this game?", "Send report", true, async t => { await store.report(g.id, t); say("Thanks. The report is in."); });
   else if (d.act === "remove") ask(`Take ${esc(g.title)} down for good?`, "Take it down", false, async () => { await store.remove(g.id); location.hash = "games"; say(`${g.title} is gone.`); });
 });

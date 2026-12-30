@@ -11,8 +11,12 @@
     "check": "node tests/live.mjs"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "jsdom": "31.3.0",
     "miniflare": "5.20261217.1",
     "wrangler": "4.177.0"
+  },
+  "dependencies": {
+    "jose": "^6.3.1"
   }
 }
