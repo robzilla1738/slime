@@ -154,10 +154,13 @@ fn defect_http1_host_cl_te_expect_and_head_framing() {
         .push(("Transfer-Encoding".into(), "chunked".into()));
     assert!(bad_resp_te.encode_checked().is_err());
 
-    // HEAD response with non-zero Content-Length and empty body currently fails parse_with_eof.
-    // (In the fix commit we add `Http1Response::parse_for_request(..., is_head = true, ...)`.)
+    // HEAD response with non-zero Content-Length and empty body succeeds (RFC 9112 §6.3 rule 1).
     let head_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 15728640\r\nContent-Type: application/octet-stream\r\n\r\n";
-    assert_eq!(Http1Response::parse(head_raw, &cfg), Err(Http1Error::Incomplete));
+    let (head_resp, used) = Http1Response::parse_for_request(head_raw, &cfg, true, false)
+        .expect("HEAD response with large Content-Length and empty body");
+    assert_eq!(head_resp.status, 200);
+    assert!(head_resp.body.is_empty());
+    assert_eq!(used, head_raw.len());
 }
 
 #[test]

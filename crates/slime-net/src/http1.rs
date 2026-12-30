@@ -99,11 +99,18 @@ impl<'a> Http1Request<'a> {
             .map(|(_, v)| *v)
     }
 
-    /// Returns `true` if the client sent `Expect: 100-continue`.
+    /// Returns `true` if the HTTP/1.1 client sent `Expect: 100-continue`.
     pub fn expects_continue(&self) -> bool {
-        self.headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
+        self.version == "HTTP/1.1"
+            && self
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
+    }
+
+    /// Returns `true` if the message carries a non-empty `Host` header.
+    pub fn has_host(&self) -> bool {
+        self.header("host").is_some_and(|v| !v.is_empty())
     }
 
     /// Parse one HTTP/1.1 request from `buf` under `cfg` and optional `started_at`.
@@ -164,6 +171,7 @@ impl<'a> Http1Request<'a> {
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
         let mut chunked = false;
+        let mut saw_host = false;
         let mut keep_alive = version == "HTTP/1.1";
 
         for line in lines {
@@ -179,25 +187,26 @@ impl<'a> Http1Request<'a> {
             if !is_valid_header_name(name) {
                 return Err(Http1Error::Malformed("invalid header name"));
             }
-            let val = raw_val.trim();
-            if name.eq_ignore_ascii_case("content-length") {
+            let val = trim_ows(raw_val);
+            if name.eq_ignore_ascii_case("host") {
+                if saw_host {
+                    return Err(Http1Error::Malformed("duplicate Host header"));
+                }
+                saw_host = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(Http1Error::Malformed("duplicate Content-Length"));
+                }
                 let parsed = parse_strict_decimal(val)
                     .ok_or(Http1Error::Malformed("invalid Content-Length"))?;
-                if content_length.is_some_and(|prev| prev != parsed) {
-                    return Err(Http1Error::Malformed("conflicting Content-Length"));
-                }
                 if parsed > cfg.max_body_bytes {
                     return Err(Http1Error::BodyLimit);
                 }
                 content_length = Some(parsed);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                if val.eq_ignore_ascii_case("chunked") {
-                    chunked = true;
-                } else {
-                    return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
-                }
+                parse_transfer_encoding(val, &mut chunked)?;
             } else if name.eq_ignore_ascii_case("connection") {
-                for tok in val.split(',').map(str::trim) {
+                for tok in val.split(',').map(trim_ows) {
                     if tok.eq_ignore_ascii_case("close") {
                         keep_alive = false;
                     } else if tok.eq_ignore_ascii_case("keep-alive") {
@@ -285,6 +294,11 @@ impl Http1Response {
         for (k, v) in &self.headers {
             if !is_valid_header_name(k) || has_ctl_or_nul(v) {
                 return Err(Http1Error::Malformed("invalid response header"));
+            }
+            if k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+            {
+                return Err(Http1Error::Malformed("caller-supplied framing header"));
             }
         }
         let mut out = Vec::new();
@@ -376,6 +390,17 @@ impl Http1Response {
     /// Parse an HTTP/1.1 response from `buf`, accepting EOF-delimited bodies when `eof` is true.
     /// Truncated `Content-Length` or `chunked` bodies are rejected as `Malformed` at EOF.
     pub fn parse_with_eof(buf: &[u8], cfg: &Http1Config, eof: bool) -> Result<(Self, usize), Http1Error> {
+        Self::parse_for_request(buf, cfg, false, eof)
+    }
+
+    /// Parse an HTTP/1.1 response for either a `HEAD` request (RFC 9112 §6.3 rule 1: no body)
+    /// or a normal request, optionally treating EOF as the end of close-delimited bodies.
+    pub fn parse_for_request(
+        buf: &[u8],
+        cfg: &Http1Config,
+        is_head: bool,
+        eof: bool,
+    ) -> Result<(Self, usize), Http1Error> {
         let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
             if buf.len() > cfg.max_header_bytes {
                 return Err(Http1Error::HeaderLimit);
@@ -424,41 +449,21 @@ impl Http1Response {
             if !is_valid_header_name(k) {
                 return Err(Http1Error::Malformed("invalid header name"));
             }
-            let val = v.trim();
+            let val = trim_ows(v);
             if k.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(Http1Error::Malformed("duplicate Content-Length"));
+                }
                 let n = parse_strict_decimal(val)
                     .ok_or(Http1Error::Malformed("bad Content-Length"))?;
-                if content_length.is_some_and(|prev| prev != n) {
-                    return Err(Http1Error::Malformed("conflicting Content-Length"));
-                }
-                if n > cfg.max_body_bytes {
+                if !is_head && n > cfg.max_body_bytes {
                     return Err(Http1Error::BodyLimit);
                 }
                 content_length = Some(n);
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                let mut saw_coding = false;
-                let mut chunked_before_last = false;
-                for tok in val.split(',').map(str::trim) {
-                    if tok.is_empty() {
-                        return Err(Http1Error::Malformed("empty Transfer-Encoding token"));
-                    }
-                    saw_coding = true;
-                    if chunked {
-                        chunked_before_last = true;
-                    }
-                    if tok.eq_ignore_ascii_case("identity") {
-                        continue;
-                    } else if tok.eq_ignore_ascii_case("chunked") {
-                        chunked = true;
-                    } else {
-                        return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
-                    }
-                }
-                if !saw_coding || chunked_before_last {
-                    return Err(Http1Error::Malformed("invalid Transfer-Encoding"));
-                }
+                parse_transfer_encoding(val, &mut chunked)?;
             } else if k.eq_ignore_ascii_case("connection")
-                && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+                && val.split(',').any(|t| trim_ows(t).eq_ignore_ascii_case("close"))
             {
                 keep_alive = false;
             }
@@ -471,8 +476,8 @@ impl Http1Response {
             return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
         }
         let body_start = head_end.checked_add(4).ok_or(Http1Error::HeaderLimit)?;
-        let (body, consumed) = if matches!(status, 100..=199 | 204 | 304) {
-            // RFC 9112 §6.3 rule 1: 1xx/204/304 responses never carry a message body.
+        let (body, consumed) = if is_head || matches!(status, 100..=199 | 204 | 304) {
+            // RFC 9112 §6.3 rule 1: HEAD and 1xx/204/304 responses never carry a message body.
             (Vec::new(), body_start)
         } else if chunked {
             match decode_chunked_with_limits(
@@ -559,7 +564,13 @@ pub fn decode_chunked_with_limits(
         };
         let size_line = core::str::from_utf8(&input[pos..pos + crlf])
             .map_err(|_| Http1Error::Malformed("non-UTF8 chunk size"))?;
-        let hex = size_line.split(';').next().unwrap_or("").trim();
+        if has_ctl_or_nul(size_line) {
+            return Err(Http1Error::Malformed("control byte in chunk size line"));
+        }
+        let hex = match size_line.split_once(';') {
+            Some((sz, _)) => trim_end_ows(sz),
+            None => size_line,
+        };
         let size =
             parse_strict_hex(hex).ok_or(Http1Error::Malformed("invalid hex chunk size"))?;
         pos += crlf + 2;
@@ -843,7 +854,54 @@ fn check_deadline(started_at: Option<Instant>, deadline: Duration) -> Result<(),
     Ok(())
 }
 
-fn is_valid_header_name(name: &str) -> bool {
+pub(crate) fn trim_ows(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let start = bytes
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(bytes.len());
+    let end = bytes[start..]
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |rel| start + rel + 1);
+    s.get(start..end).unwrap_or("")
+}
+
+fn trim_end_ows(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(0, |i| i + 1);
+    s.get(..end).unwrap_or("")
+}
+
+fn parse_transfer_encoding(val: &str, chunked: &mut bool) -> Result<(), Http1Error> {
+    let mut saw_coding = false;
+    let mut chunked_before_last = false;
+    for tok in val.split(',').map(trim_ows) {
+        if tok.is_empty() {
+            return Err(Http1Error::Malformed("empty Transfer-Encoding token"));
+        }
+        saw_coding = true;
+        if *chunked {
+            chunked_before_last = true;
+        }
+        if tok.eq_ignore_ascii_case("identity") {
+            continue;
+        } else if tok.eq_ignore_ascii_case("chunked") {
+            *chunked = true;
+        } else {
+            return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
+        }
+    }
+    if !saw_coding || chunked_before_last {
+        return Err(Http1Error::Malformed("invalid Transfer-Encoding"));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -867,7 +925,7 @@ fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
-fn has_ctl_or_nul(s: &str) -> bool {
+pub(crate) fn has_ctl_or_nul(s: &str) -> bool {
     s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 

@@ -8,13 +8,14 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::crypto::{base64_encode_20, sha1_pair};
+use crate::http1::{has_ctl_or_nul, is_valid_header_name, trim_ows};
 
 /// RFC 6455 WebSocket handshake GUID.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Compute the 28-byte RFC 6455 `Sec-WebSocket-Accept` value without heap allocation.
 pub fn ws_accept_key_bytes(client_key: &str) -> [u8; 28] {
-    base64_encode_20(&sha1_pair(client_key.trim().as_bytes(), WS_GUID.as_bytes()))
+    base64_encode_20(&sha1_pair(trim_ows(client_key).as_bytes(), WS_GUID.as_bytes()))
 }
 
 /// Compute the RFC 6455 `Sec-WebSocket-Accept` header value from `Sec-WebSocket-Key`.
@@ -365,8 +366,13 @@ impl WsReassembler {
 
     /// Feed one decoded frame into the reassembler, returning a complete message when ready.
     pub fn push_frame(&mut self, frame: WsFrame) -> Result<Option<WsMessage>, WsError> {
-        if frame.opcode.is_control() && frame.payload.len() > 125 {
-            return Err(WsError::Protocol("control frame payload exceeds 125 bytes"));
+        if frame.opcode.is_control() {
+            if !frame.fin {
+                return Err(WsError::Protocol("fragmented control frame"));
+            }
+            if frame.payload.len() > 125 {
+                return Err(WsError::Protocol("control frame payload exceeds 125 bytes"));
+            }
         }
         match frame.opcode {
             WsOpcode::Ping => Ok(Some(WsMessage::Ping(frame.payload))),
@@ -402,6 +408,15 @@ impl WsReassembler {
                     return Err(WsError::MessageTooBig);
                 }
                 self.pending_buf.extend_from_slice(&frame.payload);
+                if kind == WsOpcode::Text {
+                    if let Err(err) = core::str::from_utf8(&self.pending_buf) {
+                        if frame.fin || err.error_len().is_some() {
+                            self.pending_kind = None;
+                            self.pending_buf.clear();
+                            return Err(WsError::InvalidUtf8);
+                        }
+                    }
+                }
                 if !frame.fin {
                     return Ok(None);
                 }
@@ -418,6 +433,13 @@ impl WsReassembler {
                 }
                 if frame.fin {
                     return finish_data_message(kind, frame.payload).map(Some);
+                }
+                if kind == WsOpcode::Text {
+                    if let Err(err) = core::str::from_utf8(&frame.payload) {
+                        if err.error_len().is_some() {
+                            return Err(WsError::InvalidUtf8);
+                        }
+                    }
                 }
                 self.pending_kind = Some(kind);
                 self.pending_buf = frame.payload;
@@ -475,9 +497,15 @@ pub fn ws_parse_server_handshake_borrowed(buf: &[u8], max_header_bytes: usize) -
     let head = core::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
     let mut lines = head.split("\r\n");
     let req_line = lines.next().ok_or(WsError::Protocol("missing request line"))?;
+    if has_ctl_or_nul(req_line) {
+        return Err(WsError::Protocol("control byte in request line"));
+    }
     let mut sp = req_line.split(' ');
     let method = sp.next().unwrap_or("");
-    let _target = sp.next().filter(|s| !s.is_empty()).ok_or(WsError::Protocol("bad target"))?;
+    let _target = sp
+        .next()
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b == 0x7f))
+        .ok_or(WsError::Protocol("bad target"))?;
     let ver = sp.next().unwrap_or("");
     if method != "GET" || ver != "HTTP/1.1" || sp.next().is_some() {
         return Err(WsError::Protocol("WebSocket upgrade requires GET HTTP/1.1"));
@@ -485,19 +513,38 @@ pub fn ws_parse_server_handshake_borrowed(buf: &[u8], max_header_bytes: usize) -
     let mut has_upgrade = false;
     let mut has_conn_upgrade = false;
     let mut has_ver_13 = false;
+    let mut saw_ver = false;
     let mut key: Option<&str> = None;
     for line in lines {
+        if has_ctl_or_nul(line) {
+            return Err(WsError::Protocol("control byte in upgrade header"));
+        }
         let (k, v) = line.split_once(':').ok_or(WsError::Protocol("malformed header"))?;
-        let val = v.trim();
+        if !is_valid_header_name(k) {
+            return Err(WsError::Protocol("invalid header name"));
+        }
+        let val = trim_ows(v);
         if k.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
             has_upgrade = true;
         } else if k.eq_ignore_ascii_case("connection")
-            && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            && val.split(',').any(|t| trim_ows(t).eq_ignore_ascii_case("upgrade"))
         {
             has_conn_upgrade = true;
-        } else if k.eq_ignore_ascii_case("sec-websocket-version") && val == "13" {
-            has_ver_13 = true;
-        } else if k.eq_ignore_ascii_case("sec-websocket-key") && !val.is_empty() {
+        } else if k.eq_ignore_ascii_case("sec-websocket-version") {
+            if saw_ver {
+                return Err(WsError::Protocol("duplicate Sec-WebSocket-Version"));
+            }
+            saw_ver = true;
+            if val == "13" {
+                has_ver_13 = true;
+            }
+        } else if k.eq_ignore_ascii_case("sec-websocket-key") {
+            if key.is_some() {
+                return Err(WsError::Protocol("duplicate Sec-WebSocket-Key"));
+            }
+            if val.is_empty() {
+                return Err(WsError::Protocol("empty Sec-WebSocket-Key"));
+            }
             key = Some(val);
         }
     }
@@ -544,24 +591,39 @@ pub fn ws_verify_client_handshake_response(
     let head = core::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().ok_or(WsError::Protocol("missing status line"))?;
-    if !status_line.starts_with("HTTP/1.1 101") {
+    if has_ctl_or_nul(status_line)
+        || !(status_line == "HTTP/1.1 101" || status_line.starts_with("HTTP/1.1 101 "))
+    {
         return Err(WsError::Protocol("expected HTTP/1.1 101 Switching Protocols"));
     }
     let expected = ws_accept_key_bytes(expected_client_key);
     let mut has_upgrade = false;
     let mut has_conn = false;
     let mut has_accept = false;
+    let mut saw_accept = false;
     for line in lines {
+        if has_ctl_or_nul(line) {
+            return Err(WsError::Protocol("control byte in upgrade response header"));
+        }
         let (k, v) = line.split_once(':').ok_or(WsError::Protocol("malformed header"))?;
-        let val = v.trim();
+        if !is_valid_header_name(k) {
+            return Err(WsError::Protocol("invalid header name"));
+        }
+        let val = trim_ows(v);
         if k.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
             has_upgrade = true;
         } else if k.eq_ignore_ascii_case("connection")
-            && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            && val.split(',').any(|t| trim_ows(t).eq_ignore_ascii_case("upgrade"))
         {
             has_conn = true;
-        } else if k.eq_ignore_ascii_case("sec-websocket-accept") && val.as_bytes() == expected {
-            has_accept = true;
+        } else if k.eq_ignore_ascii_case("sec-websocket-accept") {
+            if saw_accept {
+                return Err(WsError::Protocol("duplicate Sec-WebSocket-Accept"));
+            }
+            saw_accept = true;
+            if val.as_bytes() == expected {
+                has_accept = true;
+            }
         }
     }
     if !has_upgrade || !has_conn || !has_accept {

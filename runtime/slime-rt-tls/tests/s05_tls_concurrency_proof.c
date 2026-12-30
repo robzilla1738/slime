@@ -10,9 +10,21 @@
 #include "../slime_tls.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef SLIME_USE_OPENSSL
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#endif
 
 extern int32_t slime_cap_tls_server_ctx(
     const uint8_t *cert, uint64_t cert_len,
@@ -20,15 +32,149 @@ extern int32_t slime_cap_tls_server_ctx(
     uint32_t min_version,
     const uint8_t *alpn_csv, uint64_t alpn_len,
     uint64_t *out_h);
+extern int32_t slime_cap_tls_tlsserverctx_accept(
+    uint64_t ctx_h, uint64_t net_stream, uint32_t timeout_ms, uint64_t *out_h);
+extern int32_t slime_cap_tls_tlsserverctx_free(uint64_t h);
 extern int32_t slime_cap_tls_client_ctx(
     const uint8_t *ca, uint64_t ca_len,
     uint8_t use_system_roots,
     uint32_t min_version,
     const uint8_t *alpn_csv, uint64_t alpn_len,
     uint64_t *out_h);
+extern int32_t slime_cap_tls_tlsclientctx_connect(
+    uint64_t ctx_h, uint64_t net_stream, const uint8_t *server_name, uint64_t sni_len,
+    uint32_t timeout_ms, uint64_t *out_h);
 extern int32_t slime_cap_tls_tlsclientctx_free(uint64_t h);
+extern int32_t slime_cap_tls_tlsstream_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n);
+extern int32_t slime_cap_tls_tlsstream_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t *out_n);
+extern int32_t slime_cap_tls_tlsstream_close(uint64_t h);
 extern uint64_t slime_cap_tls_tlsserverctx_epoch(uint64_t h);
+extern uint32_t slime_cap_tls_tlsstream_version(uint64_t h);
 extern void slime_cap_tls_tlsstream_alpn(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len);
+
+#ifdef SLIME_USE_OPENSSL
+static void write_test_cert(const char *cert_path, const char *key_path) {
+    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    assert(pkey);
+    X509 *cert = X509_new();
+    assert(cert);
+    assert(X509_set_version(cert, 2) == 1);
+    assert(ASN1_INTEGER_set(X509_get_serialNumber(cert), 1) == 1);
+    X509_gmtime_adj(X509_getm_notBefore(cert), -60);
+    X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
+    assert(X509_set_pubkey(cert, pkey) == 1);
+    X509_NAME *name = X509_NAME_new();
+    assert(name);
+    assert(X509_NAME_add_entry_by_txt(
+        name, "CN", MBSTRING_ASC, (const unsigned char *)"localhost", -1, -1, 0) == 1);
+    assert(X509_set_subject_name(cert, name) == 1);
+    assert(X509_set_issuer_name(cert, name) == 1);
+    X509_NAME_free(name);
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, cert, cert, NULL, NULL, 0);
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &ctx, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
+    assert(ext && X509_add_ext(cert, ext, -1) == 1);
+    X509_EXTENSION_free(ext);
+    X509_EXTENSION *bc = X509V3_EXT_conf_nid(NULL, &ctx, NID_basic_constraints, "critical,CA:TRUE");
+    assert(bc && X509_add_ext(cert, bc, -1) == 1);
+    X509_EXTENSION_free(bc);
+    assert(X509_sign(cert, pkey, EVP_sha256()) > 0);
+    FILE *fc = fopen(cert_path, "wb"), *fk = fopen(key_path, "wb");
+    assert(fc && fk);
+    assert(PEM_write_X509(fc, cert) == 1);
+    assert(PEM_write_PrivateKey(fk, pkey, NULL, NULL, 0, NULL, NULL) == 1);
+    fclose(fc); fclose(fk);
+    X509_free(cert); EVP_PKEY_free(pkey);
+}
+
+typedef struct { uint64_t srv_ctx, net_h; uint64_t tls_h; int rc; } acc_arg_t;
+static void *acc_thread(void *p) {
+    acc_arg_t *a = (acc_arg_t *)p;
+    a->rc = slime_cap_tls_tlsserverctx_accept(a->srv_ctx, a->net_h, 2000u, &a->tls_h);
+    return NULL;
+}
+
+typedef struct { uint64_t h; } race_arg_t;
+static void *reader_thread(void *p) {
+    race_arg_t *a = (race_arg_t *)p;
+    uint8_t buf[64];
+    uint64_t n = 0;
+    (void)slime_cap_tls_tlsstream_read(a->h, buf, sizeof(buf), &n);
+    return NULL;
+}
+
+static void *closer_thread(void *p) {
+    race_arg_t *a = (race_arg_t *)p;
+    struct timespec ts = { 0, 30000000L };
+    nanosleep(&ts, NULL);
+    (void)slime_cap_tls_tlsstream_close(a->h);
+    return NULL;
+}
+
+static void test_alpn_stability_and_concurrent_close(void) {
+    char cert_p[] = "/tmp/s05_tls_cert_XXXXXX.pem";
+    char key_p[] = "/tmp/s05_tls_key_XXXXXX.pem";
+    /* Use mkstemps or predictable unique path per PID. */
+    snprintf(cert_p, sizeof(cert_p), "/tmp/s05_c_%d.pem", (int)getpid());
+    snprintf(key_p, sizeof(key_p), "/tmp/s05_k_%d.pem", (int)getpid());
+    write_test_cert(cert_p, key_p);
+
+    uint64_t srv = 0, cli = 0;
+    assert(slime_cap_tls_server_ctx(
+        (const uint8_t *)cert_p, strlen(cert_p),
+        (const uint8_t *)key_p, strlen(key_p),
+        0x0304u, (const uint8_t *)"http/1.1", 8, &srv) == SLIME_TLS_OK);
+    assert(slime_cap_tls_client_ctx(
+        (const uint8_t *)cert_p, strlen(cert_p), 0,
+        0x0304u, (const uint8_t *)"http/1.1", 8, &cli) == SLIME_TLS_OK);
+
+    /* Open 40 pairs (> initial slot cap 32) to force s_stm realloc while checking first ALPN pointer! */
+    uint64_t s_hs[40], c_hs[40];
+    const uint8_t *first_alpn = NULL;
+    uint64_t first_alpn_len = 0;
+    for (int i = 0; i < 40; i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        acc_arg_t aa = { srv, (uint64_t)(sv[0] + 1000), 0, -99 };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, acc_thread, &aa) == 0);
+        assert(slime_cap_tls_tlsclientctx_connect(
+            cli, (uint64_t)(sv[1] + 1000), (const uint8_t *)"localhost", 9, 2000u, &c_hs[i]) == SLIME_TLS_OK);
+        assert(pthread_join(th, NULL) == 0 && aa.rc == SLIME_TLS_OK);
+        s_hs[i] = aa.tls_h;
+        if (i == 0) {
+            slime_cap_tls_tlsstream_alpn(c_hs[0], &first_alpn, &first_alpn_len);
+            assert(first_alpn && first_alpn_len == 8 && memcmp(first_alpn, "http/1.1", 8) == 0);
+        }
+    }
+    /* First ALPN pointer MUST remain valid and untouched even after slot table realloc! */
+    assert(first_alpn_len == 8 && memcmp(first_alpn, "http/1.1", 8) == 0);
+    assert(slime_cap_tls_tlsstream_version(c_hs[0]) == 0x0304u);
+
+    /* Concurrent read (with 120ms timeout) racing with close must NOT UAF under ASan/TSan! */
+    extern int32_t slime_cap_tls_tlsstream_set_timeout(uint64_t h, uint32_t r, uint32_t w);
+    assert(slime_cap_tls_tlsstream_set_timeout(c_hs[0], 120u, 120u) == SLIME_TLS_OK);
+    race_arg_t ra = { c_hs[0] };
+    pthread_t rt, ct;
+    assert(pthread_create(&rt, NULL, reader_thread, &ra) == 0);
+    assert(pthread_create(&ct, NULL, closer_thread, &ra) == 0);
+    assert(pthread_join(ct, NULL) == 0);
+    assert(pthread_join(rt, NULL) == 0);
+    assert(slime_cap_tls_tlsstream_close(c_hs[0]) == SLIME_TLS_ERR_INVAL);
+
+    /* Clean up remaining 39 client + 40 server handles and ctxs. */
+    assert(slime_cap_tls_tlsstream_close(s_hs[0]) == SLIME_TLS_OK);
+    for (int i = 1; i < 40; i++) {
+        assert(slime_cap_tls_tlsstream_close(c_hs[i]) == SLIME_TLS_OK);
+        assert(slime_cap_tls_tlsstream_close(s_hs[i]) == SLIME_TLS_OK);
+    }
+    assert(slime_cap_tls_tlsclientctx_free(cli) == SLIME_TLS_OK);
+    assert(slime_cap_tls_tlsserverctx_free(srv) == SLIME_TLS_OK);
+    unlink(cert_p);
+    unlink(key_p);
+}
+#endif
 
 int main(void) {
     /* Control: invalid handle returns 0/NULL safely, and no-trust-roots rejected. */
@@ -50,6 +196,7 @@ int main(void) {
     assert(slime_cap_tls_client_ctx(NULL, 0, 1, 0x0304u, (const uint8_t *)"http/1.1", 8, &h) == SLIME_TLS_OK);
     assert(slime_cap_tls_tlsclientctx_free(h) == SLIME_TLS_OK);
     assert(slime_cap_tls_tlsclientctx_free(h) == SLIME_TLS_ERR_INVAL);
+    test_alpn_stability_and_concurrent_close();
 #endif
     puts("PASS s05_tls_concurrency_proof");
     return 0;

@@ -22,6 +22,9 @@ pub const MAX_ALLOWED_FRAME_SIZE: usize = 16_777_215;
 /// Maximum buffered `HEADERS` + `CONTINUATION` block size (64 KiB) to prevent OOM DoS.
 pub const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 
+/// Maximum local encoder dynamic table size even if peer advertises larger `SETTINGS_HEADER_TABLE_SIZE`.
+pub const MAX_ENCODER_TABLE_SIZE: usize = 64 * 1024;
+
 /// Maximum number of closed streams retained in [`H2Connection::streams`] (with empty buffers).
 pub const MAX_RETAINED_CLOSED_STREAMS: usize = 128;
 
@@ -490,6 +493,24 @@ impl H2Connection {
         end_stream: bool,
         huffman: bool,
     ) -> Result<(), H2Error> {
+        if stream_id == 0 {
+            return Err(H2Error::conn(
+                H2ErrorCode::ProtocolError,
+                "HEADERS stream_id must be non-zero",
+            ));
+        }
+        if let Some(existing) = self.streams.get(&stream_id) {
+            if matches!(
+                existing.state,
+                H2StreamState::HalfClosedLocal | H2StreamState::Closed
+            ) {
+                return Err(H2Error::stream(
+                    H2ErrorCode::StreamClosed,
+                    stream_id,
+                    "send_headers on locally closed stream",
+                ));
+            }
+        }
         let block = self.encoder.encode(headers, huffman);
         let entry = self.streams.entry(stream_id).or_insert_with(|| H2Stream {
             id: stream_id,
@@ -674,7 +695,9 @@ impl H2Connection {
                     let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                     let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                     match id {
-                        0x1 => self.encoder.set_max_table_size(val as usize),
+                        0x1 => self
+                            .encoder
+                            .set_max_table_size((val as usize).min(MAX_ENCODER_TABLE_SIZE)),
                         0x4 => {
                             if val > 0x7fff_ffff {
                                 return Err(H2Error::conn(
@@ -767,6 +790,9 @@ impl H2Connection {
                     }
                     self.conn_send_window = next;
                 } else if let Some(stream) = self.streams.get_mut(&h.stream_id) {
+                    if stream.state == H2StreamState::Closed {
+                        return Ok(None);
+                    }
                     let next = stream.send_window + i64::from(inc);
                     if next > 0x7fff_ffff {
                         return Err(H2Error::stream(
@@ -836,11 +862,25 @@ impl H2Connection {
                             "HEADERS on closed stream",
                         ));
                     }
-                } else if h.stream_id <= self.last_stream_id {
-                    return Err(H2Error::conn(
-                        H2ErrorCode::ProtocolError,
-                        "non-monotonic stream ID",
-                    ));
+                    if !existing.headers.is_empty() && (h.flags & 0x1) == 0 {
+                        return Err(H2Error::conn(
+                            H2ErrorCode::ProtocolError,
+                            "trailer HEADERS requires END_STREAM",
+                        ));
+                    }
+                } else {
+                    if !self.is_server {
+                        return Err(H2Error::conn(
+                            H2ErrorCode::ProtocolError,
+                            "server cannot initiate stream via HEADERS",
+                        ));
+                    }
+                    if h.stream_id <= self.last_stream_id {
+                        return Err(H2Error::conn(
+                            H2ErrorCode::ProtocolError,
+                            "non-monotonic stream ID",
+                        ));
+                    }
                 }
                 let end_stream = (h.flags & 0x1) != 0;
                 let end_headers = (h.flags & 0x4) != 0;
@@ -991,6 +1031,9 @@ impl H2Connection {
                     ));
                 }
                 let Some(stream) = self.streams.get_mut(&h.stream_id) else {
+                    if h.stream_id <= self.last_stream_id {
+                        return Ok(None);
+                    }
                     return Err(H2Error::conn(
                         H2ErrorCode::ProtocolError,
                         "RST_STREAM on idle stream",
@@ -1052,6 +1095,11 @@ impl H2Connection {
         block: &[u8],
     ) -> Result<Option<H2Event>, H2Error> {
         let headers = self.decoder.decode(block)?;
+        let is_trailer = self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|s| !s.headers.is_empty());
+        validate_h2_headers(&headers, self.is_server, is_trailer)?;
         if stream_id > self.last_stream_id {
             self.last_stream_id = stream_id;
         }
@@ -1113,4 +1161,72 @@ impl H2Connection {
             }
         }
     }
+}
+
+fn validate_h2_headers(
+    headers: &[(String, String)],
+    is_server: bool,
+    is_trailer: bool,
+) -> Result<(), H2Error> {
+    let mut saw_regular = false;
+    let mut seen_pseudos: u8 = 0;
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.bytes().any(|b| b.is_ascii_uppercase() || b <= 0x20 || b == 0x7f)
+            || value
+                .bytes()
+                .any(|b| matches!(b, 0x00 | b'\r' | b'\n' | 0x0b | 0x0c | 0x7f))
+        {
+            return Err(H2Error::conn(
+                H2ErrorCode::ProtocolError,
+                "invalid HTTP/2 header name or value",
+            ));
+        }
+        if name.starts_with(':') {
+            if is_trailer || saw_regular {
+                return Err(H2Error::conn(
+                    H2ErrorCode::ProtocolError,
+                    "pseudo-header out of order or in trailer",
+                ));
+            }
+            let bit = if is_server {
+                match name.as_str() {
+                    ":method" => 1u8,
+                    ":scheme" => 2u8,
+                    ":authority" => 4u8,
+                    ":path" => 8u8,
+                    _ => 0u8,
+                }
+            } else if name == ":status" {
+                16u8
+            } else {
+                0u8
+            };
+            if bit == 0 || (seen_pseudos & bit) != 0 {
+                return Err(H2Error::conn(
+                    H2ErrorCode::ProtocolError,
+                    "invalid or duplicate HTTP/2 pseudo-header",
+                ));
+            }
+            seen_pseudos |= bit;
+        } else {
+            saw_regular = true;
+            if matches!(
+                name.as_str(),
+                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            ) {
+                return Err(H2Error::conn(
+                    H2ErrorCode::ProtocolError,
+                    "forbidden connection-specific HTTP/2 header",
+                ));
+            }
+            if name == "te" && value != "trailers" {
+                return Err(H2Error::conn(
+                    H2ErrorCode::ProtocolError,
+                    "HTTP/2 TE header may only contain trailers",
+                ));
+            }
+        }
+    }
+    Ok(())
 }

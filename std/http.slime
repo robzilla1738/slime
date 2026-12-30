@@ -333,6 +333,14 @@ pub struct HttpPage {
     pub keep_alive: bool,
 }
 
+pub struct HttpBinaryPage {
+    pub status: u32,
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub content_length: u64,
+    pub keep_alive: bool,
+}
+
 /// Client limits & trust configuration. TLS certificate and hostname
 /// verification is ALWAYS enabled and cannot be disabled.
 pub struct HttpClientOptions {
@@ -568,6 +576,11 @@ pub fn parse_url(url: str) -> Result<ParsedUrl, HttpError> {
         }
     }
     if host_end <= pos || host_end - pos > 254usize { return Err(HttpError.InvalidUrl) }
+    let mut hi = pos
+    while hi < host_end {
+        if b[hi] >= 128u8 { return Err(HttpError.InvalidUrl) }
+        hi = hi + 1usize
+    }
     let host = push_ascii_slice(b, pos, host_end)
 
     let mut path_end = auth_end
@@ -579,10 +592,11 @@ pub fn parse_url(url: str) -> Result<ParsedUrl, HttpError> {
         path.push_str("/")
     } else if b[auth_end] == 63u8 {
         path.push_str("/")
-        let q = push_ascii_slice(b, auth_end, path_end)
+        let Some(q) = bytes_to_utf8_strict(b[auth_end..path_end]) else { return Err(HttpError.InvalidUrl) }
         path.push_str(q.as_str())
     } else {
-        path = push_ascii_slice(b, auth_end, path_end)
+        let Some(p_utf8) = bytes_to_utf8_strict(b[auth_end..path_end]) else { return Err(HttpError.InvalidUrl) }
+        path = p_utf8
     }
     Ok(ParsedUrl { is_https, host, port, path })
 }
@@ -709,9 +723,13 @@ fn strip_sensitive_headers(eh: str) -> String {
             false
         }
         if !drop_hdr && end > pos {
-            let line = push_ascii_slice(b, pos, end)
-            out.push_str(line.as_str())
-            out.push_str("\r\n")
+            match bytes_to_utf8_strict(b[pos..end]) {
+                Some(line) => {
+                    out.push_str(line.as_str())
+                    out.push_str("\r\n")
+                }
+                None => {}
+            }
         }
         if end < b.len() && b[end] == 13u8 && end + 1usize < b.len() && b[end + 1usize] == 10u8 {
             pos = end + 2usize
@@ -808,13 +826,14 @@ fn resolve_redirect_url(base: ParsedUrl, location: str) -> Result<String, HttpEr
     Ok(out)
 }
 
-fn build_http_request(
+fn build_http_request_bytes(
     method: str,
     u: ParsedUrl,
     content_type: str,
-    body: str,
+    body: [u8],
     extra_headers: str,
-) -> Result<String, HttpError> {
+) -> Result<Vec<u8>, HttpError> {
+    if method.len() == 0usize || !is_valid_header_name(method.as_bytes()) { return Err(HttpError.Malformed) }
     if !is_valid_header_value(content_type.as_bytes()) { return Err(HttpError.Malformed) }
     if !validate_extra_headers_str(extra_headers) { return Err(HttpError.Malformed) }
     let mut req = String.new()
@@ -839,7 +858,7 @@ fn build_http_request(
         req.push_str(content_type)
         req.push_str("\r\n")
     }
-    if body.len() > 0usize || method == "POST" {
+    if body.len() > 0usize || method == "POST" || method == "PUT" {
         req.push_str("Content-Length: ")
         let cl = push_u64_dec(body.len().to_u64())
         req.push_str(cl.as_str())
@@ -853,30 +872,266 @@ fn build_http_request(
         }
     }
     req.push_str("\r\n")
-    req.push_str(body)
-    Ok(req)
+    let hb = req.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(hb.len() + body.len())
+    let mut i = 0usize
+    while i < hb.len() { out.push(hb[i]); i = i + 1usize }
+    let mut j = 0usize
+    while j < body.len() { out.push(body[j]); j = j + 1usize }
+    Ok(out)
 }
 
-struct RawHttpResponse {
-    page: HttpPage,
+struct RawHttpBinaryResponse {
+    page: HttpBinaryPage,
     location: String,
 }
 
-fn finish_parsed_response_raw(take res: HttpReq) -> Result<RawHttpResponse, HttpError> uses { Http } {
+fn find_crlf_crlf(buf: [u8], start: usize) -> Option<usize> {
+    if buf.len() < 4usize { return None }
+    let mut i = start
+    if i + 3usize >= buf.len() { return None }
+    while i + 3usize < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+            return Some(i)
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+fn trim_ows_bounds(b: [u8], start_in: usize, end_in: usize) -> (usize, usize) {
+    let mut s = start_in
+    let mut e = end_in
+    while s < e && (b[s] == 32u8 || b[s] == 9u8) { s = s + 1usize }
+    while e > s && (b[e - 1usize] == 32u8 || b[e - 1usize] == 9u8) { e = e - 1usize }
+    (s, e)
+}
+
+fn header_name_match_ci(raw: [u8], start: usize, colon: usize, target_lower: [u8]) -> bool {
+    if colon < start || colon - start != target_lower.len() { return false }
+    let mut k = 0usize
+    while k < target_lower.len() {
+        if to_lower_ascii(raw[start + k]) != target_lower[k] { return false }
+        k = k + 1usize
+    }
+    true
+}
+
+fn count_header_ci_slice(raw: [u8], head_end: usize, target_lower: [u8]) -> u32 {
+    let mut count = 0u32
+    let mut i = 0usize
+    while i < head_end && raw[i] != 10u8 { i = i + 1usize }
+    if i < head_end { i = i + 1usize }
+    while i < head_end {
+        let line_start = i
+        while i < head_end && raw[i] != 10u8 { i = i + 1usize }
+        let mut line_end = i
+        if line_end > line_start && raw[line_end - 1usize] == 13u8 { line_end = line_end - 1usize }
+        if i < head_end { i = i + 1usize }
+        let mut colon = line_start
+        while colon < line_end && raw[colon] != 58u8 { colon = colon + 1usize }
+        if header_name_match_ci(raw, line_start, colon, target_lower) {
+            count = count + 1u32
+        }
+    }
+    count
+}
+
+fn find_header_val_bounds(raw: [u8], head_end: usize, target_lower: [u8]) -> (bool, usize, usize) {
+    let mut i = 0usize
+    while i < head_end && raw[i] != 10u8 { i = i + 1usize }
+    if i < head_end { i = i + 1usize }
+    while i < head_end {
+        let line_start = i
+        while i < head_end && raw[i] != 10u8 { i = i + 1usize }
+        let mut line_end = i
+        if line_end > line_start && raw[line_end - 1usize] == 13u8 { line_end = line_end - 1usize }
+        if i < head_end { i = i + 1usize }
+        let mut colon = line_start
+        while colon < line_end && raw[colon] != 58u8 { colon = colon + 1usize }
+        if colon < line_end && header_name_match_ci(raw, line_start, colon, target_lower) {
+            let (vs, ve) = trim_ows_bounds(raw, colon + 1usize, line_end)
+            return (true, vs, ve)
+        }
+    }
+    (false, 0usize, 0usize)
+}
+
+fn parse_status_code_from_head(raw: [u8], head_end: usize) -> u32 {
+    let mut sp = 0usize
+    while sp < head_end && raw[sp] != 32u8 && raw[sp] != 13u8 && raw[sp] != 10u8 { sp = sp + 1usize }
+    if sp + 4usize > head_end || raw[sp] != 32u8 { return 0u32 }
+    let d0 = raw[sp + 1usize]
+    let d1 = raw[sp + 2usize]
+    let d2 = raw[sp + 3usize]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 { return 0u32 }
+    if sp + 4usize < head_end && raw[sp + 4usize] != 32u8 && raw[sp + 4usize] != 13u8 { return 0u32 }
+    ((d0 - 48u8).to_u32() * 100u32) + ((d1 - 48u8).to_u32() * 10u32) + (d2 - 48u8).to_u32()
+}
+
+fn ends_with_chunk_zero_crlf_crlf(raw: [u8], body_start: usize) -> bool {
+    let n = raw.len()
+    if n < body_start + 5usize { return false }
+    raw[n - 5usize] == 48u8 && raw[n - 4usize] == 13u8 && raw[n - 3usize] == 10u8
+        && raw[n - 2usize] == 13u8 && raw[n - 1usize] == 10u8
+}
+
+fn has_chunked_terminator_with_trailers(raw: [u8], body_start: usize) -> bool {
+    if ends_with_chunk_zero_crlf_crlf(raw, body_start) { return true }
+    let n = raw.len()
+    if n < body_start + 7usize { return false }
+    if !(raw[n - 4usize] == 13u8 && raw[n - 3usize] == 10u8 && raw[n - 2usize] == 13u8 && raw[n - 1usize] == 10u8) {
+        return false
+    }
+    if raw[body_start] == 48u8 && raw[body_start + 1usize] == 13u8 && raw[body_start + 2usize] == 10u8 {
+        return true
+    }
+    let mut i = body_start
+    while i + 5usize <= n - 2usize {
+        if raw[i] == 13u8 && raw[i + 1usize] == 10u8 && raw[i + 2usize] == 48u8
+            && raw[i + 3usize] == 13u8 && raw[i + 4usize] == 10u8
+        {
+            return true
+        }
+        i = i + 1usize
+    }
+    false
+}
+
+fn http_body_ready(raw: [u8], head_end: usize, max_body_bytes: u32, is_resp: bool, is_head: bool) -> bool {
+    if is_resp {
+        if is_head { return true }
+        let st = parse_status_code_from_head(raw, head_end)
+        if (st >= 100u32 && st <= 199u32) || st == 204u32 || st == 304u32 { return true }
+    }
+    let body_start = head_end + 4usize
+    let te_name = "transfer-encoding".as_bytes()
+    let cl_name = "content-length".as_bytes()
+    let te_count = count_header_ci_slice(raw, head_end, te_name)
+    let cl_count = count_header_ci_slice(raw, head_end, cl_name)
+    if te_count > 0u32 && cl_count > 0u32 { return true }
+    if te_count > 0u32 {
+        return has_chunked_terminator_with_trailers(raw, body_start)
+    }
+    if cl_count > 1u32 { return true }
+    if cl_count == 1u32 {
+        let (_, vs, ve) = find_header_val_bounds(raw, head_end, cl_name)
+        match parse_content_length(raw[vs..ve]) {
+            Some(cl) => {
+                if cl > max_body_bytes.to_u64() { return true }
+                return raw.len() >= body_start + cl.to_usize()
+            }
+            None => { return true }
+        }
+    }
+    !is_resp
+}
+
+fn request_has_valid_host(raw: [u8], head_end: usize) -> bool {
+    let mut line_end = 0usize
+    while line_end < head_end && raw[line_end] != 10u8 { line_end = line_end + 1usize }
+    if line_end > 0usize && raw[line_end - 1usize] == 13u8 { line_end = line_end - 1usize }
+    let host_name = "host".as_bytes()
+    let hcount = count_header_ci_slice(raw, head_end, host_name)
+    if hcount > 1u32 { return false }
+    if line_end >= 8usize && header_name_match_ci(raw, line_end - 8usize, line_end, "http/1.1".as_bytes()) {
+        if hcount != 1u32 { return false }
+        let (_, vs, ve) = find_header_val_bounds(raw, head_end, host_name)
+        return ve > vs
+    }
+    true
+}
+
+fn request_expects_100_continue(raw: [u8], head_end: usize) -> bool {
+    let mut line_end = 0usize
+    while line_end < head_end && raw[line_end] != 10u8 { line_end = line_end + 1usize }
+    if line_end > 0usize && raw[line_end - 1usize] == 13u8 { line_end = line_end - 1usize }
+    if line_end < 8usize || !header_name_match_ci(raw, line_end - 8usize, line_end, "http/1.1".as_bytes()) {
+        return false
+    }
+    let (found, vs, ve) = find_header_val_bounds(raw, head_end, "expect".as_bytes())
+    if !found { return false }
+    header_name_match_ci(raw, vs, ve, "100-continue".as_bytes())
+}
+
+fn finish_parsed_response_binary(take res: HttpReq) -> Result<RawHttpBinaryResponse, HttpError> uses { Http } {
     let status = res.status()
     let keep_alive = res.keep_alive()
-    let ct = match res.header("content-type") {
-        Some(v) => v,
-        None => String.new(),
+    let ct = match res.header("content-type") { Some(v) => v, None => String.new() }
+    let location = match res.header("location") { Some(v) => v, None => String.new() }
+    let cl = match res.header("content-length") {
+        Some(v) => match parse_content_length(v.as_bytes()) { Some(n) => n, None => 0u64 },
+        None => res.content_length(),
     }
-    let location = match res.header("location") {
-        Some(v) => v,
-        None => String.new(),
-    }
-    let body_bytes = res.body()
+    let body = res.body()
     let _ = res.free()
-    match bytes_to_utf8_strict(body_bytes.as_slice()) {
-        Some(body) => Ok(RawHttpResponse { page: HttpPage { status, body, content_type: ct, keep_alive }, location }),
+    Ok(RawHttpBinaryResponse { page: HttpBinaryPage { status, body, content_type: ct, content_length: cl, keep_alive }, location })
+}
+
+fn parse_head_response_binary(
+    raw: [u8],
+    head_end: usize,
+    max_headers: u32,
+    max_header_bytes: u32,
+) -> Result<RawHttpBinaryResponse, HttpError> uses { Http } {
+    let cl_name = "content-length".as_bytes()
+    let te_name = "transfer-encoding".as_bytes()
+    let cl_count = count_header_ci_slice(raw, head_end, cl_name)
+    let te_count = count_header_ci_slice(raw, head_end, te_name)
+    if cl_count > 1u32 || te_count > 1u32 || (cl_count > 0u32 && te_count > 0u32) { return Err(HttpError.Malformed) }
+    let mut reported_cl = 0u64
+    if cl_count == 1u32 {
+        let (_, vs, ve) = find_header_val_bounds(raw, head_end, cl_name)
+        match parse_content_length(raw[vs..ve]) {
+            Some(n) => { reported_cl = n }
+            None => { return Err(HttpError.Malformed) }
+        }
+    }
+    if te_count > 0u32 {
+        let (_, vs, ve) = find_header_val_bounds(raw, head_end, te_name)
+        if !header_name_match_ci(raw, vs, ve, "chunked".as_bytes())
+            && !header_name_match_ci(raw, vs, ve, "identity, chunked".as_bytes())
+            && !header_name_match_ci(raw, vs, ve, "identity".as_bytes())
+        {
+            return Err(HttpError.Malformed)
+        }
+    }
+    // Strip framing headers so `Http.parse_response_eof` validates status/headers without body.
+    let mut filtered: Vec<u8> = Vec.with_capacity(head_end + 4usize)
+    let mut i = 0usize
+    while i < head_end && raw[i] != 10u8 { filtered.push(raw[i]); i = i + 1usize }
+    if i < head_end { filtered.push(raw[i]); i = i + 1usize }
+    while i < head_end {
+        let line_start = i
+        while i < head_end && raw[i] != 10u8 { i = i + 1usize }
+        let line_end = if i < head_end { i + 1usize } else { i }
+        let mut colon = line_start
+        while colon < line_end && raw[colon] != 58u8 && raw[colon] != 13u8 && raw[colon] != 10u8 {
+            colon = colon + 1usize
+        }
+        let skip = header_name_match_ci(raw, line_start, colon, cl_name)
+            || header_name_match_ci(raw, line_start, colon, te_name)
+        if !skip {
+            let mut k = line_start
+            while k < line_end { filtered.push(raw[k]); k = k + 1usize }
+        }
+        i = line_end
+    }
+    filtered.push(13u8); filtered.push(10u8); filtered.push(13u8); filtered.push(10u8)
+    match Http.parse_response_eof(filtered.as_slice(), max_headers, max_header_bytes, 0u32) {
+        Ok(res) => {
+            let mut r = finish_parsed_response_binary(take res)?
+            r.page.content_length = reported_cl
+            r.page.body = Vec.new()
+            Ok(r)
+        }
+        Err(code) => Err(map_parse_err(code)),
+    }
+}
+
+fn raw_binary_to_text(take raw: RawHttpBinaryResponse) -> Result<HttpPage, HttpError> {
+    match bytes_to_utf8_strict(raw.page.body.as_slice()) {
+        Some(body) => Ok(HttpPage { status: raw.page.status, body, content_type: raw.page.content_type, keep_alive: raw.page.keep_alive }),
         None => Err(HttpError.Malformed),
     }
 }
@@ -925,6 +1180,50 @@ fn write_all_tls(mut stream: TlsStream, data: [u8], write_dl: u64) -> Result<(),
     Ok(())
 }
 
+fn try_consume_response(
+    take raw: Vec<u8>,
+    head_end: usize,
+    max_headers: u32,
+    max_header_bytes: u32,
+    max_body_bytes: u32,
+    is_head: bool,
+    eof: bool,
+) -> Result<(Option<RawHttpBinaryResponse>, Vec<u8>, bool), HttpError> uses { Http } {
+    let st = parse_status_code_from_head(raw.as_slice(), head_end)
+    if st >= 100u32 && st <= 199u32 && st != 101u32 {
+        match Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
+            Ok(res) => {
+                let consumed = res.consumed().to_usize()
+                let _ = res.free()
+                return Ok((None, drain_prefix(raw, consumed), true))
+            }
+            Err(code) => { return Err(map_parse_err(code)) }
+        }
+    }
+    if is_head {
+        let r = parse_head_response_binary(raw.as_slice(), head_end, max_headers, max_header_bytes)?
+        return Ok((Some(r), Vec.new(), false))
+    }
+    let parsed = if eof {
+        Http.parse_response_eof(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes)
+    } else {
+        Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes)
+    }
+    match parsed {
+        Ok(res) => {
+            let r = finish_parsed_response_binary(take res)?
+            Ok((Some(r), Vec.new(), false))
+        }
+        Err(code) => {
+            if !eof && code == HTTP_V1_ERR_INCOMPLETE {
+                Ok((None, raw, false))
+            } else {
+                Err(map_parse_err(code))
+            }
+        }
+    }
+}
+
 fn read_plain_response(
     mut stream: TcpStream,
     max_headers: u32,
@@ -932,44 +1231,73 @@ fn read_plain_response(
     max_body_bytes: u32,
     read_dl: u64,
     max_raw: usize,
-) -> Result<RawHttpResponse, HttpError> uses { Net, Http, Clock } {
+    is_head: bool,
+) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
+    let mut head_end = 0usize
+    let mut have_head = false
+    let mut scan_from = 0usize
+    let mut interim_seen = 0u32
     loop {
+        if have_head {
+            if http_body_ready(raw.as_slice(), head_end, max_body_bytes, true, is_head) {
+                let (done, next_raw, skipped_1xx) = try_consume_response(
+                    take raw, head_end, max_headers, max_header_bytes, max_body_bytes, is_head, false
+                )?
+                raw = next_raw
+                match done {
+                    Some(resp) => { return Ok(resp) }
+                    None => {
+                        if skipped_1xx {
+                            interim_seen = interim_seen + 1u32
+                            if interim_seen > 8u32 { return Err(HttpError.Malformed) }
+                            have_head = false
+                            head_end = 0usize
+                            scan_from = 0usize
+                            if raw.len() > 0usize {
+                                match find_crlf_crlf(raw.as_slice(), 0usize) {
+                                    Some(he) => { head_end = he; have_head = true }
+                                    None => { scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize } }
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
         if Clock.is_expired(read_dl) {
             return Err(HttpError.Timeout)
         }
         match stream.read(chunk.as_slice(), read_dl) {
             Ok(0usize) => {
                 if raw.len() == 0usize { return Err(HttpError.Malformed) }
-                return match Http.parse_response_eof(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
-                    Ok(res) => finish_parsed_response_raw(take res),
-                    Err(code) => Err(map_parse_err(code)),
-                }
+                if !have_head { return Err(HttpError.Malformed) }
+                let (done, _, _) = try_consume_response(
+                    take raw, head_end, max_headers, max_header_bytes, max_body_bytes, is_head, true
+                )?
+                return match done { Some(r) => Ok(r), None => Err(HttpError.Malformed) }
             }
             Ok(n) => {
                 let mut i = 0usize
-                while i < n {
-                    raw.push(chunk[i])
-                    i = i + 1usize
-                }
-                if raw.len() > max_raw {
-                    return Err(HttpError.BodyLimit)
-                }
-                match Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
-                    Ok(res) => {
-                        return finish_parsed_response_raw(take res)
-                    }
-                    Err(code) => {
-                        if code != HTTP_V1_ERR_INCOMPLETE {
-                            return Err(map_parse_err(code))
+                while i < n { raw.push(chunk[i]); i = i + 1usize }
+                if raw.len() > max_raw { return Err(HttpError.BodyLimit) }
+                if !have_head {
+                    match find_crlf_crlf(raw.as_slice(), scan_from) {
+                        Some(he) => {
+                            if he > max_header_bytes.to_usize() { return Err(HttpError.HeaderLimit) }
+                            head_end = he
+                            have_head = true
+                        }
+                        None => {
+                            if raw.len() > max_header_bytes.to_usize() + 4usize { return Err(HttpError.HeaderLimit) }
+                            scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize }
                         }
                     }
                 }
             }
-            Err(e) => {
-                return Err(map_net_err(e))
-            }
+            Err(e) => { return Err(map_net_err(e)) }
         }
     }
 }
@@ -983,7 +1311,8 @@ fn request_plain_raw(
     max_headers: u32,
     max_header_bytes: u32,
     max_body_bytes: u32,
-) -> Result<RawHttpResponse, HttpError> uses { Net, Http, Clock } {
+    is_head: bool,
+) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Clock } {
     let conn_dl = if connect_timeout_ms == 0u64 {
         18446744073709551615u64
     } else {
@@ -997,8 +1326,8 @@ fn request_plain_raw(
     let out = match write_all_tcp(mut stream, wire, write_dl) {
         Ok(_) => {
             let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
-            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + 4096usize
-            read_plain_response(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw)
+            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + (max_body_bytes.to_usize() / 16usize) + 4096usize
+            read_plain_response(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head)
         }
         Err(e) => Err(e),
     }
@@ -1013,36 +1342,67 @@ fn read_tls_response(
     max_body_bytes: u32,
     read_dl: u64,
     max_raw: usize,
-) -> Result<RawHttpResponse, HttpError> uses { Http, Tls, Clock } {
+    is_head: bool,
+) -> Result<RawHttpBinaryResponse, HttpError> uses { Http, Tls, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
+    let mut head_end = 0usize
+    let mut have_head = false
+    let mut scan_from = 0usize
+    let mut interim_seen = 0u32
     loop {
+        if have_head {
+            if http_body_ready(raw.as_slice(), head_end, max_body_bytes, true, is_head) {
+                let (done, next_raw, skipped_1xx) = try_consume_response(
+                    take raw, head_end, max_headers, max_header_bytes, max_body_bytes, is_head, false
+                )?
+                raw = next_raw
+                match done {
+                    Some(resp) => { return Ok(resp) }
+                    None => {
+                        if skipped_1xx {
+                            interim_seen = interim_seen + 1u32
+                            if interim_seen > 8u32 { return Err(HttpError.Malformed) }
+                            have_head = false
+                            head_end = 0usize
+                            scan_from = 0usize
+                            if raw.len() > 0usize {
+                                match find_crlf_crlf(raw.as_slice(), 0usize) {
+                                    Some(he) => { head_end = he; have_head = true }
+                                    None => { scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize } }
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
         let rms = remaining_ms(read_dl)?
         let _ = tstream.set_timeout(rms, rms)
         match tstream.read(chunk.as_slice()) {
             Ok(0usize) => {
                 if raw.len() == 0usize { return Err(HttpError.Malformed) }
-                return match Http.parse_response_eof(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
-                    Ok(res) => finish_parsed_response_raw(take res),
-                    Err(code) => Err(map_parse_err(code)),
-                }
+                if !have_head { return Err(HttpError.Malformed) }
+                let (done, _, _) = try_consume_response(
+                    take raw, head_end, max_headers, max_header_bytes, max_body_bytes, is_head, true
+                )?
+                return match done { Some(r) => Ok(r), None => Err(HttpError.Malformed) }
             }
             Ok(n) => {
                 let mut i = 0usize
-                while i < n {
-                    raw.push(chunk[i])
-                    i = i + 1usize
-                }
-                if raw.len() > max_raw {
-                    return Err(HttpError.BodyLimit)
-                }
-                match Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
-                    Ok(res) => {
-                        return finish_parsed_response_raw(take res)
-                    }
-                    Err(code) => {
-                        if code != HTTP_V1_ERR_INCOMPLETE {
-                            return Err(map_parse_err(code))
+                while i < n { raw.push(chunk[i]); i = i + 1usize }
+                if raw.len() > max_raw { return Err(HttpError.BodyLimit) }
+                if !have_head {
+                    match find_crlf_crlf(raw.as_slice(), scan_from) {
+                        Some(he) => {
+                            if he > max_header_bytes.to_usize() { return Err(HttpError.HeaderLimit) }
+                            head_end = he
+                            have_head = true
+                        }
+                        None => {
+                            if raw.len() > max_header_bytes.to_usize() + 4usize { return Err(HttpError.HeaderLimit) }
+                            scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize }
                         }
                     }
                 }
@@ -1065,7 +1425,8 @@ fn request_tls_raw(
     max_header_bytes: u32,
     max_body_bytes: u32,
     ca_pem_path: str,
-) -> Result<RawHttpResponse, HttpError> uses { Net, Http, Tls, Clock } {
+    is_head: bool,
+) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Tls, Clock } {
     let conn_dl = if connect_timeout_ms == 0u64 {
         18446744073709551615u64
     } else {
@@ -1095,8 +1456,8 @@ fn request_tls_raw(
     let out = match write_all_tls(mut tstream, wire, write_dl) {
         Ok(_) => {
             let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
-            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + 4096usize
-            read_tls_response(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw)
+            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + (max_body_bytes.to_usize() / 16usize) + 4096usize
+            read_tls_response(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head)
         }
         Err(e) => Err(e),
     }
@@ -1104,22 +1465,36 @@ fn request_tls_raw(
     out
 }
 
-fn do_request(method_in: str, url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+fn copy_vec_u8(src: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() { out.push(src[i]); i = i + 1usize }
+    out
+}
+
+pub fn request_bytes(
+    method_in: str,
+    url: str,
+    content_type: str,
+    body: [u8],
+    opts: HttpClientOptions,
+) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
     let mut cur_method = String.from(method_in)
     let mut cur_ct = String.from(content_type)
-    let mut cur_body = String.from(body)
+    let mut cur_body = copy_vec_u8(body)
     let mut cur_headers = String.from(opts.headers.as_str())
     let ca_pem = String.from(opts.ca_pem_path.as_str())
     let mut cur_url = parse_url(url)?
     let mut hops = 0u32
     loop {
+        let is_head = cur_method.as_str() == "HEAD"
         let req_u = ParsedUrl {
             is_https: cur_url.is_https,
             host: cur_url.host.clone(),
             port: cur_url.port,
             path: cur_url.path.clone(),
         }
-        let wire = build_http_request(cur_method.as_str(), req_u, cur_ct.as_str(), cur_body.as_str(), cur_headers.as_str())?
+        let wire = build_http_request_bytes(cur_method.as_str(), req_u, cur_ct.as_str(), cur_body.as_slice(), cur_headers.as_str())?
         let hop_u = ParsedUrl {
             is_https: cur_url.is_https,
             host: cur_url.host.clone(),
@@ -1129,7 +1504,7 @@ fn do_request(method_in: str, url: str, content_type: str, body: str, opts: Http
         let resp = if hop_u.is_https {
             request_tls_raw(
                 hop_u,
-                wire.as_bytes(),
+                wire.as_slice(),
                 opts.connect_timeout_ms,
                 opts.read_timeout_ms,
                 opts.write_timeout_ms,
@@ -1137,17 +1512,19 @@ fn do_request(method_in: str, url: str, content_type: str, body: str, opts: Http
                 opts.max_header_bytes,
                 opts.max_body_bytes,
                 ca_pem.as_str(),
+                is_head,
             )?
         } else {
             request_plain_raw(
                 hop_u,
-                wire.as_bytes(),
+                wire.as_slice(),
                 opts.connect_timeout_ms,
                 opts.read_timeout_ms,
                 opts.write_timeout_ms,
                 opts.max_headers,
                 opts.max_header_bytes,
                 opts.max_body_bytes,
+                is_head,
             )?
         }
         let st = resp.page.status
@@ -1185,17 +1562,42 @@ fn do_request(method_in: str, url: str, content_type: str, body: str, opts: Http
         if !same_origin(prev_origin, next_origin) {
             cur_headers = strip_sensitive_headers(cur_headers.as_str())
         }
-        if st == 303u32 || ((st == 301u32 || st == 302u32) && cur_method.as_str() == "POST") {
+        if (st == 303u32 && cur_method.as_str() != "HEAD") || ((st == 301u32 || st == 302u32) && cur_method.as_str() == "POST") {
             cur_method = String.from("GET")
             cur_ct = String.new()
-            cur_body = String.new()
+            cur_body = Vec.new()
         }
         cur_url = next_u
     }
 }
 
+pub fn get_bytes_with(url: str, opts: HttpClientOptions) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    request_bytes("GET", url, "", "".as_bytes(), opts)
+}
+
+pub fn get_bytes(url: str) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    get_bytes_with(url, default_client_options())
+}
+
+pub fn post_bytes_with(url: str, content_type: str, body: [u8], opts: HttpClientOptions) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    request_bytes("POST", url, content_type, body, opts)
+}
+
+pub fn post_bytes(url: str, content_type: str, body: [u8]) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    post_bytes_with(url, content_type, body, default_client_options())
+}
+
+pub fn head_with(url: str, opts: HttpClientOptions) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    request_bytes("HEAD", url, "", "".as_bytes(), opts)
+}
+
+pub fn head(url: str) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    head_with(url, default_client_options())
+}
+
 pub fn get_with(url: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
-    do_request("GET", url, "", "", opts)
+    let page = get_bytes_with(url, opts)?
+    raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new() })
 }
 
 pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
@@ -1203,7 +1605,8 @@ pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock
 }
 
 pub fn post_with(url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
-    do_request("POST", url, content_type, body, opts)
+    let page = post_bytes_with(url, content_type, body.as_bytes(), opts)?
+    raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new() })
 }
 
 pub fn post(url: str, content_type: str, body: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
@@ -1333,7 +1736,7 @@ fn read_request_until(
     first_req: bool,
     stopping: Option<AtomicBool>,
 ) -> Result<(Option<HttpServerReq>, Vec<u8>), HttpError> uses { Net, Http, Clock } {
-    let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + 16usize
+    let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + (opts.max_body_bytes.to_usize() / 16usize) + 4096usize
     let mut dl = if first_req || leftover.len() > 0usize {
         Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
     } else {
@@ -1342,55 +1745,97 @@ fn read_request_until(
     // The initial wait is bounded too, but an idle connection has no
     // request to time out. Start its one upload budget on the first byte.
     let mut started = leftover.len() > 0usize
+    let mut have_head = false
+    let mut head_end = 0usize
+    let mut scan_from = 0usize
+    let mut sent_continue = false
     loop {
         if leftover.len() > 0usize {
-            match Http.parse_request(leftover.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
-                Ok(req) => {
-                    // Charge only this request. One read can contain multiple
-                    // complete messages and the start of a following one.
-                    let consumed = req.consumed().to_usize()
-                    let dup_cl = has_duplicate_content_length(leftover.as_slice())
-                    let method = req.method()
-                    let path = req.path()
-                    let body = req.body()
-                    let keep_alive = opts.keep_alive && req.keep_alive()
-                    let chunked = req.chunked()
-                    let content_type = match req.header("content-type") { Some(v) => v, None => String.new() }
-                    let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
-                    let transfer_encoding = match req.header("transfer-encoding") { Some(v) => v, None => String.new() }
-                    let _ = req.free()
-                    if consumed > max_raw {
-                        write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
-                        return Err(HttpError.BodyLimit)
+            if !have_head {
+                match find_crlf_crlf(leftover.as_slice(), scan_from) {
+                    Some(he) => {
+                        if he > opts.max_header_bytes.to_usize() {
+                            write_error_to_stream(mut stream, 431u32, opts.write_timeout_ms)
+                            return Err(HttpError.HeaderLimit)
+                        }
+                        head_end = he
+                        have_head = true
                     }
-                    if dup_cl {
+                    None => {
+                        if leftover.len() > opts.max_header_bytes.to_usize() + 4usize {
+                            write_error_to_stream(mut stream, 431u32, opts.write_timeout_ms)
+                            return Err(HttpError.HeaderLimit)
+                        }
+                        scan_from = if leftover.len() > 3usize { leftover.len() - 3usize } else { 0usize }
+                    }
+                }
+            }
+            if have_head {
+                let ready = http_body_ready(leftover.as_slice(), head_end, opts.max_body_bytes, false, false)
+                if !ready && !sent_continue && request_expects_100_continue(leftover.as_slice(), head_end) {
+                    if !request_has_valid_host(leftover.as_slice(), head_end) {
                         write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
                         return Err(HttpError.Malformed)
                     }
-                    let rem = drain_prefix(leftover, consumed)
-                    return Ok((
-                        Some(HttpServerReq { method, path, body, content_type, request_id, transfer_encoding, keep_alive, chunked }),
-                        rem,
-                    ))
-                }
-                Err(code) => {
-                    if code == HTTP_V1_ERR_HEADER_LIMIT {
-                        write_error_to_stream(mut stream, 431u32, opts.write_timeout_ms)
-                        return Err(HttpError.HeaderLimit)
-                    }
-                    if code == HTTP_V1_ERR_BODY_LIMIT || (code == HTTP_V1_ERR_INCOMPLETE && leftover.len() > max_raw) {
-                        write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
-                        return Err(HttpError.BodyLimit)
-                    }
-                    if code == HTTP_V1_ERR_DEADLINE {
-                        write_error_to_stream(mut stream, timed_out_status(leftover.as_slice(), opts.timeout_status), opts.write_timeout_ms)
-                        return Err(HttpError.Timeout)
-                    }
-                    if code != HTTP_V1_ERR_INCOMPLETE {
-                        write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
-                        return Err(HttpError.Malformed)
+                    let cont_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+                    match write_all_tcp(mut stream, "HTTP/1.1 100 Continue\r\n\r\n".as_bytes(), cont_dl) {
+                        Ok(_) => { sent_continue = true }
+                        Err(e) => { return Err(e) }
                     }
                 }
+                if ready {
+                    match Http.parse_request(leftover.as_slice(), opts.max_headers, opts.max_header_bytes, opts.max_body_bytes) {
+                        Ok(req) => {
+                            let consumed = req.consumed().to_usize()
+                            let dup_cl = has_duplicate_content_length(leftover.as_slice())
+                            let host_ok = request_has_valid_host(leftover.as_slice(), head_end)
+                            let method = req.method()
+                            let path = req.path()
+                            let body = req.body()
+                            let keep_alive = opts.keep_alive && req.keep_alive()
+                            let chunked = req.chunked()
+                            let content_type = match req.header("content-type") { Some(v) => v, None => String.new() }
+                            let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
+                            let transfer_encoding = match req.header("transfer-encoding") { Some(v) => v, None => String.new() }
+                            let _ = req.free()
+                            if consumed > max_raw {
+                                write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
+                                return Err(HttpError.BodyLimit)
+                            }
+                            if dup_cl || !host_ok {
+                                write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
+                                return Err(HttpError.Malformed)
+                            }
+                            let rem = drain_prefix(leftover, consumed)
+                            return Ok((
+                                Some(HttpServerReq { method, path, body, content_type, request_id, transfer_encoding, keep_alive, chunked }),
+                                rem,
+                            ))
+                        }
+                        Err(code) => {
+                            if code == HTTP_V1_ERR_HEADER_LIMIT {
+                                write_error_to_stream(mut stream, 431u32, opts.write_timeout_ms)
+                                return Err(HttpError.HeaderLimit)
+                            }
+                            if code == HTTP_V1_ERR_BODY_LIMIT || (code == HTTP_V1_ERR_INCOMPLETE && leftover.len() > max_raw) {
+                                write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
+                                return Err(HttpError.BodyLimit)
+                            }
+                            if code == HTTP_V1_ERR_DEADLINE {
+                                write_error_to_stream(mut stream, timed_out_status(leftover.as_slice(), opts.timeout_status), opts.write_timeout_ms)
+                                return Err(HttpError.Timeout)
+                            }
+                            if code != HTTP_V1_ERR_INCOMPLETE {
+                                write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
+                                return Err(HttpError.Malformed)
+                            }
+                        }
+                    }
+                }
+            }
+            if leftover.len() > max_raw {
+                write_error_to_stream(mut stream, 413u32, opts.write_timeout_ms)
+                return Err(HttpError.BodyLimit)
             }
         }
         if Clock.is_expired(dl) {
