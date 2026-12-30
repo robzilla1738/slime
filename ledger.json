@@ -329,6 +329,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
    "reviewer": "p02-reviewer"
   },
+  "P04": {
+   "at": "2026-12-30T13:23:45Z",
+   "author": "p04-builder",
+   "commit": "bb4571bf4be0959c679b98d840d0baf14eb8f17e",
+   "evidence": "docs/v0.1.0/evidence/orders/P04/README.md",
+   "reviewer": "p04-reviewer"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -768,37 +775,6 @@
     "runtime/slime-rt-gpu",
     "runtime/slime-rt-web",
     "tools/gpu"
-   ]
-  },
-  "P04": {
-   "agent": "p04-builder",
-   "branch": "v0.1.0/work/P04-specify-a-durable-foreign-boundary",
-   "commit": "f9eba81b348cdda102e0c1be29db96a43717b7a0",
-   "evidence": "docs/v0.1.0/evidence/orders/P04/README.md",
-   "returned": "17 verified defects across slime_abi_v1.c (7: flags/struct_size ignored, NULL expected_vtable bypass, panic in handle drop leaks, completion fire skips slice validation, panic in completion skips drop_ctx & sticks in COMPLETING, dangling stack msg across longjmp), slime-interop (9: hdr-before-slime_abi_v1.h redefinition errors, AsyncCompletion callback signature mismatch vs SlimeCompletionFn, emit_cpp_header digest & destroy-by-value failures vs emit_slime_c_header, C++ keyword namespace accepted, WASM32 array > u32::MAX accepted, handle destructor signature mismatch accepted, native handle size%align!=0 accepted, emit_rust_cartridge missing ABI v1 struct defs, SLIME_<MOD>_ABI_VERSION macro collision), and gen_slime_binding.py (1: const char ** mapped to Ptr<MutPtr<u8>> instead of MutPtr<Ptr<u8>> in regenerated runtime/slime-rt-bindings/src/lib.slime).",
-   "since": "2026-12-30T12:37:20Z",
-   "submitted": "2026-12-30T13:13:36Z",
-   "writes": [
-    "crates/slime-cli/src/handles.rs",
-    "crates/slime-interop/src/abi.rs",
-    "crates/slime-interop/src/audio_abi.rs",
-    "crates/slime-interop/src/bind.rs",
-    "crates/slime-interop/src/c_emit.rs",
-    "crates/slime-interop/src/cost_report.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/rust_emit.rs",
-    "crates/slime-interop/src/slime_wasm.rs",
-    "crates/slime-interop/src/swift_emit.rs",
-    "crates/slime-interop/src/ts_emit.rs",
-    "crates/slime-interop/src/worklet_emit.rs",
-    "crates/slime-lower/src/app_descriptor.rs",
-    "crates/slime-lower/src/interop_lower.rs",
-    "crates/slime-pkg/src/upgrade.rs",
-    "docs/spec/05-interop-and-budgets.md",
-    "docs/v0.1.0/evidence/orders/P04",
-    "runtime/contracts/gen_slime_binding.py",
-    "runtime/slime-rt-abi",
-    "runtime/slime-rt-bindings"
    ]
   }
  }
