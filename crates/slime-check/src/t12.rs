@@ -93,10 +93,13 @@ fn transfer_error_inner(
         Ty::ColumnsView { .. } => Some("column projection view".to_owned()),
         Ty::Fn { .. } => Some("unboxed closure".to_owned()),
         Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) | Ty::Table(t)
-        | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t)
+        | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Box(t)
         | Ty::Secret(t) | Ty::Range(t) => {
             transfer_error_inner(hir, t, boundary, visited, require)
         }
+        Ty::Shared(t) => transfer_error_inner(hir, t, Boundary::Transfer, visited, require)
+            .or_else(|| transfer_error_inner(hir, t, Boundary::Scoped, visited, require))
+            .map(|reason| format!("Shared<T> value must be Send and Sync: {reason}")),
         Ty::Result(a, b) | Ty::Map(a, b) => {
             transfer_error_inner(hir, a, boundary, visited, require)
                 .or_else(|| transfer_error_inner(hir, b, boundary, visited, require))
@@ -449,7 +452,8 @@ impl Checker<'_> {
             .and_then(|id| self.hir.fns.get(&id))
             .is_some_and(|f| {
                 f.params.iter().any(|p| {
-                    p.ty.as_ref().is_some_and(hir_type_has_gpu_buffer)
+                    p.ty.as_ref()
+                        .is_some_and(|ty| hir_type_has_gpu_buffer(self.hir, ty, &mut HashSet::new()))
                 })
             })
     }
@@ -812,22 +816,61 @@ fn unwrap_spawn(e: &HirExpr) -> Option<&HirExpr> {
 }
 
 
-fn hir_type_has_gpu_buffer(ty: &slime_hir::HirType) -> bool {
+fn hir_type_has_gpu_buffer(
+    hir: &HirModule,
+    ty: &slime_hir::HirType,
+    visited: &mut HashSet<slime_hir::DefId>,
+) -> bool {
     match &ty.kind {
         slime_hir::HirTypeKind::Named { res, args, .. } => {
-            matches!(
+            if matches!(
                 res,
                 slime_hir::Resolution::Builtin(
                     slime_hir::BuiltinSym::GpuBuf | slime_hir::BuiltinSym::GpuColumns
                 )
-            ) || args.iter().any(hir_type_has_gpu_buffer)
+            ) || args.iter().any(|a| hir_type_has_gpu_buffer(hir, a, visited))
+            {
+                return true;
+            }
+            if let slime_hir::Resolution::Def(did) = res {
+                if !visited.insert(*did) {
+                    return false;
+                }
+                if let Some(s) = hir.structs.get(did) {
+                    if s.fields
+                        .iter()
+                        .any(|f| hir_type_has_gpu_buffer(hir, &f.ty, visited))
+                    {
+                        return true;
+                    }
+                }
+                if let Some(e) = hir.enums.get(did) {
+                    if e.variants.iter().any(|v| match &v.kind {
+                        slime_hir::HirVariantKind::Unit => false,
+                        slime_hir::HirVariantKind::Tuple(ts) => {
+                            ts.iter().any(|t| hir_type_has_gpu_buffer(hir, t, visited))
+                        }
+                        slime_hir::HirVariantKind::Struct(fs) => fs
+                            .iter()
+                            .any(|f| hir_type_has_gpu_buffer(hir, &f.ty, visited)),
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
-        slime_hir::HirTypeKind::Tuple(items) => items.iter().any(hir_type_has_gpu_buffer),
-        slime_hir::HirTypeKind::Array { elem, .. }
-        | slime_hir::HirTypeKind::Slice(elem) => hir_type_has_gpu_buffer(elem),
+        slime_hir::HirTypeKind::Tuple(items) => {
+            items.iter().any(|t| hir_type_has_gpu_buffer(hir, t, visited))
+        }
+        slime_hir::HirTypeKind::Array { elem, .. } | slime_hir::HirTypeKind::Slice(elem) => {
+            hir_type_has_gpu_buffer(hir, elem, visited)
+        }
         slime_hir::HirTypeKind::Fn { params, ret, .. } => {
-            params.iter().any(|(_, p)| hir_type_has_gpu_buffer(p))
-                || hir_type_has_gpu_buffer(ret)
+            params
+                .iter()
+                .any(|(_, p)| hir_type_has_gpu_buffer(hir, p, visited))
+                || hir_type_has_gpu_buffer(hir, ret, visited)
         }
         slime_hir::HirTypeKind::Infer | slime_hir::HirTypeKind::Error => false,
     }
@@ -846,7 +889,9 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
             matches!(
                 &callee.kind,
                 HirExprKind::Path {
-                    res: slime_hir::Resolution::Builtin(slime_hir::BuiltinSym::FnSpawn),
+                    res: slime_hir::Resolution::Builtin(
+                        slime_hir::BuiltinSym::FnSpawn | slime_hir::BuiltinSym::FnParFor
+                    ),
                     ..
                 }
             ) || expr_contains_spawn(callee)

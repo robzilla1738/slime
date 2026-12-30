@@ -199,6 +199,26 @@ fn refusals_name_the_blocking_field_and_reject_erased_closures() {
         "E0425",
         "blocked",
     );
+    assert_error(
+        "fn f(s: str) { let sh = Shared.new(s)\ntasks { spawn { let _n = sh.get().len() } } }",
+        "E0422",
+        "Shared",
+    );
+    assert_error(
+        "fn f(file: File) { let sh = Shared.new(file)\ntasks { spawn { let _x = sh } } }",
+        "E0422",
+        "File",
+    );
+    assert_error(
+        "@!trusted\nstruct P { p: Ptr<i32> }\nfn need() -> f32 uses { Clock } { Clock.delta_secs() }\nfn f(p: P) { with { Clock: p } { let _ = par for i in 0i64..2i64 { let _ = need(); i } } }",
+        "E0425",
+        "p",
+    );
+    assert_error(
+        "struct Frame { label: i32, buffer: gpu_buf<f32> }\npub fn run_bad_struct(fr: Frame) { tasks { spawn { let _x = fr.label } } }",
+        "E0331",
+        "GPU buffer",
+    );
 }
 
 struct TyCase {
