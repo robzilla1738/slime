@@ -1568,7 +1568,7 @@ fn run_writer(
                             stage.push_str(".staged")
                             fault_pause_at(stage.as_str())
                         }
-                        let _ = conn.set_busy_deadline(first_dl)
+                        let _ = conn.set_busy_deadline(if staged_jobs != 0u64 { staged_deadline } else { first_dl })
                         // A disconnect can arrive after the last SQL statement.
                         // Later receipts depend on earlier totals, so a cancelled
                         // member invalidates the entire uncommitted batch.
@@ -1600,7 +1600,9 @@ fn run_writer(
                         }
                         match deferred_read {
                             Some(rd) => {
-                                if rd.kind == 2u32 {
+                                if is_job_cancelled(cancel_mask, rd.job_slot) || Clock.is_expired(rd.deadline_ns) {
+                                    let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: 504u32, body: err_body("deadline"), close_after: true }, max_dl)
+                                } else if rd.kind == 2u32 {
                                     match query_key(stmt_get_ord, rd.key.as_str(), rd.deadline_ns) {
                                         Ok(rows) => {
                                             if rows.row_count() > 0u32 {
@@ -1617,7 +1619,11 @@ fn run_writer(
                                                 let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: 404u32, body: err_body("unknown_order"), close_after: true }, max_dl)
                                             }
                                         },
-                                        Err(_) => { let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: 503u32, body: err_body("storage_unavailable"), close_after: true }, max_dl) },
+                                        Err(e) => {
+                                            let st = if is_storage_db_err(e) { 503u32 } else { 500u32 }
+                                            let eb = if st == 503u32 { err_body("storage_unavailable") } else { err_body("internal") }
+                                            let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: st, body: eb, close_after: true }, max_dl)
+                                        },
                                     }
                                 } else {
                                     match query_key(stmt_get_req, rd.key.as_str(), rd.deadline_ns) {
@@ -1631,7 +1637,11 @@ fn run_writer(
                                                 let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: 404u32, body: err_body("unknown_request"), close_after: true }, max_dl)
                                             }
                                         },
-                                        Err(_) => { let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: 503u32, body: err_body("storage_unavailable"), close_after: true }, max_dl) },
+                                        Err(e) => {
+                                            let st = if is_storage_db_err(e) { 503u32 } else { 500u32 }
+                                            let eb = if st == 503u32 { err_body("storage_unavailable") } else { err_body("internal") }
+                                            let _ = reply_ch.send_wait(WriterReply { conn_slot: rd.conn_slot, conn_gen: rd.conn_gen, job_slot: rd.job_slot, status: st, body: eb, close_after: true }, max_dl)
+                                        },
                                     }
                                 }
                             },

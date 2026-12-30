@@ -277,7 +277,9 @@ impl<'a> FnEmitter<'a> {
                 let (idx, _) = self.eval_operand(dense_index)?;
                 let (v, vty) = self.eval_operand(value)?;
                 self.emit_table_bounds_check(&tptr, &idx);
-                if self.m.type_needs_drop(&vty) {
+                if self.m.type_needs_drop(&vty)
+                    && !slime_mir::cleanup::type_has_user_drop(self.m, &self.m.user_drops, &vty)
+                {
                     let row_lty = llvm_type(self.m, &vty);
                     let old_buf = self.next_tmp();
                     let old_val = self.next_tmp();

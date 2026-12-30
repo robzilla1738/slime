@@ -129,6 +129,7 @@ impl<'a> Scan<'a> {
         if let Some(body) = &f.body {
             scan.block(body, &BTreeSet::new());
         }
+        scan.callees.extend(crate::checker::cleanup::collect_hir_drop_callees(hir, f));
         scan
     }
 
