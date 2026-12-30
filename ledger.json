@@ -370,11 +370,12 @@
    "agent": "d03-builder",
    "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
    "since": "2026-12-30T08:21:21Z",
-   "until": "2026-12-30T20:26:02Z",
+   "until": "2026-12-30T20:33:35Z",
    "writes": [
     "crates/slime-check/src/closures",
     "crates/slime-check/src/iteration",
     "crates/slime-lower/src/callbacks",
+    "crates/slime-lower/src/calls/direct.rs",
     "crates/slime-lower/src/iter",
     "crates/slime-syntax/src/format/expr.rs",
     "crates/slime-syntax/src/forms/loops",
