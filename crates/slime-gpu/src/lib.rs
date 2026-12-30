@@ -91,6 +91,7 @@ pub fn compile_gpu_module(
             return Err(GpuError::with_context(GpuErrorKind::BackendEmit, &module.name,
                 "shader backend changed entry point order or stage"));
         }
+        let raw_name = entry.shader_name.clone();
         entry.shader_name.clone_from(&wgsl_entry.name);
         entry.msl_name.clone_from(&shaders.msl_entry_names[index]);
         entry.hlsl_name.clone_from(&shaders.hlsl_entry_names[index]);
@@ -98,6 +99,7 @@ pub fn compile_gpu_module(
             return Err(GpuError::with_context(GpuErrorKind::Validation, &module.name,
                 "duplicate shader entry point names"));
         }
+        metal_names.insert(raw_name, entry.msl_name.clone());
         metal_names.insert(entry.source_name.clone(), entry.msl_name.clone());
     }
     let binding_entries = manifest.resources.iter_mut().map(|r| &mut r.entries)

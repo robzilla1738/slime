@@ -47,6 +47,9 @@ pub struct StdModule {
     pub edition: slime_syntax::Edition,
     /// Complete `.slime` source text.
     pub source: &'static str,
+    /// Same source with top-level `test` items blanked to ASCII spaces while
+    /// preserving all `\n`/`\r` bytes, keeping every remaining span identical.
+    pub source_no_tests: &'static str,
 }
 
 /// Core pure `@no_alloc` / GPU-compatible math helpers and deterministic PRNG.
@@ -120,6 +123,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: MATH_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/math.no_tests.slime")),
     },
     StdModule {
         name: "color",
@@ -127,6 +131,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: COLOR_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/color.no_tests.slime")),
     },
     StdModule {
         name: "ui",
@@ -134,6 +139,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Domain,
         edition: Edition::V04,
         source: UI_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/ui.no_tests.slime")),
     },
     StdModule {
         name: "audio",
@@ -141,6 +147,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Domain,
         edition: Edition::V04,
         source: AUDIO_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/audio.no_tests.slime")),
     },
     StdModule {
         name: "physics2d",
@@ -148,6 +155,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Domain,
         edition: Edition::V04,
         source: PHYSICS2D_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/physics2d.no_tests.slime")),
     },
     StdModule {
         name: "utf8",
@@ -155,6 +163,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::TextData,
         edition: Edition::V04,
         source: UTF8_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/utf8.no_tests.slime")),
     },
     StdModule {
         name: "io",
@@ -162,6 +171,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: IO_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/io.no_tests.slime")),
     },
     StdModule {
         name: "json",
@@ -169,6 +179,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::TextData,
         edition: Edition::V04,
         source: JSON_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/json.no_tests.slime")),
     },
     StdModule {
         name: "csv",
@@ -176,6 +187,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::TextData,
         edition: Edition::V04,
         source: CSV_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/csv.no_tests.slime")),
     },
     StdModule {
         name: "collections",
@@ -183,6 +195,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: COLLECTIONS_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/collections.no_tests.slime")),
     },
     StdModule {
         name: "verify",
@@ -190,6 +203,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: VERIFY_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/verify.no_tests.slime")),
     },
     StdModule {
         name: "sim",
@@ -197,6 +211,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Simulation,
         edition: Edition::V05,
         source: SIM_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/sim.no_tests.slime")),
     },
     StdModule {
         name: "http",
@@ -204,6 +219,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Network,
         edition: Edition::V05,
         source: HTTP_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/http.no_tests.slime")),
     },
     StdModule {
         name: "ws",
@@ -211,6 +227,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Network,
         edition: Edition::V05,
         source: WS_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/ws.no_tests.slime")),
     },
     StdModule {
         name: "rpc",
@@ -218,6 +235,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Network,
         edition: Edition::V05,
         source: RPC_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/rpc.no_tests.slime")),
     },
     StdModule {
         name: "store",
@@ -225,6 +243,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Storage,
         edition: Edition::V05,
         source: STORE_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/store.no_tests.slime")),
     },
     StdModule {
         name: "sql",
@@ -232,6 +251,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Storage,
         edition: Edition::V05,
         source: SQL_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/sql.no_tests.slime")),
     },
     StdModule {
         name: "render",
@@ -239,6 +259,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::App,
         edition: Edition::V05,
         source: RENDER_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/render.no_tests.slime")),
     },
     StdModule {
         name: "assets",
@@ -246,6 +267,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::App,
         edition: Edition::V05,
         source: ASSETS_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/assets.no_tests.slime")),
     },
     StdModule {
         name: "wire",
@@ -253,6 +275,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::TextData,
         edition: Edition::V04,
         source: WIRE_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/wire.no_tests.slime")),
     },
     StdModule {
         name: "cli",
@@ -260,6 +283,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: CLI_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/cli.no_tests.slime")),
     },
     StdModule {
         name: "serde",
@@ -267,6 +291,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: SERDE_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/serde.no_tests.slime")),
     },
     StdModule {
         name: "option",
@@ -274,6 +299,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: OPTION_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/option.no_tests.slime")),
     },
     StdModule {
         name: "result",
@@ -281,6 +307,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: RESULT_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/result.no_tests.slime")),
     },
     StdModule {
         name: "vec",
@@ -288,6 +315,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: VEC_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/vec.no_tests.slime")),
     },
     StdModule {
         name: "str",
@@ -295,6 +323,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: STR_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/str.no_tests.slime")),
     },
     StdModule {
         name: "iter",
@@ -302,6 +331,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: ITER_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/iter.no_tests.slime")),
     },
     StdModule {
         name: "map",
@@ -309,6 +339,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: MAP_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/map.no_tests.slime")),
     },
     StdModule {
         name: "set",
@@ -316,6 +347,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Collections,
         edition: Edition::V04,
         source: SET_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/set.no_tests.slime")),
     },
     StdModule {
         name: "rand",
@@ -323,6 +355,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
         source: RAND_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/rand.no_tests.slime")),
     },
     StdModule {
         name: "a11y",
@@ -330,6 +363,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         layer: StdLayer::Domain,
         edition: Edition::V04,
         source: A11Y_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/a11y.no_tests.slime")),
     },
 ];
 

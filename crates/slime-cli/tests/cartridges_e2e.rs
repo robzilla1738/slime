@@ -463,9 +463,14 @@ mod tests {
                 .arg(&sw_dir),
             "build swift cartridge",
         );
+        let host_slice = if cfg!(target_arch = "x86_64") {
+            "macos-x86_64"
+        } else {
+            "macos-arm64"
+        };
         let xcf = sw_dir.join("CartridgeDemo.xcframework");
         assert!(xcf.join("Info.plist").is_file());
-        assert!(xcf.join("macos-arm64").is_dir());
+        assert!(xcf.join(host_slice).is_dir());
         assert!(sw_dir.join("cartridge_demo.msl").is_file());
 
         let driver = sw_dir.join("main.swift");
@@ -514,10 +519,10 @@ print("SWIFT_OK")
         run_ok(
             Command::new("swiftc")
                 .arg("-I")
-                .arg(xcf.join("macos-arm64/Headers"))
+                .arg(xcf.join(format!("{host_slice}/Headers")))
                 .arg(sw_dir.join("CartridgeDemo.swift"))
                 .arg(&driver)
-                .arg(xcf.join("macos-arm64/libcartridge_demo.a"))
+                .arg(xcf.join(format!("{host_slice}/libcartridge_demo.a")))
                 .args(["-lm", "-o"])
                 .arg(&sw_bin),
             "compile swift macos consumer",
@@ -699,15 +704,20 @@ print("SWIFT_COMPLEX_OK")
 "#,
         )
         .expect("write swift driver");
+        let host_slice = if cfg!(target_arch = "x86_64") {
+            "macos-x86_64"
+        } else {
+            "macos-arm64"
+        };
         let xcf = sw_dir.join("Complex.xcframework");
         let sw_bin = sw_dir.join("driver");
         run_ok(
             Command::new("swiftc")
                 .arg("-I")
-                .arg(xcf.join("macos-arm64/Headers"))
+                .arg(xcf.join(format!("{host_slice}/Headers")))
                 .arg(sw_dir.join("Complex.swift"))
                 .arg(&driver)
-                .arg(xcf.join("macos-arm64/libcomplex.a"))
+                .arg(xcf.join(format!("{host_slice}/libcomplex.a")))
                 .args(["-lm", "-o"])
                 .arg(&sw_bin),
             "compile complex swift consumer",
