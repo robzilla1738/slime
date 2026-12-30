@@ -862,7 +862,10 @@ impl ColumnsInstance {
     pub fn try_reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
         let needed = self.len.checked_add(additional).ok_or(TrapCode::IntegerOverflow)?;
         if needed > self.capacity {
-            let grow = self.capacity.saturating_mul(2).max(needed);
+            let grow = match self.capacity.checked_mul(2) {
+                Some(twice) => twice.max(needed),
+                None => needed,
+            };
             let extra = (grow - self.len) as usize;
             let all_zst = self.columns.iter().all(ColumnData::is_zst);
             if !all_zst {

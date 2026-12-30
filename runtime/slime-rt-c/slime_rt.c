@@ -734,7 +734,7 @@ void *slime_bump_alloc(SlimeBump *bump, size_t size, size_t align) {
 }
 
 void slime_bump_reset(SlimeBump *bump, size_t mark) {
-    if (!bump || mark > bump->cap) {
+    if (!bump || mark > bump->offset || mark > bump->cap) {
         slime_trap(SLIME_TRAP_BOUNDS);
     }
     bump->offset = mark;
@@ -843,6 +843,9 @@ void *slime_try_realloc(void *ptr, size_t old_size, size_t new_size, size_t alig
 }
 
 void *slime_realloc(void *ptr, size_t old_size, size_t new_size, size_t align) {
+    if (align != 0 && !slime_is_pow2(align)) {
+        slime_trap(SLIME_TRAP_ALIGNMENT);
+    }
     if (!ptr) {
         return slime_alloc(new_size, align);
     }
@@ -852,7 +855,7 @@ void *slime_realloc(void *ptr, size_t old_size, size_t new_size, size_t align) {
     }
     void *next = slime_try_realloc(ptr, old_size, new_size, align);
     if (!next) {
-        slime_trap(align != 0 && !slime_is_pow2(align) ? SLIME_TRAP_ALIGNMENT : SLIME_TRAP_OOM);
+        slime_trap(SLIME_TRAP_OOM);
     }
     return next;
 }
@@ -1041,6 +1044,16 @@ void *slime_res_alloc(const SlimeMemResource *res, size_t size, size_t align, Sl
     return p;
 }
 
+static const SlimeMemResourceVtable g_slime_counting_vtable;
+static void *slime_counting_vt_realloc_impl(
+    SlimeCountingAlloc *ca,
+    void *ptr,
+    size_t old_size,
+    size_t new_size,
+    size_t align,
+    SlimeAllocStatus *out_status
+);
+
 void *slime_res_realloc(
     const SlimeMemResource *res,
     void *ptr,
@@ -1070,10 +1083,22 @@ void *slime_res_realloc(
         slime_set_status(out_status, SLIME_ALLOC_INVALID_ARG);
         return 0;
     }
+    if (res->vtable == &g_slime_counting_vtable) {
+        return slime_counting_vt_realloc_impl(
+            (SlimeCountingAlloc *)res->ctx, ptr, old_size, new_size, eff_align, out_status
+        );
+    }
     if (res->vtable->realloc) {
         void *next = res->vtable->realloc(res->ctx, ptr, old_size, new_size, eff_align);
         if (!next) {
             slime_set_status(out_status, SLIME_ALLOC_OOM);
+            return 0;
+        }
+        if (((uintptr_t)next & (eff_align - 1)) != 0) {
+            if (next != ptr && res->vtable->dealloc) {
+                res->vtable->dealloc(res->ctx, next, new_size, eff_align);
+            }
+            slime_set_status(out_status, SLIME_ALLOC_INVALID_ALIGN);
             return 0;
         }
         slime_set_status(out_status, SLIME_ALLOC_OK);
@@ -1132,7 +1157,8 @@ static void *slime_fixed_vt_realloc(void *ctx, void *ptr, size_t old_size, size_
     if (!fb || !fb->base) {
         return 0;
     }
-    if (ptr == fb->last_ptr) {
+    size_t eff_align = (align == 0) ? 1 : align;
+    if (ptr && ptr == fb->last_ptr && ((uintptr_t)ptr & (eff_align - 1)) == 0) {
         size_t start = (size_t)((uint8_t *)ptr - fb->base);
         if (start <= fb->cap && new_size <= fb->cap - start) {
             fb->offset = start + new_size;
@@ -1143,7 +1169,7 @@ static void *slime_fixed_vt_realloc(void *ctx, void *ptr, size_t old_size, size_
         }
         return 0;
     }
-    void *next = slime_fixed_vt_alloc(ctx, new_size, align);
+    void *next = slime_fixed_vt_alloc(ctx, new_size, eff_align);
     if (!next) {
         return 0;
     }
@@ -1159,15 +1185,15 @@ static void slime_fixed_vt_dealloc(void *ctx, void *ptr, size_t size, size_t ali
     SlimeFixedBuffer *fb = (SlimeFixedBuffer *)ctx;
     (void)size;
     (void)align;
-    if (!fb) {
+    if (!fb || !ptr) {
         return;
     }
     if (ptr == fb->last_ptr) {
         fb->offset = fb->last_prev_offset;
         fb->last_ptr = 0;
-    }
-    if (fb->live_allocs > 0) {
-        fb->live_allocs -= 1;
+        if (fb->live_allocs > 0) {
+            fb->live_allocs -= 1;
+        }
     }
 }
 
@@ -1240,29 +1266,32 @@ static void *slime_counting_vt_alloc(void *ctx, size_t size, size_t align) {
     return p;
 }
 
-static void *slime_counting_vt_realloc(void *ctx, void *ptr, size_t old_size, size_t new_size, size_t align) {
-    SlimeCountingAlloc *ca = (SlimeCountingAlloc *)ctx;
+static void *slime_counting_vt_realloc_impl(
+    SlimeCountingAlloc *ca,
+    void *ptr,
+    size_t old_size,
+    size_t new_size,
+    size_t align,
+    SlimeAllocStatus *out_status
+) {
     if (!ca || !ca->inner.vtable || !ca->inner.vtable->alloc) {
+        slime_set_status(out_status, SLIME_ALLOC_INVALID_ARG);
+        return 0;
+    }
+    size_t eff_align = (align == 0) ? 1 : align;
+    if (!slime_is_pow2(eff_align)) {
+        slime_set_status(out_status, SLIME_ALLOC_INVALID_ALIGN);
         return 0;
     }
     if (slime_counting_should_fail(ca)) {
+        slime_set_status(out_status, SLIME_ALLOC_OOM);
         return 0;
     }
-    void *next = 0;
-    if (ca->inner.vtable->realloc) {
-        next = ca->inner.vtable->realloc(ca->inner.ctx, ptr, old_size, new_size, align);
-    } else {
-        next = ca->inner.vtable->alloc(ca->inner.ctx, new_size, align);
-        if (next) {
-            size_t copy_len = old_size < new_size ? old_size : new_size;
-            slime_copy_bytes(next, ptr, copy_len);
-            if (ca->inner.vtable->dealloc) {
-                ca->inner.vtable->dealloc(ca->inner.ctx, ptr, old_size, align);
-            }
-        }
-    }
+    SlimeAllocStatus st = SLIME_ALLOC_OK;
+    void *next = slime_res_realloc(&ca->inner, ptr, old_size, new_size, eff_align, &st);
     if (!next) {
         ca->failed_calls += 1;
+        slime_set_status(out_status, st);
         return 0;
     }
     ca->realloc_calls += 1;
@@ -1275,7 +1304,12 @@ static void *slime_counting_vt_realloc(void *ctx, void *ptr, size_t old_size, si
     if (ca->live_bytes > ca->peak_bytes) {
         ca->peak_bytes = ca->live_bytes;
     }
+    slime_set_status(out_status, SLIME_ALLOC_OK);
     return next;
+}
+
+static void *slime_counting_vt_realloc(void *ctx, void *ptr, size_t old_size, size_t new_size, size_t align) {
+    return slime_counting_vt_realloc_impl((SlimeCountingAlloc *)ctx, ptr, old_size, new_size, align, 0);
 }
 
 static void slime_counting_vt_dealloc(void *ctx, void *ptr, size_t size, size_t align) {
@@ -1402,6 +1436,10 @@ static void *slime_arena_try_alloc_in_block(SlimeArenaBlock *blk, size_t size, s
 
 void *slime_arena_alloc(SlimeArena *arena, size_t size, size_t align, SlimeAllocStatus *out_status) {
     if (!arena) {
+        slime_set_status(out_status, SLIME_ALLOC_INVALID_ARG);
+        return 0;
+    }
+    if (arena->is_fixed ? !arena->current : (!arena->backing.vtable || !arena->backing.vtable->alloc)) {
         slime_set_status(out_status, SLIME_ALLOC_INVALID_ARG);
         return 0;
     }
@@ -1535,10 +1573,14 @@ SlimeAllocStatus slime_arena_destroy(SlimeArena *arena) {
     if (st != SLIME_ALLOC_OK) {
         return st;
     }
+    arena->backing.ctx = 0;
+    arena->backing.vtable = 0;
     arena->current = 0;
     arena->fixed_block.data = 0;
     arena->fixed_block.cap = 0;
     arena->fixed_block.used = 0;
+    arena->default_block_size = 0;
+    arena->is_fixed = 0;
     return SLIME_ALLOC_OK;
 }
 
@@ -1552,6 +1594,7 @@ static int slime_pool_compute_layout(
     size_t *out_stride,
     size_t *out_slab_bytes,
     size_t *out_bits_bytes,
+    size_t *out_pins_bytes,
     size_t *out_stack_bytes
 ) {
     size_t eff_align = (slot_align == 0) ? 1 : slot_align;
@@ -1563,6 +1606,7 @@ static int slime_pool_compute_layout(
         *out_stride = 0;
         *out_slab_bytes = 0;
         *out_bits_bytes = 0;
+        *out_pins_bytes = 0;
         *out_stack_bytes = 0;
         return SLIME_ALLOC_OK;
     }
@@ -1571,8 +1615,10 @@ static int slime_pool_compute_layout(
         return SLIME_ALLOC_OVERFLOW;
     }
     size_t slab_bytes = 0;
+    size_t pins_bytes = 0;
     size_t stack_bytes = 0;
     if (!slime_mul_size(slot_count, stride, &slab_bytes) ||
+        !slime_mul_size(slot_count, sizeof(uint32_t), &pins_bytes) ||
         !slime_mul_size(slot_count, sizeof(size_t), &stack_bytes)) {
         return SLIME_ALLOC_OVERFLOW;
     }
@@ -1580,6 +1626,7 @@ static int slime_pool_compute_layout(
     *out_stride = stride;
     *out_slab_bytes = slab_bytes;
     *out_bits_bytes = bits_bytes;
+    *out_pins_bytes = pins_bytes;
     *out_stack_bytes = stack_bytes;
     return SLIME_ALLOC_OK;
 }
@@ -1588,6 +1635,7 @@ static void slime_pool_reset_freelist(SlimePool *pool) {
     if (pool->slot_size > 0 && pool->slot_count > 0) {
         size_t bits_bytes = (pool->slot_count + 7u) / 8u;
         slime_zero_bytes(pool->used_bits, bits_bytes);
+        slime_zero_bytes(pool->slot_pins, pool->slot_count * sizeof(uint32_t));
         for (size_t i = 0; i < pool->slot_count; i++) {
             pool->free_stack[i] = pool->slot_count - 1u - i;
         }
@@ -1611,10 +1659,10 @@ SlimeAllocStatus slime_pool_init(
         return SLIME_ALLOC_INVALID_ARG;
     }
     slime_zero_bytes(pool, sizeof(*pool));
-    size_t eff_align = 1, stride = 0, slab_bytes = 0, bits_bytes = 0, stack_bytes = 0;
+    size_t eff_align = 1, stride = 0, slab_bytes = 0, bits_bytes = 0, pins_bytes = 0, stack_bytes = 0;
     int layout_rc = slime_pool_compute_layout(
         slot_count, slot_size, slot_align,
-        &eff_align, &stride, &slab_bytes, &bits_bytes, &stack_bytes
+        &eff_align, &stride, &slab_bytes, &bits_bytes, &pins_bytes, &stack_bytes
     );
     if (layout_rc != SLIME_ALLOC_OK) {
         return (SlimeAllocStatus)layout_rc;
@@ -1627,9 +1675,12 @@ SlimeAllocStatus slime_pool_init(
     if (slot_size == 0 || slot_count == 0) {
         return SLIME_ALLOC_OK;
     }
-    size_t bits_off = slime_align_up(stack_bytes, 1);
+    size_t pins_off = slime_align_up(stack_bytes, sizeof(uint32_t));
+    size_t bits_off = 0;
     size_t meta_bytes = 0;
-    if (!slime_add_size(bits_off, bits_bytes, &meta_bytes)) {
+    if ((pins_off == 0 && stack_bytes != 0) ||
+        !slime_add_size(pins_off, pins_bytes, &bits_off) ||
+        !slime_add_size(bits_off, bits_bytes, &meta_bytes)) {
         return SLIME_ALLOC_OVERFLOW;
     }
     SlimeAllocStatus st = SLIME_ALLOC_OK;
@@ -1644,6 +1695,7 @@ SlimeAllocStatus slime_pool_init(
     }
     pool->slab = slab;
     pool->free_stack = (size_t *)meta;
+    pool->slot_pins = (uint32_t *)(meta + pins_off);
     pool->used_bits = meta + bits_off;
     pool->slab_alloc_size = slab_bytes;
     pool->slab_alloc_align = eff_align;
@@ -1666,10 +1718,10 @@ SlimeAllocStatus slime_pool_init_fixed(
         return SLIME_ALLOC_INVALID_ARG;
     }
     slime_zero_bytes(pool, sizeof(*pool));
-    size_t eff_align = 1, stride = 0, slab_bytes = 0, bits_bytes = 0, stack_bytes = 0;
+    size_t eff_align = 1, stride = 0, slab_bytes = 0, bits_bytes = 0, pins_bytes = 0, stack_bytes = 0;
     int layout_rc = slime_pool_compute_layout(
         slot_count, slot_size, slot_align,
-        &eff_align, &stride, &slab_bytes, &bits_bytes, &stack_bytes
+        &eff_align, &stride, &slab_bytes, &bits_bytes, &pins_bytes, &stack_bytes
     );
     if (layout_rc != SLIME_ALLOC_OK) {
         return (SlimeAllocStatus)layout_rc;
@@ -1693,7 +1745,16 @@ SlimeAllocStatus slime_pool_init_fixed(
     if (off > cap || stack_bytes > cap - off) {
         return SLIME_ALLOC_OOM;
     }
-    size_t bits_off = off + stack_bytes;
+    size_t pins_base_addr = base + off + stack_bytes;
+    size_t pins_addr = slime_align_up(pins_base_addr, sizeof(uint32_t));
+    if (pins_addr == 0 && pins_base_addr != 0) {
+        return SLIME_ALLOC_OVERFLOW;
+    }
+    size_t pins_off = pins_addr - base;
+    if (pins_off > cap || pins_bytes > cap - pins_off) {
+        return SLIME_ALLOC_OOM;
+    }
+    size_t bits_off = pins_off + pins_bytes;
     if (bits_bytes > cap - bits_off) {
         return SLIME_ALLOC_OOM;
     }
@@ -1707,6 +1768,7 @@ SlimeAllocStatus slime_pool_init_fixed(
         return SLIME_ALLOC_OOM;
     }
     pool->free_stack = (size_t *)((uint8_t *)backing + off);
+    pool->slot_pins = (uint32_t *)((uint8_t *)backing + pins_off);
     pool->used_bits = (uint8_t *)backing + bits_off;
     pool->slab = (uint8_t *)backing + slab_off;
     pool->owns_memory = 0;
@@ -1777,6 +1839,9 @@ SlimeAllocStatus slime_pool_free(SlimePool *pool, void *ptr) {
         if (pool->live_count == 0) {
             return SLIME_ALLOC_DOUBLE_FREE;
         }
+        if (pool->live_count <= pool->pin_count) {
+            return SLIME_ALLOC_PINNED;
+        }
         pool->live_count -= 1;
         return SLIME_ALLOC_OK;
     }
@@ -1787,6 +1852,9 @@ SlimeAllocStatus slime_pool_free(SlimePool *pool, void *ptr) {
     uint8_t mask = (uint8_t)(1u << (idx % 8u));
     if ((pool->used_bits[idx / 8u] & mask) == 0) {
         return SLIME_ALLOC_DOUBLE_FREE;
+    }
+    if (pool->slot_pins && pool->slot_pins[idx] > 0) {
+        return SLIME_ALLOC_PINNED;
     }
     pool->used_bits[idx / 8u] &= (uint8_t)~mask;
     pool->free_stack[pool->free_top++] = idx;
@@ -1928,6 +1996,7 @@ SlimeAllocStatus slime_pin_buf(SlimeGrowBuf *buf, SlimePin *out_pin) {
     out_pin->len = buf->len * buf->elem_size;
     out_pin->align = buf->elem_align;
     out_pin->owner_pins = &buf->pin_count;
+    out_pin->slot_pins = 0;
     out_pin->active = 1;
     return SLIME_ALLOC_OK;
 }
@@ -1948,6 +2017,7 @@ SlimeAllocStatus slime_pin_arena(SlimeArena *arena, void *ptr, size_t len, size_
     out_pin->len = len;
     out_pin->align = eff_align;
     out_pin->owner_pins = &arena->pin_count;
+    out_pin->slot_pins = 0;
     out_pin->active = 1;
     return SLIME_ALLOC_OK;
 }
@@ -1956,6 +2026,7 @@ SlimeAllocStatus slime_pin_pool_slot(SlimePool *pool, void *slot, SlimePin *out_
     if (!pool || !slot || !out_pin) {
         return SLIME_ALLOC_INVALID_ARG;
     }
+    uint32_t *slot_pin = 0;
     if (pool->slot_size == 0) {
         if (slot != slime_zst_ptr(pool->slot_align) || pool->live_count == 0) {
             return SLIME_ALLOC_INVALID_ARG;
@@ -1969,12 +2040,17 @@ SlimeAllocStatus slime_pin_pool_slot(SlimePool *pool, void *slot, SlimePin *out_
         if ((pool->used_bits[idx / 8u] & mask) == 0) {
             return SLIME_ALLOC_INVALID_ARG;
         }
+        slot_pin = &pool->slot_pins[idx];
     }
     pool->pin_count += 1;
+    if (slot_pin) {
+        *slot_pin += 1;
+    }
     out_pin->ptr = slot;
     out_pin->len = pool->slot_size;
     out_pin->align = pool->slot_align;
     out_pin->owner_pins = &pool->pin_count;
+    out_pin->slot_pins = slot_pin;
     out_pin->active = 1;
     return SLIME_ALLOC_OK;
 }
@@ -1983,7 +2059,14 @@ SlimeAllocStatus slime_unpin(SlimePin *pin) {
     if (!pin || !pin->active || !pin->owner_pins || *pin->owner_pins == 0) {
         return SLIME_ALLOC_INVALID_ARG;
     }
+    if (pin->slot_pins && *pin->slot_pins == 0) {
+        return SLIME_ALLOC_INVALID_ARG;
+    }
     *pin->owner_pins -= 1;
+    if (pin->slot_pins) {
+        *pin->slot_pins -= 1;
+        pin->slot_pins = 0;
+    }
     pin->ptr = 0;
     pin->len = 0;
     pin->owner_pins = 0;

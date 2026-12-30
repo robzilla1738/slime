@@ -11,9 +11,148 @@
 
 #include "slime_rt.h"
 
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+static jmp_buf g_trap_jmp;
+static volatile int g_trap_code = 0;
+
+static void capture_trap(int32_t code, const char *msg, const char *file, uint32_t line) {
+    (void)msg;
+    (void)file;
+    (void)line;
+    g_trap_code = (int)code;
+    longjmp(g_trap_jmp, 1);
+}
+
+static _Alignas(16) uint8_t g_bad_realloc_buf[64];
+static void *bad_vt_alloc(void *ctx, size_t size, size_t align) {
+    (void)ctx; (void)size; (void)align;
+    return g_bad_realloc_buf;
+}
+static void *bad_vt_realloc(void *ctx, void *ptr, size_t old_sz, size_t new_sz, size_t align) {
+    (void)ctx; (void)ptr; (void)old_sz; (void)new_sz; (void)align;
+    /* Intentionally return misaligned (+1) pointer. */
+    return g_bad_realloc_buf + 1;
+}
+static void bad_vt_dealloc(void *ctx, void *ptr, size_t size, size_t align) {
+    (void)ctx; (void)ptr; (void)size; (void)align;
+}
+static const SlimeMemResourceVtable g_bad_realloc_vtable = {
+    bad_vt_alloc, bad_vt_realloc, bad_vt_dealloc
+};
+
+static void test_round2_regressions(SlimeMemResource def_res) {
+    SlimeAllocStatus st = SLIME_ALLOC_OK;
+
+    /* #1: slime_pool_free rejects pinned sized slots (per-slot) and pinned ZST pools. */
+    SlimePool pool;
+    slime_assert(slime_pool_init(&pool, def_res, 4, 16, 16) == SLIME_ALLOC_OK, "r2 pool init", __FILE__, __LINE__);
+    void *s0 = slime_pool_alloc(&pool, &st);
+    void *s1 = slime_pool_alloc(&pool, &st);
+    memset(s0, 0xAA, 16);
+    SlimePin pin0a, pin0b;
+    slime_assert(slime_pin_pool_slot(&pool, s0, &pin0a) == SLIME_ALLOC_OK, "r2 pin0a", __FILE__, __LINE__);
+    slime_assert(slime_pin_pool_slot(&pool, s0, &pin0b) == SLIME_ALLOC_OK, "r2 pin0b", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&pool, s0) == SLIME_ALLOC_PINNED, "r2 free pinned s0", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&pool, s1) == SLIME_ALLOC_OK, "r2 free unpinned s1", __FILE__, __LINE__);
+    slime_assert(slime_unpin(&pin0a) == SLIME_ALLOC_OK, "r2 unpin0a", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&pool, s0) == SLIME_ALLOC_PINNED, "r2 still pinned after 1 unpin", __FILE__, __LINE__);
+    slime_assert(slime_unpin(&pin0b) == SLIME_ALLOC_OK, "r2 unpin0b", __FILE__, __LINE__);
+    slime_assert(((uint8_t *)s0)[0] == 0xAA, "r2 pinned bytes preserved", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&pool, s0) == SLIME_ALLOC_OK, "r2 free unpinned s0", __FILE__, __LINE__);
+    slime_assert(slime_pool_destroy(&pool) == SLIME_ALLOC_OK, "r2 pool destroy", __FILE__, __LINE__);
+
+    SlimePool zpool;
+    slime_assert(slime_pool_init(&zpool, def_res, 2, 0, 32) == SLIME_ALLOC_OK, "r2 zpool init", __FILE__, __LINE__);
+    void *z0 = slime_pool_alloc(&zpool, &st);
+    void *z1 = slime_pool_alloc(&zpool, &st);
+    SlimePin zpin;
+    slime_assert(slime_pin_pool_slot(&zpool, z0, &zpin) == SLIME_ALLOC_OK, "r2 zpin", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&zpool, z1) == SLIME_ALLOC_OK, "r2 zfree spare", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&zpool, z0) == SLIME_ALLOC_PINNED, "r2 zfree pinned rejected", __FILE__, __LINE__);
+    slime_assert(slime_unpin(&zpin) == SLIME_ALLOC_OK, "r2 zunpin", __FILE__, __LINE__);
+    slime_assert(slime_pool_free(&zpool, z0) == SLIME_ALLOC_OK, "r2 zfree after unpin", __FILE__, __LINE__);
+    slime_assert(slime_pool_destroy(&zpool) == SLIME_ALLOC_OK, "r2 zpool destroy", __FILE__, __LINE__);
+
+    /* #2: slime_fixed_vt_realloc honors increased alignment on last_ptr. */
+    _Alignas(64) uint8_t fb_buf[256];
+    SlimeFixedBuffer fb;
+    slime_fixed_init(&fb, fb_buf, sizeof(fb_buf));
+    SlimeMemResource fres = slime_fixed_resource(&fb);
+    void *a = slime_res_alloc(&fres, 1, 1, &st);
+    void *b = slime_res_alloc(&fres, 3, 1, &st);
+    slime_assert(a != NULL && b != NULL && (((uintptr_t)b % 32) != 0), "r2 fb unaligned b", __FILE__, __LINE__);
+    memcpy(b, "XYZ", 3);
+    void *b2 = slime_res_realloc(&fres, b, 3, 16, 32, &st);
+    slime_assert(st == SLIME_ALLOC_OK && b2 != NULL && (((uintptr_t)b2 % 32) == 0),
+                 "r2 fb realloc honors align 32", __FILE__, __LINE__);
+    slime_assert(memcmp(b2, "XYZ", 3) == 0, "r2 fb realloc preserves bytes", __FILE__, __LINE__);
+
+    /* #7: double-free of non-top ptr in SlimeFixedBuffer does not corrupt live_allocs. */
+    slime_fixed_reset(&fb);
+    void *x = slime_res_alloc(&fres, 8, 8, &st);
+    void *y = slime_res_alloc(&fres, 8, 8, &st);
+    slime_assert(x != NULL && y != NULL && fb.live_allocs == 2, "r2 fb two live", __FILE__, __LINE__);
+    slime_res_free(&fres, x, 8, 8);
+    slime_res_free(&fres, x, 8, 8);
+    slime_assert(fb.live_allocs == 2, "r2 fb non-top double free leaves live_allocs=2", __FILE__, __LINE__);
+    slime_fixed_reset(&fb);
+    slime_assert(fb.live_allocs == 0, "r2 fb reset clears live_allocs", __FILE__, __LINE__);
+
+    /* #4: slime_res_realloc and slime_counting_vt_realloc reject misaligned custom realloc returns. */
+    SlimeMemResource bad_res = { NULL, &g_bad_realloc_vtable };
+    void *p = slime_res_alloc(&bad_res, 8, 8, &st);
+    slime_assert(p != NULL && st == SLIME_ALLOC_OK, "r2 bad_res alloc", __FILE__, __LINE__);
+    void *bad_next = slime_res_realloc(&bad_res, p, 8, 16, 16, &st);
+    slime_assert(bad_next == NULL && st == SLIME_ALLOC_INVALID_ALIGN, "r2 res_realloc rejects misalign", __FILE__, __LINE__);
+    SlimeCountingAlloc ca;
+    slime_counting_init(&ca, bad_res);
+    SlimeMemResource cres = slime_counting_resource(&ca);
+    void *cnext = slime_res_realloc(&cres, p, 8, 16, 16, &st);
+    slime_assert(cnext == NULL && st == SLIME_ALLOC_INVALID_ALIGN && ca.realloc_calls == 0 && ca.failed_calls == 1,
+                 "r2 counting res_realloc rejects misalign", __FILE__, __LINE__);
+    void *cdirect = cres.vtable->realloc(cres.ctx, p, 8, 16, 16);
+    slime_assert(cdirect == NULL && ca.realloc_calls == 0 && ca.failed_calls == 2,
+                 "r2 counting vt_realloc rejects misalign", __FILE__, __LINE__);
+
+    /* #5: slime_realloc(ptr, old, 0, bad_align) traps SLIME_TRAP_ALIGNMENT without freeing ptr. */
+    uint64_t live_before = slime_live_bytes();
+    void *hp = slime_alloc(16, 8);
+    memset(hp, 0x55, 16);
+    slime_set_trap_handler(capture_trap);
+    g_trap_code = 0;
+    if (setjmp(g_trap_jmp) == 0) {
+        (void)slime_realloc(hp, 16, 0, 3);
+        slime_assert(0, "r2 slime_realloc bad align must trap", __FILE__, __LINE__);
+    }
+    slime_set_trap_handler(NULL);
+    slime_assert(g_trap_code == SLIME_TRAP_ALIGNMENT, "r2 trap code alignment", __FILE__, __LINE__);
+    slime_assert(slime_live_bytes() == live_before + 16, "r2 ptr not freed on bad align", __FILE__, __LINE__);
+    slime_assert(((uint8_t *)hp)[0] == 0x55, "r2 ptr still live", __FILE__, __LINE__);
+    slime_free(hp, 16);
+
+    /* #8: slime_arena_alloc after slime_arena_destroy fails with SLIME_ALLOC_INVALID_ARG. */
+    slime_counting_init(&ca, def_res);
+    SlimeArena arena;
+    slime_assert(slime_arena_init(&arena, slime_counting_resource(&ca), 128) == SLIME_ALLOC_OK,
+                 "r2 arena init", __FILE__, __LINE__);
+    slime_assert(slime_arena_destroy(&arena) == SLIME_ALLOC_OK, "r2 arena destroy", __FILE__, __LINE__);
+    uint64_t ops_after_destroy = ca.op_seq;
+    void *dead = slime_arena_alloc(&arena, 16, 8, &st);
+    slime_assert(dead == NULL && st == SLIME_ALLOC_INVALID_ARG && ca.op_seq == ops_after_destroy,
+                 "r2 destroyed chained arena rejects alloc", __FILE__, __LINE__);
+    void *dead_z = slime_arena_alloc(&arena, 0, 8, &st);
+    slime_assert(dead_z == NULL && st == SLIME_ALLOC_INVALID_ARG,
+                 "r2 destroyed chained arena rejects zst alloc", __FILE__, __LINE__);
+    slime_assert(slime_arena_init_fixed(&arena, fb_buf, sizeof(fb_buf)) == SLIME_ALLOC_OK,
+                 "r2 fixed arena init", __FILE__, __LINE__);
+    slime_assert(slime_arena_destroy(&arena) == SLIME_ALLOC_OK, "r2 fixed arena destroy", __FILE__, __LINE__);
+    slime_assert(slime_arena_alloc(&arena, 8, 8, &st) == NULL && st == SLIME_ALLOC_INVALID_ARG,
+                 "r2 destroyed fixed arena rejects alloc", __FILE__, __LINE__);
+}
 
 typedef struct DtorLog {
     int count;
@@ -182,7 +321,8 @@ int main(void) {
     SlimeFixedBuffer fb;
     slime_fixed_init(&fb, backing, sizeof(backing));
     (void)run_workload(slime_fixed_resource(&fb), 1);
-    slime_assert(fb.live_allocs == 0, "fixed buffer leaked allocs", __FILE__, __LINE__);
+    slime_fixed_reset(&fb);
+    slime_assert(fb.live_allocs == 0, "fixed buffer reset clears allocs", __FILE__, __LINE__);
 
     /* C. Counting allocator wrapping default allocator: baseline count. */
     SlimeCountingAlloc ca;
@@ -218,6 +358,7 @@ int main(void) {
     slime_assert(slime_buf_drop(&zb) == SLIME_ALLOC_OK, "zb drop", __FILE__, __LINE__);
     slime_assert(ca.op_seq == 0 && ca.alloc_calls == 0 && ca.free_calls == 0, "ZST must do 0 allocs", __FILE__, __LINE__);
 
+    test_round2_regressions(def_res);
     printf("All L11 memory resource tests passed (swept %llu fault points).\n", (unsigned long long)total_ops);
     return 0;
 }

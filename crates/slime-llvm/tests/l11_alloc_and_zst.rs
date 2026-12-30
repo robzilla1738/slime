@@ -570,3 +570,28 @@ int main(void) {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn l11_wasm32_try_alloc_reuses_free_list() {
+    let m = pair_containers_module();
+    let opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapCode,
+        ..Default::default()
+    };
+    let emitted = emit_module(&m, &opts).expect("emit wasm32 pair_grow");
+    let body = fn_body(&emitted.llvm_ir, "__slime_try_alloc");
+    assert!(
+        body.contains("@__slime_free_head"),
+        "wasm32 @__slime_try_alloc must reuse @__slime_free_head:\n{body}"
+    );
+    assert!(
+        body.contains("@__slime_try_alloc_aligned"),
+        "wasm32 @__slime_try_alloc must fall back to @__slime_try_alloc_aligned:\n{body}"
+    );
+    assert!(
+        !body.contains("@__slime_trap"),
+        "wasm32 @__slime_try_alloc must not trap:\n{body}"
+    );
+}

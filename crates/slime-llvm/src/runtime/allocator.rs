@@ -126,16 +126,45 @@ round:
   %padded = add i64 %payload, 15
   %aligned = and i64 %padded, -8
   %oversize = icmp ugt i64 %aligned, 4294967295
-  br i1 %oversize, label %fail, label %alloc
-alloc:
+  br i1 %oversize, label %fail, label %search
+search:
   %need = trunc i64 %aligned to i32
+  br label %scan
+scan:
+  %link = phi ptr [ @__slime_free_head, %search ], [ %block, %size ]
+  %block = load ptr, ptr %link, align 4
+  %empty = icmp eq ptr %block, null
+  br i1 %empty, label %grow, label %size
+size:
+  %size_ptr = getelementptr %slime.Block, ptr %block, i32 0, i32 1
+  %capacity = load i32, ptr %size_ptr, align 4
+  %fits = icmp uge i32 %capacity, %need
+  br i1 %fits, label %reuse, label %scan
+reuse:
+  %after = load ptr, ptr %block, align 4
+  %spare = sub i32 %capacity, %need
+  %split = icmp uge i32 %spare, 16
+  br i1 %split, label %divide, label %whole
+divide:
+  %tail = getelementptr i8, ptr %block, i32 %need
+  %tail_size = getelementptr %slime.Block, ptr %tail, i32 0, i32 1
+  store i32 %spare, ptr %tail_size, align 4
+  store ptr %after, ptr %tail, align 4
+  store ptr %tail, ptr %link, align 4
+  br label %finish
+whole:
+  store ptr %after, ptr %link, align 4
+  br label %finish
+grow:
   %fresh = call ptr @__slime_try_alloc_aligned(i64 %aligned, i32 8)
   %null = icmp eq ptr %fresh, null
   br i1 %null, label %fail, label %finish
 finish:
-  %header = getelementptr %slime.Block, ptr %fresh, i32 0, i32 1
-  store i32 %need, ptr %header, align 4
-  %data = getelementptr %slime.Block, ptr %fresh, i32 1
+  %base = phi ptr [ %fresh, %grow ], [ %block, %whole ], [ %block, %divide ]
+  %length = phi i32 [ %need, %grow ], [ %capacity, %whole ], [ %need, %divide ]
+  %header = getelementptr %slime.Block, ptr %base, i32 0, i32 1
+  store i32 %length, ptr %header, align 4
+  %data = getelementptr %slime.Block, ptr %base, i32 1
   ret ptr %data
 fail:
   ret ptr null

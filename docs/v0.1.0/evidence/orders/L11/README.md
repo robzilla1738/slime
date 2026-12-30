@@ -1,7 +1,7 @@
 # L11 — Make allocation an explicit choice
 
 **Agent:** `l11-builder`
-**Base:** `v0.1.0/integration` at `24f28042fcb1ac0a133b5f6eb8b3665ed67840f8`
+**Base:** `v0.1.0/integration` at `24f28042fcb1ac0a133b5f6eb8b3665ed67840f8` (merged latest `origin/v0.1.0/integration` `c1e77ac7a651f90a87e7c4176841f7c97b4bfc58` in Round 2)
 **Work branch:** `v0.1.0/work/L11-make-allocation-an-explicit-choice`
 **Proof-first failing commit:** `f94bca42d55b0330381a03d842d02348c99e957b`
 **Measured implementation commit:** `b8b969b3e5e6af967fabe56159e4393a427ef250`
@@ -135,4 +135,52 @@ All 8 `shop` `object_bytes` entries are byte-for-byte identical in size (`+0 B`)
 
 - **Surface `.slime` allocator-parameter syntax:** passing `alloc: Alloc` directly in `.slime` function signatures and `arena`/`pool` block syntax remains **proposed** (blocked on `D03`'s grammar/checker/HIR ownership). Shipped L11 deliverables live in the freestanding C11 runtime, LLVM IR, VM, Cranelift, and cost-report layers.
 - **Pre-existing `gen_slime_binding.py` failure:** `runtime/contracts/gen_slime_binding.py --write` fails on `missing record definition for slime_http_config_v1_t` (pre-existing on `24f28042`, outside `slime-rt-c`), so `runtime/slime-rt-bindings/src/lib.slime` was not modified.
-- **Quiet-machine & cross-platform evidence:** quiet-host `ci_perf_guard.py` timing rerun (`A17`), Linux/Windows CI jobs, and full scorecard campaigns (`A01`–`A04`, `A14`, `A17`) were not executed in this macOS session.
+- **Quiet-machine & cross-platform evidence:** quiet-host `ci_perf_guard.py` timing rerun (`A17`), Round 2 release size re-measure (tiny Round 2 delta in `slime-rt-c`, wasm32 `@__slime_try_alloc`, `ColumnsInstance::try_reserve`, and `ownership_cost_sites`), Linux/Windows CI jobs, and full scorecard campaigns (`A01`–`A04`, `A14`, `A17`) were not executed in this macOS session.
+
+## Round 2 review fixes (after blind adversarial review of `129aed73`)
+
+Merged latest `origin/v0.1.0/integration` (`c1e77ac7a651f90a87e7c4176841f7c97b4bfc58`) and fixed all 10 review defects plus doc clarifications, each backed by regression tests:
+
+1. **HIGH — `slime_pool_free` rejects pinned slots (sized + ZST):** added per-slot `slot_pins` array to `SlimePool` (`meta` layout in `slime_pool_compute_layout` / `slime_pool_init` / `slime_pool_init_fixed`) and `slot_pins` back-pointer on `SlimePin`; sized pools reject freeing any slot with `slot_pins[idx] > 0` (`SLIME_ALLOC_PINNED`) while allowing unpinned siblings to free; ZST pools reject freeing when `live_count <= pin_count`.
+2. **HIGH — `slime_fixed_vt_realloc` honors increased alignment on `last_ptr`:** checks `((uintptr_t)ptr & (eff_align - 1)) == 0` (plus `ptr != NULL`) before taking the in-place fast path, otherwise allocates an aligned replacement, copies, and preserves bytes.
+3. **HIGH — `wasm32` `@__slime_try_alloc` reuses `@__slime_free_head`:** mirrors `@__slime_alloc`'s free-list scan/split/reuse before falling back to `@__slime_try_alloc_aligned` (no trap, `nounwind #0`).
+4. **MEDIUM — `slime_res_realloc` and `slime_counting_vt_realloc` validate custom `vtable->realloc` alignment:** rejects misaligned returns with `SLIME_ALLOC_INVALID_ALIGN` (freeing `next` only when `next != ptr`); routes counting realloc through `slime_res_realloc` via `slime_counting_vt_realloc_impl` so direct vtable calls return `NULL` without inflating counters and `slime_res_realloc` preserves `SLIME_ALLOC_INVALID_ALIGN` with zero new struct fields.
+5. **MEDIUM — `slime_realloc(ptr, old, 0, bad_align)` traps `SLIME_TRAP_ALIGNMENT` before freeing `ptr`.**
+6. **MEDIUM — `slime_bump_reset` rejects forward resets (`mark > bump->offset || mark > bump->cap`) with `SLIME_TRAP_BOUNDS`.**
+7. **MEDIUM — `slime_fixed_vt_dealloc` only decrements `live_allocs` on `ptr && ptr == fb->last_ptr`:** non-top frees are no-ops until `slime_fixed_reset` so double-freeing a non-top pointer cannot corrupt `live_allocs`.
+8. **MEDIUM — `slime_arena_destroy` clears `backing`, `default_block_size`, and `is_fixed`**, and `slime_arena_alloc` rejects destroyed chained/fixed arenas (including `size == 0`) with `SLIME_ALLOC_INVALID_ARG`.
+9. **MEDIUM — `slime-vm` `ColumnsInstance::try_reserve` uses `checked_mul(2)`** falling back to exact `needed` on doubling overflow, matching `slime-llvm` `columns.rs`.
+10. **MEDIUM — `ownership_cost_sites` scans `Terminator::Call.args` and `Terminator::Return.value`** using `crate::verify::place_type`, surfacing `large_copy` on by-value calls/returns.
+11. **Docs (`docs/spec/02-memory-and-tables.md` §7):** clarified legacy `slime_alloc(0, align)` returning `NULL` vs `slime_try_alloc`/`slime_res_alloc`/`slime_bump_alloc`/`slime_arena_alloc`/`slime_pool_alloc` sentinel, `SlimeFixedBuffer` bump dealloc semantics, `SlimeArena.high_water` single-block semantics, and `table.try_reserve` not growing `slots_cap`.
+
+Round 2 verification commands & results:
+
+```sh
+python3 runtime/tools/amalgamate.py --write
+python3 runtime/tools/amalgamate.py --check
+python3 -c "import sys; from pathlib import Path; sys.path.insert(0, 'runtime/contracts'); import check_contracts; errs = check_contracts.validate(Path('.'), run_clang=True, check_binding=False, check_amalgamation=True); print('contract_errors:', errs); sys.exit(1 if errs else 0)"
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O2 runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_slime_rt.c -o /tmp/l11_r2/test_slime_rt && /tmp/l11_r2/test_slime_rt
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O2 runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_l11_bump_zst.c -o /tmp/l11_r2/test_l11_bump_zst && /tmp/l11_r2/test_l11_bump_zst
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O2 runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_l11_memory.c -o /tmp/l11_r2/test_l11_memory && /tmp/l11_r2/test_l11_memory
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_l11_memory.c -o /tmp/l11_r2/test_l11_memory_san && /tmp/l11_r2/test_l11_memory_san
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_l11_bump_zst.c -o /tmp/l11_r2/test_l11_bump_zst_san && /tmp/l11_r2/test_l11_bump_zst_san
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=thread runtime/slime-rt-c/slime_rt.c runtime/slime-rt-c/test_l11_memory.c -o /tmp/l11_r2/test_l11_memory_tsan && /tmp/l11_r2/test_l11_memory_tsan
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O2 -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-c/slime_rt.c -o /tmp/l11_r2/slime_rt_fs.o && test -z "$(nm -u /tmp/l11_r2/slime_rt_fs.o)"
+clang++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ runtime/slime-rt-c/slime_rt.h
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-llvm --lib --test l11_alloc_and_zst --test codegen_opt --test t10_shared_dyn_closures_llvm --test t14_native_record_link
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-vm --lib --test vm_tests --test l11_fallible_growth
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-mir --lib
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-cranelift --lib
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-interop --test cost_report_tests --test l11_cost_visibility
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-db --test l11_ownership_costs
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-cli --test cost_parity --test host_allocator
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+- `amalgamate.py --check`: `runtime amalgamations fresh: 10 files`; `check_contracts`: `[]`.
+- C11 (`-O2`, ASan+UBSan, TSan), `test_slime_rt.c`, `test_l11_bump_zst.c` (incl. forward-reset trap), `test_l11_memory.c` (9 fault points + Round 2 regressions for #1, #2, #4, #5, #7, #8): all passed; freestanding `nm -u` empty; C++17 header OK.
+- Rust tests: `slime-llvm` (lib `24/24`, `codegen_opt` `12/12`, `l11_alloc_and_zst` `6/6`, `t10_shared_dyn_closures_llvm` `2/2`, `t14_native_record_link` `2/2`), `slime-vm` (lib `6/6`, `l11_fallible_growth` `5/5`, `vm_tests` `5/5`), `slime-mir` lib `18/18`, `slime-cranelift` lib `19/19`, `slime-interop` (`cost_report_tests` `7/7`, `l11_cost_visibility` `4/4`), `slime-db` `l11_ownership_costs` `1/1`, `slime-cli` (`cost_parity` `3/3`, `host_allocator` `1/1`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: clean; `check_docs_codeblocks.sh`: `92/92` OK.

@@ -90,6 +90,9 @@ void *slime_try_realloc(void *ptr, size_t old_size, size_t new_size, size_t alig
 }
 
 void *slime_realloc(void *ptr, size_t old_size, size_t new_size, size_t align) {
+    if (align != 0 && !slime_is_pow2(align)) {
+        slime_trap(SLIME_TRAP_ALIGNMENT);
+    }
     if (!ptr) {
         return slime_alloc(new_size, align);
     }
@@ -99,7 +102,7 @@ void *slime_realloc(void *ptr, size_t old_size, size_t new_size, size_t align) {
     }
     void *next = slime_try_realloc(ptr, old_size, new_size, align);
     if (!next) {
-        slime_trap(align != 0 && !slime_is_pow2(align) ? SLIME_TRAP_ALIGNMENT : SLIME_TRAP_OOM);
+        slime_trap(SLIME_TRAP_OOM);
     }
     return next;
 }

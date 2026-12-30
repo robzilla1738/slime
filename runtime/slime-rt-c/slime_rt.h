@@ -104,7 +104,9 @@ typedef struct SlimeMemResource {
     const SlimeMemResourceVtable *vtable;
 } SlimeMemResource;
 
-/* Caller-backed fixed-buffer allocator (zero heap, zero globals). */
+/* Caller-backed fixed-buffer bump allocator (zero heap, zero globals).
+ * Tracks and reclaims only the top allocation (`last_ptr`); non-top deallocs
+ * are no-ops until `slime_fixed_reset`. */
 typedef struct SlimeFixedBuffer {
     uint8_t *base;
     size_t   cap;
@@ -171,6 +173,7 @@ typedef struct SlimePool {
     SlimeMemResource backing;
     uint8_t  *slab;
     uint8_t  *used_bits;
+    uint32_t *slot_pins;
     size_t   *free_stack;
     size_t    slab_alloc_size;
     size_t    slab_alloc_align;
@@ -204,6 +207,7 @@ typedef struct SlimePin {
     size_t    len;
     size_t    align;
     uint32_t *owner_pins;
+    uint32_t *slot_pins;
     uint32_t  active;
 } SlimePin;
 

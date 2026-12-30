@@ -48,7 +48,7 @@ void *slime_bump_alloc(SlimeBump *bump, size_t size, size_t align) {
 }
 
 void slime_bump_reset(SlimeBump *bump, size_t mark) {
-    if (!bump || mark > bump->cap) {
+    if (!bump || mark > bump->offset || mark > bump->cap) {
         slime_trap(SLIME_TRAP_BOUNDS);
     }
     bump->offset = mark;

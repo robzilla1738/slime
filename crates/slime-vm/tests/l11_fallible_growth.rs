@@ -53,3 +53,18 @@ fn l11_zst_columns_push_does_not_report_heap_allocation() {
     assert_eq!(cols.len(), 1);
     assert_eq!(cols.get_at(0).expect("get"), Value::Unit);
 }
+
+#[test]
+fn l11_columns_try_reserve_falls_back_to_needed_on_doubling_overflow() {
+    let half = u32::MAX / 2 + 1;
+    let mut cols = ColumnsInstance::new(None, vec![("u".into(), Type::Unit)], 0);
+    cols.len = half;
+    cols.capacity = half;
+    let did_alloc = cols.try_reserve(1).expect("reserve past doubling overflow");
+    assert!(!did_alloc);
+    assert_eq!(
+        cols.capacity,
+        half + 1,
+        "must fall back to exact needed capacity, not saturate to u32::MAX"
+    );
+}

@@ -14,6 +14,14 @@ pub fn copy_big(b: Big) -> u64 {
     c.data[0usize]
 }
 
+fn take_big(b: Big) -> u64 {
+    b.data[0usize]
+}
+
+pub fn pass_big_by_value(b: Big) -> u64 {
+    take_big(b)
+}
+
 pub fn use_shared(x: i32) -> i32 {
     let s = Shared.new(take x)
     let s2 = s.clone()
@@ -44,5 +52,12 @@ pub fn use_pair_alias(mut t: table<Item>, a: Id<Item>, b: Id<Item>) {
     assert!(
         json.contains("\"kind\":\"runtime_alias_check\""),
         "expected runtime alias check cost in:\n{json}"
+    );
+    let call_json = prog
+        .allocations(Some("pass_big_by_value"), None, true)
+        .expect("allocations pass_big_by_value");
+    assert!(
+        call_json.contains("\"kind\":\"large_copy\""),
+        "expected large_copy cost for pass_big_by_value call arg in:\n{call_json}"
     );
 }

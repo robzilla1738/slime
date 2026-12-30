@@ -432,26 +432,31 @@ pub fn ownership_cost_sites(module: &Module, func: &Function) -> Vec<OwnershipCo
         _ => {}
     }
 
+    let push_large_copy = |sites: &mut Vec<OwnershipCostSite>, operand: &Operand, span: Span| {
+        if let Operand::Copy(src) = operand {
+            if let Ok((ty, _)) = crate::verify::place_type(module, func, src) {
+                if let Some(bytes) = mir_type_bytes_est(module, &ty, 0) {
+                    if bytes > 64 && !matches!(ty, crate::Type::Ref { .. }) {
+                        sites.push(OwnershipCostSite {
+                            kind: OwnershipCostKind::LargeCopy,
+                            op: "LargeValueCopy",
+                            estimated_bytes: Some(bytes),
+                            allocates: false,
+                            atomic: false,
+                            note: "Copies >64 bytes by value; prefer passing a view or mut borrow.",
+                            span,
+                        });
+                    }
+                }
+            }
+        }
+    };
+
     for block in &func.blocks {
         for stmt in &block.stmts {
             match stmt {
-                Statement::Assign { place, rvalue, span } => match rvalue {
-                    Rvalue::Use(Operand::Copy(_)) => {
-                        let ty = &func.locals[place.local.index()].ty;
-                        if let Some(bytes) = mir_type_bytes_est(module, ty, 0) {
-                            if bytes > 64 && !matches!(ty, crate::Type::Ref { .. }) {
-                                sites.push(OwnershipCostSite {
-                                    kind: OwnershipCostKind::LargeCopy,
-                                    op: "LargeValueCopy",
-                                    estimated_bytes: Some(bytes),
-                                    allocates: false,
-                                    atomic: false,
-                                    note: "Copies >64 bytes by value; prefer passing a view or mut borrow.",
-                                    span: *span,
-                                });
-                            }
-                        }
-                    }
+                Statement::Assign { rvalue, span, .. } => match rvalue {
+                    Rvalue::Use(op @ Operand::Copy(_)) => push_large_copy(&mut sites, op, *span),
                     Rvalue::Borrow { .. }
                     | Rvalue::BufferView { .. }
                     | Rvalue::FreezeBuffer { .. }
@@ -505,6 +510,17 @@ pub fn ownership_cost_sites(module: &Module, func: &Function) -> Vec<OwnershipCo
                 }),
                 _ => {}
             }
+        }
+        match &block.terminator {
+            Terminator::Call { args, span, .. } => {
+                for arg in args {
+                    push_large_copy(&mut sites, arg, *span);
+                }
+            }
+            Terminator::Return { value, span } => {
+                push_large_copy(&mut sites, value, *span);
+            }
+            _ => {}
         }
     }
     sites
