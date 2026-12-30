@@ -511,6 +511,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
    "reviewer": "s03-reviewer"
   },
+  "S08": {
+   "at": "2026-12-30T20:01:28Z",
+   "author": "s08-builder",
+   "commit": "68a4dfa6b4cb419a6df24b2af0dc4a13c1157eed",
+   "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
+   "reviewer": "s08-reviewer"
+  },
   "T01": {
    "at": "2026-12-30T07:14:18Z",
    "author": "t01-builder",
@@ -927,23 +934,6 @@
     "crates/slime-mir/tests/b03_planted_faults.rs",
     "crates/slime-mir/tests/b03_profile_pgo.rs",
     "docs/v0.1.0/evidence/orders/B03"
-   ]
-  },
-  "S08": {
-   "agent": "s08-builder",
-   "branch": "v0.1.0/work/S08-make-a-second-machine-a-normal-target",
-   "commit": "7e8f46b3f4f8e6f6942c17977f25e99b263df38a",
-   "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
-   "returned": "PR #161 (69793739) returned with 8 live-reproduced defects on Linux x86-64: (1) P0 fragile timeout string match (detail.contains('timed out')/'WouldBlock') breaks Linux EAGAIN ('os error 11'), aborting healthy 120ms RPCs at 50ms, causing serve_connection to cancel live RPCs at 100ms (failed s08_distributed_rpc::three_process_sigkill and blind storm/crash tests), and ignoring io_timeout until deadline where 'timed out' matches; (2) P0 verify_and_replay_offline fails open (ExactMatch) on 6 attacks (missing worker leaf log, deleted HandlerDecision, empty OwnershipTransfer.replay_input, conflicting parent_span_id, conflicting WalCommit digests, mismatched ClientRecv result_digest); (3) P1 IdempotencyStore compaction cutoff bypassed by client_created_ms==0; (4) P1 failed handler permanently burns/persists ownership epoch without rollback; (5) P1 OwnershipLedger/OwnershipToken saturating_add(1) allows epoch=u64::MAX reuse/double-spend; (6) P1 RpcV2Client accepts mismatched server_version.major and spoofed Ok request_id==0; (7) P2 VersionedMessage::decode accepts duplicate TLV tags; (8) P2 dispatch_stream ignores pre-cancelled token on empty streams.",
-   "since": "2026-12-30T19:25:14Z",
-   "submitted": "2026-12-30T19:57:52Z",
-   "writes": [
-    "crates/slime-net/src/rpc",
-    "crates/slime-net/src/rpc.rs",
-    "crates/slime-net/tests/s08_distributed_rpc.rs",
-    "crates/slime-replay/tests/s08_w05_split_order.rs",
-    "docs/v0.1.0/evidence/orders/S08",
-    "packages/rpc"
    ]
   },
   "X07": {
