@@ -419,7 +419,7 @@
    "agent": "d03-builder",
    "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
    "since": "2026-12-30T10:00:16Z",
-   "until": "2026-12-30T22:55:40Z",
+   "until": "2026-12-30T22:57:25Z",
    "writes": [
     "crates/slime-check/src/calls/methods.rs",
     "crates/slime-check/src/calls/mod.rs",
@@ -435,6 +435,7 @@
     "crates/slime-check/src/errors/mod.rs",
     "crates/slime-check/src/generics/mod.rs",
     "crates/slime-check/src/gpu_exclusivity.rs",
+    "crates/slime-check/src/gpu_stages.rs",
     "crates/slime-check/src/layout/aliases.rs",
     "crates/slime-check/src/layout/contracts.rs",
     "crates/slime-check/src/linear.rs",
