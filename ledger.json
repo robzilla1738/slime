@@ -368,6 +368,17 @@
     "docs/spec/01-grammar-and-types.md"
    ]
   },
+  "T01": {
+   "agent": "t01-builder",
+   "branch": "v0.1.0/work/T01-give-execution-stable-identities",
+   "since": "2026-12-30T06:44:55Z",
+   "until": "2026-12-30T18:44:55Z",
+   "writes": [
+    "crates/slime-replay/src/identity.rs",
+    "crates/slime-replay/src/request_run.rs",
+    "docs/v0.1.0/evidence/orders/T01/README.md"
+   ]
+  },
   "T08": {
    "agent": "t08-builder",
    "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
