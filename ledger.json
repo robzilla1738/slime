@@ -394,30 +394,6 @@
   }
  },
  "active": {
-  "D03": {
-   "agent": "d03-builder",
-   "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
-   "since": "2026-12-30T09:50:45Z",
-   "until": "2026-12-30T21:50:45Z",
-   "writes": [
-    "crates/slime-check/src/linear.rs",
-    "crates/slime-check/src/output/scan.rs",
-    "crates/slime-db/src/hash.rs",
-    "crates/slime-hir/src/forms/item/functions.rs",
-    "crates/slime-hir/src/forms/item/mod.rs",
-    "crates/slime-hir/src/hir/items.rs",
-    "crates/slime-lower/src/calls/direct.rs",
-    "crates/slime-lower/src/patterns/collect.rs",
-    "crates/slime-lower/src/sort.rs",
-    "crates/slime-syntax/src/format/ty.rs",
-    "crates/slime-syntax/src/forms/expression/loops.rs",
-    "crates/slime-syntax/src/forms/expression/primary.rs",
-    "crates/slime-syntax/src/forms/item/functions.rs",
-    "crates/slime-syntax/src/forms/type/mod.rs",
-    "crates/slime-syntax/src/lexer.rs",
-    "crates/slime-syntax/src/token.rs"
-   ]
-  },
   "L03": {
    "agent": "l03-builder",
    "branch": "v0.1.0/work/L03-make-recursive-structures-ordinary",
