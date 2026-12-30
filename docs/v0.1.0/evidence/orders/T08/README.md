@@ -192,6 +192,52 @@ Surviving faults (10, kept visible in denominator): `F105`–`F112` (`crates/sli
 | A26 | Exact build SHAs, artifact SHA-256s, and surviving mutations disclosed openly. | Independent team incident/upgrade drill remains external. |
 | A43 | Planted faults across 10 compiler passes caught at `99.66%` (2,956/2,966) and shrunk deterministically twice on a fresh Linux host. | Continuous CI fault-detection latency tracking belongs to Q02. |
 
+## Round 2 review defects from `7cd34970` (#160) and root-cause fixes (`83991f7a`)
+
+Reviewer `t08-reviewer` returned `7cd34970` (PR #67) with 6 defects plus 2 non-blocking suggestions. Merged `origin/v0.1.0/integration` at `1c110baa480806c585b912ed16882696839fc353` (PR #64 `std-prune`, zero conflicts) and fixed every item in `83991f7a81174bb65d3c642b529df23c0263fba0`:
+
+1. **`normalize_slime_for_dedup` string-aware comment stripping (`lang_gen.rs`):** Added `strip_line_comment` tracking string quotes and escapes so `"http://a.example"` and `"http://b.example"` stay distinct while trailing `//` comments outside literals are stripped.
+2. **Lexical scoping across `If` branches (`lang_gen.rs`):** Split `eval_block` from `eval_stmts` with a declaration undo frame (`EvalState.scopes`) so inner `let x = 99` shadows never leak out while outer `mut` mutations and root `result_var` stay intact. Cloned `views` per branch in `render_core_stmts`.
+3. **Exact first-mismatch preservation in all 4 shrinkers (`lang_gen.rs`):**
+   - `shrink_core_positive` / `shrink_core_rejected`: `obs_same_kind_and_slot` now requires exact equality (`cand == Some(target)`).
+   - `shrink_task_schedule`: preserves exact `(expected, actual)` on `Trap`, `Delivered` (ignoring shifted index), and `Parked`.
+   - `shrink_api_sequence`: preserves exact `expected` and `actual` values (ignoring shifted step).
+   - `shrink_edit_sequence`: preserves exact `(item, clean_digest, cached_digest)`.
+   - Existing seeded-fault reproducers remain short under strict exact equality: `ReverseDropOrder` `<= 5` stmts, `LostWakeup` `<= 6` ops, `StaleSignature` `<= 2` edits (keeping the `AddStructField` that enters `caller`'s digest).
+4. **Real-compiler alignment (`lang_gen.rs`, `t08_prop_identity.rs`):**
+   - `render_core_stmts` emits `let mut {dst} = {src}.as_mut_slice()` and drops the dead `// borrow` comment on `BorrowPairField` (with comment documenting direct place projection lowering).
+   - `CoreRejectKind::MoveWhileBorrowed` and `check_core` updated from `E0409` to `E0404` matching real `slime check --json` (`cannot move b0 while v0 holds an active borrowed view of b0`). `t08_prop_identity` now asserts exact `rej.expected_code` for all 5 reject kinds plus a real `mut_slice` VM execution.
+   - Replaced the file-only signature test with `stale_cache_signature_edit_matches_cold_slime_db` comparing warm incremental `slime_db::SlimeDb` diagnostics against a fresh cold `SlimeDb` (`let _r = leaf(5i32)`). Bonus note: during development, `SlimeDb` returned `[]` on both warm and cold for an arity mismatch inside `println("{leaf(5i32)}")` format-string interpolation (follow-up noted for `B02`/`D02`).
+5. **String brace/quote/backslash escaping (`prop.rs`, `lang_gen.rs`):** Escaped `{` -> `{{` and `}` -> `}}` in `pub(crate) fn write_escaped_slime_string` and reused it in `render_api_sequence_to_slime` (`MapInsert`, `MapGet`, `MapRemove`, `StrAppend`). Verified `"{foo} {} \" \\"` runs cleanly in both API-sequence VM execution and `render_regression_test`.
+6. **General trap-token extraction (`crates/slime-fuzz/src/shrink.rs`):** Parsed located `<file>:<line>:<col>: <TrapName>` tokens generally, added all 17 `TrapCode` variants plus `StepLimit`/`NullPointer`/`ChannelClosed`/`StackOverflow`, and skipped path tokens containing `/` or `\` so `/tmp/run_E0/main.slime` never shadows `Panic`/`StepLimit`/`MissingCapability`.
+7. **Non-blocking improvements:** Switched `prop_test.rs:345` to `ShrinkConfig::deterministic(4096)` (no wall-clock dependence in CLI `forall` shrinking); `TaskSchedOp::Cancel` now also unparks the cancelled target receiver unless `LostWakeup` is seeded.
+
+### Round 2 verification (`83991f7a` on merged `1c110baa`, macOS ARM64 `rustc 1.100.1`)
+
+```sh
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:$HOME/.cargo/bin:$PATH"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test --locked -p slime-replay --test prop_tests --test t08_generators
+cargo test --locked -p slime-fuzz --test t08_shrink_identity --test review_shrink --test fuzz_suite
+cargo test --locked -p slime-cli --test t08_prop_identity --test forall_prop_e2e
+cargo run --locked -p slime-fuzz -- features --seed 20261228 --table conformance/table.toml
+cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check origin/v0.1.0/integration...HEAD
+```
+
+Observed results:
+- `slime-replay`: `prop_tests` 6/6 (`0.00s`), `t08_generators` 9/9 (`0.00s`)
+- `slime-fuzz`: `fuzz_suite` 17/17 (`4.56s`), `review_shrink` 1/1 (`0.04s`), `t08_shrink_identity` 2/2 (`0.00s`)
+- `slime-cli`: `forall_prop_e2e` 5/5 (`3.83s`), `t08_prop_identity` 7/7 (`5.56s`)
+- `slime-fuzz features --table conformance/table.toml`: `70/70` feature rows mapped and covered (`1,048` rows, `978` library cases, `12` gaps)
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: exit `0`, 0 warnings (`17.29s`)
+- `bash tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks`
+- `swarm.py verify --against origin/v0.1.0/integration`: clean (`427 source items traced, none left over`)
+- `git diff --check`: clean
+- Note: the Linux x86-64 2,956/2,966 planted-fault campaign, executed H04 audit, `slime-wasm` 10/10, and 2× `F229` shrink stability below ran at `daadc51e`; no compiler pass crate or `fault_inject.py` runner logic changed in `83991f7a`.
+
 ## Costs and remaining risks
 
 - **Build & run costs (Linux `bx_2dvrgabx`, 6 Cargo jobs):** release `slime` + `slime-fuzz` `2m55s`; instrumented mutant compiler `4m26s`; 2,966-fault campaign `3m56s` (`236.2s`); executed H04 4-positive 5-engine sweep `44.9s`; `t08_generators` `0.00s`; `t08_prop_identity` `3.10s`.
