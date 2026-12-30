@@ -238,3 +238,79 @@ Fixed all **9** defects found by `p07-closure-rev` on PR #124 (`e13c25c1`), plus
    - Live OpenJDK 11 `java -Xcheck:jni` (500 iterations of `Str` + `Bool(2)` + `null` struct `IllegalArgumentException`) -> `JNI_XCHECK_OK (0 WARNINGs)`.
    - Gates (Linux): `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95**, `git diff --check` clean.
    - Note: macOS ARM64 was intentionally not re-run in Round 2 due to the active `#840` macOS memory throttle (`target/` and `.slime/` remain absent).
+
+## Round 5 closure2 pass (`v0.1.0/opt-p07-closure2`, merged `origin/v0.1.0/integration` @ `e1f97dc3`)
+
+Closed the remaining agent-addressable `I01`, `I02`, and `I06` gaps (all heavy builds, sanitizers, tests, and OSS C++ suites run on Linux x86-64 `boat.dev --from slime-v010-base`, kernel `7.0.0-44-generic`, Ubuntu Clang `23.1.8`; zero local macOS builds per `#840`):
+
+1. **`I01` OS fs/net/exec sandbox confinement (`runtime/slime-rt-abi/slime_sandbox.{h,c}`, `tests/test_p07_runtime.c`, `tests/p07_review_runtime_adversarial.c`, `crates/slime-interop/src/c_sandbox.rs`):**
+   - Added `SLIME_SANDBOX_CONFINE_FS`, `SLIME_SANDBOX_CONFINE_NET`, `SLIME_SANDBOX_CONFINE_STRICT`, `SLIME_SANDBOX_APPLIED_{LANDLOCK,SECCOMP,SEATBELT}`, `SlimeSandboxLimits.confine_flags`, and `SlimeSandbox.applied_confinement`, plus an 8-byte child-to-parent startup ack frame (`{ applied, ok }`) so `STRICT` fails spawn immediately with `SLIME_ABI_ERR_INVALID_ARG` if OS confinement is unavailable or denied.
+   - Switched sandbox child IPC to plain `read()`/`write()` (with `SIGPIPE` ignored in the child only) so Linux seccomp-bpf blocks `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`, `execve`, `execveat`, `ptrace`, `io_uring_setup`, `open`/`openat`/`openat2`/`creat`, `unlink`/`unlinkat`, `rename`/`renameat`/`renameat2`, `mkdir`/`mkdirat`, `symlink`/`symlinkat`, and `link`/`linkat` unconditionally, with `AUDIT_ARCH` + x32 ABI guards.
+   - Applied empty Linux Landlock ruleset (ABI v1–v3 `handled_access_fs`, `PR_SET_NO_NEW_PRIVS`) alongside seccomp-bpf; wired macOS Seatbelt `sandbox_init` under `#elif defined(__APPLE__)`.
+   - `c_sandbox.rs` `SandboxPolicy` now defaults `confine_fs = true`, `confine_net = true`, `strict_confinement = true`.
+   - Verified adversarial probe (`op == 7u` attempting `openat` on a real temp secret file, `socket(AF_INET, SOCK_STREAM)`, `connect()`, and `execve("/bin/true")`): all four rejected by the kernel (`EACCES`/`EPERM`); `test_p07_runtime.c` and `p07_review_runtime_adversarial.c` pass under `-O2 -Wall -Wextra -Werror`, ASan+UBSan, and TSan; x86-64 freestanding and `wasm32-unknown-unknown` freestanding compile with zero libc imports.
+   - Net non-test C/H delta in `runtime/slime-rt-abi/`: `+233` lines (`46,887 -> 47,120`; core `runtime/slime-rt-c/` untouched at `4,126 / 8,000`).
+
+2. **`I01` Linux unmodified-header runs (all 6 headers, `docs/v0.1.0/evidence/orders/P07/linux_headers_probe.sh`):**
+   - `sqlite3.h`: `283` fns, `31` structs, `4` `@linear`, `8` skipped variadics (`lib_bytes=147544`).
+   - `zlib.h`: `80` fns, `4` structs, `2` `@linear`, `1` skipped variadic (`lib_bytes=32139`). Real Slime `extern "c"` `crc32` 10M chained call-cost parity on Linux: `DIRECT_NS=94.20–94.70` vs `SLIME_EXTERN_C_NS=92.92–93.48` (**`RATIO=0.986–0.987x`**, `SINK=3435230903`).
+   - `libpng` (`png.h`): `246` fns, `13` structs, `1` `@linear`, `0` skipped (`lib_bytes=111841`).
+   - `SDL3/SDL.h --umbrella` (pinned `release-3.2.8` @ `f6864924f76e1a0b4abaefc76ae2ed22b1a8916e`): `1,180` fns, `160` structs, `92` enums, `26` `@linear`, `16` skipped variadics (`lib_bytes=572100`).
+   - `openssl/ssl.h --umbrella`: `1,582` fns, `63` structs, `9` enums, `1` `@linear`, `2` skipped variadics (`lib_bytes=683745`).
+   - `stdio.h --umbrella` (glibc): `14` fns, `7` skipped variadics (`lib_bytes=5708`; glibc splits most prototypes into `bits/`).
+
+3. **`I01` callable variadic C trampolines (`crates/slime-interop/src/bind.rs`, `src/lib.rs`):**
+   - Retained parsed variadic declarations (`BoundHeader.variadics`) and added `VariadicWrapperSpec` + `emit_variadic_trampolines`, generating `-Wall -Wextra -Werror`-clean C11 fixed-arity trampoline wrappers (with explicit C11 default argument promotions: `f32 -> double`, `bool`/`i8`/`u8`/`i16`/`u16 -> int`) and matching Slime `extern "c"` declarations, rejecting unsafe header includes, invalid identifiers, collisions, and missing symbols.
+   - Verified live via `p07_i01_variadic_trampolines_live` (`clang -shared -Werror` + `slime check` + `slime run --backend native` printing `VAR_OK=42,14.5`).
+
+4. **`I02` 3 real pinned open-source C++ projects (`docs/v0.1.0/evidence/orders/P07/oss_cpp_harness.sh`, zero third-party source vendored):**
+   - **`google/snappy` (`1.2.1` @ `2c94e11145f0b7b184b831577c93e5a41c4c0346`, `googletest v1.15.2` @ `b514bdc898e2951020cbdca1304b75f5950d1f59`):** replaced `snappy-c.cc` with Slime-compiled `libsnappy_c_slime.a` (`1,848 B` ELF, `294 B` code via `slime build --lib --target c --release`). Upstream `snappy_unittest`: **`100% tests passed, 0 tests failed out of 1` (`1.99 s`)** + **`SNAPPY_ZC_OK calls=2 comp=221`** (exact `std::string::data()` and `std::vector<char>::data()` pointer equality). *(Note: passed `-Wno-error=uninitialized-const-pointer` for Clang 23 warning in unmodified `snappy-test.cc:469`.)*
+   - **`leethomason/tinyxml2` (`11.0.0` @ `9148bdf719e997d1f474be6bcc7943881046dba1`):** replaced `XMLUtil::ConvertUTF32ToUTF8` in `tinyxml2.cpp` with pure Slime-compiled `libtinyxml2_slime.a` (`1,032 B` ELF, `206 B` code). Upstream `xmltest`: **`100% tests passed, 0 tests failed out of 1` (`0.02 s`)** + **`TINYXML2_ZC_OK utf8_calls=2`** (exact `std::string_view::data()` and `std::vector<char>::data()` pointer equality and decoded `&#x1F600;` -> `0xF0 0x9F ...`).
+   - **`fmtlib/fmt` (`11.1.4` @ `123913715afeb8a437e6388b4473fcc4753e1c9a`):** routed `fmt::detail::buffer<char>::append` runtime path through Slime-compiled `libfmt_slime.a` (`944 B` ELF, `62 B` code) linked via `src/format.cc` + `FMT_USE_SLIME=1`. Upstream `ctest`: **`100% tests passed, 0 tests failed out of 21` (`0.03 s`)** + **`FMT_ZC_OK slime_appends=3`** (exact `std::string_view::data()` and `std::vector<char>::data()` pointer equality).
+
+5. **`I06` rich ABI types across Python, Go, C#, and Kotlin/JVM (`python_emit.rs`, `go_emit.rs`, `csharp_emit.rs`, `kotlin_emit.rs`):**
+   - Added ABI-exact support for `Tuple`, `Option`, `Result` (all 4 `Void`/non-`Void` arm shapes), unit + payload `Enum`, `Callback` (`drop_ctx`), and `AsyncCompletion` (`SlimeAbiError` + result bytes + `drop_ctx`) across all 4 emitters:
+     - `python_emit.rs`: `ctypes.Union`/`ctypes.Structure` in unified post-order DFS, `CFUNCTYPE` callback signatures, `retain_callback`/`release_callback`, `__init__.py` exports.
+     - `go_emit.rs`: `static inline` C union helpers in cgo preamble (zero byte-offset guesswork), field-by-field Go conversions, `unsafe.Pointer` fields on `Callback`/`AsyncCompletion` (passes `go vet` cleanly).
+     - `csharp_emit.rs`: `[StructLayout(LayoutKind.Explicit)]` payload unions, `SlimeAbiError`/`SlimeCallerBuffer`/`SlimeOwnedBuffer`/`SlimeVec*`/`SlimeMat4`, `SlimeCallbackPin` (`GCHandle` + `Marshal.GetFunctionPointerForDelegate`).
+     - `kotlin_emit.rs`: Java nested classes/interfaces + C11 JNI bridge with `NewGlobalRef`/`GetJavaVM`/`DeleteGlobalRef` once in `drop_ctx`, invalid enum-tag `IllegalArgumentException`, and `ExceptionCheck`.
+   - Verified live via `p07_i06_rich_types_live_all_hosts` (compiling `-Wall -Wextra -Werror` C11 `libi06rich.so` and executing **Python 3.12**, **Go 1.23 cgo + `go vet`**, **C# / .NET 8**, and **OpenJDK 11 `java -Xcheck:jni`**).
+   - `p07_emit_all_8_ecosystems_and_run_every_available_host`: **`P07_HOST_MATRIX: cpp17=PASS cpp20=PASS python=PASS node=PASS swift=SKIP go=PASS csharp=PASS jvm_jni=PASS kotlin=PASS`**.
+
+### Round 5 final verification gates (merged `e1f97dc3`, `boat.dev` sandbox deleted)
+- `python3 runtime/contracts/check_contracts.py --trusted-only`: **OK** (`slime-rt-c 4126 / 8000`, full runtime ratchet strictly `46,887 -> 47,120`, `+233`L in `runtime/slime-rt-abi/slime_sandbox.{h,c}`, authorized per `#965`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks**.
+- `cargo test --locked -p slime-mir --test c01_trusted_inventory`: **5/5 passed**.
+- `cargo test --locked -p slime-interop --no-fail-fast -- --skip adv_swift_envelopes_and_alignment_validation`: `p07_ecosystems_e2e` **7/7**, `p07_closure_review_adversarial` **5/5**, `p07_review_ecosystems_adversarial` **12/12** (`swift` skipped), `p07_proof_first` **11/11**, `p05_*` all green, `bind_and_audit` **5/5**, `t13_live_c_libs` **3/3**, `p04_review_abi_adversarial` **10/10**, `p04_proof_first` **12/13** (pre-existing `sdl3.pc` absent on `slime-v010-base`).
+- `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration` and `git diff --check`: clean; zero `/Users/` paths; zero `SLIME_PERF_OVERRIDE`.
+
+### Round 5b review fixes (`#992`, all 9 defects fixed at root cause)
+Fixed all **9** blind adversarial review defects found on PR #137 (`fb97a8fc`):
+1. **Sandbox FS metadata denylist (`runtime/slime-rt-abi/slime_sandbox.c`):** bumped BPF buffer `f[96] -> f[160]` and added `chmod`/`fchmod`/`fchmodat`/`fchmodat2`/`chown`/`lchown`/`fchown`/`fchownat`/`utimensat`/`utimes`/`futimesat`/`rmdir`/`truncate`/`ftruncate`/`mknod`/`mknodat`/`open_by_handle_at`/`name_to_handle_at` (note: `stat`/`access` remain allowed unless denied). Verified `chmod(secret, 0777)` fails (`EACCES`/`EPERM`) and mode stays `0600`.
+2. **Sandbox confinement ordering + honest `STRICT` (`runtime/slime-rt-abi/slime_sandbox.c`):** moved `apply_os_confinement()` before `apply_limits()` so `max_open_files=3` succeeds with both `LANDLOCK` and `SECCOMP` applied, and only lets seccomp satisfy `fs_ok = 1` when Landlock is genuinely unsupported (`ENOSYS`/`EOPNOTSUPP`). Reclaimed verbose brace lines so total full runtime C/H fell to **`47,061 / 47,120`** (59 lines below the `#965` ratchet).
+3. **Kotlin `Callback`/`AsyncCompletion` return rejection (`crates/slime-interop/src/kotlin_emit.rs`):** `validate_jni_type` now rejects both in return position.
+4. **Kotlin `Option<Composite>` discriminant guard (`crates/slime-interop/src/kotlin_emit.rs`):** guarded `Option.value` on `is_some == 1` in both `to_c` and `from_c`; verified live `Option<Pair>` `None` and `Some` under `-Xcheck:jni`.
+5. **Kotlin `AsyncCompletion` UTF-8 + NUL fidelity (`crates/slime-interop/src/kotlin_emit.rs`):** added `slime_jni_utf8_from_bytes` (`new String(byte[], "UTF-8")`), verified live with `"hi-\xf0\x9f\x98\x80\0tail"` (12 bytes) across Python, C#, and OpenJDK 11 `-Xcheck:jni`.
+6. **Kotlin `SlimeJniCbCtx` concurrency + contract (`crates/slime-interop/src/kotlin_emit.rs`):** replaced plain `int dropped` with `_Atomic int dropped` + `_Atomic int refs` (`slime_jni_cb_enter`/`slime_jni_cb_release`) and explicitly documented single-ownership `drop_ctx` (caller must invoke `drop_ctx` at most once).
+7. **Go composite/return validation + live callback/async (`crates/slime-interop/src/go_emit.rs`, `tests/p07_ecosystems_e2e.rs`):** rejected `Str`/`Slice`/`Array` inside composites, `Array` everywhere, and `Str`/`Slice` returns; added live Go `Option<Pair>`, `Callback`, `AsyncCompletion` (12-byte msg + `drop_ctx` count 2), and negative rejection checks.
+8. **Honest `I02` zero-copy probes (`docs/v0.1.0/evidence/orders/P07/oss_cpp_harness.sh`):** removed tautological `slime_*_verify_zc` helpers.
+   - `snappy 1.2.1`: `snappy_unittest` **1/1**, `SNAPPY_ZC_OK calls=2 comp=221` (real `std::string::data()` and `std::vector<char>::data()` pointer identity).
+   - `tinyxml2 11.0.0`: `xmltest` **1/1**, `TINYXML2_OK utf8_calls=2 out_ptr_match=1 (scalar codepoint + char* output)` (honestly noting `ConvertUTF32ToUTF8` takes a scalar codepoint + raw `char* output`).
+   - `fmt 11.1.4`: `ctest` **21/21**, `FMT_ZC_OK slime_appends=6 sv_ptr_match=1 vec_ptr_match=1` (ring buffer inside `fmt_shim_memcpy_count` records actual `src`/`len` flowing through `buffer<char>::append` -> Slime `slime_fmt_append_chunk`).
+9. **Variadic parser/collision/const-pointer fixes (`crates/slime-interop/src/bind.rs`):** replaced `qt.contains("...")` with depth-1 `is_top_level_variadic_qt` so `void reg_logger(int (*cb)(const char *fmt, ...))` stays in `functions`; added `variadics`/`structs`/`enums` (+ variants)/`typedefs`/`constants` to `used` collision checks; added `CType::Char` (Slime `u8`, C `char`), fixed `strip_ptr_pointee_const`, and emitted `const char *const *` cleanly under `-Werror`.
+
+### Round 5b final verification gates (Linux x86-64 `boat.dev`, `bx_89mn2mak` deleted; zero local Mac builds per `#840`)
+- `python3 runtime/contracts/check_contracts.py --trusted-only`: **OK** (`slime-rt-c 4126 / 8000`, full runtime **`47,061 / 47,120`**).
+- `slime-rt-abi` C11 (`test_p07_runtime.c` + `p07_review_runtime_adversarial.c`): `-O2 -Werror`, ASan+UBSan, TSan, x86-64 freestanding, `wasm32-unknown-unknown` freestanding all **PASS**.
+- `p07_ecosystems_e2e`: **7/7** (`RATIO=0.985`, `P07_HOST_MATRIX: cpp17=PASS cpp20=PASS python=PASS node=PASS swift=SKIP go=PASS csharp=PASS jvm_jni=PASS kotlin=PASS`).
+- Other suites: `bind_and_audit` **5/5**, `p04_review_abi_adversarial` **10/10**, `p07_closure_review_adversarial` **5/5**, `p07_proof_first` **11/11**, `p07_review_ecosystems_adversarial` **12/12** (`swift` filtered), `t13_live_c_libs` **3/3**, `c01_trusted_inventory` **5/5**.
+- `oss_cpp_harness.sh`: **`OSS_CPP_ALL_3_PASS`** (`snappy` 1/1, `tinyxml2` 1/1, `fmt` 21/21).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks**.
+
+### Honestly remaining external / owner items
+- **Bundled standalone C compiler:** vendoring TinyCC/Clang in Slime distributions still requires owner approval; `slime bind` uses host `clang`/`clang++`.
+- **Platform runs deferred/absent on Linux:** `swiftc` is absent on Linux (`adv_swift_envelopes_and_alignment_validation` fails solely on missing `swiftc`; Swift 6.4.4 passed on macOS ARM64 in Round 4), macOS Seatbelt `sandbox_init` runtime check was not executed locally under `#840`, and Windows x86-64 host execution remains unrun.
+- **Residual Kotlin struct field types:** `Str`/`Slice`/`Handle`/`Array` inside Kotlin struct fields still explicitly return `Err` (nested `Struct`, `Enum`, `Tuple`, `Option`, `Result` are supported).
+- **Downstream scorecard campaigns:** `A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`.
