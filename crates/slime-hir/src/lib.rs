@@ -5,6 +5,7 @@
 //! validated attributes, and path resolution.
 
 pub mod attrs;
+pub mod const_norm;
 mod forms;
 pub mod hir;
 mod hash;
@@ -18,8 +19,10 @@ mod scopes;
 mod std_imports;
 
 pub use attrs::{validate_attrs, BudgetAttr, GpuStage, StorageAccess, ValidatedAttrs};
+pub use const_norm::{const_len_equiv, normalize_const_len, solve_linear_const};
 pub use hir::{
-    BuiltinSym, ConstBinOp, ConstLenExpr, DefInfo, DefKind, GpuResource, HirBlock, HirCallArg,
+    BuiltinSym, ConstBinOp, ConstLenExpr, DefInfo, DefKind, GpuResource, HirAssocConst,
+    HirAssocType, HirBlock, HirCallArg,
     HirCapability, HirConst, HirConstArg, HirEnum, HirEnumPatPayload, HirExpr, HirExprKind,
     HirField, HirFn, HirFormatPart, HirGenericParam, HirImpl, HirImport, HirItem, HirMatchArm,
     HirModule, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStruct,

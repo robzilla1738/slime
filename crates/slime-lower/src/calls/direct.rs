@@ -459,6 +459,56 @@ impl<'a> MirLowerCtx<'a> {
                 return (ty, op, false);
             }
         }
+        if let Some(Type::Ref { mutable, inner }) = expected_pty {
+            if let Type::Struct(sid) = inner.as_ref() {
+                if let Some(def) = self.module.fat_ptr_structs.get(sid).cloned() {
+                    let expr_mir_ty = self
+                        .check
+                        .expr_types
+                        .get(&expr.id)
+                        .map(|t| self.lower_checked_ty(&slime_check::ty::subst_ty(t, &self.type_args)));
+                    if expr_mir_ty.as_ref() != Some(inner.as_ref()) {
+                        let tid_opt = match self.check.expr_types.get(&expr.id) {
+                            Some(Ty::DynTrait(tid) | Ty::BoxDyn(tid)) => Some(*tid),
+                            _ => self
+                                .t10
+                                .fat_structs
+                                .iter()
+                                .find(|((_, owned), s)| **s == *sid && *owned == def.owned)
+                                .map(|((tid, _), _)| *tid),
+                        };
+                        if let Some(tid) = tid_opt {
+                            let fat_op = self.lower_dyn_coerce(bc, expr, tid, def.owned, span);
+                            let tmp = bc.new_temp(Type::Struct(*sid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Use(fat_op),
+                                span,
+                            });
+                            let ref_ty = Type::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(Type::Struct(*sid)),
+                            };
+                            let ref_op = bc.new_temp(ref_ty.clone(), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(ref_op),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: *mutable,
+                                    place: Place::local(tmp),
+                                },
+                                span,
+                            });
+                            let op = if *mutable {
+                                Operand::Move(Place::local(ref_op))
+                            } else {
+                                Operand::Copy(Place::local(ref_op))
+                            };
+                            return (ref_ty, op, false);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(Ty::Box(inner_chk)) = self
             .check
             .expr_types

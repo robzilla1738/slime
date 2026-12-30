@@ -244,7 +244,10 @@ pub fn check_module_same_bindings_owned(
                 result.call_trait_ids.insert(dst, tid);
             }
         }
-        if merge_borrowed_hir_facts(&mut result, &previous, &destination, None).is_none() {
+        let reused_set: HashSet<DefId> = reusable.iter().map(|entry| entry.0).collect();
+        if merge_borrowed_hir_facts(&mut result, &previous, &destination, None).is_none()
+            || extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, None).is_none()
+        {
             return OwnedCheckOutcome::Fallback(previous);
         }
         return OwnedCheckOutcome::WithErrors {
@@ -274,6 +277,8 @@ pub fn check_module_same_bindings_owned(
         let identity = |id: HirId| Some(id);
         merge_owned_hir_facts(&mut result, &mut previous, &identity, None)
             .expect("same-bindings fast path has stable HIR IDs");
+        let reused_set: HashSet<DefId> = reusable.iter().map(|entry| entry.0).collect();
+        extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, None);
         previous.expr_types.extend(result.expr_types);
         previous.call_type_args.extend(result.call_type_args);
         previous.call_trait_ids.extend(result.call_trait_ids);
@@ -290,11 +295,13 @@ pub fn check_module_same_bindings_owned(
     }
 
     let ranges = merge_reusable_ranges(reusable);
+    let reused_set: HashSet<DefId> = reusable.iter().map(|entry| entry.0).collect();
     let all_identity = reusable.iter().all(|(_, old, new)| old == new);
     if all_identity {
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
         merge_owned_hir_facts(&mut result, &mut previous, &|id| map_merged_range(&ranges, id), None)
             .expect("identity ranges need no nominal remap");
+        extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, None);
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
         previous.call_trait_ids.retain(|id, _| in_reusable(*id));
@@ -309,6 +316,7 @@ pub fn check_module_same_bindings_owned(
     let destination = |id: HirId| map_merged_range(&ranges, id);
     merge_owned_hir_facts(&mut result, &mut previous, &destination, None)
         .expect("merged ranges need no nominal remap");
+    extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, None);
     result.expr_types.reserve(previous.expr_types.len());
     for (id, ty) in previous.expr_types {
         if let Some(dst) = destination(id) {
@@ -358,6 +366,7 @@ pub fn try_check_module_incremental_owned(
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
         merge_owned_hir_facts(&mut result, &mut previous, &|id| map_merged_range(&ranges, id), None)
             .expect("identity ranges need no nominal remap");
+        extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, None);
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
         previous.call_trait_ids.retain(|id, _| in_reusable(*id));
@@ -414,7 +423,9 @@ pub fn try_check_module_incremental_owned(
                 result.call_trait_ids.insert(dst, tid);
             }
         }
-        if merge_borrowed_hir_facts(&mut result, &previous, &destination, def_remap).is_none() {
+        if merge_borrowed_hir_facts(&mut result, &previous, &destination, def_remap).is_none()
+            || extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, def_remap).is_none()
+        {
             return OwnedCheckOutcome::Fallback(previous);
         }
         return OwnedCheckOutcome::WithErrors {
@@ -481,11 +492,15 @@ pub fn try_check_module_incremental_owned(
         }
         merge_owned_hir_facts(&mut result, &mut previous, &destination, Some(remap))
             .expect("validated nominal remap");
+        if extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, Some(remap)).is_none() {
+            return OwnedCheckOutcome::Fallback(previous);
+        }
         return OwnedCheckOutcome::Clean(result);
     }
 
     merge_owned_hir_facts(&mut result, &mut previous, &destination, None)
         .expect("merged ranges need no nominal remap");
+    extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, None);
     for (id, ty) in previous.expr_types {
         if let Some(dst) = destination(id) {
             result.expr_types.insert(dst, ty);
@@ -621,6 +636,41 @@ fn extend_extern_lends(
             None => lend,
         };
         merged.insert((dst, index), lend);
+    }
+    *target = (!merged.is_empty()).then(|| Box::new(merged));
+    Some(())
+}
+
+#[allow(clippy::box_collection)]
+fn extend_opaque_returns(
+    target: &mut Option<Box<HashMap<DefId, Ty>>>,
+    source: Option<&HashMap<DefId, Ty>>,
+    reused: &HashSet<DefId>,
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> Option<()> {
+    let Some(source) = source else {
+        return Some(());
+    };
+    let mut merged = target.take().map(|map| *map).unwrap_or_default();
+    for (&did, ty) in source {
+        let (dst, mapped_ty) = match def_remap {
+            Some(remap) => {
+                let Some(&dst) = remap.get(&did) else {
+                    continue;
+                };
+                if !reused.contains(&dst) {
+                    continue;
+                }
+                (dst, remap_nominal_ty(ty, remap)?)
+            }
+            None => {
+                if !reused.contains(&did) {
+                    continue;
+                }
+                (did, ty.clone())
+            }
+        };
+        merged.entry(dst).or_insert(mapped_ty);
     }
     *target = (!merged.is_empty()).then(|| Box::new(merged));
     Some(())
@@ -762,6 +812,7 @@ fn check_module_incremental_inner(
         }
     }
     merge_borrowed_hir_facts(&mut result, previous, &destination, def_remap)?;
+    extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, def_remap)?;
     Some(result)
 }
 
@@ -836,7 +887,7 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
             | Ty::CheckError | Ty::FmtError | Ty::IoError | Ty::DbError | Ty::FsMeta | Ty::SockAddr | Ty::BuiltinHandle(_) | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
             | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
-            | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
+            | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::ConstExpr(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
 }
 

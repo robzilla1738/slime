@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) mod coherence;
+
 pub(crate) fn subst_trait_self_sig(sig: &FnSigInfo, trait_id: DefId, replacement: &Ty) -> FnSigInfo {
     let mut out = sig.clone();
     for p in &mut out.params {
@@ -141,6 +143,12 @@ impl Checker<'_> {
             let Some(tr) = self.hir.traits.get(&tid) else {
                 continue;
             };
+            for &sid in &tr.supertrait_ids {
+                if seen.insert(sid) {
+                    let sname = self.hir.traits.get(&sid).map_or("?", |t| t.name.as_str());
+                    out.push((Some(sid), sname.to_owned(), bound_span));
+                }
+            }
             for super_name in &tr.supertraits {
                 if let Some(&sid) = self
                     .hir
@@ -157,20 +165,15 @@ impl Checker<'_> {
         out
     }
 
-    pub(crate) fn resolve_type_param_trait_method(
+    pub(crate) fn resolve_trait_method_on_bounds(
         &mut self,
-        tp_idx: u32,
-        tp_name: &str,
+        subject: &str,
+        raw_bounds: &[(Option<DefId>, String, Span)],
         method: &str,
         method_span: Span,
         args: &[HirCallArg],
     ) -> Option<(DefId, DefId)> {
-        let raw_bounds = self
-            .active_type_param_bounds
-            .get(&tp_idx)
-            .cloned()
-            .unwrap_or_default();
-        let bounds = self.expand_trait_bounds(&raw_bounds);
+        let bounds = self.expand_trait_bounds(raw_bounds);
         let mut matches: Vec<(DefId, String, DefId, Span)> = Vec::new();
         for (tid_opt, tname, _) in &bounds {
             if let Some(tid) = tid_opt {
@@ -187,7 +190,7 @@ impl Checker<'_> {
         }
         if matches.len() > 1 {
             let mut diag = Diagnostic::error(format!(
-                "ambiguous method `{method}` on bounded type parameter `{tp_name}`"
+                "ambiguous method `{method}` on {subject}"
             ))
             .with_code("E0317")
             .with_primary(method_span, "multiple trait bounds provide this method");
@@ -210,13 +213,33 @@ impl Checker<'_> {
             let _ = self.check_expr(&a.value, None);
         }
         self.diagnostics.push(
-            Diagnostic::error(format!(
-                "no method `{method}` found for bounded type parameter `{tp_name}`"
-            ))
-            .with_code("E0310")
-            .with_primary(method_span, "method not found in trait bounds"),
+            Diagnostic::error(format!("no method `{method}` found for {subject}"))
+                .with_code("E0310")
+                .with_primary(method_span, "method not found in trait bounds"),
         );
         None
+    }
+
+    pub(crate) fn resolve_type_param_trait_method(
+        &mut self,
+        tp_idx: u32,
+        tp_name: &str,
+        method: &str,
+        method_span: Span,
+        args: &[HirCallArg],
+    ) -> Option<(DefId, DefId)> {
+        let raw_bounds = self
+            .active_type_param_bounds
+            .get(&tp_idx)
+            .cloned()
+            .unwrap_or_default();
+        self.resolve_trait_method_on_bounds(
+            &format!("bounded type parameter `{tp_name}`"),
+            &raw_bounds,
+            method,
+            method_span,
+            args,
+        )
     }
 
     // Aliases may get their type from the body's final expression. Check them
@@ -252,24 +275,13 @@ impl Checker<'_> {
                 }
                 let satisfied = match &concrete {
                     _ if builtin_copy => self.copy_proven(&concrete),
-                    Ty::TypeParam(tp_idx, _) => self
-                        .active_type_param_bounds
-                        .get(tp_idx)
-                        .is_some_and(|bounds| {
-                            self.expand_trait_bounds(bounds)
-                                .iter()
-                                .any(|(id, name, _)| id == tid_opt && name == trait_name)
-                        }),
-                    // NaN means a floating-point key does not define a total order.
-                    _ if builtin_ord => matches!(concrete, Ty::Int(_) | Ty::Bool),
-                    Ty::Named(target_def, _) => tid_opt.is_some_and(|tid| {
-                        self.hir.trait_impls_by_pair.contains_key(&(*target_def, tid))
-                    }),
-                    Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Str => matches!(
-                        trait_name.as_str(),
-                        "Ord" | "Eq" | "Copy" | "Clone" | "Hash" | "Default"
+                    _ => coherence::type_satisfies_bound(
+                        self.hir,
+                        &concrete,
+                        *tid_opt,
+                        trait_name,
+                        &self.active_type_param_bounds,
                     ),
-                    _ => false,
                 };
                 if !satisfied {
                     let ty_disp = concrete.display(self.hir);

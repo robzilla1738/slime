@@ -87,14 +87,47 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn looks_like_const_generic_arg(&self) -> bool {
-        matches!(
+        let is_arith = |kind: &TokenKind| {
+            matches!(
+                kind,
+                TokenKind::Plus
+                    | TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Percent
+            )
+        };
+        if matches!(
             self.cur_kind(),
             TokenKind::Int { .. }
                 | TokenKind::True
                 | TokenKind::False
                 | TokenKind::Minus
                 | TokenKind::LBrace
-        )
+        ) {
+            return true;
+        }
+        if matches!(self.cur_kind(), TokenKind::Ident(_)) {
+            return self.peek_at(1).is_some_and(|t| is_arith(&t.kind));
+        }
+        if matches!(self.cur_kind(), TokenKind::LParen) {
+            let mut depth = 0usize;
+            let mut offset = 0usize;
+            while let Some(tok) = self.peek_at(offset) {
+                match tok.kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return self.peek_at(offset + 1).is_some_and(|t| is_arith(&t.kind));
+                        }
+                    }
+                    _ => {}
+                }
+                offset += 1;
+            }
+        }
+        false
     }
 
     pub(crate) fn parse_path_type(&mut self) -> TypeExpr {

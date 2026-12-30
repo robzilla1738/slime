@@ -49,10 +49,48 @@ pub struct HirGenericParam {
     pub name: String,
     /// Trait bound names (e.g., `Ord`, `Copy`).
     pub bounds: Vec<String>,
+    /// Canonical trait `DefId`s parallel to `bounds` (`None` for built-in bounds like `Copy`/`Ord`/`Send`/`Sync`).
+    pub bound_ids: Vec<Option<DefId>>,
     /// True for `const N: usize` generic parameters.
     pub is_const: bool,
     /// Declared type for a const generic parameter.
     pub const_ty: Option<Box<HirType>>,
+    /// Optional default type for a type parameter (`U = i32`).
+    pub default_ty: Option<Box<HirType>>,
+    /// Optional default normalized expression for a const parameter (`const N: usize = 4`).
+    pub default_const: Option<ConstLenExpr>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Associated type (possibly generic, e.g. `type Slot<T> = Option<T>`) declared on a trait or impl.
+#[derive(Clone, Debug)]
+pub struct HirAssocType {
+    /// Associated type name.
+    pub name: String,
+    /// Generic parameters (non-empty for GATs).
+    pub generics: Vec<HirGenericParam>,
+    /// Bound names (on trait declarations).
+    pub bounds: Vec<String>,
+    /// Canonical trait `DefId`s parallel to `bounds`.
+    pub bound_ids: Vec<Option<DefId>>,
+    /// Default type (in a trait) or concrete target type (in an impl).
+    pub target: Option<HirType>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Associated constant declared on a trait or impl (`const CAP: i32 = 16`).
+#[derive(Clone, Debug)]
+pub struct HirAssocConst {
+    /// Constant name.
+    pub name: String,
+    /// Declared constant type.
+    pub ty: HirType,
+    /// Default initializer (in a trait) or concrete value (in an impl).
+    pub value: Option<HirExpr>,
+    /// Folded integer constant if evaluable at HIR lowering time.
+    pub integer: Option<i128>,
     /// Span.
     pub span: Span,
 }
@@ -212,6 +250,8 @@ pub struct HirFn {
     pub params: Vec<HirParam>,
     /// Explicit return type (defaults to unit `()` when omitted).
     pub ret: Option<HirType>,
+    /// Opaque return bounds when the return type uses `-> impl Trait + Other`.
+    pub opaque_ret_bounds: Option<Vec<(Option<DefId>, String, Span)>>,
     /// Explicit contextual `from a, b` return-loan parameter bindings (`None` if omitted).
     pub return_from: Option<Vec<(String, Option<LocalId>, Span)>>,
     /// Required capability names (`needs { Gpu, Clock }`).
@@ -266,8 +306,18 @@ pub struct HirTrait {
     pub generics: Vec<HirGenericParam>,
     /// Direct supertrait names (e.g. `trait Sub: Super`).
     pub supertraits: Vec<String>,
+    /// Canonical supertrait `DefId`s resolved via `resolve_type_path`.
+    pub supertrait_ids: Vec<DefId>,
+    /// Source spans parallel to `supertraits` (for diagnostics).
+    pub supertrait_spans: Vec<Span>,
+    /// Built-in marker supertraits (e.g. `Send`, `Sync`, `Copy`).
+    pub builtin_supertraits: Vec<String>,
     /// Method `DefId`s declared on this trait.
     pub methods: Vec<DefId>,
+    /// Associated types (including GATs and defaults) declared on this trait.
+    pub assoc_types: Vec<HirAssocType>,
+    /// Associated constants (including defaults) declared on this trait.
+    pub assoc_consts: Vec<HirAssocConst>,
     /// Span.
     pub span: Span,
 }
@@ -287,6 +337,10 @@ pub struct HirImpl {
     pub target_def: Option<DefId>,
     /// Method `DefId`s defined in this impl block.
     pub methods: Vec<DefId>,
+    /// Associated types provided by this impl block.
+    pub assoc_types: Vec<HirAssocType>,
+    /// Associated constants provided by this impl block.
+    pub assoc_consts: Vec<HirAssocConst>,
     /// Span.
     pub span: Span,
 }
