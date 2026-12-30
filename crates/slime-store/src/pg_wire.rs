@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::db_iface::{
+    CancelToken, DbCursor, DbDialect, DbErr, DbErrorCode, DbProvider, DbRow, DbValue,
+};
 use crate::migrate::{plan_migration, FieldType, SchemaField, SchemaPlan, StructSchema};
 
 /// PostgreSQL wire protocol errors.
@@ -28,6 +31,10 @@ pub enum PgError {
     Timeout(String),
     /// Live catalog schema diverged from the expected [`StructSchema`].
     SchemaDrift(String),
+    /// Connection broke after `COMMIT` bytes hit the wire; outcome must be reconciled.
+    CommitUncertain(String),
+    /// Caller cancelled an active streaming portal cursor.
+    Cancelled(String),
 }
 
 impl fmt::Display for PgError {
@@ -40,11 +47,43 @@ impl fmt::Display for PgError {
             Self::Tls(m) => write!(f, "PG TLS error: {m}"),
             Self::Timeout(m) => write!(f, "PG timeout: {m}"),
             Self::SchemaDrift(m) => write!(f, "PG schema drift: {m}"),
+            Self::CommitUncertain(m) => write!(f, "PG commit outcome uncertain: {m}"),
+            Self::Cancelled(m) => write!(f, "PG cancelled: {m}"),
         }
     }
 }
 
 impl std::error::Error for PgError {}
+
+impl From<PgError> for DbErr {
+    fn from(e: PgError) -> Self {
+        match e {
+            PgError::Io(m) => DbErr::new(DbErrorCode::Io, m),
+            PgError::Protocol(m) => DbErr::new(DbErrorCode::InvalidSql, m),
+            PgError::Auth(m) | PgError::Tls(m) => DbErr::new(DbErrorCode::PermissionDenied, m),
+            PgError::Server(m) => {
+                let lo = m.to_ascii_lowercase();
+                if lo.contains("duplicate key") || lo.contains("unique constraint") {
+                    DbErr::new(DbErrorCode::UniqueConflict, m)
+                } else if lo.contains("null value") || lo.contains("not-null") {
+                    DbErr::new(DbErrorCode::NullViolation, m)
+                } else if lo.contains("constraint") {
+                    DbErr::new(DbErrorCode::Constraint, m)
+                } else if lo.contains("cancel") {
+                    DbErr::new(DbErrorCode::Cancelled, m)
+                } else if lo.contains("timeout") {
+                    DbErr::new(DbErrorCode::TimedOut, m)
+                } else {
+                    DbErr::new(DbErrorCode::InvalidSql, m)
+                }
+            }
+            PgError::Timeout(m) => DbErr::new(DbErrorCode::TimedOut, m),
+            PgError::SchemaDrift(m) => DbErr::new(DbErrorCode::SchemaMismatch, m),
+            PgError::CommitUncertain(m) => DbErr::new(DbErrorCode::CommitUncertain, m),
+            PgError::Cancelled(m) => DbErr::new(DbErrorCode::Cancelled, m),
+        }
+    }
+}
 
 /// Frontend-to-backend PostgreSQL v3 messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +140,21 @@ pub enum FrontendMsg {
         /// Maximum row count (`0` = unlimited).
         max_rows: u32,
     },
+    /// Extended Query `Close` (`b'P'` portal or `b'S'` statement).
+    Close {
+        /// Target kind (`b'P'` or `b'S'`).
+        kind: u8,
+        /// Portal or statement name.
+        name: String,
+    },
+    /// Extended Query `Flush` (`H`).
+    Flush,
+    /// `COPY FROM STDIN` payload chunk (`d`).
+    CopyData(Vec<u8>),
+    /// `COPY FROM STDIN` end marker (`c`).
+    CopyDone,
+    /// `COPY FROM STDIN` abort marker (`f`).
+    CopyFail(String),
     /// Extended Query `Sync`.
     Sync,
     /// Graceful disconnect `Terminate`.
@@ -197,6 +251,20 @@ impl FrontendMsg {
                 body.extend_from_slice(&max_rows.to_be_bytes());
                 push_tagged(&mut out, b'E', &body);
             }
+            Self::Close { kind, name } => {
+                let mut body = Vec::new();
+                body.push(*kind);
+                push_cstr(&mut body, name);
+                push_tagged(&mut out, b'C', &body);
+            }
+            Self::Flush => push_tagged(&mut out, b'H', &[]),
+            Self::CopyData(data) => push_tagged(&mut out, b'd', data),
+            Self::CopyDone => push_tagged(&mut out, b'c', &[]),
+            Self::CopyFail(reason) => {
+                let mut body = Vec::new();
+                push_cstr(&mut body, reason);
+                push_tagged(&mut out, b'f', &body);
+            }
             Self::Sync => push_tagged(&mut out, b'S', &[]),
             Self::Terminate => push_tagged(&mut out, b'X', &[]),
             Self::SslRequest => {
@@ -281,6 +349,8 @@ pub enum BackendMsg {
     },
     /// Non-fatal backend `NoticeResponse` (`N`).
     NoticeResponse(String),
+    /// `COPY FROM STDIN` negotiation response (`G`).
+    CopyInResponse,
     /// Server error message (`E`).
     ErrorResponse(String),
 }
@@ -380,6 +450,9 @@ impl BackendMsg {
                 push_cstr(&mut b, msg);
                 b.push(0);
                 push_tagged(&mut out, b'N', &b);
+            }
+            Self::CopyInResponse => {
+                push_tagged(&mut out, b'G', &[0u8, 0u8, 0u8]);
             }
             Self::ErrorResponse(msg) => {
                 let mut b = vec![b'M'];
@@ -512,6 +585,7 @@ impl BackendMsg {
                 })
             }
             b'N' => Ok(Self::NoticeResponse(read_error_or_notice_msg(&body)?)),
+            b'G' => Ok(Self::CopyInResponse),
             b'E' => Ok(Self::ErrorResponse(read_error_or_notice_msg(&body)?)),
             other => Err(PgError::Protocol(format!("unexpected backend tag `{}`", other as char))),
         }
@@ -1174,6 +1248,7 @@ impl<S: Read + Write> PgClient<S> {
         params: &[Option<Vec<u8>>],
         result_format: i16,
     ) -> Result<PgQueryResult, PgError> {
+        let is_commit = crate::db_iface::is_commit_sql(query);
         let mut wire = Vec::new();
         wire.extend_from_slice(
             &FrontendMsg::Parse {
@@ -1209,9 +1284,15 @@ impl<S: Read + Write> PgClient<S> {
         wire.extend_from_slice(&FrontendMsg::Sync.encode());
         if let Err(e) = self.stream.write_all(&wire) {
             self.broken = true;
+            if is_commit {
+                return Err(PgError::CommitUncertain(format!("write failed during COMMIT: {e}")));
+            }
             return Err(map_io_timeout(e));
         }
+        self.read_until_ready(is_commit)
+    }
 
+    fn read_until_ready(&mut self, is_commit: bool) -> Result<PgQueryResult, PgError> {
         let mut fields = Vec::new();
         let mut rows = Vec::new();
         let mut command_tag = String::new();
@@ -1221,6 +1302,9 @@ impl<S: Read + Write> PgClient<S> {
                 Ok(m) => m,
                 Err(e) => {
                     self.broken = true;
+                    if is_commit {
+                        return Err(PgError::CommitUncertain(format!("reply lost after COMMIT sent: {e}")));
+                    }
                     return Err(e);
                 }
             };
@@ -1246,7 +1330,11 @@ impl<S: Read + Write> PgClient<S> {
                 }
                 other => {
                     self.broken = true;
-                    return Err(PgError::Protocol(format!("unexpected query msg: {other:?}")));
+                    let pe = PgError::Protocol(format!("unexpected query msg: {other:?}"));
+                    if is_commit {
+                        return Err(PgError::CommitUncertain(pe.to_string()));
+                    }
+                    return Err(pe);
                 }
             }
         }
@@ -1258,6 +1346,269 @@ impl<S: Read + Write> PgClient<S> {
             rows,
             command_tag,
         })
+    }
+
+    /// Parses and caches a named prepared statement on the server.
+    pub fn prepare_stmt(
+        &mut self,
+        name: &str,
+        query: &str,
+        param_oids: &[u32],
+    ) -> Result<(), PgError> {
+        let mut wire = FrontendMsg::Parse {
+            statement: name.to_owned(),
+            query: query.to_owned(),
+            param_oids: param_oids.to_vec(),
+        }
+        .encode();
+        wire.extend_from_slice(&FrontendMsg::Sync.encode());
+        if let Err(e) = self.stream.write_all(&wire) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        self.read_until_ready(false).map(|_| ())
+    }
+
+    /// Executes a previously prepared statement with typed [`PgParam`] values.
+    pub fn execute_prepared(
+        &mut self,
+        name: &str,
+        params: &[PgParam],
+        result_format: i16,
+    ) -> Result<PgQueryResult, PgError> {
+        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(PgParam::encode_text).collect();
+        let mut wire = FrontendMsg::Bind {
+            portal: String::new(),
+            statement: name.to_owned(),
+            params: encoded,
+            result_formats: vec![result_format],
+        }
+        .encode();
+        wire.extend_from_slice(
+            &FrontendMsg::Describe {
+                kind: b'P',
+                name: String::new(),
+            }
+            .encode(),
+        );
+        wire.extend_from_slice(
+            &FrontendMsg::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            }
+            .encode(),
+        );
+        wire.extend_from_slice(&FrontendMsg::Sync.encode());
+        if let Err(e) = self.stream.write_all(&wire) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        self.read_until_ready(false)
+    }
+
+    /// Closes a named prepared statement (`b'S'`) or portal (`b'P'`).
+    pub fn close_handle(&mut self, kind: u8, name: &str) -> Result<(), PgError> {
+        let mut wire = FrontendMsg::Close {
+            kind,
+            name: name.to_owned(),
+        }
+        .encode();
+        wire.extend_from_slice(&FrontendMsg::Sync.encode());
+        if let Err(e) = self.stream.write_all(&wire) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        self.read_until_ready(false).map(|_| ())
+    }
+
+    /// Opens a streaming Extended Query portal cursor fetching at most `batch_size` rows per round-trip.
+    pub fn query_stream<'a>(
+        &'a mut self,
+        query: &str,
+        params: &[PgParam],
+        batch_size: u32,
+        cancel: CancelToken,
+    ) -> Result<PgCursor<'a, S>, PgError> {
+        let portal = "slime_cur".to_owned();
+        let oids: Vec<u32> = params.iter().map(PgParam::oid).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(PgParam::encode_text).collect();
+        let mut wire = FrontendMsg::Parse {
+            statement: String::new(),
+            query: query.to_owned(),
+            param_oids: oids,
+        }
+        .encode();
+        wire.extend_from_slice(
+            &FrontendMsg::Bind {
+                portal: portal.clone(),
+                statement: String::new(),
+                params: encoded,
+                result_formats: vec![0],
+            }
+            .encode(),
+        );
+        wire.extend_from_slice(
+            &FrontendMsg::Describe {
+                kind: b'P',
+                name: portal.clone(),
+            }
+            .encode(),
+        );
+        wire.extend_from_slice(&FrontendMsg::Flush.encode());
+        if let Err(e) = self.stream.write_all(&wire) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        let fields = loop {
+            let msg = match BackendMsg::read_from(&mut self.stream) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            };
+            match msg {
+                BackendMsg::ParseComplete | BackendMsg::BindComplete => {}
+                BackendMsg::NoData => {
+                    return Ok(PgCursor {
+                        client: self,
+                        portal,
+                        fields: Vec::new(),
+                        columns: Vec::new(),
+                        batch_size: batch_size.max(1),
+                        buf: std::collections::VecDeque::new(),
+                        done: true,
+                        closed: false,
+                        cancel,
+                    });
+                }
+                BackendMsg::NoticeResponse(_) => {}
+                BackendMsg::ParameterStatus { name, value } => {
+                    self.server_params.insert(name, value);
+                }
+                BackendMsg::RowDescription(f) => {
+                    break f;
+                }
+                BackendMsg::ErrorResponse(e) => {
+                    let _ = self.stream.write_all(&FrontendMsg::Sync.encode());
+                    let _ = self.read_until_ready(false);
+                    return Err(PgError::Server(e));
+                }
+                other => {
+                    self.broken = true;
+                    return Err(PgError::Protocol(format!("unexpected stream open msg: {other:?}")));
+                }
+            }
+        };
+        let columns = fields.iter().map(|f| f.name.clone()).collect();
+        Ok(PgCursor {
+            client: self,
+            portal,
+            fields,
+            columns,
+            batch_size: batch_size.max(1),
+            buf: std::collections::VecDeque::new(),
+            done: false,
+            closed: false,
+            cancel,
+        })
+    }
+
+    /// Bulk-loads rows using PostgreSQL's native `COPY table (cols) FROM STDIN` text protocol.
+    pub fn copy_in_tsv(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        rows: &[Vec<DbValue>],
+    ) -> Result<u64, PgError> {
+        let sql = format!("COPY {table} ({}) FROM STDIN", columns.join(", "));
+        let mut wire = FrontendMsg::Parse {
+            statement: String::new(),
+            query: sql,
+            param_oids: Vec::new(),
+        }
+        .encode();
+        wire.extend_from_slice(
+            &FrontendMsg::Bind {
+                portal: String::new(),
+                statement: String::new(),
+                params: Vec::new(),
+                result_formats: Vec::new(),
+            }
+            .encode(),
+        );
+        wire.extend_from_slice(
+            &FrontendMsg::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            }
+            .encode(),
+        );
+        wire.extend_from_slice(&FrontendMsg::Flush.encode());
+        if let Err(e) = self.stream.write_all(&wire) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        loop {
+            match BackendMsg::read_from(&mut self.stream) {
+                Ok(BackendMsg::ParseComplete | BackendMsg::BindComplete | BackendMsg::NoticeResponse(_)) => {}
+                Ok(BackendMsg::CopyInResponse) => break,
+                Ok(BackendMsg::ErrorResponse(e)) => {
+                    let _ = self.stream.write_all(&FrontendMsg::Sync.encode());
+                    let _ = self.read_until_ready(false);
+                    return Err(PgError::Server(e));
+                }
+                Ok(other) => {
+                    self.broken = true;
+                    return Err(PgError::Protocol(format!("expected CopyInResponse, got {other:?}")));
+                }
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            }
+        }
+        let mut payload = String::new();
+        for row in rows {
+            for (ci, v) in row.iter().enumerate() {
+                if ci > 0 {
+                    payload.push('\t');
+                }
+                match v {
+                    DbValue::Null => payload.push_str("\\N"),
+                    DbValue::Bool(b) => payload.push(if *b { 't' } else { 'f' }),
+                    DbValue::I64(i) => payload.push_str(&i.to_string()),
+                    DbValue::F64(f) => payload.push_str(&format!("{f:?}")),
+                    DbValue::Text(s) => {
+                        for ch in s.chars() {
+                            match ch {
+                                '\\' => payload.push_str("\\\\"),
+                                '\t' => payload.push_str("\\t"),
+                                '\n' => payload.push_str("\\n"),
+                                '\r' => payload.push_str("\\r"),
+                                c => payload.push(c),
+                            }
+                        }
+                    }
+                    DbValue::Bytes(b) => {
+                        payload.push_str("\\\\x");
+                        for byte in b {
+                            payload.push_str(&format!("{byte:02x}"));
+                        }
+                    }
+                }
+            }
+            payload.push('\n');
+        }
+        let mut finish = FrontendMsg::CopyData(payload.into_bytes()).encode();
+        finish.extend_from_slice(&FrontendMsg::CopyDone.encode());
+        finish.extend_from_slice(&FrontendMsg::Sync.encode());
+        if let Err(e) = self.stream.write_all(&finish) {
+            self.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        let res = self.read_until_ready(false)?;
+        Ok(parse_pg_command_rows(&res.command_tag))
     }
 
     /// Sets PostgreSQL server-side `statement_timeout` in milliseconds (`0` disables).
@@ -1450,7 +1801,7 @@ impl PgPool {
         timeout: Duration,
         tls: Option<&dyn PgTlsConnector>,
     ) -> Result<PgPooledConn<'_>, PgError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             let (maybe_conn, should_create) = {
                 let (mu, cv) = &*self.state;
@@ -1462,12 +1813,15 @@ impl PgPool {
                 } else if guard.total_live < self.max_size {
                     guard.total_live += 1;
                     (None, true)
-                } else {
+                } else if let Some(dl) = deadline {
                     let now = Instant::now();
-                    if now >= deadline {
+                    if now >= dl {
                         return Err(PgError::Timeout("connection pool checkout timed out".into()));
                     }
-                    let _ = cv.wait_timeout(guard, deadline - now);
+                    let _ = cv.wait_timeout(guard, dl - now);
+                    continue;
+                } else {
+                    drop(cv.wait(guard));
                     continue;
                 }
             };
@@ -1960,4 +2314,281 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn parse_pg_command_rows(tag: &str) -> u64 {
+    tag.split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Streaming PostgreSQL Extended Query portal cursor honoring [`CancelToken`].
+pub struct PgCursor<'a, S: Read + Write> {
+    client: &'a mut PgClient<S>,
+    portal: String,
+    fields: Vec<PgFieldDesc>,
+    columns: Vec<String>,
+    batch_size: u32,
+    buf: std::collections::VecDeque<DbRow>,
+    done: bool,
+    closed: bool,
+    cancel: CancelToken,
+}
+
+impl<S: Read + Write> PgCursor<'_, S> {
+    fn fetch_batch(&mut self) -> Result<(), PgError> {
+        let mut wire = FrontendMsg::Execute {
+            portal: self.portal.clone(),
+            max_rows: self.batch_size,
+        }
+        .encode();
+        wire.extend_from_slice(&FrontendMsg::Flush.encode());
+        if let Err(e) = self.client.stream.write_all(&wire) {
+            self.client.broken = true;
+            return Err(map_io_timeout(e));
+        }
+        loop {
+            let msg = match BackendMsg::read_from(&mut self.client.stream) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.client.broken = true;
+                    return Err(e);
+                }
+            };
+            match msg {
+                BackendMsg::DataRow(cells) => {
+                    if cells.len() != self.fields.len() {
+                        self.client.broken = true;
+                        return Err(PgError::Protocol("DataRow column count mismatch".into()));
+                    }
+                    let mut vals = Vec::with_capacity(cells.len());
+                    for (desc, cell) in self.fields.iter().zip(cells.iter()) {
+                        vals.push(pg_val_to_db(PgValue::decode(desc, cell.as_deref())?));
+                    }
+                    self.buf.push_back(DbRow {
+                        columns: self.columns.clone(),
+                        values: vals,
+                    });
+                }
+                BackendMsg::PortalSuspended => break,
+                BackendMsg::CommandComplete(_) => {
+                    self.done = true;
+                    break;
+                }
+                BackendMsg::NoticeResponse(_) => {}
+                BackendMsg::ParameterStatus { name, value } => {
+                    self.client.server_params.insert(name, value);
+                }
+                BackendMsg::ErrorResponse(e) => {
+                    self.done = true;
+                    return Err(PgError::Server(e));
+                }
+                other => {
+                    self.client.broken = true;
+                    return Err(PgError::Protocol(format!("unexpected stream msg: {other:?}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: Read + Write> DbCursor for PgCursor<'_, S> {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn next_row(&mut self) -> Result<Option<DbRow>, DbErr> {
+        if self.closed {
+            return Err(DbErr::new(DbErrorCode::FinalizedHandle, "PG cursor closed"));
+        }
+        if self.cancel.is_cancelled() {
+            self.close();
+            return Err(DbErr::new(DbErrorCode::Cancelled, "PG stream cancelled"));
+        }
+        if let Some(row) = self.buf.pop_front() {
+            return Ok(Some(row));
+        }
+        if self.done {
+            self.close();
+            return Ok(None);
+        }
+        self.fetch_batch().map_err(DbErr::from)?;
+        if self.cancel.is_cancelled() {
+            self.close();
+            return Err(DbErr::new(DbErrorCode::Cancelled, "PG stream cancelled"));
+        }
+        Ok(self.buf.pop_front())
+    }
+
+    fn cancel(&mut self) {
+        self.cancel.cancel();
+    }
+
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if !self.client.is_broken() {
+            let mut wire = FrontendMsg::Close {
+                kind: b'P',
+                name: self.portal.clone(),
+            }
+            .encode();
+            wire.extend_from_slice(&FrontendMsg::Sync.encode());
+            if self.client.stream.write_all(&wire).is_ok() {
+                let _ = self.client.read_until_ready(false);
+            } else {
+                self.client.broken = true;
+            }
+        }
+    }
+}
+
+impl<S: Read + Write> Drop for PgCursor<'_, S> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn db_val_to_pg(v: &DbValue) -> PgParam {
+    match v {
+        DbValue::Null => PgParam::Null(None),
+        DbValue::Bool(b) => PgParam::Bool(*b),
+        DbValue::I64(i) => PgParam::I64(*i),
+        DbValue::F64(f) => PgParam::F64(*f),
+        DbValue::Text(s) => PgParam::Text(s.clone()),
+        DbValue::Bytes(b) => PgParam::Bytea(b.clone()),
+    }
+}
+
+fn pg_val_to_db(v: PgValue) -> DbValue {
+    match v {
+        PgValue::Null => DbValue::Null,
+        PgValue::Bool(b) => DbValue::Bool(b),
+        PgValue::I16(i) => DbValue::I64(i64::from(i)),
+        PgValue::I32(i) => DbValue::I64(i64::from(i)),
+        PgValue::I64(i) => DbValue::I64(i),
+        PgValue::F32(f) => DbValue::F64(f64::from(f)),
+        PgValue::F64(f) => DbValue::F64(f),
+        PgValue::Text(s) => DbValue::Text(s),
+        PgValue::Bytea(b) => DbValue::Bytes(b),
+    }
+}
+
+/// [`DbProvider`] adapter backed by [`PgClient`].
+pub struct PgProvider<S: Read + Write = TcpStream> {
+    client: PgClient<S>,
+}
+
+impl<S: Read + Write> PgProvider<S> {
+    /// Wraps a connected [`PgClient`].
+    pub fn new(client: PgClient<S>) -> Self {
+        Self { client }
+    }
+
+    /// Mutable access to the underlying [`PgClient`].
+    pub fn client_mut(&mut self) -> &mut PgClient<S> {
+        &mut self.client
+    }
+}
+
+impl<S: Read + Write> DbProvider for PgProvider<S> {
+    fn dialect(&self) -> DbDialect {
+        DbDialect::Postgres
+    }
+
+    fn exec(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbErr> {
+        let pp: Vec<PgParam> = params.iter().map(db_val_to_pg).collect();
+        let res = self.client.execute_params(sql, &pp).map_err(DbErr::from)?;
+        Ok(parse_pg_command_rows(&res.command_tag))
+    }
+
+    fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbErr> {
+        let pp: Vec<PgParam> = params.iter().map(db_val_to_pg).collect();
+        let oids: Vec<u32> = pp.iter().map(PgParam::oid).collect();
+        let enc: Vec<Option<Vec<u8>>> = pp.iter().map(PgParam::encode_text).collect();
+        let res = self
+            .client
+            .execute_extended_inner(sql, &oids, &enc, 0)
+            .map_err(DbErr::from)?;
+        let cols: Vec<String> = res.fields.iter().map(|f| f.name.clone()).collect();
+        let mut out = Vec::with_capacity(res.rows.len());
+        for row in &res.rows {
+            if row.len() != res.fields.len() {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "DataRow arity mismatch"));
+            }
+            let mut values = Vec::with_capacity(row.len());
+            for (d, c) in res.fields.iter().zip(row.iter()) {
+                values.push(pg_val_to_db(PgValue::decode(d, c.as_deref()).map_err(DbErr::from)?));
+            }
+            out.push(DbRow {
+                columns: cols.clone(),
+                values,
+            });
+        }
+        Ok(out)
+    }
+
+    fn query_stream<'a>(
+        &'a mut self,
+        sql: &str,
+        params: &[DbValue],
+        batch_size: u32,
+        cancel: CancelToken,
+    ) -> Result<Box<dyn DbCursor + 'a>, DbErr> {
+        let pp: Vec<PgParam> = params.iter().map(db_val_to_pg).collect();
+        let cur = self
+            .client
+            .query_stream(sql, &pp, batch_size, cancel)
+            .map_err(DbErr::from)?;
+        Ok(Box::new(cur))
+    }
+
+    fn bulk_load(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        rows: &[Vec<DbValue>],
+    ) -> Result<u64, DbErr> {
+        self.client.copy_in_tsv(table, columns, rows).map_err(DbErr::from)
+    }
+
+    fn begin(&mut self) -> Result<(), DbErr> {
+        self.client.begin().map_err(DbErr::from)
+    }
+
+    fn commit(&mut self) -> Result<(), DbErr> {
+        self.client.commit().map_err(DbErr::from)
+    }
+
+    fn rollback(&mut self) -> Result<(), DbErr> {
+        self.client.rollback().map_err(DbErr::from)
+    }
+
+    fn schema_version(&mut self) -> Result<u32, DbErr> {
+        self.exec(
+            "CREATE TABLE IF NOT EXISTS _slime_schema_version (id INT PRIMARY KEY, version INT NOT NULL)",
+            &[],
+        )?;
+        let rows = self.query("SELECT version FROM _slime_schema_version WHERE id = $1", &[DbValue::I64(1)])?;
+        match rows.first().and_then(|r| r.values.first()) {
+            Some(DbValue::I64(v)) => Ok((*v).max(0) as u32),
+            _ => Ok(0),
+        }
+    }
+
+    fn set_schema_version(&mut self, version: u32) -> Result<(), DbErr> {
+        self.exec(
+            "INSERT INTO _slime_schema_version (id, version) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET version = $2",
+            &[DbValue::I64(1), DbValue::I64(i64::from(version))],
+        )?;
+        Ok(())
+    }
+
+    fn inspect_table(&mut self, table: &str) -> Result<StructSchema, DbErr> {
+        self.client.inspect_table_schema(table).map_err(DbErr::from)
+    }
 }
