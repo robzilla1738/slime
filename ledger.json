@@ -689,6 +689,24 @@
     "std/http.slime",
     "std/ws.slime"
    ]
+  },
+  "V03": {
+   "agent": "v03-builder",
+   "branch": "v0.1.0/work/V03-simd-without-the-pain",
+   "since": "2026-12-30T14:38:44Z",
+   "until": "2026-12-31T02:38:44Z",
+   "writes": [
+    "crates/slime-cranelift/src/lib.rs",
+    "crates/slime-cranelift/src/simd",
+    "crates/slime-llvm/src/facts/target.rs",
+    "crates/slime-llvm/src/simd",
+    "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-syntax/src/forms/lanes",
+    "crates/slime-syntax/src/forms/mod.rs",
+    "crates/slime-syntax/src/lib.rs",
+    "docs/v0.1.0/evidence/orders/V03",
+    "std/simd.slime"
+   ]
   }
  },
  "held": {},
