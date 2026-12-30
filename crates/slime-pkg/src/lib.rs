@@ -15,6 +15,7 @@ mod manifest;
 mod registry;
 mod toml;
 mod trust;
+mod trusted_policy;
 mod upgrade;
 mod vendor;
 
@@ -29,6 +30,11 @@ pub use ed25519::{
 pub use linked_source::OverlayBindings;
 pub use trust::{
     compute_trust_card, compute_trust_card_from_dir, verify_package_permissions, TrustCard,
+};
+pub use trusted_policy::{
+    format_trust_verify_human, format_trust_verify_json, verify_trust_path, ObligationStatus,
+    PackageTrustSummary, TrustObligation, TrustVerifyOptions, WorkspaceTrustReport,
+    TRUST_VERIFY_SCHEMA_VERSION,
 };
 pub use vendor::{create_offline_mirror, vendor_package};
 
