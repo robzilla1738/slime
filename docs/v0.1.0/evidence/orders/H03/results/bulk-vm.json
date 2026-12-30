@@ -1,0 +1,15 @@
+{
+  "command": "bulk-backend",
+  "backend": "vm",
+  "seed_start": 0,
+  "seed_end": 1100000,
+  "scanned_programs": 1100000,
+  "value_programs": 1034302,
+  "batches": 1038,
+  "batch_size": 1000,
+  "workers": 6,
+  "elapsed_s": 243.441,
+  "failures": [],
+  "binary_sha256": "008247c073305b19be2add0321bd2f69328f6d9fdafbab9ec5e9ec7405f187c6",
+  "ok": true
+}

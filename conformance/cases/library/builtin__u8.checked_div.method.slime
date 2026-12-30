@@ -1,0 +1,4 @@
+pub fn main() {
+    assert (6u8).checked_div(2u8).unwrap() == 3u8
+    assert (6u8).checked_div(0u8).is_none()
+}

@@ -1,0 +1,11 @@
+struct S { x: i32, y: i32 }
+impl S {
+    pub fn with_x(take self, x: i32) -> S {
+        let S { x: _, y } = self
+        S { x, y }
+    }
+}
+test "builder rebuild" {
+    let s = S { x: 0, y: 1 }.with_x(5)
+    assert s.x == 5 && s.y == 1
+}

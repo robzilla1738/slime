@@ -1,0 +1,11 @@
+{
+  "id": "snapshot",
+  "contract": "slime.snapshot",
+  "title": "Snapshot format",
+  "version": 1,
+  "encoding": "binary",
+  "flow": "oneway",
+  "magic": "SLMSNP01",
+  "sides": {"a": "sides/a.py", "b": "sides/b.mjs"},
+  "converters": []
+}

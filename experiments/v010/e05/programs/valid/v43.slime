@@ -1,0 +1,8 @@
+pub fn main() {
+    let mut o: String = "alpha alpha alpha alpha alpha"
+    let ls = o.lines()
+    println(ls[0])
+    let mut w = loop { break o }
+    w.clear()
+    println(w)
+}

@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut s = String.new()
+    s.push_u64_dec(42u64)
+    assert s.as_str() == "42"
+}

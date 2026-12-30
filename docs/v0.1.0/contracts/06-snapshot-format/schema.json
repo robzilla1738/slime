@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/06-snapshot-format/schema.json",
+  "title": "slime.snapshot v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.snapshot"},
+    "encoding": {"const": "binary"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "scalar": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "unit"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "bool"}, "value": {"type": "boolean"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "i32"}, "value": {"type": "integer"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "i64"}, "value": {"type": "string", "pattern": "^-?[0-9]+$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "u32"}, "value": {"type": "integer"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "u64"}, "value": {"type": "string", "pattern": "^[0-9]+$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "f32"}, "bits": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "f64"}, "bits": {"type": "string", "pattern": "^0x[0-9a-f]{16}$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "string"}, "value": {"type": "string"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "vec2"}, "bits": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "vec3"}, "bits": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "vec4"}, "bits": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "mat4"}, "bits": {"type": "array", "minItems": 16, "maxItems": 16, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}}
+      ]
+    },
+    "value": {
+      "oneOf": [
+        {"$ref": "#/$defs/scalar"},
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "items"],
+          "properties": {"kind": {"const": "array"}, "items": {"type": "array", "items": {"$ref": "#/$defs/value"}}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "fields"],
+          "properties": {
+            "kind": {"const": "struct"},
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["name", "value"],
+                "properties": {
+                  "name": {"type": "string", "minLength": 1},
+                  "value": {"$ref": "#/$defs/value"}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "column": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "ty", "cells"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "ty": {"enum": ["i32", "i64", "u32", "u64", "f32", "f64", "bool"]},
+        "cells": {"type": "array", "items": {"$ref": "#/$defs/scalar"}}
+      }
+    },
+    "table": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "columns", "generations", "free_list"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "columns": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/column"}},
+        "generations": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+        "free_list": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+      }
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["world_type", "value", "tables"],
+      "properties": {
+        "world_type": {"type": "string", "minLength": 1},
+        "value": {"$ref": "#/$defs/value"},
+        "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}}
+      }
+    }
+  }
+}

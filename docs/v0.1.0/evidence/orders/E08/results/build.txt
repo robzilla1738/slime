@@ -1,0 +1,2 @@
+wrote 30 kernels to experiments/v010/e08/build
+built e08_bench and e08_bench_mutant with Homebrew clang version 23.1.8

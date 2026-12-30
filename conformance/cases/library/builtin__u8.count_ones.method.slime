@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (5u8).count_ones() == 2u32
+}

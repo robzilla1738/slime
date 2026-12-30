@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Option<i32> = Some(3)
+    assert a.map(|x| x + 2) == Some(5)
+}

@@ -1,0 +1,4 @@
+pub fn main() {
+    let x: i16 = 9i16
+    assert x.clamp_u8() == 9u8
+}

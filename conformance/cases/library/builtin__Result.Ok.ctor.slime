@@ -1,0 +1,4 @@
+pub fn main() {
+    let r: Result<i32, str> = Ok(3)
+    assert r.is_ok()
+}

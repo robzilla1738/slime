@@ -1,0 +1,13 @@
+(program
+  (fn probe () -> Int
+    (let mut v (buf)
+      (do
+        (push! v 10)
+        (push! v 20)
+        (let w (view v)
+          (let sum (tasks
+                      (spawn (get w 1))
+                      (spawn (len w)))
+            (do
+              (push! v 30)
+              (add sum (len v)))))))))

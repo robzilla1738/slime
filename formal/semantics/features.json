@@ -1,0 +1,670 @@
+{
+  "schema": "core-slime-features-v1",
+  "note": "Rows consumed by H04's conformance/table.toml. Every row names a runnable Core Slime fixture and generator tags. Backend cells are backed by formal/semantics/runner.py hand, bulk and generated runs and linked to the binary SHA-256 in the H03 evidence. H04 is still in rework at the base revision; h04_bridge.py parses the official slime-conformance-table/1 TOML schema and reports unmapped H04 rows through h04_map.json instead of claiming completion.",
+  "rules": [
+    {
+      "id": "R1",
+      "name": "values and types"
+    },
+    {
+      "id": "R2",
+      "name": "moves"
+    },
+    {
+      "id": "R3",
+      "name": "views and loans"
+    },
+    {
+      "id": "R4",
+      "name": "mutation and exclusivity"
+    },
+    {
+      "id": "R5",
+      "name": "effects"
+    },
+    {
+      "id": "R6",
+      "name": "checked arithmetic and traps"
+    },
+    {
+      "id": "R7",
+      "name": "scoped tasks"
+    },
+    {
+      "id": "R8",
+      "name": "static diagnostics"
+    },
+    {
+      "id": "R9",
+      "name": "reference interpreter"
+    },
+    {
+      "id": "R10",
+      "name": "Slime translation"
+    },
+    {
+      "id": "R11",
+      "name": "supported effect rows"
+    }
+  ],
+  "rows": [
+    {
+      "id": "core.arith.i32",
+      "feature": "checked i32 add/sub/mul/div, comparisons and booleans",
+      "rules": [
+        "R1",
+        "R6"
+      ],
+      "fixtures": [
+        "arith",
+        "trap_overflow",
+        "trap_divzero"
+      ],
+      "generator_tags": [
+        "arith",
+        "overflow",
+        "divzero"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.if.let",
+      "feature": "if/else and lexical let bindings",
+      "rules": [
+        "R1"
+      ],
+      "fixtures": [
+        "arith"
+      ],
+      "generator_tags": [
+        "arith"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.move.assign",
+      "feature": "owned Buf transfer by move between locals",
+      "rules": [
+        "R2"
+      ],
+      "fixtures": [
+        "moves"
+      ],
+      "generator_tags": [
+        "moves"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.move.take_param",
+      "feature": "take parameter transfers ownership into a function",
+      "rules": [
+        "R2"
+      ],
+      "fixtures": [
+        "moves"
+      ],
+      "generator_tags": [
+        "moves",
+        "take_param"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.view.shared",
+      "feature": "shared view over an owned Buf, including copied view aliases",
+      "rules": [
+        "R3"
+      ],
+      "fixtures": [
+        "views",
+        "loans_shared",
+        "copy_view",
+        "read_owner_shared_view"
+      ],
+      "generator_tags": [
+        "views"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.mview.exclusive",
+      "feature": "exclusive mutable view writes and reads",
+      "rules": [
+        "R3",
+        "R4"
+      ],
+      "fixtures": [
+        "views",
+        "mixed",
+        "mview_then_owner_read"
+      ],
+      "generator_tags": [
+        "mviews"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.loan.last_use",
+      "feature": "owner mutation or move allowed after the last use of all views",
+      "rules": [
+        "R3",
+        "R4"
+      ],
+      "fixtures": [
+        "views",
+        "loans_shared",
+        "returned_view",
+        "mview_then_owner_read"
+      ],
+      "generator_tags": [
+        "views",
+        "loans"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.view.returned_from",
+      "feature": "function returns a view tied to a from-parameter",
+      "rules": [
+        "R3"
+      ],
+      "fixtures": [
+        "returned_view"
+      ],
+      "generator_tags": [
+        "returned_view"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.effect.clock",
+      "feature": "Clock effect through private helpers and a declared public boundary under a fixed provider",
+      "rules": [
+        "R5"
+      ],
+      "fixtures": [
+        "effects",
+        "mixed",
+        "uses_declared_clock",
+        "uses_probe_provider"
+      ],
+      "generator_tags": [
+        "effects",
+        "clock"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.trap.overflow",
+      "feature": "checked i32 overflow traps",
+      "rules": [
+        "R6"
+      ],
+      "fixtures": [
+        "trap_overflow"
+      ],
+      "generator_tags": [
+        "trap",
+        "overflow"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.trap.divzero",
+      "feature": "integer division by zero traps",
+      "rules": [
+        "R6"
+      ],
+      "fixtures": [
+        "trap_divzero"
+      ],
+      "generator_tags": [
+        "trap",
+        "divzero"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.trap.bounds",
+      "feature": "Buf indexing out of bounds traps",
+      "rules": [
+        "R6"
+      ],
+      "fixtures": [
+        "trap_bounds"
+      ],
+      "generator_tags": [
+        "trap",
+        "bounds"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.trap.assert",
+      "feature": "failed assertion traps",
+      "rules": [
+        "R6"
+      ],
+      "fixtures": [
+        "trap_assert"
+      ],
+      "generator_tags": [
+        "trap",
+        "assert"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.tasks.join_sum",
+      "feature": "scoped spawn children join and their integer results sum",
+      "rules": [
+        "R7"
+      ],
+      "fixtures": [
+        "tasks_sum",
+        "tasks_max"
+      ],
+      "generator_tags": [
+        "tasks"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.tasks.borrow_capture",
+      "feature": "children read parent views or outer Buf owners through pre-tasks shared view aliases; parent mutates only after join",
+      "rules": [
+        "R3",
+        "R7"
+      ],
+      "fixtures": [
+        "tasks_view_capture",
+        "tasks_outer_len",
+        "tasks_outer_get",
+        "tasks_outer_view",
+        "tasks_outer_helper",
+        "mixed",
+        "tasks_outer_mutate"
+      ],
+      "generator_tags": [
+        "tasks",
+        "views"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.tasks.trap_cancel",
+      "feature": "a trapped child cancels siblings, joins, and propagates task Panic",
+      "rules": [
+        "R6",
+        "R7"
+      ],
+      "fixtures": [
+        "tasks_trap"
+      ],
+      "generator_tags": [
+        "task_trap"
+      ],
+      "slime_errors": [],
+      "backends": {
+        "vm": "pass",
+        "jit": "pass",
+        "native": "pass",
+        "wasm": "pass"
+      }
+    },
+    {
+      "id": "core.reject.use_after_move",
+      "feature": "reading or re-moving a moved owner is rejected",
+      "rules": [
+        "R2",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/move_use",
+        "reject/double_move"
+      ],
+      "generator_tags": [
+        "reject",
+        "move_use",
+        "double_move"
+      ],
+      "slime_errors": [
+        "E0407"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.loan_conflict",
+      "feature": "moving or mutating an owner while a view loan is live is rejected",
+      "rules": [
+        "R3",
+        "R4",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/borrow_move",
+        "reject/mutate_live_view",
+        "reject/mview_overlap"
+      ],
+      "generator_tags": [
+        "reject",
+        "borrow_move",
+        "mutate_live_view",
+        "clear_live_view",
+        "mview_overlap"
+      ],
+      "slime_errors": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.not_mutable",
+      "feature": "mutation or mut argument through an immutable binding is rejected",
+      "rules": [
+        "R4",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/not_mutable_call",
+        "reject/not_mutable_push"
+      ],
+      "generator_tags": [
+        "reject",
+        "not_mutable_call",
+        "not_mutable_push",
+        "not_mutable_set"
+      ],
+      "slime_errors": [
+        "E0405",
+        "E0406"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.missing_effect",
+      "feature": "public boundary omitting uses Clock is rejected",
+      "rules": [
+        "R5",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/missing_effect",
+        "reject/uses_transitive_declared"
+      ],
+      "generator_tags": [
+        "reject",
+        "missing_effect"
+      ],
+      "slime_errors": [
+        "E0315"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.task_capture",
+      "feature": "task moving or mutating an outer owner is rejected",
+      "rules": [
+        "R7",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/task_move_outer",
+        "reject/task_mutate_outer"
+      ],
+      "generator_tags": [
+        "reject",
+        "task_move_outer",
+        "task_mutate_outer"
+      ],
+      "slime_errors": [
+        "E0421",
+        "E0409"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.view_escape",
+      "feature": "local view escaping its owner is rejected",
+      "rules": [
+        "R3",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/view_escape"
+      ],
+      "generator_tags": [
+        "reject",
+        "view_escape"
+      ],
+      "slime_errors": [
+        "E0409"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.task_limit",
+      "feature": "tasks(max: 0) is rejected",
+      "rules": [
+        "R7",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/tasks_max_zero"
+      ],
+      "generator_tags": [
+        "reject",
+        "tasks_max_zero"
+      ],
+      "slime_errors": [
+        "E0424"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.move_borrowed",
+      "feature": "moving a read-only borrowed parameter is rejected",
+      "rules": [
+        "R2",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/move_borrowed_param"
+      ],
+      "generator_tags": [
+        "reject",
+        "move_borrowed_param"
+      ],
+      "slime_errors": [
+        "E_MOVE_OUT_OF_BORROW",
+        "E0407",
+        "E0301"
+      ],
+      "backends": {
+        "check": "reject"
+      },
+      "note": "Read Buf parameters translate as [i32] slices; moving one is refused as E0301 because an owned Vec is expected."
+    },
+    {
+      "id": "core.reject.effect_underdeclared",
+      "feature": "private explicit uses clause missing a transitive effect is rejected (C0302)",
+      "rules": [
+        "R5",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/uses_underdeclared",
+        "reject/uses_empty_declared",
+        "reject/uses_empty_probe"
+      ],
+      "generator_tags": [
+        "reject",
+        "underdeclared_uses"
+      ],
+      "slime_errors": [
+        "E0315"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.read_owner_mview",
+      "feature": "reading an owner directly while an exclusive MView loan is live is rejected",
+      "rules": [
+        "R3",
+        "R4",
+        "R8"
+      ],
+      "fixtures": [
+        "reject/read_owner_mview_len",
+        "reject/read_owner_mview_get",
+        "reject/read_owner_nested_mview"
+      ],
+      "generator_tags": [
+        "reject",
+        "read_owner_mview"
+      ],
+      "slime_errors": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    },
+    {
+      "id": "core.reject.unsupported_effect",
+      "feature": "explicit unsupported effect declarations such as Fs are rejected",
+      "rules": [
+        "R5",
+        "R8",
+        "R11"
+      ],
+      "fixtures": [
+        "reject/uses_fs_helper",
+        "reject/uses_fs_probe",
+        "reject/uses_fs_private"
+      ],
+      "generator_tags": [
+        "reject",
+        "unsupported_fs",
+        "unsupported_fs_probe"
+      ],
+      "slime_errors": [
+        "E0315"
+      ],
+      "backends": {
+        "check": "reject"
+      }
+    }
+  ]
+}

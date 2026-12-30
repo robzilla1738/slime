@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("ha")
+    assert text.repeat(3usize).as_str() == "hahaha"
+}

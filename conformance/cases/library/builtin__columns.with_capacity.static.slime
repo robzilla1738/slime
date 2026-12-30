@@ -1,0 +1,2 @@
+@copy struct Row { v: i32 }
+pub fn main() { let c = columns.<Row>.with_capacity(4usize); assert c.capacity() >= 4usize }

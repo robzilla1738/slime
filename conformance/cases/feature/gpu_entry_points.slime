@@ -1,0 +1,29 @@
+@copy
+struct Particle { pos: vec2, vel: vec2, life: f32 where self >= 0.0, color: vec4 }
+@copy
+struct Varying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) color: vec4,
+}
+@no_alloc
+fn fade(c: vec4, a: f32) -> vec4 { vec4(c.rgb, clamp(c.a * a, 0.0f32, 1.0f32)) }
+@gpu(vertex)
+fn vert(p: Particle, @builtin(vertex_index) vi: u32) -> Varying {
+    Varying { clip_pos: vec4(p.pos, 0.0f32, 1.0f32), color: fade(p.color, p.life) }
+}
+@gpu(fragment)
+fn frag(input: Varying) -> @location(0) vec4 {
+    fade(input.color, clamp(1.0f32 - input.clip_pos.x, 0.0f32, 1.0f32))
+}
+@gpu(compute)
+@workgroup_size(64)
+fn scale(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read_write) out: gpu_buf<f32>,
+) {
+    out[gid.x] = out[gid.x] * 2.0f32
+}
+pub fn main() {
+    let p = Particle { pos: vec2(0.0f32, 0.0f32), vel: vec2(0.0f32, 0.0f32), life: 1.0f32, color: vec4(1.0f32, 1.0f32, 1.0f32, 1.0f32) }
+    assert p.life == 1.0f32
+}

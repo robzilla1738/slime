@@ -1,0 +1,6 @@
+pub fn main() {
+    let a: Result<i32, str> = Ok(4)
+    let b: Result<i32, str> = Err("x")
+    assert a.unwrap_or(9) == 4
+    assert b.unwrap_or(9) == 9
+}

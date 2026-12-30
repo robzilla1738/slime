@@ -1,0 +1,4 @@
+// Minimal compiler-feedback probe: `slime check` must accept it with 0 errors.
+pub fn main() -> i32 {
+    0
+}

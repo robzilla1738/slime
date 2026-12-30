@@ -1,0 +1,6 @@
+fn f(o: Option<String>) -> Option<String> {
+    match o {
+        Some(s) => { let _n = s.len(); o }
+        None => None,
+    }
+}

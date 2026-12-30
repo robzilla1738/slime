@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (1usize).wrapping_shl(2u32) == 4usize
+}

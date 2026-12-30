@@ -1,0 +1,5 @@
+pub fn main() uses { Clock } {
+    let t0 = Clock.now_ns()
+    let t1 = Clock.now_ns()
+    assert t1 >= t0
+}

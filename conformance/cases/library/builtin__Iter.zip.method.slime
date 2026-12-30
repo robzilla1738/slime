@@ -1,0 +1,7 @@
+pub fn main() {
+    let a = [1, 2]
+    let b = [10, 20]
+    let mut s = 0
+    for (x, y) in a.iter().zip(b.iter()) { s += x * y }
+    assert s == 50
+}

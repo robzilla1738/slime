@@ -1,0 +1,7 @@
+@linear
+struct Tx { id: i64 }
+fn finish(take tx: Tx) -> i64 { let Tx { id } = tx; id }
+pub fn main() {
+    let tx = Tx { id: 7i64 }
+    assert finish(tx) == 7i64
+}

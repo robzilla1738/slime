@@ -1,0 +1,6 @@
+test "elapsed" uses { Clock } replay "clock-v1|0,delta_secs,,f32:0x3f000000" {
+    assert Clock.delta_secs() == 0.5f32
+}
+pub fn main() {
+    with { Clock.Fixed(0.5f32) } { assert Clock.delta_secs() == 0.5f32 }
+}

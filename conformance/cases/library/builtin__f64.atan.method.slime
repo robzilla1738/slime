@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0.0f64).atan() == 0.0f64
+}

@@ -1,0 +1,3 @@
+pub fn main() uses { Clock } {
+    assert Clock.unix_ms() > 0u64
+}

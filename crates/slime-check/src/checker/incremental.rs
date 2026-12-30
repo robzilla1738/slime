@@ -224,24 +224,28 @@ pub fn check_module_same_bindings_owned(
     let mut result = checker.finish_with_gpu_check(run_gpu, Some(&previous));
     if result.diagnostics.has_errors() {
         let ranges = merge_reusable_ranges(reusable);
+        let destination = |id: HirId| map_merged_range(&ranges, id);
         if !changed_sigs {
             sig_cache.fn_sigs = fn_sigs;
         }
         result.expr_types.reserve(previous.expr_types.len());
         for (&id, ty) in &previous.expr_types {
-            if let Some(dst) = map_merged_range(&ranges, id) {
+            if let Some(dst) = destination(id) {
                 result.expr_types.insert(dst, ty.clone());
             }
         }
         for (&id, args) in &previous.call_type_args {
-            if let Some(dst) = map_merged_range(&ranges, id) {
+            if let Some(dst) = destination(id) {
                 result.call_type_args.insert(dst, args.clone());
             }
         }
         for (&id, &tid) in &previous.call_trait_ids {
-            if let Some(dst) = map_merged_range(&ranges, id) {
+            if let Some(dst) = destination(id) {
                 result.call_trait_ids.insert(dst, tid);
             }
+        }
+        if merge_borrowed_hir_facts(&mut result, &previous, &destination, None).is_none() {
+            return OwnedCheckOutcome::Fallback(previous);
         }
         return OwnedCheckOutcome::WithErrors {
             current: result,
@@ -266,6 +270,10 @@ pub fn check_module_same_bindings_owned(
                 previous.call_trait_ids.remove(&hid);
             }
         }
+        remove_hir_facts_in_ranges(&mut previous, old_rechecked_ranges);
+        let identity = |id: HirId| Some(id);
+        merge_owned_hir_facts(&mut result, &mut previous, &identity, None)
+            .expect("same-bindings fast path has stable HIR IDs");
         previous.expr_types.extend(result.expr_types);
         previous.call_type_args.extend(result.call_type_args);
         previous.call_trait_ids.extend(result.call_trait_ids);
@@ -285,6 +293,8 @@ pub fn check_module_same_bindings_owned(
     let all_identity = reusable.iter().all(|(_, old, new)| old == new);
     if all_identity {
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
+        merge_owned_hir_facts(&mut result, &mut previous, &|id| map_merged_range(&ranges, id), None)
+            .expect("identity ranges need no nominal remap");
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
         previous.call_trait_ids.retain(|id, _| in_reusable(*id));
@@ -296,19 +306,22 @@ pub fn check_module_same_bindings_owned(
         result.call_trait_ids = previous.call_trait_ids;
         return OwnedCheckOutcome::Clean(result);
     }
+    let destination = |id: HirId| map_merged_range(&ranges, id);
+    merge_owned_hir_facts(&mut result, &mut previous, &destination, None)
+        .expect("merged ranges need no nominal remap");
     result.expr_types.reserve(previous.expr_types.len());
     for (id, ty) in previous.expr_types {
-        if let Some(dst) = map_merged_range(&ranges, id) {
+        if let Some(dst) = destination(id) {
             result.expr_types.insert(dst, ty);
         }
     }
     for (id, args) in previous.call_type_args {
-        if let Some(dst) = map_merged_range(&ranges, id) {
+        if let Some(dst) = destination(id) {
             result.call_type_args.insert(dst, args);
         }
     }
     for (id, tid) in previous.call_trait_ids {
-        if let Some(dst) = map_merged_range(&ranges, id) {
+        if let Some(dst) = destination(id) {
             result.call_trait_ids.insert(dst, tid);
         }
     }
@@ -343,6 +356,8 @@ pub fn try_check_module_incremental_owned(
     let ranges = merge_reusable_ranges(reusable);
     if all_identity && !result.diagnostics.has_errors() {
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
+        merge_owned_hir_facts(&mut result, &mut previous, &|id| map_merged_range(&ranges, id), None)
+            .expect("identity ranges need no nominal remap");
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
         previous.call_trait_ids.retain(|id, _| in_reusable(*id));
@@ -399,6 +414,9 @@ pub fn try_check_module_incremental_owned(
                 result.call_trait_ids.insert(dst, tid);
             }
         }
+        if merge_borrowed_hir_facts(&mut result, &previous, &destination, def_remap).is_none() {
+            return OwnedCheckOutcome::Fallback(previous);
+        }
         return OwnedCheckOutcome::WithErrors {
             current: result,
             previous: Box::new(previous),
@@ -438,6 +456,20 @@ pub fn try_check_module_incremental_owned(
                 mapped_traits.push((dst, mapped));
             }
         }
+        if let Some(source) = &previous.try_from_impls {
+            for (&id, &tid) in source.iter() {
+                if destination(id).is_some() && !remap.contains_key(&tid) {
+                    return OwnedCheckOutcome::Fallback(previous);
+                }
+            }
+        }
+        if let Some(source) = &previous.extern_lends {
+            for (&(id, _), lend) in source.iter() {
+                if destination(id).is_some() && remap_extern_lend(lend, remap).is_none() {
+                    return OwnedCheckOutcome::Fallback(previous);
+                }
+            }
+        }
         for (dst, ty) in mapped_exprs {
             result.expr_types.insert(dst, ty);
         }
@@ -447,9 +479,13 @@ pub fn try_check_module_incremental_owned(
         for (dst, tid) in mapped_traits {
             result.call_trait_ids.insert(dst, tid);
         }
+        merge_owned_hir_facts(&mut result, &mut previous, &destination, Some(remap))
+            .expect("validated nominal remap");
         return OwnedCheckOutcome::Clean(result);
     }
 
+    merge_owned_hir_facts(&mut result, &mut previous, &destination, None)
+        .expect("merged ranges need no nominal remap");
     for (id, ty) in previous.expr_types {
         if let Some(dst) = destination(id) {
             result.expr_types.insert(dst, ty);
@@ -516,6 +552,146 @@ fn map_merged_range(ranges: &[(u32, u32, i64)], id: HirId) -> Option<HirId> {
     let pos = ranges.partition_point(|&(start, _, _)| start <= id.0);
     let &(start, end, delta) = ranges.get(pos.checked_sub(1)?)?;
     (id.0 >= start && id.0 < end).then_some(HirId((i64::from(id.0) + delta) as u32))
+}
+
+fn remap_extern_lend(lend: &ExternLend, remap: &HashMap<DefId, DefId>) -> Option<ExternLend> {
+    match lend {
+        ExternLend::Slice { mutable, elem, narrow_bits, signed } => Some(ExternLend::Slice {
+            mutable: *mutable,
+            elem: remap_nominal_ty(elem, remap)?,
+            narrow_bits: *narrow_bits,
+            signed: *signed,
+        }),
+        ExternLend::ScalarRef { mutable, elem, narrow_bits, signed } => Some(ExternLend::ScalarRef {
+            mutable: *mutable,
+            elem: remap_nominal_ty(elem, remap)?,
+            narrow_bits: *narrow_bits,
+            signed: *signed,
+        }),
+    }
+}
+
+#[allow(clippy::box_collection)]
+fn extend_hir_id_set(
+    target: &mut Option<Box<HashSet<HirId>>>,
+    ids: impl IntoIterator<Item = HirId>,
+    destination: &impl Fn(HirId) -> Option<HirId>,
+) {
+    let mut merged = target.take().map(|set| *set).unwrap_or_default();
+    for id in ids {
+        if let Some(dst) = destination(id) {
+            merged.insert(dst);
+        }
+    }
+    *target = (!merged.is_empty()).then(|| Box::new(merged));
+}
+
+#[allow(clippy::box_collection)]
+fn extend_try_from_impls(
+    target: &mut Option<Box<HashMap<HirId, DefId>>>,
+    source: impl IntoIterator<Item = (HirId, DefId)>,
+    destination: &impl Fn(HirId) -> Option<HirId>,
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> Option<()> {
+    let mut merged = target.take().map(|map| *map).unwrap_or_default();
+    for (id, old_tid) in source {
+        let Some(dst) = destination(id) else { continue };
+        let tid = match def_remap {
+            Some(remap) => *remap.get(&old_tid)?,
+            None => old_tid,
+        };
+        merged.insert(dst, tid);
+    }
+    *target = (!merged.is_empty()).then(|| Box::new(merged));
+    Some(())
+}
+
+#[allow(clippy::box_collection)]
+fn extend_extern_lends(
+    target: &mut Option<Box<HashMap<(HirId, usize), ExternLend>>>,
+    source: impl IntoIterator<Item = ((HirId, usize), ExternLend)>,
+    destination: &impl Fn(HirId) -> Option<HirId>,
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> Option<()> {
+    let mut merged = target.take().map(|map| *map).unwrap_or_default();
+    for ((id, index), lend) in source {
+        let Some(dst) = destination(id) else { continue };
+        let lend = match def_remap {
+            Some(remap) => remap_extern_lend(&lend, remap)?,
+            None => lend,
+        };
+        merged.insert((dst, index), lend);
+    }
+    *target = (!merged.is_empty()).then(|| Box::new(merged));
+    Some(())
+}
+
+fn merge_owned_hir_facts(
+    result: &mut CheckResult,
+    previous: &mut CheckResult,
+    destination: &impl Fn(HirId) -> Option<HirId>,
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> Option<()> {
+    if let Some(source) = previous.coerced_string_literals.take() {
+        extend_hir_id_set(&mut result.coerced_string_literals, *source, destination);
+    }
+    if let Some(source) = previous.coerced_vec_literals.take() {
+        extend_hir_id_set(&mut result.coerced_vec_literals, *source, destination);
+    }
+    if let Some(source) = previous.try_from_impls.take() {
+        extend_try_from_impls(&mut result.try_from_impls, *source, destination, def_remap)?;
+    }
+    if let Some(source) = previous.extern_lends.take() {
+        extend_extern_lends(&mut result.extern_lends, *source, destination, def_remap)?;
+    }
+    Some(())
+}
+
+fn merge_borrowed_hir_facts(
+    result: &mut CheckResult,
+    previous: &CheckResult,
+    destination: &impl Fn(HirId) -> Option<HirId>,
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> Option<()> {
+    if let Some(source) = &previous.coerced_string_literals {
+        extend_hir_id_set(&mut result.coerced_string_literals, source.iter().copied(), destination);
+    }
+    if let Some(source) = &previous.coerced_vec_literals {
+        extend_hir_id_set(&mut result.coerced_vec_literals, source.iter().copied(), destination);
+    }
+    if let Some(source) = &previous.try_from_impls {
+        extend_try_from_impls(
+            &mut result.try_from_impls,
+            source.iter().map(|(&id, &tid)| (id, tid)),
+            destination,
+            def_remap,
+        )?;
+    }
+    if let Some(source) = &previous.extern_lends {
+        extend_extern_lends(
+            &mut result.extern_lends,
+            source.iter().map(|(&key, lend)| (key, lend.clone())),
+            destination,
+            def_remap,
+        )?;
+    }
+    Some(())
+}
+
+fn remove_hir_facts_in_ranges(previous: &mut CheckResult, ranges: &[(u32, u32)]) {
+    let in_ranges = |id: HirId| ranges.iter().any(|&(start, end)| id.0 >= start && id.0 < end);
+    if let Some(set) = previous.coerced_string_literals.as_mut() {
+        set.retain(|id| !in_ranges(*id));
+    }
+    if let Some(set) = previous.coerced_vec_literals.as_mut() {
+        set.retain(|id| !in_ranges(*id));
+    }
+    if let Some(map) = previous.try_from_impls.as_mut() {
+        map.retain(|id, _| !in_ranges(*id));
+    }
+    if let Some(map) = previous.extern_lends.as_mut() {
+        map.retain(|(id, _), _| !in_ranges(*id));
+    }
 }
 
 fn check_module_incremental_inner(
@@ -585,6 +761,7 @@ fn check_module_incremental_inner(
             result.call_trait_ids.insert(dst, tid);
         }
     }
+    merge_borrowed_hir_facts(&mut result, previous, &destination, def_remap)?;
     Some(result)
 }
 

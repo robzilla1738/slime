@@ -1,0 +1,18 @@
+(program
+  (fn sum_view ((v View)) -> Int
+    (let n (len v)
+      (if (lt n 1) 0 (add (get v 0) n))))
+  (fn probe () -> Int
+    (let mut b (buf)
+      (do
+        (push! b 5)
+        (push! b 6)
+        (let s (view b)
+          (let a (call sum_view s)
+            (let t (tasks
+                      (spawn (add (get s 1) (clock)))
+                      (spawn (call sum_view s)))
+              (do
+                (clear! b)
+                (push! b 9)
+                (add a t)))))))))

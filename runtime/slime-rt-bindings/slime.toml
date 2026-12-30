@@ -1,0 +1,8 @@
+[package]
+name = "slime_rt_bindings"
+version = "0.1.0"
+edition = "0.5"
+trusted = true
+
+[lib]
+path = "src/lib.slime"

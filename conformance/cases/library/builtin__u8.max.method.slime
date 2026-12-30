@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (3u8).max(7u8) == 7u8
+}

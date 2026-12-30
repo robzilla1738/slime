@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (1isize).rotate_left(1u32) == 2isize
+}

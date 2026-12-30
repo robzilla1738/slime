@@ -1,0 +1,3 @@
+matched_worlds=1000/1000 mismatch_worlds=0 mismatch_fields=0
+layout=sorted scalar_state_fnv64=0x75a194d85f6c34f0
+VERIFY PASSED: 1000/1000 copies bit-exact, ticks=240 layout=sorted

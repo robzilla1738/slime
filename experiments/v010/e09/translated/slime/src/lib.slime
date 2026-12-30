@@ -1,0 +1,43 @@
+//! Lexical analysis, AST, recursive-descent/Pratt parsing, and canonical formatting for Slime.
+//!
+//! Aligns with `docs/spec/01-grammar-and-types.md` (v0.1). All public entry points are
+//! panic-free on arbitrary or malformed UTF-8 input and emit rich Diagnostic records.
+
+mod diag
+pub mod token
+pub mod ast
+mod fmt_spec
+mod lexer
+
+pub use crate.fmt_spec.{FormatAlign, FormatRadix, FormatSpec}
+pub use crate.lexer.{lex, LexResult}
+
+/// Language edition controlling backward-compatible syntax and diagnostic rules.
+@copy
+pub enum Edition {
+    /// Slime 0.4 rules (default for existing manifests without `edition`).
+    V04,
+    /// Slime 0.5 rules (string interpolation enabled; no legacy `W0101` warning).
+    V05,
+}
+
+impl Edition {
+pub  fn as_str(self) ->  str {
+        match self {
+            Edition.V04 => "0.4",
+            Edition.V05 => "0.5",
+        }
+    }
+
+pub fn parse(raw: str) -> Result<Edition, String> {
+        match raw {
+            "0.4" => Ok(Edition.V04),
+            "0.5" => Ok(Edition.V05),
+            other => Err("unsupported edition `{other}` (expected `0.4` or `0.5`)"),
+        }
+    }
+
+    pub fn to_string(self) -> String {
+        String.from(self.as_str())
+    }
+}

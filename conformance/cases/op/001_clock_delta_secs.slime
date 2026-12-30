@@ -1,0 +1,5 @@
+pub fn main() {
+    with { Clock.Fixed(0.25f32) } {
+        assert Clock.delta_secs() == 0.25f32
+    }
+}

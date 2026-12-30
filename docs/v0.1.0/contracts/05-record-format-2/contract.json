@@ -1,0 +1,11 @@
+{
+  "id": "record",
+  "contract": "slime.record",
+  "title": "Record format 2",
+  "version": 2,
+  "encoding": "binary",
+  "flow": "oneway",
+  "magic": "SLMREC02",
+  "sides": {"a": "sides/a.py", "b": "sides/b.mjs"},
+  "converters": [{"from": 1, "to": 2, "script": "convert_v1_to_v2.py"}]
+}

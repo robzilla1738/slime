@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (9isize).clamp(0isize, 5isize) == 5isize
+}

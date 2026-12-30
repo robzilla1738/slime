@@ -1,0 +1,10 @@
+fn run() -> bool uses { Fs } {
+    assert match Fs.mkdir_all("d") { Ok(_) => true, Err(_) => false }
+    let f = match Fs.open("d/a.txt", 15u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    assert match Fs.read_dir("d") { Ok(v) => v.len() == 1usize, Err(_) => false }
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

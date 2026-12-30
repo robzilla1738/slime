@@ -1,0 +1,11 @@
+pub fn main() {
+    assert 1 + 2 * 3 == 7
+    assert (1 + 2) * 3 == 9
+    assert 1 << 2 == 4
+    assert 1 | 2 & 4 == 1
+    assert -1i32 < 0i32 && !(1i32 == 2i32)
+    assert 0..=2 == 0..=2
+    let x = 5
+    let y = if x > 0 { 1 } else { 0 }
+    assert y == 1
+}

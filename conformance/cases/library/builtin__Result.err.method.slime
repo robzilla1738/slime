@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Result<i32, i32> = Err(9)
+    assert a.err() == Some(9)
+}

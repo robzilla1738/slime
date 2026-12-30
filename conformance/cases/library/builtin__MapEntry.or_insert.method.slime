@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut m: Map<i32, i32> = Map.new()
+    let _ = m.entry(2).or_insert(7)
+    assert m.get(2).unwrap() == 7
+}

@@ -1,0 +1,85 @@
+# Slime v0.1.0 H06 speed-lab pre-registered protocol (version 1).
+# Every limit below comes from an inherited rule or a selected scorecard row:
+#   AGENTS.md      : guarded program slowdown <= 2%, guarded binary growth <= 1%
+#   A01            : correctness is checked before any speed claim
+#   A17            : scaling <= 5x for 4x input; resident <= 2 GiB; growth < 10%
+#   A40            : documented collection growth; 5M sort <= 1.2x Rust (report/target)
+#   ci_perf_guard  : compile regression > 15% and > 25 ms is a guard failure
+# Work-counter guards are stricter (1.0%) than the 2% runtime cap so a planted
+# 2% regression is detected with margin; they use XNU's retired instruction
+# counter where available (deterministic work) plus cycles and statistical time.
+
+version = 1
+name = "slime-speed-lab"
+schema = "slime-speed-lab.manifest.v1"
+
+[limits]
+runtime_regression_pct = 2.0       # inherited AGENTS.md cap
+runtime_work_guard_pct = 1.0       # stricter detection threshold on retired instructions
+runtime_cycles_guard_pct = 5.0     # cycle counter noise margin; instruction work is primary
+runtime_memory_guard_pct = 10.0    # A17 resident growth < 10%
+binary_growth_pct = 1.0            # inherited AGENTS.md
+compile_growth_pct = 15.0          # inherited ci_perf_guard.py
+compile_growth_min_ms = 25.0       # inherited ci_perf_guard.py
+compile_work_guard_pct = 10.0      # compiler check work guard (time cap stays inherited 15%/25ms)
+compiler_resident_bytes = 2147483648  # A17: 2 GiB resident ceiling
+scaling_4x_max = 5.0               # A17: <= 5x for 4x input
+memory_scaling_4x_max = 5.0        # documented linear memory growth
+sort_scaling_4x_max = 6.0          # documented O(n log n) upper bound
+sort_rust_ratio_max = 1.2          # A40 target, tracked as a scorecard status
+timeout_seconds = 30.0
+bootstrap_resamples = 2000
+
+[compile]
+probe = "workloads/compile_probe.slime"
+blocks = 2
+build_samples = 2
+
+[workloads.checksum_loop]
+slime = "workloads/checksum_loop.slime"
+rust = "workloads/checksum_loop.rs"
+runtime_args = "20000000"
+runtime_guard = true
+runtime_blocks = 8
+rust_blocks = 2
+cycles_guard = true
+growth_sizes = [1000000, 2000000, 4000000]
+growth_reps = 1
+growth_scaling_max = 5.0
+memory_scaling_max = 5.0
+
+[workloads.unique_filter]
+slime = "workloads/unique_filter.slime"
+rust = "workloads/unique_filter.rs"
+runtime_args = "2000"
+runtime_guard = false
+runtime_blocks = 1
+rust_blocks = 1
+cycles_guard = false
+growth_sizes = [2000, 4000, 8000]
+growth_reps = 1
+growth_scaling_max = 5.0
+memory_scaling_max = 5.0
+
+[workloads.sort_values]
+slime = "workloads/sort_values.slime"
+rust = "workloads/sort_values.rs"
+runtime_args = "200000"
+runtime_guard = true
+runtime_blocks = 8
+rust_blocks = 2
+cycles_guard = false
+growth_sizes = [25000, 50000, 100000]
+growth_reps = 1
+growth_scaling_max = 6.0
+memory_scaling_max = 5.0
+rust_ratio_target = 1.2
+scorecard_row = "A40"
+
+[proof]
+slowdown_trials = 20
+quadratic_trials = 20
+unchanged_trials = 100
+slowdown_target_pct = 2.0
+slowdown_min_pct = 1.7
+slowdown_max_pct = 2.6
