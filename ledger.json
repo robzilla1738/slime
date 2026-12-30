@@ -225,7 +225,23 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "R19": {
+   "agent": "quartz",
+   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
+   "since": "2026-12-30T00:58:53Z",
+   "until": "2026-12-30T12:58:53Z",
+   "writes": [
+    ".gitattributes",
+    "apps/slime_importer/clients/web_client.mjs",
+    "crates",
+    "docs/v0.1.0/baseline.json",
+    "runtime",
+    "tools/ci_result.mjs",
+    "tools/tests/ci_result.test.mjs"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
