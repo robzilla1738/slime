@@ -1,6 +1,6 @@
 //! Local verdicts for fully discovered, deterministic VM tests.
 //! Unknown operations stay executable. No source or test output is persisted.
-use slime_mir::{FuncId, Module, Operand, Rvalue, Statement, Terminator, Type};
+use slime_mir::{FuncId, GlobalId, Module, Operand, Rvalue, Statement, Terminator, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
@@ -50,11 +50,30 @@ const SLOTS: u8 = 64;
 
 impl Plan {
     pub fn open(path: &str, seed: u64, cases: usize) -> io::Result<Self> {
+        Self::open_for_backend(path, seed, cases, "vm-v2")
+    }
+
+    pub fn open_for_backend(
+        path: &str,
+        seed: u64,
+        cases: usize,
+        backend_tag: &str,
+    ) -> io::Result<Self> {
+        let store_dir = match backend_tag {
+            "vm-v2" => "tests-v2",
+            "jit-v2" => "tests-jit-v2",
+            "jit-verify-v2" => "tests-jit-verify-v2",
+            other => {
+                return Err(io::Error::other(format!(
+                    "unsupported test verdict backend tag `{other}`"
+                )))
+            }
+        };
         let root = std::env::var_os("SLIME_CACHE_DIR")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/slime")))
             .ok_or_else(|| io::Error::other("no cache directory"))?
-            .join("tests-v2");
+            .join(store_dir);
         fs::create_dir_all(&root)?;
         let identity = fs::canonicalize(path)?;
         let digest = blake3::hash(identity.as_os_str().as_encoded_bytes());
@@ -92,7 +111,7 @@ impl Plan {
             *BUILD.get_or_init(|| compiler.finalize())
         };
         let settings = blake3::hash(format!("{seed} {cases}").as_bytes());
-        let context = format!("vm-v2 {digest} {build} {settings}");
+        let context = format!("{backend_tag} {digest} {build} {settings}");
         let (previous, miss) = match decode(&data, &context) {
             Ok(prior) => (prior, "no_record"),
             Err(reason) => (BTreeMap::new(), reason),
@@ -335,6 +354,262 @@ test "msg" {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn trap_terminator_message_change_invalidates_fingerprint() {
+    let span = slime_mir::Span::new(0, 10, 20);
+    let mut base = slime_mir::Module::new("tp_b04_trap");
+    let mut f = slime_mir::Function::new("__test_0_trap_msg", Type::Unit, span);
+    let b0 = f.add_block();
+    f.block_mut(b0).set_term(Terminator::Trap {
+        code: slime_mir::TrapCode::Panic,
+        span,
+    });
+    let fid = base.add_function(f);
+    base.assertion_messages.insert(span, "first trap message".into());
+    slime_lower::verify_mir(&mut base).expect("verify base");
+
+    let mut changed = base.clone();
+    changed
+        .assertion_messages
+        .insert(span, "second trap message".into());
+    slime_lower::verify_mir(&mut changed).expect("verify changed");
+
+    let dir = std::env::temp_dir().join(format!("slime_tp_b04_trap_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file_path = dir.join("case.slime");
+    fs::write(&file_path, "test \"t\" {}\n").expect("write");
+    let mut plan = Plan::open(file_path.to_str().expect("utf8"), 1, 1).expect("open plan");
+
+    let fp_a = plan
+        .decide(&base, fid, "__test_0_trap_msg", 1000)
+        .key
+        .expect("base fingerprint");
+    plan.functions.invalidate(fid);
+    let fp_b = plan
+        .decide(&changed, fid, "__test_0_trap_msg", 1000)
+        .key
+        .expect("changed fingerprint");
+    let _ = fs::remove_dir_all(&dir);
+    assert_ne!(
+        fp_a, fp_b,
+        "changing Terminator::Trap message must change test fingerprint"
+    );
+}
+
+#[test]
+fn ten_thousand_edits_skip_vs_full_zero_missed_failures() {
+    use slime_mir::{BinOp, ConstValue, Function, GlobalDef, GlobalId, Operand, Place, Rvalue, Span, Statement, Terminator};
+    use slime_vm::{NullCapabilities, VmConfig, VmImage};
+
+    let build_module = |helper_vals: [i32; 4], global_init: i32, trap_msg: &str, comment_shift: u32| {
+        let mut m = Module::new("b04_10k_skip");
+        let g = m.add_global(GlobalDef {
+            id: GlobalId(0),
+            name: "base_offset".into(),
+            ty: Type::I32,
+            init: ConstValue::I32(global_init),
+            is_param: false,
+            is_mut: true,
+            span: Span::new(0, 1 + comment_shift, 2 + comment_shift),
+        });
+        let g_unused = m.add_global(GlobalDef {
+            id: GlobalId(1),
+            name: "unrelated".into(),
+            ty: Type::I32,
+            init: ConstValue::I32(helper_vals[3]),
+            is_param: false,
+            is_mut: false,
+            span: Span::new(0, 3 + comment_shift, 4 + comment_shift),
+        });
+        let _ = g_unused;
+        // 3 private helpers (index 0..=2)
+        let mut helpers = Vec::new();
+        for (idx, &val) in helper_vals[..3].iter().enumerate() {
+            let sp = Span::new(0, 10 + (idx as u32) * 10 + comment_shift, 15 + (idx as u32) * 10 + comment_shift);
+            let mut h = Function::new(format!("helper_{idx}"), Type::I32, sp);
+            let b0 = h.add_block();
+            h.block_mut(b0).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::I32(val)),
+                span: sp,
+            });
+            helpers.push(m.add_function(h));
+        }
+        // Test 0 checks helper_0 == 0
+        // Test 1 checks helper_1 == 0
+        // Test 2 checks helper_2 == 0 and reads/writes global 0 (expects global_init == 0)
+        // Test 3 traps deterministically (verifies trap message invalidation)
+        for (idx, &helper_id) in helpers.iter().enumerate().take(3) {
+            let sp = Span::new(0, 100 + (idx as u32) * 20 + comment_shift, 110 + (idx as u32) * 20 + comment_shift);
+            let mut t = Function::new(format!("__test_{idx}_case"), Type::Unit, sp);
+            let v = t.add_local("v", Type::I32, true, sp);
+            let ok = t.add_local("ok", Type::Bool, false, sp);
+            let b0 = t.add_block();
+            let b1 = t.add_block();
+            t.block_mut(b0).set_term(Terminator::Call {
+                callee: Operand::FuncRef(helper_id),
+                args: vec![],
+                dst: Some(Place::local(v)),
+                next: b1,
+                span: sp,
+            });
+            if idx == 2 {
+                let gv = t.add_local("gv", Type::I32, false, sp);
+                let sum = t.add_local("sum", Type::I32, false, sp);
+                t.block_mut(b1).push(Statement::Assign {
+                    place: Place::local(gv),
+                    rvalue: Rvalue::ReadGlobal(g),
+                    span: sp,
+                });
+                t.block_mut(b1).push(Statement::Assign {
+                    place: Place::local(sum),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::CheckedAdd,
+                        lhs: Operand::copy_local(v),
+                        rhs: Operand::copy_local(gv),
+                    },
+                    span: sp,
+                });
+                t.block_mut(b1).push(Statement::WriteGlobal {
+                    global: g,
+                    value: Operand::Const(ConstValue::I32(99)),
+                    span: sp,
+                });
+                t.block_mut(b1).push(Statement::Assign {
+                    place: Place::local(ok),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: Operand::copy_local(sum),
+                        rhs: Operand::Const(ConstValue::I32(0)),
+                    },
+                    span: sp,
+                });
+            } else {
+                t.block_mut(b1).push(Statement::Assign {
+                    place: Place::local(ok),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: Operand::copy_local(v),
+                        rhs: Operand::Const(ConstValue::I32(0)),
+                    },
+                    span: sp,
+                });
+            }
+            t.block_mut(b1).push(Statement::Assert {
+                cond: Operand::copy_local(ok),
+                code: slime_mir::TrapCode::AssertFailed,
+                span: sp,
+            });
+            t.block_mut(b1).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::Unit),
+                span: sp,
+            });
+            m.add_function(t);
+        }
+        let sp_trap = Span::new(0, 200 + comment_shift, 205 + comment_shift);
+        let mut tt = Function::new("__test_3_trap", Type::Unit, sp_trap);
+        let b0 = tt.add_block();
+        tt.block_mut(b0).set_term(Terminator::Trap {
+            code: slime_mir::TrapCode::Panic,
+            span: sp_trap,
+        });
+        m.add_function(tt);
+        m.assertion_messages.insert(sp_trap, trap_msg.to_owned());
+        m
+    };
+
+    let mut state = 0x51e0_b04d_1234_5678u64;
+    let mut next_rand = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let dir = std::env::temp_dir().join(format!("slime_tp_10k_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file_path = dir.join("case.slime");
+    fs::write(&file_path, "test \"a\" {}\n").expect("write");
+
+    let mut vals = [0i32; 4];
+    let mut global_init = 0i32;
+    let mut msg = "m0";
+    let mut shift = 0u32;
+    let mut cached_verdicts: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut body_cache = BodyCache::default();
+    let mut skipped_total = 0u64;
+    let mut executed_total = 0u64;
+    let mut failed_total = 0u64;
+
+    for edit in 0..10_000usize {
+        let pick = next_rand() % 7;
+        match pick {
+            0..=3 => {
+                let idx = pick as usize;
+                vals[idx] = if next_rand() % 5 == 0 { 1 } else { 0 };
+            }
+            4 => global_init = if next_rand() % 5 == 0 { 1 } else { 0 },
+            5 => msg = if next_rand() % 2 == 0 { "m0" } else { "m1" },
+            _ => shift = (shift + 3) % 50,
+        }
+        let m = build_module(vals, global_init, msg, shift);
+        let image = VmImage::new(&m);
+        // Simulate invalidating bodies on every edit except pure comment shifts.
+        if pick != 6 {
+            body_cache = BodyCache::default();
+        }
+        let mut plan = Plan {
+            store: File::create(dir.join("slot")).expect("slot"),
+            workspace: [0u8; 32],
+            previous: cached_verdicts
+                .iter()
+                .map(|(k, (fp, ok))| (k.clone(), if *ok { fp.clone() } else { "failed".into() }))
+                .collect(),
+            next: BTreeMap::new(),
+            context: "vm-v2 ws build cfg".into(),
+            miss: "no_record",
+            functions: std::mem::take(&mut body_cache),
+            stack: Vec::new(),
+            seen: Vec::new(),
+            spare: Vec::new(),
+        };
+        for f in m.functions.iter().filter(|f| f.name.starts_with("__test_")) {
+            let decision = plan.decide(&m, f.id, &f.name, 10_000);
+            let mut vm = image.instantiate();
+            vm.config = VmConfig {
+                max_steps: 10_000,
+                ..VmConfig::default()
+            };
+            let mut caps = NullCapabilities;
+            let full_ok = vm.call(f.id, Vec::new(), &mut caps, None).is_ok();
+            if decision.hit() {
+                skipped_total += 1;
+                assert!(
+                    full_ok,
+                    "MISSED FAILURE at edit {edit} test {} (vals={vals:?} global_init={global_init} msg={msg} shift={shift})",
+                    f.name
+                );
+            } else {
+                executed_total += 1;
+            }
+            if !full_ok {
+                failed_total += 1;
+            }
+            if let Some(ref key) = decision.key {
+                cached_verdicts.insert(decision.id.clone(), (key.clone(), full_ok));
+            }
+            plan.record(decision, full_ok);
+        }
+        body_cache = std::mem::take(&mut plan.functions);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(skipped_total > 10_000, "expected substantial reuse: {skipped_total}");
+    assert!(executed_total > 5_000, "expected real invalidations: {executed_total}");
+    assert!(failed_total > 10_000, "expected real failures exercised: {failed_total}");
+}
+
 fn scalar(ty: &Type) -> bool {
     matches!(
         ty,
@@ -356,6 +631,7 @@ impl BodyCache {
 struct Body {
     digest: blake3::Hash,
     calls: Vec<FuncId>,
+    globals: Vec<GlobalId>,
 }
 
 impl Plan {
@@ -399,6 +675,7 @@ impl Plan {
             h.update(b"releases\0");
             h.update(blake3::hash(expected.as_bytes()).as_bytes());
         }
+        let mut referenced_globals = BTreeSet::new();
         self.seen.resize(m.functions.len(), false);
         self.stack.clear();
         self.stack.push(fid);
@@ -418,7 +695,19 @@ impl Plan {
                 .as_ref()
                 .map_err(|reason| *reason)?;
             self.stack.extend_from_slice(&body.calls);
+            referenced_globals.extend(body.globals.iter().copied());
             h.update(body.digest.as_bytes());
+        }
+        // Each test starts on an isolated image with globals reset to `init`.
+        // Hashing every transitively read/written global definition ensures
+        // edits to those globals invalidate the test while unrelated globals do not.
+        for gid in referenced_globals {
+            let def = m.globals.get(gid.index()).ok_or("missing_global")?;
+            let mut global_enc = Encoding::default();
+            (def.id, &def.name, &def.ty, &def.init, def.is_param, def.is_mut)
+                .hash(&mut global_enc);
+            h.update(b"global\0");
+            h.update(blake3::hash(&global_enc.0).as_bytes());
         }
         Ok(h.finalize().to_string())
     }
@@ -548,12 +837,18 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
         }
     }
     let mut calls = Vec::new();
+    let mut globals = Vec::new();
     let mut body = f.clone();
-    // Hash decoded assertion message strings before erasing spans so message
-    // edits invalidate while comments/line shifts stay cache-stable.
+    // Hash decoded assertion and trap message strings before erasing spans so
+    // message edits invalidate while comments/line shifts stay cache-stable.
     if let Some(m) = module {
-        for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
-            if let Statement::Assert { span, .. } = stmt {
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let Statement::Assert { span, .. } = stmt {
+                    m.assertion_messages.get(span).hash(&mut encoded);
+                }
+            }
+            if let Terminator::Trap { span, .. } = &block.terminator {
                 m.assertion_messages.get(span).hash(&mut encoded);
             }
         }
@@ -570,6 +865,15 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                 | Statement::StorageLive { .. }
                 | Statement::StorageDead { .. }
                 | Statement::Nop { .. } => (),
+                Statement::Assign {
+                    rvalue: Rvalue::ReadGlobal(gid),
+                    ..
+                }
+                | Statement::WriteGlobal { global: gid, .. }
+                    if module.is_some() =>
+                {
+                    globals.push(*gid);
+                }
                 Statement::Assign {
                     rvalue:
                         Rvalue::TableNew { .. }
@@ -633,6 +937,7 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
     Ok(Body {
         digest: blake3::hash(&encoded.0),
         calls,
+        globals,
     })
 }
 
