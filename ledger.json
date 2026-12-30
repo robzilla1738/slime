@@ -225,72 +225,7 @@
    "reviewer": "dune"
   }
  },
- "active": {
-  "H08": {
-   "agent": "ash",
-   "branch": "v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo",
-   "since": "2026-12-30T00:55:23Z",
-   "until": "2026-12-30T12:55:23Z"
-  },
-  "H09": {
-   "agent": "oak",
-   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
-   "since": "2026-12-30T00:45:29Z",
-   "until": "2026-12-30T12:45:29Z"
-  },
-  "H10": {
-   "agent": "willow",
-   "branch": "v0.1.0/work/H10-split-the-native-backend",
-   "since": "2026-12-30T00:55:26Z",
-   "until": "2026-12-30T12:55:26Z"
-  },
-  "H11": {
-   "agent": "spruce",
-   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
-   "since": "2026-12-30T00:55:36Z",
-   "until": "2026-12-30T12:55:36Z"
-  },
-  "H12": {
-   "agent": "maple",
-   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
-   "since": "2026-12-30T00:45:31Z",
-   "until": "2026-12-30T12:45:31Z"
-  },
-  "H13": {
-   "agent": "birch",
-   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
-   "since": "2026-12-30T00:45:35Z",
-   "until": "2026-12-30T12:45:35Z"
-  },
-  "H14": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
-   "since": "2026-12-30T00:55:33Z",
-   "until": "2026-12-30T12:55:33Z"
-  },
-  "H15": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
-   "since": "2026-12-30T00:57:39Z",
-   "until": "2026-12-30T12:57:39Z"
-  },
-  "P01": {
-   "agent": "pine",
-   "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
-   "since": "2026-12-30T00:45:27Z",
-   "until": "2026-12-30T12:53:14Z",
-   "writes": [
-    "crates/slime-pkg/src/add.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/graph.rs",
-    "crates/slime-pkg/src/lockfile.rs",
-    "crates/slime-pkg/src/manifest.rs",
-    "crates/slime-pkg/src/registry.rs",
-    "crates/slime-pkg/src/upgrade.rs",
-    "crates/slime-pkg/src/vendor.rs"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "E01": {
@@ -334,14 +269,6 @@
    "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
    "reviewer": "r19_prep",
    "second": "r18_second_review"
-  },
-  "R19": {
-   "at": "2026-12-30T00:42:55Z",
-   "author": "quartz",
-   "commit": "279ba0aeb9bb461408acb07e11bd06f0d552888d",
-   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
-   "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
-   "reviewer": "cedar"
   }
  },
  "review": {}
