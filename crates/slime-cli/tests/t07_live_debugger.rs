@@ -402,8 +402,11 @@ fn raised_bar_25_random_inplace_function_edits_match_fresh_builds() {
         let base_src = format!(
             "fn step_fn(x: i64) -> i64 {{\n    x + {k0}i64\n}}\nfn main() -> i64 {{\n    let a = 10i64\n    let b = step_fn(a)\n    b * 2i64\n}}\n"
         );
+        // Shift line numbers by inserting leading blank/comment lines before `step_fn` and `main`.
+        let shift = (iter % 4) + 1;
+        let pad = "// shift\n".repeat(shift as usize);
         let edited_src = format!(
-            "fn step_fn(x: i64) -> i64 {{\n    x + {k1}i64\n}}\nfn main() -> i64 {{\n    let a = 10i64\n    let b = step_fn(a)\n    b * 2i64\n}}\n"
+            "{pad}fn step_fn(x: i64) -> i64 {{\n    x + {k1}i64\n}}\n{pad}fn main() -> i64 {{\n    let a = 10i64\n    let b = step_fn(a)\n    b * 2i64\n}}\n"
         );
         let (mir0, sm0) = compile_mir_and_sources("edit.slime", &base_src);
         let mut sess = LiveDapSession::new(mir0, sm0, LiveDapConfig::default()).expect("live dap");
@@ -441,7 +444,7 @@ fn raised_bar_100_programs_dev_visibility_100_percent() {
     let mut total_exact = 0usize;
     for i in 0..100i64 {
         let src = format!(
-            "fn main() -> i64 {{\n    let x = {i}i64\n    let y = x + 3i64\n    let z = y * 2i64\n    let w = z + 1i64\n    w\n}}\n"
+            "@copy\nstruct Pt {{ x: i64, y: i64 }}\nenum Tag {{ One(i64), Two }}\nfn main() -> i64 {{\n    let p = Pt {{ x: {i}i64, y: {i}i64 + 3i64 }}\n    let t = Tag.One(p.x + p.y)\n    let xs = [p.x, p.y, 1i64]\n    let z = xs[0] + xs[1] + xs[2]\n    match t {{\n        Tag.One(v) => v + z,\n        Tag.Two => z,\n    }}\n}}\n"
         );
         let (mir, sm) = compile_mir_and_sources(&format!("p{i}.slime"), &src);
         let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default()).expect("live dap");
@@ -449,7 +452,7 @@ fn raised_bar_100_programs_dev_visibility_100_percent() {
         let _ = send_req(
             &mut sess,
             &format!(
-                r#"{{"seq":2,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"p{i}.slime"}},"breakpoints":[{{"line":5}}]}}}}"#
+                r#"{{"seq":2,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"p{i}.slime"}},"breakpoints":[{{"line":9}}]}}}}"#
             ),
         );
         let cont = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
@@ -457,9 +460,10 @@ fn raised_bar_100_programs_dev_visibility_100_percent() {
         let st = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#);
         let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().expect("frame id");
         for (name, expected) in [
-            ("x", format!("{i}i64")),
-            ("y", format!("{}i64", i + 3)),
-            ("z", format!("{}i64", (i + 3) * 2)),
+            ("p", format!("Pt {{ x: {i}i64, y: {}i64 }}", i + 3)),
+            ("t", format!("Tag::One({}i64)", 2 * i + 3)),
+            ("xs", format!("[{i}i64, {}i64, 1i64]", i + 3)),
+            ("z", format!("{}i64", 2 * i + 4)),
         ] {
             total_checked += 1;
             let ev = send_req(
@@ -477,7 +481,7 @@ fn raised_bar_100_programs_dev_visibility_100_percent() {
         total_exact, total_checked,
         "dev build variable visibility {total_exact}/{total_checked} must be 100%"
     );
-    assert_eq!(total_checked, 300);
+    assert_eq!(total_checked, 400);
 }
 
 #[test]
@@ -631,5 +635,181 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
         assert!(total > 0, "expected DWARF variables in {flag} build");
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round2_live_dap_hot_swap_watchpoints_entry_bp_conditions_and_paths() {
+    // #1: Hot swap adding a global resets history so stepBack + continue never traps on stale snapshots.
+    let v0 = "fn bonus(x: i64) -> i64 {\n    x + 1i64\n}\nfn main() -> i64 {\n    let mut score: i64 = 10i64\n    score = score + 5i64\n    bonus(score)\n}\n";
+    let v1 = "fn bonus(x: i64) -> i64 {\n    x + 2i64\n}\nfn main() -> i64 {\n    let mut score: i64 = 10i64\n    score = score + 5i64\n    bonus(score)\n}\n";
+    let (mir0, sm0) = compile_mir_and_sources("h.slime", v0);
+    let mut sess = LiveDapSession::new(mir0, sm0, LiveDapConfig::default()).expect("sess");
+    let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(&mut sess, r#"{"seq":2,"type":"request","command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"bonus"}]}}"#);
+    let _ = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+    let (mut mir1, sm1) = compile_mir_and_sources("h.slime", v1);
+    mir1.globals.push(slime_mir::GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "g1".into(),
+        ty: slime_mir::Type::I64,
+        init: slime_mir::ConstValue::I64(99),
+        is_param: false,
+        is_mut: true,
+        span: slime_mir::Span::synthetic(),
+    });
+    let sw = sess.apply_hot_swap(
+        mir1,
+        sm1,
+        &StateMigrator::Custom(Box::new(|_, _| Ok(vec![Value::I64(99)]))),
+        |_, _| Ok(()),
+    );
+    assert!(matches!(sw, HotSwapOutcome::Committed { to_gen: 1, .. }), "{sw:?}");
+    let _ = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"stepBack"}"#);
+    let cont = send_req(&mut sess, r#"{"seq":5,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&cont[1], "body"), "reason").as_str(), Some("exit"), "{cont:?}");
+    assert_eq!(sess.exit_value().map(|v| v.bit_eq(&Value::I64(17))), Some(true));
+
+    // #3: Mid-block rewrite of stmt 0 while paused inside `main` rolls back cleanly.
+    let m0 = "fn main() -> i64 {\n    let a: i64 = 10i64\n    let b: i64 = 20i64\n    a + b\n}\n";
+    let m1 = "fn main() -> i64 {\n    let a: i64 = 999i64\n    let b: i64 = 20i64\n    a + b\n}\n";
+    let (mm0, ms0) = compile_mir_and_sources("mid.slime", m0);
+    let mut msess = LiveDapSession::new(mm0, ms0, LiveDapConfig::default()).expect("msess");
+    let _ = send_req(&mut msess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(&mut msess, r#"{"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"mid.slime"},"breakpoints":[{"line":3}]}}"#);
+    let hit = send_req(&mut msess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&hit[1], "body"), "reason").as_str(), Some("breakpoint"));
+    let (mm1, ms1) = compile_mir_and_sources("mid.slime", m1);
+    let rb = msess.apply_hot_swap(mm1, ms1, &StateMigrator::Identity, |_, _| Ok(()));
+    assert!(matches!(rb, HotSwapOutcome::RolledBack { kept_gen: 0, .. }), "expected rollback, got {rb:?}");
+
+    // #4: Watchpoint "x" must NOT match sibling local "x_total".
+    let wsrc = "fn main() -> i64 {\n    let x: i64 = 1i64\n    let x_total: i64 = x + 5i64\n    x_total\n}\n";
+    let (wm, ws) = compile_mir_and_sources("wp.slime", wsrc);
+    let mut wsess = LiveDapSession::new(wm, ws, LiveDapConfig::default()).expect("wsess");
+    let _ = send_req(&mut wsess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(&mut wsess, r#"{"seq":2,"type":"request","command":"setDataBreakpoints","arguments":{"breakpoints":[{"dataId":"x"}]}}"#);
+    let mut wp_hits = 0usize;
+    for seq in 3..10 {
+        let r = send_req(&mut wsess, &format!(r#"{{"seq":{seq},"type":"request","command":"continue"}}"#));
+        match field(field(&r[1], "body"), "reason").as_str() {
+            Some("data breakpoint") => wp_hits += 1,
+            Some("exit") => break,
+            other => panic!("unexpected stop: {other:?}"),
+        }
+    }
+    assert_eq!(wp_hits, 1, "watchpoint `x` must not trigger on `x_total`");
+
+    // #5: Continue from entry hits a breakpoint on the very first executable line.
+    let (em, es) = compile_mir_and_sources("entry.slime", wsrc);
+    let mut esess = LiveDapSession::new(em, es, LiveDapConfig::default()).expect("esess");
+    let _ = send_req(&mut esess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(&mut esess, r#"{"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"entry.slime"},"breakpoints":[{"line":2}]}}"#);
+    let first_hit = send_req(&mut esess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&first_hit[1], "body"), "reason").as_str(), Some("breakpoint"));
+
+    // #6: Reject unsupported condition syntax honestly; accept relational `>`.
+    let bad_c = send_req(&mut esess, r#"{"seq":4,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"entry.slime"},"breakpoints":[{"line":3,"condition":"x && y"}]}}"#);
+    assert_eq!(field(at(field(field(&bad_c[0], "body"), "breakpoints"), 0), "verified").as_bool(), Some(false));
+    let rel_c = send_req(&mut esess, r#"{"seq":5,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"entry.slime"},"breakpoints":[{"line":3,"condition":"x > 0"}]}}"#);
+    assert_eq!(field(at(field(field(&rel_c[0], "body"), "breakpoints"), 0), "verified").as_bool(), Some(true));
+
+    // #13a: Two sources sharing basename `main.slime` in different dirs stay isolated.
+    let mut msm = SourceMap::new();
+    let f1 = msm.add_file("pkg_a/main.slime", "fn main() -> i64 {\n    let a = 1i64\n    a\n}\n".to_owned());
+    let _f2 = msm.add_file("pkg_b/main.slime", "fn main() -> i64 {\n    let b = 2i64\n    b\n}\n".to_owned());
+    let parsed = slime_syntax::parse(f1, "fn main() -> i64 {\n    let a = 1i64\n    a\n}\n");
+    let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+    let chk = slime_check::check_module(&hir);
+    let mut pmir = slime_lower::lower_to_mir("pkg_a/main.slime", &hir, &chk).expect("lower");
+    let _ = slime_mir::verify_all(&mut pmir).expect("verify");
+    let mut psess = LiveDapSession::new(pmir, msm, LiveDapConfig::default()).expect("psess");
+    let _ = send_req(&mut psess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let b_bp = send_req(&mut psess, r#"{"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"pkg_b/main.slime"},"breakpoints":[{"line":2}]}}"#);
+    assert_eq!(field(at(field(field(&b_bp[0], "body"), "breakpoints"), 0), "verified").as_bool(), Some(false));
+    let a_bp = send_req(&mut psess, r#"{"seq":3,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"pkg_a/main.slime"},"breakpoints":[{"line":2}]}}"#);
+    assert_eq!(field(at(field(field(&a_bp[0], "body"), "breakpoints"), 0), "verified").as_bool(), Some(true));
+
+    // #13b: reverseContinue must NOT increment hitCondition counter.
+    let hsrc = "fn main() -> i64 {\n    let mut i: i64 = 0i64\n    while i < 3i64 {\n        i = i + 1i64\n    }\n    i\n}\n";
+    let (hm, hs) = compile_mir_and_sources("hits.slime", hsrc);
+    let mut hsess = LiveDapSession::new(hm, hs, LiveDapConfig::default()).expect("hsess");
+    let _ = send_req(&mut hsess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(&mut hsess, r#"{"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"hits.slime"},"breakpoints":[{"line":4,"hitCondition":"2"}]}}"#);
+    let hit2 = send_req(&mut hsess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&hit2[1], "body"), "reason").as_str(), Some("breakpoint"));
+    let rc = send_req(&mut hsess, r#"{"seq":4,"type":"request","command":"reverseContinue"}"#);
+    assert!(matches!(field(field(&rc[1], "body"), "reason").as_str(), Some("breakpoint" | "entry")));
+
+    // #13c: GPU kernel cursor advances across single-step calls instead of restarting at 0.
+    let gsrc = "@gpu(compute) @workgroup_size(2)\nfn add_one(@builtin(global_invocation_id) gid: vec3u, @storage(read_write) out: gpu_buf<u32>) {\n    out[gid.x] = gid.x + 5u32\n}\nfn main() -> i32 { 0i32 }\n";
+    let (gmir, gsm) = compile_mir_and_sources("k2.slime", gsrc);
+    let gmod = compile_gpu("k2", gsrc);
+    let mut gglobals = std::collections::BTreeMap::new();
+    gglobals.insert(0u32, slime_vm::gpu_oracle::OracleValue::Array(vec![slime_vm::gpu_oracle::OracleValue::U32(0), slime_vm::gpu_oracle::OracleValue::U32(0)]));
+    let mut gsess = LiveDapSession::new(gmir, gsm, LiveDapConfig::default()).expect("gsess").with_gpu_kernel(gmod, "add_one", [1, 1, 1], gglobals);
+    let s1 = send_req(&mut gsess, r#"{"seq":1,"type":"request","command":"slime/inspectKernel","arguments":{"step":true}}"#);
+    let s2 = send_req(&mut gsess, r#"{"seq":2,"type":"request","command":"slime/inspectKernel","arguments":{"step":true}}"#);
+    let o1 = field(field(&s1[0], "body"), "outcome").as_str().expect("o1");
+    let o2 = field(field(&s2[0], "body"), "outcome").as_str().expect("o2");
+    assert_ne!(o1, o2, "second single-step must advance past first step: {o1} vs {o2}");
+}
+
+#[test]
+fn round2_cli_release_dwarf_filters_runtime_and_handles_inlined_origins() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_r2_dw_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join("nt.slime");
+    std::fs::write(
+        &file,
+        "fn calc(n: i64) -> i64 {\n    let m = n + 5i64\n    let doubled = m * 2i64\n    let shifted = doubled - 3i64\n    let final_v = shifted + 7i64\n    final_v\n}\nfn main() -> i64 {\n    let a = 21i64\n    calc(a)\n}\n",
+    )
+    .expect("write nt.slime");
+
+    let out_dir = dir.join("out_rel");
+    let b = Command::new(slime_bin())
+        .args(["build", file.to_str().expect("utf8"), "--debug", "--release", "--out", out_dir.to_str().expect("utf8")])
+        .output()
+        .expect("build release --debug");
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    let sidecar = if cfg!(target_os = "macos") {
+        out_dir.join("nt.dSYM")
+    } else {
+        out_dir.join("nt.debug")
+    };
+    let mut reqs = Vec::new();
+    for m in [
+        r#"{"seq":1,"type":"request","command":"initialize"}"#,
+        r#"{"seq":2,"type":"request","command":"slime/optVisibility"}"#,
+        r#"{"seq":3,"type":"request","command":"disconnect"}"#,
+    ] {
+        write_framed(&mut reqs, m).expect("frame");
+    }
+    let mut dc = Command::new(slime_bin())
+        .args(["dap", "--live", file.to_str().expect("utf8"), "--dwarf", sidecar.to_str().expect("utf8"), "--optimized"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn dap");
+    dc.stdin.as_mut().expect("stdin").write_all(&reqs).expect("write");
+    drop(dc.stdin.take());
+    let dout = dc.wait_with_output().expect("wait");
+    assert!(dout.status.success(), "{}", String::from_utf8_lossy(&dout.stderr));
+    let mut cur = Cursor::new(dout.stdout);
+    let mut vis = None;
+    while let Some(raw) = read_framed(&mut cur).expect("frame") {
+        let j = parse_json(&raw).expect("json");
+        if j.get("command").and_then(JsonValue::as_str) == Some("slime/optVisibility") {
+            vis = Some(j);
+        }
+    }
+    let body = field(vis.as_ref().expect("vis"), "body");
+    eprintln!("R2 NON-TRIVIAL RELEASE DWARF: {}", body.stringify());
+    for entry in field(body, "entries").as_array().expect("entries") {
+        let fn_name = field(entry, "func").as_str().unwrap_or("");
+        assert!(!fn_name.starts_with("__slime_"), "runtime helper leaked into DWARF visibility: {fn_name}");
+        assert!(!field(entry, "detail").as_str().unwrap_or("").contains("exprloc(0B)"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

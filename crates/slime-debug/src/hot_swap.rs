@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use slime_mir::{FuncId, Module};
 use slime_vm::debugger::VmDebugCursor;
-use slime_vm::{ParkedWaitKind, Value, Vm, VmExecSnapshot, VmFrameSnapshot};
+use slime_vm::{
+    Value, Vm, VmExecSnapshot, VmFrameSnapshot, VmWaitPayloadSnapshot,
+};
 
 /// Callback signature transforming old globals `(name -> Value)` into new globals.
 pub type StateMigrationFn<'a> =
@@ -62,21 +64,54 @@ pub fn diff_changed_functions(old_mod: &Module, new_mod: &Module) -> (Vec<FuncId
         .iter()
         .map(|f| (f.name.as_str(), f))
         .collect();
+    let new_by_name: BTreeMap<&str, &slime_mir::Function> = new_mod
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
     let mut old_ids = Vec::new();
-    let mut names = Vec::new();
+    let mut names = BTreeSet::new();
     for nf in &new_mod.functions {
         match old_by_name.get(nf.name.as_str()) {
-            Some(of) if of.blocks == nf.blocks && of.locals == nf.locals && of.ret_ty == nf.ret_ty => {}
-            _ => {
-                if let Some(of) = old_by_name.get(nf.name.as_str()) {
-                    old_ids.push(of.id);
-                }
-                names.push(nf.name.clone());
+            Some(of) if functions_equivalent(of, nf) => {}
+            Some(of) => {
+                old_ids.push(of.id);
+                names.insert(nf.name.clone());
+            }
+            None => {
+                names.insert(nf.name.clone());
             }
         }
     }
-    names.sort();
-    (old_ids, names)
+    for of in &old_mod.functions {
+        if !new_by_name.contains_key(of.name.as_str()) {
+            old_ids.push(of.id);
+            names.insert(of.name.clone());
+        }
+    }
+    old_ids.sort_by_key(|id| id.0);
+    old_ids.dedup();
+    (old_ids, names.into_iter().collect())
+}
+
+fn functions_equivalent(of: &slime_mir::Function, nf: &slime_mir::Function) -> bool {
+    of.entry_block == nf.entry_block
+        && of.param_count == nf.param_count
+        && of.param_takes == nf.param_takes
+        && of.carried_transfer == nf.carried_transfer
+        && of.needs == nf.needs
+        && of.is_pub == nf.is_pub
+        && of.is_no_alloc == nf.is_no_alloc
+        && of.is_real_time == nf.is_real_time
+        && of.is_may_park == nf.is_may_park
+        && of.is_worker_blocking == nf.is_worker_blocking
+        && of.gpu_stage == nf.gpu_stage
+        && of.is_fast_math == nf.is_fast_math
+        && of.extern_c == nf.extern_c
+        && of.intrinsic == nf.intrinsic
+        && of.ret_ty == nf.ret_ty
+        && of.locals == nf.locals
+        && of.blocks == nf.blocks
 }
 
 /// Validate and migrate a captured `VmExecSnapshot` from `old_mod` to `new_mod`.
@@ -99,19 +134,33 @@ pub fn prepare_hot_swap<'n>(
     let old_mod = old_vm.module;
     let (changed_old_ids, changed_names) = diff_changed_functions(old_mod, new_mod);
 
-    // Check quiescent point on active and parked frames.
-    if let Err(blockers) = old_vm.debug_check_quiescent(&changed_old_ids) {
-        // Still allow mid-block swap only when the function's CFG block/stmt/local layout is preserved!
-        let unsafe_blockers: Vec<String> = blockers
-            .into_iter()
-            .filter(|b| !is_frame_layout_compatible_with_new(old_vm, new_mod, b))
-            .collect();
-        if !unsafe_blockers.is_empty() {
-            return Err(format!(
-                "not at a quiescent point: {}",
-                unsafe_blockers.join("; ")
-            ));
+    // Require every active or parked frame inside a changed function to be at a
+    // true quiescent point (function entry `entry_block:stmt 0`, or not on stack).
+    let mut blockers = Vec::new();
+    let changed_id_set: BTreeSet<FuncId> = changed_old_ids.iter().copied().collect();
+    for fv in old_vm.debug_frames_for_task(old_vm.debug_active_task_id()) {
+        if changed_id_set.contains(&fv.func_id) {
+            let entry = old_mod
+                .functions
+                .get(fv.func_id.index())
+                .map(|f| f.entry_block);
+            if Some(fv.block) != entry || fv.stmt_idx != 0 {
+                blockers.push(format!(
+                    "active frame #{} in `{}` is not at a quiescent point (bb{}:stmt {})",
+                    fv.frame_index, fv.func_name, fv.block.0, fv.stmt_idx
+                ));
+            }
         }
+    }
+    if let Err(vm_blockers) = old_vm.debug_check_quiescent(&changed_old_ids) {
+        for b in vm_blockers {
+            if !b.starts_with("active frame #") {
+                blockers.push(b);
+            }
+        }
+    }
+    if !blockers.is_empty() {
+        return Err(format!("not at a quiescent point: {}", blockers.join("; ")));
     }
 
     let mut snap = old_vm.debug_capture_snapshot(cursor)?;
@@ -152,7 +201,7 @@ pub fn prepare_hot_swap<'n>(
     let changed_set: BTreeSet<String> = changed_names.iter().cloned().collect();
     let migrated_frames = remap_frames(&mut snap.frames, old_mod, new_mod, &old_to_new_fn, &changed_set)?;
 
-    // Verify parked tasks don't reference removed or incompatible functions.
+    // Remap and validate all FuncIds in scheduler tasks, scopes, wait payloads, and values.
     if let Some(sched) = &mut snap.scheduler {
         for (&tid, task) in &mut sched.tasks {
             if let Some(pending) = &mut task.pending_start {
@@ -167,20 +216,83 @@ pub fn prepare_hot_swap<'n>(
                             .ok_or_else(|| format!("parked task {tid} on_cancel removed"))?,
                     );
                 }
+                if let Some(disc) = pending.discard {
+                    pending.discard = Some(
+                        *old_to_new_fn
+                            .get(&disc)
+                            .ok_or_else(|| format!("parked task {tid} discard removed"))?,
+                    );
+                }
+            }
+            if let Some(wait) = &mut task.wait {
+                match &mut wait.payload {
+                    VmWaitPayloadSnapshot::LockWith { callback, .. } => {
+                        *callback = *old_to_new_fn
+                            .get(callback)
+                            .ok_or_else(|| format!("parked task {tid} LockWith callback removed"))?;
+                    }
+                    VmWaitPayloadSnapshot::Slot(slot) => {
+                        slot.task_fn = *old_to_new_fn
+                            .get(&slot.task_fn)
+                            .ok_or_else(|| format!("parked task {tid} Slot task_fn removed"))?;
+                        if let Some(oc) = slot.on_cancel {
+                            slot.on_cancel = Some(
+                                *old_to_new_fn
+                                    .get(&oc)
+                                    .ok_or_else(|| format!("parked task {tid} Slot on_cancel removed"))?,
+                            );
+                        }
+                        if let Some(disc) = slot.discard {
+                            slot.discard = Some(
+                                *old_to_new_fn
+                                    .get(&disc)
+                                    .ok_or_else(|| format!("parked task {tid} Slot discard removed"))?,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
             if let Some(cf) = &task.saved_frames {
                 if !cf.bytes.is_empty() {
-                    // Compact frame FuncIds must remain identical when non-empty.
+                    // Compact frame FuncIds are embedded inside encoded bytes, so any FuncId shift
+                    // across tasks with saved_frames (waiting or runnable) must be rejected.
                     for of in &old_mod.functions {
-                        if old_to_new_fn.get(&of.id) != Some(&of.id) && task.wait_kind != ParkedWaitKind::None {
+                        if old_to_new_fn.get(&of.id) != Some(&of.id) {
                             return Err(format!(
-                                "parked task {tid} has compact frames requiring stable FuncId for `{}`",
+                                "task {tid} has compact saved_frames requiring stable FuncId for `{}`",
                                 of.name
                             ));
                         }
                     }
                 }
             }
+        }
+        for (&sid, scope) in &mut sched.scopes {
+            for (_, cleanup_fn, _) in &mut scope.cleanups {
+                *cleanup_fn = *old_to_new_fn
+                    .get(cleanup_fn)
+                    .ok_or_else(|| format!("scope {sid} cleanup function removed"))?;
+            }
+        }
+    }
+    for g in &mut snap.globals {
+        remap_value_func_ids(g, &old_to_new_fn)?;
+    }
+    for fr in &mut snap.frames {
+        for slot in fr.locals.iter_mut().flatten() {
+            remap_value_func_ids(slot, &old_to_new_fn)?;
+        }
+    }
+    for v in snap.temp_cells.values_mut() {
+        remap_value_func_ids(v, &old_to_new_fn)?;
+    }
+    for v in snap.heap_cells.values_mut() {
+        remap_value_func_ids(v, &old_to_new_fn)?;
+    }
+    for (_, _, opt) in snap.shared_cells.values_mut() {
+        if let Some(v) = opt {
+            remap_value_func_ids(v, &old_to_new_fn)?;
         }
     }
 
@@ -273,37 +385,45 @@ fn remap_frames(
     Ok(count)
 }
 
-fn is_frame_layout_compatible_with_new(old_vm: &Vm<'_>, new_mod: &Module, blocker: &str) -> bool {
-    if !blocker.starts_with("active frame #") {
-        return false;
+fn remap_value_func_ids(
+    val: &mut Value,
+    old_to_new_fn: &BTreeMap<FuncId, FuncId>,
+) -> Result<(), String> {
+    match val {
+        Value::Func(fid) => {
+            *fid = *old_to_new_fn
+                .get(fid)
+                .ok_or_else(|| format!("live function value references removed {:?}", fid))?;
+        }
+        Value::Struct { fields, .. }
+        | Value::Enum { payload: fields, .. }
+        | Value::Tuple(fields)
+        | Value::Array(fields) => {
+            for f in fields {
+                remap_value_func_ids(f, old_to_new_fn)?;
+            }
+        }
+        Value::Table(t) => {
+            for col in &mut t.columns {
+                if let slime_vm::value::ColumnData::Generic(vs) = col {
+                    for v in vs {
+                        remap_value_func_ids(v, old_to_new_fn)?;
+                    }
+                }
+            }
+        }
+        Value::Columns(c) => {
+            for col in &mut c.columns {
+                if let slime_vm::value::ColumnData::Generic(vs) = col {
+                    for v in vs {
+                        remap_value_func_ids(v, old_to_new_fn)?;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
-    let Some(idx_str) = blocker
-        .strip_prefix("active frame #")
-        .and_then(|s| s.split_whitespace().next())
-    else {
-        return false;
-    };
-    let Ok(frame_idx) = idx_str.parse::<usize>() else {
-        return false;
-    };
-    let frames = old_vm.debug_frames_for_task(old_vm.debug_active_task_id());
-    let Some(fv) = frames.iter().find(|f| f.frame_index == frame_idx) else {
-        return false;
-    };
-    let Some(old_fn) = old_vm.module.functions.get(fv.func_id.index()) else {
-        return false;
-    };
-    let Some(new_fn) = new_mod.functions.iter().find(|f| f.name == old_fn.name) else {
-        return false;
-    };
-    fv.block.index() < new_fn.blocks.len()
-        && fv.stmt_idx <= new_fn.blocks[fv.block.index()].stmts.len()
-        && new_fn.locals.len() >= old_fn.locals.len()
-        && old_fn
-            .locals
-            .iter()
-            .zip(&new_fn.locals)
-            .all(|(o, n)| o.name == n.name && o.ty == n.ty)
+    Ok(())
 }
 
 /// Compare the post-migration state/result of a hot-swapped live run against a

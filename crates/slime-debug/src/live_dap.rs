@@ -99,6 +99,9 @@ struct GpuDebugTarget {
     entry: String,
     workgroups: [u32; 3],
     globals: BTreeMap<u32, OracleValue>,
+    step_cursor: u64,
+    workgroup: [u32; 3],
+    breakpoints: BTreeSet<u64>,
 }
 
 /// Live source-level DAP server owning the active `Module`, `SourceMap`, and optional GPU views.
@@ -120,7 +123,7 @@ pub struct LiveDapSession {
     frame_map: BTreeMap<u64, (u32, usize)>,
     next_frame_id: u64,
     var_arena: VarArena,
-    history: Vec<(u64, VmExecSnapshot)>,
+    history: Vec<(u64, VmDebugCursor, VmExecSnapshot)>,
     history_pos: usize,
     write_history: Vec<WriteRecord>,
     pending_write: Option<PendingWrite>,
@@ -128,6 +131,7 @@ pub struct LiveDapSession {
     last_stop_step: u64,
     last_stop_reason: &'static str,
     last_stop_tid: u32,
+    has_stopped_on_instruction: bool,
     /// Snapshot holding the live VM execution state bound to `self.module`.
     current_snap: Option<VmExecSnapshot>,
     current_cursor: VmDebugCursor,
@@ -153,7 +157,7 @@ impl LiveDapSession {
         let init_snap = vm.debug_capture_snapshot(cursor)?;
         let pending_write = vm.debug_next_info().and_then(|i| i.next_write);
         let history = if config.capture_reverse {
-            vec![(0, init_snap.clone())]
+            vec![(0, cursor, init_snap.clone())]
         } else {
             Vec::new()
         };
@@ -183,6 +187,7 @@ impl LiveDapSession {
             last_stop_step: 0,
             last_stop_reason: "entry",
             last_stop_tid: 0,
+            has_stopped_on_instruction: false,
             current_snap: Some(init_snap),
             current_cursor: cursor,
             finished: false,
@@ -215,6 +220,9 @@ impl LiveDapSession {
             entry: entry_name.into(),
             workgroups: num_workgroups,
             globals,
+            step_cursor: 0,
+            workgroup: [0, 0, 0],
+            breakpoints: BTreeSet::new(),
         });
         self
     }
@@ -289,8 +297,14 @@ impl LiveDapSession {
         self.current_snap = Some(migrated_snap.clone());
         self.generation = to_gen;
         self.rebind_all_breakpoints();
+        self.history.clear();
+        self.history_pos = 0;
+        self.write_history.clear();
+        self.pending_write = self
+            .with_vm()
+            .and_then(|vm| vm.debug_next_info().and_then(|i| i.next_write));
         if self.config.capture_reverse {
-            self.push_history(self.last_stop_step, migrated_snap);
+            self.push_history(self.last_stop_step, self.current_cursor, migrated_snap);
         }
         self.reset_stop_handles();
         HotSwapOutcome::Committed {
@@ -358,7 +372,10 @@ impl LiveDapSession {
                             .and_then(JsonValue::as_str)
                             .and_then(|s| s.trim().parse::<u64>().ok());
                         let bound = bind_line(&self.module, &self.sources, file, line);
-                        let verified = bound.is_some();
+                        let cond_err = condition
+                            .as_deref()
+                            .and_then(|c| validate_condition(c).err());
+                        let verified = bound.is_some() && cond_err.is_none();
                         let bound_line = bound.unwrap_or(line);
                         self.line_breakpoints.push(LineBreakpoint {
                             file: file.to_owned(),
@@ -369,7 +386,13 @@ impl LiveDapSession {
                             hits: 0,
                             verified,
                         });
-                        let _ = write!(body, "{{\"verified\":{verified},\"line\":{bound_line}}}");
+                        if let Some(err_msg) = cond_err {
+                            let _ = write!(body, "{{\"verified\":false,\"line\":{bound_line},\"message\":");
+                            push_json_str(&mut body, &err_msg);
+                            body.push('}');
+                        } else {
+                            let _ = write!(body, "{{\"verified\":{verified},\"line\":{bound_line}}}");
+                        }
                     }
                 }
                 body.push_str("]}");
@@ -478,22 +501,26 @@ impl LiveDapSession {
                     out.push(self.response_ok(req_seq, cmd, "{}"));
                     out.push(self.stopped_event("entry", self.last_stop_tid));
                 } else {
-                    self.history_pos -= 1;
-                    let (step, snap) = self.history[self.history_pos].clone();
-                    self.current_snap = Some(snap);
-                    self.last_stop_step = step;
-                    self.last_trap = None;
-                    self.finished = false;
-                    self.last_stop_reason = "step";
-                    let tid_and_pw = self
-                        .with_vm()
-                        .map(|vm| (vm.debug_active_task_id(), vm.debug_next_info().and_then(|i| i.next_write)));
-                    if let Some((tid, pw)) = tid_and_pw {
-                        self.last_stop_tid = tid;
-                        self.pending_write = pw;
+                    let target_pos = self.history_pos - 1;
+                    let (step, cursor, snap) = self.history[target_pos].clone();
+                    match Vm::restore_exec_snapshot(&self.module, snap.clone()) {
+                        Ok(vm) => {
+                            self.history_pos = target_pos;
+                            self.current_snap = Some(snap);
+                            self.current_cursor = cursor;
+                            self.last_stop_step = step;
+                            self.last_trap = None;
+                            self.finished = false;
+                            self.last_stop_reason = "step";
+                            self.last_stop_tid = vm.debug_active_task_id();
+                            self.pending_write = vm.debug_next_info().and_then(|i| i.next_write);
+                            out.push(self.response_ok(req_seq, cmd, "{}"));
+                            out.push(self.stopped_event("step", self.last_stop_tid));
+                        }
+                        Err(err) => {
+                            out.push(self.response_err(req_seq, cmd, &format!("stepBack failed: {err}")));
+                        }
                     }
-                    out.push(self.response_ok(req_seq, cmd, "{}"));
-                    out.push(self.stopped_event("step", self.last_stop_tid));
                 }
             }
             "reverseContinue" => {
@@ -596,8 +623,21 @@ impl LiveDapSession {
                     .and_then(|a| a.get("variablesReference"))
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(0);
+                let start = args
+                    .and_then(|a| a.get("start"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize;
+                let count = args
+                    .and_then(|a| a.get("count"))
+                    .and_then(JsonValue::as_u64)
+                    .map(|n| n as usize);
+                let items = self.var_arena.get(vref);
+                let slice = match count {
+                    Some(n) => items.get(start..start.saturating_add(n).min(items.len())).unwrap_or(&[]),
+                    None => items.get(start..).unwrap_or(&[]),
+                };
                 let mut body = String::from("{\"variables\":[");
-                for (i, var) in self.var_arena.get(vref).iter().enumerate() {
+                for (i, var) in slice.iter().enumerate() {
                     if i > 0 {
                         body.push(',');
                     }
@@ -724,7 +764,25 @@ impl LiveDapSession {
                 let bp_step = args
                     .and_then(|a| a.get("breakAtStep"))
                     .and_then(JsonValue::as_u64);
-                match self.inspect_gpu_kernel_json(bp_step) {
+                let single_step = args
+                    .and_then(|a| a.get("step"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let reset = args
+                    .and_then(|a| a.get("reset"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let wg = args
+                    .and_then(|a| a.get("workgroup"))
+                    .and_then(JsonValue::as_array)
+                    .and_then(|arr| {
+                        Some([
+                            arr.first()?.as_u64()? as u32,
+                            arr.get(1)?.as_u64()? as u32,
+                            arr.get(2)?.as_u64()? as u32,
+                        ])
+                    });
+                match self.inspect_gpu_kernel_json(bp_step, single_step, reset, wg) {
                     Ok(body) => out.push(self.response_ok(req_seq, cmd, &body)),
                     Err(msg) => out.push(self.response_err(req_seq, cmd, &msg)),
                 }
@@ -830,10 +888,34 @@ impl LiveDapSession {
         let start_loc = vm
             .debug_next_info()
             .map(|i| span_to_loc(&self.sources, i.span));
-        let mut left_start_line = !matches!(mode, StopMode::Continue);
+        let mut left_start_line = !matches!(mode, StopMode::Continue) || !self.has_stopped_on_instruction;
+        self.has_stopped_on_instruction = true;
         let mut cursor = self.current_cursor;
         let mut steps_taken = 0u64;
         const MAX_CONTINUE_STEPS: u64 = 10_000_000;
+
+        // Before stepping from initial entry, check whether the entry instruction itself hits a breakpoint.
+        if matches!(mode, StopMode::Continue) && self.last_stop_step == 0 {
+            if let Some(info) = vm.debug_next_info() {
+                let (file, line, _) = span_to_loc(&self.sources, info.span);
+                if check_line_breakpoint(
+                    &mut self.line_breakpoints,
+                    module,
+                    &self.sources,
+                    &vm,
+                    info.task_id,
+                    &file,
+                    line,
+                    true,
+                ) {
+                    self.current_snap = vm.debug_capture_snapshot(cursor).ok();
+                    self.current_cursor = cursor;
+                    self.last_stop_reason = "breakpoint";
+                    self.last_stop_tid = info.task_id;
+                    return ("breakpoint", info.task_id);
+                }
+            }
+        }
 
         loop {
             steps_taken += 1;
@@ -923,6 +1005,7 @@ impl LiveDapSession {
                                 &mut self.history_pos,
                                 self.config.max_snapshots,
                                 self.last_stop_step,
+                                cursor,
                                 snap,
                             );
                         }
@@ -930,7 +1013,7 @@ impl LiveDapSession {
 
                     // 1. Data watchpoint check on the just-executed write.
                     if let Some(ref wr) = pre_write {
-                        if self.data_breakpoints.iter().any(|db| db == &wr.target_name || wr.target_name.starts_with(db)) {
+                        if self.data_breakpoints.iter().any(|db| matches_data_breakpoint(&wr.target_name, db)) {
                             self.current_snap = vm.debug_capture_snapshot(cursor).ok();
                             self.current_cursor = cursor;
                             self.last_stop_reason = "data breakpoint";
@@ -954,7 +1037,7 @@ impl LiveDapSession {
                     let (file, line, _) = span_to_loc(&self.sources, span);
                     let on_start_line = start_loc
                         .as_ref()
-                        .is_some_and(|(sf, sl, _)| normalize_path(sf) == normalize_path(&file) && *sl == line);
+                        .is_some_and(|(sf, sl, _)| paths_match(&self.sources, sf, &file) && *sl == line);
                     if !on_start_line {
                         left_start_line = true;
                     }
@@ -962,10 +1045,12 @@ impl LiveDapSession {
                         && check_line_breakpoint(
                             &mut self.line_breakpoints,
                             module,
+                            &self.sources,
                             &vm,
                             task_id,
                             &file,
                             line,
+                            true,
                         )
                     {
                         self.current_snap = vm.debug_capture_snapshot(cursor).ok();
@@ -978,7 +1063,7 @@ impl LiveDapSession {
                     let cur_loc = (file, line);
                     let moved_line = start_loc
                         .as_ref()
-                        .map_or(true, |(sf, sl, _)| sf != &cur_loc.0 || *sl != cur_loc.1);
+                        .map_or(true, |(sf, sl, _)| !paths_match(&self.sources, sf, &cur_loc.0) || *sl != cur_loc.1);
                     let stop = match mode {
                         StopMode::Continue => false,
                         StopMode::StepIn => moved_line || call_depth != start_depth,
@@ -1015,19 +1100,22 @@ impl LiveDapSession {
         let module = self.module.as_ref();
         while self.history_pos > 0 {
             self.history_pos -= 1;
-            let (step, snap) = self.history[self.history_pos].clone();
+            let (step, cursor, snap) = self.history[self.history_pos].clone();
             if let Ok(vm) = Vm::restore_exec_snapshot(module, snap.clone()) {
                 if let Some(info) = vm.debug_next_info() {
                     let (file, line, _) = span_to_loc(&self.sources, info.span);
                     if check_line_breakpoint(
                         &mut self.line_breakpoints,
                         module,
+                        &self.sources,
                         &vm,
                         info.task_id,
                         &file,
                         line,
+                        false,
                     ) {
                         self.current_snap = Some(snap);
+                        self.current_cursor = cursor;
                         self.last_stop_step = step;
                         self.last_stop_tid = info.task_id;
                         self.pending_write = info.next_write;
@@ -1039,6 +1127,7 @@ impl LiveDapSession {
                         if let Some(f) = self.module.functions.get(callee_id.index()) {
                             if self.func_breakpoints.iter().any(|bp| func_name_matches(&f.name, bp)) {
                                 self.current_snap = Some(snap);
+                                self.current_cursor = cursor;
                                 self.last_stop_step = step;
                                 self.last_stop_tid = info.task_id;
                                 self.pending_write = info.next_write;
@@ -1049,8 +1138,9 @@ impl LiveDapSession {
                         }
                     }
                     if let Some(ref pw) = info.next_write {
-                        if self.data_breakpoints.iter().any(|db| db == &pw.target_name || pw.target_name.starts_with(db)) {
+                        if self.data_breakpoints.iter().any(|db| matches_data_breakpoint(&pw.target_name, db)) {
                             self.current_snap = Some(snap);
+                            self.current_cursor = cursor;
                             self.last_stop_step = step;
                             self.last_stop_tid = info.task_id;
                             self.pending_write = info.next_write;
@@ -1062,8 +1152,9 @@ impl LiveDapSession {
                 }
             }
         }
-        if let Some((step, snap)) = self.history.first().cloned() {
+        if let Some((step, cursor, snap)) = self.history.first().cloned() {
             self.current_snap = Some(snap);
+            self.current_cursor = cursor;
             self.last_stop_step = step;
             self.finished = false;
         }
@@ -1083,12 +1174,13 @@ impl LiveDapSession {
         }
     }
 
-    fn push_history(&mut self, step: u64, snap: VmExecSnapshot) {
+    fn push_history(&mut self, step: u64, cursor: VmDebugCursor, snap: VmExecSnapshot) {
         push_history_ring(
             &mut self.history,
             &mut self.history_pos,
             self.config.max_snapshots,
             step,
+            cursor,
             snap,
         );
     }
@@ -1452,23 +1544,55 @@ impl LiveDapSession {
         .to_json()
     }
 
-    fn inspect_gpu_kernel_json(&self, break_at_step: Option<u64>) -> Result<String, String> {
-        let Some(target) = &self.gpu_module else {
+    fn inspect_gpu_kernel_json(
+        &mut self,
+        break_at_step: Option<u64>,
+        single_step: bool,
+        reset: bool,
+        workgroup: Option<[u32; 3]>,
+    ) -> Result<String, String> {
+        let Some(target) = self.gpu_module.as_mut() else {
             return Err("no @gpu kernel attached to this debug session".to_owned());
         };
+        if reset || workgroup.is_some_and(|wg| wg != target.workgroup) {
+            target.step_cursor = 0;
+            if let Some(wg) = workgroup {
+                target.workgroup = wg;
+            }
+            target.breakpoints.clear();
+        }
+        if let Some(step) = break_at_step {
+            target.breakpoints.insert(step);
+        }
         let mut kdbg = GpuKernelDebugger::new(
             &target.module,
             &target.entry,
-            [0, 0, 0],
+            target.workgroup,
             target.workgroups,
             target.globals.clone(),
             500_000,
         )
         .map_err(|e| e.to_string())?;
-        if let Some(step) = break_at_step {
-            kdbg.set_step_breakpoints([step]);
+        // Replay deterministically to the saved cursor so stepping/continuing persists across DAP calls.
+        let mut replayed = 0u64;
+        while replayed < target.step_cursor {
+            match kdbg.step_one().map_err(|e| e.to_string())? {
+                KernelStepOutcome::Stepped { stmt_index, .. } => replayed = stmt_index,
+                KernelStepOutcome::Completed { .. } => break,
+                KernelStepOutcome::Barrier { .. } => {}
+            }
         }
-        let outcome = kdbg.continue_run().map_err(|e| e.to_string())?;
+        kdbg.set_step_breakpoints(target.breakpoints.iter().copied().filter(|&b| b > target.step_cursor));
+        let outcome = if single_step {
+            kdbg.step_one().map_err(|e| e.to_string())?
+        } else {
+            kdbg.continue_run().map_err(|e| e.to_string())?
+        };
+        match outcome {
+            KernelStepOutcome::Stepped { stmt_index, .. } => target.step_cursor = stmt_index,
+            KernelStepOutcome::Completed { .. } => target.step_cursor = u64::MAX,
+            KernelStepOutcome::Barrier { .. } => {}
+        }
         let mut out = String::from("{\"entry\":");
         push_json_str(&mut out, &target.entry);
         out.push_str(",\"outcome\":");
@@ -1576,33 +1700,43 @@ enum StopMode {
 }
 
 fn push_history_ring(
-    history: &mut Vec<(u64, VmExecSnapshot)>,
+    history: &mut Vec<(u64, VmDebugCursor, VmExecSnapshot)>,
     history_pos: &mut usize,
     max_snapshots: usize,
     step: u64,
+    cursor: VmDebugCursor,
     snap: VmExecSnapshot,
 ) {
     if *history_pos + 1 < history.len() {
         history.truncate(*history_pos + 1);
     }
-    history.push((step, snap));
+    history.push((step, cursor, snap));
     if history.len() > max_snapshots.max(2) {
         history.remove(0);
     }
     *history_pos = history.len() - 1;
 }
 
+fn matches_data_breakpoint(target_name: &str, data_id: &str) -> bool {
+    target_name == data_id
+        || target_name.strip_prefix(data_id).is_some_and(|rest| {
+            rest.starts_with('.') || rest.starts_with('[') || rest.starts_with("::")
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_line_breakpoint(
     breakpoints: &mut [LineBreakpoint],
     module: &Module,
+    sources: &SourceMap,
     vm: &Vm<'_>,
     task_id: u32,
     file: &str,
     line: u32,
+    bump_hits: bool,
 ) -> bool {
-    let norm_file = normalize_path(file);
     for bp in breakpoints {
-        if !bp.verified || normalize_path(&bp.file) != norm_file || bp.bound_line != line {
+        if !bp.verified || !paths_match(sources, &bp.file, file) || bp.bound_line != line {
             continue;
         }
         if let Some(ref cond) = bp.condition {
@@ -1610,7 +1744,9 @@ fn check_line_breakpoint(
                 continue;
             }
         }
-        bp.hits += 1;
+        if bump_hits {
+            bp.hits += 1;
+        }
         if let Some(target) = bp.hit_condition {
             if bp.hits < target {
                 continue;
@@ -1622,9 +1758,51 @@ fn check_line_breakpoint(
 }
 
 fn normalize_path(path: &str) -> String {
-    let p = Path::new(path);
-    p.file_name()
-        .map_or_else(|| path.replace('\\', "/"), |n| n.to_string_lossy().into_owned())
+    let mut parts: Vec<&str> = Vec::new();
+    let replaced = path.replace('\\', "/");
+    let is_abs = replaced.starts_with('/');
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if !parts.is_empty() && parts.last() != Some(&"..") => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn paths_match(sources: &SourceMap, a: &str, b: &str) -> bool {
+    let na = normalize_path(a);
+    let nb = normalize_path(b);
+    if na == nb {
+        return true;
+    }
+    // Only allow basename fallback when one side has no directory component AND
+    // the basename matches a unique loaded source file (never colliding pkg_a/main vs pkg_b/main).
+    let (bare, full) = if !na.contains('/') && nb.contains('/') {
+        (&na, &nb)
+    } else if !nb.contains('/') && na.contains('/') {
+        (&nb, &na)
+    } else {
+        return false;
+    };
+    if Path::new(full).file_name().and_then(|n| n.to_str()) != Some(bare.as_str()) {
+        return false;
+    }
+    let matches = sources
+        .files()
+        .filter(|sf| {
+            let ns = normalize_path(sf.name());
+            Path::new(&ns).file_name().and_then(|n| n.to_str()) == Some(bare.as_str())
+        })
+        .count();
+    matches == 1
 }
 
 fn span_to_loc(sources: &SourceMap, span: Span) -> (String, u32, u32) {
@@ -1641,7 +1819,6 @@ fn span_to_loc(sources: &SourceMap, span: Span) -> (String, u32, u32) {
 }
 
 fn bind_line(module: &Module, sources: &SourceMap, file: &str, target_line: u32) -> Option<u32> {
-    let norm = normalize_path(file);
     let mut best: Option<u32> = None;
     for func in &module.functions {
         for bb in &func.blocks {
@@ -1651,14 +1828,14 @@ fn bind_line(module: &Module, sources: &SourceMap, file: &str, target_line: u32)
                     continue;
                 }
                 let (sf, line, _) = span_to_loc(sources, sp);
-                if normalize_path(&sf) == norm && line >= target_line {
+                if paths_match(sources, &sf, file) && line >= target_line {
                     best = Some(best.map_or(line, |b| b.min(line)));
                 }
             }
             let sp = bb.terminator.span();
             if !sp.is_synthetic() {
                 let (sf, line, _) = span_to_loc(sources, sp);
-                if normalize_path(&sf) == norm && line >= target_line {
+                if paths_match(sources, &sf, file) && line >= target_line {
                     best = Some(best.map_or(line, |b| b.min(line)));
                 }
             }
@@ -1685,32 +1862,100 @@ fn func_name_matches(actual: &str, requested: &str) -> bool {
     false
 }
 
-fn eval_simple_condition(module: &Module, vm: &Vm<'_>, tid: u32, cond: &str) -> bool {
+#[derive(Clone, Copy)]
+enum CondOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+fn parse_condition(cond: &str) -> Result<(&str, CondOp, &str), String> {
     let cond = cond.trim();
-    for (op, is_eq) in [("==", true), ("!=", false)] {
-        if let Some((lhs, rhs)) = cond.split_once(op) {
-            let frames = vm.debug_frames_for_task(tid);
-            let Some(fv) = frames.first() else {
-                return false;
-            };
-            let lhs_val = fv
-                .locals
-                .iter()
-                .find(|(_, n, t, _)| !t && n == lhs.trim())
-                .and_then(|(_, _, _, v)| v.as_ref());
-            let Some(lv) = lhs_val else {
-                return false;
-            };
-            let rendered = format_value(module, lv);
-            let want = rhs.trim();
-            let eq = rendered == want
-                || rendered.strip_suffix("i64") == Some(want)
-                || rendered.strip_suffix("u32") == Some(want)
-                || rendered.strip_suffix("u64") == Some(want);
-            return if is_eq { eq } else { !eq };
+    for (sym, op) in [
+        ("==", CondOp::Eq),
+        ("!=", CondOp::Ne),
+        ("<=", CondOp::Le),
+        (">=", CondOp::Ge),
+        ("<", CondOp::Lt),
+        (">", CondOp::Gt),
+    ] {
+        if let Some((lhs, rhs)) = cond.split_once(sym) {
+            let l = lhs.trim();
+            let r = rhs.trim();
+            if l.is_empty() || r.is_empty() || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                return Err(format!("unsupported breakpoint condition `{cond}`"));
+            }
+            if r.contains(' ') && !(r.starts_with('"') && r.ends_with('"')) {
+                return Err(format!("unsupported breakpoint condition `{cond}`"));
+            }
+            return Ok((l, op, r));
         }
     }
-    false
+    Err(format!("unsupported breakpoint condition `{cond}` (supported: ==, !=, <, <=, >, >=)"))
+}
+
+fn validate_condition(cond: &str) -> Result<(), String> {
+    let _ = parse_condition(cond)?;
+    Ok(())
+}
+
+fn eval_simple_condition(module: &Module, vm: &Vm<'_>, tid: u32, cond: &str) -> bool {
+    let Ok((lhs, op, rhs)) = parse_condition(cond) else {
+        return false;
+    };
+    let frames = vm.debug_frames_for_task(tid);
+    let Some(fv) = frames.first() else {
+        return false;
+    };
+    let lhs_val = fv
+        .locals
+        .iter()
+        .find(|(_, n, t, _)| !t && n == lhs)
+        .and_then(|(_, _, _, v)| v.as_ref());
+    let Some(lv) = lhs_val else {
+        return false;
+    };
+    if let Some(cmp) = compare_value_literal(lv, rhs) {
+        return match op {
+            CondOp::Eq => cmp == std::cmp::Ordering::Equal,
+            CondOp::Ne => cmp != std::cmp::Ordering::Equal,
+            CondOp::Lt => cmp == std::cmp::Ordering::Less,
+            CondOp::Le => cmp != std::cmp::Ordering::Greater,
+            CondOp::Gt => cmp == std::cmp::Ordering::Greater,
+            CondOp::Ge => cmp != std::cmp::Ordering::Less,
+        };
+    }
+    let rendered = format_value(module, lv);
+    let eq = rendered == rhs;
+    match op {
+        CondOp::Eq => eq,
+        CondOp::Ne => !eq,
+        _ => false,
+    }
+}
+
+fn compare_value_literal(lv: &Value, rhs: &str) -> Option<std::cmp::Ordering> {
+    let clean = rhs
+        .strip_suffix("i64")
+        .or_else(|| rhs.strip_suffix("i32"))
+        .or_else(|| rhs.strip_suffix("u64"))
+        .or_else(|| rhs.strip_suffix("u32"))
+        .or_else(|| rhs.strip_suffix("f64"))
+        .or_else(|| rhs.strip_suffix("f32"))
+        .unwrap_or(rhs);
+    match lv {
+        Value::Bool(b) => rhs.parse::<bool>().ok().map(|r| b.cmp(&r)),
+        Value::I32(v) => clean.parse::<i64>().ok().map(|r| (*v as i64).cmp(&r)),
+        Value::I64(v) => clean.parse::<i64>().ok().map(|r| v.cmp(&r)),
+        Value::U32(v) => clean.parse::<u64>().ok().map(|r| (*v as u64).cmp(&r)),
+        Value::U64(v) => clean.parse::<u64>().ok().map(|r| v.cmp(&r)),
+        Value::F32(v) => clean.parse::<f64>().ok().and_then(|r| (*v as f64).partial_cmp(&r)),
+        Value::F64(v) => clean.parse::<f64>().ok().and_then(|r| v.partial_cmp(&r)),
+        _ => None,
+    }
 }
 
 fn parse_eval_arg(raw: &str, vm: &Vm<'_>, tid: u32, frame_idx: usize) -> Result<Value, String> {

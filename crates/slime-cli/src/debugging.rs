@@ -370,44 +370,145 @@ pub fn inspect_dwarf_variables(
     let mut units = dwarf.units();
     while let Some(header) = units.next().map_err(|e| format!("DWARF unit: {e}"))? {
         let unit = dwarf.unit(header).map_err(|e| format!("DWARF unit body: {e}"))?;
-        let mut entries = unit.entries();
-        let mut current_fn = String::new();
-        while let Some(entry) = entries.next_dfs().map_err(|e| format!("DWARF DIE: {e}"))? {
-            match entry.tag() {
-                gimli::DW_TAG_subprogram => {
-                    if let Some(attr) = entry.attr_value(gimli::DW_AT_name) {
-                        if let Ok(s) = dwarf.attr_string(&unit, attr) {
-                            current_fn = s.to_string_lossy().into_owned();
-                        }
-                    }
+        let mut tree = unit.entries_tree(None).map_err(|e| format!("DWARF tree: {e}"))?;
+        if let Ok(root) = tree.root() {
+            walk_dwarf_tree(&dwarf, &unit, root, None, false, &mut records);
+        }
+    }
+    Ok(slime_debug::report_from_dwarf(profile, is_optimized, &records))
+}
+
+fn dwarf_entry_string(
+    dwarf: &gimli::Dwarf<EndianSlice<'_, LittleEndian>>,
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    entry: &gimli::DebuggingInformationEntry<EndianSlice<'_, LittleEndian>>,
+    attr: gimli::DwAt,
+) -> Option<String> {
+    if let Some(val) = entry.attr_value(attr) {
+        if let Ok(s) = dwarf.attr_string(unit, val) {
+            return Some(s.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(AttributeValue::UnitRef(off)) = entry.attr_value(gimli::DW_AT_abstract_origin) {
+        if let Ok(origin) = unit.entry(off) {
+            if let Some(val) = origin.attr_value(attr) {
+                if let Ok(s) = dwarf.attr_string(unit, val) {
+                    return Some(s.to_string_lossy().into_owned());
                 }
-                gimli::DW_TAG_variable | gimli::DW_TAG_formal_parameter => {
-                    let is_param = entry.tag() == gimli::DW_TAG_formal_parameter;
-                    let Some(name_attr) = entry.attr_value(gimli::DW_AT_name) else {
-                        continue;
-                    };
-                    let Ok(name_s) = dwarf.attr_string(&unit, name_attr) else {
-                        continue;
-                    };
-                    let var_name = name_s.to_string_lossy().into_owned();
-                    let decl_line = entry
-                        .attr_value(gimli::DW_AT_decl_line)
-                        .and_then(|v| v.udata_value())
-                        .unwrap_or(0) as u32;
-                    let location_kind = classify_dwarf_location(&dwarf, &unit, entry);
+            }
+        }
+    }
+    None
+}
+
+fn dwarf_entry_decl_line(
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    entry: &gimli::DebuggingInformationEntry<EndianSlice<'_, LittleEndian>>,
+) -> u32 {
+    if let Some(v) = entry.attr_value(gimli::DW_AT_decl_line).and_then(|v| v.udata_value()) {
+        return v as u32;
+    }
+    if let Some(AttributeValue::UnitRef(off)) = entry.attr_value(gimli::DW_AT_abstract_origin) {
+        if let Ok(origin) = unit.entry(off) {
+            if let Some(v) = origin.attr_value(gimli::DW_AT_decl_line).and_then(|v| v.udata_value()) {
+                return v as u32;
+            }
+        }
+    }
+    0
+}
+
+fn is_runtime_helper_name(name: &str) -> bool {
+    name.starts_with("__slime_")
+}
+
+fn walk_dwarf_tree(
+    dwarf: &gimli::Dwarf<EndianSlice<'_, LittleEndian>>,
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    node: gimli::EntriesTreeNode<'_, EndianSlice<'_, LittleEndian>>,
+    current_fn: Option<&str>,
+    skip_runtime: bool,
+    records: &mut Vec<slime_debug::DwarfVarRecord>,
+) {
+    let entry = node.entry();
+    let tag = entry.tag();
+    let mut next_fn_owned: Option<String> = None;
+    let mut next_fn = current_fn;
+    let mut next_skip = skip_runtime;
+
+    match tag {
+        gimli::DW_TAG_subprogram | gimli::DW_TAG_inlined_subroutine => {
+            let linkage = dwarf_entry_string(dwarf, unit, entry, gimli::DW_AT_linkage_name);
+            let name = dwarf_entry_string(dwarf, unit, entry, gimli::DW_AT_name);
+            let is_rt = linkage.as_deref().is_some_and(is_runtime_helper_name)
+                || name.as_deref().is_some_and(is_runtime_helper_name);
+            let preferred = linkage
+                .as_deref()
+                .filter(|l| l.starts_with("__pkg_"))
+                .map(str::to_owned)
+                .or(name.clone())
+                .or(linkage.clone());
+            // Abstract inline subprograms carry no runtime locations; their variables
+            // appear under concrete DW_TAG_inlined_subroutine DIEs via DW_AT_abstract_origin.
+            let is_abstract_inline = tag == gimli::DW_TAG_subprogram
+                && entry.attr_value(gimli::DW_AT_inline).is_some()
+                && entry.attr_value(gimli::DW_AT_low_pc).is_none()
+                && entry.attr_value(gimli::DW_AT_ranges).is_none();
+            if is_rt || is_abstract_inline {
+                next_skip = true;
+                next_fn_owned = preferred;
+                next_fn = next_fn_owned.as_deref();
+            } else if tag == gimli::DW_TAG_subprogram {
+                next_skip = false;
+                next_fn_owned = preferred;
+                next_fn = next_fn_owned.as_deref();
+            } else {
+                // Inlined subroutine: attribute child vars to the inlined callee when named.
+                next_skip = false;
+                if let Some(n) = preferred {
+                    next_fn_owned = Some(n);
+                    next_fn = next_fn_owned.as_deref();
+                }
+            }
+        }
+        gimli::DW_TAG_variable | gimli::DW_TAG_formal_parameter if !skip_runtime => {
+            if let Some(var_name) = dwarf_entry_string(dwarf, unit, entry, gimli::DW_AT_name) {
+                let is_param = tag == gimli::DW_TAG_formal_parameter;
+                let decl_line = dwarf_entry_decl_line(unit, entry);
+                let location_kind = classify_dwarf_location(dwarf, unit, entry);
+                let func_name = current_fn.unwrap_or("").to_owned();
+                if !is_runtime_helper_name(&func_name) && !is_runtime_helper_name(&var_name) {
                     records.push(slime_debug::DwarfVarRecord {
-                        func_name: current_fn.clone(),
+                        func_name,
                         var_name,
                         decl_line,
                         is_param,
                         location_kind,
                     });
                 }
-                _ => {}
             }
         }
+        _ => {}
     }
-    Ok(slime_debug::report_from_dwarf(profile, is_optimized, &records))
+
+    let mut children = node.children();
+    while let Ok(Some(child)) = children.next() {
+        walk_dwarf_tree(dwarf, unit, child, next_fn, next_skip, records);
+    }
+}
+
+fn classify_dwarf_expr(bytes: &[u8], tag: &str) -> slime_debug::DwarfLocationKind {
+    if bytes.is_empty() {
+        return slime_debug::DwarfLocationKind::Missing;
+    }
+    let op = bytes[0];
+    if (0x50..=0x6f).contains(&op) {
+        return slime_debug::DwarfLocationKind::Register(format!("reg{}", op - 0x50));
+    }
+    if op == 0x91 {
+        return slime_debug::DwarfLocationKind::StackSlot(format!("fbreg({tag})"));
+    }
+    slime_debug::DwarfLocationKind::LiveExpr(format!("{tag}({}B)", bytes.len()))
 }
 
 fn classify_dwarf_location(
@@ -430,32 +531,31 @@ fn classify_dwarf_location(
     if let Some(loc) = entry.attr_value(gimli::DW_AT_location) {
         match loc {
             AttributeValue::Exprloc(expr) => {
-                let bytes = expr.0.slice();
-                if let Some(&op) = bytes.first() {
-                    if (0x50..=0x6f).contains(&op) {
-                        return slime_debug::DwarfLocationKind::Register(format!("reg{}", op - 0x50));
-                    }
-                    if op == 0x91 {
-                        return slime_debug::DwarfLocationKind::StackSlot(format!("fbreg({}B)", bytes.len()));
-                    }
-                }
-                return slime_debug::DwarfLocationKind::LiveExpr(format!("exprloc({}B)", bytes.len()));
+                return classify_dwarf_expr(expr.0.slice(), "exprloc");
             }
             AttributeValue::LocationListsRef(offset) => {
                 if let Ok(mut iter) = dwarf.locations(unit, offset) {
-                    if let Ok(Some(item)) = iter.next() {
-                        let bytes = item.data.0.slice();
-                        if let Some(&op) = bytes.first() {
-                            if (0x50..=0x6f).contains(&op) {
-                                return slime_debug::DwarfLocationKind::Register(format!("reg{}", op - 0x50));
-                            }
-                            if op == 0x91 {
-                                return slime_debug::DwarfLocationKind::StackSlot("fbreg(loclist)".to_owned());
-                            }
+                    while let Ok(Some(item)) = iter.next() {
+                        let k = classify_dwarf_expr(item.data.0.slice(), "loclist");
+                        if k != slime_debug::DwarfLocationKind::Missing {
+                            return k;
                         }
-                        return slime_debug::DwarfLocationKind::LiveExpr("loclist".to_owned());
                     }
                 }
+                return slime_debug::DwarfLocationKind::Missing;
+            }
+            AttributeValue::DebugLocListsIndex(idx) => {
+                if let Ok(offset) = dwarf.locations_offset(unit, idx) {
+                    if let Ok(mut iter) = dwarf.locations(unit, offset) {
+                        while let Ok(Some(item)) = iter.next() {
+                            let k = classify_dwarf_expr(item.data.0.slice(), "loclistx");
+                            if k != slime_debug::DwarfLocationKind::Missing {
+                                return k;
+                            }
+                        }
+                    }
+                }
+                return slime_debug::DwarfLocationKind::Missing;
             }
             _ => return slime_debug::DwarfLocationKind::LiveExpr("dwarf-loc".to_owned()),
         }

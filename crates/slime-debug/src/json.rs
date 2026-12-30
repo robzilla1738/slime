@@ -42,24 +42,31 @@ impl JsonValue {
         }
     }
 
-    /// Return `u64` if `self` is a non-negative integer.
+    /// Return `u64` if `self` is a non-negative integer fitting in `u64`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::UInt(n) => Some(*n),
             Self::Int(n) if *n >= 0 => Some(*n as u64),
-            Self::Number(n) if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 && *n < (u64::MAX as f64) => {
+            Self::Number(n)
+                if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 && *n < 18_446_744_073_709_551_616.0 =>
+            {
                 Some(*n as u64)
             }
             _ => None,
         }
     }
 
-    /// Return `i64` if `self` is an integer fitting in `i64`.
+    /// Return `i64` if `self` is an integer strictly fitting in `i64`.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
             Self::UInt(n) => i64::try_from(*n).ok(),
-            Self::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n < 9_223_372_036_854_775_808.0 => {
+            Self::Number(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= -9_223_372_036_854_775_808.0
+                    && *n < 9_223_372_036_854_775_808.0 =>
+            {
                 Some(*n as i64)
             }
             _ => None,
@@ -321,11 +328,15 @@ impl<'a> Parser<'a> {
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
         if !is_float {
             if is_neg {
-                if let Ok(n) = s.parse::<i64>() {
-                    return Ok(JsonValue::Int(n));
+                match s.parse::<i64>() {
+                    Ok(n) => return Ok(JsonValue::Int(n)),
+                    // Reject silent rounding/clamping of out-of-range integer literals such as i64::MIN - 1.
+                    Err(_) => return Err(format!("integer out of i64 range: `{s}`")),
                 }
-            } else if let Ok(n) = s.parse::<u64>() {
-                return Ok(JsonValue::UInt(n));
+            }
+            match s.parse::<u64>() {
+                Ok(n) => return Ok(JsonValue::UInt(n)),
+                Err(_) => return Err(format!("integer out of u64 range: `{s}`")),
             }
         }
         let n = s.parse::<f64>().map_err(|_| format!("invalid number `{s}`"))?;

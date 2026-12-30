@@ -164,9 +164,6 @@ fn format_value_depth(module: &Module, value: &Value, depth: usize) -> String {
             format!("({}{tail})", parts.join(", "))
         }
         Value::Array(elems) => {
-            if let Some(s) = try_decode_utf8_bytes(elems) {
-                return format!("{s:?} (bytes[{}])", elems.len());
-            }
             let parts: Vec<String> = elems
                 .iter()
                 .take(8)
@@ -215,23 +212,6 @@ fn format_value_depth(module: &Module, value: &Value, depth: usize) -> String {
         Value::Ref(target) => format!("&{target:?}"),
         Value::Slice { start, len, .. } => format!("slice(start={start}, len={len})"),
     }
-}
-
-fn try_decode_utf8_bytes(elems: &[Value]) -> Option<String> {
-    if elems.is_empty() || elems.len() > 256 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(elems.len());
-    for e in elems {
-        match e {
-            Value::U32(b) if *b <= 0xFF => bytes.push(*b as u8),
-            _ => return None,
-        }
-    }
-    if !bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\n' || *b == b'\t') {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
 }
 
 fn value_type_name(module: &Module, value: &Value) -> String {
@@ -341,7 +321,6 @@ pub fn insert_value(
         Value::Tuple(elems) | Value::Array(elems) if !elems.is_empty() => {
             let children: Vec<DapVar> = elems
                 .iter()
-                .take(128)
                 .enumerate()
                 .map(|(i, ev)| insert_value(arena, vm, module, format!("[{i}]"), ev, depth + 1))
                 .collect();
@@ -357,6 +336,7 @@ pub fn insert_value(
         }
         Value::Table(t) => {
             let children = table_children(arena, vm, module, t, depth + 1);
+            let child_count = children.len();
             let vref = arena.alloc(children);
             DapVar {
                 name,
@@ -364,7 +344,7 @@ pub fn insert_value(
                 type_name,
                 variables_reference: vref,
                 indexed_variables: Some(t.dense_to_slot.len()),
-                named_variables: Some(4),
+                named_variables: Some(child_count),
             }
         }
         Value::Handle(h) => {
@@ -402,12 +382,35 @@ pub fn insert_value(
         }
         Value::Slice { target, start, len } => {
             if let Some(live_vm) = vm {
-                if let Some(Value::Array(elems)) = live_vm.debug_resolve_ref(target) {
+                let resolved_elems: Option<Vec<Value>> = match live_vm.debug_resolve_ref(target) {
+                    Some(Value::Array(elems)) => Some(elems),
+                    Some(Value::Table(t)) => Some(
+                        (0..t.dense_to_slot.len())
+                            .filter_map(|i| t.get_at(i).ok())
+                            .collect(),
+                    ),
+                    Some(Value::Columns(c)) => Some(
+                        (0..c.len)
+                            .map(|row_idx| {
+                                let fields = c
+                                    .columns
+                                    .iter()
+                                    .map(|col| read_col_elem(col, row_idx))
+                                    .collect();
+                                match c.struct_id {
+                                    Some(id) => Value::Struct { id, fields },
+                                    None => Value::Tuple(fields),
+                                }
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                if let Some(elems) = resolved_elems {
                     let end = start.saturating_add(*len).min(elems.len());
                     let slice = elems.get(*start..end).unwrap_or(&[]);
                     let children: Vec<DapVar> = slice
                         .iter()
-                        .take(128)
                         .enumerate()
                         .map(|(i, ev)| insert_value(arena, vm, module, format!("[{i}]"), ev, depth + 1))
                         .collect();
@@ -441,7 +444,7 @@ fn table_children(
 ) -> Vec<DapVar> {
     let exhausted = t.slots.iter().filter(|s| s.exhausted).count();
     let mut rows = Vec::new();
-    for (row_idx, &slot) in t.dense_to_slot.iter().take(64).enumerate() {
+    for (row_idx, &slot) in t.dense_to_slot.iter().enumerate() {
         let mut fields = Vec::new();
         for (cname, col) in t.col_names.iter().zip(&t.columns) {
             let v = read_col_elem(col, row_idx);

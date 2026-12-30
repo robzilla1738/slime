@@ -313,7 +313,12 @@ pub fn audit_module_visibility(
             }
             let lid = LocalId(idx as u32);
             let is_param = idx < func.param_count;
-            let visibility = if is_param {
+            let visibility = if is_optimized {
+                VarVisibility::OptimizedOut {
+                    reason: "unverified in optimized build (pass --dwarf to inspect native debug info)"
+                        .to_owned(),
+                }
+            } else if is_param {
                 VarVisibility::Live {
                     location: format!("arg[{idx}]"),
                 }
@@ -363,7 +368,9 @@ pub fn report_from_llvm_ir(llvm_ir: &str, profile: &str) -> VisibilityReport {
                 if let Some(name) = extract_attr_str(trimmed, "name: \"") {
                     subprograms.insert(md_id.to_owned(), name);
                 }
-            } else if trimmed.contains("!DILexicalBlock(") {
+            } else if trimmed.contains("!DILexicalBlock(")
+                || trimmed.contains("!DILexicalBlockFile(")
+            {
                 if let Some(parent) = extract_md_ref(trimmed, "scope: !") {
                     scopes.insert(md_id.to_owned(), parent);
                 }
@@ -459,17 +466,39 @@ fn extract_md_ref(line: &str, key: &str) -> Option<String> {
 }
 
 fn extract_attr_str(line: &str, key: &str) -> Option<String> {
-    let start = line.find(key)? + key.len();
-    let end = line[start..].find('"')? + start;
-    Some(line[start..end].to_owned())
+    let mut search = 0usize;
+    while let Some(rel) = line[search..].find(key) {
+        let idx = search + rel;
+        let boundary_ok = idx == 0
+            || !line.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && line.as_bytes()[idx - 1] != b'_';
+        if boundary_ok {
+            let start = idx + key.len();
+            let end = line[start..].find('"')? + start;
+            return Some(line[start..end].to_owned());
+        }
+        search = idx + 1;
+    }
+    None
 }
 
 fn extract_attr_u32(line: &str, key: &str) -> Option<u32> {
-    let start = line.find(key)? + key.len();
-    let end = line[start..]
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or(line.len(), |off| start + off);
-    line[start..end].parse().ok()
+    let mut search = 0usize;
+    while let Some(rel) = line[search..].find(key) {
+        let idx = search + rel;
+        let boundary_ok = idx == 0
+            || !line.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && line.as_bytes()[idx - 1] != b'_';
+        if boundary_ok {
+            let start = idx + key.len();
+            let end = line[start..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(line.len(), |off| start + off);
+            return line[start..end].parse().ok();
+        }
+        search = idx + 1;
+    }
+    None
 }
 
 fn collect_assigned_locals(func: &Function) -> BTreeSet<LocalId> {
@@ -628,6 +657,10 @@ fn compute_live_at(func: &Function, target_block: BlockId, target_stmt: usize) -
         Statement::Drop { place, .. } => {
             live.insert(place.local);
         }
+        Statement::TableReserve { table, additional, .. } => {
+            live.insert(table.local);
+            operand_uses(additional, live);
+        }
         Statement::TableSet { table, handle, value, .. } => {
             live.insert(table.local);
             operand_uses(handle, live);
@@ -637,6 +670,100 @@ fn compute_live_at(func: &Function, target_block: BlockId, target_stmt: usize) -
             live.insert(table.local);
             operand_uses(dense_index, live);
             operand_uses(value, live);
+        }
+        Statement::TableRemove { table, handle, dst, .. }
+        | Statement::TableSwapRemove { table, handle, dst, .. } => {
+            if let Some(p) = dst {
+                if p.projections.is_empty() {
+                    live.remove(&p.local);
+                } else {
+                    place_uses(p, live);
+                }
+            }
+            live.insert(table.local);
+            operand_uses(handle, live);
+        }
+        Statement::TableTake { table, handle, dst, .. } => {
+            if dst.projections.is_empty() {
+                live.remove(&dst.local);
+            } else {
+                place_uses(dst, live);
+            }
+            live.insert(table.local);
+            operand_uses(handle, live);
+        }
+        Statement::TableRetainMut { table, extra_args, .. }
+        | Statement::TableForEachPairMut { table, extra_args, .. } => {
+            live.insert(table.local);
+            for a in extra_args {
+                operand_uses(a, live);
+            }
+        }
+        Statement::TablePairMut { table, handle_a, handle_b, extra_args, .. } => {
+            live.insert(table.local);
+            operand_uses(handle_a, live);
+            operand_uses(handle_b, live);
+            for a in extra_args {
+                operand_uses(a, live);
+            }
+        }
+        Statement::ColumnsReserve { columns, additional, .. } => {
+            live.insert(columns.local);
+            operand_uses(additional, live);
+        }
+        Statement::ColumnsClear { columns, .. } => {
+            live.insert(columns.local);
+        }
+        Statement::ColumnsPush { columns, value, .. } => {
+            live.insert(columns.local);
+            operand_uses(value, live);
+        }
+        Statement::ColumnsSetAt { columns, index, value, .. } => {
+            live.insert(columns.local);
+            operand_uses(index, live);
+            operand_uses(value, live);
+        }
+        Statement::ColumnsPop { columns, dst, .. } => {
+            if let Some(p) = dst {
+                if p.projections.is_empty() {
+                    live.remove(&p.local);
+                } else {
+                    place_uses(p, live);
+                }
+            }
+            live.insert(columns.local);
+        }
+        Statement::ColumnsRemove { columns, index, dst, .. }
+        | Statement::ColumnsSwapRemove { columns, index, dst, .. } => {
+            if let Some(p) = dst {
+                if p.projections.is_empty() {
+                    live.remove(&p.local);
+                } else {
+                    place_uses(p, live);
+                }
+            }
+            live.insert(columns.local);
+            operand_uses(index, live);
+        }
+        Statement::ColumnsRetainMut { columns, extra_args, .. } => {
+            live.insert(columns.local);
+            for a in extra_args {
+                operand_uses(a, live);
+            }
+        }
+        Statement::ColumnsWithAt { columns, index, extra_args, dst, .. } => {
+            if let Some(p) = dst {
+                if p.projections.is_empty() {
+                    live.remove(&p.local);
+                } else {
+                    place_uses(p, live);
+                }
+            }
+            live.insert(columns.local);
+            operand_uses(index, live);
+            for a in extra_args {
+                operand_uses(a, live);
+            }
         }
         Statement::CapabilityCall { args, dst, .. } => {
             if let Some(p) = dst {

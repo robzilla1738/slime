@@ -122,29 +122,46 @@ pub(crate) fn cmd_dap_live(args: &LiveDapArgs) -> Result<i32, String> {
                 if args.is_optimized { "release" } else { "dev" },
                 args.is_optimized,
             )?;
-            // Reconcile DWARF entries against declared MIR source locals so variables
-            // completely elided or inlined away by the optimizer stay honestly visible.
+            // Reconcile DWARF entries against declared MIR user locals (skipping runtime helpers)
+            // using `(canonical_fn, var_name)` occurrence counts so shadowed locals and
+            // distinct packages with identical short names never mask missing variables.
             let mir_vis = slime_debug::audit_module_visibility(
                 &mir,
                 &sources,
                 &dw.profile,
-                dw.is_optimized,
+                false,
             );
-            fn short_fn(name: &str) -> &str {
-                if name.starts_with("__pkg_") {
-                    name.rsplit("__").next().unwrap_or(name)
-                } else {
-                    name
-                }
+            let mut seen_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+            for e in &dw.entries {
+                *seen_counts
+                    .entry((e.func_name.clone(), e.var_name.clone()))
+                    .or_insert(0) += 1;
             }
-            let seen: std::collections::BTreeSet<(String, String)> = dw
-                .entries
-                .iter()
-                .map(|e| (short_fn(&e.func_name).to_owned(), e.var_name.clone()))
-                .collect();
             for entry in mir_vis.entries {
-                let key = (short_fn(&entry.func_name).to_owned(), entry.var_name.clone());
-                if !seen.contains(&key) {
+                if entry.func_name.starts_with("__slime_") {
+                    continue;
+                }
+                let exact_key = (entry.func_name.clone(), entry.var_name.clone());
+                let short_fn = if entry.func_name.starts_with("__pkg_") {
+                    entry.func_name.rsplit("__").next().unwrap_or(&entry.func_name)
+                } else {
+                    entry.func_name.as_str()
+                };
+                let short_key = (short_fn.to_owned(), entry.var_name.clone());
+                let matched = if let Some(c) = seen_counts.get_mut(&exact_key).filter(|c| **c > 0) {
+                    *c -= 1;
+                    true
+                } else if exact_key != short_key {
+                    if let Some(c) = seen_counts.get_mut(&short_key).filter(|c| **c > 0) {
+                        *c -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !matched {
                     dw.entries.push(slime_debug::VarVisibilityEntry {
                         func_name: entry.func_name,
                         var_name: entry.var_name,

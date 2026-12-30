@@ -162,21 +162,24 @@ impl<'a> DapSession<'a> {
             }
             "next" => {
                 self.reset_stop_handles();
-                let tid = self.step_over();
+                let (reason, tid) = self.step_over();
                 out.push(self.response_ok(req_seq, cmd, "{}"));
-                out.push(self.stopped_event("step", tid));
+                out.push(self.stopped_event(reason, tid));
             }
             "stepIn" => {
                 self.reset_stop_handles();
-                let tid = self.cursor.step_forward().map_or(1, TraceOp::task_id);
+                let (reason, tid) = match self.cursor.step_forward() {
+                    Some(op) => ("step", op.task_id()),
+                    None => ("exit", self.cursor.current_op().map_or(1, TraceOp::task_id)),
+                };
                 out.push(self.response_ok(req_seq, cmd, "{}"));
-                out.push(self.stopped_event("step", tid));
+                out.push(self.stopped_event(reason, tid));
             }
             "stepOut" => {
                 self.reset_stop_handles();
-                let tid = self.step_out();
+                let (reason, tid) = self.step_out();
                 out.push(self.response_ok(req_seq, cmd, "{}"));
-                out.push(self.stopped_event("step", tid));
+                out.push(self.stopped_event(reason, tid));
             }
             "stepBack" => {
                 self.reset_stop_handles();
@@ -276,28 +279,25 @@ impl<'a> DapSession<'a> {
                     .and_then(|a| a.get("variablesReference"))
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(0);
+                let start = args
+                    .and_then(|a| a.get("start"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize;
+                let count = args
+                    .and_then(|a| a.get("count"))
+                    .and_then(JsonValue::as_u64)
+                    .map(|n| n as usize);
+                let items = self.var_arena.get(vref);
+                let slice = match count {
+                    Some(n) => items.get(start..start.saturating_add(n).min(items.len())).unwrap_or(&[]),
+                    None => items.get(start..).unwrap_or(&[]),
+                };
                 let mut body = String::from("{\"variables\":[");
-                // Support legacy callers passing a thread ID before calling `scopes`.
-                if vref > 0 && self.var_arena.get(vref).is_empty() {
-                    if let Some(tf) = self.cursor.tasks().get(&(vref as u32)) {
-                        for (i, (k, v)) in tf.locals.iter().enumerate() {
-                            if i > 0 {
-                                body.push(',');
-                            }
-                            body.push_str("{\"name\":");
-                            push_json_str(&mut body, k);
-                            body.push_str(",\"value\":");
-                            push_json_str(&mut body, v);
-                            body.push_str(",\"variablesReference\":0}");
-                        }
+                for (i, var) in slice.iter().enumerate() {
+                    if i > 0 {
+                        body.push(',');
                     }
-                } else {
-                    for (i, var) in self.var_arena.get(vref).iter().enumerate() {
-                        if i > 0 {
-                            body.push(',');
-                        }
-                        push_dap_var(&mut body, var);
-                    }
+                    push_dap_var(&mut body, var);
                 }
                 body.push_str("]}");
                 out.push(self.response_ok(req_seq, cmd, &body));
@@ -324,18 +324,29 @@ impl<'a> DapSession<'a> {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("")
                     .trim();
-                if let Some(found) = self.cursor.tasks().values().find_map(|tf| {
-                    tf.locals.iter().find(|(k, _)| k == expr).map(|(_, v)| v.clone())
-                }) {
+                let fid = args.and_then(|a| a.get("frameId")).and_then(JsonValue::as_u64);
+                let target_tid = match fid {
+                    Some(id) => match self.frame_map.get(&id) {
+                        Some(&(t, _)) => Some(t),
+                        None => None,
+                    },
+                    None => self.cursor.current_op().map(TraceOp::task_id),
+                };
+                let found = target_tid.and_then(|tid| {
+                    self.cursor.tasks().get(&tid).and_then(|tf| {
+                        tf.locals.iter().find(|(k, _)| k == expr).map(|(_, v)| v.clone())
+                    })
+                });
+                if let Some(val) = found {
                     let mut body = String::from("{\"result\":");
-                    push_json_str(&mut body, &found);
+                    push_json_str(&mut body, &val);
                     body.push_str(",\"variablesReference\":0}");
                     out.push(self.response_ok(req_seq, cmd, &body));
                 } else {
                     out.push(self.response_err(
                         req_seq,
                         cmd,
-                        &format!("`{expr}` not found in recorded trace locals (use --live for live evaluation)"),
+                        &format!("`{expr}` not found in frame locals (use --live for live evaluation)"),
                     ));
                 }
             }
@@ -363,39 +374,50 @@ impl<'a> DapSession<'a> {
             .map_or(0, |tf| tf.call_stack.len())
     }
 
-    fn step_over(&mut self) -> u32 {
+    fn step_over(&mut self) -> (&'static str, u32) {
         let Some(cur_tid) = self.cursor.current_op().map(TraceOp::task_id) else {
-            return self.cursor.step_forward().map_or(1, TraceOp::task_id);
+            return match self.cursor.step_forward() {
+                Some(op) => ("step", op.task_id()),
+                None => ("exit", 1),
+            };
         };
         let start_depth = self.current_depth(cur_tid);
         while let Some(op) = self.cursor.step_forward() {
             let tid = op.task_id();
-            if matches!(op, TraceOp::Trap(_))
-                || (tid == cur_tid && self.current_depth(tid) <= start_depth)
-            {
-                return tid;
+            if matches!(op, TraceOp::Trap(_)) {
+                return ("exception", tid);
+            }
+            if tid == cur_tid && self.current_depth(tid) <= start_depth {
+                return ("step", tid);
             }
         }
-        cur_tid
+        ("exit", cur_tid)
     }
 
-    fn step_out(&mut self) -> u32 {
+    fn step_out(&mut self) -> (&'static str, u32) {
         let Some(cur_tid) = self.cursor.current_op().map(TraceOp::task_id) else {
-            return self.cursor.step_forward().map_or(1, TraceOp::task_id);
+            return match self.cursor.step_forward() {
+                Some(op) => ("step", op.task_id()),
+                None => ("exit", 1),
+            };
         };
         let start_depth = self.current_depth(cur_tid);
         if start_depth <= 1 {
-            return self.cursor.step_forward().map_or(cur_tid, TraceOp::task_id);
+            return match self.cursor.step_forward() {
+                Some(op) => ("step", op.task_id()),
+                None => ("exit", cur_tid),
+            };
         }
         while let Some(op) = self.cursor.step_forward() {
             let tid = op.task_id();
-            if matches!(op, TraceOp::Trap(_))
-                || (tid == cur_tid && self.current_depth(tid) < start_depth)
-            {
-                return tid;
+            if matches!(op, TraceOp::Trap(_)) {
+                return ("exception", tid);
+            }
+            if tid == cur_tid && self.current_depth(tid) < start_depth {
+                return ("step", tid);
             }
         }
-        cur_tid
+        ("exit", cur_tid)
     }
 
     fn run_forward_until_stop(&mut self) -> (&'static str, u32) {

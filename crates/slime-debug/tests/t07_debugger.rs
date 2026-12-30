@@ -524,3 +524,137 @@ fn live_dap_exposes_device_tracker_stats_and_gpu_kernel_inspection() {
         .expect("taskWaitChain");
     assert!(tv[0].contains("\"cycles\":[]"));
 }
+
+#[test]
+fn round2_regressions_json_values_replay_dap_llvm_ir_and_hot_swap_diff() {
+    // #10: JSON must reject i64::MIN - 1 and u64::MAX + 1 instead of silently clamping.
+    assert!(parse_json("-9223372036854775809").is_err());
+    assert!(parse_json("18446744073709551616").is_err());
+    assert_eq!(
+        parse_json("-9223372036854775808").ok().and_then(|v| v.as_i64()),
+        Some(i64::MIN)
+    );
+    assert_eq!(
+        parse_json("18446744073709551615").ok().and_then(|v| v.as_u64()),
+        Some(u64::MAX)
+    );
+
+    // #7: u32 arrays stay numeric (never ASCII bytes) and Table named_variables matches child count.
+    let m = Module::new("r2");
+    let mut arena = VarArena::new();
+    let arr = Value::Array(vec![Value::U32(65), Value::U32(66), Value::U32(67)]);
+    assert_eq!(format_value(&m, &arr), "[65u32, 66u32, 67u32]");
+    let mut tbl = TableInstance::new(1, None, vec![("k".into(), Type::U32)], 4);
+    let _ = tbl.try_insert(Value::Tuple(vec![Value::U32(9)])).expect("insert");
+    let tv = insert_value_standalone(&mut arena, &m, "tbl", &Value::Table(tbl));
+    assert_eq!(tv.named_variables, Some(arena.get(tv.variables_reference).len()));
+
+    // #8: Replay DAP rejects stale vref fallback, scopes evaluate by frameId, and emits exit at EOF.
+    let mut s = SessionTrace::new(SessionMeta::default(), 4096);
+    s.ops.push(TraceOp::Write(WriteOp {
+        step: 1,
+        task_id: 1,
+        addr: 0,
+        new_bytes: 1u32.to_le_bytes().to_vec(),
+        field_path: Some("secret_t1".into()),
+        loc: SourceLoc::new("m.slime", 1, 1, "t1"),
+        call_stack: vec![SourceLoc::new("m.slime", 1, 1, "t1")],
+    }));
+    s.ops.push(TraceOp::Write(WriteOp {
+        step: 2,
+        task_id: 2,
+        addr: 4,
+        new_bytes: 2u32.to_le_bytes().to_vec(),
+        field_path: Some("local_t2".into()),
+        loc: SourceLoc::new("m.slime", 2, 1, "t2"),
+        call_stack: vec![SourceLoc::new("m.slime", 2, 1, "t2")],
+    }));
+    s.build_checkpoints(2, 2);
+    let mut dap = DapSession::new(&s);
+    let _ = dap.handle_raw(r#"{"seq":1,"type":"request","command":"initialize"}"#).expect("init");
+    let _ = dap.handle_raw(r#"{"seq":2,"type":"request","command":"stepIn"}"#).expect("step1");
+    let _ = dap.handle_raw(r#"{"seq":3,"type":"request","command":"stepIn"}"#).expect("step2");
+    let stale = dap.handle_raw(r#"{"seq":4,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#).expect("stale vref");
+    assert!(stale[0].contains("\"variables\":[]"), "got {}", stale[0]);
+    let st2 = parse_json(&dap.handle_raw(r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":2}}"#).expect("st2")[0]).expect("parse st2");
+    let fid2 = st2.get("body").and_then(|b| b.get("stackFrames")).and_then(JsonValue::as_array).and_then(|a| a.first()).and_then(|f| f.get("id")).and_then(JsonValue::as_u64).expect("fid2");
+    let ev_cross = parse_json(&dap.handle_raw(&format!(r#"{{"seq":6,"type":"request","command":"evaluate","arguments":{{"expression":"secret_t1","frameId":{fid2}}}}}"#)).expect("eval cross")[0]).expect("parse eval");
+    assert_eq!(ev_cross.get("success").and_then(JsonValue::as_bool), Some(false));
+    let eof_next = dap.handle_raw(r#"{"seq":7,"type":"request","command":"next"}"#).expect("next eof");
+    assert!(eof_next[1].contains("\"reason\":\"exit\""), "got {}", eof_next[1]);
+    let eof_step = dap.handle_raw(r#"{"seq":8,"type":"request","command":"stepIn"}"#).expect("stepIn eof");
+    assert!(eof_step[1].contains("\"reason\":\"exit\""), "got {}", eof_step[1]);
+
+    // #9: LLVM IR visibility handles linkageName, filename, and DILexicalBlockFile cleanly.
+    let ir = r#"
+!10 = distinct !DISubprogram(linkageName: "__pkg_a__calc", filename: "a.slime", name: "calc", spFlags: DISPFlagDefinition | DISPFlagOptimized)
+!11 = !DILexicalBlockFile(scope: !10, file: !1, discriminator: 0)
+!20 = !DILocalVariable(name: "v", scope: !11, line: 4)
+"#;
+    let rep = report_from_llvm_ir(ir, "release");
+    assert_eq!(rep.entries.len(), 1);
+    assert_eq!(rep.entries[0].func_name, "calc");
+    let mut mod_opt = Module::new("opt");
+    mod_opt.functions.push(Function {
+        id: FuncId(0),
+        name: "main".into(),
+        is_pub: true,
+        is_no_alloc: false,
+        is_real_time: false,
+        is_may_park: false,
+        is_worker_blocking: false,
+        gpu_stage: None,
+        is_world_ctor: false,
+        is_step: false,
+        is_render: false,
+        needs: Default::default(),
+        param_count: 1,
+        param_takes: vec![],
+        carried_transfer: vec![],
+        lexical_scopes: vec![],
+        call_cleanup: Default::default(),
+        trap_cleanup: Default::default(),
+        narrow_views: Default::default(),
+        narrow_local_shapes: Default::default(),
+        locals: vec![LocalDecl {
+            id: LocalId(0),
+            is_temporary: false,
+            name: "x".into(),
+            ty: Type::I64,
+            mutable: false,
+            span: Span::new(0, 0, 1),
+        }],
+        ret_ty: Type::I64,
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            stmts: vec![],
+            terminator: Terminator::Return {
+                value: Operand::Copy(Place::local(LocalId(0))),
+                span: Span::new(0, 0, 1),
+            },
+        }],
+        entry_block: BlockId(0),
+        span: Span::new(0, 0, 1),
+        gpu_io: vec![],
+        return_loan_shared_mask: 0,
+        return_loan_mut_mask: 0,
+        is_fast_math: false,
+        extern_c: None,
+        intrinsic: None,
+    });
+    let sm = SourceMap::new();
+    let opt_rep = audit_module_visibility(&mod_opt, &sm, "release", true);
+    assert_eq!(opt_rep.recoverable_count(), 0);
+    assert_eq!(opt_rep.explained_optimized_out_count(), 1);
+
+    // #2: diff_changed_functions detects removed functions, entry_block, and signature changes.
+    let mut mod_b = mod_opt.clone();
+    mod_b.functions[0].entry_block = BlockId(1);
+    let (_, changed) = diff_changed_functions(&mod_opt, &mod_b);
+    assert_eq!(changed, vec!["main".to_owned()]);
+    let mut mod_c = mod_opt.clone();
+    mod_c.functions.clear();
+    let (old_ids, changed_rm) = diff_changed_functions(&mod_opt, &mod_c);
+    assert_eq!(old_ids, vec![FuncId(0)]);
+    assert_eq!(changed_rm, vec!["main".to_owned()]);
+}
