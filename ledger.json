@@ -133,6 +133,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
    "reviewer": "linden"
   },
+  "H11": {
+   "at": "2026-12-30T05:06:27Z",
+   "author": "spruce",
+   "commit": "be9ebc48cd4b4e4b673cf7887d492b7b1ca38624",
+   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
+   "reviewer": "moss"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -331,15 +338,6 @@
   }
  },
  "review": {
-  "H11": {
-   "agent": "spruce",
-   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
-   "commit": "79382050c117395b527da27eacc266a4947c330d",
-   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
-   "returned": "Re-review on 3d0dca12: code/checks are clean (e05078d6 preserves H11 owned crates exactly vs 6d273f5a, base refresh touches no owned files, whitespace fixed with git diff --check 3d0dca12...e5b00f60 exit 0, owned tests 74 passed incl reviewer print parity test, strict Clippy owned+workspace and JIT guard pass). But the corrected evidence still does not reproduce: a clean release build of the submitted compiler source (e5b00f60, identical to e05078d6 outside the evidence README) on the documented host/toolchain gives 26,529,904 B (fresh target and incremental target agree), i.e. +8,720 B (+0.033%) over the base 3d0dca12 binary 26,521,184 B (base size matches evidence), not 26,521,936 B / +752 B. The rustc hash is also mistyped (20ddd0177 vs actual 20ddd0171). Both deltas satisfy the 1% cap, but the evidence's after-binary size/hash/delta are not measurements of the submitted build. Rerun the release build on e05078d6/e5b00f60 and record the exact observed size/hash/delta (and correct the tool version), then resubmit.",
-   "since": "2026-12-30T03:46:12Z",
-   "submitted": "2026-12-30T04:20:31Z"
-  },
   "H12": {
    "agent": "maple",
    "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
