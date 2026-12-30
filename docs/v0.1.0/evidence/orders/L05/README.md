@@ -1,8 +1,8 @@
 # L05 · Unify errors and linear cleanup — Evidence
 
 - **Branch:** `v0.1.0/work/L05-unify-errors-and-linear-cleanup`
-- **Base integration commit:** `6f89b044cf20597da4b429d96530274a04371033` (includes `B04` and `L07`; failing-first baseline proofs were captured on `ee3fffaf` at `ad00dd17`)
-- **Phase commits:** `ad00dd17` (failing-first proofs), `bd7e63ff` (Phase 1: residual linearity, `defer`/`errdefer` early exits, HIR `trait_args` scope fix, canonical `From` resolver, `std/result.slime`, `order_service` rewrite), Phase 2 (`checker/expr.rs`, `t10.rs`, `core/expr_ops.rs`, generic caller `subst_ty`, this evidence)
+- **Base integration commit:** `feee0976fa654c39e08f3872df3560c0b8f779fd` (includes `B04`, `L07`, and `T06`; failing-first baseline proofs were captured on `ee3fffaf` at `ad00dd17`)
+- **Phase commits:** `ad00dd17` (failing-first proofs), `bd7e63ff` (Phase 1: residual linearity, `defer`/`errdefer` early exits, HIR `trait_args` scope fix, canonical `From` resolver, `std/result.slime`, `order_service` rewrite), `e74d53d7` (Phase 2: `checker/expr.rs`, `t10.rs`, `core/expr_ops.rs`, generic caller `subst_ty`, evidence), `0f33829a` (Round 2: all 4 `#321` review fixes + regressions), merged onto `feee0976` at `ac9ededf`
 - **Host / toolchain:** macOS ARM64, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Homebrew clang version 23.1.8`, `Python 3.15.3`, `node v26.15.1`
 - **Dependency / lockfile changes:** None
 
@@ -16,12 +16,13 @@
 2. **Residual linearity after `if let`, `while let`, `let ... else`, and guarded `match` (`crates/slime-check/src/exhaust.rs`, `crates/slime-check/src/linear.rs`, `crates/slime-check/src/linear_state.rs`):**
    - Added `arm_discards_linear`, `complement_discards_linear`, `uncovered_linear`, and `expand_col` in `exhaust.rs` (using MSRV 1.80-compatible `std::iter::repeat(...).take(...)`).
    - Integrated unguarded prior-arm tracking on `Match` (guarded arms excluded) and complement checking on `Let { else_branch: Some(_) }`.
-   - Kept `linear.rs` at 1,453 lines (below `ee3fffaf`'s 1,466 lines and the 1,500-line `h08_module_layout` limit) by placing pure helpers in `linear_state.rs`.
+   - Kept `linear.rs` at 1,470 lines (below the 1,500-line `h08_module_layout` limit) by placing pure helpers in `linear_state.rs`.
 3. **Partial initialization, early exits, and `defer`/`errdefer` cleanup (`crates/slime-check/src/linear.rs`, `crates/slime-check/src/linear_state.rs`, `crates/slime-check/src/checker/items.rs`):**
-   - Implemented LIFO `CleanupScope` tracking for `defer` (block exit, `return`, `?`, `break`, `continue` within loop scopes) and `errdefer` (`?`, `return Err`/`None`, and dynamic `return res` error branch; never `return Ok`/`Some` or normal exit). Unrun `errdefer` bodies are still checked for internal leaks.
-   - Emits `E0407` when a `defer`/`errdefer` consumes a `@linear` local already consumed on that exit path (`in_cleanup`).
+   - Implemented LIFO `CleanupScope` tracking for `defer` (block exit, `return`, `?`, `break`, `continue` within loop scopes) and `errdefer` (`?`, `return Err`/`None`, root-block tail `If`/`Match`/`Block`/`Provide` branches via `check_tail_expr` + `finish_return_expr`, and dynamic `return`/tail `res` error branch; never `return Ok`/`Some` or normal exit). Unrun `errdefer` bodies are checked for internal leaks using `Flow::new()`.
+   - Emits `E0407` when a `defer`/`errdefer` consumes a `@linear` local in `Consumed` or `MaybeLive` state (`in_cleanup`), or when outer code consumes/borrows a `@linear` local already recorded in `Flow::cleanup_consumed` by an exited inner cleanup scope (cleared on reassignment to `ValState::Live`, unioned on `Flow::join_from`).
    - Restores `moved_locals` and `borrowed_views` around `errdefer` in `checker/items.rs`; around `defer`, preserves `borrowed_views` invalidations (keeping `d02` `defer_uaf` rejected) while removing only newly moved `@linear` locals from `moved_locals` so `defer { let _ = conn.close() }` can precede `conn.prepare(...)`.
    - Tracks `pending_linear_temps` across compound expressions (`Tuple`, `Array`, `Range`, `StructLit`, `Call`, `MethodCall`, `EnumShorthand`, `MapLit`) to reject partial-init leaks on `?` and `return`.
+   - **Round 2 review fixes (`0f33829a`, `#321`):** (1) root-block tail `If`/`Match`/`Block`/`Provide` handling for `errdefer` (`check_tail_expr` / `finish_return_expr`), (2) `resolve_from_impl` treats `from_fn.ret == None` as `Ty::Unit` (`t10.rs`), (3) `MaybeLive` in `in_cleanup` + `Flow::cleanup_consumed` for outer consume/borrow after inner `defer` (`linear.rs` + `linear_state.rs`), and (4) `exhaust::row_discards_linear` conservatively returns `Some(...)` at `depth > 32` when a non-`Capture` column is linear (`exhaust.rs`).
 4. **Error context/trace helpers and `order_service` rewrite (`std/result.slime`, `apps/order_service/slime_native/src/main.slime`):**
    - Added `@no_alloc` generic owned `WithContext<E, C>` (`wrap`), fixed-capacity `ErrorTrace<E, C>` (`[Option<C>; 8]`, `new`, `push_step`, `truncated`), and `Result.context` / `Result.trace` methods + inline unit assertions in `std/result.slime`.
    - Rewrote `apps/order_service/slime_native/src/main.slime`: replaced the sole `Err(e) => Err(e)` match in `exec_simple` with `?` + `defer`, simplified `balance` and `query_page_count` with `if let Ok(...)`, and replaced the 9 nested `match conn.prepare(...)` pyramids in `run_writer` with `struct PreparedWriter` + `open_writer_stmts` using `?` + `errdefer { let _ = ...finalize() }`.
@@ -70,6 +71,28 @@ Observed (all exit `0`):
 - `check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
 - `swarm.py verify --against origin/v0.1.0/integration`: `Nothing was dropped or reworded since origin/v0.1.0/integration.` (`177 work orders, 45 gates and 28 inherited tickets`, `427 source items traced`).
 - `git diff --check`: clean.
+
+### Round 2 (`0f33829a`, `#321`) Verification
+
+```sh
+wc -l crates/slime-check/src/linear.rs
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-check
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-lower --test l05_cleanup_and_from --test d02_everyday_syntax --test borrow_cleanup
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-pkg --test l05_cross_pkg_errors --test l04_cross_package_traits
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+Observed (all exit `0`):
+- `linear.rs`: `1470` lines.
+- Full `cargo test --locked -p slime-check`: every test binary green (incl. `l05_linear_and_errors_proof` `4/4` with new `l05_round2_review_regressions` and `from_implicit_unit_return_rejected`, `h08_module_layout` `2/2`, `linear` `4/4`, `exhaustiveness` `1/1`, `l04_review_adversarial` `20/20`, `l04_traits_and_inference` `11/11`, `l04_trait_conformance_30` `2/2`, `l02_views_scale` `6/6`, `--lib` `23/23`).
+- `slime-lower`: `borrow_cleanup` `6/6`, `d02_everyday_syntax` `15/15`, `l05_cleanup_and_from` `4/4`.
+- `slime-pkg`: `l04_cross_package_traits` `2/2`, `l05_cross_pkg_errors` `2/2`.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: `0` warnings/errors.
+- `check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
+- `swarm.py verify --against origin/v0.1.0/integration`: clean; `git diff --check`: clean.
 
 ### `order_service` Runtime, Error Injection, and Binary Size
 
