@@ -205,117 +205,41 @@ pub fn lower_user_drops(module: &mut Module, registry: &DropRegistry) -> DropLow
     let mut glue_cache: HashMap<Type, FuncId> = HashMap::new();
     let mut glue_set: BTreeSet<FuncId> = registry_drop_fns(registry);
 
-    // Collect every type needing glue across all non-glue functions before mutating blocks.
+    // Pass 1 (read-only over unmodified CFG): snapshot every `Statement::Drop`,
+    // `Statement::Assert` cleanup set, and `call_cleanup` live set BEFORE rewriting any block,
+    // so removed `Statement::Drop` nodes never look "still live" to later analyses and
+    // drop-glue calls never attach themselves to `call_cleanup`.
     let orig_fn_count = module.functions.len();
-    for fi in 0..orig_fn_count {
-        let fid = module.functions[fi].id;
-        if glue_set.contains(&fid) {
-            continue;
-        }
-        let drops_in_fn: Vec<Type> = module.functions[fi]
-            .blocks
-            .iter()
-            .flat_map(|b| &b.stmts)
-            .filter_map(|stmt| match stmt {
-                Statement::Drop { place, .. } => {
-                    place_type(module, &module.functions[fi], place)
-                        .ok()
-                        .map(|(ty, _)| ty)
-                        .filter(|ty| type_has_user_drop(module, registry, ty))
-                }
-                _ => None,
-            })
-            .collect();
-        for ty in drops_in_fn {
-            let gfid = ensure_glue_fn(module, registry, &ty, &mut glue_cache, &mut glue_set, &mut stats);
-            let _ = gfid;
-        }
-    }
+    let mut drop_plans: Vec<(usize, usize, Vec<(usize, Place, Type, Span, FuncId)>)> = Vec::new();
+    let mut assert_plans: Vec<(usize, Vec<(usize, usize, Vec<(LocalId, Type, FuncId)>)>)> = Vec::new();
+    let mut call_plans: Vec<(usize, BTreeMap<BlockId, Vec<(LocalId, FuncId)>>)> = Vec::new();
 
-    // Rewrite `Statement::Drop` sites in reverse block/statement order so splitting stays clean.
     for fi in 0..orig_fn_count {
         let fid = module.functions[fi].id;
         if glue_set.contains(&fid) {
             continue;
         }
+        let has_any = module.functions[fi]
+            .locals
+            .iter()
+            .any(|l| type_has_user_drop(module, registry, &l.ty));
+        let mut fn_drops = false;
         let block_count = module.functions[fi].blocks.len();
         for bi in 0..block_count {
-            let mut drop_positions: Vec<(usize, Place, Type, Span, FuncId)> = Vec::new();
+            let mut positions = Vec::new();
             for (si, stmt) in module.functions[fi].blocks[bi].stmts.iter().enumerate() {
                 if let Statement::Drop { place, span } = stmt {
                     if let Ok((ty, _)) = place_type(module, &module.functions[fi], place) {
-                        if let Some(&gfid) = glue_cache.get(&ty) {
-                            drop_positions.push((si, place.clone(), ty, *span, gfid));
+                        if type_has_user_drop(module, registry, &ty) {
+                            positions.push((si, place.clone(), ty, *span));
                         }
                     }
                 }
             }
-            if drop_positions.is_empty() {
-                continue;
-            }
-            // Rewrite from last statement to first, moving trailing stmts + terminator into a fresh block.
-            for (si, place, ty, span, gfid) in drop_positions.into_iter().rev() {
-                let tail_stmts = module.functions[fi].blocks[bi].stmts.split_off(si + 1);
-                module.functions[fi].blocks[bi].stmts.pop(); // remove Statement::Drop
-                let cont_bb = module.functions[fi].add_block();
-                let orig_term = std::mem::replace(
-                    &mut module.functions[fi].blocks[bi].terminator,
-                    Terminator::Unreachable { span },
-                );
-                module.functions[fi].block_mut(cont_bb).stmts = tail_stmts;
-                module.functions[fi].block_mut(cont_bb).set_term(orig_term);
-
-                let ref_ty = Type::Ref {
-                    mutable: true,
-                    inner: Box::new(ty),
-                };
-                let ref_local = module.functions[fi].add_local("__drop_ref", ref_ty, true, span);
-                if let Some(decl) = module.functions[fi].locals.get_mut(place.local.index()) {
-                    decl.mutable = true;
-                }
-                let bb_id = BlockId(bi as u32);
-                module.functions[fi].block_mut(bb_id).push(Statement::Assign {
-                    place: Place::local(ref_local),
-                    rvalue: Rvalue::Borrow {
-                        mutable: true,
-                        place,
-                    },
-                    span,
-                });
-                module.functions[fi].block_mut(bb_id).set_term(Terminator::Call {
-                    callee: Operand::FuncRef(gfid),
-                    args: vec![Operand::Move(Place::local(ref_local))],
-                    dst: None,
-                    next: cont_bb,
-                    span,
-                });
-                stats.drop_sites_rewritten += 1;
-            }
-        }
-    }
-
-    // Snapshot live owning locals right before every assert using full CFG dataflow
-    // so locals initialized in predecessor blocks are also cleaned up LIFO on trap.
-    for fi in 0..orig_fn_count {
-        let fid = module.functions[fi].id;
-        if glue_set.contains(&fid) {
-            continue;
-        }
-        if !module.functions[fi]
-            .locals
-            .iter()
-            .any(|l| type_has_user_drop(module, registry, &l.ty))
-        {
-            continue;
-        }
-        let assert_plan = collect_assert_cleanups(module, registry, &module.functions[fi]);
-        if assert_plan.is_empty() {
-            continue;
-        }
-        for (bi, si, live) in assert_plan.into_iter().rev() {
-            let glue_pairs: Vec<(LocalId, Type, FuncId)> = live
-                .into_iter()
-                .map(|(lid, ty)| {
+            if !positions.is_empty() {
+                fn_drops = true;
+                let mut resolved = Vec::with_capacity(positions.len());
+                for (si, place, ty, span) in positions {
                     let gfid = ensure_glue_fn(
                         module,
                         registry,
@@ -324,71 +248,33 @@ pub fn lower_user_drops(module: &mut Module, registry: &DropRegistry) -> DropLow
                         &mut glue_set,
                         &mut stats,
                     );
-                    (lid, ty, gfid)
-                })
-                .collect();
-            let tail_stmts = module.functions[fi].blocks[bi].stmts.split_off(si + 1);
-            let Some(Statement::Assert { cond, code, span }) =
-                module.functions[fi].blocks[bi].stmts.pop()
-            else {
-                continue;
-            };
-            let ok_bb = module.functions[fi].add_block();
-            let orig_term = std::mem::replace(
-                &mut module.functions[fi].blocks[bi].terminator,
-                Terminator::Unreachable { span },
-            );
-            module.functions[fi].block_mut(ok_bb).stmts = tail_stmts;
-            module.functions[fi].block_mut(ok_bb).set_term(orig_term);
-
-            let mut fail_bb = module.functions[fi].add_block();
-            let first_fail = fail_bb;
-            for (lid, ty, gfid) in glue_pairs {
-                let next_fail = module.functions[fi].add_block();
-                let ref_ty = Type::Ref {
-                    mutable: true,
-                    inner: Box::new(ty),
-                };
-                let ref_local =
-                    module.functions[fi].add_local("__trap_drop_ref", ref_ty, true, span);
-                if let Some(decl) = module.functions[fi].locals.get_mut(lid.index()) {
-                    decl.mutable = true;
+                    resolved.push((si, place, ty, span, gfid));
                 }
-                module.functions[fi].block_mut(fail_bb).push(Statement::Assign {
-                    place: Place::local(ref_local),
-                    rvalue: Rvalue::Borrow {
-                        mutable: true,
-                        place: Place::local(lid),
-                    },
-                    span,
-                });
-                module.functions[fi].block_mut(fail_bb).set_term(Terminator::Call {
-                    callee: Operand::FuncRef(gfid),
-                    args: vec![Operand::Move(Place::local(ref_local))],
-                    dst: None,
-                    next: next_fail,
-                    span,
-                });
-                fail_bb = next_fail;
+                drop_plans.push((fi, bi, resolved));
             }
-            module.functions[fi]
-                .block_mut(fail_bb)
-                .set_term(Terminator::Trap { code, span });
-            module.functions[fi].block_mut(BlockId(bi as u32)).set_term(Terminator::Branch {
-                cond,
-                then_block: ok_bb,
-                else_block: first_fail,
-                span,
-            });
-            stats.assert_cleanups_rewritten += 1;
         }
-    }
-
-    // Attach live user-drop glue to `func.call_cleanup` for callee traps/cancellation.
-    for fi in 0..orig_fn_count {
-        let fid = module.functions[fi].id;
-        if glue_set.contains(&fid) {
+        if !has_any && !fn_drops {
             continue;
+        }
+        let asserts = collect_assert_cleanups(module, registry, &module.functions[fi]);
+        if !asserts.is_empty() {
+            let mut resolved = Vec::with_capacity(asserts.len());
+            for (bi, si, live) in asserts {
+                let mut pairs = Vec::with_capacity(live.len());
+                for (lid, ty) in live {
+                    let gfid = ensure_glue_fn(
+                        module,
+                        registry,
+                        &ty,
+                        &mut glue_cache,
+                        &mut glue_set,
+                        &mut stats,
+                    );
+                    pairs.push((lid, ty, gfid));
+                }
+                resolved.push((bi, si, pairs));
+            }
+            assert_plans.push((fi, resolved));
         }
         let call_blocks: BTreeSet<BlockId> = module.functions[fi]
             .blocks
@@ -396,37 +282,44 @@ pub fn lower_user_drops(module: &mut Module, registry: &DropRegistry) -> DropLow
             .filter(|b| matches!(b.terminator, Terminator::Call { .. }))
             .map(|b| b.id)
             .collect();
-        if call_blocks.is_empty()
-            || !module.functions[fi]
-                .locals
-                .iter()
-                .any(|l| type_has_user_drop(module, registry, &l.ty))
-        {
-            continue;
+        if !call_blocks.is_empty() {
+            let live_by_call =
+                crate::borrow::call_failure_drops(module, &module.functions[fi], &call_blocks);
+            let mut resolved: BTreeMap<BlockId, Vec<(LocalId, FuncId)>> = BTreeMap::new();
+            for (bb, locals) in live_by_call {
+                for lid in locals {
+                    let ty = module.functions[fi].locals[lid.index()].ty.clone();
+                    if !type_has_user_drop(module, registry, &ty) {
+                        continue;
+                    }
+                    let already = module.functions[fi]
+                        .call_cleanup
+                        .get(&bb)
+                        .is_some_and(|v| v.iter().any(|&(l, _)| l == lid));
+                    if already {
+                        continue;
+                    }
+                    let gfid = ensure_glue_fn(
+                        module,
+                        registry,
+                        &ty,
+                        &mut glue_cache,
+                        &mut glue_set,
+                        &mut stats,
+                    );
+                    resolved.entry(bb).or_default().push((lid, gfid));
+                }
+            }
+            if !resolved.is_empty() {
+                call_plans.push((fi, resolved));
+            }
         }
-        let live_by_call =
-            crate::borrow::call_failure_drops(module, &module.functions[fi], &call_blocks);
-        for (bb, locals) in live_by_call {
-            for lid in locals {
-                let ty = module.functions[fi].locals[lid.index()].ty.clone();
-                if !type_has_user_drop(module, registry, &ty) {
-                    continue;
-                }
-                let already = module.functions[fi]
-                    .call_cleanup
-                    .get(&bb)
-                    .is_some_and(|v| v.iter().any(|&(l, _)| l == lid));
-                if already {
-                    continue;
-                }
-                let gfid = ensure_glue_fn(
-                    module,
-                    registry,
-                    &ty,
-                    &mut glue_cache,
-                    &mut glue_set,
-                    &mut stats,
-                );
+    }
+
+    // Pass 2: attach `call_cleanup` entries onto original call blocks.
+    for (fi, resolved) in call_plans {
+        for (bb, pairs) in resolved {
+            for (lid, gfid) in pairs {
                 module.functions[fi]
                     .call_cleanup
                     .entry(bb)
@@ -437,7 +330,135 @@ pub fn lower_user_drops(module: &mut Module, registry: &DropRegistry) -> DropLow
         }
     }
 
+    // Pass 3: rewrite `Statement::Assert` and `Statement::Drop` in reverse `(bi, si)` order
+    // per function so block splitting preserves all earlier statement indices and `call_cleanup`.
+    let mut splits_by_fn: BTreeMap<usize, Vec<(usize, usize, SplitKind)>> = BTreeMap::new();
+    for (fi, bi, drops) in drop_plans {
+        for (si, place, ty, span, gfid) in drops {
+            splits_by_fn
+                .entry(fi)
+                .or_default()
+                .push((bi, si, SplitKind::Drop { place, ty, span, gfid }));
+        }
+    }
+    for (fi, asserts) in assert_plans {
+        for (bi, si, glue_pairs) in asserts {
+            splits_by_fn
+                .entry(fi)
+                .or_default()
+                .push((bi, si, SplitKind::Assert { glue_pairs }));
+        }
+    }
+    for (fi, mut items) in splits_by_fn {
+        items.sort_by_key(|&(bi, si, _)| std::cmp::Reverse((bi, si)));
+        for (bi, si, kind) in items {
+            let tail_stmts = module.functions[fi].blocks[bi].stmts.split_off(si + 1);
+            let orig_stmt = module.functions[fi].blocks[bi].stmts.pop();
+            let span = orig_stmt.as_ref().map_or_else(Span::synthetic, Statement::span);
+            let cont_bb = module.functions[fi].add_block();
+            let orig_term = std::mem::replace(
+                &mut module.functions[fi].blocks[bi].terminator,
+                Terminator::Unreachable { span },
+            );
+            module.functions[fi].block_mut(cont_bb).stmts = tail_stmts;
+            module.functions[fi].block_mut(cont_bb).set_term(orig_term);
+            // If `orig_term` carried `call_cleanup`, move it to `cont_bb` where the call now lives.
+            if let Some(entries) = module.functions[fi].call_cleanup.remove(&BlockId(bi as u32)) {
+                module.functions[fi].call_cleanup.insert(cont_bb, entries);
+            }
+            match kind {
+                SplitKind::Drop { place, ty, span, gfid } => {
+                    let ref_ty = Type::Ref {
+                        mutable: true,
+                        inner: Box::new(ty),
+                    };
+                    let ref_local =
+                        module.functions[fi].add_local("__drop_ref", ref_ty, true, span);
+                    if let Some(decl) = module.functions[fi].locals.get_mut(place.local.index()) {
+                        decl.mutable = true;
+                    }
+                    let bb_id = BlockId(bi as u32);
+                    module.functions[fi].block_mut(bb_id).push(Statement::Assign {
+                        place: Place::local(ref_local),
+                        rvalue: Rvalue::Borrow {
+                            mutable: true,
+                            place,
+                        },
+                        span,
+                    });
+                    module.functions[fi].block_mut(bb_id).set_term(Terminator::Call {
+                        callee: Operand::FuncRef(gfid),
+                        args: vec![Operand::Move(Place::local(ref_local))],
+                        dst: None,
+                        next: cont_bb,
+                        span,
+                    });
+                    stats.drop_sites_rewritten += 1;
+                }
+                SplitKind::Assert { glue_pairs } => {
+                    let Some(Statement::Assert { cond, code, span }) = orig_stmt else {
+                        continue;
+                    };
+                    let mut fail_bb = module.functions[fi].add_block();
+                    let first_fail = fail_bb;
+                    for (lid, ty, gfid) in glue_pairs {
+                        let next_fail = module.functions[fi].add_block();
+                        let ref_ty = Type::Ref {
+                            mutable: true,
+                            inner: Box::new(ty),
+                        };
+                        let ref_local =
+                            module.functions[fi].add_local("__trap_drop_ref", ref_ty, true, span);
+                        if let Some(decl) = module.functions[fi].locals.get_mut(lid.index()) {
+                            decl.mutable = true;
+                        }
+                        module.functions[fi].block_mut(fail_bb).push(Statement::Assign {
+                            place: Place::local(ref_local),
+                            rvalue: Rvalue::Borrow {
+                                mutable: true,
+                                place: Place::local(lid),
+                            },
+                            span,
+                        });
+                        module.functions[fi].block_mut(fail_bb).set_term(Terminator::Call {
+                            callee: Operand::FuncRef(gfid),
+                            args: vec![Operand::Move(Place::local(ref_local))],
+                            dst: None,
+                            next: next_fail,
+                            span,
+                        });
+                        fail_bb = next_fail;
+                    }
+                    module.functions[fi]
+                        .block_mut(fail_bb)
+                        .set_term(Terminator::Trap { code, span });
+                    module.functions[fi]
+                        .block_mut(BlockId(bi as u32))
+                        .set_term(Terminator::Branch {
+                            cond,
+                            then_block: cont_bb,
+                            else_block: first_fail,
+                            span,
+                        });
+                    stats.assert_cleanups_rewritten += 1;
+                }
+            }
+        }
+    }
+
     stats
+}
+
+enum SplitKind {
+    Drop {
+        place: Place,
+        ty: Type,
+        span: Span,
+        gfid: FuncId,
+    },
+    Assert {
+        glue_pairs: Vec<(LocalId, Type, FuncId)>,
+    },
 }
 
 fn collect_assert_cleanups(

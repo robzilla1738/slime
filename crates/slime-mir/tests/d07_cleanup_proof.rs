@@ -278,3 +278,119 @@ fn lower_user_drops_orders_self_before_fields_and_cleans_on_assert_across_blocks
     run_b0.stmts[1] = Statement::StorageLive { local: o, span: sp };
     verify_module(&module).unwrap_or_else(|diags| panic!("MIR verification failed: {diags:#?}"));
 }
+
+#[test]
+fn snapshot_ordering_prevents_double_drop_and_self_call_cleanup() {
+    let sp = Span::synthetic();
+    let mut module = Module::new("snap_order");
+    let guard = module.add_struct(StructDef {
+        id: StructId(0),
+        name: "Guard".into(),
+        fields: vec![FieldDef {
+            name: "fd".into(),
+            ty: Type::I32,
+            span: sp,
+            default_value: None,
+        }],
+        is_copy: false,
+        is_world: false,
+        span: sp,
+    });
+    let drop_fn = build_drop_fn(&mut module, "Guard_drop", guard);
+    let mut callee = Function::new("work", Type::Unit, sp);
+    let cbb = callee.add_block();
+    callee.block_mut(cbb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp,
+    });
+    let work_id = module.add_function(callee);
+
+    let mut registry = DropRegistry::default();
+    registry.struct_drops.insert(guard, drop_fn);
+
+    let mut f = Function::new("run", Type::Unit, sp);
+    let cond = f.add_param("cond", Type::Bool, false, sp);
+    let g1 = f.add_local("g1", Type::Struct(guard), false, sp);
+    let g2 = f.add_local("g2", Type::Struct(guard), false, sp);
+    let b0 = f.add_block();
+    let b1 = f.add_block();
+    let b2 = f.add_block();
+    f.block_mut(b0).push(Statement::StorageLive { local: g1, span: sp });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(g1),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Struct(guard),
+            operands: vec![Operand::Const(ConstValue::I32(1))],
+        },
+        span: sp,
+    });
+    f.block_mut(b0).push(Statement::StorageLive { local: g2, span: sp });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(g2),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Struct(guard),
+            operands: vec![Operand::Const(ConstValue::I32(2))],
+        },
+        span: sp,
+    });
+    // `g1` is explicitly dropped in `b0` before entering `b1`.
+    f.block_mut(b0).push(Statement::Drop { place: Place::local(g1), span: sp });
+    f.block_mut(b0).set_term(Terminator::Goto(b1));
+    f.block_mut(b1).push(Statement::Assert {
+        cond: Operand::Copy(Place::local(cond)),
+        code: TrapCode::AssertFailed,
+        span: sp,
+    });
+    f.block_mut(b1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(work_id),
+        args: vec![],
+        dst: None,
+        next: b2,
+        span: sp,
+    });
+    f.block_mut(b2).push(Statement::Drop { place: Place::local(g2), span: sp });
+    f.block_mut(b2).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp,
+    });
+    let run_id = module.add_function(f);
+
+    let stats = lower_user_drops(&mut module, &registry);
+    assert_eq!(stats.drop_sites_rewritten, 2, "{stats:?}");
+    assert_eq!(stats.assert_cleanups_rewritten, 1, "{stats:?}");
+    assert_eq!(stats.call_cleanups_added, 1, "only g2 should be in call_cleanup: {stats:?}");
+
+    let run = &module.functions[run_id.index()];
+    // Only the block calling `work` may have `call_cleanup`, containing only `g2`.
+    let cleanup_entries: Vec<_> = run
+        .call_cleanup
+        .iter()
+        .map(|(&bb, entries)| (&run.blocks[bb.index()].terminator, entries.clone()))
+        .collect();
+    assert_eq!(cleanup_entries.len(), 1, "expected 1 call_cleanup block: {cleanup_entries:?}");
+    assert!(
+        matches!(cleanup_entries[0].0, Terminator::Call { callee: Operand::FuncRef(id), .. } if *id == work_id),
+        "call_cleanup must stay attached to `work`, not drop glue: {:?}",
+        cleanup_entries[0].0
+    );
+    assert_eq!(cleanup_entries[0].1.len(), 1);
+    assert_eq!(cleanup_entries[0].1[0].0, g2, "only live g2 must be cleaned on `work` failure");
+
+    // Assert failure path in `b1` must borrow only `g2`, never already-dropped `g1`.
+    let assert_borrows: Vec<_> = run
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter_map(|s| match s {
+            Statement::Assign {
+                place,
+                rvalue: Rvalue::Borrow { place: target, .. },
+                ..
+            } if run.locals[place.local.index()].name == "__trap_drop_ref" => Some(target.local),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assert_borrows, vec![g2], "dropped g1 must not be double-dropped on assert trap");
+
+    verify_module(&module).unwrap_or_else(|diags| panic!("MIR verification failed: {diags:#?}"));
+}
