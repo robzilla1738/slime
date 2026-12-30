@@ -115,9 +115,29 @@ const INSTALL_ACTION_FILES: &[&str] = &[
 ];
 
 fn is_native_input(path: &Path) -> bool {
-    path.extension()
+    if path
+        .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| NATIVE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    for marker in [".so.", ".dylib."] {
+        if let Some((_, suffix)) = lower.split_once(marker) {
+            if !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && !suffix.starts_with('.')
+                && !suffix.ends_with('.')
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_install_action_name(name: &str) -> bool {
@@ -125,16 +145,41 @@ fn is_install_action_name(name: &str) -> bool {
 }
 
 fn package_json_has_install_hook(path: &Path) -> bool {
+    const HOOK_SCRIPTS: &[&str] = &[
+        "preinstall",
+        "pre_install",
+        "pre-install",
+        "install",
+        "postinstall",
+        "post_install",
+        "post-install",
+        "prepare",
+        "prepublish",
+        "prepublishonly",
+        "prepack",
+        "postpack",
+    ];
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    let lower = text.to_ascii_lowercase();
-    lower.contains("\"scripts\"")
-        && (lower.contains("\"preinstall\"")
-            || lower.contains("\"install\"")
-            || lower.contains("\"postinstall\"")
-            || lower.contains("\"prepare\"")
-            || lower.contains("\"prepublish\""))
+    let Ok(crate::registry::JsonValue::Object(root)) = crate::registry::parse_json_value(&text)
+    else {
+        // Fail closed on unparseable package.json so obfuscated scripts cannot slip past.
+        return true;
+    };
+    for (k, v) in root {
+        if k.eq_ignore_ascii_case("scripts") {
+            if let crate::registry::JsonValue::Object(scripts) = v {
+                if scripts
+                    .keys()
+                    .any(|name| HOOK_SCRIPTS.contains(&name.to_ascii_lowercase().as_str()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Deterministic SHA-256 digest over a sorted map of relative native input paths to file digests.

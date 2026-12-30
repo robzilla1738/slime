@@ -52,6 +52,8 @@ pub struct ResolvedPackage {
     pub direct_capabilities: BTreeSet<String>,
     /// Number of `extern "c"` declarations inside this package.
     pub extern_c_symbols: usize,
+    /// Number of raw pointer (`Ptr<T>` / `MutPtr<T>`) type uses inside this package.
+    pub raw_ptr_uses: usize,
     /// Number of `test ... (forall ...)` property tests inside this package.
     pub forall_test_count: usize,
     /// Active dependencies (`dep_alias -> canonical_pkg_name`) for the selected target.
@@ -1705,6 +1707,7 @@ impl<'a> Pass<'a> {
                     enabled_features: state.enabled_features.clone(),
                     direct_capabilities: BTreeSet::new(),
                     extern_c_symbols: 0,
+                    raw_ptr_uses: 0,
                     forall_test_count: 0,
                     deps: state.deps.clone(),
                     public_items: BTreeSet::new(),

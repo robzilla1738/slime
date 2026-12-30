@@ -331,8 +331,29 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     if !links.is_empty() {
         out.insert((root.name.clone(), "links"), links.join(", "));
     }
-    if let Some(native_digest) = crate::hash::native_inputs_digest(&root.native_inputs) {
-        let files: Vec<&str> = root.native_inputs.keys().map(String::as_str).collect();
+    let mut transitive_native = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root.name.clone()];
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(p) = pkg.graph.packages.get(&name) {
+            for (rel, digest) in &p.native_inputs {
+                let key = if name == root.name {
+                    rel.clone()
+                } else {
+                    format!("{name}:{rel}")
+                };
+                transitive_native.insert(key, digest.clone());
+            }
+            for dep in p.deps.values() {
+                stack.push(dep.clone());
+            }
+        }
+    }
+    if let Some(native_digest) = crate::hash::native_inputs_digest(&transitive_native) {
+        let files: Vec<&str> = transitive_native.keys().map(String::as_str).collect();
         out.insert(
             (root.name.clone(), "native inputs"),
             format!("{native_digest} ({})", files.join(", ")),

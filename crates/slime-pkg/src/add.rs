@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::ed25519::verify_package_signature;
+use crate::registry::verify_package_release_signature;
 use crate::manifest::{is_safe_git_rev, is_valid_pkg_ident};
 use crate::trust::{build_card_from_resolved, TrustCard};
 use crate::vendor::install_package_to;
@@ -65,6 +65,7 @@ pub(crate) struct IndexEntry {
     pub(crate) version: String,
     pub(crate) path: String,
     pub(crate) sha256: String,
+    pub(crate) native_inputs_sha256: Option<String>,
     pub(crate) ed25519_pubkey: String,
     pub(crate) ed25519_sig: String,
 }
@@ -243,20 +244,22 @@ pub fn add_package_with_grants(
                     .join("; ");
                 return Err(msg);
             }
-            if let Some(prior) = prior_pins.get(&pkg_name) {
-                let new_native = graph
-                    .packages
-                    .get(&pkg_name)
-                    .and_then(|p| crate::hash::native_inputs_digest(&p.native_inputs));
-                if prior.native_inputs_sha256 != new_native
-                    && (prior.native_inputs_sha256.is_some() || new_native.is_some())
-                {
-                    let path = graph.dependency_path(&pkg_name).join(" -> ");
-                    rollback(&vendor_dir, vendor_existed);
-                    return Err(format!(
-                        "changed native input in dependency `{pkg_name}` (path: {path}): lock expects {:?}, candidate has {:?}",
-                        prior.native_inputs_sha256, new_native
-                    ));
+            for (name, prior) in &prior_pins {
+                if let Some(pkg) = graph.packages.get(name) {
+                    if name == &graph.root_name {
+                        continue;
+                    }
+                    let new_native = crate::hash::native_inputs_digest(&pkg.native_inputs);
+                    if prior.native_inputs_sha256 != new_native
+                        && (prior.native_inputs_sha256.is_some() || new_native.is_some())
+                    {
+                        let path = graph.dependency_path(name).join(" -> ");
+                        rollback(&vendor_dir, vendor_existed);
+                        return Err(format!(
+                            "changed native input in dependency `{name}` (path: {path}): lock expects {:?}, candidate has {:?}",
+                            prior.native_inputs_sha256, new_native
+                        ));
+                    }
                 }
             }
             let mut lockfile = graph.to_lockfile();
@@ -360,6 +363,20 @@ pub fn add_package_with_grants(
                 .as_ref()
                 .map(|m| m.name.as_str())
                 .unwrap_or("<root>");
+            for (name, prior) in &prior_pins {
+                if let Some(pkg) = dep_graph.packages.get(name) {
+                    let new_native = crate::hash::native_inputs_digest(&pkg.native_inputs);
+                    if prior.native_inputs_sha256 != new_native
+                        && (prior.native_inputs_sha256.is_some() || new_native.is_some())
+                    {
+                        rollback(&vendor_dir, vendor_existed);
+                        return Err(format!(
+                            "changed native input in dependency `{name}` (path: {client_name} -> {name}): lock expects {:?}, candidate has {:?}",
+                            prior.native_inputs_sha256, new_native
+                        ));
+                    }
+                }
+            }
             let parsed_updated = Manifest::parse(&updated_manifest).inspect_err(|_| {
                 rollback(&vendor_dir, vendor_existed);
             })?;
@@ -527,7 +544,7 @@ fn install_from_git(
     sig: Option<&str>,
     vendor_existed: &mut bool,
 ) -> Result<(String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String), String> {
-    if url.is_empty() || url.starts_with('-') {
+    if url.is_empty() || url.starts_with('-') || url.contains("::") {
         return Err(format!("invalid git URL `{url}`"));
     }
     if rev.is_empty() || rev.starts_with('-') {
@@ -563,8 +580,17 @@ fn install_from_git(
             .as_ref()
             .ok_or("git repository does not contain a `[package]` manifest")?;
         let digest = hash_package_dir(&stage)?;
+        let native_sha =
+            crate::hash::native_inputs_digest(&crate::hash::scan_package_safety(&stage)?.native_inputs);
         if let (Some(pk), Some(s)) = (pubkey, sig) {
-            verify_package_signature(pk, &meta.name, &meta.version.to_string(), &digest, s)?;
+            verify_package_release_signature(
+                pk,
+                &meta.name,
+                &meta.version.to_string(),
+                &digest,
+                native_sha.as_deref(),
+                s,
+            )?;
         }
         let vendor_dir = client
             .join(".slime/vendor")
@@ -710,6 +736,8 @@ fn install_from_registry(
             || (pin.source != content_source && !legacy_source_match)
             || pin.git_rev.is_some()
             || pin.sha256 != entry_sha
+            || pin.native_inputs_sha256.as_deref().map(str::to_ascii_lowercase)
+                != entry.native_inputs_sha256.as_deref().map(str::to_ascii_lowercase)
             || pin.ed25519_pubkey.as_deref() != Some(&entry.ed25519_pubkey.to_ascii_lowercase())
             || pin.ed25519_sig.as_deref() != Some(&entry.ed25519_sig.to_ascii_lowercase())
         {
@@ -777,11 +805,23 @@ fn install_from_registry(
             ));
         }
     }
-    verify_package_signature(
+    let actual_native =
+        crate::hash::native_inputs_digest(&crate::hash::scan_package_safety(&src_dir)?.native_inputs);
+    let expected_native = entry
+        .native_inputs_sha256
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    if actual_native != expected_native {
+        return Err(format!(
+            "native input SHA-256 mismatch for `{name}@{ver_str}`: index expects {expected_native:?}, package hashes to {actual_native:?}"
+        ));
+    }
+    verify_package_release_signature(
         &entry.ed25519_pubkey,
         name,
         &ver_str,
         &digest,
+        actual_native.as_deref(),
         &entry.ed25519_sig,
     )?;
 
@@ -811,6 +851,7 @@ fn install_from_registry(
 
 fn run_git(args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
+        .args(["-c", "protocol.ext.allow=never"])
         .args(args)
         .output()
         .map_err(|e| format!("failed to invoke `git`: {e}"))?;
@@ -907,12 +948,27 @@ pub(crate) fn parse_index_json(input: &str) -> Result<Vec<IndexEntry>, String> {
                 _ => Err(format!("registry index entry missing string field `{k}`")),
             }
         };
+        let version = take_str("version")?;
+        let path = take_str("path")?;
+        let sha256 = take_str("sha256")?;
+        let ed25519_pubkey = take_str("ed25519_pubkey")?;
+        let ed25519_sig = take_str("ed25519_sig")?;
+        let native_inputs_sha256 = match map.remove("native_inputs_sha256") {
+            None => None,
+            Some(JsonVal::Str(s)) => Some(s),
+            Some(_) => {
+                return Err(
+                    "registry index entry field `native_inputs_sha256` must be a string".to_owned(),
+                );
+            }
+        };
         entries.push(IndexEntry {
-            version: take_str("version")?,
-            path: take_str("path")?,
-            sha256: take_str("sha256")?,
-            ed25519_pubkey: take_str("ed25519_pubkey")?,
-            ed25519_sig: take_str("ed25519_sig")?,
+            version,
+            path,
+            sha256,
+            native_inputs_sha256,
+            ed25519_pubkey,
+            ed25519_sig,
         });
     }
     Ok(entries)

@@ -6,7 +6,10 @@ use std::path::Path;
 
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{HirItem, HirModule};
-use slime_syntax::ast::{Block, ElseBranch, Expr, ExprKind, Item, ItemKind, Stmt, StmtKind};
+use slime_syntax::ast::{
+    Block, ElseBranch, Expr, ExprKind, GenericArg, Item, ItemKind, Stmt, StmtKind, TypeExpr,
+    TypeKind,
+};
 
 use crate::{
     compile_package, CompilePkgOptions, CompiledPackage, PackageGraph, ResolvedPackage, TargetKind,
@@ -188,15 +191,105 @@ fn record_fn_caps(pkg: &mut ResolvedPackage, f: &slime_syntax::ast::FnItem) {
     }
 }
 
+fn record_type(pkg: &mut ResolvedPackage, ty: &TypeExpr) {
+    match &ty.kind {
+        TypeKind::Path(path) => {
+            for seg in &path.segments {
+                if matches!(seg.ident.name.as_str(), "Ptr" | "MutPtr") {
+                    pkg.raw_ptr_uses += 1;
+                }
+                for g in &seg.generics {
+                    if let GenericArg::Type(inner) = g {
+                        record_type(pkg, inner);
+                    }
+                }
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            for e in elems {
+                record_type(pkg, e);
+            }
+        }
+        TypeKind::Array { elem, .. } | TypeKind::Slice(elem) => record_type(pkg, elem),
+        TypeKind::Fn { params, ret, .. } => {
+            for p in params {
+                record_type(pkg, &p.ty);
+            }
+            if let Some(r) = ret {
+                record_type(pkg, r);
+            }
+        }
+        TypeKind::Refined { base, .. } => record_type(pkg, base),
+        TypeKind::Attributed { inner, .. } => record_type(pkg, inner),
+        TypeKind::Infer | TypeKind::Error => {}
+    }
+}
+
 fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
     match &item.kind {
         ItemKind::Fn(f) => {
             record_fn_caps(pkg, f);
+            for p in &f.params {
+                if let Some(ty) = &p.ty {
+                    record_type(pkg, ty);
+                }
+                if let Some(def) = &p.default {
+                    record_expr(pkg, def);
+                }
+            }
+            if let Some(ret) = &f.ret {
+                record_type(pkg, ret);
+            }
             if let Some(body) = &f.body {
                 record_block(pkg, body);
             }
         }
+        ItemKind::Struct(s) => match &s.body {
+            slime_syntax::ast::StructBody::Named(fields) => {
+                for field in fields {
+                    record_type(pkg, &field.ty);
+                    if let Some(def) = &field.default {
+                        record_expr(pkg, def);
+                    }
+                }
+            }
+            slime_syntax::ast::StructBody::Tuple(fields) => {
+                for field in fields {
+                    record_type(pkg, &field.ty);
+                }
+            }
+            slime_syntax::ast::StructBody::Unit => {}
+        },
+        ItemKind::Enum(e) => {
+            for v in &e.variants {
+                match &v.kind {
+                    slime_syntax::ast::EnumVariantKind::Tuple(fields) => {
+                        for f in fields {
+                            record_type(pkg, &f.ty);
+                        }
+                    }
+                    slime_syntax::ast::EnumVariantKind::Struct(fields) => {
+                        for f in fields {
+                            record_type(pkg, &f.ty);
+                        }
+                    }
+                    slime_syntax::ast::EnumVariantKind::Unit => {}
+                }
+            }
+        }
+        ItemKind::TypeAlias(t) => {
+            if let Some(ty) = &t.ty {
+                record_type(pkg, ty);
+            }
+        }
+        ItemKind::Const(c) => {
+            record_type(pkg, &c.ty);
+            if let Some(val) = &c.value {
+                record_expr(pkg, val);
+            }
+        }
         ItemKind::Impl(imp) => {
+            record_type(pkg, &imp.target);
             for sub in &imp.items {
                 record_item(pkg, sub);
             }
@@ -226,8 +319,11 @@ fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
                 }
             }
         }
-        ItemKind::Test(t) if !t.params.is_empty() => {
-            pkg.forall_test_count += 1;
+        ItemKind::Test(t) => {
+            if !t.params.is_empty() {
+                pkg.forall_test_count += 1;
+            }
+            record_block(pkg, &t.body);
         }
         _ => {}
     }
@@ -246,8 +342,14 @@ fn record_stmt(pkg: &mut ResolvedPackage, stmt: &Stmt) {
     match &stmt.kind {
         StmtKind::Item(item) => record_item(pkg, item),
         StmtKind::Let {
-            init, else_branch, ..
+            ty,
+            init,
+            else_branch,
+            ..
         } => {
+            if let Some(t) = ty {
+                record_type(pkg, t);
+            }
             record_expr(pkg, init);
             if let Some(eb) = else_branch {
                 record_block(pkg, eb);
@@ -257,14 +359,23 @@ fn record_stmt(pkg: &mut ResolvedPackage, stmt: &Stmt) {
             record_expr(pkg, target);
             record_expr(pkg, value);
         }
+        StmtKind::WorkgroupVar { ty, .. } => record_type(pkg, ty),
         StmtKind::Expr { expr, .. } => record_expr(pkg, expr),
         StmtKind::Defer { body } | StmtKind::ErrDefer { body } => record_expr(pkg, body),
-        StmtKind::WorkgroupVar { .. } | StmtKind::Empty => {}
+        StmtKind::Empty => {}
     }
 }
 
 fn record_expr(pkg: &mut ResolvedPackage, expr: &Expr) {
     match &expr.kind {
+        ExprKind::TypeApply { expr: base, args } => {
+            record_expr(pkg, base);
+            for a in args {
+                if let GenericArg::Type(t) = a {
+                    record_type(pkg, t);
+                }
+            }
+        }
         ExprKind::Block(b) | ExprKind::Loop { body: b } => record_block(pkg, b),
         ExprKind::If {
             cond,
@@ -445,6 +556,19 @@ pub(crate) fn verify_package_permissions_with_files(
                     .with_code("E0221")
                     .with_help(format!(
                         "audit the foreign declarations, then set `trusted = true` under `[package]` in `{}/slime.toml`",
+                        pkg.root.display()
+                    )),
+                );
+            }
+            if pkg.raw_ptr_uses > 0 && !declared_trusted {
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "undeclared raw pointer type (`Ptr`/`MutPtr`) in package `{pkg_name}` ({dep_path}): used {} time(s) without `trusted = true`",
+                        pkg.raw_ptr_uses
+                    ))
+                    .with_code("E0221")
+                    .with_help(format!(
+                        "audit the pointer operations, then set `trusted = true` under `[package]` in `{}/slime.toml`",
                         pkg.root.display()
                     )),
                 );

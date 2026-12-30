@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::ed25519::verify_package_signature;
+use crate::registry::verify_package_release_signature;
 use crate::manifest::TargetKind;
 use crate::toml::{parse_toml, TomlValue};
 
@@ -617,9 +617,14 @@ fn verify_lockfile_inner(
         }
         match (&exp.ed25519_pubkey, &exp.ed25519_sig) {
             (Some(pk), Some(sig)) => {
-                if let Err(err) =
-                    verify_package_signature(pk, &act.name, &act.version, &act.sha256, sig)
-                {
+                if let Err(err) = verify_package_release_signature(
+                    pk,
+                    &act.name,
+                    &act.version,
+                    &act.sha256,
+                    act.native_inputs_sha256.as_deref(),
+                    sig,
+                ) {
                     errors.push(err);
                 }
                 if act.ed25519_pubkey.is_some() && act.ed25519_pubkey != exp.ed25519_pubkey {

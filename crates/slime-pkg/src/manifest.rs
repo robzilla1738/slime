@@ -232,7 +232,7 @@ impl Manifest {
         let root = parse_toml(text)?;
         let mut m = Self::default();
         let mut warnings = Vec::new();
-        reject_forbidden_install_keys(&root, "slime.toml")?;
+        reject_forbidden_install_keys_recursive(&TomlValue::Table(root.clone()), "slime.toml")?;
         warn_unknown_keys(
             &root,
             &[
@@ -265,7 +265,6 @@ impl Manifest {
         }
 
         if let Some(pkg) = root.get("package").and_then(TomlValue::as_table) {
-            reject_forbidden_install_keys(pkg, "[package]")?;
             // `entry` is accepted as a legacy key still present in existing manifests.
             warn_unknown_keys(
                 pkg,
@@ -649,30 +648,60 @@ impl Manifest {
     }
 }
 
-fn reject_forbidden_install_keys(
-    table: &BTreeMap<String, TomlValue>,
+fn reject_forbidden_install_keys_recursive(
+    value: &TomlValue,
     section: &str,
 ) -> Result<(), String> {
     const FORBIDDEN: &[&str] = &[
         "build",
         "build_script",
+        "build-script",
+        "prebuild",
+        "postbuild",
+        "pre_build",
+        "post_build",
         "install",
         "install_actions",
+        "install-actions",
+        "install_action",
+        "install-action",
         "preinstall",
+        "pre_install",
+        "pre-install",
         "postinstall",
+        "post_install",
+        "post-install",
         "prepare",
+        "prepublish",
+        "prepublishonly",
         "scripts",
         "hook",
         "hooks",
         "exec",
         "cmd",
     ];
-    for key in table.keys() {
-        if FORBIDDEN.contains(&key.as_str()) {
-            return Err(format!(
-                "undeclared install action / build script key `{key}` is forbidden in {section} (Slime installs are strictly passive)"
-            ));
+    match value {
+        TomlValue::Table(table) => {
+            for (key, child) in table {
+                if FORBIDDEN.contains(&key.to_ascii_lowercase().as_str()) {
+                    return Err(format!(
+                        "undeclared install action / build script key `{key}` is forbidden in {section} (Slime installs are strictly passive)"
+                    ));
+                }
+                let child_section = if section == "slime.toml" {
+                    format!("[{key}]")
+                } else {
+                    format!("{section}.{key}")
+                };
+                reject_forbidden_install_keys_recursive(child, &child_section)?;
+            }
         }
+        TomlValue::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_forbidden_install_keys_recursive(item, &format!("{section}[{idx}]"))?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

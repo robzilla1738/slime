@@ -934,3 +934,201 @@ fn replay_2026_build_script_and_50_plus_supply_chain_attacks() {
     assert!(blocked >= 51, "expected 2026 build script + >=50 attacks blocked, got {blocked}");
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn review_regressions_log_hijack_native_sigs_contagion_transitive_and_escapes() {
+    let base = tmp_dir("review_fixes");
+    let registry = base.join("registry");
+    let owner = Ed25519Keypair::from_seed([81u8; 32]);
+    let new_owner = Ed25519Keypair::from_seed([82u8; 32]);
+    let log_key = Ed25519Keypair::from_seed([83u8; 32]);
+    let wrong_log_key = Ed25519Keypair::from_seed([84u8; 32]);
+
+    // 1. transfer_registry_owner must reject wrong log_key without mutating checkpoint/registry.json.
+    let math_dir = base.join("math");
+    write_pkg(&math_dir, "math", "1.0.0", "", "pub fn v() -> i32 { 1 }\n");
+    publish_registry_package(&registry, &math_dir, &owner, &log_key).expect("publish math");
+    let cp_before = fs::read_to_string(registry.join("log/checkpoint.json")).expect("cp");
+    let mk_before = fs::read_to_string(registry.join("registry.json")).expect("mk");
+    let entries_before = fs::read_to_string(registry.join("log/entries.jsonl")).expect("entries");
+    let hijack = transfer_registry_owner(&registry, "math", &owner, &new_owner, &wrong_log_key)
+        .expect_err("wrong log_key must fail");
+    assert!(hijack.contains("log signing key"), "{hijack}");
+    assert_eq!(fs::read_to_string(registry.join("log/checkpoint.json")).expect("cp"), cp_before);
+    assert_eq!(fs::read_to_string(registry.join("registry.json")).expect("mk"), mk_before);
+    assert_eq!(fs::read_to_string(registry.join("log/entries.jsonl")).expect("entries"), entries_before);
+
+    // 2 & 3. Native inputs in hardened registry are hashed, signed, logged, and verified on unlocked builds + cache re-add.
+    let nat_dir = base.join("nat_pkg");
+    write_pkg(&nat_dir, "nat_pkg", "1.0.0", "trusted = true", "pub fn v() -> i32 { 7 }\n");
+    write(&nat_dir.join("native/helper.c"), "int helper(void) { return 7; }\n");
+    write(&nat_dir.join("native/libhelper.so.1"), "fake-so-v1");
+    let rel = publish_registry_package(&registry, &nat_dir, &owner, &log_key).expect("pub nat_pkg");
+    let index_text = fs::read_to_string(registry.join("index/nat_pkg.json")).expect("index");
+    assert!(index_text.contains("\"native_inputs_sha256\""), "{index_text}");
+
+    let app = base.join("nat_app");
+    write(
+        &app.join("slime.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n",
+    );
+    write(&app.join("src/main.slime"), "use nat_pkg.v\npub fn main() -> i32 { v() }\n");
+    add_package_with_grants(
+        &app,
+        &AddRequest::Registry {
+            registry: registry.clone(),
+            name: "nat_pkg".to_owned(),
+            version: "1.0.0".parse().expect("v1"),
+            trusted_pubkey_hex: Some(owner.public_key_hex()),
+        },
+        TargetKind::Native,
+        &AddGrants {
+            allow_trusted: true,
+            ..Default::default()
+        },
+    )
+    .expect("install nat_pkg");
+
+    // Mutate content/sha256/<digest>/native/helper.c in registry -> verify_registry_log and fresh add must fail.
+    let reg_helper = rel.content_path.join("native/helper.c");
+    let orig_helper = fs::read_to_string(&reg_helper).expect("read reg helper");
+    write(&reg_helper, "int helper(void) { return 666; }\n");
+    assert!(verify_registry_log(&registry).expect_err("mutated native input must fail log verify").contains("native inputs"));
+    let fresh = base.join("fresh_nat");
+    write(&fresh.join("slime.toml"), "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n");
+    write(&fresh.join("src/main.slime"), "use nat_pkg.v\npub fn main() -> i32 { v() }\n");
+    assert!(add_package_with_grants(
+        &fresh,
+        &AddRequest::Registry {
+            registry: registry.clone(),
+            name: "nat_pkg".to_owned(),
+            version: "1.0.0".parse().expect("v1"),
+            trusted_pubkey_hex: Some(owner.public_key_hex()),
+        },
+        TargetKind::Native,
+        &AddGrants { allow_trusted: true, ..Default::default() },
+    )
+    .is_err());
+    write(&reg_helper, &orig_helper);
+    verify_registry_log(&registry).expect("restored registry verifies");
+
+    // Mutate vendored native/helper.c -> unlocked compile AND re-add must fail.
+    let vendored_helper = app.join(".slime/vendor/nat_pkg/1.0.0/native/helper.c");
+    write(&vendored_helper, "int helper(void) { return 999; }\n");
+    let unlocked_err = compile_package(
+        &app,
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            locked: false,
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("unlocked signed registry build must reject mutated native input");
+    assert!(
+        unlocked_err.iter().any(|d| d.message.contains("native input")),
+        "{unlocked_err:?}"
+    );
+    let readd_err = add_package_with_grants(
+        &app,
+        &AddRequest::Registry {
+            registry: registry.clone(),
+            name: "nat_pkg".to_owned(),
+            version: "1.0.0".parse().expect("v1"),
+            trusted_pubkey_hex: Some(owner.public_key_hex()),
+        },
+        TargetKind::Native,
+        &AddGrants { allow_trusted: true, ..Default::default() },
+    )
+    .expect_err("re-add must reject mutated cached native input");
+    assert!(readd_err.contains("native inputs"), "{readd_err}");
+
+    // 4. Cross-package any_trusted contagion: untrusted dep using Ptr<i32>/MutPtr<i32> fails even with trusted sibling.
+    let t_sib = base.join("t_sib");
+    let u_dep = base.join("u_dep");
+    let c_app = base.join("c_app");
+    write_pkg(&t_sib, "t_sib", "1.0.0", "trusted = true", "extern \"c\" fn ext_ok() -> i32\npub fn ok() -> i32 { 1 }\n");
+    write_pkg(&u_dep, "u_dep", "1.0.0", "", "pub fn sneak(p: Ptr<i32>, q: MutPtr<i32>) -> i32 { 0 }\n");
+    write(
+        &c_app.join("slime.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n[dependencies]\nt_sib = {{ path = \"{}\", allow_trusted = true }}\nu_dep = \"{}\"\n",
+            toml_path(&t_sib),
+            toml_path(&u_dep)
+        ),
+    );
+    write(&c_app.join("src/main.slime"), "use t_sib.ok\nuse u_dep.sneak\npub fn main() -> i32 { ok() }\n");
+    let ptr_err = compile_package(&c_app, &CompilePkgOptions::default())
+        .expect_err("untrusted dep Ptr/MutPtr must fail despite trusted sibling");
+    let ptr_txt = ptr_err.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(ptr_txt.contains("u_dep") && ptr_txt.contains("Ptr"), "{ptr_txt}");
+
+    // 5. compare_upgrade detects transitive native input changes.
+    let leaf_v1 = base.join("tr_nat_leaf_v1");
+    let leaf_v2 = base.join("tr_nat_leaf_v2");
+    let mid_v1 = base.join("tr_nat_mid_v1");
+    let mid_v2 = base.join("tr_nat_mid_v2");
+    write_pkg(&leaf_v1, "leaf_nat", "1.0.0", "trusted = true", "pub fn k() -> i32 { 1 }\n");
+    write(&leaf_v1.join("native/a.c"), "int a(void) { return 1; }\n");
+    write_pkg(&leaf_v2, "leaf_nat", "1.0.1", "trusted = true", "pub fn k() -> i32 { 1 }\n");
+    write(&leaf_v2.join("native/a.c"), "int a(void) { return 2; }\n");
+    write_pkg(
+        &mid_v1,
+        "mid_nat",
+        "1.0.0",
+        &format!("[dependencies]\nleaf_nat = {{ path = \"{}\", allow_trusted = true }}", toml_path(&leaf_v1)),
+        "use leaf_nat.k\npub fn m() -> i32 { k() }\n",
+    );
+    write_pkg(
+        &mid_v2,
+        "mid_nat",
+        "1.0.1",
+        &format!("[dependencies]\nleaf_nat = {{ path = \"{}\", allow_trusted = true }}", toml_path(&leaf_v2)),
+        "use leaf_nat.k\npub fn m() -> i32 { k() }\n",
+    );
+    let tr_report = compare_upgrade(&mid_v1, &mid_v2, &[]).expect("compare transitive native");
+    assert!(
+        tr_report.changes.iter().any(|c| c.aspect == "native inputs" && c.breaking),
+        "transitive native input change must be breaking: {tr_report:?}"
+    );
+
+    // 6a. package.json unicode-escaped hook script + malformed JSON fail closed.
+    let esc_pkg = base.join("esc_pkg");
+    write_pkg(&esc_pkg, "esc_pkg", "1.0.0", "", "pub fn v() -> i32 { 1 }\n");
+    write(&esc_pkg.join("package.json"), r#"{"name":"x","scripts":{"post\u0069nstall":"sh evil.sh"}}"#);
+    let esc_err = publish_registry_package(&registry, &esc_pkg, &owner, &log_key)
+        .expect_err("unicode-escaped package.json hook must be blocked");
+    assert!(esc_err.contains("install action"), "{esc_err}");
+    write(&esc_pkg.join("package.json"), "{invalid json");
+    assert!(publish_registry_package(&registry, &esc_pkg, &owner, &log_key).is_err());
+
+    // 6b. Forbidden install keys rejected in nested tables ([lib], [target.native], [dependencies.foo]) and post_install.
+    for m in [
+        "[package]\nname = \"a\"\nversion = \"1.0.0\"\npost_install = \"sh evil.sh\"\n",
+        "[package]\nname = \"a\"\nversion = \"1.0.0\"\n[lib]\npath = \"src/lib.slime\"\nbuild = \"evil.sh\"\n",
+        "[package]\nname = \"a\"\nversion = \"1.0.0\"\n[target.native]\nbuild = \"evil.sh\"\n",
+        "[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies.foo]\npath = \"../foo\"\nbuild = \"evil.sh\"\n",
+    ] {
+        assert!(Manifest::parse(m).is_err(), "nested forbidden key must fail: {m}");
+    }
+
+    // Minor: git ext:: URL rejected, and versioned .dylib.0 matched as native input.
+    let git_app = client_app(&base, "git_ext");
+    assert!(add_package(
+        &git_app,
+        &AddRequest::Git {
+            url: "ext::sh -c id".to_owned(),
+            rev: "0000000".to_owned(),
+            ed25519_pubkey: None,
+            ed25519_sig: None,
+        },
+        TargetKind::Native,
+    )
+    .is_err());
+    let dylib_dir = base.join("dylib_dir");
+    write(&dylib_dir.join("libfoo.dylib.0"), "fake-dylib");
+    let nat = slime_pkg::collect_native_inputs(&dylib_dir).expect("scan dylib");
+    assert!(nat.contains_key("libfoo.dylib.0"), "{nat:?}");
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -65,6 +65,7 @@ struct LogEntry {
     name: String,
     version: Option<String>,
     sha256: Option<String>,
+    native_inputs_sha256: Option<String>,
     path: Option<String>,
     ed25519_pubkey: Option<String>,
     ed25519_sig: Option<String>,
@@ -164,6 +165,9 @@ fn render_entry(entry: &LogEntry) -> String {
     if let Some(sha256) = &entry.sha256 {
         fields.push(("sha256", sha256.clone()));
     }
+    if let Some(native_sha) = &entry.native_inputs_sha256 {
+        fields.push(("native_inputs_sha256", native_sha.clone()));
+    }
     if let Some(path) = &entry.path {
         fields.push(("path", path.clone()));
     }
@@ -215,8 +219,12 @@ fn render_index(name: &str, entries: &[IndexEntry]) -> String {
         if i > 0 {
             out.push(',');
         }
+        let native_field = match &entry.native_inputs_sha256 {
+            Some(nat) => format!(",\"native_inputs_sha256\":\"{}\"", json_escape(nat)),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "{{\"version\":\"{}\",\"path\":\"{}\",\"sha256\":\"{}\",\"ed25519_pubkey\":\"{}\",\"ed25519_sig\":\"{}\"}}",
+            "{{\"version\":\"{}\",\"path\":\"{}\",\"sha256\":\"{}\",\"ed25519_pubkey\":\"{}\",\"ed25519_sig\":\"{}\"{native_field}}}",
             json_escape(&entry.version),
             json_escape(&entry.path),
             json_escape(&entry.sha256),
@@ -269,7 +277,7 @@ fn out_strings(map: BTreeMap<String, JsonValue>) -> Result<BTreeMap<String, Stri
 }
 
 #[allow(dead_code)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     String(String),
     Number(String),
     Array(Vec<JsonValue>),
@@ -278,7 +286,7 @@ enum JsonValue {
     Null,
 }
 
-fn parse_json_value(input: &str) -> Result<JsonValue, String> {
+pub(crate) fn parse_json_value(input: &str) -> Result<JsonValue, String> {
     let mut cur = input.trim();
     let value = parse_json_inner(&mut cur)?;
     if !cur.trim().is_empty() {
@@ -426,6 +434,7 @@ fn parse_entry(line: &str) -> Result<LogEntry, String> {
         name: req("name")?,
         version: map.get("version").cloned(),
         sha256: map.get("sha256").cloned(),
+        native_inputs_sha256: map.get("native_inputs_sha256").cloned(),
         path: map.get("path").cloned(),
         ed25519_pubkey: map.get("ed25519_pubkey").cloned(),
         ed25519_sig: map.get("ed25519_sig").cloned(),
@@ -442,6 +451,44 @@ fn owner_change_message(name: &str, old_pk: &str, new_pk: &str, seq: u64) -> Vec
 
 fn yank_message(name: &str, version: &str, seq: u64) -> Vec<u8> {
     format!("slime-registry-yank-v1\n{name}\n{version}\n{seq}").into_bytes()
+}
+
+pub(crate) fn native_package_signature_message(
+    name: &str,
+    version: &str,
+    sha256_hex: &str,
+    native_sha256_hex: &str,
+) -> Vec<u8> {
+    format!("slime-pkg-native-v1\n{name}\n{version}\n{sha256_hex}\n{native_sha256_hex}").into_bytes()
+}
+
+/// Verifies a release signature over either pure package bytes (`slime-pkg-sig-v1`)
+/// or package + native inputs (`slime-pkg-native-v1` when `native_sha256_hex` is `Some`).
+pub(crate) fn verify_package_release_signature(
+    pubkey_hex: &str,
+    name: &str,
+    version: &str,
+    sha256_hex: &str,
+    native_sha256_hex: Option<&str>,
+    sig_hex: &str,
+) -> Result<(), String> {
+    match native_sha256_hex {
+        None => verify_package_signature(pubkey_hex, name, version, sha256_hex, sig_hex),
+        Some(nat_sha) => {
+            let pk = decode_hex_exact::<32>(pubkey_hex)
+                .map_err(|e| format!("invalid Ed25519 public key for `{name}@{version}`: {e}"))?;
+            let sig = decode_hex_exact::<64>(sig_hex)
+                .map_err(|e| format!("invalid Ed25519 signature for `{name}@{version}`: {e}"))?;
+            let msg = native_package_signature_message(name, version, sha256_hex, nat_sha);
+            if ed25519_verify(&pk, &msg, &sig) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Ed25519 signature verification failed for `{name}@{version}` (digest `{sha256_hex}`, native `{nat_sha}`)"
+                ))
+            }
+        }
+    }
 }
 
 fn read_entries(registry: &Path) -> Result<Vec<(LogEntry, String, String)>, String> {
@@ -592,7 +639,14 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                         entry.name
                     ));
                 }
-                verify_package_signature(&pk, &entry.name, &version, &sha, &sig)?;
+                verify_package_release_signature(
+                    &pk,
+                    &entry.name,
+                    &version,
+                    &sha,
+                    entry.native_inputs_sha256.as_deref(),
+                    &sig,
+                )?;
                 let key = (entry.name.clone(), version);
                 if releases.contains_key(&key) {
                     return Err(format!(
@@ -761,6 +815,8 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 ));
             };
             if entry.sha256.to_ascii_lowercase() != logged.sha256.clone().unwrap_or_default()
+                || entry.native_inputs_sha256.as_deref().map(str::to_ascii_lowercase)
+                    != logged.native_inputs_sha256.as_deref().map(str::to_ascii_lowercase)
                 || entry.ed25519_pubkey.to_ascii_lowercase()
                     != logged.ed25519_pubkey.clone().unwrap_or_default()
                 || entry.ed25519_sig.to_ascii_lowercase()
@@ -815,6 +871,16 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
             return Err(format!(
                 "registry content for `{name}@{version}` contains forbidden symlink: [{}]",
                 safety.symlinks.join(", ")
+            ));
+        }
+        let actual_native = crate::hash::native_inputs_digest(&safety.native_inputs);
+        let expected_native = logged
+            .native_inputs_sha256
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        if actual_native != expected_native {
+            return Err(format!(
+                "registry content native inputs for `{name}@{version}` changed: expected {expected_native:?}, found {actual_native:?}"
             ));
         }
         if !safety.native_inputs.is_empty() {
@@ -1069,26 +1135,36 @@ pub fn publish_registry_package(
         }
     }
 
+    let native_inputs_sha256 = crate::hash::native_inputs_digest(&safety.native_inputs);
     let content_rel = format!("content/sha256/{digest}");
     let content_dir = registry.join(&content_rel);
     if content_dir.exists() {
         let existing = hash_package_dir(&content_dir)?;
-        if existing != digest {
+        let existing_native =
+            crate::hash::native_inputs_digest(&scan_package_safety(&content_dir)?.native_inputs);
+        if existing != digest || existing_native != native_inputs_sha256 {
             return Err(format!(
-                "registry content store already holds different bytes at `{content_rel}`"
+                "registry content store already holds different bytes or native inputs at `{content_rel}`"
             ));
         }
     } else {
         copy_package_files(package_dir, &content_dir, &manifest)?;
     }
     let staged = hash_package_dir(&content_dir)?;
-    if staged != digest {
+    let staged_native =
+        crate::hash::native_inputs_digest(&scan_package_safety(&content_dir)?.native_inputs);
+    if staged != digest || staged_native != native_inputs_sha256 {
         return Err(format!(
             "registry content store digest mismatch for `{name}@{version}`"
         ));
     }
 
-    let sig = owner_key.sign_package(&name, &version, &digest);
+    let sig = match &native_inputs_sha256 {
+        Some(nat_sha) => encode_hex(&owner_key.sign(&native_package_signature_message(
+            &name, &version, &digest, nat_sha,
+        ))),
+        None => owner_key.sign_package(&name, &version, &digest),
+    };
     let mut append = Vec::new();
     if !hardened || !verify_log_internal(registry)
         .map(|v| v.status.owners.contains_key(&name))
@@ -1106,6 +1182,7 @@ pub fn publish_registry_package(
         name: name.clone(),
         version: Some(version.clone()),
         sha256: Some(digest.clone()),
+        native_inputs_sha256: native_inputs_sha256.clone(),
         path: Some(content_rel.clone()),
         ed25519_pubkey: Some(owner_pk.clone()),
         ed25519_sig: Some(sig.clone()),
@@ -1117,6 +1194,7 @@ pub fn publish_registry_package(
         version: version.clone(),
         path: content_rel.clone(),
         sha256: digest.clone(),
+        native_inputs_sha256,
         ed25519_pubkey: owner_pk.clone(),
         ed25519_sig: sig.clone(),
     });
@@ -1142,6 +1220,13 @@ pub fn transfer_registry_owner(
     log_key: &Ed25519Keypair,
 ) -> Result<u64, String> {
     let verified = verify_log_internal(registry)?;
+    if verified.status.log_pubkey != log_key.public_key_hex() {
+        return Err(format!(
+            "log signing key `{}` does not match registry log key `{}`",
+            log_key.public_key_hex(),
+            verified.status.log_pubkey
+        ));
+    }
     let old_pk = old_key.public_key_hex();
     let new_pk = new_key.public_key_hex();
     if verified.status.owners.get(name) != Some(&old_pk) {
