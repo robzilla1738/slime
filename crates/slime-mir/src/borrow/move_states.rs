@@ -82,8 +82,13 @@ impl MoveWord {
         (self.p0 & !self.p1 & !self.partial) | self.partial
     }
 
+    #[cfg(test)]
     fn moved_or_maybe_mask(&self) -> u64 {
         self.p1 & !self.partial
+    }
+
+    fn moved_or_partial_mask(&self) -> u64 {
+        self.p1
     }
 
     fn set(&mut self, bit: u8, state: MoveState) -> bool {
@@ -393,8 +398,32 @@ impl MoveStates {
         }
     }
 
+    /// Visit locals that own storage in `self` and are `Moved`/`MaybeMoved`/`PartialMoved`
+    /// in `other`, in strict reverse declaration order.
+    pub(crate) fn edge_drop_candidates_with_partial<'a>(
+        &'a self,
+        other: &'a Self,
+        mut f: impl FnMut(usize),
+    ) {
+        for (gi, (ga, gb)) in self.0.iter().zip(&other.0).enumerate().rev() {
+            if Rc::ptr_eq(ga, gb) {
+                continue;
+            }
+            for (wi, (wa, wb)) in ga.iter().zip(gb.iter()).enumerate().rev() {
+                let mut mask = wa.owns_mask() & wb.moved_or_partial_mask();
+                let base = gi * GROUP_LOCALS + wi * WORD_BITS;
+                while mask != 0 {
+                    let bit = (WORD_BITS - 1) - mask.leading_zeros() as usize;
+                    mask &= !(1u64 << bit);
+                    f(base + bit);
+                }
+            }
+        }
+    }
+
     /// Visit locals that own storage in `self` and are `Moved`/`MaybeMoved` in `other`,
     /// in strict reverse declaration order.
+    #[cfg(test)]
     pub(crate) fn edge_drop_candidates<'a>(
         &'a self,
         other: &'a Self,

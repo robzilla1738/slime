@@ -263,6 +263,105 @@ fn append_container_loans(
     }
 }
 
+fn record_or_escape_deref_loans(
+    func: &Function,
+    place: &Place,
+    incoming: Vec<ActiveBorrow>,
+    state: &mut FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let slot_targets: Vec<Place> = state
+        .borrows_for(place.local)
+        .iter()
+        .map(|b| b.target.clone())
+        .collect();
+    if slot_targets.is_empty() {
+        for loan in &incoming {
+            if loan.target.local.index() >= func.param_count {
+                let target_name = display_local_label(func, loan.target.local);
+                let slot_name = display_local_label(func, place.local);
+                diags.push(
+                    MirDiagnostic::error(
+                        "E_BORROW_ESCAPE",
+                        format!("cannot store borrow of local {target_name} through {slot_name}"),
+                        span,
+                    )
+                    .with_func(&func.name)
+                    .with_secondary(loan.span, "borrow created here"),
+                );
+            }
+        }
+        return;
+    }
+    for slot_target in slot_targets {
+        if slot_target.local.index() < func.param_count {
+            for loan in &incoming {
+                if loan.target.local.index() >= func.param_count {
+                    let target_name = display_local_label(func, loan.target.local);
+                    let slot_name = display_local_label(func, place.local);
+                    diags.push(
+                        MirDiagnostic::error(
+                            "E_BORROW_ESCAPE",
+                            format!("cannot store borrow of local {target_name} through {slot_name}"),
+                            span,
+                        )
+                        .with_func(&func.name)
+                        .with_secondary(loan.span, "borrow created here"),
+                    );
+                }
+            }
+        } else {
+            let slot_path = loan_path(&slot_target, state.indices);
+            let propagated: Vec<_> = incoming
+                .iter()
+                .map(|loan| ActiveBorrow {
+                    borrower: slot_target.local,
+                    borrower_path: slot_path.clone(),
+                    ..loan.clone()
+                })
+                .collect();
+            state.record_sources(&propagated);
+            let loans = Rc::make_mut(&mut state.borrows).entry(slot_target.local).or_default();
+            for loan in propagated {
+                if !loans.iter().any(|existing| existing.same_obligation(&loan)) {
+                    loans.push(loan);
+                }
+            }
+        }
+    }
+}
+
+fn stmt_reads_conflict(stmt: &Statement, dst: &Place, state: &FlowState) -> bool {
+    let op_hits = |op: &Operand| match op {
+        Operand::Copy(pl) | Operand::Move(pl) => state.conflicts(pl, dst),
+        Operand::Const(_) | Operand::FuncRef(_) => false,
+    };
+    match stmt {
+        Statement::TableRemove { table, handle, .. }
+        | Statement::TableSwapRemove { table, handle, .. } => {
+            state.conflicts(table, dst) || op_hits(handle)
+        }
+        Statement::ColumnsPop { columns, .. } => state.conflicts(columns, dst),
+        Statement::ColumnsRemove { columns, index, .. }
+        | Statement::ColumnsSwapRemove { columns, index, .. } => {
+            state.conflicts(columns, dst) || op_hits(index)
+        }
+        Statement::ColumnsWithAt { columns, index, extra_args, .. } => {
+            state.conflicts(columns, dst) || op_hits(index) || extra_args.iter().any(op_hits)
+        }
+        Statement::CapabilityCall { args, .. } => args.iter().any(op_hits),
+        _ => {
+            let mut hit = false;
+            visit_stmt_uses_and_def(stmt, |pl| hit |= state.conflicts(pl, dst));
+            hit
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_stmt_dst(
     module: &Module,
@@ -277,10 +376,7 @@ fn finish_stmt_dst(
     diags: &mut Vec<MirDiagnostic>,
     plan: Option<&mut DropPlan>,
 ) {
-    let mut reads_self = false;
-    visit_stmt_uses_and_def(stmt, |pl| {
-        reads_self |= place_mentions_local(pl, dst.local);
-    });
+    let overlaps_self = stmt_reads_conflict(stmt, dst, state);
     let collect_container_loans = |state: &FlowState| -> Vec<ActiveBorrow> {
         let Some(src) = container else {
             return Vec::new();
@@ -318,11 +414,19 @@ fn finish_stmt_dst(
                 diags,
             );
         }
-        let needs_drop =
-            module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(&dst.local);
-        if needs_drop && state.moves.owns_storage(l_idx) && !reads_self {
+        let ty = &func.locals[l_idx].ty;
+        let is_heap = state.heap_allocs.contains(&dst.local);
+        if (module.type_needs_drop(ty) || is_heap) && state.moves.owns_storage(l_idx) {
             if let Some(p) = plan {
-                p.before_stmt.insert((b, si), (dst.clone(), None));
+                let places = if is_heap {
+                    vec![dst.clone()]
+                } else {
+                    drop_places_for_state(module, ty, dst.clone(), state.moves.get(l_idx))
+                };
+                if !places.is_empty() {
+                    let stage = overlaps_self.then(|| ty.clone());
+                    p.before_stmt.insert((b, si), (places, stage));
+                }
             }
         }
         state.remove_borrow(dst.local);
@@ -333,16 +437,19 @@ fn finish_stmt_dst(
         state.set_borrows(dst.local, incoming);
     } else {
         check_write_exclusivity(module, func, dst, state, span, diags);
-        if state.moves.owns_storage(dst.local.index()) && !reads_self {
+        if state.moves.owns_storage(dst.local.index()) {
             if let Some(p) = plan {
                 if let Ok((ty, _)) = place_type(module, func, dst) {
                     if module.type_needs_drop(&ty) {
-                        p.before_stmt.insert((b, si), (dst.clone(), None));
+                        let stage = overlaps_self.then_some(ty);
+                        p.before_stmt.insert((b, si), (vec![dst.clone()], stage));
                     }
                 }
             }
         }
-        if !dst.projections.contains(&Projection::Deref) {
+        if dst.projections.contains(&Projection::Deref) {
+            record_or_escape_deref_loans(func, dst, incoming, state, span, diags);
+        } else {
             state.write_loans(dst.local, &loan_path(dst, state.indices), incoming);
         }
         if let Some(written) = static_proj_path(&dst.projections) {
@@ -373,8 +480,11 @@ pub(crate) fn check_stmt(
             rvalue,
             span,
         } => {
-            let destination = (!place.projections.contains(&Projection::Deref))
-                .then(|| loan_path(place, state.indices));
+            let is_deref_dst = place.projections.contains(&Projection::Deref);
+            let destination = (!is_deref_dst).then(|| loan_path(place, state.indices));
+            let track_loans = destination.is_some()
+                || place_type(module, func, place)
+                    .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()));
             // Check RHS reads/moves/borrows first.
             let mut new_borrows: Vec<ActiveBorrow> = Vec::new();
             let mut is_alloc = false;
@@ -403,7 +513,7 @@ pub(crate) fn check_stmt(
                 | Rvalue::Borrow { mutable, place: target } => {
                     check_place_initialized(func, target, state, *span, diags);
                     check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
-                    if destination.is_some() {
+                    if track_loans {
                         let is_view = matches!(rvalue, Rvalue::BufferView { .. });
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
@@ -444,10 +554,10 @@ pub(crate) fn check_stmt(
                             state,
                             *span,
                             diags,
-                            Some(source.local),
+                            Some((source.local, &loan.borrower_path)),
                         );
                     }
-                    if destination.is_some() {
+                    if track_loans {
                         // A shared slice is a copyable (pointer, length) header. A
                         // subrange keeps its original storage loans below. For
                         // external or static storage there may be no local loan
@@ -456,7 +566,7 @@ pub(crate) fn check_stmt(
                             place_type(module, func, source),
                             Ok((Type::Slice { mutable: false, .. }, _))
                         );
-                        if inherited.is_empty() && !shared_header {
+                        if !shared_header && source.local != place.local {
                             new_borrows.push(ActiveBorrow {
                                 borrower: place.local,
                                 borrower_path: Vec::new(),
@@ -467,19 +577,21 @@ pub(crate) fn check_stmt(
                                 col_fields: None,
                                 span: *span,
                             });
-                        } else {
-                            for loan in inherited {
-                                let sub_range = compose_borrow_range(loan.range, range);
-                                new_borrows.push(ActiveBorrow {
-                                    borrower: place.local,
-                                    borrower_path: Vec::new(),
-                                    target: loan.target,
-                                    mutable: *mutable,
-                                    is_view: true,
-                                    range: sub_range,
-                                    col_fields: loan.col_fields,
-                                    span: *span,
-                                });
+                        }
+                        for loan in inherited {
+                            let sub_range = compose_borrow_range(loan.range, range);
+                            let next = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                target: loan.target,
+                                mutable: *mutable,
+                                is_view: true,
+                                range: sub_range,
+                                col_fields: loan.col_fields,
+                                span: *span,
+                            };
+                            if !new_borrows.iter().any(|existing| existing.same_obligation(&next)) {
+                                new_borrows.push(next);
                             }
                         }
                     }
@@ -664,7 +776,7 @@ pub(crate) fn check_stmt(
             // Keep the owner live through copies, aggregates, and narrower windows of a
             // borrowed buffer, preserving per-field paths so disjoint tuple/enum halves stay distinct.
             // Values whose types contain no reference or slice carry no borrow.
-            if destination.is_some()
+            if track_loans
                 && !state.borrows.is_empty()
                 && matches!(rvalue, Rvalue::Use(_) | Rvalue::Aggregate { .. })
                 && place_type(module, func, place)
@@ -732,17 +844,24 @@ pub(crate) fn check_stmt(
                         diags,
                     );
                 }
-                // Overwriting a previously initialized owning local drops the old value deterministically.
-                let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
-                    || state.heap_allocs.contains(&place.local);
-                if needs_drop && state.moves.owns_storage(l_idx) {
+                // Overwriting a previously initialized owning local drops its live fields deterministically.
+                let ty = &func.locals[l_idx].ty;
+                let is_heap = state.heap_allocs.contains(&place.local);
+                if (module.type_needs_drop(ty) || is_heap) && state.moves.owns_storage(l_idx) {
                     if let Some(p) = plan {
-                        let mut reads_self = false;
-                        visit_stmt_uses_and_def(stmt, |pl| {
-                            reads_self |= place_mentions_local(pl, place.local);
-                        });
-                        let stage = reads_self.then(|| func.locals[l_idx].ty.clone());
-                        p.before_stmt.insert((b, si), (place.clone(), stage));
+                        let places = if is_heap {
+                            vec![place.clone()]
+                        } else {
+                            drop_places_for_state(module, ty, place.clone(), state.moves.get(l_idx))
+                        };
+                        if !places.is_empty() {
+                            let mut reads_self = false;
+                            visit_stmt_uses_and_def(stmt, |pl| {
+                                reads_self |= place_mentions_local(pl, place.local);
+                            });
+                            let stage = reads_self.then(|| ty.clone());
+                            p.before_stmt.insert((b, si), (places, stage));
+                        }
                     }
                 }
                 // Ending previous borrow held by `place.local`.
@@ -778,7 +897,7 @@ pub(crate) fn check_stmt(
                                     Rvalue::Use(Operand::Move(src)) if src.is_plain_local() && src.local != place.local => None,
                                     _ => Some(ty),
                                 };
-                                p.before_stmt.insert((b, si), (place.clone(), stage));
+                                p.before_stmt.insert((b, si), (vec![place.clone()], stage));
                             }
                         }
                     }
@@ -809,6 +928,8 @@ pub(crate) fn check_stmt(
                 }
                 if let Some(written) = destination {
                     state.write_loans(place.local, &written, new_borrows);
+                } else {
+                    record_or_escape_deref_loans(func, place, new_borrows, state, *span, diags);
                 }
                 if let Some(written) = static_proj_path(&place.projections) {
                     state.moves.restore_partial_move(place.local.index(), &written);
@@ -867,7 +988,7 @@ pub(crate) fn check_stmt(
             check_write_exclusivity(module, func, table, state, *span, diags);
             check_operand(module, func, handle, state, *span, diags);
             if let Some(d) = dst {
-                finish_stmt_dst(module, func, b, si, stmt, d, None, state, *span, diags, plan);
+                finish_stmt_dst(module, func, b, si, stmt, d, Some(table), state, *span, diags, plan);
             }
         }
         Statement::TableRetainMut {
@@ -1131,11 +1252,18 @@ pub(crate) fn check_stmt(
                     diags,
                 );
             }
-            let needs_drop =
-                module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
-            if needs_drop && state.moves.owns_storage(l_idx) {
+            let ty = &func.locals[l_idx].ty;
+            let is_heap = state.heap_allocs.contains(local);
+            if (module.type_needs_drop(ty) || is_heap) && state.moves.owns_storage(l_idx) {
                 if let Some(p) = plan {
-                    p.before_stmt.insert((b, si), (Place::local(*local), None));
+                    let places = if is_heap {
+                        vec![Place::local(*local)]
+                    } else {
+                        drop_places_for_state(module, ty, Place::local(*local), state.moves.get(l_idx))
+                    };
+                    if !places.is_empty() {
+                        p.before_stmt.insert((b, si), (places, None));
+                    }
                 }
             }
             invalidate_bound_local(state, *local);

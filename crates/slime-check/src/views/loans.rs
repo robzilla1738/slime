@@ -908,7 +908,11 @@ impl<'a> LoanAnalyzer<'a> {
                                 for (arg_index, param_index) in slots {
                                     if gen.contains(&param_index) {
                                         let is_mut = ret_mut
-                                            && sig.params[param_index].1 == ParamMode::Mut;
+                                            && (sig.params[param_index].1 == ParamMode::Mut
+                                                || contains_mut_view_in(
+                                                    self.hir,
+                                                    &sig.params[param_index].2,
+                                                ));
                                         self.add_place_loan(
                                             &args[arg_index].value,
                                             is_mut,
@@ -997,13 +1001,19 @@ impl<'a> LoanAnalyzer<'a> {
                                     .get(&expr.id)
                                     .is_some_and(|t| contains_mut_view_in(self.hir, t));
                                 if gen.contains(&0) {
-                                    let is_mut = ret_mut && sig.params[0].1 == ParamMode::Mut;
+                                    let is_mut = ret_mut
+                                        && (sig.params[0].1 == ParamMode::Mut
+                                            || contains_mut_view_in(self.hir, &sig.params[0].2));
                                     self.add_place_loan(base, is_mut, expr.span, out);
                                 }
                                 for (arg_index, param_index) in slots {
                                     if gen.contains(&param_index) {
                                         let is_mut = ret_mut
-                                            && sig.params[param_index].1 == ParamMode::Mut;
+                                            && (sig.params[param_index].1 == ParamMode::Mut
+                                                || contains_mut_view_in(
+                                                    self.hir,
+                                                    &sig.params[param_index].2,
+                                                ));
                                         self.add_place_loan(
                                             &args[arg_index].value,
                                             is_mut,

@@ -26,7 +26,13 @@ impl LoanOrigin {
 
 pub(crate) type Origins = HashMap<usize, LoanOrigin>;
 
-pub(crate) fn write_origin(origins: &mut Origins, place: &Place, value: LoanOrigin) {
+pub(crate) fn write_origin(func: &Function, origins: &mut Origins, place: &Place, value: LoanOrigin) -> bool {
+    if place.projections.contains(&Projection::Deref)
+        && value.has_local_borrow
+        && place.local.index() < func.param_count
+    {
+        return false;
+    }
     let id = place.local.index();
     if !place.is_plain_local() {
         // A field write cannot retire loans held by the rest of the aggregate.
@@ -38,6 +44,7 @@ pub(crate) fn write_origin(origins: &mut Origins, place: &Place, value: LoanOrig
     } else {
         origins.insert(id, value);
     }
+    true
 }
 
 pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
@@ -252,7 +259,9 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                             o
                         }
                     };
-                    write_origin(&mut origins, place, rv_origin);
+                    if !write_origin(func, &mut origins, place, rv_origin) {
+                        return false;
+                    }
                 }
                 Statement::TableSet { table, value, .. }
                 | Statement::TableSetAt { table, value, .. }
@@ -269,7 +278,9 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                         }
                     }
                 }
-                Statement::ColumnsPop { columns, dst: Some(d), .. }
+                Statement::TableRemove { table: columns, dst: Some(d), .. }
+                | Statement::TableSwapRemove { table: columns, dst: Some(d), .. }
+                | Statement::ColumnsPop { columns, dst: Some(d), .. }
                 | Statement::ColumnsRemove { columns, dst: Some(d), .. }
                 | Statement::ColumnsSwapRemove { columns, dst: Some(d), .. }
                     if func
@@ -281,32 +292,37 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                         .get(&columns.local.index())
                         .copied()
                         .unwrap_or_default();
-                    write_origin(&mut origins, d, co);
+                    if !write_origin(func, &mut origins, d, co) {
+                        return false;
+                    }
                 }
                 Statement::Swap { a, b, .. } => {
                     let oa = origins.get(&a.local.index()).copied().unwrap_or_default();
                     let ob = origins.get(&b.local.index()).copied().unwrap_or_default();
-                    write_origin(&mut origins, a, ob);
-                    write_origin(&mut origins, b, oa);
+                    if !write_origin(func, &mut origins, a, ob)
+                        || !write_origin(func, &mut origins, b, oa)
+                    {
+                        return false;
+                    }
                 }
                 Statement::CapabilityCall { dst: Some(d), .. }
-                | Statement::TableRemove { dst: Some(d), .. }
-                | Statement::TableSwapRemove { dst: Some(d), .. }
                 | Statement::ColumnsWithAt { dst: Some(d), .. }
                     if func
                         .locals
                         .get(d.local.index())
-                        .is_some_and(|l| contains_borrow(module, &l.ty)) =>
+                        .is_some_and(|l| contains_borrow(module, &l.ty))
+                        && !write_origin(
+                            func,
+                            &mut origins,
+                            d,
+                            LoanOrigin {
+                                param_mask: 0,
+                                mut_param_mask: 0,
+                                has_local_borrow: true,
+                            },
+                        ) =>
                 {
-                    write_origin(
-                        &mut origins,
-                        d,
-                        LoanOrigin {
-                            param_mask: 0,
-                            mut_param_mask: 0,
-                            has_local_borrow: true,
-                        },
-                    );
+                    return false;
                 }
                 _ => {}
             }
@@ -350,7 +366,9 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                         has_local_borrow: true,
                     },
                 };
-                write_origin(&mut origins, d, call_origin);
+                if !write_origin(func, &mut origins, d, call_origin) {
+                    return false;
+                }
             }
         }
         if let Terminator::Return { value, .. } = &block.terminator {

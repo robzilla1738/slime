@@ -2780,6 +2780,26 @@ pub fn verify_semantic_contracts(
                 );
             }
         }
+        let contains_type_ident = |haystack: &str, needle: &str| {
+            if needle.is_empty() {
+                return false;
+            }
+            let is_type_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+            let hb = haystack.as_bytes();
+            let nb = needle.len();
+            let mut from = 0;
+            while let Some(rel) = haystack[from..].find(needle) {
+                let start = from + rel;
+                let end = start + nb;
+                let left_ok = start == 0 || !is_type_ident_byte(hb[start - 1]);
+                let right_ok = end == hb.len() || !is_type_ident_byte(hb[end]);
+                if left_ok && right_ok {
+                    return true;
+                }
+                from = start + 1;
+            }
+            false
+        };
         for expected in &module.carried_type_transfer {
             if expected.value.status != TransferStatus::Violated {
                 continue;
@@ -2788,7 +2808,7 @@ pub fn verify_semantic_contracts(
             let in_scope = owner.is_none()
                 || pkg_owner_of(&expected.value.name) == owner
                 || contract.transfer_obligations.iter().any(|ob| {
-                    normalize_pkg_qualifiers(&ob.value.detail, owner) == expected_name
+                    contains_type_ident(&normalize_pkg_qualifiers(&ob.value.detail, owner), &expected_name)
                 });
             if !in_scope {
                 continue;

@@ -60,6 +60,27 @@ pub(crate) fn check_terminator(
                                     }
                                 }
                             }
+                        } else {
+                            // Indirect calls have unknown return-loan masks; preserve all
+                            // borrow-carrying argument loans until the returned value dies.
+                            let ret_has_mut =
+                                can_hold_mut_borrow(module, &func.locals[l_idx].ty, &mut BTreeSet::new());
+                            for arg in args {
+                                let (Operand::Copy(src) | Operand::Move(src)) = arg else {
+                                    continue;
+                                };
+                                for (loan, _) in state.projected_loans(src) {
+                                    let mut next = ActiveBorrow {
+                                        borrower: d.local,
+                                        borrower_path: Vec::new(),
+                                        ..loan.clone()
+                                    };
+                                    next.mutable = loan.mutable && ret_has_mut;
+                                    if !inherited_borrows.contains(&next) {
+                                        inherited_borrows.push(next);
+                                    }
+                                }
+                            }
                         }
                     }
                     if module.has_linear_types() && state.moves.owns_storage(l_idx) {
@@ -73,16 +94,26 @@ pub(crate) fn check_terminator(
                             diags,
                         );
                     }
-                    let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
-                        || state.heap_allocs.contains(&d.local);
-                    if needs_drop && state.moves.owns_storage(l_idx) {
+                    if state.moves.owns_storage(l_idx) {
                         if let Some(p) = plan {
-                            p.before_term.push((b, d.local, *span));
+                            if state.heap_allocs.contains(&d.local) {
+                                p.before_term.push((b, Place::local(d.local), *span));
+                            } else if module.type_needs_drop(&func.locals[l_idx].ty) {
+                                for place in drop_places_for_state(
+                                    module,
+                                    &func.locals[l_idx].ty,
+                                    Place::local(d.local),
+                                    state.moves.get(l_idx),
+                                ) {
+                                    p.before_term.push((b, place, *span));
+                                }
+                            }
                         }
                     }
                     state.remove_borrow(d.local);
                     invalidate_bound_local(state, d.local);
                     state.moves.set_init(l_idx);
+                    state.remove_heap_alloc(d.local);
                     state.set_borrows(d.local, inherited_borrows);
                 }
             }
@@ -106,7 +137,7 @@ pub(crate) fn check_terminator(
             }
             // Deterministic LIFO RAII drop of all remaining initialized owning locals.
             if let Some(p) = plan {
-                p.before_term.extend(exit_drops(module, func, state).map(|lid| (b, lid, *span)));
+                p.before_term.extend(exit_drops(module, func, state).map(|place| (b, place, *span)));
             }
         }
         Terminator::Goto(_) | Terminator::Unreachable { .. } => {}
@@ -249,11 +280,17 @@ pub(crate) fn check_borrow_exclusivity_excluding(
     state: &FlowState,
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
-    skip_view_borrower: Option<LocalId>,
+    skip_view: Option<(LocalId, &[StaticProj])>,
 ) {
     for brw in state.loans_on(target.local) {
-        if skip_view_borrower == Some(brw.borrower) && brw.target == *target && brw.is_view {
-            continue;
+        if let Some((skip_local, skip_path)) = skip_view {
+            if brw.borrower == skip_local
+                && brw.borrower_path.as_slice() == skip_path
+                && brw.target == *target
+                && brw.is_view
+            {
+                continue;
+            }
         }
         if state.conflicts(&brw.target, target)
             && ranges_overlap(brw.range, range)
@@ -426,27 +463,58 @@ pub(crate) fn check_call_arg_aliasing(
     }
 }
 
+fn stmt_dst_mut(stmt: &mut Statement) -> Option<&mut Place> {
+    match stmt {
+        Statement::TableRemove { dst: Some(d), .. }
+        | Statement::TableSwapRemove { dst: Some(d), .. }
+        | Statement::ColumnsPop { dst: Some(d), .. }
+        | Statement::ColumnsRemove { dst: Some(d), .. }
+        | Statement::ColumnsSwapRemove { dst: Some(d), .. }
+        | Statement::ColumnsWithAt { dst: Some(d), .. }
+        | Statement::CapabilityCall { dst: Some(d), .. } => Some(d),
+        _ => None,
+    }
+}
+
 pub(crate) fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipReport) {
     // Work backwards so inserting cleanup never shifts the next insertion.
-    for ((b, si), (place, stage)) in plan.before_stmt.into_iter().rev() {
+    for ((b, si), (places, stage)) in plan.before_stmt.into_iter().rev() {
         let span = func.blocks[b].stmts[si].span();
         if let Some(ty) = stage {
             // Evaluate before dropping: the RHS may move fields out of the
-            // destination, or a projected write may alias its source.
+            // destination, or a projected write/container op may alias its source.
             let tmp = func.add_local("replacement", ty, false, span);
             let stmts = &mut func.blocks[b].stmts;
-            let Statement::Assign { rvalue, .. } = &mut stmts[si] else {
-                unreachable!("only assignments stage a replacement")
-            };
-            let original = std::mem::replace(rvalue, Rvalue::Use(Operand::move_local(tmp)));
-            stmts.insert(si, Statement::Assign {
-                place: Place::local(tmp), rvalue: original, span,
-            });
-            stmts.insert(si + 1, Statement::Drop { place, span });
+            if let Statement::Assign { rvalue, .. } = &mut stmts[si] {
+                let original = std::mem::replace(rvalue, Rvalue::Use(Operand::move_local(tmp)));
+                stmts.insert(si, Statement::Assign {
+                    place: Place::local(tmp), rvalue: original, span,
+                });
+                for (offset, place) in places.into_iter().enumerate() {
+                    stmts.insert(si + 1 + offset, Statement::Drop { place, span });
+                    report.drops_inserted += 1;
+                }
+            } else if let Some(dst) = stmt_dst_mut(&mut stmts[si]) {
+                let orig_dst = std::mem::replace(dst, Place::local(tmp));
+                let after_drops = si + 1 + places.len();
+                for (offset, place) in places.into_iter().enumerate() {
+                    stmts.insert(si + 1 + offset, Statement::Drop { place, span });
+                    report.drops_inserted += 1;
+                }
+                stmts.insert(after_drops, Statement::Assign {
+                    place: orig_dst,
+                    rvalue: Rvalue::Use(Operand::move_local(tmp)),
+                    span,
+                });
+            } else {
+                unreachable!("only assignments and dst-writing statements stage a replacement")
+            }
         } else {
-            func.blocks[b].stmts.insert(si, Statement::Drop { place, span });
+            for (offset, place) in places.into_iter().enumerate() {
+                func.blocks[b].stmts.insert(si + offset, Statement::Drop { place, span });
+                report.drops_inserted += 1;
+            }
         }
-        report.drops_inserted += 1;
     }
 
     // The plan now contains exactly the drops of initialized temporaries.
@@ -480,38 +548,29 @@ pub(crate) fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut 
     }
 
     // 2. Insert before-term drops (for exits and Call dst overwrites).
-    for (b, lid, span) in plan.before_term {
-        func.blocks[b].stmts.push(Statement::Drop {
-            place: Place::local(lid),
-            span,
-        });
+    for (b, place, span) in plan.before_term {
+        func.blocks[b].stmts.push(Statement::Drop { place, span });
         report.drops_inserted += 1;
     }
 
     // 3. Insert edge drops (splitting critical edges if predecessor has multiple successors).
-    let mut edge_groups: BTreeMap<(usize, usize), Vec<(LocalId, Span)>> = BTreeMap::new();
-    for (pred, succ, lid, span) in plan.on_edge {
-        edge_groups.entry((pred, succ)).or_default().push((lid, span));
+    let mut edge_groups: BTreeMap<(usize, usize), Vec<(Place, Span)>> = BTreeMap::new();
+    for (pred, succ, place, span) in plan.on_edge {
+        edge_groups.entry((pred, succ)).or_default().push((place, span));
     }
     for ((pred, succ), drops) in edge_groups {
         // A call has a single successor, but its result is not initialized
         // until the call returns. Only an unconditional jump can be folded.
         if matches!(func.blocks[pred].terminator, Terminator::Goto(_)) {
-            for (lid, span) in drops {
-                func.blocks[pred].stmts.push(Statement::Drop {
-                    place: Place::local(lid),
-                    span,
-                });
+            for (place, span) in drops {
+                func.blocks[pred].stmts.push(Statement::Drop { place, span });
                 report.drops_inserted += 1;
             }
         } else {
             let new_bid = BlockId(func.blocks.len() as u32);
             let mut stmts = Vec::with_capacity(drops.len());
-            for (lid, span) in drops {
-                stmts.push(Statement::Drop {
-                    place: Place::local(lid),
-                    span,
-                });
+            for (place, span) in drops {
+                stmts.push(Statement::Drop { place, span });
                 report.drops_inserted += 1;
             }
             func.blocks.push(BasicBlock {

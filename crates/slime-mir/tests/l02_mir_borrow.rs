@@ -585,3 +585,441 @@ fn deleting_violated_type_transfer_entry_is_rejected() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn round2_nested_mut_subslice_rejects_overlap_and_allows_disjoint_split() {
+    let slice_mut = Type::Slice { mutable: true, elem: Box::new(Type::U32) };
+    let build = |use_parent: bool| {
+        let mut m = Module::new("r2_nested_subslice");
+        let mut f = Function::new("f", Type::U32, sp(0, 10));
+        let arr = f.add_param("arr", Type::Array(Box::new(Type::U32), 8), true, sp(0, 1));
+        let s1 = f.add_local("s1", slice_mut.clone(), true, sp(1, 2));
+        let s2 = f.add_local("s2", slice_mut.clone(), true, sp(2, 3));
+        let s3 = f.add_local("s3", slice_mut.clone(), true, sp(3, 4));
+        let z = f.add_local("z", Type::U64, false, sp(4, 5));
+        let b = f.add_block();
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(z),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))),
+            span: sp(1, 2),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(s1),
+            rvalue: Rvalue::Subslice {
+                place: Place::local(arr),
+                start: Operand::Const(ConstValue::U64(0)),
+                end: Operand::Const(ConstValue::U64(8)),
+                mutable: true,
+            },
+            span: sp(2, 3),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(s2),
+            rvalue: Rvalue::Subslice {
+                place: Place::local(s1),
+                start: Operand::Const(ConstValue::U64(0)),
+                end: Operand::Const(ConstValue::U64(4)),
+                mutable: true,
+            },
+            span: sp(3, 4),
+        });
+        if use_parent {
+            f.block_mut(b).push(Statement::Assign {
+                place: Place::local(s1).index(z),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))),
+                span: sp(4, 5),
+            });
+            f.block_mut(b).push(Statement::Assign {
+                place: Place::local(s2).index(z),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(2))),
+                span: sp(5, 6),
+            });
+        } else {
+            f.block_mut(b).push(Statement::Assign {
+                place: Place::local(s3),
+                rvalue: Rvalue::Subslice {
+                    place: Place::local(s1),
+                    start: Operand::Const(ConstValue::U64(4)),
+                    end: Operand::Const(ConstValue::U64(8)),
+                    mutable: true,
+                },
+                span: sp(4, 5),
+            });
+            f.block_mut(b).push(Statement::Assign {
+                place: Place::local(s2).index(z),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))),
+                span: sp(5, 6),
+            });
+            f.block_mut(b).push(Statement::Assign {
+                place: Place::local(s3).index(z),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(2))),
+                span: sp(6, 7),
+            });
+        }
+        f.block_mut(b).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::U32(0)),
+            span: sp(7, 8),
+        });
+        m.add_function(f);
+        m
+    };
+
+    let err = verify_all(&mut build(true)).expect_err("parent+child mut subslice must conflict");
+    assert!(err.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{err:?}");
+    verify_all(&mut build(false)).expect("disjoint child subslices of mut slice must pass");
+}
+
+#[test]
+fn round2_columns_pop_into_sibling_field_drops_old_owner_before_pop() {
+    let mut m = Module::new("r2_pop_sibling");
+    let inner_elem = m.add_table_type("Inner", Type::I32);
+    let tbl_ty = Type::Table(inner_elem);
+    let outer_elem = m.add_table_type("Outer", tbl_ty.clone());
+    let wrap = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Wrap".into(),
+        fields: vec![
+            FieldDef { name: "old".into(), ty: tbl_ty, span: sp(0, 1), default_value: None },
+            FieldDef { name: "src".into(), ty: Type::Columns(outer_elem), span: sp(0, 1), default_value: None },
+        ],
+        is_copy: false,
+        is_world: false,
+        span: sp(0, 1),
+    });
+    let mut f = Function::new("pop_sibling", Type::Unit, sp(0, 10));
+    let w = f.add_param("w", Type::Struct(wrap), true, sp(0, 1));
+    let b = f.add_block();
+    f.block_mut(b).push(Statement::ColumnsPop {
+        columns: Place::local(w).field(1),
+        dst: Some(Place::local(w).field(0)),
+        span: sp(1, 2),
+    });
+    f.block_mut(b).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(2, 3),
+    });
+    m.add_function(f);
+
+    verify_all(&mut m).expect("popping into sibling field must verify");
+    let stmts = &m.functions[0].blocks[0].stmts;
+    let pop_idx = stmts.iter().position(|s| matches!(s, Statement::ColumnsPop { .. })).unwrap();
+    assert!(
+        stmts[..pop_idx].iter().any(|s| matches!(
+            s,
+            Statement::Drop { place, .. } if place.local == w && place.projections == [Projection::Field(0)]
+        )),
+        "expected Drop(w.0) before ColumnsPop, got: {stmts:?}"
+    );
+}
+
+#[test]
+fn round2_call_overwrite_alloc_and_indirect_call_and_deref_store_and_table_remove() {
+    let ref_u32 = Type::Ref { mutable: false, inner: Box::new(Type::U32) };
+    let ref_mut_u32 = Type::Ref { mutable: true, inner: Box::new(Type::U32) };
+
+    // (a) Call overwriting heap_alloc local with borrowed Ref must drop old alloc once, not exit.
+    {
+        let mut m = Module::new("r2_alloc_overwrite");
+        let mut pass = Function::new("pass", ref_mut_u32.clone(), sp(0, 1));
+        let p = pass.add_param("p", ref_mut_u32.clone(), false, sp(0, 1));
+        pass.return_loan_mut_mask = 1;
+        let cb = pass.add_block();
+        pass.block_mut(cb).set_term(Terminator::Return { value: Operand::Move(Place::local(p)), span: sp(0, 1) });
+        let fid = m.add_function(pass);
+
+        let mut f = Function::new("caller", Type::U32, sp(0, 10));
+        let owner = f.add_param("owner", Type::U32, true, sp(0, 1));
+        let x = f.add_local("x", ref_mut_u32.clone(), true, sp(1, 2));
+        let r = f.add_local("r", ref_mut_u32.clone(), false, sp(2, 3));
+        let out = f.add_local("out", Type::U32, false, sp(3, 4));
+        let b0 = f.add_block();
+        let b1 = f.add_block();
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(x),
+            rvalue: Rvalue::Alloc { ty: Type::U32, count: Operand::Const(ConstValue::U32(4)) },
+            span: sp(1, 2),
+        });
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::Borrow { mutable: true, place: Place::local(owner) },
+            span: sp(2, 3),
+        });
+        f.block_mut(b0).set_term(Terminator::Call {
+            callee: Operand::FuncRef(fid),
+            args: vec![Operand::Move(Place::local(r))],
+            dst: Some(Place::local(x)),
+            next: b1,
+            span: sp(3, 4),
+        });
+        f.block_mut(b1).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(Place::local(x).deref())),
+            span: sp(4, 5),
+        });
+        f.block_mut(b1).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp(5, 6) });
+        m.add_function(f);
+
+        verify_all(&mut m).expect("call overwriting alloc local should verify");
+        assert_eq!(
+            m.functions[1].blocks[b1.index()].stmts.iter()
+                .filter(|s| matches!(s, Statement::Drop { place, .. } if place.local == x))
+                .count(),
+            0
+        );
+    }
+
+    // (b) Storing local borrow through *out_slot must fail E_BORROW_ESCAPE.
+    {
+        let mut m = Module::new("r2_deref_escape");
+        let mut f = Function::new("smuggle", Type::Unit, sp(0, 10));
+        let out_slot = f.add_param("out_slot", Type::Ref { mutable: true, inner: Box::new(ref_u32.clone()) }, true, sp(0, 1));
+        let local = f.add_local("local", Type::U32, true, sp(1, 2));
+        let tmp = f.add_local("tmp", ref_u32.clone(), false, sp(2, 3));
+        let b = f.add_block();
+        f.block_mut(b).push(Statement::StorageLive { local, span: sp(1, 2) });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(local),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(42))),
+            span: sp(2, 3),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Borrow { mutable: false, place: Place::local(local) },
+            span: sp(3, 4),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(out_slot).deref(),
+            rvalue: Rvalue::Use(Operand::copy_local(tmp)),
+            span: sp(4, 5),
+        });
+        f.block_mut(b).push(Statement::StorageDead { local, span: sp(5, 6) });
+        f.block_mut(b).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(6, 7) });
+        m.add_function(f);
+
+        let err = verify_all(&mut m).expect_err("storing local ref through *out_slot must fail");
+        assert!(err.iter().any(|d| d.code == "E_BORROW_ESCAPE"), "{err:?}");
+    }
+
+    // (c) Indirect call returning view keeps arg owner borrowed.
+    {
+        let mut m = Module::new("r2_indirect_loan");
+        let sig = m.intern_sig(FuncSig { params: vec![ref_u32.clone()], ret: ref_u32.clone() });
+        let mut f = Function::new("caller", Type::U32, sp(0, 10));
+        let fp = f.add_param("fp", Type::Func(sig), false, sp(0, 1));
+        let owner = f.add_param("owner", Type::U32, true, sp(0, 1));
+        let arg = f.add_local("arg", ref_u32.clone(), false, sp(1, 2));
+        let view = f.add_local("view", ref_u32.clone(), false, sp(2, 3));
+        let out = f.add_local("out", Type::U32, false, sp(3, 4));
+        let b0 = f.add_block();
+        let b1 = f.add_block();
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(arg),
+            rvalue: Rvalue::Borrow { mutable: false, place: Place::local(owner) },
+            span: sp(1, 2),
+        });
+        f.block_mut(b0).set_term(Terminator::Call {
+            callee: Operand::copy_local(fp),
+            args: vec![Operand::copy_local(arg)],
+            dst: Some(Place::local(view)),
+            next: b1,
+            span: sp(2, 3),
+        });
+        f.block_mut(b1).push(Statement::Assign {
+            place: Place::local(owner),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(9))),
+            span: sp(3, 4),
+        });
+        f.block_mut(b1).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(Place::local(view).deref())),
+            span: sp(4, 5),
+        });
+        f.block_mut(b1).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp(5, 6) });
+        m.add_function(f);
+
+        let err = verify_all(&mut m).expect_err("indirect call must keep arg owner borrowed");
+        assert!(err.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{err:?}");
+    }
+
+    // (d) TableRemove propagates container loans in standalone check_and_insert_drops.
+    {
+        let mut m = Module::new("r2_table_remove_loan");
+        let elem = m.add_table_type("RefElem", ref_u32.clone());
+        let tbl_id = m.add_table("refs", elem);
+        let mut f = Function::new("remove_dangling", Type::U32, sp(0, 10));
+        let owner = f.add_param("owner", Type::U32, true, sp(0, 1));
+        let tbl = f.add_local("tbl", Type::Table(elem), true, sp(1, 2));
+        let r = f.add_local("r", ref_u32.clone(), false, sp(2, 3));
+        let h = f.add_local("h", Type::Handle(tbl_id), false, sp(3, 4));
+        let out_ref = f.add_local("out_ref", ref_u32, false, sp(4, 5));
+        let out = f.add_local("out", Type::U32, false, sp(5, 6));
+        let b = f.add_block();
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(tbl),
+            rvalue: Rvalue::TableNew { table_id: tbl_id, capacity: Operand::Const(ConstValue::U32(4)) },
+            span: sp(1, 2),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::Borrow { mutable: false, place: Place::local(owner) },
+            span: sp(2, 3),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(h),
+            rvalue: Rvalue::TableInsert { table: Place::local(tbl), value: Operand::copy_local(r) },
+            span: sp(3, 4),
+        });
+        f.block_mut(b).push(Statement::TableRemove {
+            table: Place::local(tbl),
+            handle: Operand::copy_local(h),
+            dst: Some(Place::local(out_ref)),
+            span: sp(4, 5),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(owner),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(99))),
+            span: sp(5, 6),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(Place::local(out_ref).deref())),
+            span: sp(6, 7),
+        });
+        f.block_mut(b).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp(7, 8) });
+        m.add_function(f);
+
+        let err = check_and_insert_drops(&mut m).expect_err("TableRemove must propagate loans");
+        assert!(err.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{err:?}");
+    }
+}
+
+#[test]
+fn round2_partial_move_drops_never_emit_whole_double_drop() {
+    let make = || {
+        let mut m = Module::new("r2_partial_drop");
+        let elem = m.add_table_type("Elem", Type::I32);
+        let pair = m.add_struct(StructDef {
+            id: StructId(0),
+            name: "OwnedPair".into(),
+            fields: vec![
+                FieldDef { name: "a".into(), ty: Type::Table(elem), span: sp(0, 1), default_value: None },
+                FieldDef { name: "b".into(), ty: Type::Table(elem), span: sp(0, 1), default_value: None },
+            ],
+            is_copy: false,
+            is_world: false,
+            span: sp(0, 1),
+        });
+        (m, pair, elem)
+    };
+
+    // Conditional partial move.
+    {
+        let (mut m, pair, elem) = make();
+        let mut f = Function::new("cond", Type::Unit, sp(0, 10));
+        let p = f.add_param("p", Type::Struct(pair), true, sp(0, 1));
+        let cond = f.add_param("cond", Type::Bool, false, sp(0, 1));
+        let taken = f.add_local("taken", Type::Table(elem), false, sp(1, 2));
+        let entry = f.add_block();
+        let tb = f.add_block();
+        let eb = f.add_block();
+        let join = f.add_block();
+        f.block_mut(entry).set_term(Terminator::Branch { cond: Operand::copy_local(cond), then_block: tb, else_block: eb, span: sp(1, 2) });
+        f.block_mut(tb).push(Statement::Assign { place: Place::local(taken), rvalue: Rvalue::Use(Operand::Move(Place::local(p).field(0))), span: sp(2, 3) });
+        f.block_mut(tb).set_term(Terminator::Goto(join));
+        f.block_mut(eb).set_term(Terminator::Goto(join));
+        f.block_mut(join).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(3, 4) });
+        m.add_function(f);
+        verify_all(&mut m).expect("cond partial move");
+        assert!(!m.functions[0].blocks[join.index()].stmts.iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections.is_empty())));
+        assert!(m.functions[0].blocks[join.index()].stmts.iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections == [Projection::Field(1)])));
+        assert!(m.functions[0].blocks[eb.index()].stmts.iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections == [Projection::Field(0)])));
+    }
+
+    // Partial move followed by whole overwrite.
+    {
+        let (mut m, pair, elem) = make();
+        let mut f = Function::new("overwrite", Type::Unit, sp(0, 10));
+        let p = f.add_param("p", Type::Struct(pair), true, sp(0, 1));
+        let fresh = f.add_param("fresh", Type::Struct(pair), false, sp(0, 1));
+        let taken = f.add_local("taken", Type::Table(elem), false, sp(1, 2));
+        let b = f.add_block();
+        f.block_mut(b).push(Statement::Assign { place: Place::local(taken), rvalue: Rvalue::Use(Operand::Move(Place::local(p).field(0))), span: sp(1, 2) });
+        f.block_mut(b).push(Statement::Assign { place: Place::local(p), rvalue: Rvalue::Use(Operand::Move(Place::local(fresh))), span: sp(2, 3) });
+        f.block_mut(b).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(3, 4) });
+        m.add_function(f);
+        verify_all(&mut m).expect("partial overwrite");
+        let stmts = &m.functions[0].blocks[0].stmts;
+        assert!(!stmts[..3].iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections.is_empty())));
+        assert!(stmts[..3].iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections == [Projection::Field(1)])));
+    }
+
+    // Asymmetric edge: p.a moved on then, whole p moved on else.
+    {
+        let (mut m, pair, elem) = make();
+        let mut f = Function::new("asym", Type::Unit, sp(0, 10));
+        let p = f.add_param("p", Type::Struct(pair), true, sp(0, 1));
+        let cond = f.add_param("cond", Type::Bool, false, sp(0, 1));
+        let t_a = f.add_local("t_a", Type::Table(elem), false, sp(1, 2));
+        let t_all = f.add_local("t_all", Type::Struct(pair), false, sp(2, 3));
+        let entry = f.add_block();
+        let tb = f.add_block();
+        let eb = f.add_block();
+        let join = f.add_block();
+        f.block_mut(entry).set_term(Terminator::Branch { cond: Operand::copy_local(cond), then_block: tb, else_block: eb, span: sp(1, 2) });
+        f.block_mut(tb).push(Statement::Assign { place: Place::local(t_a), rvalue: Rvalue::Use(Operand::Move(Place::local(p).field(0))), span: sp(2, 3) });
+        f.block_mut(tb).set_term(Terminator::Goto(join));
+        f.block_mut(eb).push(Statement::Assign { place: Place::local(t_all), rvalue: Rvalue::Use(Operand::Move(Place::local(p))), span: sp(3, 4) });
+        f.block_mut(eb).set_term(Terminator::Goto(join));
+        f.block_mut(join).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(4, 5) });
+        m.add_function(f);
+        verify_all(&mut m).expect("asym partial edge");
+        assert!(!m.functions[0].blocks[tb.index()].stmts.iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections.is_empty())));
+        assert!(m.functions[0].blocks[tb.index()].stmts.iter().any(|s| matches!(s, Statement::Drop { place, .. } if place.local == p && place.projections == [Projection::Field(1)])));
+    }
+}
+
+#[test]
+fn round2_deleting_violated_wrapped_type_transfer_in_consumer_pkg_is_rejected() {
+    let mut m = Module::new("consumer_pkg_delete");
+    m.carried_type_transfer.push(Fact {
+        value: TypeTransferFact {
+            name: "__pkg_dep__Holder".into(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Violated,
+        },
+        certainty: Certainty::Proven,
+        origin: FactOrigin::Declared,
+        span: sp(0, 1),
+    });
+    let mut f = Function::new("__pkg_app__publish", Type::Unit, sp(0, 1));
+    let b = f.add_block();
+    f.block_mut(b).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    m.add_function(f);
+
+    let mut c = FunctionContract::new("__pkg_app__publish", ContractVisibility::Public, sp(0, 1));
+    c.version = SEMANTIC_CONTRACT_VERSION;
+    c.transfer_obligations.push(Fact {
+        value: slime_mir::semantics::TransferObligation {
+            subject: "param:ch".into(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Violated,
+            detail: "Chan<dep.Holder>".into(),
+        },
+        certainty: Certainty::Proven,
+        origin: FactOrigin::Declared,
+        span: sp(0, 1),
+    });
+    let err = verify_semantic_contracts(&m, &[c.clone()])
+        .expect_err("omitting __pkg_dep__Holder referenced inside Chan<dep.Holder> must fail");
+    assert!(err.iter().any(|d| d.message.contains("omits carried violated type_transfer")), "{err:?}");
+
+    // Negative control: unrelated prefix-sharing identifier must not trigger false omission.
+    c.transfer_obligations[0].value.detail = "Chan<dep.HolderExtra>".into();
+    let res = verify_semantic_contracts(&m, &[c]);
+    if let Err(errs) = res {
+        assert!(
+            !errs.iter().any(|d| d.message.contains("omits carried violated type_transfer")),
+            "identifier boundary must not match dep.HolderExtra for dep.Holder: {errs:?}"
+        );
+    }
+}
