@@ -687,18 +687,6 @@
     "crates/slime-syntax/src/incremental.rs",
     "docs/v0.1.0/evidence/orders/V05"
    ]
-  },
-  "Z01": {
-   "agent": "z01-builder",
-   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
-   "since": "2026-12-30T14:59:51Z",
-   "until": "2026-12-31T02:59:51Z",
-   "writes": [
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-migrate",
-    "docs/v0.1.0/evidence/orders/Z01"
-   ]
   }
  },
  "held": {},
@@ -890,6 +878,20 @@
     "docs/v0.1.0/evidence/orders/P07",
     "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-abi"
+   ]
+  },
+  "Z01": {
+   "agent": "z01-builder",
+   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
+   "commit": "86186111d061316d81636f2c55392431fe8cd88e",
+   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
+   "since": "2026-12-30T14:59:51Z",
+   "submitted": "2026-12-30T15:21:58Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-migrate",
+    "docs/v0.1.0/evidence/orders/Z01"
    ]
   }
  }
