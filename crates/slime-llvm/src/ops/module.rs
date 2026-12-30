@@ -443,7 +443,11 @@ pub(crate) fn emit_module_inner(
                             layouts.packed_columns.insert(etid.0);
                         }
                     }
-                    Statement::TableRetainMut { table, .. }
+                    Statement::Assign {
+                        rvalue: Rvalue::TableGetMut { table, .. },
+                        ..
+                    }
+                    | Statement::TableRetainMut { table, .. }
                     | Statement::TablePairMut { table, .. }
                     | Statement::TableForEachPairMut { table, .. } => {
                         if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
