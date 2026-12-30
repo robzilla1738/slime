@@ -184,7 +184,12 @@ fn link_wasm(
     let usage = fs::read_to_string(obj.with_extension("su"))
         .map_err(|e| CodegenError::new(format!("cannot read wasm stack usage: {e}")))?;
     let has_stack_guard = llvm_ir.contains("@__slime_max_stack_bytes");
-    let (stack, max_guarded_stack) = wasm_stack_size(&usage, has_stack_guard)?;
+    let max_ir_frame = if has_stack_guard {
+        max_guarded_ir_frame(llvm_ir)
+    } else {
+        0
+    };
+    let (stack, max_guarded_stack) = wasm_stack_size(&usage, has_stack_guard, max_ir_frame)?;
     cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
         .arg(&obj).arg("-o").arg(out_path);
     let prefix_map = format!("-ffile-prefix-map={}=/slime-build", tmp.display());
@@ -269,7 +274,21 @@ fn link_wasm(
 /// Sum one frame per emitted function to cover acyclic paths even through
 /// indirect calls. Allow 16 KiB for runtime helpers and alignment. Recursion
 /// is still bounded by the stack, placed below static data to grow toward 0.
-fn wasm_stack_size(usage: &str, has_stack_guard: bool) -> Result<(u32, u64), CodegenError> {
+fn max_guarded_ir_frame(llvm_ir: &str) -> u64 {
+    const MARKER: &str = "@llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 ";
+    llvm_ir
+        .lines()
+        .filter_map(|line| line.split_once(MARKER))
+        .filter_map(|(_, rest)| rest.strip_suffix(')')?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+fn wasm_stack_size(
+    usage: &str,
+    has_stack_guard: bool,
+    max_ir_frame: u64,
+) -> Result<(u32, u64), CodegenError> {
     let mut sum = 0u64;
     let mut max_frame = 0u64;
     for row in usage.lines() {
@@ -289,8 +308,10 @@ fn wasm_stack_size(usage: &str, has_stack_guard: bool) -> Result<(u32, u64), Cod
     let total = sum.saturating_add(reserve).next_multiple_of(65536);
     let stack = u32::try_from(total)
         .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))?;
+    // Allow at least one full MIR frame even when LLVM eliminates dead allocas at -O2.
     let max_guarded = total
         .saturating_sub(reserve)
+        .max(max_ir_frame)
         .min(slime_mir::limits::DEFAULT_MAX_STACK_BYTES);
     Ok((stack, max_guarded))
 }
@@ -539,10 +560,13 @@ mod tests {
     #[test]
     fn wasm_stack_size_reserves_headroom_below_guarded_limit() {
         let usage = "f\t131120\tstatic\n";
-        let (stack, cap) = wasm_stack_size(usage, true).expect("guarded");
+        let (stack, cap) = wasm_stack_size(usage, true, 131_072).expect("guarded");
         assert_eq!(stack, 327_680);
         assert_eq!(cap, 163_792);
-        let (un_stack, _) = wasm_stack_size(usage, false).expect("unguarded");
+        let (o2_stack, o2_cap) = wasm_stack_size("f\t16\tstatic\n", true, 131_072).expect("o2");
+        assert_eq!(o2_stack, 65_536);
+        assert_eq!(o2_cap, 131_072);
+        let (un_stack, _) = wasm_stack_size(usage, false, 0).expect("unguarded");
         assert_eq!(un_stack, 196_608);
     }
 }
