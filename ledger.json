@@ -506,20 +506,6 @@
   }
  },
  "active": {
-  "D04": {
-   "agent": "d04-builder",
-   "branch": "v0.1.0/work/D04-text-done-right-in-every-language",
-   "commit": "83673107cc82afdc065f38d878a128f87abbfc30",
-   "evidence": "docs/v0.1.0/evidence/orders/D04/README.md",
-   "returned": "Round 1 blind review found 8 real defects on 83673107: (1) regex (?i) range false positives (785 on [A-\\u00B5], incl. U+03B1/U+0200) and false negatives (6 on [\\x7f-\\u017f], incl. S/s); (2) regex \\p{C}/is_gc_c omits all 814,730 Cn unassigned scalars (U+0378, U+1000C, etc.); (3) regex (?i)\\p{Lu}/\\p{Ll}/\\p{Lt} ignores case-insensitive flag; (4) regex [a-\\d] silently parses as [a-d] instead of InvalidRange; (5) Regex.find_all (and replace_all/split) is O(n^2) on non-literal patterns (e.g. [a]: 10->33->142->526 ms for 2k..16k; \\X: 139->548->2160 ms for 1k..4k); (6) Swedish/Danish collation primaries 0x7001..0x7003 collide with Egyptian Hieroglyphs U+142A1..U+142A3 and sort after Greek/Cyrillic; (7) GermanPhonebook drops case/tertiary level (a==A) and all tailored locales ignore CollationOptions (strength/variable/backward_secondary); (8) linebreak LB30a is O(n^2) on RI runs (5->23->79 ms for 4k..16k), plus minor wrap_lines max_width=0 and trim_trailing_line_end U+2028/NEL/VT/FF/PS.",
-   "since": "2026-12-30T12:56:01Z",
-   "submitted": "2026-12-30T13:46:56Z",
-   "until": "2026-12-31T01:56:13Z",
-   "writes": [
-    "std/text",
-    "std/utf8.slime"
-   ]
-  },
   "D05": {
    "agent": "d05-builder",
    "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
@@ -826,6 +812,19 @@
   }
  },
  "review": {
+  "D04": {
+   "agent": "d04-builder",
+   "branch": "v0.1.0/work/D04-text-done-right-in-every-language",
+   "commit": "31a6180f00c936d3782445245ef846cd9cb64867",
+   "evidence": "docs/v0.1.0/evidence/orders/D04/README.md",
+   "returned": "Round 1 blind review found 8 real defects on 83673107: (1) regex (?i) range false positives (785 on [A-\\u00B5], incl. U+03B1/U+0200) and false negatives (6 on [\\x7f-\\u017f], incl. S/s); (2) regex \\p{C}/is_gc_c omits all 814,730 Cn unassigned scalars (U+0378, U+1000C, etc.); (3) regex (?i)\\p{Lu}/\\p{Ll}/\\p{Lt} ignores case-insensitive flag; (4) regex [a-\\d] silently parses as [a-d] instead of InvalidRange; (5) Regex.find_all (and replace_all/split) is O(n^2) on non-literal patterns (e.g. [a]: 10->33->142->526 ms for 2k..16k; \\X: 139->548->2160 ms for 1k..4k); (6) Swedish/Danish collation primaries 0x7001..0x7003 collide with Egyptian Hieroglyphs U+142A1..U+142A3 and sort after Greek/Cyrillic; (7) GermanPhonebook drops case/tertiary level (a==A) and all tailored locales ignore CollationOptions (strength/variable/backward_secondary); (8) linebreak LB30a is O(n^2) on RI runs (5->23->79 ms for 4k..16k), plus minor wrap_lines max_width=0 and trim_trailing_line_end U+2028/NEL/VT/FF/PS.",
+   "since": "2026-12-30T12:56:01Z",
+   "submitted": "2026-12-30T14:06:51Z",
+   "writes": [
+    "std/text",
+    "std/utf8.slime"
+   ]
+  },
   "G06": {
    "agent": "g06-builder",
    "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
