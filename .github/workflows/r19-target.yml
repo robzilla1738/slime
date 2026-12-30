@@ -3,9 +3,7 @@ on:
   push:
     branches: ['v0.1.0/r19-debug']
     paths:
-      - 'crates/slime-cli/tests/ticket20_net_security.rs'
-      - 'crates/slime-cli/tests/ticket21_http.rs'
-      - 'runtime/**'
+      - 'crates/slime-io/**'
       - '.github/workflows/r19-target.yml'
 permissions:
   contents: read
@@ -28,4 +26,4 @@ jobs:
       - name: Run
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: cargo test --locked --no-fail-fast -p slime-cli --test ticket20_net_security --test ticket21_http -- --nocapture
+        run: cargo test --locked --no-fail-fast -p slime-io --test r19_sync_readonly_regression -- --nocapture
