@@ -20,6 +20,7 @@ mod tests;
 use move_states::{MoveStateView, MoveStates};
 pub use liveness::*;
 pub use drops::*;
+pub(crate) use control_flow::order_and_cycles;
 pub(crate) use checks::*;
 pub(crate) use places::*;
 

@@ -160,6 +160,7 @@ impl<'a> MirLowerCtx<'a> {
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
+            scope_drop_locals: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
