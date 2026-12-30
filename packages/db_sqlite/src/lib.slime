@@ -108,7 +108,12 @@ pub fn place_order_tx(
     let r1 = if ok1 { st1.exec(dl) } else { Err(DbError.InvalidSql) }
     let _ = st1.finalize()
     match r1 {
-        Ok(_) => {},
+        Ok(affected) => {
+            if affected != 1u64 {
+                let _ = tx.rollback()
+                return Err(DbError.Constraint)
+            }
+        },
         Err(e) => { let _ = tx.rollback(); return Err(e) },
     }
     let st2 = match conn.prepare("INSERT INTO shop_orders (id, sku, qty, idemp_key) VALUES (?, ?, ?, ?)") {
@@ -129,6 +134,8 @@ pub fn place_order_tx(
 }
 
 /// Counts rows from a query while honoring a cooperative `CancelFlag`.
+/// Note: the current `DbStmt.query` runtime API materializes `DbRows` before
+/// iteration because no row-at-a-time `step()` builtin is exposed yet.
 pub fn stream_count_with_cancel(
     conn: DbConn,
     sql: str,

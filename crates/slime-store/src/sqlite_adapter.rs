@@ -1,8 +1,9 @@
 //! Pure safe-Rust SQLite adapter (`#![forbid(unsafe_code)]`, zero external crates)
 //! driving a persistent `sqlite3` process with WAL + `synchronous=FULL`, strict
-//! typed literal/hex-blob binding, row-by-row JSON streaming cursors with early
-//! cancellation, transactional migrations, bulk load batching, `PRAGMA table_info`
-//! schema drift checking, and `CommitUncertain` tracking on sudden process loss.
+//! typed literal/hex-blob binding, lossless `.mode quote` row-by-row streaming cursors
+//! with early cancellation, transactional migrations, bulk load batching,
+//! `PRAGMA table_info` schema drift checking, and `CommitUncertain` tracking on sudden
+//! process loss.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ impl SqliteClient {
         // while keeping the connection and active transaction open for clean `ROLLBACK`.
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("exec sqlite3 -batch -noheader \"$1\" 2>&1")
+            .arg("exec sqlite3 -batch \"$1\" 2>&1")
             .arg("slime-sqlite")
             .arg(p)
             .stdin(Stdio::piped())
@@ -62,9 +63,9 @@ impl SqliteClient {
         };
         let is_mem = p == Path::new(":memory:");
         let preamble = if is_mem {
-            ".mode json\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n"
+            ".mode quote\n.headers on\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n"
         } else {
-            ".mode json\nPRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n"
+            ".mode quote\n.headers on\nPRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n"
         };
         client.write_raw(preamble, false)?;
         let _ = client.drain_until_sentinel(false)?;
@@ -169,11 +170,11 @@ impl SqliteClient {
     /// Runs a single SQL script with safe typed parameter binding (no SQL interpolation of user values).
     fn exec_bound(&mut self, sql: &str, params: &[DbValue], is_commit: bool) -> Result<u64, DbErr> {
         let bound = bind_sqlite_params(sql, params)?;
-        let script = format!("{bound};\nSELECT changes() AS _changes;");
+        let sep = if bound.trim_end().ends_with(';') { "" } else { ";" };
+        let script = format!("{bound}{sep}\nSELECT changes() AS _changes;");
         self.write_raw(&script, is_commit)?;
         let lines = self.drain_until_sentinel(is_commit)?;
-        let joined = lines.join("\n");
-        let rows = parse_json_rows(&joined)?;
+        let rows = parse_quote_rows(&lines)?;
         if let Some(last) = rows.last() {
             if let Some(DbValue::I64(n)) = last.values.first() {
                 return Ok((*n).max(0) as u64);
@@ -185,11 +186,11 @@ impl SqliteClient {
     /// Runs a query and returns all decoded rows.
     fn query_bound(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbErr> {
         let bound = bind_sqlite_params(sql, params)?;
-        // Wrap in sub-marker check via sqlite3's JSON mode (emits `[{...},{...}]` on stdout).
-        let script = format!("{bound};");
+        let sep = if bound.trim_end().ends_with(';') { "" } else { ";" };
+        let script = format!("{bound}{sep}");
         self.write_raw(&script, false)?;
         let lines = self.drain_until_sentinel(false)?;
-        parse_json_rows(&lines.join("\n"))
+        parse_quote_rows(&lines)
     }
 }
 
@@ -201,32 +202,83 @@ impl Drop for SqliteClient {
     }
 }
 
-/// Binds `?` / `?1` positional parameters with lossless SQLite literals (`X'...'` for blobs).
+/// Binds `?` / `?1` / `$1` positional parameters with lossless SQLite literals (`X'...'` for blobs).
 pub fn bind_sqlite_params(sql: &str, params: &[DbValue]) -> Result<String, DbErr> {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + params.len() * 16);
     let mut i = 0usize;
     let mut next_idx = 0usize;
-    let mut in_single = false;
+    let mut used = vec![false; params.len()];
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
-            out.push(b as char);
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    out.push('\'');
-                    i += 2;
-                    continue;
+        // Line comment: `-- ... \n`
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() {
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\n' {
+                    break;
                 }
-                in_single = false;
             }
-            i += 1;
             continue;
         }
-        if b == b'\'' {
-            in_single = true;
-            out.push('\'');
+        // Block comment: `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str("/*");
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    out.push_str("*/");
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated block comment in SQL"));
+            }
+            continue;
+        }
+        // Quoted strings / identifiers: `'...'`, `"..."`, `` `...` ``
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b as char;
+            out.push(q);
             i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b {
+                    if bytes.get(i + 1) == Some(&b) {
+                        out.push(q);
+                        out.push(q);
+                        i += 2;
+                        continue;
+                    }
+                    out.push(q);
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated quote in SQL"));
+            }
             continue;
         }
         if b == b'?' || b == b'$' {
@@ -256,6 +308,7 @@ pub fn bind_sqlite_params(sql: &str, params: &[DbValue]) -> Result<String, DbErr
                     format!("missing SQL parameter #{}", pidx + 1),
                 )
             })?;
+            used[pidx] = true;
             out.push_str(&format_sqlite_literal(val)?);
             i = j;
             continue;
@@ -266,6 +319,12 @@ pub fn bind_sqlite_params(sql: &str, params: &[DbValue]) -> Result<String, DbErr
             .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
         out.push(ch);
         i += ch.len_utf8();
+    }
+    if let Some(unused_idx) = used.iter().position(|&u| !u) {
+        return Err(DbErr::new(
+            DbErrorCode::InvalidSql,
+            format!("unused SQL parameter #{}", unused_idx + 1),
+        ));
     }
     Ok(out)
 }
@@ -329,11 +388,12 @@ fn map_sqlite_err(msg: &str) -> DbErr {
     }
 }
 
-/// Streaming cursor over a live `sqlite3` `.mode json` stdout pipe; kills child cleanly on early cancel.
+/// Streaming cursor over a live `sqlite3` `.mode quote` stdout pipe; kills child cleanly on early cancel.
 pub struct SqliteCursor<'a> {
     client: &'a mut SqliteClient,
     marker: String,
     columns: Vec<String>,
+    header_seen: bool,
     cancel: CancelToken,
     done: bool,
     closed: bool,
@@ -356,42 +416,42 @@ impl DbCursor for SqliteCursor<'_> {
                 self.close();
                 return Err(DbErr::new(DbErrorCode::Cancelled, "sqlite stream cancelled"));
             }
-            let mut line = String::new();
-            let n = self
-                .client
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| DbErr::new(DbErrorCode::Io, e.to_string()))?;
-            if n == 0 {
-                self.client.broken = true;
-                self.done = true;
-                let msg = self.client.read_stderr_excerpt();
-                if !msg.is_empty() {
-                    return Err(map_sqlite_err(&msg));
-                }
-                return Ok(None);
-            }
-            let t = line.trim();
-            if t == self.marker {
+            let Some(record) = read_quote_record(&mut self.client.stdout, &self.marker)? else {
                 self.done = true;
                 if let Some(msg) = self.client.check_exited_stderr() {
                     return Err(map_sqlite_err(&msg));
                 }
                 return Ok(None);
-            }
-            if is_sqlite_error_line(t) {
-                self.done = true;
-                return Err(map_sqlite_err(t));
-            }
-            let trimmed = t.trim_start_matches('[').trim_end_matches(&[',', ']'][..]).trim();
-            if trimmed.is_empty() || !trimmed.starts_with('{') {
+            };
+            let trimmed = record.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
                 continue;
             }
-            let row = parse_json_object_row(trimmed)?;
-            if self.columns.is_empty() {
-                self.columns = row.columns.clone();
+            if is_sqlite_error_line(trimmed) {
+                self.done = true;
+                return Err(map_sqlite_err(trimmed));
             }
-            return Ok(Some(row));
+            if !self.header_seen {
+                self.header_seen = true;
+                self.columns = parse_quote_header(trimmed)?;
+                continue;
+            }
+            let values = parse_quote_values(trimmed)?;
+            if values.len() != self.columns.len() {
+                self.done = true;
+                return Err(DbErr::new(
+                    DbErrorCode::InvalidSql,
+                    format!(
+                        "SQLite row column count {} != header count {}",
+                        values.len(),
+                        self.columns.len()
+                    ),
+                ));
+            }
+            return Ok(Some(DbRow {
+                columns: self.columns.clone(),
+                values,
+            }));
         }
     }
 
@@ -461,7 +521,8 @@ impl DbProvider for SqliteProvider {
     }
 
     fn exec(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbErr> {
-        self.client.exec_bound(sql, params, false)
+        let is_commit = crate::db_iface::is_commit_sql(sql);
+        self.client.exec_bound(sql, params, is_commit)
     }
 
     fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbErr> {
@@ -476,11 +537,13 @@ impl DbProvider for SqliteProvider {
         cancel: CancelToken,
     ) -> Result<Box<dyn DbCursor + 'a>, DbErr> {
         let bound = bind_sqlite_params(sql, params)?;
-        let marker = self.client.write_raw(&format!("{bound};"), false)?;
+        let sep = if bound.trim_end().ends_with(';') { "" } else { ";" };
+        let marker = self.client.write_raw(&format!("{bound}{sep}"), false)?;
         Ok(Box::new(SqliteCursor {
             client: &mut self.client,
             marker,
             columns: Vec::new(),
+            header_seen: false,
             cancel,
             done: false,
             closed: false,
@@ -536,13 +599,17 @@ impl DbProvider for SqliteProvider {
 
     fn commit(&mut self) -> Result<(), DbErr> {
         let res = self.client.exec_bound("COMMIT", &[], true);
-        self.client.in_tx = false;
+        if res.is_ok() || self.client.broken {
+            self.client.in_tx = false;
+        }
         res.map(|_| ())
     }
 
     fn rollback(&mut self) -> Result<(), DbErr> {
         let res = self.client.exec_bound("ROLLBACK", &[], false);
-        self.client.in_tx = false;
+        if res.is_ok() || self.client.broken {
+            self.client.in_tx = false;
+        }
         res.map(|_| ())
     }
 
@@ -582,10 +649,10 @@ impl DbProvider for SqliteProvider {
             };
             let notnull = matches!(row.get_by_name("notnull"), Some(DbValue::I64(1)));
             let pk = matches!(row.get_by_name("pk"), Some(DbValue::I64(n)) if *n >= 1);
-            let ty = if ty_raw.contains("INT") {
-                FieldType::I64
-            } else if ty_raw.contains("BOOL") {
+            let ty = if ty_raw.contains("BOOL") || ty_raw.contains("TINYINT") {
                 FieldType::Bool
+            } else if ty_raw.contains("INT") {
+                FieldType::I64
             } else if ty_raw.contains("REAL") || ty_raw.contains("FLOA") || ty_raw.contains("DOUB") {
                 FieldType::F64
             } else if ty_raw.contains("BLOB") {
@@ -756,149 +823,255 @@ impl Drop for SqlitePooled<'_> {
     }
 }
 
-// --- Minimal strict JSON row parser for `sqlite3 -mode json` ---
+// --- Lossless `.mode quote` + `.headers on` row parser for `sqlite3` ---
 
-fn parse_json_rows(raw: &str) -> Result<Vec<DbRow>, DbErr> {
-    let s = raw.trim();
-    if s.is_empty() {
+fn update_quote_state(chunk: &str, in_quote: &mut bool) {
+    let bytes = chunk.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if *in_quote && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            *in_quote = !*in_quote;
+        }
+        i += 1;
+    }
+}
+
+fn read_quote_record<R: BufRead>(r: &mut R, marker: &str) -> Result<Option<String>, DbErr> {
+    let mut rec = String::new();
+    let mut in_quote = false;
+    loop {
+        let mut line = String::new();
+        let n = r
+            .read_line(&mut line)
+            .map_err(|e| DbErr::new(DbErrorCode::Io, e.to_string()))?;
+        if n == 0 {
+            if rec.is_empty() {
+                return Err(DbErr::new(
+                    DbErrorCode::Io,
+                    "sqlite3 exited unexpectedly before end sentinel",
+                ));
+            }
+            return Err(DbErr::new(
+                DbErrorCode::Io,
+                "unterminated quoted SQLite record before EOF",
+            ));
+        }
+        if !in_quote && rec.is_empty() && line.trim_end_matches(&['\r', '\n'][..]) == marker {
+            return Ok(None);
+        }
+        update_quote_state(&line, &mut in_quote);
+        rec.push_str(&line);
+        if !in_quote {
+            return Ok(Some(rec));
+        }
+    }
+}
+
+fn parse_quote_rows(lines: &[String]) -> Result<Vec<DbRow>, DbErr> {
+    let joined = lines.join("\n");
+    if joined.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let mut rows = Vec::new();
-    for line in s.lines() {
-        let t = line.trim().trim_start_matches('[').trim_end_matches(&[',', ']'][..]).trim();
-        if t.is_empty() || !t.starts_with('{') {
-            continue;
+    let mut records = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for line in lines {
+        if !cur.is_empty() {
+            cur.push('\n');
         }
-        rows.push(parse_json_object_row(t)?);
+        cur.push_str(line);
+        update_quote_state(line, &mut in_quote);
+        if !in_quote {
+            if !cur.trim().is_empty() {
+                records.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if in_quote {
+        return Err(DbErr::new(
+            DbErrorCode::InvalidSql,
+            "unterminated quoted string in SQLite output",
+        ));
+    }
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns = parse_quote_header(&records[0])?;
+    let mut rows = Vec::with_capacity(records.len().saturating_sub(1));
+    for rec in &records[1..] {
+        let values = parse_quote_values(rec)?;
+        if values.len() != columns.len() {
+            return Err(DbErr::new(
+                DbErrorCode::InvalidSql,
+                format!(
+                    "SQLite row column count {} != header count {}",
+                    values.len(),
+                    columns.len()
+                ),
+            ));
+        }
+        rows.push(DbRow {
+            columns: columns.clone(),
+            values,
+        });
     }
     Ok(rows)
 }
 
-fn parse_json_object_row(obj: &str) -> Result<DbRow, DbErr> {
-    let bytes = obj.as_bytes();
+fn parse_quote_header(line: &str) -> Result<Vec<String>, DbErr> {
+    let bytes = line.as_bytes();
+    let mut cols = Vec::new();
     let mut i = 0usize;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) != Some(&b'{') {
-        return Err(DbErr::new(DbErrorCode::InvalidSql, "expected JSON object row"));
-    }
-    i += 1;
-    let mut columns = Vec::new();
-    let mut values = Vec::new();
     loop {
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) == Some(&b'}') {
+        if i >= bytes.len() {
+            cols.push(String::new());
             break;
         }
-        let key = parse_json_str(obj, &mut i)?;
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) != Some(&b':') {
-            return Err(DbErr::new(DbErrorCode::InvalidSql, "expected `:` in JSON row"));
-        }
-        i += 1;
-        skip_ws(bytes, &mut i);
-        let val = parse_json_val(obj, &mut i)?;
-        columns.push(key);
-        values.push(val);
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) == Some(&b',') {
+        let col = if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
             i += 1;
-        } else if bytes.get(i) == Some(&b'}') {
-            break;
-        } else {
-            return Err(DbErr::new(DbErrorCode::InvalidSql, "expected `,` or `}` in JSON row"));
-        }
-    }
-    Ok(DbRow { columns, values })
-}
-
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && b[*i].is_ascii_whitespace() {
-        *i += 1;
-    }
-}
-
-fn parse_json_str(s: &str, i: &mut usize) -> Result<String, DbErr> {
-    let b = s.as_bytes();
-    if b.get(*i) != Some(&b'"') {
-        return Err(DbErr::new(DbErrorCode::InvalidSql, "expected JSON string"));
-    }
-    *i += 1;
-    let mut out = String::new();
-    while *i < b.len() {
-        let ch = s[*i..]
-            .chars()
-            .next()
-            .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in JSON"))?;
-        *i += ch.len_utf8();
-        match ch {
-            '"' => return Ok(out),
-            '\\' => {
-                let esc = s[*i..]
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        s.push(q as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = line[i..]
                     .chars()
                     .next()
-                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "truncated JSON escape"))?;
-                *i += esc.len_utf8();
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000c}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let hex = s.get(*i..*i + 4).ok_or_else(|| {
-                            DbErr::new(DbErrorCode::InvalidSql, "short \\u escape")
-                        })?;
-                        *i += 4;
-                        let code = u32::from_str_radix(hex, 16).map_err(|_| {
-                            DbErr::new(DbErrorCode::InvalidSql, "bad \\u escape")
-                        })?;
-                        let c = char::from_u32(code).unwrap_or('\u{fffd}');
-                        out.push(c);
-                    }
-                    other => out.push(other),
-                }
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in header"))?;
+                s.push(ch);
+                i += ch.len_utf8();
             }
-            c => out.push(c),
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated SQLite header name"));
+            }
+            s
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            line[start..i].to_owned()
+        };
+        cols.push(col);
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        } else if i >= bytes.len() {
+            break;
+        } else {
+            return Err(DbErr::new(DbErrorCode::InvalidSql, "unexpected trailing char in SQLite header"));
         }
     }
-    Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated JSON string"))
+    Ok(cols)
 }
 
-fn parse_json_val(s: &str, i: &mut usize) -> Result<DbValue, DbErr> {
-    let b = s.as_bytes();
-    match b.get(*i).copied() {
-        Some(b'"') => Ok(DbValue::Text(parse_json_str(s, i)?)),
-        Some(b'n') if s[*i..].starts_with("null") => {
-            *i += 4;
-            Ok(DbValue::Null)
-        }
-        Some(b't') if s[*i..].starts_with("true") => {
-            *i += 4;
-            Ok(DbValue::Bool(true))
-        }
-        Some(b'f') if s[*i..].starts_with("false") => {
-            *i += 5;
-            Ok(DbValue::Bool(false))
-        }
-        Some(b'-' | b'0'..=b'9') => {
-            let start = *i;
-            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E') {
-                *i += 1;
+fn parse_quote_values(line: &str) -> Result<Vec<DbValue>, DbErr> {
+    let bytes = line.as_bytes();
+    let mut vals = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let val = match bytes.get(i).copied() {
+            Some(b'\'') => {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            s.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    let ch = line[i..].chars().next().ok_or_else(|| {
+                        DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQLite TEXT")
+                    })?;
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+                if !closed {
+                    return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated SQLite TEXT literal"));
+                }
+                DbValue::Text(s)
             }
-            let num = &s[start..*i];
-            if num.contains('.') || num.contains('e') || num.contains('E') {
-                num.parse::<f64>()
-                    .map(DbValue::F64)
-                    .map_err(|_| DbErr::new(DbErrorCode::InvalidSql, "bad JSON float"))
-            } else {
-                num.parse::<i64>()
-                    .map(DbValue::I64)
-                    .map_err(|_| DbErr::new(DbErrorCode::InvalidSql, "bad JSON int"))
+            Some(b'X' | b'x') if bytes.get(i + 1) == Some(&b'\'') => {
+                i += 2;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if bytes.get(i) != Some(&b'\'') {
+                    return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated SQLite BLOB literal"));
+                }
+                let hex = &line[start..i];
+                i += 1;
+                DbValue::Bytes(hex_to_bytes(hex)?)
             }
+            _ => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b',' {
+                    i += 1;
+                }
+                let raw = line[start..i].trim();
+                if raw == "NULL" {
+                    DbValue::Null
+                } else if let Ok(v) = raw.parse::<i64>() {
+                    DbValue::I64(v)
+                } else if let Ok(f) = raw.parse::<f64>() {
+                    DbValue::F64(f)
+                } else {
+                    return Err(DbErr::new(
+                        DbErrorCode::InvalidSql,
+                        format!("unexpected SQLite quote token `{raw}`"),
+                    ));
+                }
+            }
+        };
+        vals.push(val);
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        } else if i >= bytes.len() {
+            break;
+        } else {
+            return Err(DbErr::new(
+                DbErrorCode::InvalidSql,
+                format!("unexpected trailing character in SQLite row near `{}`", &line[i..]),
+            ));
         }
-        _ => Err(DbErr::new(DbErrorCode::InvalidSql, "unexpected JSON value")),
     }
+    Ok(vals)
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, DbErr> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(DbErr::new(DbErrorCode::InvalidSql, "odd-length SQLite BLOB hex literal"));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let pair = &hex[i..i + 2];
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| DbErr::new(DbErrorCode::InvalidSql, "invalid hex byte in SQLite BLOB"))?;
+        out.push(byte);
+        i += 2;
+    }
+    Ok(out)
 }

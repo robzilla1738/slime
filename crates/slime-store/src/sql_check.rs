@@ -584,7 +584,8 @@ fn check_select_with_union(
 #[derive(Default)]
 struct ExprFlags {
     saw_agg: bool,
-    non_agg_cols: Vec<String>,
+    in_agg: bool,
+    non_agg_cols: Vec<(String, String)>,
 }
 
 fn check_select(
@@ -611,11 +612,17 @@ fn check_select(
     p.expect_kw("FROM")?;
 
     let mut scope: BTreeMap<String, StructSchema> = BTreeMap::new();
-    let mut ordered_tables: Vec<(StructSchema, bool)> = Vec::new();
+    let mut ordered_tables: Vec<(String, StructSchema, bool)> = Vec::new();
     let mut nullable_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut on_clauses: Vec<(usize, usize, BTreeMap<String, StructSchema>, BTreeSet<String>)> =
+        Vec::new();
 
     parse_table_source(p, ctx, &mut scope, &mut ordered_tables, &mut nullable_aliases, false, &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION"])?;
 
+    let on_stop_kws = [
+        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "WHERE", "GROUP", "HAVING", "ORDER",
+        "LIMIT", "OFFSET", "UNION",
+    ];
     while p.peek_kw("JOIN")
         || p.peek_kw("INNER")
         || p.peek_kw("LEFT")
@@ -637,7 +644,7 @@ fn check_select(
             for existing in scope.keys() {
                 nullable_aliases.insert(existing.clone());
             }
-            for (_, nul) in &mut ordered_tables {
+            for (_, _, nul) in &mut ordered_tables {
                 *nul = true;
             }
         }
@@ -652,13 +659,120 @@ fn check_select(
         )?;
         if p.peek_kw("ON") {
             p.pos += 1;
-            let mut flags = ExprFlags::default();
-            check_bool_expr(p, ctx, &scope, &nullable_aliases, &mut flags)?;
-            if flags.saw_agg {
-                return Err(err("aggregate function not allowed in JOIN ON clause"));
+            let on_start = p.pos;
+            let mut on_depth = 0usize;
+            while p.pos < p.toks.len() {
+                match p.peek() {
+                    Some(Tok::LParen) => on_depth += 1,
+                    Some(Tok::RParen) if on_depth > 0 => on_depth -= 1,
+                    Some(Tok::RParen | Tok::Semi) if on_depth == 0 => break,
+                    Some(Tok::Ident(s))
+                        if on_depth == 0
+                            && on_stop_kws.iter().any(|kw| s.eq_ignore_ascii_case(kw)) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+                p.pos += 1;
             }
+            let on_end = p.pos;
+            on_clauses.push((on_start, on_end, scope.clone(), nullable_aliases.clone()));
         } else if !is_cross {
             return Err(err("JOIN requires an ON predicate (use CROSS JOIN for cartesian product)"));
+        }
+    }
+
+    // Typecheck projection BEFORE ON/WHERE/GROUP BY/HAVING/ORDER BY/LIMIT/OFFSET
+    // so anonymous `?` parameters are inferred strictly left-to-right.
+    let mut pp = Parser::new(&p.toks[proj_start..proj_end]);
+    let mut columns = Vec::new();
+    let mut star_cols = BTreeSet::new();
+    let mut explicit_cols = BTreeSet::new();
+    let mut saw_any_agg = false;
+    let mut non_agg_selected: Vec<(String, String)> = Vec::new();
+
+    while pp.pos < pp.toks.len() {
+        if pp.peek_is(&Tok::Star) {
+            pp.pos += 1;
+            for (alias, t, is_left) in &ordered_tables {
+                for f in &t.fields {
+                    if explicit_cols.contains(&f.name) {
+                        return Err(err(format!(
+                            "duplicate SELECT output column `{}`; add distinct AS aliases",
+                            f.name
+                        )));
+                    }
+                    star_cols.insert(f.name.clone());
+                    columns.push(ResultColumn {
+                        name: f.name.clone(),
+                        ty: f.ty,
+                        nullable: f.nullable || *is_left,
+                    });
+                    non_agg_selected.push((alias.clone(), f.name.clone()));
+                }
+            }
+        } else {
+            let default_name = match (pp.peek(), pp.toks.get(pp.pos + 1), pp.toks.get(pp.pos + 2)) {
+                (Some(Tok::Ident(_)), Some(Tok::Dot), Some(Tok::Ident(col))) => col.clone(),
+                (Some(Tok::Ident(s)), _, _) => s.clone(),
+                _ => format!("col_{}", columns.len()),
+            };
+            let mut flags = ExprFlags::default();
+            let (ty, nullable, _) =
+                check_expr(&mut pp, ctx, &scope, &nullable_aliases, None, &mut flags)?;
+            let name = if pp.peek_kw("AS") {
+                pp.pos += 1;
+                let alias = pp.expect_ident()?;
+                if star_cols.contains(&alias) || !explicit_cols.insert(alias.clone()) {
+                    return Err(err(format!("duplicate SELECT output alias `{alias}`")));
+                }
+                alias
+            } else {
+                if !default_name.starts_with("col_")
+                    && (star_cols.contains(&default_name)
+                        || !explicit_cols.insert(default_name.clone()))
+                {
+                    return Err(err(format!(
+                        "duplicate SELECT output column `{default_name}`; add distinct AS aliases"
+                    )));
+                }
+                default_name
+            };
+            if flags.saw_agg {
+                saw_any_agg = true;
+            }
+            non_agg_selected.extend(flags.non_agg_cols);
+            columns.push(ResultColumn { name, ty, nullable });
+        }
+        if pp.peek_is(&Tok::Comma) {
+            pp.pos += 1;
+            if pp.pos >= pp.toks.len() {
+                return Err(err("trailing comma in SELECT projection"));
+            }
+        } else if pp.pos < pp.toks.len() {
+            return Err(err(format!(
+                "expected `,` or `FROM` in SELECT list near `{:?}`",
+                pp.peek()
+            )));
+        }
+    }
+    if columns.is_empty() {
+        return Err(err("SELECT projection cannot be empty"));
+    }
+
+    for (on_start, on_end, on_scope, on_null) in on_clauses {
+        let mut op = Parser::new(&p.toks[on_start..on_end]);
+        let mut flags = ExprFlags::default();
+        check_bool_expr(&mut op, ctx, &on_scope, &on_null, &mut flags)?;
+        if flags.saw_agg {
+            return Err(err("aggregate function not allowed in JOIN ON clause"));
+        }
+        if op.pos < op.toks.len() {
+            return Err(err(format!(
+                "unexpected trailing token `{:?}` in JOIN ON clause",
+                op.peek()
+            )));
         }
     }
 
@@ -671,7 +785,7 @@ fn check_select(
         }
     }
 
-    let mut grouped_cols = BTreeSet::new();
+    let mut grouped_cols: BTreeSet<(String, String)> = BTreeSet::new();
     let mut has_group_by = false;
     if p.peek_kw("GROUP") {
         has_group_by = true;
@@ -698,6 +812,14 @@ fn check_select(
         p.pos += 1;
         let mut flags = ExprFlags::default();
         check_bool_expr(p, ctx, &scope, &nullable_aliases, &mut flags)?;
+        for col in flags.non_agg_cols {
+            if !has_group_by || !grouped_cols.contains(&col) {
+                return Err(err(format!(
+                    "column `{}.{}` in HAVING must appear in GROUP BY or inside an aggregate function",
+                    col.0, col.1
+                )));
+            }
+        }
     }
 
     if p.peek_kw("ORDER") {
@@ -726,75 +848,12 @@ fn check_select(
         check_non_negative_int_clause(p, ctx, &scope, &nullable_aliases, "OFFSET")?;
     }
 
-    // Typecheck projection expressions against resolved scope.
-    let mut pp = Parser::new(&p.toks[proj_start..proj_end]);
-    let mut columns = Vec::new();
-    let mut seen_aliases = BTreeSet::new();
-    let mut saw_any_agg = false;
-    let mut non_agg_selected = Vec::new();
-
-    while pp.pos < pp.toks.len() {
-        if pp.peek_is(&Tok::Star) {
-            pp.pos += 1;
-            for (t, is_left) in &ordered_tables {
-                for f in &t.fields {
-                    columns.push(ResultColumn {
-                        name: f.name.clone(),
-                        ty: f.ty,
-                        nullable: f.nullable || *is_left,
-                    });
-                    non_agg_selected.push(f.name.clone());
-                }
-            }
-        } else {
-            let default_name = match (pp.peek(), pp.toks.get(pp.pos + 1), pp.toks.get(pp.pos + 2)) {
-                (Some(Tok::Ident(_)), Some(Tok::Dot), Some(Tok::Ident(col))) => col.clone(),
-                (Some(Tok::Ident(s)), _, _) => s.clone(),
-                _ => format!("col_{}", columns.len()),
-            };
-            let mut flags = ExprFlags::default();
-            let (ty, nullable, _) =
-                check_expr(&mut pp, ctx, &scope, &nullable_aliases, None, &mut flags)?;
-            let name = if pp.peek_kw("AS") {
-                pp.pos += 1;
-                let alias = pp.expect_ident()?;
-                if !seen_aliases.insert(alias.clone()) {
-                    return Err(err(format!("duplicate SELECT output alias `{alias}`")));
-                }
-                alias
-            } else {
-                if !default_name.starts_with("col_") && !seen_aliases.insert(default_name.clone()) {
-                    return Err(err(format!("duplicate SELECT output column `{default_name}`; add distinct AS aliases")));
-                }
-                default_name
-            };
-            if flags.saw_agg {
-                saw_any_agg = true;
-            } else {
-                non_agg_selected.extend(flags.non_agg_cols);
-            }
-            columns.push(ResultColumn { name, ty, nullable });
-        }
-        if pp.peek_is(&Tok::Comma) {
-            pp.pos += 1;
-            if pp.pos >= pp.toks.len() {
-                return Err(err("trailing comma in SELECT projection"));
-            }
-        } else if pp.pos < pp.toks.len() {
-            return Err(err(format!(
-                "expected `,` or `FROM` in SELECT list near `{:?}`",
-                pp.peek()
-            )));
-        }
-    }
-    if columns.is_empty() {
-        return Err(err("SELECT projection cannot be empty"));
-    }
     if saw_any_agg {
         for col in non_agg_selected {
             if !has_group_by || !grouped_cols.contains(&col) {
                 return Err(err(format!(
-                    "column `{col}` must appear in GROUP BY or inside an aggregate function"
+                    "column `{}.{}` must appear in GROUP BY or inside an aggregate function",
+                    col.0, col.1
                 )));
             }
         }
@@ -824,7 +883,7 @@ fn parse_table_source(
     p: &mut Parser<'_>,
     ctx: &mut CheckCtx<'_>,
     scope: &mut BTreeMap<String, StructSchema>,
-    ordered_tables: &mut Vec<(StructSchema, bool)>,
+    ordered_tables: &mut Vec<(String, StructSchema, bool)>,
     nullable_aliases: &mut BTreeSet<String>,
     is_nullable: bool,
     stop_kws: &[&str],
@@ -860,7 +919,7 @@ fn parse_table_source(
     if is_nullable {
         nullable_aliases.insert(default_alias.clone());
     }
-    ordered_tables.push((schema.clone(), is_nullable));
+    ordered_tables.push((default_alias.clone(), schema.clone(), is_nullable));
     scope.insert(default_alias, schema);
     Ok(())
 }
@@ -1513,7 +1572,12 @@ fn check_primary(
                 p.pos += 1;
                 let res = match upper.as_str() {
                     "COUNT" => {
+                        if flags.in_agg {
+                            return Err(err("nested aggregate function calls are not allowed"));
+                        }
                         flags.saw_agg = true;
+                        let prev = flags.in_agg;
+                        flags.in_agg = true;
                         if p.peek_is(&Tok::Star) {
                             p.pos += 1;
                         } else {
@@ -1522,19 +1586,32 @@ fn check_primary(
                             }
                             let _ = check_expr(p, ctx, scope, nullable_aliases, None, flags)?;
                         }
+                        flags.in_agg = prev;
                         (FieldType::I64, false, false)
                     }
                     "SUM" | "MIN" | "MAX" => {
+                        if flags.in_agg {
+                            return Err(err("nested aggregate function calls are not allowed"));
+                        }
                         flags.saw_agg = true;
+                        let prev = flags.in_agg;
+                        flags.in_agg = true;
                         let (ty, _, _) = check_expr(p, ctx, scope, nullable_aliases, None, flags)?;
+                        flags.in_agg = prev;
                         if upper == "SUM" && !matches!(ty, FieldType::I64 | FieldType::F64) {
                             return Err(err("SUM expects numeric argument"));
                         }
                         (ty, true, false)
                     }
                     "AVG" => {
+                        if flags.in_agg {
+                            return Err(err("nested aggregate function calls are not allowed"));
+                        }
                         flags.saw_agg = true;
+                        let prev = flags.in_agg;
+                        flags.in_agg = true;
                         let (ty, _, _) = check_expr(p, ctx, scope, nullable_aliases, None, flags)?;
+                        flags.in_agg = prev;
                         if !matches!(ty, FieldType::I64 | FieldType::F64) {
                             return Err(err("AVG expects numeric argument"));
                         }
@@ -1600,7 +1677,9 @@ fn check_primary(
                 };
                 let (_, field) = lookup_column(schema, &col)?;
                 let nullable = field.nullable || nullable_aliases.contains(name.as_str());
-                flags.non_agg_cols.push(field.name.clone());
+                if !flags.in_agg {
+                    flags.non_agg_cols.push((name.clone(), field.name.clone()));
+                }
                 return Ok((field.ty, nullable, false));
             }
             let mut found = None;
@@ -1615,12 +1694,15 @@ fn check_primary(
                         field.ty,
                         field.nullable || nullable_aliases.contains(alias.as_str()),
                         false,
+                        alias.clone(),
                         field.name.clone(),
                     ));
                 }
             }
-            if let Some((ty, nul, lit_null, cname)) = found {
-                flags.non_agg_cols.push(cname);
+            if let Some((ty, nul, lit_null, alias, cname)) = found {
+                if !flags.in_agg {
+                    flags.non_agg_cols.push((alias, cname));
+                }
                 Ok((ty, nul, lit_null))
             } else {
                 let candidates: Vec<&str> = scope

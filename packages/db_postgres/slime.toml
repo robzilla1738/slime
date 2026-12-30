@@ -8,4 +8,3 @@ path = "src/lib.slime"
 
 [dependencies]
 db = { path = "../db", capabilities = [] }
-crypto = { path = "../../std/crypto", capabilities = [] }

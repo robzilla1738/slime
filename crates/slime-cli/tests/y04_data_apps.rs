@@ -87,10 +87,12 @@ pub fn main() -> i32 uses { Db } {
         Err(_) => return 7,
     }
 
-    // Valid product transaction commits cleanly.
+    // Valid product transaction commits cleanly (50 - 4 = 46).
     if place_order_tx(conn, 1i64, 101i64, 4i64, "k-1", dl).is_err() { return 8 }
     // Duplicate idemp_key rolls back stock debit cleanly.
     if place_order_tx(conn, 2i64, 101i64, 9i64, "k-1", dl).is_ok() { return 9 }
+    // Overselling stock (available=46, qty=999) must fail and leave no unbacked order.
+    if place_order_tx(conn, 3i64, 101i64, 999i64, "k-over", dl).is_ok() { return 13 }
 
     // Bulk seed 100 rows and verify streaming cancellation stops early at 12 rows.
     for i in 10i64..110i64 {
@@ -105,7 +107,21 @@ pub fn main() -> i32 uses { Db } {
         },
         Err(_) => return 12,
     }
-    println(46)
+    // Read actual persisted stock balance & order counts directly from SQLite.
+    let q_bal = match conn.prepare("SELECT available FROM shop_stock WHERE sku = 101") { Ok(s) => s, Err(_) => return 14 }
+    let bal_rows = match q_bal.query(dl) { Ok(r) => r, Err(_) => { let _ = q_bal.finalize(); return 15 } }
+    let actual_bal = match bal_rows.cell_i64(0u32, 0u32) { Ok(v) => v, Err(_) => { let _ = bal_rows.free(); let _ = q_bal.finalize(); return 16 } }
+    let _ = bal_rows.free()
+    let _ = q_bal.finalize()
+
+    let q_cnt = match conn.prepare("SELECT COUNT(*) FROM shop_orders") { Ok(s) => s, Err(_) => return 17 }
+    let cnt_rows = match q_cnt.query(dl) { Ok(r) => r, Err(_) => { let _ = q_cnt.finalize(); return 18 } }
+    let order_cnt = match cnt_rows.cell_i64(0u32, 0u32) { Ok(v) => v, Err(_) => { let _ = cnt_rows.free(); let _ = q_cnt.finalize(); return 19 } }
+    let _ = cnt_rows.free()
+    let _ = q_cnt.finalize()
+
+    if actual_bal != 46i64 || order_cnt != 101i64 { return 20 }
+    println(actual_bal)
     0
 }
 "#;
@@ -133,6 +149,8 @@ fn y04_slime_check_refuses_schema_mismatches_in_dev() {
         ("dup_insert", "sql_check.<Order>(\"INSERT INTO orders (id, id) VALUES (1, 2)\")"),
         ("multi_stmt", "sql_check.<Order>(\"SELECT id FROM orders; DROP TABLE orders\")"),
         ("bad_update_set", "sql_check.<Order>(\"UPDATE orders SET nope = 1 WHERE id = :id\")"),
+        ("dup_select_alias_matches_col", "sql_check.<Order>(\"SELECT id AS qty, id AS qty FROM orders\")"),
+        ("dup_update_set_col", "sql_check.<Order>(\"UPDATE orders SET qty = 1, qty = 2 WHERE id = :id\")"),
     ];
     for (name, call) in cases {
         let dir = std::env::temp_dir().join(format!("slime_y04_chk_{name}_{}", std::process::id()));

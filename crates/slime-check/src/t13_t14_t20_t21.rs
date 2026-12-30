@@ -117,7 +117,7 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
             }
             if let Some(alias) = ws.next().and_then(|kw| if kw.eq_ignore_ascii_case("AS") { ws.next() } else { None }) {
                 if !seen_out.insert(alias.to_owned()) {
-                    referenced.push(alias.to_owned());
+                    referenced.push(format!("duplicate:{alias}"));
                 }
             }
         }
@@ -145,10 +145,14 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
         let after = &cleaned[set_idx + 5..];
         let after_u = &upper[set_idx + 5..];
         let end = after_u.find(" WHERE ").unwrap_or(after.len());
+        let mut seen_set = HashSet::new();
         for assign in after[..end].split(',') {
             if let Some((lhs, _)) = assign.split_once('=') {
                 let col = lhs.trim();
                 if !col.is_empty() && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    if !seen_set.insert(col.to_owned()) {
+                        referenced.push(format!("duplicate:{col}"));
+                    }
                     referenced.push(col.to_owned());
                 }
             }

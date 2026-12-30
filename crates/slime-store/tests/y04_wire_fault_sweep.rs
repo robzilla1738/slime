@@ -230,6 +230,9 @@ fn pg_connect_with_cut(cut_write_at: Option<usize>, cut_read_at: Option<usize>) 
 #[derive(Default)]
 struct DurableLedger {
     rows: BTreeMap<String, i64>,
+    reconciled_committed: usize,
+    reconciled_absent: usize,
+    retried_clean: usize,
 }
 
 impl DurableLedger {
@@ -239,21 +242,32 @@ impl DurableLedger {
             None => {
                 // Confirmed commit: server must hold row exactly once.
                 assert!(committed_on_server);
-                *self.rows.entry(key.to_owned()).or_insert(0) += amount;
+                assert!(
+                    self.rows.insert(key.to_owned(), amount).is_none(),
+                    "confirmed commit doubled existing key `{key}`"
+                );
             }
             Some(e) if e.is_ambiguous() => {
                 // CommitUncertain: reconcile by durable idempotency key before retrying!
                 if committed_on_server {
-                    self.rows.entry(key.to_owned()).or_insert(amount);
+                    self.reconciled_committed += 1;
+                    self.rows.insert(key.to_owned(), amount);
                 } else {
-                    // Safe to retry exactly once -> commit succeeds.
-                    self.rows.entry(key.to_owned()).or_insert(amount);
+                    self.reconciled_absent += 1;
+                    assert!(
+                        self.rows.insert(key.to_owned(), amount).is_none(),
+                        "retry after absent uncertain commit doubled `{key}`"
+                    );
                 }
             }
             Some(_) => {
                 // Non-ambiguous failure BEFORE commit: server must NOT have committed; retry commits once.
                 assert!(!committed_on_server, "non-ambiguous error must never mask a committed tx!");
-                self.rows.entry(key.to_owned()).or_insert(amount);
+                self.retried_clean += 1;
+                assert!(
+                    self.rows.insert(key.to_owned(), amount).is_none(),
+                    "clean retry doubled `{key}`"
+                );
             }
         }
     }
@@ -563,137 +577,282 @@ impl Write for MysqlFaultStream {
 
 #[test]
 fn mysql_byte_by_byte_fault_sweep_zero_lost_zero_doubled() {
+    let mut clean_s = MysqlFaultStream::new(None, None);
+    let mut clean_c = MysqlClient::handshake(&mut clean_s, "u", "pw", "d").expect("mysql hs");
+    clean_c.begin().and_then(|()| clean_c.exec("INSERT INTO orders VALUES (1)")).and_then(|_| clean_c.commit()).expect("clean tx");
+    let total_w = clean_s.tx_written;
     let total_r = mysql_tx_script().len();
-    let total_w = 80usize;
+    let mut ledger = DurableLedger::default();
     let mut ambig = 0usize;
     let mut clean = 0usize;
     for cut in 0..=total_w {
-        let s = MysqlFaultStream {
-            greet: mysql_greet_packet(),
-            gpos: 0,
-            tx_reply: mysql_tx_script(),
-            rpos: 0,
-            authed: false,
-            tx_written: 0,
-            cut_w: Some(cut),
-            cut_r: None,
-            sent_commit: false,
-        };
-        let mut c = MysqlClient::handshake(s, "u", "pw", "d").expect("mysql hs");
+        let mut s = MysqlFaultStream::new(Some(cut), None);
+        let mut c = MysqlClient::handshake(&mut s, "u", "pw", "d").expect("mysql hs");
         let r = c.begin().and_then(|()| c.exec("INSERT INTO orders VALUES (1)")).and_then(|_| c.commit());
-        let mut ledger = DurableLedger::default();
+        let sent_commit = s.sent_commit;
+        let key = format!("mw-{cut}");
         match r {
-            Ok(()) => ledger.run_once("m1", 50, true, None),
+            Ok(()) => {
+                assert!(sent_commit && cut == total_w);
+                ledger.run_once(&key, 50, true, None);
+            }
             Err(e) => {
                 let dbe = DbErr::from(e);
-                if dbe.is_ambiguous() {
+                if sent_commit {
+                    assert!(dbe.is_ambiguous(), "MySQL write cut {cut} after COMMIT must be CommitUncertain, got {dbe}");
                     ambig += 1;
                 } else {
+                    assert!(!dbe.is_ambiguous(), "MySQL write cut {cut} before COMMIT must not be ambiguous, got {dbe}");
                     clean += 1;
                 }
-                ledger.run_once("m1", 50, matches!(dbe.code, DbErrorCode::CommitUncertain), Some(dbe));
+                ledger.run_once(&key, 50, sent_commit && cut + 1 >= total_w, Some(dbe));
             }
         }
-        assert_eq!(ledger.rows.get("m1"), Some(&50));
+        assert_eq!(ledger.rows.get(&key), Some(&50));
     }
     for cut in 0..=total_r {
-        let s = MysqlFaultStream {
-            greet: mysql_greet_packet(),
-            gpos: 0,
-            tx_reply: mysql_tx_script(),
-            rpos: 0,
-            authed: false,
-            tx_written: 0,
-            cut_w: None,
-            cut_r: Some(cut),
-            sent_commit: false,
-        };
-        let mut c = MysqlClient::handshake(s, "u", "pw", "d").expect("mysql hs");
+        let mut s = MysqlFaultStream::new(None, Some(cut));
+        let mut c = MysqlClient::handshake(&mut s, "u", "pw", "d").expect("mysql hs");
         let r = c.begin().and_then(|()| c.exec("INSERT INTO orders VALUES (1)")).and_then(|_| c.commit());
-        let mut ledger = DurableLedger::default();
+        let sent_commit = s.sent_commit;
+        let key = format!("mr-{cut}");
         match r {
             Ok(()) => {
                 assert_eq!(cut, total_r);
-                ledger.run_once("m1", 50, true, None);
+                ledger.run_once(&key, 50, true, None);
             }
             Err(e) => {
                 let dbe = DbErr::from(e);
-                if dbe.is_ambiguous() {
+                if sent_commit {
+                    assert!(dbe.is_ambiguous(), "MySQL read cut {cut} after COMMIT must be CommitUncertain, got {dbe}");
                     ambig += 1;
                 } else {
+                    assert!(!dbe.is_ambiguous(), "MySQL read cut {cut} before COMMIT must not be ambiguous, got {dbe}");
                     clean += 1;
                 }
-                ledger.run_once("m1", 50, matches!(dbe.code, DbErrorCode::CommitUncertain), Some(dbe));
+                ledger.run_once(&key, 50, sent_commit, Some(dbe));
             }
         }
-        assert_eq!(ledger.rows.get("m1"), Some(&50));
+        assert_eq!(ledger.rows.get(&key), Some(&50));
     }
     assert!(ambig > 0 && clean > 0);
-    // Unused error variant sanity check.
+    assert!(ledger.reconciled_committed > 0 && ledger.reconciled_absent > 0 && ledger.retried_clean > 0);
     assert!(DbErr::from(MysqlError::CommitUncertain("x".into())).is_ambiguous());
+}
+
+struct RedisFaultStream {
+    server_bytes: Vec<u8>,
+    read_pos: usize,
+    written: usize,
+    cut_w: Option<usize>,
+    cut_r: Option<usize>,
+    sent_exec: bool,
+}
+
+impl RedisFaultStream {
+    fn new(server_bytes: Vec<u8>, cut_w: Option<usize>, cut_r: Option<usize>) -> Self {
+        Self {
+            server_bytes,
+            read_pos: 0,
+            written: 0,
+            cut_w,
+            cut_r,
+            sent_exec: false,
+        }
+    }
+}
+
+impl Read for RedisFaultStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(limit) = self.cut_r {
+            if self.read_pos >= limit {
+                return Err(io::Error::new(io::ErrorKind::ConnectionReset, "redis read cut"));
+            }
+            let avail = (limit - self.read_pos).min(buf.len()).min(self.server_bytes.len() - self.read_pos);
+            if avail == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "redis eof"));
+            }
+            buf[..avail].copy_from_slice(&self.server_bytes[self.read_pos..self.read_pos + avail]);
+            self.read_pos += avail;
+            return Ok(avail);
+        }
+        let avail = buf.len().min(self.server_bytes.len() - self.read_pos);
+        if avail == 0 {
+            return Ok(0);
+        }
+        buf[..avail].copy_from_slice(&self.server_bytes[self.read_pos..self.read_pos + avail]);
+        self.read_pos += avail;
+        Ok(avail)
+    }
+}
+
+impl Write for RedisFaultStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.windows(4).any(|w| w == b"EXEC") {
+            self.sent_exec = true;
+        }
+        if let Some(limit) = self.cut_w {
+            if self.written >= limit {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "redis write cut"));
+            }
+            let allow = (limit - self.written).min(buf.len());
+            self.written += allow;
+            return Ok(allow);
+        }
+        self.written += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl MysqlFaultStream {
+    fn new(cut_w: Option<usize>, cut_r: Option<usize>) -> Self {
+        Self {
+            greet: mysql_greet_packet(),
+            gpos: 0,
+            tx_reply: mysql_tx_script(),
+            rpos: 0,
+            authed: false,
+            tx_written: 0,
+            cut_w,
+            cut_r,
+            sent_commit: false,
+        }
+    }
 }
 
 #[test]
 fn redis_byte_by_byte_fault_sweep_and_scan_cancel_and_replay() {
+    let mut clean_s = RedisFaultStream::new(redis_tx_script(), None, None);
+    let mut clean_c = RedisClient::from_stream(&mut clean_s);
+    clean_c.multi().and_then(|()| clean_c.command(&[b"SET", b"k1", b"v1"])).and_then(|_| clean_c.exec()).expect("clean redis tx");
+    let total_w = clean_s.written;
     let total_r = redis_tx_script().len();
-    let total_w = 60usize;
+    let mut ledger = DurableLedger::default();
     let mut ambig = 0usize;
     let mut clean = 0usize;
     for cut in 0..=total_w {
-        let s = ScriptedFaultStream {
-            server_bytes: redis_tx_script(),
-            read_pos: 0,
-            written: Arc::new(Mutex::new(Vec::new())),
-            cut_write_at: Some(cut),
-            cut_read_at: None,
-        };
-        let mut c = RedisClient::from_stream(s);
+        let mut s = RedisFaultStream::new(redis_tx_script(), Some(cut), None);
+        let mut c = RedisClient::from_stream(&mut s);
         let r = c.multi().and_then(|()| c.command(&[b"SET", b"k1", b"v1"])).and_then(|_| c.exec());
-        let mut ledger = DurableLedger::default();
+        let sent_exec = s.sent_exec;
+        let key = format!("rw-{cut}");
         match r {
-            Ok(_) => ledger.run_once("r1", 10, true, None),
+            Ok(_) => {
+                assert!(sent_exec && cut == total_w);
+                ledger.run_once(&key, 10, true, None);
+            }
             Err(e) => {
                 let dbe = DbErr::from(e);
-                if dbe.is_ambiguous() {
+                if sent_exec {
+                    assert!(dbe.is_ambiguous(), "Redis write cut {cut} after EXEC must be CommitUncertain, got {dbe}");
                     ambig += 1;
                 } else {
+                    assert!(!dbe.is_ambiguous(), "Redis write cut {cut} before EXEC must not be ambiguous, got {dbe}");
                     clean += 1;
                 }
-                ledger.run_once("r1", 10, matches!(dbe.code, DbErrorCode::CommitUncertain), Some(dbe));
+                ledger.run_once(&key, 10, sent_exec && cut + 1 >= total_w, Some(dbe));
             }
         }
-        assert_eq!(ledger.rows.get("r1"), Some(&10));
+        assert_eq!(ledger.rows.get(&key), Some(&10));
     }
     for cut in 0..=total_r {
-        let s = ScriptedFaultStream {
-            server_bytes: redis_tx_script(),
-            read_pos: 0,
-            written: Arc::new(Mutex::new(Vec::new())),
-            cut_write_at: None,
-            cut_read_at: Some(cut),
-        };
-        let mut c = RedisClient::from_stream(s);
+        let mut s = RedisFaultStream::new(redis_tx_script(), None, Some(cut));
+        let mut c = RedisClient::from_stream(&mut s);
         let r = c.multi().and_then(|()| c.command(&[b"SET", b"k1", b"v1"])).and_then(|_| c.exec());
-        let mut ledger = DurableLedger::default();
+        let sent_exec = s.sent_exec;
+        let key = format!("rr-{cut}");
         match r {
             Ok(_) => {
                 assert_eq!(cut, total_r);
-                ledger.run_once("r1", 10, true, None);
+                ledger.run_once(&key, 10, true, None);
             }
             Err(e) => {
                 let dbe = DbErr::from(e);
-                if dbe.is_ambiguous() {
+                if sent_exec {
+                    assert!(dbe.is_ambiguous(), "Redis read cut {cut} after EXEC must be CommitUncertain, got {dbe}");
                     ambig += 1;
                 } else {
+                    assert!(!dbe.is_ambiguous(), "Redis read cut {cut} before EXEC must not be ambiguous, got {dbe}");
                     clean += 1;
                 }
-                ledger.run_once("r1", 10, matches!(dbe.code, DbErrorCode::CommitUncertain), Some(dbe));
+                ledger.run_once(&key, 10, sent_exec, Some(dbe));
             }
         }
-        assert_eq!(ledger.rows.get("r1"), Some(&10));
+        assert_eq!(ledger.rows.get(&key), Some(&10));
     }
     assert!(ambig > 0 && clean > 0);
+    assert!(ledger.reconciled_committed > 0 && ledger.reconciled_absent > 0 && ledger.retried_clean > 0);
     assert!(DbErr::from(RedisError::CommitUncertain("x".into())).is_ambiguous());
+
+    // Round 2: Redis bulk_load error reply, SET +UNEXPECTED rejection, non-UTF-8/oversize RESP line,
+    // and lazy SCAN streaming via RedisProvider (page 1 succeeds without draining page 2).
+    let oom_stream = ScriptedFaultStream {
+        server_bytes: b"+OK\r\n-ERR OOM command not allowed\r\n".to_vec(),
+        read_pos: 0,
+        written: Arc::new(Mutex::new(Vec::new())),
+        cut_write_at: None,
+        cut_read_at: None,
+    };
+    let mut r_oom = RedisProvider::new(RedisClient::from_stream(oom_stream));
+    let oom_rows = vec![vec![DbValue::I64(1)], vec![DbValue::I64(2)]];
+    assert!(r_oom.bulk_load("oom", &["v"], &oom_rows).is_err());
+
+    let bad_set = ScriptedFaultStream {
+        server_bytes: b"+UNEXPECTED\r\n".to_vec(),
+        read_pos: 0,
+        written: Arc::new(Mutex::new(Vec::new())),
+        cut_write_at: None,
+        cut_read_at: None,
+    };
+    assert!(matches!(
+        RedisClient::from_stream(bad_set).set(b"k", b"v", None),
+        Err(RedisError::Protocol(_))
+    ));
+
+    let bad_utf8 = ScriptedFaultStream {
+        server_bytes: b"+\xff\xfe\r\n".to_vec(),
+        read_pos: 0,
+        written: Arc::new(Mutex::new(Vec::new())),
+        cut_write_at: None,
+        cut_read_at: None,
+    };
+    assert!(matches!(
+        RedisClient::from_stream(bad_utf8).ping(),
+        Err(RedisError::Protocol(_))
+    ));
+
+    let mut huge = vec![b'+'];
+    huge.extend(std::iter::repeat_n(b'a', 1024 * 1024 + 16));
+    huge.extend_from_slice(b"\r\n");
+    let oversize = ScriptedFaultStream {
+        server_bytes: huge,
+        read_pos: 0,
+        written: Arc::new(Mutex::new(Vec::new())),
+        cut_write_at: None,
+        cut_read_at: None,
+    };
+    assert!(matches!(
+        RedisClient::from_stream(oversize).ping(),
+        Err(RedisError::Protocol(_))
+    ));
+
+    let lazy_scan = ScriptedFaultStream {
+        server_bytes: b"*2\r\n$1\r\n7\r\n*1\r\n$2\r\nk1\r\n".to_vec(),
+        read_pos: 0,
+        written: Arc::new(Mutex::new(Vec::new())),
+        cut_write_at: None,
+        cut_read_at: None,
+    };
+    let mut r_lazy = RedisProvider::new(RedisClient::from_stream(lazy_scan));
+    let lctok = CancelToken::new();
+    let mut lcur = r_lazy.query_stream("k*", &[], 1, lctok.clone()).expect("open lazy scan");
+    assert_eq!(lcur.next_row().expect("row 1").expect("some").values[0], DbValue::Text("k1".into()));
+    lctok.cancel();
+    assert_eq!(lcur.next_row().expect_err("cancelled").code, DbErrorCode::Cancelled);
+    lcur.close();
 
     // Redis RESP3 + SCAN cancel + offline SLMDBR01 recording/replay.
     let resp3_stream = ScriptedFaultStream {
@@ -765,6 +924,102 @@ fn redis_byte_by_byte_fault_sweep_and_scan_cancel_and_replay() {
     ctok.cancel();
     assert_eq!(pcur.next_row().expect_err("cancelled").code, DbErrorCode::Cancelled);
     pcur.close();
+
+    // Round 2: PG NoData query_stream returns empty cursor cleanly (no hang), and COMMIT; triggers CommitUncertain.
+    let mut nodata_bytes = Vec::new();
+    nodata_bytes.extend_from_slice(&BackendMsg::ParseComplete.encode());
+    nodata_bytes.extend_from_slice(&BackendMsg::BindComplete.encode());
+    nodata_bytes.extend_from_slice(&BackendMsg::NoData.encode());
+    nodata_bytes.extend_from_slice(&BackendMsg::CloseComplete.encode());
+    nodata_bytes.extend_from_slice(&BackendMsg::ReadyForQuery(b'I').encode());
+    let mut nd_hs = DuplexStreamCustom::new(nodata_bytes);
+    let mut pg_nd = PgClient::handshake_scram(&mut nd_hs, "u", "pw", "d").expect("hs nd");
+    let mut nd_cur = pg_nd.query_stream("DELETE FROM t WHERE id = 1", &[], 10, CancelToken::new()).expect("open nodata");
+    assert!(nd_cur.next_row().expect("empty").is_none());
+    nd_cur.close();
+
+    let mut cut_commit_hs = DuplexStreamCustom::new(Vec::new());
+    let mut pg_cc = PgClient::handshake_scram(&mut cut_commit_hs, "u", "pw", "d").expect("hs cc");
+    assert!(matches!(pg_cc.execute_params("COMMIT;", &[]), Err(PgError::CommitUncertain(_))));
+
+    // Round 2: RecordingProvider::query_stream is genuinely lazy (cancelling at 5 rows stops underlying cursor at 5).
+    let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut lazy_rec = RecordingProvider::new(CountingStreamProvider {
+        total: 1000,
+        emitted: emitted.clone(),
+    });
+    let rtok = CancelToken::new();
+    let mut rcur = lazy_rec.query_stream("SELECT n FROM seq", &[], 1, rtok.clone()).expect("open rec");
+    for _ in 0..5 {
+        assert!(rcur.next_row().expect("row").is_some());
+    }
+    rtok.cancel();
+    assert_eq!(rcur.next_row().expect_err("cancelled").code, DbErrorCode::Cancelled);
+    rcur.close();
+    assert_eq!(
+        emitted.load(std::sync::atomic::Ordering::SeqCst),
+        5,
+        "RecordingProvider must not eagerly drain rows beyond caller consumption"
+    );
+}
+
+struct CountingStreamProvider {
+    total: usize,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct CountingCursor {
+    remaining: usize,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
+    cols: Vec<String>,
+    cancel: CancelToken,
+}
+
+impl DbCursor for CountingCursor {
+    fn columns(&self) -> &[String] {
+        &self.cols
+    }
+    fn next_row(&mut self) -> Result<Option<slime_store::DbRow>, DbErr> {
+        if self.cancel.is_cancelled() {
+            return Err(DbErr::new(DbErrorCode::Cancelled, "cancelled"));
+        }
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        let idx = self.emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as i64;
+        Ok(Some(slime_store::DbRow {
+            columns: self.cols.clone(),
+            values: vec![DbValue::I64(idx)],
+        }))
+    }
+    fn cancel(&mut self) {
+        self.cancel.cancel();
+    }
+    fn close(&mut self) {}
+}
+
+impl DbProvider for CountingStreamProvider {
+    fn dialect(&self) -> DbDialect { DbDialect::Sqlite }
+    fn exec(&mut self, _sql: &str, _params: &[DbValue]) -> Result<u64, DbErr> { Ok(0) }
+    fn query(&mut self, _sql: &str, _params: &[DbValue]) -> Result<Vec<slime_store::DbRow>, DbErr> { Ok(Vec::new()) }
+    fn query_stream<'a>(&'a mut self, _sql: &str, _params: &[DbValue], _batch_size: u32, cancel: CancelToken) -> Result<Box<dyn DbCursor + 'a>, DbErr> {
+        Ok(Box::new(CountingCursor {
+            remaining: self.total,
+            emitted: self.emitted.clone(),
+            cols: vec!["n".into()],
+            cancel,
+        }))
+    }
+    fn bulk_load(&mut self, _t: &str, _c: &[&str], r: &[Vec<DbValue>]) -> Result<u64, DbErr> { Ok(r.len() as u64) }
+    fn begin(&mut self) -> Result<(), DbErr> { Ok(()) }
+    fn commit(&mut self) -> Result<(), DbErr> { Ok(()) }
+    fn rollback(&mut self) -> Result<(), DbErr> { Ok(()) }
+    fn schema_version(&mut self) -> Result<u32, DbErr> { Ok(0) }
+    fn set_schema_version(&mut self, _v: u32) -> Result<(), DbErr> { Ok(()) }
+    fn inspect_table(&mut self, table: &str) -> Result<slime_store::StructSchema, DbErr> {
+        Ok(slime_store::StructSchema { name: table.to_owned(), fields: Vec::new() })
+    }
 }
 
 struct DuplexStreamCustom {

@@ -1248,7 +1248,7 @@ impl<S: Read + Write> PgClient<S> {
         params: &[Option<Vec<u8>>],
         result_format: i16,
     ) -> Result<PgQueryResult, PgError> {
-        let is_commit = query.trim().eq_ignore_ascii_case("COMMIT");
+        let is_commit = crate::db_iface::is_commit_sql(query);
         let mut wire = Vec::new();
         wire.extend_from_slice(
             &FrontendMsg::Parse {
@@ -1468,7 +1468,20 @@ impl<S: Read + Write> PgClient<S> {
                 }
             };
             match msg {
-                BackendMsg::ParseComplete | BackendMsg::BindComplete | BackendMsg::NoData => {}
+                BackendMsg::ParseComplete | BackendMsg::BindComplete => {}
+                BackendMsg::NoData => {
+                    return Ok(PgCursor {
+                        client: self,
+                        portal,
+                        fields: Vec::new(),
+                        columns: Vec::new(),
+                        batch_size: batch_size.max(1),
+                        buf: std::collections::VecDeque::new(),
+                        done: true,
+                        closed: false,
+                        cancel,
+                    });
+                }
                 BackendMsg::NoticeResponse(_) => {}
                 BackendMsg::ParameterStatus { name, value } => {
                     self.server_params.insert(name, value);

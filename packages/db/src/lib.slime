@@ -263,7 +263,7 @@ pub fn schemas_compatible(expected: [ColSpec], live: [ColSpec]) -> bool {
     true
 }
 
-/// Validates an offline local development database URL (no remote TCP host allowed).
+/// Validates an offline local development database URL (only `:memory:` or explicit `./` relative path).
 pub fn is_offline_local_url(url: str) -> bool {
     let b = url.as_bytes()
     if b.len() == 0usize {
@@ -272,10 +272,10 @@ pub fn is_offline_local_url(url: str) -> bool {
     if url == ":memory:" {
         return true
     }
-    if url.contains("://") {
+    if url.contains("://") || url.contains("..") || url.contains(":") || url.contains("\\") {
         return false
     }
-    !url.contains("..")
+    b.len() >= 3usize && b[0] == 46u8 && b[1] == 47u8
 }
 
 test "provider semantics expose dialect differences honestly" {
@@ -331,4 +331,6 @@ test "migration validation, schema compatibility, and offline dev urls" {
     assert is_offline_local_url("./.slime-dev/app.db")
     assert !is_offline_local_url("postgres://localhost/db")
     assert !is_offline_local_url("../escape.db")
+    assert !is_offline_local_url("/etc/passwd")
+    assert !is_offline_local_url("db.internal:5432/prod")
 }

@@ -628,7 +628,46 @@ pub fn apply_migrations(
     })
 }
 
-/// Splits a multi-statement SQL migration script on top-level `;`, respecting quotes and comments.
+/// Returns `true` when `sql` is a transaction commit statement (ignoring whitespace, comments, trailing `;`).
+pub(crate) fn is_commit_sql(sql: &str) -> bool {
+    let stripped = strip_leading_and_trailing_sql_trivia(sql);
+    let upper = stripped.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "COMMIT" | "COMMIT WORK" | "COMMIT TRANSACTION" | "END" | "END WORK" | "END TRANSACTION"
+    )
+}
+
+fn strip_leading_and_trailing_sql_trivia(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8_lossy(&out);
+    let trimmed = s.trim().trim_end_matches(';').trim();
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Splits a multi-statement SQL migration script on top-level `;`, respecting
+/// single/double quotes, backslash escapes (`\'`), PG dollar-quoting (`$$`/`$tag$`),
+/// and `--`, `#`, and `/* */` comments.
 pub fn split_sql_statements(sql: &str) -> Vec<String> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
@@ -636,9 +675,23 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut dollar_tag: Option<Vec<u8>> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        if let Some(ref tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
             if b == b'\'' {
                 if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
@@ -651,12 +704,22 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
         }
         if in_double {
             if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
             }
             i += 1;
             continue;
         }
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -669,6 +732,19 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             }
             i = (i + 2).min(bytes.len());
             continue;
+        }
+        if b == b'$' {
+            if let Some(end) = bytes[i + 1..].iter().position(|&c| c == b'$') {
+                let mid = &bytes[i + 1..i + 1 + end];
+                let valid = mid.is_empty()
+                    || ((mid[0].is_ascii_alphabetic() || mid[0] == b'_')
+                        && mid.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_'));
+                if valid {
+                    dollar_tag = Some(bytes[i..=i + 1 + end].to_vec());
+                    i += end + 2;
+                    continue;
+                }
+            }
         }
         if b == b'\'' {
             in_single = true;
@@ -1031,47 +1107,30 @@ impl<P: DbProvider> DbProvider for RecordingProvider<P> {
         batch_size: u32,
         cancel: CancelToken,
     ) -> Result<Box<dyn DbCursor + 'a>, DbErr> {
-        let collected: Result<(Vec<String>, Vec<DbRow>), DbErr> = (|| {
-            let mut cursor = self.inner.query_stream(sql, params, batch_size, cancel.clone())?;
-            let columns = cursor.columns().to_vec();
-            let mut rows = Vec::new();
-            let mut err = None;
-            loop {
-                match cursor.next_row() {
-                    Ok(Some(r)) => rows.push(r),
-                    Ok(None) => break,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            cursor.close();
-            drop(cursor);
-            if let Some(e) = err {
-                Err(e)
-            } else {
-                Ok((columns, rows))
-            }
-        })();
-        match collected {
-            Ok((columns, rows)) => {
-                self.push(
-                    RecordedOp::Stream,
-                    sql,
-                    params,
-                    RecordedReply::Rows {
-                        columns: columns.clone(),
-                        rows: rows.clone(),
-                    },
-                );
-                Ok(Box::new(VecCursor::new(columns, rows, cancel)))
-            }
+        let cursor = match self.inner.query_stream(sql, params, batch_size, cancel) {
+            Ok(c) => c,
             Err(e) => {
-                self.push(RecordedOp::Stream, sql, params, RecordedReply::Error(e.clone()));
-                Err(e)
+                self.recording.entries.push(RecordingEntry {
+                    seq: self.recording.entries.len() as u64,
+                    op: RecordedOp::Stream,
+                    sql: sql.to_owned(),
+                    params: params.to_vec(),
+                    reply: RecordedReply::Error(e.clone()),
+                });
+                return Err(e);
             }
-        }
+        };
+        let columns = cursor.columns().to_vec();
+        Ok(Box::new(RecordingCursor {
+            inner: cursor,
+            recording: &mut self.recording,
+            sql: sql.to_owned(),
+            params: params.to_vec(),
+            columns,
+            rows: Vec::new(),
+            err: None,
+            flushed: false,
+        }))
     }
 
     fn bulk_load(
@@ -1156,6 +1215,86 @@ impl<P: DbProvider> DbProvider for RecordingProvider<P> {
         };
         self.push(RecordedOp::InspectTable, table, &[], reply);
         res
+    }
+}
+
+/// Wraps a connected [`DbProvider`] and records every call and answer into a [`DbRecording`].
+struct RecordingCursor<'a> {
+    inner: Box<dyn DbCursor + 'a>,
+    recording: &'a mut DbRecording,
+    sql: String,
+    params: Vec<DbValue>,
+    columns: Vec<String>,
+    rows: Vec<DbRow>,
+    err: Option<DbErr>,
+    flushed: bool,
+}
+
+impl RecordingCursor<'_> {
+    fn flush_record(&mut self) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+        let reply = if let Some(e) = self.err.take() {
+            RecordedReply::Error(e)
+        } else {
+            RecordedReply::Rows {
+                columns: self.columns.clone(),
+                rows: std::mem::take(&mut self.rows),
+            }
+        };
+        let seq = self.recording.entries.len() as u64;
+        self.recording.entries.push(RecordingEntry {
+            seq,
+            op: RecordedOp::Stream,
+            sql: std::mem::take(&mut self.sql),
+            params: std::mem::take(&mut self.params),
+            reply,
+        });
+    }
+}
+
+impl DbCursor for RecordingCursor<'_> {
+    fn columns(&self) -> &[String] {
+        self.inner.columns()
+    }
+
+    fn next_row(&mut self) -> Result<Option<DbRow>, DbErr> {
+        match self.inner.next_row() {
+            Ok(Some(row)) => {
+                if self.columns.is_empty() {
+                    self.columns = row.columns.clone();
+                }
+                self.rows.push(row.clone());
+                Ok(Some(row))
+            }
+            Ok(None) => {
+                self.flush_record();
+                Ok(None)
+            }
+            Err(e) => {
+                self.err = Some(e.clone());
+                self.flush_record();
+                Err(e)
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.inner.cancel();
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+        self.flush_record();
+    }
+}
+
+impl Drop for RecordingCursor<'_> {
+    fn drop(&mut self) {
+        self.inner.close();
+        self.flush_record();
     }
 }
 

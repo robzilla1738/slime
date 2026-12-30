@@ -105,6 +105,8 @@ impl From<MysqlError> for DbErr {
 pub struct MysqlColumn {
     /// Column name or alias.
     pub name: String,
+    /// Character set / collation number (`63` = `BINARY`).
+    pub charsetnr: u16,
     /// MySQL wire column type code.
     pub col_type: u8,
     /// Column flags.
@@ -125,7 +127,7 @@ pub fn write_packet<W: Write>(w: &mut W, seq: u8, payload: &[u8]) -> Result<(), 
     ];
     w.write_all(&hdr).map_err(map_mysql_io)?;
     w.write_all(payload).map_err(map_mysql_io)?;
-    let _ = w.flush();
+    w.flush().map_err(map_mysql_io)?;
     Ok(())
 }
 
@@ -249,6 +251,7 @@ fn parse_col_def(body: &[u8]) -> Result<MysqlColumn, MysqlError> {
     if r.len() < 11 {
         return Err(MysqlError::Protocol("truncated column definition".into()));
     }
+    let charsetnr = u16::from_le_bytes([r[1], r[2]]);
     let col_type = r[7];
     let flags = u16::from_le_bytes([r[8], r[9]]);
     let name = name_b
@@ -256,6 +259,7 @@ fn parse_col_def(body: &[u8]) -> Result<MysqlColumn, MysqlError> {
         .unwrap_or_default();
     Ok(MysqlColumn {
         name,
+        charsetnr,
         col_type,
         flags,
     })
@@ -498,7 +502,7 @@ impl<S: Read + Write> MysqlClient<S> {
 
     /// Executes a SQL statement returning affected row count.
     pub fn exec(&mut self, sql: &str) -> Result<u64, MysqlError> {
-        let is_commit = sql.trim().eq_ignore_ascii_case("COMMIT");
+        let is_commit = crate::db_iface::is_commit_sql(sql);
         let mut payload = Vec::with_capacity(1 + sql.len());
         payload.push(COM_QUERY);
         payload.extend_from_slice(sql.as_bytes());
@@ -527,7 +531,11 @@ impl<S: Read + Write> MysqlClient<S> {
             Some(0xff) => Err(parse_err_packet(&pkt)),
             Some(_) => {
                 // Statement returned a result set: drain cleanly to keep wire aligned.
-                let (col_count, _) = read_lenenc_int(&pkt)?;
+                let (col_count, rest) = read_lenenc_int(&pkt)?;
+                if col_count == 0 || !rest.is_empty() {
+                    self.broken = true;
+                    return Err(MysqlError::Protocol("invalid column count in COM_QUERY reply".into()));
+                }
                 self.drain_result_set(col_count as usize)?;
                 Ok(0)
             }
@@ -537,13 +545,23 @@ impl<S: Read + Write> MysqlClient<S> {
 
     fn drain_result_set(&mut self, col_count: usize) -> Result<(), MysqlError> {
         for _ in 0..col_count {
-            let _ = read_packet(&mut self.stream)?;
+            let (_, pkt) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+            if pkt.first() == Some(&0xff) {
+                return Err(parse_err_packet(&pkt));
+            }
         }
         if !self.deprecate_eof {
-            let _ = read_packet(&mut self.stream)?;
+            let (_, eof) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+            if eof.first() == Some(&0xff) {
+                return Err(parse_err_packet(&eof));
+            }
+            if !is_eof_or_ok(&eof, false) {
+                self.broken = true;
+                return Err(MysqlError::Protocol("expected EOF after MySQL column definitions".into()));
+            }
         }
         loop {
-            let (_, row) = read_packet(&mut self.stream)?;
+            let (_, row) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
             if row.first() == Some(&0xff) {
                 return Err(parse_err_packet(&row));
             }
@@ -599,16 +617,27 @@ impl<S: Read + Write> MysqlClient<S> {
                 closed: false,
             });
         }
-        let (col_count, _) = read_lenenc_int(&pkt)?;
+        let (col_count, rest) = read_lenenc_int(&pkt)?;
+        if col_count == 0 || !rest.is_empty() {
+            self.broken = true;
+            return Err(MysqlError::Protocol("invalid column count in COM_QUERY reply".into()));
+        }
         let mut cols = Vec::with_capacity((col_count as usize).min(256));
         for _ in 0..col_count {
-            let (_, cdef) = read_packet(&mut self.stream)?;
+            let (_, cdef) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+            if cdef.first() == Some(&0xff) {
+                return Err(parse_err_packet(&cdef));
+            }
             cols.push(parse_col_def(&cdef)?);
         }
         if !self.deprecate_eof {
-            let (_, eof) = read_packet(&mut self.stream)?;
+            let (_, eof) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
             if eof.first() == Some(&0xff) {
                 return Err(parse_err_packet(&eof));
+            }
+            if !is_eof_or_ok(&eof, false) {
+                self.broken = true;
+                return Err(MysqlError::Protocol("expected EOF after MySQL column definitions".into()));
             }
         }
         let names = cols.iter().map(|c| c.name.clone()).collect();
@@ -640,18 +669,38 @@ impl<S: Read + Write> MysqlClient<S> {
         let num_params = u16::from_le_bytes([ok[7], ok[8]]) as usize;
         if num_params > 0 {
             for _ in 0..num_params {
-                let _ = read_packet(&mut self.stream)?;
+                let (_, pkt) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+                if pkt.first() == Some(&0xff) {
+                    return Err(parse_err_packet(&pkt));
+                }
             }
             if !self.deprecate_eof {
-                let _ = read_packet(&mut self.stream)?;
+                let (_, eof) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+                if eof.first() == Some(&0xff) {
+                    return Err(parse_err_packet(&eof));
+                }
+                if !is_eof_or_ok(&eof, false) {
+                    self.broken = true;
+                    return Err(MysqlError::Protocol("expected EOF after prepared statement params".into()));
+                }
             }
         }
         if num_cols > 0 {
             for _ in 0..num_cols {
-                let _ = read_packet(&mut self.stream)?;
+                let (_, pkt) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+                if pkt.first() == Some(&0xff) {
+                    return Err(parse_err_packet(&pkt));
+                }
             }
             if !self.deprecate_eof {
-                let _ = read_packet(&mut self.stream)?;
+                let (_, eof) = read_packet(&mut self.stream).inspect_err(|_| self.broken = true)?;
+                if eof.first() == Some(&0xff) {
+                    return Err(parse_err_packet(&eof));
+                }
+                if !is_eof_or_ok(&eof, false) {
+                    self.broken = true;
+                    return Err(MysqlError::Protocol("expected EOF after prepared statement columns".into()));
+                }
             }
         }
         Ok(stmt_id)
@@ -735,14 +784,18 @@ impl<S: Read + Write> MysqlClient<S> {
     /// Commits the current transaction.
     pub fn commit(&mut self) -> Result<(), MysqlError> {
         let res = self.exec("COMMIT");
-        self.in_tx = false;
+        if res.is_ok() || self.broken {
+            self.in_tx = false;
+        }
         res.map(|_| ())
     }
 
     /// Rolls back the current transaction.
     pub fn rollback(&mut self) -> Result<(), MysqlError> {
         let res = self.exec("ROLLBACK");
-        self.in_tx = false;
+        if res.is_ok() || self.broken {
+            self.in_tx = false;
+        }
         res.map(|_| ())
     }
 
@@ -817,8 +870,12 @@ impl<S: Read + Write> MysqlClient<S> {
     }
 }
 
-fn is_eof_or_ok(pkt: &[u8], _deprecate_eof: bool) -> bool {
-    pkt.first() == Some(&0xfe) && pkt.len() < 16
+fn is_eof_or_ok(pkt: &[u8], deprecate_eof: bool) -> bool {
+    match pkt.first() {
+        Some(0xfe) if deprecate_eof => pkt.len() >= 7,
+        Some(0xfe) => pkt.len() < 9,
+        _ => false,
+    }
 }
 
 /// Scoped RAII MySQL transaction.
@@ -904,7 +961,7 @@ impl<S: Read + Write> DbCursor for MysqlCursor<'_, S> {
             cur = rest;
             let val = match cell {
                 None => DbValue::Null,
-                Some(b) => decode_mysql_text(col.col_type, &b),
+                Some(b) => decode_mysql_text(col.col_type, col.charsetnr, col.flags, &b),
             };
             values.push(val);
         }
@@ -953,19 +1010,41 @@ impl<S: Read + Write> Drop for MysqlCursor<'_, S> {
     }
 }
 
-fn decode_mysql_text(col_type: u8, b: &[u8]) -> DbValue {
-    let s = String::from_utf8_lossy(b);
+fn decode_mysql_text(col_type: u8, charsetnr: u16, flags: u16, b: &[u8]) -> DbValue {
+    const BINARY_CHARSET: u16 = 63;
+    const BINARY_FLAG: u16 = 0x0080;
     match col_type {
-        1 | 2 | 3 | 8 | 9 | 13 => s
-            .parse::<i64>()
-            .map(DbValue::I64)
-            .unwrap_or_else(|_| DbValue::Text(s.into_owned())),
-        4 | 5 | 0 | 0xf6 => s
-            .parse::<f64>()
-            .map(DbValue::F64)
-            .unwrap_or_else(|_| DbValue::Text(s.into_owned())),
-        0xf9..=0xfc => DbValue::Bytes(b.to_vec()),
-        _ => DbValue::Text(s.into_owned()),
+        1 | 2 | 3 | 8 | 9 | 13 => {
+            let s = String::from_utf8_lossy(b);
+            s.parse::<i64>()
+                .map(DbValue::I64)
+                .unwrap_or_else(|_| DbValue::Text(s.into_owned()))
+        }
+        4 | 5 | 0 | 0xf6 => {
+            let s = String::from_utf8_lossy(b);
+            s.parse::<f64>()
+                .map(DbValue::F64)
+                .unwrap_or_else(|_| DbValue::Text(s.into_owned()))
+        }
+        // In MySQL/MariaDB wire protocol, TEXT and BLOB share 0xf9..=0xfc and
+        // VARCHAR/VARBINARY/CHAR/BINARY share 0x0f/0xfd/0xfe; charsetnr == 63
+        // identifies true binary byte columns (whereas utf8mb4_bin sets BINARY_FLAG
+        // with a non-63 charset). Allow charsetnr == 0 + BINARY_FLAG for synthetic frames.
+        0xf9..=0xfc => {
+            if charsetnr == BINARY_CHARSET {
+                DbValue::Bytes(b.to_vec())
+            } else {
+                DbValue::Text(String::from_utf8_lossy(b).into_owned())
+            }
+        }
+        0x0f | 0xfd | 0xfe => {
+            if charsetnr == BINARY_CHARSET || (charsetnr == 0 && (flags & BINARY_FLAG) != 0) {
+                DbValue::Bytes(b.to_vec())
+            } else {
+                DbValue::Text(String::from_utf8_lossy(b).into_owned())
+            }
+        }
+        _ => DbValue::Text(String::from_utf8_lossy(b).into_owned()),
     }
 }
 
@@ -974,26 +1053,154 @@ fn bind_mysql_params(sql: &str, params: &[DbValue]) -> Result<String, DbErr> {
     let mut out = String::with_capacity(sql.len() + params.len() * 12);
     let mut i = 0;
     let mut next_idx = 0;
-    let mut in_single = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
-            out.push(b as char);
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    out.push('\'');
-                    i += 2;
-                    continue;
+        // Line comments: `--` or `#`
+        if (b == b'-' && bytes.get(i + 1) == Some(&b'-')) || b == b'#' {
+            while i < bytes.len() {
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\n' {
+                    break;
                 }
-                in_single = false;
             }
-            i += 1;
             continue;
         }
+        // Block comments: `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str("/*");
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    out.push_str("*/");
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated block comment in SQL"));
+            }
+            continue;
+        }
+        // Single-quoted string literal (`\'`, `\\`, `''` escapes; preserves UTF-8)
         if b == b'\'' {
-            in_single = true;
             out.push('\'');
             i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push('\\');
+                    i += 1;
+                    let esc = sql[i..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                    out.push(esc);
+                    i += esc.len_utf8();
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        out.push_str("''");
+                        i += 2;
+                        continue;
+                    }
+                    out.push('\'');
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated string literal in SQL"));
+            }
+            continue;
+        }
+        // Backtick-quoted identifier (`` `` `` escape)
+        if b == b'`' {
+            out.push('`');
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    if bytes.get(i + 1) == Some(&b'`') {
+                        out.push_str("``");
+                        i += 2;
+                        continue;
+                    }
+                    out.push('`');
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated backtick identifier in SQL"));
+            }
+            continue;
+        }
+        // Double-quoted identifier / string (`\"`, `\\`, `""` escapes)
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push('\\');
+                    i += 1;
+                    let esc = sql[i..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                    out.push(esc);
+                    i += esc.len_utf8();
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        out.push_str("\"\"");
+                        i += 2;
+                        continue;
+                    }
+                    out.push('"');
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8 in SQL"))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DbErr::new(DbErrorCode::InvalidSql, "unterminated quoted identifier in SQL"));
+            }
             continue;
         }
         if b == b'?' {
@@ -1005,7 +1212,15 @@ fn bind_mysql_params(sql: &str, params: &[DbValue]) -> Result<String, DbErr> {
                 DbValue::Null => out.push_str("NULL"),
                 DbValue::Bool(v) => out.push(if *v { '1' } else { '0' }),
                 DbValue::I64(v) => out.push_str(&v.to_string()),
-                DbValue::F64(v) => out.push_str(&format!("{v:?}")),
+                DbValue::F64(v) => {
+                    if !v.is_finite() {
+                        return Err(DbErr::new(
+                            DbErrorCode::RangeError,
+                            "non-finite f64 in MySQL binding",
+                        ));
+                    }
+                    out.push_str(&format!("{v:?}"));
+                }
                 DbValue::Text(s) => {
                     out.push('\'');
                     for ch in s.chars() {
@@ -1037,6 +1252,12 @@ fn bind_mysql_params(sql: &str, params: &[DbValue]) -> Result<String, DbErr> {
             .ok_or_else(|| DbErr::new(DbErrorCode::InvalidSql, "invalid UTF-8"))?;
         out.push(ch);
         i += ch.len_utf8();
+    }
+    if next_idx != params.len() {
+        return Err(DbErr::new(
+            DbErrorCode::InvalidSql,
+            format!("unused MySQL parameter(s): expected {next_idx}, got {}", params.len()),
+        ));
     }
     Ok(out)
 }
@@ -1257,11 +1478,24 @@ impl<S: Read + Write> DbProvider for MysqlProvider<S> {
         if rows.is_empty() {
             return Ok(0);
         }
+        let already_tx = self.client.in_tx();
+        if !already_tx {
+            self.begin()?;
+        }
         let mut total = 0u64;
         for chunk in rows.chunks(256) {
             let mut sql = format!("INSERT INTO {table} ({}) VALUES ", columns.join(", "));
             let mut flat = Vec::with_capacity(chunk.len() * columns.len());
             for (ri, r) in chunk.iter().enumerate() {
+                if r.len() != columns.len() {
+                    if !already_tx {
+                        let _ = self.rollback();
+                    }
+                    return Err(DbErr::new(
+                        DbErrorCode::InvalidSql,
+                        format!("bulk_load row width {} != column count {}", r.len(), columns.len()),
+                    ));
+                }
                 if ri > 0 {
                     sql.push_str(", ");
                 }
@@ -1270,7 +1504,18 @@ impl<S: Read + Write> DbProvider for MysqlProvider<S> {
                 sql.push(')');
                 flat.extend_from_slice(r);
             }
-            total += self.exec(&sql, &flat)?;
+            match self.exec(&sql, &flat) {
+                Ok(n) => total += n,
+                Err(e) => {
+                    if !already_tx {
+                        let _ = self.rollback();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if !already_tx {
+            self.commit()?;
         }
         Ok(total)
     }

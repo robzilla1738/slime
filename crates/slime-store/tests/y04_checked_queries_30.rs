@@ -124,6 +124,12 @@ fn all_36_wrong_query_kinds_are_refused_at_check_time() {
         ("44_non_bool_and_operand", SqlDialect::Postgres, "SELECT id FROM orders WHERE id = 1 AND status;"),
         ("45_duplicate_set_column", SqlDialect::Postgres, "UPDATE orders SET qty = 1, qty = 2 WHERE id = 1;"),
         ("46_join_missing_on", SqlDialect::Postgres, "SELECT o.id FROM orders o JOIN customers c;"),
+        ("47_star_plus_explicit_dup", SqlDialect::Postgres, "SELECT *, id FROM orders;"),
+        ("48_explicit_plus_star_dup", SqlDialect::Postgres, "SELECT id, * FROM orders;"),
+        ("49_group_by_wrong_alias", SqlDialect::Postgres, "SELECT o.id, COUNT(*) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.id;"),
+        ("50_having_non_grouped_col", SqlDialect::Postgres, "SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id HAVING total > 0.0;"),
+        ("51_nested_aggregate", SqlDialect::Postgres, "SELECT COUNT(COUNT(*)) FROM orders;"),
+        ("52_mixed_non_agg_and_agg_expr", SqlDialect::Postgres, "SELECT o.id + COUNT(*) FROM orders o;"),
     ];
 
     let mut refused = 0usize;
@@ -158,6 +164,44 @@ fn all_36_wrong_query_kinds_are_refused_at_check_time() {
     assert!(schema
         .check_query("SELECT id FROM orders WHERE id = $1::BIGINT;", SqlDialect::Sqlite)
         .is_err());
+
+    // Round 2 regression: MySQL anonymous `?` params infer strictly left-to-right (projection before WHERE).
+    let lr = schema
+        .check_query(
+            "SELECT COALESCE(status, ?) FROM orders WHERE id = ?;",
+            SqlDialect::Mysql,
+        )
+        .expect("mysql left-to-right COALESCE param inference");
+    assert_eq!(lr.params, vec![FieldType::Text, FieldType::I64]);
+
+    // Round 2 regressions for schema_file.rs & split_sql_statements.
+    assert!(parse_schema_sql(
+        "CREATE TABLE dup (id INT PRIMARY KEY, note TEXT DEFAULT 'IF NOT EXISTS'); \
+         CREATE TABLE dup (id INT PRIMARY KEY);"
+    )
+    .is_err());
+    let cv = parse_schema_sql("CREATE TABLE cv (id INT PRIMARY KEY, label CHARACTER VARYING(100) NOT NULL);")
+        .expect("CHARACTER VARYING(100)");
+    assert_eq!(cv.tables[0].fields[1].ty, FieldType::Text);
+    assert!(parse_schema_sql("DROP BANANA foo;").is_err());
+    let dropped_idx = parse_schema_sql(
+        "CREATE TABLE ix_t (id INT PRIMARY KEY); CREATE INDEX ix_a ON ix_t (id); DROP INDEX IF EXISTS ix_a;",
+    )
+    .expect("drop index");
+    assert!(dropped_idx.indexes.is_empty());
+
+    let pg_stmts = slime_store::db_iface::split_sql_statements(
+        "DO $$ BEGIN PERFORM 1; PERFORM 2; END $$; SELECT 3;",
+    );
+    assert_eq!(pg_stmts.len(), 2, "dollar-quoted body must stay intact: {pg_stmts:?}");
+    let my_stmts = slime_store::db_iface::split_sql_statements(
+        "SELECT 'it\\'s; ok'; SELECT 2;",
+    );
+    assert_eq!(my_stmts.len(), 2, "escaped quote must not split: {my_stmts:?}");
+    let hash_stmts = slime_store::db_iface::split_sql_statements(
+        "# comment; with; semis\nSELECT 1;",
+    );
+    assert_eq!(hash_stmts.len(), 1, "hash comment must not split: {hash_stmts:?}");
 }
 
 #[test]

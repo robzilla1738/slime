@@ -9,13 +9,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::db_iface::{
-    CancelToken, DbCursor, DbDialect, DbErr, DbErrorCode, DbProvider, DbRow, DbValue, VecCursor,
+    CancelToken, DbCursor, DbDialect, DbErr, DbErrorCode, DbProvider, DbRow, DbValue,
 };
 use crate::migrate::{FieldType, SchemaField, StructSchema};
 
 const MAX_RESP_DEPTH: usize = 16;
 const MAX_RESP_BULK: usize = 64 * 1024 * 1024;
 const MAX_RESP_ELEMS: usize = 1_000_000;
+const MAX_RESP_LINE: usize = 1024 * 1024;
 
 /// Redis wire protocol error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,16 +125,32 @@ pub fn encode_resp_command(args: &[&[u8]]) -> Vec<u8> {
 }
 
 fn read_crlf_line<R: BufRead>(r: &mut R) -> Result<String, RedisError> {
-    let mut line = String::new();
-    let n = r.read_line(&mut line).map_err(map_redis_io)?;
-    if n == 0 {
-        return Err(RedisError::Io("unexpected EOF reading RESP line".into()));
+    let mut buf = Vec::new();
+    loop {
+        let avail = r.fill_buf().map_err(map_redis_io)?;
+        if avail.is_empty() {
+            return Err(RedisError::Io("unexpected EOF reading RESP line".into()));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > MAX_RESP_LINE {
+                return Err(RedisError::Protocol("RESP line exceeds maximum length".into()));
+            }
+            buf.extend_from_slice(&avail[..=pos]);
+            r.consume(pos + 1);
+            break;
+        }
+        let n = avail.len();
+        if buf.len() + n > MAX_RESP_LINE {
+            return Err(RedisError::Protocol("RESP line exceeds maximum length".into()));
+        }
+        buf.extend_from_slice(avail);
+        r.consume(n);
     }
-    if !line.ends_with("\r\n") {
+    if !buf.ends_with(b"\r\n") {
         return Err(RedisError::Protocol("RESP line missing CRLF terminator".into()));
     }
-    line.truncate(line.len() - 2);
-    Ok(line)
+    buf.truncate(buf.len() - 2);
+    String::from_utf8(buf).map_err(|_| RedisError::Protocol("non-UTF-8 RESP line".into()))
 }
 
 /// Reads and strictly bounds-checks a single RESP2/RESP3 frame.
@@ -290,7 +307,13 @@ impl<S: Read + Write> RedisClient<S> {
             }
             return Err(map_redis_io(e));
         }
-        let _ = self.reader.get_mut().flush();
+        if let Err(e) = self.reader.get_mut().flush() {
+            self.broken = true;
+            if is_exec {
+                return Err(RedisError::CommitUncertain(format!("flush failed during EXEC: {e}")));
+            }
+            return Err(map_redis_io(e));
+        }
         let reply = match read_resp_value(&mut self.reader) {
             Ok(v) => v,
             Err(e) => {
@@ -353,7 +376,7 @@ impl<S: Read + Write> RedisClient<S> {
         } else {
             self.command(&[b"SET", key, value])?
         };
-        if reply.as_str() == Some("OK") || matches!(reply, RespValue::SimpleString(_)) {
+        if matches!(&reply, RespValue::SimpleString(s) if s == "OK") {
             Ok(())
         } else {
             Err(RedisError::Protocol(format!("unexpected SET reply: {reply:?}")))
@@ -378,18 +401,36 @@ impl<S: Read + Write> RedisClient<S> {
     /// Executes queued `MULTI` commands via `EXEC`, returning `None` if a `WATCH`ed key changed.
     pub fn exec(&mut self) -> Result<Option<Vec<RespValue>>, RedisError> {
         let reply = self.command(&[b"EXEC"]);
-        self.in_multi = false;
-        match reply? {
-            RespValue::Null => Ok(None),
-            RespValue::Array(items) => Ok(Some(items)),
-            other => Err(RedisError::Protocol(format!("unexpected EXEC reply: {other:?}"))),
+        match reply {
+            Ok(RespValue::Null) => {
+                self.in_multi = false;
+                Ok(None)
+            }
+            Ok(RespValue::Array(items)) => {
+                self.in_multi = false;
+                Ok(Some(items))
+            }
+            Ok(other) => {
+                if self.broken {
+                    self.in_multi = false;
+                }
+                Err(RedisError::Protocol(format!("unexpected EXEC reply: {other:?}")))
+            }
+            Err(e) => {
+                if self.broken {
+                    self.in_multi = false;
+                }
+                Err(e)
+            }
         }
     }
 
     /// Aborts a `MULTI` block via `DISCARD`.
     pub fn discard(&mut self) -> Result<(), RedisError> {
         let res = self.command(&[b"DISCARD"]);
-        self.in_multi = false;
+        if res.is_ok() || self.broken {
+            self.in_multi = false;
+        }
         res.map(|_| ())
     }
 
@@ -413,7 +454,10 @@ impl<S: Read + Write> RedisClient<S> {
             self.broken = true;
             return Err(map_redis_io(e));
         }
-        let _ = self.reader.get_mut().flush();
+        if let Err(e) = self.reader.get_mut().flush() {
+            self.broken = true;
+            return Err(map_redis_io(e));
+        }
         let mut out = Vec::with_capacity(cmds.len());
         for _ in 0..cmds.len() {
             match read_resp_value(&mut self.reader) {
@@ -753,6 +797,32 @@ impl<S: Read + Write> RedisProvider<S> {
     }
 }
 
+struct RedisScanDbCursor<'a, S: Read + Write> {
+    inner: RedisScanCursor<'a, S>,
+    columns: Vec<String>,
+}
+
+impl<S: Read + Write> DbCursor for RedisScanDbCursor<'_, S> {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn next_row(&mut self) -> Result<Option<DbRow>, DbErr> {
+        Ok(self.inner.next_key().map_err(DbErr::from)?.map(|k| DbRow {
+            columns: self.columns.clone(),
+            values: vec![DbValue::Text(String::from_utf8_lossy(&k).into_owned())],
+        }))
+    }
+
+    fn cancel(&mut self) {
+        self.inner.cancel();
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
 fn split_redis_cmd<'a>(sql: &'a str, params: &'a [DbValue]) -> Vec<Vec<u8>> {
     let mut parts: Vec<Vec<u8>> = sql
         .split_whitespace()
@@ -811,20 +881,15 @@ impl<S: Read + Write> DbProvider for RedisProvider<S> {
         cancel: CancelToken,
     ) -> Result<Box<dyn DbCursor + 'a>, DbErr> {
         let pattern = sql.trim();
-        let mut cur = self.client.scan_stream(
+        let cur = self.client.scan_stream(
             if pattern.is_empty() { "*" } else { pattern },
             batch_size,
-            cancel.clone(),
+            cancel,
         );
-        let mut rows = Vec::new();
-        while let Some(k) = cur.next_key().map_err(DbErr::from)? {
-            rows.push(DbRow {
-                columns: vec!["key".into()],
-                values: vec![DbValue::Text(String::from_utf8_lossy(&k).into_owned())],
-            });
-        }
-        cur.close();
-        Ok(Box::new(VecCursor::new(vec!["key".into()], rows, cancel)))
+        Ok(Box::new(RedisScanDbCursor {
+            inner: cur,
+            columns: vec!["key".into()],
+        }))
     }
 
     fn bulk_load(
@@ -833,6 +898,9 @@ impl<S: Read + Write> DbProvider for RedisProvider<S> {
         columns: &[&str],
         rows: &[Vec<DbValue>],
     ) -> Result<u64, DbErr> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
         let mut cmds = Vec::with_capacity(rows.len());
         for (idx, row) in rows.iter().enumerate() {
             let key = format!("{prefix}:{idx}");
@@ -851,7 +919,25 @@ impl<S: Read + Write> DbProvider for RedisProvider<S> {
             }
             cmds.push(args);
         }
-        let _ = self.client.pipeline(&cmds).map_err(DbErr::from)?;
+        let replies = self.client.pipeline(&cmds).map_err(DbErr::from)?;
+        if replies.len() != cmds.len() {
+            return Err(DbErr::new(
+                DbErrorCode::InvalidSql,
+                format!(
+                    "Redis bulk_load reply count mismatch: expected {}, got {}",
+                    cmds.len(),
+                    replies.len()
+                ),
+            ));
+        }
+        for (idx, reply) in replies.iter().enumerate() {
+            if let RespValue::Error(msg) = reply {
+                return Err(DbErr::new(
+                    DbErrorCode::Other,
+                    format!("Redis bulk_load command #{idx} failed: {msg}"),
+                ));
+            }
+        }
         Ok(rows.len() as u64)
     }
 
@@ -860,7 +946,13 @@ impl<S: Read + Write> DbProvider for RedisProvider<S> {
     }
 
     fn commit(&mut self) -> Result<(), DbErr> {
-        self.client.exec().map_err(DbErr::from).map(|_| ())
+        match self.client.exec().map_err(DbErr::from)? {
+            Some(_) => Ok(()),
+            None => Err(DbErr::new(
+                DbErrorCode::Constraint,
+                "Redis EXEC aborted by WATCH conflict",
+            )),
+        }
     }
 
     fn rollback(&mut self) -> Result<(), DbErr> {

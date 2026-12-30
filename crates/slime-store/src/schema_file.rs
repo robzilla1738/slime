@@ -109,14 +109,21 @@ pub fn parse_schema_sql(sql: &str) -> Result<SchemaFile, SqlCheckError> {
             continue;
         };
         if kw1 == "CREATE" {
-            let upper = stmt.to_ascii_uppercase();
             let Some(kw2) = toks.get(1).map(|s| s.to_ascii_uppercase()) else {
                 return Err(err("incomplete CREATE statement in schema file"));
             };
             if kw2 == "TABLE" || kw2 == "TEMP" || kw2 == "TEMPORARY" {
+                let mut kw_idx = if kw2 == "TEMP" || kw2 == "TEMPORARY" { 3 } else { 2 };
+                let if_not_exists = toks.get(kw_idx).is_some_and(|s| s.eq_ignore_ascii_case("IF"))
+                    && toks.get(kw_idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("NOT"))
+                    && toks.get(kw_idx + 2).is_some_and(|s| s.eq_ignore_ascii_case("EXISTS"));
+                if if_not_exists {
+                    kw_idx += 3;
+                }
+                let _ = kw_idx;
                 let (tbl, pks, fks) = parse_create_table_full(&stmt)?;
                 if schema.tables.iter().any(|t| t.name == tbl.name) {
-                    if !upper.contains("IF NOT EXISTS") {
+                    if !if_not_exists {
                         return Err(err(format!("duplicate table `{}` in schema file", tbl.name)));
                     }
                     continue;
@@ -134,9 +141,9 @@ pub fn parse_schema_sql(sql: &str) -> Result<SchemaFile, SqlCheckError> {
         } else if kw1 == "ALTER" {
             apply_alter_table(&mut schema, &stmt)?;
         } else if kw1 == "DROP" {
-            let mut idx = 1usize;
-            if toks.get(idx).is_some_and(|s| s.eq_ignore_ascii_case("TABLE")) {
-                idx += 1;
+            let target = toks.get(1).map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+            if target == "TABLE" {
+                let mut idx = 2usize;
                 if toks.get(idx).is_some_and(|s| s.eq_ignore_ascii_case("IF"))
                     && toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("EXISTS"))
                 {
@@ -150,6 +157,20 @@ pub fn parse_schema_sql(sql: &str) -> Result<SchemaFile, SqlCheckError> {
                 schema.primary_keys.remove(&tname);
                 schema.indexes.retain(|ix| ix.table != tname);
                 schema.foreign_keys.retain(|fk| fk.table != tname);
+            } else if target == "INDEX" {
+                let mut idx = 2usize;
+                if toks.get(idx).is_some_and(|s| s.eq_ignore_ascii_case("IF"))
+                    && toks.get(idx + 1).is_some_and(|s| s.eq_ignore_ascii_case("EXISTS"))
+                {
+                    idx += 2;
+                }
+                let Some(iname) = toks.get(idx) else {
+                    return Err(err("expected index name in DROP INDEX"));
+                };
+                let iname = strip_ident_quotes(iname);
+                schema.indexes.retain(|ix| ix.name != iname);
+            } else {
+                return Err(err(format!("unsupported DROP target `{target}` in schema file")));
             }
         } else if kw1 == "PRAGMA" || kw1 == "SET" {
             // Allow dialect preamble lines inside project schema files.
@@ -376,6 +397,14 @@ fn parse_column_def(
         .ok_or_else(|| err(format!("expected column type for `{col}`")))?;
     *pos += 1;
     let ty = map_sql_type_name(ty_tok)?;
+    // Handle multi-word types like `CHARACTER VARYING(100)` or `DOUBLE PRECISION`
+    // before skipping the optional `(len)` / `(prec, scale)` modifier.
+    if toks
+        .get(*pos)
+        .is_some_and(|s| s.eq_ignore_ascii_case("PRECISION") || s.eq_ignore_ascii_case("VARYING"))
+    {
+        *pos += 1;
+    }
     if toks.get(*pos).map(String::as_str) == Some("(") {
         let mut depth = 0usize;
         while let Some(t) = toks.get(*pos) {
@@ -389,12 +418,6 @@ fn parse_column_def(
                 }
             }
         }
-    }
-    if toks
-        .get(*pos)
-        .is_some_and(|s| s.eq_ignore_ascii_case("PRECISION") || s.eq_ignore_ascii_case("VARYING"))
-    {
-        *pos += 1;
     }
     if toks
         .get(*pos)

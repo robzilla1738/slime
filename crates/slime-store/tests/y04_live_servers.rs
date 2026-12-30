@@ -91,7 +91,7 @@ fn run_product_tx_suite(provider: &mut dyn DbProvider, placeholder: &str) {
     let loaded = provider
         .bulk_load("y04_orders", &["id", "sku", "qty", "idemp_key"], &bulk)
         .expect("bulk load 10k");
-    assert!(loaded == 10_000 || loaded == 0); // some drivers report per-tx total differently
+    assert_eq!(loaded, 10_000, "bulk_load must report all 10,000 inserted rows");
 
     // Stream large result and cancel after 25 rows.
     let cancel = CancelToken::new();
@@ -120,22 +120,95 @@ fn live_sqlite_full_lifecycle_streaming_cancel_pool_and_zero_db_replay() {
         let p = SqliteProvider::open(&db_path).expect("open sqlite");
         let mut rec = RecordingProvider::new(p);
         run_product_tx_suite(&mut rec, "?");
-        let (mut p_after, _rec_log) = rec.into_parts();
-        if !p_after.is_broken() {
-            let expected = StructSchema {
-                name: "y04_orders".into(),
-                fields: vec![
-                    SchemaField { name: "id".into(), ty: FieldType::I64, nullable: false, default_val: None },
-                    SchemaField { name: "sku".into(), ty: FieldType::I64, nullable: false, default_val: None },
-                    SchemaField { name: "qty".into(), ty: FieldType::I64, nullable: false, default_val: None },
-                    SchemaField { name: "idemp_key".into(), ty: FieldType::Text, nullable: false, default_val: None },
+        let (_p_after, _rec_log) = rec.into_parts();
+    }
+
+    // Reopen fresh SQLite session after the cancelled stream killed the previous child so
+    // schema drift checking, binary BLOB round-trip, UTF-8/emoji, TINYINT parity, and
+    // comment-aware parameter binding ALWAYS execute (zero dead code).
+    {
+        let mut p_check = SqliteProvider::open(&db_path).expect("reopen sqlite");
+        let expected = StructSchema {
+            name: "y04_orders".into(),
+            fields: vec![
+                SchemaField { name: "id".into(), ty: FieldType::I64, nullable: false, default_val: None },
+                SchemaField { name: "sku".into(), ty: FieldType::I64, nullable: false, default_val: None },
+                SchemaField { name: "qty".into(), ty: FieldType::I64, nullable: false, default_val: None },
+                SchemaField { name: "idemp_key".into(), ty: FieldType::Text, nullable: false, default_val: None },
+            ],
+        };
+        p_check.check_schema(&expected).expect("sqlite schema match");
+        let mut bad = expected;
+        bad.fields[1].ty = FieldType::Text;
+        assert!(p_check.check_schema(&bad).is_err(), "sqlite schema mismatch must fail");
+
+        // Round 2: BLOBs, empty BLOB, UTF-8, emoji, embedded newline, single quote, NULL, F64.
+        p_check
+            .exec(
+                "CREATE TABLE y04_types (id INTEGER PRIMARY KEY, flag TINYINT NOT NULL, note TEXT, raw BLOB, score REAL)",
+                &[],
+            )
+            .expect("create y04_types");
+        let raw_bytes = vec![0x00u8, 0x01, 0xff, 0xfe];
+        let note_str = "café hi 😀!\nit's ok";
+        p_check
+            .exec(
+                "INSERT INTO y04_types (id, flag, note, raw, score) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    DbValue::I64(1),
+                    DbValue::Bool(true),
+                    DbValue::Text(note_str.into()),
+                    DbValue::Bytes(raw_bytes.clone()),
+                    DbValue::F64(3.25),
                 ],
-            };
-            assert!(p_after.check_schema(&expected).is_ok());
-            let mut bad = expected;
-            bad.fields[1].ty = FieldType::Text;
-            assert!(p_after.check_schema(&bad).is_err());
-        }
+            )
+            .expect("insert y04_types row 1");
+        p_check
+            .exec(
+                "INSERT INTO y04_types (id, flag, note, raw, score) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    DbValue::I64(2),
+                    DbValue::Bool(false),
+                    DbValue::Null,
+                    DbValue::Bytes(Vec::new()),
+                    DbValue::Null,
+                ],
+            )
+            .expect("insert y04_types row 2");
+        let rows = p_check
+            .query("SELECT id, flag, note, raw, score FROM y04_types ORDER BY id", &[])
+            .expect("select y04_types");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].values[2], DbValue::Text(note_str.into()));
+        assert_eq!(rows[0].values[3], DbValue::Bytes(raw_bytes.clone()));
+        assert_eq!(rows[0].values[4], DbValue::F64(3.25));
+        assert_eq!(rows[1].values[2], DbValue::Null);
+        assert_eq!(rows[1].values[3], DbValue::Bytes(Vec::new()));
+
+        let mut scur = p_check
+            .query_stream("SELECT note, raw FROM y04_types WHERE id = ?", &[DbValue::I64(1)], 1, CancelToken::new())
+            .expect("stream y04_types");
+        let srow = scur.next_row().expect("srow").expect("present");
+        assert_eq!(srow.values[0], DbValue::Text(note_str.into()));
+        assert_eq!(srow.values[1], DbValue::Bytes(raw_bytes));
+        assert!(scur.next_row().expect("eof").is_none());
+        scur.close();
+
+        // TINYINT schema parity between schema_file.rs and sqlite_adapter.rs.
+        let expected_types = parse_schema_sql(
+            "CREATE TABLE y04_types (id INTEGER PRIMARY KEY, flag TINYINT NOT NULL, note TEXT, raw BLOB, score REAL);",
+        )
+        .expect("parse y04_types");
+        p_check.check_schema(&expected_types.tables[0]).expect("TINYINT must match Bool");
+
+        // bind_sqlite_params UTF-8 literal + comments + quoted ident + unused param rejection.
+        let bound_row = p_check
+            .query("SELECT 'café', 1 -- ?\n + /* ? */ ?, \"?\"", &[DbValue::I64(41)])
+            .expect("comment/quote-safe bind");
+        assert_eq!(bound_row[0].values[0], DbValue::Text("café".into()));
+        assert_eq!(bound_row[0].values[1], DbValue::I64(42));
+        assert_eq!(bound_row[0].values[2], DbValue::Text("?".into()));
+        assert!(p_check.query("SELECT ?", &[DbValue::I64(1), DbValue::I64(2)]).is_err());
     }
 
     // Reopen via bounded pool (max_size = 1), verify timeout & recovery + recording replay with DB deleted!
@@ -178,6 +251,20 @@ fn live_postgres_full_y04_suite() {
     let mut provider = PgProvider::new(client);
     run_product_tx_suite(&mut provider, "$1");
 
+    let expected = StructSchema {
+        name: "y04_orders".into(),
+        fields: vec![
+            SchemaField { name: "id".into(), ty: FieldType::I64, nullable: false, default_val: None },
+            SchemaField { name: "sku".into(), ty: FieldType::I64, nullable: false, default_val: None },
+            SchemaField { name: "qty".into(), ty: FieldType::I64, nullable: false, default_val: None },
+            SchemaField { name: "idemp_key".into(), ty: FieldType::Text, nullable: false, default_val: None },
+        ],
+    };
+    provider.check_schema(&expected).expect("PG schema match");
+    let mut bad = expected;
+    bad.fields[1].ty = FieldType::Text;
+    assert!(provider.check_schema(&bad).is_err(), "PG schema mismatch must fail");
+
     // Pool cap test against live Postgres.
     let cfg = slime_store::PgConnectConfig {
         addr,
@@ -209,6 +296,68 @@ fn live_mysql_full_y04_suite() {
 
     let mut provider = MysqlProvider::new(client);
     run_product_tx_suite(&mut provider, "?");
+
+    let expected = StructSchema {
+        name: "y04_orders".into(),
+        fields: vec![
+            SchemaField { name: "id".into(), ty: FieldType::I64, nullable: false, default_val: None },
+            SchemaField { name: "sku".into(), ty: FieldType::I64, nullable: false, default_val: None },
+            SchemaField { name: "qty".into(), ty: FieldType::I64, nullable: false, default_val: None },
+            SchemaField { name: "idemp_key".into(), ty: FieldType::Text, nullable: false, default_val: None },
+        ],
+    };
+    provider.check_schema(&expected).expect("MySQL schema match");
+    let mut bad = expected;
+    bad.fields[1].ty = FieldType::Text;
+    assert!(provider.check_schema(&bad).is_err(), "MySQL schema mismatch must fail");
+
+    // Round 2: live TEXT vs VARBINARY vs BLOB vs utf8mb4_bin, UTF-8 + \' binding, and bulk_load rollback.
+    provider.exec("DROP TABLE IF EXISTS y04_types", &[]).expect("drop y04_types");
+    provider
+        .exec(
+            "CREATE TABLE y04_types (id BIGINT PRIMARY KEY, t TEXT NOT NULL, tb TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, vb VARBINARY(16) NOT NULL, bl BLOB NOT NULL)",
+            &[],
+        )
+        .expect("create mysql y04_types");
+    let raw_vb = vec![0x00u8, 0xfe, 0xff, 0x01];
+    let raw_bl = vec![0xdeu8, 0xad, 0xbe, 0xef];
+    provider
+        .exec(
+            "INSERT INTO y04_types (id, t, tb, vb, bl) VALUES (?, ?, ?, ?, ?)",
+            &[
+                DbValue::I64(1),
+                DbValue::Text("hello".into()),
+                DbValue::Text("café".into()),
+                DbValue::Bytes(raw_vb.clone()),
+                DbValue::Bytes(raw_bl.clone()),
+            ],
+        )
+        .expect("insert mysql y04_types");
+    let typed = provider
+        .query("SELECT t, tb, vb, bl FROM y04_types WHERE id = ?", &[DbValue::I64(1)])
+        .expect("select mysql y04_types");
+    assert_eq!(typed[0].values[0], DbValue::Text("hello".into()));
+    assert_eq!(typed[0].values[1], DbValue::Text("café".into()));
+    assert_eq!(typed[0].values[2], DbValue::Bytes(raw_vb));
+    assert_eq!(typed[0].values[3], DbValue::Bytes(raw_bl));
+
+    let bound = provider
+        .query("SELECT 'it\\'s ?', 'café', ?", &[DbValue::I64(7)])
+        .expect("mysql bind escaped quote and utf8");
+    assert_eq!(bound[0].values[0], DbValue::Text("it's ?".into()));
+    assert_eq!(bound[0].values[1], DbValue::Text("café".into()));
+    assert_eq!(bound[0].values[2], DbValue::I64(7));
+    assert!(provider.query("SELECT ?", &[DbValue::I64(1), DbValue::I64(2)]).is_err());
+
+    provider.exec("DROP TABLE IF EXISTS y04_bulk_rb", &[]).expect("drop y04_bulk_rb");
+    provider
+        .exec("CREATE TABLE y04_bulk_rb (id BIGINT PRIMARY KEY)", &[])
+        .expect("create y04_bulk_rb");
+    let mut bad_bulk: Vec<Vec<DbValue>> = (0i64..260).map(|i| vec![DbValue::I64(i)]).collect();
+    bad_bulk.push(vec![DbValue::I64(0)]); // duplicate PK in chunk 2 must roll back chunk 1
+    assert!(provider.bulk_load("y04_bulk_rb", &["id"], &bad_bulk).is_err());
+    let cnt = provider.query("SELECT COUNT(*) FROM y04_bulk_rb", &[]).expect("count rb");
+    assert_eq!(cnt[0].values[0], DbValue::I64(0), "bulk_load chunk-2 error must roll back chunk 1");
 
     let pool = MysqlPool::new(addr, user, pass, db, Some(Duration::from_secs(5)), 1).expect("mysql pool");
     let _c1 = pool.acquire(Duration::from_secs(2)).expect("c1");
@@ -242,6 +391,19 @@ fn live_redis_full_y04_suite() {
     let xid = c.xadd(b"y04:stream", b"order", b"101").expect("xadd");
     assert!(!xid.is_empty());
     drop(c);
+
+    // Round 2: WATCH conflict abort must return Err from RedisProvider::commit and leave value untouched.
+    let mut watcher = RedisClient::connect(addr, Some(Duration::from_secs(5))).expect("watcher");
+    watcher.set(b"y04:watch", b"v0", Some(60)).expect("seed watch");
+    watcher.command(&[b"WATCH", b"y04:watch"]).expect("WATCH");
+    let mut racer = RedisClient::connect(addr, Some(Duration::from_secs(5))).expect("racer");
+    racer.set(b"y04:watch", b"v_race", Some(60)).expect("race write");
+    let mut wprov = RedisProvider::new(watcher);
+    wprov.begin().expect("multi");
+    wprov.exec("SET y04:watch v_tx", &[]).expect("queue set");
+    let watch_err = wprov.commit().expect_err("WATCH conflict must return Err");
+    assert_eq!(watch_err.code, slime_store::DbErrorCode::Constraint);
+    assert_eq!(racer.get(b"y04:watch").expect("get watch"), Some(b"v_race".to_vec()));
 
     // Zero-DB replay check via RedisProvider.
     let rc = RedisClient::connect(addr, Some(Duration::from_secs(5))).expect("rc");
