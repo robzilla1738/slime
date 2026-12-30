@@ -71,8 +71,6 @@ static void parse_shortcut(
             key = @" ";
         } else if ([lower isEqualToString:@"backspace"] || [lower isEqualToString:@"delete"]) {
             key = @"\x7f";
-        } else if (lower.length == 1) {
-            key = lower;
         } else {
             key = lower;
         }
@@ -178,7 +176,6 @@ slime_io_err_t slime_menu_macos_set(
             }
 
             NSString *title = [NSString stringWithUTF8String:it->label];
-            if (!title) return SLIME_IO_ERR_INVALID_INPUT;
 
             NSString *key = @"";
             NSEventModifierFlags mods = 0;

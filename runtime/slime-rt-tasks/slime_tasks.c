@@ -197,7 +197,7 @@ typedef struct st_fiber_t st_fiber_t;
 typedef struct st_task_entry_t {
     slime_task_id_t id;
     slime_task_scope_t *scope;
-    st_task_status_t status;
+    _Atomic uint32_t status;
     uint8_t woken;
     uint8_t wg_color;
     bool use_fiber;
@@ -211,6 +211,7 @@ typedef struct st_task_entry_t {
     void *task_ctx;
     void (*discard)(void *);
     size_t last_worker;
+    uint32_t wait_idx;
     /* Entries stay at a stable address until their final poll retires. */
     struct st_task_entry_t *slot_next;
     struct st_task_entry_t *scope_prev;
@@ -223,8 +224,11 @@ typedef struct st_queue_t {
     st_mutex_t mu;
     st_task_entry_t *head;
     st_task_entry_t *tail;
-    /* Keep one hot stack per worker. Explicit stepping can share queue zero. */
+    /* Keep bounded hot stacks per worker (default cap 1 via spare_fiber). */
     _Atomic(st_fiber_t *) spare_fiber;
+    st_fiber_t **extra_fibers;
+    size_t extra_fibers_len;
+    size_t extra_fibers_cap;
     _Atomic uint8_t nonempty;
     bool waiting;
 #if defined(__linux__)
@@ -289,10 +293,23 @@ struct slime_task_pool_t {
     uint64_t next_task_id;
     uint64_t next_sync_id;
     uint64_t cancel_seq;
+    uint64_t next_worker_seq;
     size_t next_worker;
     size_t parked_count;
     size_t retiring;
     size_t waiting_workers;
+    _Atomic uint8_t shutdown_flag;
+    _Atomic uint64_t ready_gen_atomic;
+    _Atomic uint64_t earliest_timer_atomic;
+    _Atomic size_t timer_scan_active;
+    _Atomic size_t waiting_workers_atomic;
+    _Atomic size_t ready_count;
+    _Atomic size_t running_count;
+    _Atomic size_t waiting_permit_count;
+    _Atomic size_t reserved_stack_bytes;
+    _Atomic size_t fiber_cache_count;
+    _Atomic size_t fiber_cache_cap;
+    size_t fiber_stack_bytes;
 
     st_task_entry_t *inline_slots[ST_INLINE_SLOTS];
     st_task_entry_t **slots; /* bucket heads for live tasks, guarded by mu */
@@ -365,7 +382,8 @@ struct slime_task_pool_t {
     st_cond_t blk_cv;
     bool blk_stop;
     size_t max_admission;
-    size_t active_cpu;
+    _Atomic size_t active_cpu_atomic;
+    _Atomic uint32_t blk_engaged;
     size_t cpu_waiters;
     size_t active_blocking;
     size_t blk_helper_count;
@@ -388,6 +406,7 @@ struct st_fiber_t {
     void *worker_fiber;
     slime_task_id_t tid;
     slime_task_pool_t *pool;
+    size_t stack_bytes;
     slime_task_frame_t *frame;
     slime_task_step_fn step;
     void *task_ctx;
@@ -413,30 +432,94 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
     }
 }
 
-static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
+static void st_fiber_free(st_fiber_t *f);
+
+static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
+    st_queue_t *worker = &pool->queues[widx];
+    size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
+    if (f) {
+        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+    } else if (cache_cap > 1u) {
+        st_mutex_lock(&worker->mu);
+        if (worker->extra_fibers_len > 0u) {
+            f = worker->extra_fibers[--worker->extra_fibers_len];
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        }
+        st_mutex_unlock(&worker->mu);
+    }
+    if (f && f->stack_bytes != want_stack) {
+        st_fiber_free(f);
+        f = NULL;
+    }
     if (!f) {
+        size_t stack_sz = want_stack;
         f = (st_fiber_t *)calloc(1, sizeof(st_fiber_t));
         if (!f) return NULL;
-        f->handle = CreateFiberEx(0, 256u * 1024u, FIBER_FLAG_FLOAT_SWITCH, st_fiber_trampoline, f);
+        f->handle = CreateFiberEx(0, stack_sz, FIBER_FLAG_FLOAT_SWITCH, st_fiber_trampoline, f);
         if (!f->handle) {
             free(f);
             return NULL;
         }
+        f->pool = pool;
+        f->stack_bytes = stack_sz;
+        atomic_fetch_add_explicit(&pool->reserved_stack_bytes, stack_sz, memory_order_relaxed);
     }
     f->done = false;
     f->result = SLIME_POLL_COMPLETED;
     return f;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
+#else
 static void st_fiber_free(st_fiber_t *f) {
+#endif
     if (!f) return;
+    if (f->pool) {
+        atomic_fetch_sub_explicit(&f->pool->reserved_stack_bytes, f->stack_bytes, memory_order_relaxed);
+    }
     DeleteFiber(f->handle);
     free(f);
 }
 
-static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
+static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
+    if (!f) return;
+    st_queue_t *worker = &pool->queues[widx];
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
+    if (cache_cap == 0u) {
+        st_fiber_free(f);
+        return;
+    }
     st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
+    if (!old) {
+        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        return;
+    }
+    if (cache_cap > 1u) {
+        bool stored = false;
+        st_mutex_lock(&worker->mu);
+        size_t max_extra = cache_cap - 1u;
+        if (worker->extra_fibers_len < max_extra) {
+            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
+                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
+                if (nc > max_extra) nc = max_extra;
+                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
+                if (grown) {
+                    worker->extra_fibers = grown;
+                    worker->extra_fibers_cap = nc;
+                }
+            }
+            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
+                worker->extra_fibers[worker->extra_fibers_len++] = old;
+                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                stored = true;
+            }
+        }
+        st_mutex_unlock(&worker->mu);
+        if (stored) return;
+    }
     st_fiber_free(old);
 }
 
@@ -493,6 +576,7 @@ struct st_fiber_t {
     st_fiber_ctx_t worker_ctx;
     void *map_base;
     size_t map_size;
+    size_t guard_bytes;
     uintptr_t stack_top;
     slime_task_id_t tid;
     slime_task_pool_t *pool;
@@ -510,6 +594,140 @@ struct st_fiber_t {
 };
 
 static _Thread_local st_fiber_t *st_cur_fiber = NULL;
+
+#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
+#include <signal.h>
+static pthread_once_t st_guard_once = PTHREAD_ONCE_INIT;
+static pthread_key_t st_altstack_key;
+static struct sigaction st_prev_sigsegv;
+static struct sigaction st_prev_sigbus;
+static _Atomic uint8_t st_guard_installed = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) char *st_append_str(char *dst, const char *end, const char *s) {
+#else
+static char *st_append_str(char *dst, const char *end, const char *s) {
+#endif
+    if (!s) return dst;
+    while (*s && dst < end) *dst++ = *s++;
+    return dst;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) char *st_append_u64(char *dst, const char *end, uint64_t v) {
+#else
+static char *st_append_u64(char *dst, const char *end, uint64_t v) {
+#endif
+    char tmp[24];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0 && dst < end) *dst++ = tmp[--n];
+    return dst;
+}
+
+static void st_chain_signal(const struct sigaction *prev, int sig, siginfo_t *info, void *uc) {
+    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, info, uc);
+        return;
+    }
+    if (prev && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void st_guard_sigaction(int sig, siginfo_t *info, void *uc) {
+    st_fiber_t *f = st_cur_fiber;
+    if (f && f->map_base && f->guard_bytes > 0 && info) {
+        uintptr_t addr = (uintptr_t)info->si_addr;
+        uintptr_t base = (uintptr_t)f->map_base;
+        if (addr >= base && addr < base + f->guard_bytes) {
+            char msg[320];
+            char *p = msg;
+            char *end = msg + sizeof(msg) - 1;
+            const char *site = (f->frame && f->frame->call_site && f->frame->call_site[0])
+                ? f->frame->call_site : "<unknown>";
+            size_t stack_sz = f->map_size > f->guard_bytes ? (f->map_size - f->guard_bytes) : 0;
+            p = st_append_str(p, end, "slime task stack overflow: task=");
+            p = st_append_u64(p, end, f->tid);
+            p = st_append_str(p, end, " call_site=");
+            p = st_append_str(p, end, site);
+            p = st_append_str(p, end, " stack_bytes=");
+            p = st_append_u64(p, end, (uint64_t)stack_sz);
+            p = st_append_str(p, end, " guard_bytes=");
+            p = st_append_u64(p, end, (uint64_t)f->guard_bytes);
+            if (p < end) *p++ = '\n';
+            ssize_t ignored = write(STDERR_FILENO, msg, (size_t)(p - msg));
+            (void)ignored;
+            _exit(134);
+        }
+    }
+    st_chain_signal(sig == SIGBUS ? &st_prev_sigbus : &st_prev_sigsegv, sig, info, uc);
+}
+
+static void st_altstack_free(void *ptr) {
+    if (!ptr) return;
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && cur.ss_sp == ptr && !(cur.ss_flags & SS_DISABLE)) {
+        stack_t dis;
+        memset(&dis, 0, sizeof(dis));
+        dis.ss_flags = SS_DISABLE;
+        (void)sigaltstack(&dis, NULL);
+    }
+    free(ptr);
+}
+
+static void st_guard_init_once(void) {
+    if (pthread_key_create(&st_altstack_key, st_altstack_free) != 0) {
+        return;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = st_guard_sigaction;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, &st_prev_sigsegv);
+    (void)sigaction(SIGBUS, &sa, &st_prev_sigbus);
+    atomic_store_explicit(&st_guard_installed, 1, memory_order_release);
+}
+
+static void st_ensure_guard_altstack(void) {
+    (void)pthread_once(&st_guard_once, st_guard_init_once);
+    if (!atomic_load_explicit(&st_guard_installed, memory_order_acquire)) {
+        return;
+    }
+    if (pthread_getspecific(st_altstack_key) != NULL) {
+        return;
+    }
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) && cur.ss_size >= (size_t)SIGSTKSZ) {
+        return;
+    }
+    size_t sz = (size_t)SIGSTKSZ < 32768u ? 32768u : (size_t)SIGSTKSZ;
+    void *mem = malloc(sz);
+    if (!mem) return;
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = mem;
+    ss.ss_size = sz;
+    if (sigaltstack(&ss, NULL) == 0) {
+        (void)pthread_setspecific(st_altstack_key, mem);
+    } else {
+        free(mem);
+    }
+}
+#else
+static void st_ensure_guard_altstack(void) {}
+#endif
 
 static __attribute__((noinline)) st_fiber_t *st_get_cur_fiber(void) {
     st_fiber_t *p = st_cur_fiber;
@@ -618,12 +836,71 @@ static void st_fiber_trampoline(void) {
 #endif
 }
 
-static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
+static size_t st_fiber_resident_bytes(const st_fiber_t *f) {
+    if (!f || !f->map_base || f->map_size <= f->guard_bytes) {
+        return 0;
+    }
+#if defined(__linux__) || defined(__APPLE__)
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = (ps > 0) ? (size_t)ps : 4096u;
+    size_t stack_sz = f->map_size - f->guard_bytes;
+    size_t pages = (stack_sz + page - 1u) / page;
+    unsigned char vec_buf[256];
+    unsigned char *vec = pages <= sizeof(vec_buf) ? vec_buf : (unsigned char *)malloc(pages);
+    if (!vec) return 0;
+    size_t resident = 0;
+#if defined(__APPLE__)
+    int rc = mincore((caddr_t)((uintptr_t)f->map_base + f->guard_bytes), stack_sz, (char *)vec);
+#else
+    int rc = mincore((void *)((uintptr_t)f->map_base + f->guard_bytes), stack_sz, vec);
+#endif
+    if (rc == 0) {
+        for (size_t i = 0; i < pages; i++) {
+            if (vec[i] & 1u) resident += page;
+        }
+    }
+    if (vec != vec_buf) free(vec);
+    return resident;
+#else
+    return 0;
+#endif
+}
+
+static size_t st_align_stack_size(size_t requested) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = (ps > 0) ? (size_t)ps : 4096u;
+    if (requested == 0u || requested > SIZE_MAX - (2u * page - 1u)) return 0u;
+    size_t min_sz = page * 4u;
+    if (min_sz < 65536u) min_sz = 65536u;
+    size_t sz = requested < min_sz ? min_sz : requested;
+    return (sz + page - 1u) & ~(page - 1u);
+}
+
+static void st_fiber_free(st_fiber_t *f);
+
+static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
+    st_queue_t *worker = &pool->queues[widx];
+    size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
+    if (f) {
+        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+    } else if (cache_cap > 1u) {
+        st_mutex_lock(&worker->mu);
+        if (worker->extra_fibers_len > 0u) {
+            f = worker->extra_fibers[--worker->extra_fibers_len];
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        }
+        st_mutex_unlock(&worker->mu);
+    }
+    if (f && f->map_size - f->guard_bytes != want_stack) {
+        st_fiber_free(f);
+        f = NULL;
+    }
     if (!f) {
         long ps = sysconf(_SC_PAGESIZE);
         size_t guard = (ps > 0) ? (size_t)ps : 4096u;
-        size_t stack_sz = 256u * 1024u;
+        size_t stack_sz = want_stack;
         size_t total = guard + stack_sz;
         void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) {
@@ -640,10 +917,14 @@ static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
         }
         f->map_base = base;
         f->map_size = total;
+        f->guard_bytes = guard;
+        f->pool = pool;
         f->stack_top = ((uintptr_t)base + total) & ~(uintptr_t)15u;
+        atomic_fetch_add_explicit(&pool->reserved_stack_bytes, total, memory_order_relaxed);
 #if defined(ST_SANITIZER_TSAN)
         f->tsan_fiber = __tsan_create_fiber(0);
         if (!f->tsan_fiber) {
+            atomic_fetch_sub_explicit(&pool->reserved_stack_bytes, total, memory_order_relaxed);
             munmap(base, total);
             free(f);
             return NULL;
@@ -653,10 +934,8 @@ static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
     memset(&f->ctx, 0, sizeof(f->ctx));
 #if defined(ST_SANITIZER_ASAN)
     memset(&f->worker_ctx, 0, sizeof(f->worker_ctx));
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t guard = (ps > 0) ? (size_t)ps : 4096u;
-    f->ctx.san_stack_bottom = (const void *)((uintptr_t)f->map_base + guard);
-    f->ctx.san_stack_size = f->map_size - guard;
+    f->ctx.san_stack_bottom = (const void *)((uintptr_t)f->map_base + f->guard_bytes);
+    f->ctx.san_stack_size = f->map_size - f->guard_bytes;
 #endif
 #if defined(__aarch64__)
     f->ctx.r[11] = (uint64_t)(uintptr_t)st_fiber_trampoline;
@@ -672,7 +951,11 @@ static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
     return f;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
+#else
 static void st_fiber_free(st_fiber_t *f) {
+#endif
     if (!f) {
         return;
     }
@@ -683,13 +966,50 @@ static void st_fiber_free(st_fiber_t *f) {
     }
 #endif
     if (f->map_base) {
+        if (f->pool) {
+            atomic_fetch_sub_explicit(&f->pool->reserved_stack_bytes, f->map_size, memory_order_relaxed);
+        }
         munmap(f->map_base, f->map_size);
     }
     free(f);
 }
 
-static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
+static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
+    if (!f) return;
+    st_queue_t *worker = &pool->queues[widx];
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
+    if (cache_cap == 0u) {
+        st_fiber_free(f);
+        return;
+    }
     st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
+    if (!old) {
+        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        return;
+    }
+    if (cache_cap > 1u) {
+        bool stored = false;
+        st_mutex_lock(&worker->mu);
+        size_t max_extra = cache_cap - 1u;
+        if (worker->extra_fibers_len < max_extra) {
+            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
+                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
+                if (nc > max_extra) nc = max_extra;
+                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
+                if (grown) {
+                    worker->extra_fibers = grown;
+                    worker->extra_fibers_cap = nc;
+                }
+            }
+            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
+                worker->extra_fibers[worker->extra_fibers_len++] = old;
+                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                stored = true;
+            }
+        }
+        st_mutex_unlock(&worker->mu);
+        if (stored) return;
+    }
     st_fiber_free(old);
 }
 #else
@@ -878,14 +1198,23 @@ static void task_free(st_task_entry_t *e) {
     free(e);
 }
 
-/* Wait-for graph helpers (caller holds pool->mu). */
-static void wg_set_wait_locked(slime_task_pool_t *pool, slime_task_id_t tid, slime_sync_id_t rid, const char *label) {
-    for (size_t i = 0; i < pool->waits_len; i++) {
-        if (pool->waits[i].task_id == tid) {
-            pool->waits[i].resource_id = rid;
-            pool->waits[i].label = label;
-            return;
-        }
+/* Wait-for graph helpers (caller holds pool->mu). O(1) via e->wait_idx. */
+#if defined(__GNUC__) || defined(__clang__)
+#define ST_NOINLINE __attribute__((noinline))
+#else
+#define ST_NOINLINE
+#endif
+
+static ST_NOINLINE void wg_set_wait_locked(slime_task_pool_t *pool, slime_task_id_t tid, slime_sync_id_t rid, const char *label) {
+    st_task_entry_t *e = slot_get_locked(pool, tid);
+    if (e && e->wait_idx != UINT32_MAX && (size_t)e->wait_idx < pool->waits_len
+        && pool->waits[e->wait_idx].task_id == tid) {
+        pool->waits[e->wait_idx].resource_id = rid;
+        pool->waits[e->wait_idx].label = label;
+        return;
+    }
+    if (pool->waits_len >= (size_t)UINT32_MAX) {
+        return;
     }
     if (pool->waits_len == pool->waits_cap) {
         size_t nc = pool->waits_cap == 0 ? 16 : pool->waits_cap * 2;
@@ -896,19 +1225,36 @@ static void wg_set_wait_locked(slime_task_pool_t *pool, slime_task_id_t tid, sli
         pool->waits = nw;
         pool->waits_cap = nc;
     }
-    pool->waits[pool->waits_len].task_id = tid;
-    pool->waits[pool->waits_len].resource_id = rid;
-    pool->waits[pool->waits_len].label = label;
-    pool->waits_len++;
+    uint32_t idx = (uint32_t)pool->waits_len++;
+    pool->waits[idx].task_id = tid;
+    pool->waits[idx].resource_id = rid;
+    pool->waits[idx].label = label;
+    if (e) e->wait_idx = idx;
 }
 
-static void wg_clear_wait_locked(slime_task_pool_t *pool, slime_task_id_t tid) {
-    for (size_t i = 0; i < pool->waits_len; i++) {
-        if (pool->waits[i].task_id == tid) {
-            pool->waits[i] = pool->waits[--pool->waits_len];
-            return;
+static ST_NOINLINE void wg_clear_wait_locked(slime_task_pool_t *pool, slime_task_id_t tid) {
+    st_task_entry_t *e = slot_get_locked(pool, tid);
+    size_t idx = SIZE_MAX;
+    if (e && e->wait_idx != UINT32_MAX && (size_t)e->wait_idx < pool->waits_len
+        && pool->waits[e->wait_idx].task_id == tid) {
+        idx = (size_t)e->wait_idx;
+    } else if (!e) {
+        for (size_t i = 0; i < pool->waits_len; i++) {
+            if (pool->waits[i].task_id == tid) { idx = i; break; }
         }
     }
+    if (idx == SIZE_MAX) {
+        if (e) e->wait_idx = UINT32_MAX;
+        return;
+    }
+    size_t last = --pool->waits_len;
+    if (idx != last) {
+        st_wait_edge_t moved = pool->waits[last];
+        pool->waits[idx] = moved;
+        st_task_entry_t *me = slot_get_locked(pool, moved.task_id);
+        if (me) me->wait_idx = (uint32_t)idx;
+    }
+    if (e) e->wait_idx = UINT32_MAX;
 }
 
 static void wg_add_holder_locked(slime_task_pool_t *pool, slime_sync_id_t rid, slime_task_id_t hid) {
@@ -1046,15 +1392,17 @@ typedef struct st_wakes_t {
     st_task_entry_t *last;
 } st_wakes_t;
 
-static void stage_wake_locked(st_wakes_t *wakes, slime_task_pool_t *pool, slime_task_id_t tid) {
+static ST_NOINLINE void stage_wake_locked(st_wakes_t *wakes, slime_task_pool_t *pool, slime_task_id_t tid) {
     st_task_entry_t *e = slot_get_locked(pool, tid);
     if (!e) return;
-    if (e->status == ST_RUNNING) {
+    uint32_t st = atomic_load_explicit(&e->status, memory_order_acquire);
+    if (st == ST_RUNNING) {
         e->woken = 1;
-    } else if (e->status == ST_PARKED) {
-        e->status = ST_READY;
+    } else if (st == ST_PARKED) {
+        atomic_store_explicit(&e->status, ST_READY, memory_order_release);
         e->woken = 0;
         pool->parked_count--;
+        atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
         e->ready_next = NULL;
         if (wakes->last) {
             wakes->last->ready_next = e;
@@ -1125,6 +1473,7 @@ static void pool_flush_wakes(slime_task_pool_t *pool, const size_t *ids, size_t 
 
 static void pool_notify_locked(slime_task_pool_t *pool, size_t n_woken) {
     pool->ready_gen++;
+    atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
     if (pool->waiting_workers == 0) {
         return;
     }
@@ -1163,6 +1512,7 @@ static void publish_wakes_locked(st_wakes_t *wakes, slime_task_pool_t *pool) {
         e = next;
     }
     pool->ready_gen++;
+    atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
     if (pool->waiting_workers == 0) {
         return;
     }
@@ -1208,6 +1558,7 @@ static void publish_wakes(st_wakes_t *wakes, slime_task_pool_t *pool) {
             e = next;
         }
         pool->ready_gen++;
+        atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
         if (pool->waiting_workers > 0) {
             if (n_woken == 1) {
                 single_wi = pool_claim_one_wake_locked(pool, pref);
@@ -1240,6 +1591,7 @@ static void wake_task(slime_task_pool_t *pool, slime_task_id_t tid) {
                 : (pool->next_worker++ % pool->num_workers);
             queue_push(&pool->queues[target], e);
             pool->ready_gen++;
+            atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
             single_wi = pool_claim_one_wake_locked(pool, target);
         }
         st_mutex_unlock(&pool->mu);
@@ -1287,7 +1639,7 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
     st_cond_broadcast(&pool->join_cv);
     for (st_task_entry_t *e = scope->first_task; e; e = e->scope_next) {
         e->frame.cancelled = 1;
-        if (e->status == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
+        if (atomic_load_explicit(&e->status, memory_order_acquire) == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
     }
     publish_wakes_locked(&wakes, pool);
     st_mutex_unlock(&pool->mu);
@@ -1381,7 +1733,9 @@ static bool acquire_running_locked(st_task_entry_t *e) {
         scope->running++;
         return true;
     }
-    e->status = ST_WAIT_RUN;
+    atomic_store_explicit(&e->status, ST_WAIT_RUN, memory_order_release);
+    atomic_fetch_sub_explicit(&scope->pool->ready_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope->pool->waiting_permit_count, 1, memory_order_relaxed);
     e->ready_next = NULL;
     if (scope->permit_tail) scope->permit_tail->ready_next = e;
     else scope->permit_head = e;
@@ -1399,8 +1753,10 @@ static void release_running_locked(slime_task_scope_t *scope) {
     scope->permit_head = next->ready_next;
     if (!scope->permit_head) scope->permit_tail = NULL;
     next->ready_next = NULL;
-    next->status = ST_READY;
+    atomic_store_explicit(&next->status, ST_READY, memory_order_release);
     next->permit_reserved = true;
+    atomic_fetch_sub_explicit(&scope->pool->waiting_permit_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope->pool->ready_count, 1, memory_order_relaxed);
     st_wakes_t wakes = {next, next};
     publish_wakes_locked(&wakes, scope->pool);
 }
@@ -1414,7 +1770,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 
     st_mutex_lock(&pool->mu);
     e = slot_get_locked(pool, tid);
-    if (!e || e->status != ST_READY) {
+    if (!e || atomic_load_explicit(&e->status, memory_order_acquire) != ST_READY) {
         st_mutex_unlock(&pool->mu);
         return false;
     }
@@ -1422,9 +1778,11 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_unlock(&pool->mu);
         return true;
     }
-    e->status = ST_RUNNING;
+    atomic_store_explicit(&e->status, ST_RUNNING, memory_order_release);
     e->woken = 0;
     e->last_worker = widx;
+    atomic_fetch_sub_explicit(&pool->ready_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool->running_count, 1, memory_order_relaxed);
     scope = e->scope;
     step = e->step;
     task_ctx = e->task_ctx;
@@ -1441,8 +1799,9 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         } else {
             st_fiber_t *f = e->fiber;
             if (!f) {
-                f = st_fiber_acquire(&pool->queues[widx]);
+                f = st_fiber_acquire(pool, widx);
                 if (!f) {
+                    e->frame.trap_msg = "task stack exhausted";
                     poll = SLIME_POLL_TRAPPED;
                 } else {
                     f->tid = tid;
@@ -1458,6 +1817,9 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 }
             }
             if (f) {
+#if !defined(_WIN32)
+                st_ensure_guard_altstack();
+#endif
                 st_fiber_t *prev = st_cur_fiber;
                 st_cur_fiber = f;
 #if defined(_WIN32)
@@ -1475,7 +1837,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                         st_mutex_lock(&pool->mu);
                         e->fiber = NULL;
                         st_mutex_unlock(&pool->mu);
-                        st_fiber_release(&pool->queues[widx], f);
+                        st_fiber_release(pool, widx, f);
                     } else {
                         poll = SLIME_POLL_PENDING;
                     }
@@ -1500,7 +1862,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                     st_mutex_lock(&pool->mu);
                     e->fiber = NULL;
                     st_mutex_unlock(&pool->mu);
-                    st_fiber_release(&pool->queues[widx], f);
+                    st_fiber_release(pool, widx, f);
                 } else {
                     poll = SLIME_POLL_PENDING;
                 }
@@ -1519,26 +1881,37 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
     }
 
     if (poll == SLIME_POLL_YIELDED) {
-        st_mutex_lock(&pool->mu);
-        release_running_locked(scope);
-        e->status = ST_READY;
-        st_mutex_unlock(&pool->mu);
+        atomic_fetch_sub_explicit(&pool->running_count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
+        if (scope->max_running) {
+            st_mutex_lock(&pool->mu);
+            release_running_locked(scope);
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
+            st_mutex_unlock(&pool->mu);
+        } else {
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
+        }
         queue_push(&pool->queues[widx], e);
-        st_mutex_lock(&pool->mu);
-        pool_notify_locked(pool, 1);
-        st_mutex_unlock(&pool->mu);
+        atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
+        if (__builtin_expect(atomic_load_explicit(&pool->waiting_workers_atomic, memory_order_seq_cst) > 0, 0)) {
+            st_mutex_lock(&pool->mu);
+            pool_notify_locked(pool, 1);
+            st_mutex_unlock(&pool->mu);
+        }
     } else if (poll == SLIME_POLL_PENDING) {
         bool requeue = false;
         st_mutex_lock(&pool->mu);
         release_running_locked(scope);
+        atomic_fetch_sub_explicit(&pool->running_count, 1, memory_order_relaxed);
         /* Deliver a cancellation racing this poll once. A resumed parent
          * can still need to park until cancelled children finish unwinding. */
         if ((!cancelled && e->frame.cancelled) || e->woken) {
             e->woken = 0;
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
+            atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
             requeue = true;
         } else {
-            e->status = ST_PARKED;
+            atomic_store_explicit(&e->status, ST_PARKED, memory_order_release);
             pool->parked_count++;
             if (scope->closed_world && pool->parked_count == pool->slots_len)
                 st_cond_broadcast(&pool->join_cv);
@@ -1546,11 +1919,15 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_unlock(&pool->mu);
         if (requeue) {
             queue_push(&pool->queues[widx], e);
-            st_mutex_lock(&pool->mu);
-            pool_notify_locked(pool, 1);
-            st_mutex_unlock(&pool->mu);
+            atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
+            if (__builtin_expect(atomic_load_explicit(&pool->waiting_workers_atomic, memory_order_seq_cst) > 0, 0)) {
+                st_mutex_lock(&pool->mu);
+                pool_notify_locked(pool, 1);
+                st_mutex_unlock(&pool->mu);
+            }
         }
     } else {
+        atomic_fetch_sub_explicit(&pool->running_count, 1, memory_order_relaxed);
         if (e->discard) {
             e->discard(task_ctx);
             e->discard = NULL;
@@ -1628,16 +2005,12 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
     size_t idx = wa->idx;
     free(wa);
     for (;;) {
-        st_mutex_lock(&pool->mu);
-        if (pool->shutdown) {
-            st_mutex_unlock(&pool->mu);
+        if (__builtin_expect(atomic_load_explicit(&pool->shutdown_flag, memory_order_acquire) != 0, 0)) {
             break;
         }
-        uint64_t seen_gen = pool->ready_gen;
-        uint64_t wake_at = pool->earliest_timer_ns;
-        st_mutex_unlock(&pool->mu);
-
-        if (wake_at != UINT64_MAX) {
+        uint64_t seen_gen = atomic_load_explicit(&pool->ready_gen_atomic, memory_order_seq_cst);
+        uint64_t wake_at = atomic_load_explicit(&pool->earliest_timer_atomic, memory_order_relaxed);
+        if (__builtin_expect(wake_at != UINT64_MAX, 0)) {
             uint64_t now = slime_monotonic_now_ns();
             if (now >= wake_at) {
                 slime_task_pool_fire_expired_timers(pool, now);
@@ -1645,26 +2018,35 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
         }
         slime_task_id_t tid = 0;
         if (pop_any(pool, idx, &tid)) {
-            st_mutex_lock(&pool->blk_mu);
-            pool->cpu_waiters++;
-            while (!pool->blk_stop && pool->max_admission > 0u && pool->active_cpu > 0u &&
-                   pool->active_cpu + pool->active_blocking >= pool->max_admission) {
-                st_cond_wait(&pool->blk_cv, &pool->blk_mu);
+            atomic_fetch_add_explicit(&pool->active_cpu_atomic, 1, memory_order_seq_cst);
+            bool need_blk = __builtin_expect(atomic_load_explicit(&pool->blk_engaged, memory_order_seq_cst) != 0, 0);
+            if (need_blk) {
+                st_mutex_lock(&pool->blk_mu);
+                pool->cpu_waiters++;
+                while (!pool->blk_stop && pool->max_admission > 0u) {
+                    size_t ac = atomic_load_explicit(&pool->active_cpu_atomic, memory_order_seq_cst);
+                    if (ac <= 1u || ac + pool->active_blocking <= pool->max_admission) break;
+                    atomic_fetch_sub_explicit(&pool->active_cpu_atomic, 1, memory_order_seq_cst);
+                    st_cond_wait(&pool->blk_cv, &pool->blk_mu);
+                    atomic_fetch_add_explicit(&pool->active_cpu_atomic, 1, memory_order_seq_cst);
+                }
+                pool->cpu_waiters--;
+                st_mutex_unlock(&pool->blk_mu);
             }
-            pool->cpu_waiters--;
-            pool->active_cpu++;
-            st_mutex_unlock(&pool->blk_mu);
             (void)run_one_task(pool, tid, idx);
-            st_mutex_lock(&pool->blk_mu);
-            if (pool->active_cpu > 0u) pool->active_cpu--;
-            if (pool->blk_head || pool->cpu_waiters > 0u) st_cond_broadcast(&pool->blk_cv);
-            st_mutex_unlock(&pool->blk_mu);
+            atomic_fetch_sub_explicit(&pool->active_cpu_atomic, 1, memory_order_seq_cst);
+            if (__builtin_expect(need_blk || atomic_load_explicit(&pool->blk_engaged, memory_order_seq_cst) != 0, 0)) {
+                st_mutex_lock(&pool->blk_mu);
+                if (pool->blk_head || pool->cpu_waiters > 0u) st_cond_broadcast(&pool->blk_cv);
+                st_mutex_unlock(&pool->blk_mu);
+            }
             continue;
         }
         st_mutex_lock(&pool->mu);
-        if (!pool->shutdown && pool->ready_gen == seen_gen) {
+        pool->waiting_workers++;
+        atomic_fetch_add_explicit(&pool->waiting_workers_atomic, 1, memory_order_seq_cst);
+        if (!pool->shutdown && atomic_load_explicit(&pool->ready_gen_atomic, memory_order_seq_cst) == seen_gen) {
             uint64_t dl = pool->earliest_timer_ns;
-            pool->waiting_workers++;
 #if defined(__linux__)
             st_queue_t *q = &pool->queues[idx];
             q->waiting = true;
@@ -1681,7 +2063,6 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
             st_mutex_lock(&pool->mu);
             q->waiting = false;
             atomic_store_explicit(&q->park_word, 0u, memory_order_relaxed);
-            pool->waiting_workers--;
 #else
             if (dl == UINT64_MAX) {
                 st_cond_wait(&pool->cv, &pool->mu);
@@ -1691,9 +2072,10 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
                     st_cond_wait_ns(&pool->cv, &pool->mu, dl - now);
                 }
             }
-            pool->waiting_workers--;
 #endif
         }
+        pool->waiting_workers--;
+        atomic_fetch_sub_explicit(&pool->waiting_workers_atomic, 1, memory_order_seq_cst);
         st_mutex_unlock(&pool->mu);
     }
     return (st_thread_ret_t)0;
@@ -1760,6 +2142,20 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     pool->slots_cap = ST_INLINE_SLOTS;
     pool->num_workers = pool->deterministic ? 1 : threads;
     pool->earliest_timer_ns = UINT64_MAX;
+    atomic_init(&pool->shutdown_flag, 0);
+    atomic_init(&pool->ready_gen_atomic, 0);
+    atomic_init(&pool->earliest_timer_atomic, UINT64_MAX);
+    atomic_init(&pool->timer_scan_active, 0);
+    atomic_init(&pool->waiting_workers_atomic, 0);
+    atomic_init(&pool->ready_count, 0);
+    atomic_init(&pool->running_count, 0);
+    atomic_init(&pool->waiting_permit_count, 0);
+    atomic_init(&pool->reserved_stack_bytes, 0);
+    atomic_init(&pool->fiber_cache_count, 0);
+    atomic_init(&pool->fiber_cache_cap, 1u);
+    atomic_init(&pool->active_cpu_atomic, 0);
+    atomic_init(&pool->blk_engaged, 0);
+    pool->fiber_stack_bytes = 256u * 1024u;
     pool->hook = hook;
     pool->hook_ctx = hook_ctx;
     st_mutex_init(&pool->mu);
@@ -1865,6 +2261,7 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     }
     st_mutex_lock(&pool->mu);
     pool->shutdown = true;
+    atomic_store_explicit(&pool->shutdown_flag, 1, memory_order_release);
 #if defined(__linux__)
     size_t shut_ids[64];
     size_t shut_n = pool->deterministic ? 0 : pool_claim_all_wakes_locked(pool, shut_ids, 64);
@@ -1924,7 +2321,16 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     if (pool->queues) {
         for (size_t i = 0; i < pool->num_workers; i++) {
 #if ST_HAS_FIBERS
-            st_fiber_free(atomic_load(&pool->queues[i].spare_fiber));
+            st_fiber_t *sp = atomic_exchange_explicit(&pool->queues[i].spare_fiber, NULL, memory_order_acquire);
+            if (sp) {
+                atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                st_fiber_free(sp);
+            }
+            for (size_t j = 0; j < pool->queues[i].extra_fibers_len; j++) {
+                atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                st_fiber_free(pool->queues[i].extra_fibers[j]);
+            }
+            free(pool->queues[i].extra_fibers);
 #endif
             st_mutex_destroy(&pool->queues[i].mu);
         }
@@ -1956,7 +2362,7 @@ size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
             bytes += sizeof(st_task_entry_t) + e->frame.byte_len;
             /* Running callbacks can grow their cleanup list without pool->mu. */
-            if (e->status != ST_RUNNING) {
+            if (atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
                 bytes += (size_t)e->frame.on_cancel_cap * sizeof(slime_cancel_entry_t);
             }
         }
@@ -2091,6 +2497,58 @@ bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit)
     return ok;
 }
 
+bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes) {
+    if (!pool || stack_bytes == 0u) return false;
+#if ST_HAS_FIBERS
+    size_t aligned;
+#if defined(_WIN32)
+    if (stack_bytes > SIZE_MAX - 8191u) return false;
+    aligned = (stack_bytes + 4095u) & ~(size_t)4095u;
+    if (aligned < 65536u) aligned = 65536u;
+#else
+    aligned = st_align_stack_size(stack_bytes);
+    if (aligned == 0u) return false;
+#endif
+    st_mutex_lock(&pool->mu);
+    bool ok = (pool->slots_len == 0u);
+    if (ok) pool->fiber_stack_bytes = aligned;
+    st_mutex_unlock(&pool->mu);
+    return ok;
+#else
+    (void)stack_bytes;
+    return false;
+#endif
+}
+
+bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_per_worker) {
+    if (!pool) return false;
+#if ST_HAS_FIBERS
+    atomic_store_explicit(&pool->fiber_cache_cap, max_per_worker, memory_order_release);
+    for (size_t i = 0; i < pool->num_workers; i++) {
+        st_queue_t *q = &pool->queues[i];
+        if (max_per_worker == 0u) {
+            st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
+            if (sp) {
+                atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                st_fiber_free(sp);
+            }
+        }
+        st_mutex_lock(&q->mu);
+        size_t keep_extra = max_per_worker > 1u ? (max_per_worker - 1u) : 0u;
+        while (q->extra_fibers_len > keep_extra) {
+            st_fiber_t *ev = q->extra_fibers[--q->extra_fibers_len];
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            st_fiber_free(ev);
+        }
+        st_mutex_unlock(&q->mu);
+    }
+    return true;
+#else
+    (void)max_per_worker;
+    return false;
+#endif
+}
+
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight) {
     if (!scope || !scope->pool) {
         return;
@@ -2137,7 +2595,8 @@ static slime_task_id_t task_scope_spawn_internal(
     e->frame.call_site = call_site ? call_site : "";
     atomic_init(&e->frame.cancelled, 0);
     e->scope = scope;
-    e->status = ST_READY;
+    atomic_init(&e->status, ST_READY);
+    e->wait_idx = UINT32_MAX;
     e->use_fiber = use_fiber;
     e->step = step;
     e->task_ctx = task_ctx;
@@ -2169,6 +2628,7 @@ static slime_task_id_t task_scope_spawn_internal(
     }
     slime_task_id_t id = e->id;
     scope->remaining++;
+    atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
     qidx = pool->next_worker++ % pool->num_workers;
     st_mutex_unlock(&pool->mu);
 
@@ -2183,18 +2643,22 @@ static slime_task_id_t task_scope_spawn_internal(
 
     e->last_worker = qidx;
     queue_push(&pool->queues[qidx], e);
-    st_mutex_lock(&pool->mu);
-    pool->ready_gen++;
+    atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&pool->waiting_workers_atomic, memory_order_seq_cst) > 0, 0)) {
+        st_mutex_lock(&pool->mu);
+        pool->ready_gen++;
+        atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
 #if defined(__linux__)
-    if (!pool->deterministic) {
-        int wi = pool_claim_one_wake_locked(pool, qidx);
-        st_mutex_unlock(&pool->mu);
-        if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
-        return id;
-    }
+        if (!pool->deterministic) {
+            int wi = pool_claim_one_wake_locked(pool, qidx);
+            st_mutex_unlock(&pool->mu);
+            if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
+            return id;
+        }
 #endif
-    if (pool->waiting_workers) st_cond_signal(&pool->cv);
-    st_mutex_unlock(&pool->mu);
+        if (pool->waiting_workers) st_cond_signal(&pool->cv);
+        st_mutex_unlock(&pool->mu);
+    }
     return id;
 }
 
@@ -2287,19 +2751,148 @@ slime_scope_status_t slime_task_scope_join_all(
     return deadlocked ? SLIME_SCOPE_DEADLOCK : SLIME_SCOPE_OK;
 }
 
+/* Open-addressed task_id -> uint32_t map with backward-shift deletion (no tombstones).
+ * Callers reserve before committing a waiter so pop/cancel/expire/close never allocate. */
+typedef struct st_id_slot_t {
+    slime_task_id_t key; /* 0 = empty */
+    uint32_t val;
+    uint32_t _pad;
+} st_id_slot_t;
+
+typedef struct st_id_map_t {
+    st_id_slot_t *slots;
+    size_t cap;
+    size_t len;
+} st_id_map_t;
+
+static size_t st_id_hash(slime_task_id_t k, size_t mask) {
+    uint64_t h = k * UINT64_C(0x9e3779b97f4a7c15);
+    return (size_t)(h ^ (h >> 32)) & mask;
+}
+
+static ST_NOINLINE uint32_t st_id_map_get(const st_id_map_t *m, slime_task_id_t key) {
+    if (!key || !m->cap) return UINT32_MAX;
+    size_t mask = m->cap - 1u;
+    size_t i = st_id_hash(key, mask);
+    for (;;) {
+        slime_task_id_t k = m->slots[i].key;
+        if (k == key) return m->slots[i].val;
+        if (k == 0) return UINT32_MAX;
+        i = (i + 1u) & mask;
+    }
+}
+
+static void st_id_map_put_raw(st_id_slot_t *slots, size_t cap, slime_task_id_t key, uint32_t val) {
+    size_t mask = cap - 1u;
+    size_t i = st_id_hash(key, mask);
+    for (;;) {
+        if (slots[i].key == 0 || slots[i].key == key) {
+            slots[i].key = key;
+            slots[i].val = val;
+            return;
+        }
+        i = (i + 1u) & mask;
+    }
+}
+
+static ST_NOINLINE void st_id_map_put(st_id_map_t *m, slime_task_id_t key, uint32_t val) {
+    if (!key || !m->cap) return;
+    size_t mask = m->cap - 1u;
+    size_t i = st_id_hash(key, mask);
+    for (;;) {
+        if (m->slots[i].key == key) {
+            m->slots[i].val = val;
+            return;
+        }
+        if (m->slots[i].key == 0) {
+            m->slots[i].key = key;
+            m->slots[i].val = val;
+            m->len++;
+            return;
+        }
+        i = (i + 1u) & mask;
+    }
+}
+
+static ST_NOINLINE void st_id_map_del(st_id_map_t *m, slime_task_id_t key) {
+    if (!key || !m->cap) return;
+    size_t mask = m->cap - 1u;
+    size_t i = st_id_hash(key, mask);
+    for (;;) {
+        slime_task_id_t k = m->slots[i].key;
+        if (k == 0) return;
+        if (k == key) break;
+        i = (i + 1u) & mask;
+    }
+    m->len--;
+    size_t hole = i;
+    for (;;) {
+        i = (i + 1u) & mask;
+        slime_task_id_t k = m->slots[i].key;
+        if (k == 0) {
+            m->slots[hole].key = 0;
+            m->slots[hole].val = 0;
+            return;
+        }
+        size_t home = st_id_hash(k, mask);
+        /* Move entry at i back to hole if hole lies cyclically in [home, i). */
+        if ((i > hole && (home <= hole || home > i)) ||
+            (i < hole && (home <= hole && home > i))) {
+            m->slots[hole] = m->slots[i];
+            hole = i;
+        }
+    }
+}
+
+static ST_NOINLINE bool st_id_map_reserve(st_id_map_t *m, size_t max_entries) {
+    if (max_entries == 0) return true;
+    if (max_entries > SIZE_MAX / 2u) return false;
+    size_t need = max_entries * 2u;
+    if (m->cap >= need) return true;
+    size_t nc = m->cap ? m->cap : 32u;
+    while (nc < need) {
+        if (nc > SIZE_MAX / 2u / sizeof(st_id_slot_t)) return false;
+        nc *= 2u;
+    }
+    st_id_slot_t *ns = (st_id_slot_t *)calloc(nc, sizeof(st_id_slot_t));
+    if (!ns) return false;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].key != 0) {
+            st_id_map_put_raw(ns, nc, m->slots[i].key, m->slots[i].val);
+        }
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = nc;
+    return true;
+}
+
+static void st_id_map_free(st_id_map_t *m) {
+    free(m->slots);
+    m->slots = NULL;
+    m->cap = 0;
+    m->len = 0;
+}
+
 /* Bounded & zero-capacity rendezvous MPMC channel */
 typedef struct st_chan_sender_t {
     slime_task_id_t task_id;
     uint8_t *item;
-    bool has_deadline;
     uint64_t deadline_ns;
+    uint32_t prev;
+    uint32_t next;
+    uint32_t heap_idx;
+    bool has_deadline;
 } st_chan_sender_t;
 
 typedef struct st_chan_recver_t {
     slime_task_id_t task_id;
-    bool has_deadline;
     uint64_t deadline_ns;
     uint8_t *handoff; /* Reserved only on rendezvous channels. */
+    uint32_t prev;
+    uint32_t next;
+    uint32_t heap_idx;
+    bool has_deadline;
 } st_chan_recver_t;
 
 typedef struct st_send_res_t {
@@ -2339,6 +2932,7 @@ struct slime_chan_t {
     uint64_t wait_gen;
     uint32_t os_waiters;
     uint64_t earliest_deadline_ns;
+    _Atomic uint64_t earliest_deadline_atomic;
     size_t wake_waiters;
     int wake_read_fd;
     int wake_write_fd;
@@ -2349,26 +2943,46 @@ struct slime_chan_t {
     st_blk_node_t *blk_recv_head;
     st_blk_node_t *blk_recv_tail;
     size_t blk_recv_len;
+    size_t blk_timed_count;
     uint8_t *buf;
     size_t head;
     size_t len;
     bool closed;
     uint64_t seq;
     st_chan_sender_t *send_waiters;
+    uint32_t sw_head;
+    uint32_t sw_tail;
+    uint32_t sw_free;
     size_t sw_len;
+    size_t sw_used;
     size_t sw_cap;
+    st_id_map_t sw_map;
+    uint32_t *sw_heap;
+    size_t sw_heap_len;
+    size_t sw_heap_cap;
     st_send_res_t *send_res;
     size_t sr_len;
     size_t sr_cap;
+    st_id_map_t sr_map;
     st_chan_recver_t *recv_waiters;
+    uint32_t rw_head;
+    uint32_t rw_tail;
+    uint32_t rw_free;
     size_t rw_len;
+    size_t rw_used;
     size_t rw_cap;
+    st_id_map_t rw_map;
+    uint32_t *rw_heap;
+    size_t rw_heap_len;
+    size_t rw_heap_cap;
     st_recv_handoff_t *recv_handoffs;
     size_t rh_len;
     size_t rh_cap;
+    st_id_map_t rh_map;
     slime_task_id_t *recv_timed_out;
     size_t rto_len;
     size_t rto_cap;
+    st_id_map_t rto_map;
     size_t peak_len;
     size_t peak_send_waiters;
     size_t peak_recv_waiters;
@@ -2381,6 +2995,11 @@ struct slime_chan_t {
     size_t in_timer_scan;
     bool destroying;
 };
+
+static void chan_set_earliest_locked(slime_chan_t *c, uint64_t dl) {
+    c->earliest_deadline_ns = dl;
+    atomic_store_explicit(&c->earliest_deadline_atomic, dl, memory_order_seq_cst);
+}
 
 static void chan_notify_locked(slime_chan_t *c) {
     c->wait_gen++;
@@ -2411,22 +3030,26 @@ static void st_io_notify_channel_deadline(slime_task_pool_t *pool);
 
 /* Caller holds c->mu. Updates pool->earliest_timer_ns and wakes workers (or the
  * dedicated reactor thread) only when this deadline is strictly earlier. */
-static void chan_note_deadline_locked(slime_chan_t *c, uint64_t deadline_ns) {
+static ST_NOINLINE void chan_note_deadline_locked(slime_chan_t *c, uint64_t deadline_ns) {
     if (deadline_ns == UINT64_MAX) {
         return;
     }
     if (deadline_ns < c->earliest_deadline_ns) {
-        c->earliest_deadline_ns = deadline_ns;
+        chan_set_earliest_locked(c, deadline_ns);
     }
     slime_task_pool_t *pool = c->pool;
     if (!pool || pool->deterministic) {
         return;
     }
+    size_t scan_active = atomic_load_explicit(&pool->timer_scan_active, memory_order_seq_cst);
+    uint64_t cur = atomic_load_explicit(&pool->earliest_timer_atomic, memory_order_seq_cst);
+    if (scan_active == 0u && deadline_ns >= cur) return;
     bool notify_io = false;
     st_mutex_lock(&pool->mu);
+    pool->timer_epoch++;
     if (deadline_ns < pool->earliest_timer_ns) {
         pool->earliest_timer_ns = deadline_ns;
-        pool->timer_epoch++;
+        atomic_store_explicit(&pool->earliest_timer_atomic, deadline_ns, memory_order_release);
         pool_notify_locked(pool, 1);
         notify_io = true;
     }
@@ -2436,7 +3059,7 @@ static void chan_note_deadline_locked(slime_chan_t *c, uint64_t deadline_ns) {
     }
 }
 
-static void blk_push_tail(st_blk_node_t **head, st_blk_node_t **tail, size_t *len, st_blk_node_t *node) {
+static ST_NOINLINE void blk_push_tail(st_blk_node_t **head, st_blk_node_t **tail, size_t *len, size_t *timed, st_blk_node_t *node) {
     node->prev = *tail;
     node->next = NULL;
     node->linked = true;
@@ -2447,9 +3070,10 @@ static void blk_push_tail(st_blk_node_t **head, st_blk_node_t **tail, size_t *le
     }
     *tail = node;
     (*len)++;
+    if (node->has_deadline) (*timed)++;
 }
 
-static st_blk_node_t *blk_pop_head(st_blk_node_t **head, st_blk_node_t **tail, size_t *len) {
+static ST_NOINLINE st_blk_node_t *blk_pop_head(st_blk_node_t **head, st_blk_node_t **tail, size_t *len, size_t *timed) {
     st_blk_node_t *n = *head;
     if (!n) {
         return NULL;
@@ -2466,10 +3090,11 @@ static st_blk_node_t *blk_pop_head(st_blk_node_t **head, st_blk_node_t **tail, s
     if (*len > 0) {
         (*len)--;
     }
+    if (n->has_deadline && *timed > 0) (*timed)--;
     return n;
 }
 
-static void blk_unlink(st_blk_node_t **head, st_blk_node_t **tail, size_t *len, st_blk_node_t *node) {
+static ST_NOINLINE void blk_unlink(st_blk_node_t **head, st_blk_node_t **tail, size_t *len, size_t *timed, st_blk_node_t *node) {
     if (!node->linked) {
         return;
     }
@@ -2489,6 +3114,7 @@ static void blk_unlink(st_blk_node_t **head, st_blk_node_t **tail, size_t *len, 
     if (*len > 0) {
         (*len)--;
     }
+    if (node->has_deadline && *timed > 0) (*timed)--;
 }
 
 static bool task_is_cancelled_or_done_locked(slime_task_pool_t *pool, slime_task_id_t tid);
@@ -2498,7 +3124,7 @@ static bool task_is_cancelled_or_done_locked(slime_task_pool_t *pool, slime_task
  * so buffered waiters still re-check len/closed before returning -3 (#199). */
 static st_blk_node_t *blk_pop_live_recv_locked(slime_chan_t *chan, st_wakes_t *wakes) {
     while (chan->blk_recv_head) {
-        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len);
+        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count);
         if (br->tid == 0) return br;
         st_mutex_lock(&chan->pool->mu);
         bool skip = task_is_cancelled_or_done_locked(chan->pool, br->tid);
@@ -2513,7 +3139,7 @@ static st_blk_node_t *blk_pop_live_recv_locked(slime_chan_t *chan, st_wakes_t *w
  * send_wait checks cancelled FIRST per #199). Caller holds chan->mu. */
 static st_blk_node_t *blk_pop_live_send_locked(slime_chan_t *chan, st_wakes_t *wakes) {
     while (chan->blk_send_head) {
-        st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len);
+        st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count);
         if (bs->tid == 0) return bs;
         st_mutex_lock(&chan->pool->mu);
         bool skip = task_is_cancelled_or_done_locked(chan->pool, bs->tid);
@@ -2539,6 +3165,7 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     slime_chan_t *batch[64];
     uint64_t scan_min = UINT64_MAX;
     st_mutex_lock(&pool->mu);
+    atomic_fetch_add_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     uint64_t start_epoch = pool->timer_epoch;
     uint64_t last_id = pool->next_sync_id;
     slime_chan_t *cursor = pool->first_chan;
@@ -2546,6 +3173,12 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
         size_t count = 0;
         while (cursor && cursor->id <= last_id && count < 64) {
             if (!cursor->destroying) {
+                uint64_t ch_dl = atomic_load_explicit(&cursor->earliest_deadline_atomic, memory_order_seq_cst);
+                if (ch_dl > now_ns) {
+                    if (ch_dl < scan_min) scan_min = ch_dl;
+                    cursor = cursor->next_chan;
+                    continue;
+                }
                 cursor->in_timer_scan++;
                 batch[count++] = cursor;
             }
@@ -2575,6 +3208,8 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     } else if (scan_min < pool->earliest_timer_ns) {
         pool->earliest_timer_ns = scan_min;
     }
+    atomic_store_explicit(&pool->earliest_timer_atomic, pool->earliest_timer_ns, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     st_mutex_unlock(&pool->mu);
 }
 
@@ -2594,6 +3229,8 @@ static slime_chan_t *chan_create_internal(
     c->label = label ? label : "chan";
     c->cap = capacity;
     c->elem_size = elem_size;
+    c->sw_head = c->sw_tail = c->sw_free = UINT32_MAX;
+    c->rw_head = c->rw_tail = c->rw_free = UINT32_MAX;
     if (capacity > 0) {
         c->buf = (uint8_t *)malloc(capacity * elem_size);
         if (!c->buf) {
@@ -2604,6 +3241,7 @@ static slime_chan_t *chan_create_internal(
     st_mutex_init(&c->mu);
     st_cond_init(&c->wait_cv);
     c->earliest_deadline_ns = UINT64_MAX;
+    atomic_init(&c->earliest_deadline_atomic, UINT64_MAX);
     c->wake_read_fd = -1;
     c->wake_write_fd = -1;
     st_mutex_lock(&pool->mu);
@@ -2655,8 +3293,8 @@ void slime_chan_destroy(slime_chan_t *chan) {
         }
         st_mutex_unlock(&chan->pool->mu);
     }
-    for (size_t i = 0; i < chan->sw_len; i++) {
-        free(chan->send_waiters[i].item);
+    for (uint32_t idx = chan->sw_head; idx != UINT32_MAX; idx = chan->send_waiters[idx].next) {
+        free(chan->send_waiters[idx].item);
     }
     for (size_t i = 0; i < chan->sr_len; i++) {
         free(chan->send_res[i].rejected_item);
@@ -2664,12 +3302,21 @@ void slime_chan_destroy(slime_chan_t *chan) {
     for (size_t i = 0; i < chan->rh_len; i++) {
         free(chan->recv_handoffs[i].item);
     }
+    for (uint32_t idx = chan->rw_head; idx != UINT32_MAX; idx = chan->recv_waiters[idx].next) {
+        free(chan->recv_waiters[idx].handoff);
+    }
     free(chan->send_waiters);
+    st_id_map_free(&chan->sw_map);
+    free(chan->sw_heap);
     free(chan->send_res);
-    for (size_t i = 0; i < chan->rw_len; i++) free(chan->recv_waiters[i].handoff);
+    st_id_map_free(&chan->sr_map);
     free(chan->recv_waiters);
+    st_id_map_free(&chan->rw_map);
+    free(chan->rw_heap);
     free(chan->recv_handoffs);
+    st_id_map_free(&chan->rh_map);
     free(chan->recv_timed_out);
+    st_id_map_free(&chan->rto_map);
     free(chan->buf);
 #ifdef _WIN32
     if (chan->wake_read_fd >= 0) {
@@ -2701,12 +3348,168 @@ static bool task_is_cancelled_or_done_locked(slime_task_pool_t *pool, slime_task
 
 static void record_send_res_locked(slime_chan_t *c, slime_task_id_t tid, int res, uint8_t *rejected_item);
 
+/* Shared binary min-heap helpers for timed channel waiters (O(log N) push/update/remove). */
+static uint64_t st_heap_dl(const void *nodes, size_t stride, size_t dl_off, uint32_t idx) {
+    uint64_t dl = 0;
+    memcpy(&dl, (const uint8_t *)nodes + (size_t)idx * stride + dl_off, sizeof(dl));
+    return dl;
+}
+
+static uint32_t st_heap_idx_get(const void *nodes, size_t stride, size_t hi_off, uint32_t idx) {
+    uint32_t hi = 0;
+    memcpy(&hi, (const uint8_t *)nodes + (size_t)idx * stride + hi_off, sizeof(hi));
+    return hi;
+}
+
+static void st_heap_idx_set(void *nodes, size_t stride, size_t hi_off, uint32_t idx, uint32_t hi) {
+    memcpy((uint8_t *)nodes + (size_t)idx * stride + hi_off, &hi, sizeof(hi));
+}
+
+static ST_NOINLINE void st_wait_heap_fix_locked(
+    uint32_t *h, size_t hlen, void *nodes, size_t stride, size_t dl_off, size_t hi_off,
+    size_t i, uint32_t idx) {
+    uint64_t dl = st_heap_dl(nodes, stride, dl_off, idx);
+    while (i > 0u) {
+        size_t p = (i - 1u) / 2u;
+        if (st_heap_dl(nodes, stride, dl_off, h[p]) <= dl) break;
+        h[i] = h[p];
+        st_heap_idx_set(nodes, stride, hi_off, h[i], (uint32_t)i);
+        i = p;
+    }
+    while (2u * i + 1u < hlen) {
+        size_t ch = 2u * i + 1u;
+        if (ch + 1u < hlen && st_heap_dl(nodes, stride, dl_off, h[ch + 1u]) < st_heap_dl(nodes, stride, dl_off, h[ch])) ch++;
+        if (st_heap_dl(nodes, stride, dl_off, h[ch]) >= dl) break;
+        h[i] = h[ch];
+        st_heap_idx_set(nodes, stride, hi_off, h[i], (uint32_t)i);
+        i = ch;
+    }
+    h[i] = idx;
+    st_heap_idx_set(nodes, stride, hi_off, idx, (uint32_t)i);
+}
+
+static ST_NOINLINE void st_wait_heap_remove_locked(
+    uint32_t *h, size_t *hlen, void *nodes, size_t stride, size_t dl_off, size_t hi_off, uint32_t idx) {
+    uint32_t hi = st_heap_idx_get(nodes, stride, hi_off, idx);
+    if (hi == UINT32_MAX) return;
+    st_heap_idx_set(nodes, stride, hi_off, idx, UINT32_MAX);
+    size_t last = --(*hlen);
+    if ((size_t)hi != last) {
+        st_wait_heap_fix_locked(h, *hlen, nodes, stride, dl_off, hi_off, (size_t)hi, h[last]);
+    }
+}
+
+static ST_NOINLINE bool st_wait_heap_reserve_locked(uint32_t **heap, size_t len, size_t *cap) {
+    if (len < *cap) return true;
+    if (*cap > SIZE_MAX / sizeof(uint32_t) / 2u) return false;
+    size_t nc = *cap ? *cap * 2u : 16u;
+    uint32_t *nh = (uint32_t *)realloc(*heap, nc * sizeof(uint32_t));
+    if (!nh) return false;
+    *heap = nh;
+    *cap = nc;
+    return true;
+}
+
+static void sw_heap_fix_locked(slime_chan_t *c, size_t i, uint32_t idx) {
+    st_wait_heap_fix_locked(c->sw_heap, c->sw_heap_len, c->send_waiters,
+        sizeof(st_chan_sender_t), offsetof(st_chan_sender_t, deadline_ns),
+        offsetof(st_chan_sender_t, heap_idx), i, idx);
+}
+
+static void sw_heap_remove_locked(slime_chan_t *c, uint32_t idx) {
+    st_wait_heap_remove_locked(c->sw_heap, &c->sw_heap_len, c->send_waiters,
+        sizeof(st_chan_sender_t), offsetof(st_chan_sender_t, deadline_ns),
+        offsetof(st_chan_sender_t, heap_idx), idx);
+}
+
+static bool sw_heap_reserve_locked(slime_chan_t *c) {
+    return st_wait_heap_reserve_locked(&c->sw_heap, c->sw_heap_len, &c->sw_heap_cap);
+}
+
+static void rw_heap_fix_locked(slime_chan_t *c, size_t i, uint32_t idx) {
+    st_wait_heap_fix_locked(c->rw_heap, c->rw_heap_len, c->recv_waiters,
+        sizeof(st_chan_recver_t), offsetof(st_chan_recver_t, deadline_ns),
+        offsetof(st_chan_recver_t, heap_idx), i, idx);
+}
+
+static void rw_heap_remove_locked(slime_chan_t *c, uint32_t idx) {
+    st_wait_heap_remove_locked(c->rw_heap, &c->rw_heap_len, c->recv_waiters,
+        sizeof(st_chan_recver_t), offsetof(st_chan_recver_t, deadline_ns),
+        offsetof(st_chan_recver_t, heap_idx), idx);
+}
+
+static bool rw_heap_reserve_locked(slime_chan_t *c) {
+    return st_wait_heap_reserve_locked(&c->rw_heap, c->rw_heap_len, &c->rw_heap_cap);
+}
+
+static uint32_t sw_alloc_node_locked(slime_chan_t *c) {
+    if (c->sw_free != UINT32_MAX) {
+        uint32_t idx = c->sw_free;
+        c->sw_free = c->send_waiters[idx].next;
+        return idx;
+    }
+    return (uint32_t)c->sw_used++;
+}
+
+static ST_NOINLINE void sw_unlink_node_locked(slime_chan_t *c, uint32_t idx) {
+    st_chan_sender_t *n = &c->send_waiters[idx];
+    if (n->has_deadline) {
+        sw_heap_remove_locked(c, idx);
+        n->has_deadline = false;
+    }
+    st_id_map_del(&c->sw_map, n->task_id);
+    if (n->prev != UINT32_MAX) c->send_waiters[n->prev].next = n->next;
+    else c->sw_head = n->next;
+    if (n->next != UINT32_MAX) c->send_waiters[n->next].prev = n->prev;
+    else c->sw_tail = n->prev;
+    n->prev = n->next = UINT32_MAX;
+    n->task_id = 0;
+    n->item = NULL;
+    n->next = c->sw_free;
+    c->sw_free = idx;
+    c->sw_len--;
+}
+
+static uint32_t rw_alloc_node_locked(slime_chan_t *c) {
+    if (c->rw_free != UINT32_MAX) {
+        uint32_t idx = c->rw_free;
+        c->rw_free = c->recv_waiters[idx].next;
+        return idx;
+    }
+    return (uint32_t)c->rw_used++;
+}
+
+static ST_NOINLINE void rw_unlink_node_locked(slime_chan_t *c, uint32_t idx) {
+    st_chan_recver_t *n = &c->recv_waiters[idx];
+    if (n->has_deadline) {
+        rw_heap_remove_locked(c, idx);
+        n->has_deadline = false;
+    }
+    st_id_map_del(&c->rw_map, n->task_id);
+    if (n->prev != UINT32_MAX) c->recv_waiters[n->prev].next = n->next;
+    else c->rw_head = n->next;
+    if (n->next != UINT32_MAX) c->recv_waiters[n->next].prev = n->prev;
+    else c->rw_tail = n->prev;
+    n->prev = n->next = UINT32_MAX;
+    n->task_id = 0;
+    n->handoff = NULL;
+    n->next = c->rw_free;
+    c->rw_free = idx;
+    c->rw_len--;
+}
+
 /* A timeout must remain observable after the channel unlinks its waiter.
  * Reserve before parking, including unresolved timeouts from earlier waves. */
-static bool reserve_recv_timeout_locked(slime_chan_t *c, size_t timed_waiters) {
-    if (c->rto_len + timed_waiters < c->rto_cap) return true;
-    if (c->rto_cap > SIZE_MAX / sizeof(slime_task_id_t) / 2) return false;
-    size_t nc = c->rto_cap == 0 ? 16 : c->rto_cap * 2;
+static ST_NOINLINE bool reserve_recv_timeout_locked(slime_chan_t *c, size_t timed_waiters) {
+    size_t need = c->rto_len + timed_waiters + 1u;
+    if (need <= c->rto_cap && st_id_map_reserve(&c->rto_map, need)) return true;
+    if (c->rto_cap > SIZE_MAX / sizeof(slime_task_id_t) / 2u) return false;
+    size_t nc = c->rto_cap == 0 ? 16u : c->rto_cap;
+    while (nc < need) {
+        if (nc > SIZE_MAX / sizeof(slime_task_id_t) / 2u) return false;
+        nc *= 2u;
+    }
+    if (!st_id_map_reserve(&c->rto_map, nc)) return false;
     slime_task_id_t *nb = (slime_task_id_t *)realloc(c->recv_timed_out, nc * sizeof(*nb));
     if (!nb) return false;
     c->recv_timed_out = nb;
@@ -2714,81 +3517,101 @@ static bool reserve_recv_timeout_locked(slime_chan_t *c, size_t timed_waiters) {
     return true;
 }
 
-static bool take_recv_timed_out_locked(slime_chan_t *c, slime_task_id_t tid) {
-    for (size_t i = 0; i < c->rto_len; i++) {
-        if (c->recv_timed_out[i] == tid) {
-            c->recv_timed_out[i] = c->recv_timed_out[--c->rto_len];
-            return true;
-        }
-    }
-    return false;
+static ST_NOINLINE void record_recv_timed_out_locked(slime_chan_t *c, slime_task_id_t tid) {
+    uint32_t idx = (uint32_t)c->rto_len++;
+    c->recv_timed_out[idx] = tid;
+    st_id_map_put(&c->rto_map, tid, idx);
 }
 
-static uint8_t *take_recv_handoff_locked(slime_chan_t *c, slime_task_id_t tid) {
-    for (size_t i = 0; i < c->rh_len; i++) {
-        if (c->recv_handoffs[i].task_id == tid) {
-            uint8_t *item = c->recv_handoffs[i].item;
-            c->recv_handoffs[i] = c->recv_handoffs[--c->rh_len];
-            return item;
-        }
+static ST_NOINLINE bool take_recv_timed_out_locked(slime_chan_t *c, slime_task_id_t tid) {
+    uint32_t idx = st_id_map_get(&c->rto_map, tid);
+    if (idx == UINT32_MAX) return false;
+    st_id_map_del(&c->rto_map, tid);
+    size_t last = --c->rto_len;
+    if ((size_t)idx != last) {
+        slime_task_id_t moved = c->recv_timed_out[last];
+        c->recv_timed_out[idx] = moved;
+        st_id_map_put(&c->rto_map, moved, idx);
     }
-    return NULL;
+    return true;
+}
+
+static ST_NOINLINE void record_recv_handoff_locked(slime_chan_t *c, slime_task_id_t tid, uint8_t *item) {
+    uint32_t idx = (uint32_t)c->rh_len++;
+    c->recv_handoffs[idx] = (st_recv_handoff_t){tid, item};
+    st_id_map_put(&c->rh_map, tid, idx);
+}
+
+static ST_NOINLINE uint8_t *take_recv_handoff_locked(slime_chan_t *c, slime_task_id_t tid) {
+    uint32_t idx = st_id_map_get(&c->rh_map, tid);
+    if (idx == UINT32_MAX) return NULL;
+    uint8_t *item = c->recv_handoffs[idx].item;
+    st_id_map_del(&c->rh_map, tid);
+    size_t last = --c->rh_len;
+    if ((size_t)idx != last) {
+        st_recv_handoff_t moved = c->recv_handoffs[last];
+        c->recv_handoffs[idx] = moved;
+        st_id_map_put(&c->rh_map, moved.task_id, idx);
+    }
+    return item;
 }
 
 /* Reserve a rendezvous payload and result slot before parking. Neither
  * try_send nor a blocking sender needs an allocation to deliver to a poller. */
-static uint8_t *reserve_handoff_locked(slime_chan_t *c) {
-    if (c->rh_len + c->rw_len == c->rh_cap) {
-        if (c->rh_cap > SIZE_MAX / sizeof(st_recv_handoff_t) / 2) return NULL;
-        size_t nc = c->rh_cap == 0 ? 16 : c->rh_cap * 2;
+static ST_NOINLINE uint8_t *reserve_handoff_locked(slime_chan_t *c) {
+    size_t need = c->rh_len + c->rw_len + 1u;
+    if (need > c->rh_cap) {
+        if (c->rh_cap > SIZE_MAX / sizeof(st_recv_handoff_t) / 2u) return NULL;
+        size_t nc = c->rh_cap == 0 ? 16u : c->rh_cap;
+        while (nc < need) {
+            if (nc > SIZE_MAX / sizeof(st_recv_handoff_t) / 2u) return NULL;
+            nc *= 2u;
+        }
+        if (!st_id_map_reserve(&c->rh_map, nc)) return NULL;
         st_recv_handoff_t *nb = (st_recv_handoff_t *)realloc(c->recv_handoffs, nc * sizeof(*nb));
         if (!nb) return NULL;
         c->recv_handoffs = nb;
         c->rh_cap = nc;
+    } else if (!st_id_map_reserve(&c->rh_map, need)) {
+        return NULL;
     }
     return (uint8_t *)malloc(c->elem_size);
 }
 
-static void remove_recv_at_locked(slime_chan_t *chan, size_t i) {
-    free(chan->recv_waiters[i].handoff);
-    chan->rw_len--;
-    memmove(chan->recv_waiters + i, chan->recv_waiters + i + 1,
-            (chan->rw_len - i) * sizeof(st_chan_recver_t));
+static void remove_recv_idx_locked(slime_chan_t *chan, uint32_t idx) {
+    free(chan->recv_waiters[idx].handoff);
+    rw_unlink_node_locked(chan, idx);
 }
 
 static void remove_recv_locked(slime_chan_t *chan, slime_task_id_t tid) {
-    for (size_t i = 0; i < chan->rw_len; ++i) {
-        if (chan->recv_waiters[i].task_id == tid) {
-            remove_recv_at_locked(chan, i);
-            return;
-        }
+    uint32_t idx = st_id_map_get(&chan->rw_map, tid);
+    if (idx != UINT32_MAX) {
+        remove_recv_idx_locked(chan, idx);
     }
 }
 
 static void chan_remove_waiter(slime_chan_t *chan, slime_task_id_t tid) {
     st_mutex_lock(&chan->mu);
-    for (size_t i = 0; i < chan->sw_len; ) {
-        if (chan->send_waiters[i].task_id == tid) {
-            uint8_t *item = chan->send_waiters[i].item;
-            memmove(
-                chan->send_waiters + i,
-                chan->send_waiters + i + 1,
-                (chan->sw_len - i - 1) * sizeof(st_chan_sender_t));
-            chan->sw_len--;
-            record_send_res_locked(chan, tid, -3, item);
-        } else {
-            i++;
-        }
+    uint32_t sidx = st_id_map_get(&chan->sw_map, tid);
+    if (sidx != UINT32_MAX) {
+        uint8_t *item = chan->send_waiters[sidx].item;
+        sw_unlink_node_locked(chan, sidx);
+        record_send_res_locked(chan, tid, -3, item);
     }
     remove_recv_locked(chan, tid);
     (void)take_recv_timed_out_locked(chan, tid);
     st_mutex_unlock(&chan->mu);
 }
 
-static bool reserve_send_result_locked(slime_chan_t *c) {
-    if (c->sr_len + c->sw_len < c->sr_cap) return true;
-    if (c->sr_cap > SIZE_MAX / sizeof(st_send_res_t) / 2) return false;
-    size_t nc = c->sr_cap == 0 ? 16 : c->sr_cap * 2;
+static ST_NOINLINE bool reserve_send_result_locked(slime_chan_t *c) {
+    size_t need = c->sr_len + c->sw_len + 1u;
+    if (need <= c->sr_cap && st_id_map_reserve(&c->sr_map, need)) return true;
+    size_t nc = c->sr_cap == 0 ? 16u : c->sr_cap;
+    while (nc < need) {
+        if (nc > SIZE_MAX / sizeof(st_send_res_t) / 2u) return false;
+        nc *= 2u;
+    }
+    if (!st_id_map_reserve(&c->sr_map, nc)) return false;
     st_send_res_t *nr = (st_send_res_t *)realloc(c->send_res, nc * sizeof(*nr));
     if (!nr) return false;
     c->send_res = nr;
@@ -2798,8 +3621,10 @@ static bool reserve_send_result_locked(slime_chan_t *c) {
 
 /* Each parked sender reserved one result slot until the caller takes
  * its outcome. Returning a rejected payload must never allocate. */
-static void record_send_res_locked(slime_chan_t *c, slime_task_id_t tid, int res, uint8_t *rejected_item) {
-    c->send_res[c->sr_len++] = (st_send_res_t){tid, res, rejected_item};
+static ST_NOINLINE void record_send_res_locked(slime_chan_t *c, slime_task_id_t tid, int res, uint8_t *rejected_item) {
+    uint32_t idx = (uint32_t)c->sr_len++;
+    c->send_res[idx] = (st_send_res_t){tid, res, rejected_item};
+    st_id_map_put(&c->sr_map, tid, idx);
 }
 
 static void note_peak_len(slime_chan_t *c) {
@@ -2823,7 +3648,7 @@ static void note_peak_rw(slime_chan_t *c) {
 }
 
 static void unlink_first_recv_locked(slime_chan_t *chan, slime_task_id_t tid) {
-    remove_recv_at_locked(chan, 0);
+    remove_recv_idx_locked(chan, chan->rw_head);
     st_task_entry_t *re = slot_get_locked(chan->pool, tid);
     if (re && re->waiting_chan == chan) re->waiting_chan = NULL;
     wg_clear_wait_locked(chan->pool, tid);
@@ -2831,16 +3656,16 @@ static void unlink_first_recv_locked(slime_chan_t *chan, slime_task_id_t tid) {
 
 /* Both locks are held and the first receiver is live. */
 static void deliver_handoff_locked(slime_chan_t *chan, slime_task_id_t tid, const void *item) {
-    uint8_t *copy = chan->recv_waiters[0].handoff;
+    uint8_t *copy = chan->recv_waiters[chan->rw_head].handoff;
     memcpy(copy, item, chan->elem_size);
-    chan->recv_handoffs[chan->rh_len++] = (st_recv_handoff_t){tid, copy};
-    chan->recv_waiters[0].handoff = NULL;
+    record_recv_handoff_locked(chan, tid, copy);
+    chan->recv_waiters[chan->rw_head].handoff = NULL;
     unlink_first_recv_locked(chan, tid);
 }
 
 static slime_task_id_t first_live_recv_waiter_locked(slime_chan_t *chan) {
-    while (chan->rw_len > 0) {
-        slime_task_id_t tid = chan->recv_waiters[0].task_id;
+    while (chan->rw_head != UINT32_MAX) {
+        slime_task_id_t tid = chan->recv_waiters[chan->rw_head].task_id;
         if (tid && !task_is_cancelled_or_done_locked(chan->pool, tid)) return tid;
         unlink_first_recv_locked(chan, tid);
     }
@@ -2851,6 +3676,15 @@ static slime_task_id_t pop_live_recv_waiter_locked(slime_chan_t *chan) {
     slime_task_id_t tid = first_live_recv_waiter_locked(chan);
     if (tid) unlink_first_recv_locked(chan, tid);
     return tid;
+}
+
+static bool pop_send_waiter_head_locked(slime_chan_t *chan, slime_task_id_t *out_tid, uint8_t **out_item) {
+    if (chan->sw_head == UINT32_MAX) return false;
+    uint32_t idx = chan->sw_head;
+    *out_tid = chan->send_waiters[idx].task_id;
+    *out_item = chan->send_waiters[idx].item;
+    sw_unlink_node_locked(chan, idx);
+    return true;
 }
 
 int slime_chan_poll_send_wait(
@@ -2976,70 +3810,95 @@ int slime_chan_poll_send_wait(
         return -2;
     }
 
-    for (size_t i = 0; i < chan->sw_len; i++) {
-        if (chan->send_waiters[i].task_id == task_id) {
-            chan->send_waiters[i].has_deadline = has_deadline;
-            chan->send_waiters[i].deadline_ns = deadline_ns;
-            st_mutex_lock(&chan->pool->mu);
-            st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
-            if (te) {
-                te->waiting_chan = chan;
-            }
-            wg_set_wait_locked(chan->pool, task_id, chan->id, chan->label);
-            st_mutex_unlock(&chan->pool->mu);
-            if (has_deadline) {
-                chan_note_deadline_locked(chan, deadline_ns);
-            }
+    uint32_t existing = st_id_map_get(&chan->sw_map, task_id);
+    if (existing != UINT32_MAX) {
+        st_chan_sender_t *sn = &chan->send_waiters[existing];
+        if (has_deadline && !sn->has_deadline && !sw_heap_reserve_locked(chan)) {
             st_mutex_unlock(&chan->mu);
             publish_wakes(&skipped_wakes, chan->pool);
-            return 0;
+            if (out_rejected) memcpy(out_rejected, item, chan->elem_size);
+            return SLIME_CHAN_NO_MEMORY;
         }
-    }
-    if (!reserve_send_result_locked(chan)) {
+        if (sn->has_deadline && !has_deadline) {
+            sw_heap_remove_locked(chan, existing);
+            sn->has_deadline = false;
+            sn->deadline_ns = deadline_ns;
+        } else if (has_deadline) {
+            bool was_timed = sn->has_deadline;
+            sn->has_deadline = true;
+            sn->deadline_ns = deadline_ns;
+            if (was_timed) {
+                sw_heap_fix_locked(chan, (size_t)sn->heap_idx, existing);
+            } else {
+                sw_heap_fix_locked(chan, chan->sw_heap_len++, existing);
+            }
+        }
+        st_mutex_lock(&chan->pool->mu);
+        st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
+        if (te) te->waiting_chan = chan;
+        wg_set_wait_locked(chan->pool, task_id, chan->id, chan->label);
+        st_mutex_unlock(&chan->pool->mu);
+        if (has_deadline) chan_note_deadline_locked(chan, deadline_ns);
         st_mutex_unlock(&chan->mu);
         publish_wakes(&skipped_wakes, chan->pool);
-        if (out_rejected) {
-            memcpy(out_rejected, item, chan->elem_size);
-        }
-        return SLIME_CHAN_NO_MEMORY;
+        return 0;
     }
-    uint8_t *copy = (uint8_t *)malloc(chan->elem_size);
-    if (!copy) {
+    if (!reserve_send_result_locked(chan)
+        || (has_deadline && !sw_heap_reserve_locked(chan))
+        || !st_id_map_reserve(&chan->sw_map, chan->sw_len + 1u)) {
         st_mutex_unlock(&chan->mu);
         publish_wakes(&skipped_wakes, chan->pool);
-        if (out_rejected) {
-            memcpy(out_rejected, item, chan->elem_size);
-        }
+        if (out_rejected) memcpy(out_rejected, item, chan->elem_size);
         return SLIME_CHAN_NO_MEMORY;
     }
-    memcpy(copy, item, chan->elem_size);
-    if (chan->sw_len == chan->sw_cap) {
-        size_t nc = chan->sw_cap == 0 ? 16 : chan->sw_cap * 2;
+    if (chan->sw_free == UINT32_MAX && chan->sw_used == chan->sw_cap) {
+        size_t nc = chan->sw_cap == 0 ? 16u : chan->sw_cap * 2u;
+        if (nc > (size_t)UINT32_MAX - 1u || chan->sw_cap > SIZE_MAX / sizeof(st_chan_sender_t) / 2u) {
+            st_mutex_unlock(&chan->mu);
+            publish_wakes(&skipped_wakes, chan->pool);
+            if (out_rejected) memcpy(out_rejected, item, chan->elem_size);
+            return SLIME_CHAN_NO_MEMORY;
+        }
         st_chan_sender_t *nw =
             (st_chan_sender_t *)realloc(chan->send_waiters, nc * sizeof(st_chan_sender_t));
         if (!nw) {
-            free(copy);
             st_mutex_unlock(&chan->mu);
             publish_wakes(&skipped_wakes, chan->pool);
-            if (out_rejected) {
-                memcpy(out_rejected, item, chan->elem_size);
-            }
+            if (out_rejected) memcpy(out_rejected, item, chan->elem_size);
             return SLIME_CHAN_NO_MEMORY;
         }
         chan->send_waiters = nw;
         chan->sw_cap = nc;
     }
-    chan->send_waiters[chan->sw_len].task_id = task_id;
-    chan->send_waiters[chan->sw_len].item = copy;
-    chan->send_waiters[chan->sw_len].has_deadline = has_deadline;
-    chan->send_waiters[chan->sw_len].deadline_ns = deadline_ns;
+    uint8_t *copy = (uint8_t *)malloc(chan->elem_size);
+    if (!copy) {
+        st_mutex_unlock(&chan->mu);
+        publish_wakes(&skipped_wakes, chan->pool);
+        if (out_rejected) memcpy(out_rejected, item, chan->elem_size);
+        return SLIME_CHAN_NO_MEMORY;
+    }
+    memcpy(copy, item, chan->elem_size);
+    uint32_t idx = sw_alloc_node_locked(chan);
+    st_chan_sender_t *sn = &chan->send_waiters[idx];
+    sn->task_id = task_id;
+    sn->item = copy;
+    sn->has_deadline = has_deadline;
+    sn->deadline_ns = deadline_ns;
+    sn->heap_idx = UINT32_MAX;
+    sn->prev = chan->sw_tail;
+    sn->next = UINT32_MAX;
+    if (chan->sw_tail != UINT32_MAX) chan->send_waiters[chan->sw_tail].next = idx;
+    else chan->sw_head = idx;
+    chan->sw_tail = idx;
     chan->sw_len++;
+    st_id_map_put(&chan->sw_map, task_id, idx);
+    if (has_deadline) {
+        sw_heap_fix_locked(chan, chan->sw_heap_len++, idx);
+    }
     note_peak_sw(chan);
     st_mutex_lock(&chan->pool->mu);
     st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
-    if (te) {
-        te->waiting_chan = chan;
-    }
+    if (te) te->waiting_chan = chan;
     wg_set_wait_locked(chan->pool, task_id, chan->id, chan->label);
     st_mutex_unlock(&chan->pool->mu);
     if (has_deadline) {
@@ -3077,20 +3936,23 @@ int slime_chan_take_send_wait_result(slime_chan_t *chan, slime_task_id_t task_id
         return -1;
     }
     st_mutex_lock(&chan->mu);
-    for (size_t i = 0; i < chan->sr_len; i++) {
-        if (chan->send_res[i].task_id == task_id) {
-            int res = chan->send_res[i].result;
-            uint8_t *rej = chan->send_res[i].rejected_item;
-            chan->send_res[i] = chan->send_res[--chan->sr_len];
-            st_mutex_unlock(&chan->mu);
-            if (rej) {
-                if (out_rejected) {
-                    memcpy(out_rejected, rej, chan->elem_size);
-                }
-                free(rej);
-            }
-            return res;
+    uint32_t idx = st_id_map_get(&chan->sr_map, task_id);
+    if (idx != UINT32_MAX) {
+        int res = chan->send_res[idx].result;
+        uint8_t *rej = chan->send_res[idx].rejected_item;
+        st_id_map_del(&chan->sr_map, task_id);
+        size_t last = --chan->sr_len;
+        if ((size_t)idx != last) {
+            st_send_res_t moved = chan->send_res[last];
+            chan->send_res[idx] = moved;
+            st_id_map_put(&chan->sr_map, moved.task_id, idx);
         }
+        st_mutex_unlock(&chan->mu);
+        if (rej) {
+            if (out_rejected) memcpy(out_rejected, rej, chan->elem_size);
+            free(rej);
+        }
+        return res;
     }
     st_mutex_unlock(&chan->mu);
     return 0;
@@ -3152,27 +4014,26 @@ int slime_chan_poll_recv_wait_seq(
             te->waiting_chan = NULL;
         }
         wg_clear_wait_locked(chan->pool, task_id);
-        while (chan->sw_len > 0) {
-            st_chan_sender_t s = chan->send_waiters[0];
-            memmove(chan->send_waiters, chan->send_waiters + 1, (chan->sw_len - 1) * sizeof(st_chan_sender_t));
-            chan->sw_len--;
-            st_task_entry_t *se = slot_get_locked(chan->pool, s.task_id);
+        slime_task_id_t stid = 0;
+        uint8_t *sitem = NULL;
+        while (pop_send_waiter_head_locked(chan, &stid, &sitem)) {
+            st_task_entry_t *se = slot_get_locked(chan->pool, stid);
             if (se && se->waiting_chan == chan) {
                 se->waiting_chan = NULL;
             }
-            wg_clear_wait_locked(chan->pool, s.task_id);
-            if (task_is_cancelled_or_done_locked(chan->pool, s.task_id)) {
-                record_send_res_locked(chan, s.task_id, -3, s.item);
+            wg_clear_wait_locked(chan->pool, stid);
+            if (task_is_cancelled_or_done_locked(chan->pool, stid)) {
+                record_send_res_locked(chan, stid, -3, sitem);
                 continue;
             }
             size_t tail = (chan->head + chan->len) % chan->cap;
-            memcpy(chan->buf + tail * chan->elem_size, s.item, chan->elem_size);
-            free(s.item);
+            memcpy(chan->buf + tail * chan->elem_size, sitem, chan->elem_size);
+            free(sitem);
             chan->len++;
             note_peak_len(chan);
             sseq = ++chan->seq;
             chan->sent_total++;
-            wake_sender = s.task_id;
+            wake_sender = stid;
             record_send_res_locked(chan, wake_sender, 1, NULL);
             break;
         }
@@ -3182,26 +4043,25 @@ int slime_chan_poll_recv_wait_seq(
     }
     if (chan->cap == 0 && chan->sw_len > 0) {
         st_mutex_lock(&chan->pool->mu);
-        while (chan->sw_len > 0) {
-            st_chan_sender_t s = chan->send_waiters[0];
-            memmove(chan->send_waiters, chan->send_waiters + 1, (chan->sw_len - 1) * sizeof(st_chan_sender_t));
-            chan->sw_len--;
-            st_task_entry_t *se = slot_get_locked(chan->pool, s.task_id);
+        slime_task_id_t stid = 0;
+        uint8_t *sitem = NULL;
+        while (pop_send_waiter_head_locked(chan, &stid, &sitem)) {
+            st_task_entry_t *se = slot_get_locked(chan->pool, stid);
             if (se && se->waiting_chan == chan) {
                 se->waiting_chan = NULL;
             }
-            wg_clear_wait_locked(chan->pool, s.task_id);
-            if (task_is_cancelled_or_done_locked(chan->pool, s.task_id)) {
-                record_send_res_locked(chan, s.task_id, -3, s.item);
+            wg_clear_wait_locked(chan->pool, stid);
+            if (task_is_cancelled_or_done_locked(chan->pool, stid)) {
+                record_send_res_locked(chan, stid, -3, sitem);
                 continue;
             }
-            memcpy(out_item, s.item, chan->elem_size);
-            free(s.item);
+            memcpy(out_item, sitem, chan->elem_size);
+            free(sitem);
             sseq = ++chan->seq;
             rseq = ++chan->seq;
             chan->sent_total++;
             chan->recv_total++;
-            wake_sender = s.task_id;
+            wake_sender = stid;
             record_send_res_locked(chan, wake_sender, 1, NULL);
             st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
             if (te && te->waiting_chan == chan) {
@@ -3223,23 +4083,24 @@ int slime_chan_poll_recv_wait_seq(
         st_mutex_unlock(&chan->mu);
         return cancelled ? -3 : -2;
     }
-    size_t index = chan->rw_len, timed_waiters = 0;
-    for (size_t i = 0; i < chan->rw_len; i++) {
-        if (chan->recv_waiters[i].task_id == task_id) {
-            index = i;
-            if (!has_deadline || chan->recv_waiters[i].has_deadline) break;
-        }
-        timed_waiters += chan->recv_waiters[i].has_deadline;
-    }
-    bool exists = index < chan->rw_len;
-    if (has_deadline && (!exists || !chan->recv_waiters[index].has_deadline)
-            && !reserve_recv_timeout_locked(chan, timed_waiters)) {
+    uint32_t idx = st_id_map_get(&chan->rw_map, task_id);
+    bool exists = (idx != UINT32_MAX);
+    if (has_deadline && (!exists || !chan->recv_waiters[idx].has_deadline)
+        && (!reserve_recv_timeout_locked(chan, chan->rw_heap_len) || !rw_heap_reserve_locked(chan))) {
         st_mutex_unlock(&chan->mu);
         return SLIME_CHAN_NO_MEMORY;
     }
     if (!exists) {
-        if (chan->rw_len == chan->rw_cap) {
-            size_t nc = chan->rw_cap == 0 ? 16 : chan->rw_cap * 2;
+        if (!st_id_map_reserve(&chan->rw_map, chan->rw_len + 1u)) {
+            st_mutex_unlock(&chan->mu);
+            return SLIME_CHAN_NO_MEMORY;
+        }
+        if (chan->rw_free == UINT32_MAX && chan->rw_used == chan->rw_cap) {
+            size_t nc = chan->rw_cap == 0 ? 16u : chan->rw_cap * 2u;
+            if (nc > (size_t)UINT32_MAX - 1u || chan->rw_cap > SIZE_MAX / sizeof(st_chan_recver_t) / 2u) {
+                st_mutex_unlock(&chan->mu);
+                return SLIME_CHAN_NO_MEMORY;
+            }
             st_chan_recver_t *nr =
                 (st_chan_recver_t *)realloc(chan->recv_waiters, nc * sizeof(st_chan_recver_t));
             if (!nr) {
@@ -3249,23 +4110,49 @@ int slime_chan_poll_recv_wait_seq(
             chan->recv_waiters = nr;
             chan->rw_cap = nc;
         }
-        uint8_t *handoff = chan->cap == 0 ? reserve_handoff_locked(chan) : NULL;
-        if (chan->cap == 0 && !handoff) {
+        uint8_t *rh_buf = chan->cap == 0 ? reserve_handoff_locked(chan) : NULL;
+        if (chan->cap == 0 && !rh_buf) {
             st_mutex_unlock(&chan->mu);
             return SLIME_CHAN_NO_MEMORY;
         }
-        chan->recv_waiters[index].task_id = task_id;
-        chan->recv_waiters[index].handoff = handoff;
+        idx = rw_alloc_node_locked(chan);
+        st_chan_recver_t *rn = &chan->recv_waiters[idx];
+        rn->task_id = task_id;
+        rn->handoff = rh_buf;
+        rn->has_deadline = has_deadline;
+        rn->deadline_ns = deadline_ns;
+        rn->heap_idx = UINT32_MAX;
+        rn->prev = chan->rw_tail;
+        rn->next = UINT32_MAX;
+        if (chan->rw_tail != UINT32_MAX) chan->recv_waiters[chan->rw_tail].next = idx;
+        else chan->rw_head = idx;
+        chan->rw_tail = idx;
         chan->rw_len++;
+        st_id_map_put(&chan->rw_map, task_id, idx);
+        if (has_deadline) {
+            rw_heap_fix_locked(chan, chan->rw_heap_len++, idx);
+        }
         note_peak_rw(chan);
+    } else {
+        st_chan_recver_t *rn = &chan->recv_waiters[idx];
+        if (rn->has_deadline && !has_deadline) {
+            rw_heap_remove_locked(chan, idx);
+            rn->has_deadline = false;
+            rn->deadline_ns = deadline_ns;
+        } else if (has_deadline) {
+            bool was_timed = rn->has_deadline;
+            rn->has_deadline = true;
+            rn->deadline_ns = deadline_ns;
+            if (was_timed) {
+                rw_heap_fix_locked(chan, (size_t)rn->heap_idx, idx);
+            } else {
+                rw_heap_fix_locked(chan, chan->rw_heap_len++, idx);
+            }
+        }
     }
-    chan->recv_waiters[index].has_deadline = has_deadline;
-    chan->recv_waiters[index].deadline_ns = deadline_ns;
     st_mutex_lock(&chan->pool->mu);
     st_task_entry_t *te = slot_get_locked(chan->pool, task_id);
-    if (te) {
-        te->waiting_chan = chan;
-    }
+    if (te) te->waiting_chan = chan;
     wg_set_wait_locked(chan->pool, task_id, chan->id, chan->label);
     st_mutex_unlock(&chan->pool->mu);
     if (has_deadline) {
@@ -3466,26 +4353,25 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
         }
         if (chan->cap == 0 && chan->sw_len > 0) {
             st_mutex_lock(&chan->pool->mu);
-            while (chan->sw_len > 0) {
-                st_chan_sender_t s = chan->send_waiters[0];
-                memmove(chan->send_waiters, chan->send_waiters + 1, (chan->sw_len - 1) * sizeof(st_chan_sender_t));
-                chan->sw_len--;
-                st_task_entry_t *se = slot_get_locked(chan->pool, s.task_id);
+            slime_task_id_t stid = 0;
+            uint8_t *sitem = NULL;
+            while (pop_send_waiter_head_locked(chan, &stid, &sitem)) {
+                st_task_entry_t *se = slot_get_locked(chan->pool, stid);
                 if (se && se->waiting_chan == chan) {
                     se->waiting_chan = NULL;
                 }
-                wg_clear_wait_locked(chan->pool, s.task_id);
-                if (task_is_cancelled_or_done_locked(chan->pool, s.task_id)) {
-                    record_send_res_locked(chan, s.task_id, -3, s.item);
+                wg_clear_wait_locked(chan->pool, stid);
+                if (task_is_cancelled_or_done_locked(chan->pool, stid)) {
+                    record_send_res_locked(chan, stid, -3, sitem);
                     continue;
                 }
-                memcpy(out_item, s.item, chan->elem_size);
-                free(s.item);
+                memcpy(out_item, sitem, chan->elem_size);
+                free(sitem);
                 sseq = ++chan->seq;
                 rseq = ++chan->seq;
                 chan->sent_total++;
                 chan->recv_total++;
-                wake_sender = s.task_id;
+                wake_sender = stid;
                 record_send_res_locked(chan, wake_sender, 1, NULL);
                 st_mutex_unlock(&chan->pool->mu);
                 st_mutex_unlock(&chan->mu);
@@ -3530,30 +4416,31 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
         }
     }
     st_mutex_lock(&chan->pool->mu);
-    while (chan->sw_len > 0) {
-        st_chan_sender_t s = chan->send_waiters[0];
-        memmove(chan->send_waiters, chan->send_waiters + 1, (chan->sw_len - 1) * sizeof(st_chan_sender_t));
-        chan->sw_len--;
-        st_task_entry_t *se = slot_get_locked(chan->pool, s.task_id);
-        if (se && se->waiting_chan == chan) {
-            se->waiting_chan = NULL;
+    {
+        slime_task_id_t stid = 0;
+        uint8_t *sitem = NULL;
+        while (pop_send_waiter_head_locked(chan, &stid, &sitem)) {
+            st_task_entry_t *se = slot_get_locked(chan->pool, stid);
+            if (se && se->waiting_chan == chan) {
+                se->waiting_chan = NULL;
+            }
+            wg_clear_wait_locked(chan->pool, stid);
+            if (task_is_cancelled_or_done_locked(chan->pool, stid)) {
+                record_send_res_locked(chan, stid, -3, sitem);
+                continue;
+            }
+            size_t tail = (chan->head + chan->len) % chan->cap;
+            memcpy(chan->buf + tail * chan->elem_size, sitem, chan->elem_size);
+            free(sitem);
+            chan->len++;
+            note_peak_len(chan);
+            sseq = ++chan->seq;
+            chan->sent_total++;
+            wake_sender = stid;
+            record_send_res_locked(chan, wake_sender, 1, NULL);
+            chan_signal_wake_locked(chan);
+            break;
         }
-        wg_clear_wait_locked(chan->pool, s.task_id);
-        if (task_is_cancelled_or_done_locked(chan->pool, s.task_id)) {
-            record_send_res_locked(chan, s.task_id, -3, s.item);
-            continue;
-        }
-        size_t tail = (chan->head + chan->len) % chan->cap;
-        memcpy(chan->buf + tail * chan->elem_size, s.item, chan->elem_size);
-        free(s.item);
-        chan->len++;
-        note_peak_len(chan);
-        sseq = ++chan->seq;
-        chan->sent_total++;
-        wake_sender = s.task_id;
-        record_send_res_locked(chan, wake_sender, 1, NULL);
-        chan_signal_wake_locked(chan);
-        break;
     }
     st_mutex_unlock(&chan->pool->mu);
     st_mutex_unlock(&chan->mu);
@@ -3594,20 +4481,17 @@ bool slime_chan_cancel_send_waiter(slime_chan_t *chan, slime_task_id_t task_id, 
     }
     uint8_t *removed = NULL;
     st_mutex_lock(&chan->mu);
-    for (size_t i = 0; i < chan->sw_len; i++) {
-        if (chan->send_waiters[i].task_id == task_id) {
-            removed = chan->send_waiters[i].item;
-            memmove(chan->send_waiters + i, chan->send_waiters + i + 1, (chan->sw_len - i - 1) * sizeof(st_chan_sender_t));
-            chan->sw_len--;
-            st_mutex_lock(&chan->pool->mu);
-            st_task_entry_t *se = slot_get_locked(chan->pool, task_id);
-            if (se && se->waiting_chan == chan) {
-                se->waiting_chan = NULL;
-            }
-            wg_clear_wait_locked(chan->pool, task_id);
-            st_mutex_unlock(&chan->pool->mu);
-            break;
+    uint32_t sidx = st_id_map_get(&chan->sw_map, task_id);
+    if (sidx != UINT32_MAX) {
+        removed = chan->send_waiters[sidx].item;
+        sw_unlink_node_locked(chan, sidx);
+        st_mutex_lock(&chan->pool->mu);
+        st_task_entry_t *se = slot_get_locked(chan->pool, task_id);
+        if (se && se->waiting_chan == chan) {
+            se->waiting_chan = NULL;
         }
+        wg_clear_wait_locked(chan->pool, task_id);
+        st_mutex_unlock(&chan->pool->mu);
     }
     st_mutex_unlock(&chan->mu);
     if (!removed) {
@@ -3662,79 +4546,78 @@ static size_t chan_expire_waiters_and_min(slime_chan_t *chan, uint64_t now_ns, u
     size_t expired = 0;
     uint64_t min_dl = UINT64_MAX;
     st_mutex_lock(&chan->mu);
-    for (size_t i = 0; i < chan->sw_len; ) {
-        if (chan->send_waiters[i].has_deadline && now_ns >= chan->send_waiters[i].deadline_ns) {
-            slime_task_id_t tid = chan->send_waiters[i].task_id;
-            uint8_t *item = chan->send_waiters[i].item;
-            memmove(chan->send_waiters + i, chan->send_waiters + i + 1, (chan->sw_len - i - 1) * sizeof(st_chan_sender_t));
-            chan->sw_len--;
-            record_send_res_locked(chan, tid, -2, item);
-            st_mutex_lock(&chan->pool->mu);
-            finish_poll_wait_locked(chan, tid, &wakes);
-            st_mutex_unlock(&chan->pool->mu);
-            expired++;
-        } else {
-            if (chan->send_waiters[i].has_deadline && chan->send_waiters[i].deadline_ns < min_dl) {
-                min_dl = chan->send_waiters[i].deadline_ns;
+    while (chan->sw_heap_len > 0u) {
+        uint32_t sidx = chan->sw_heap[0];
+        if (chan->send_waiters[sidx].deadline_ns > now_ns) break;
+        slime_task_id_t tid = chan->send_waiters[sidx].task_id;
+        uint8_t *item = chan->send_waiters[sidx].item;
+        sw_unlink_node_locked(chan, sidx);
+        record_send_res_locked(chan, tid, -2, item);
+        st_mutex_lock(&chan->pool->mu);
+        finish_poll_wait_locked(chan, tid, &wakes);
+        st_mutex_unlock(&chan->pool->mu);
+        expired++;
+    }
+    if (chan->sw_heap_len > 0u) {
+        uint64_t dl = chan->send_waiters[chan->sw_heap[0]].deadline_ns;
+        if (dl < min_dl) min_dl = dl;
+    }
+    while (chan->rw_heap_len > 0u) {
+        uint32_t ridx = chan->rw_heap[0];
+        if (chan->recv_waiters[ridx].deadline_ns > now_ns) break;
+        slime_task_id_t tid = chan->recv_waiters[ridx].task_id;
+        remove_recv_idx_locked(chan, ridx);
+        record_recv_timed_out_locked(chan, tid);
+        st_mutex_lock(&chan->pool->mu);
+        finish_poll_wait_locked(chan, tid, &wakes);
+        st_mutex_unlock(&chan->pool->mu);
+        expired++;
+    }
+    if (chan->rw_heap_len > 0u) {
+        uint64_t dl = chan->recv_waiters[chan->rw_heap[0]].deadline_ns;
+        if (dl < min_dl) min_dl = dl;
+    }
+    if (chan->blk_timed_count > 0u) {
+        for (st_blk_node_t *n = chan->blk_send_head; n; ) {
+            st_blk_node_t *next = n->next;
+            if (n->has_deadline && now_ns >= n->deadline_ns) {
+                slime_task_id_t tid = n->tid;
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, n);
+                n->timed_out = true;
+                if (tid == 0) {
+                    chan_notify_locked(chan);
+                } else {
+                    st_mutex_lock(&chan->pool->mu);
+                    stage_wake_locked(&wakes, chan->pool, tid);
+                    st_mutex_unlock(&chan->pool->mu);
+                    expired++;
+                }
+            } else if (n->tid != 0 && n->has_deadline && n->deadline_ns < min_dl) {
+                min_dl = n->deadline_ns;
             }
-            i++;
+            n = next;
+        }
+        for (st_blk_node_t *n = chan->blk_recv_head; n; ) {
+            st_blk_node_t *next = n->next;
+            if (n->has_deadline && now_ns >= n->deadline_ns) {
+                slime_task_id_t tid = n->tid;
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, n);
+                n->timed_out = true;
+                if (tid == 0) {
+                    chan_notify_locked(chan);
+                } else {
+                    st_mutex_lock(&chan->pool->mu);
+                    stage_wake_locked(&wakes, chan->pool, tid);
+                    st_mutex_unlock(&chan->pool->mu);
+                    expired++;
+                }
+            } else if (n->tid != 0 && n->has_deadline && n->deadline_ns < min_dl) {
+                min_dl = n->deadline_ns;
+            }
+            n = next;
         }
     }
-    for (size_t i = 0; i < chan->rw_len; ) {
-        if (chan->recv_waiters[i].has_deadline && now_ns >= chan->recv_waiters[i].deadline_ns) {
-            slime_task_id_t tid = chan->recv_waiters[i].task_id;
-            remove_recv_at_locked(chan, i);
-            chan->recv_timed_out[chan->rto_len++] = tid;
-            st_mutex_lock(&chan->pool->mu);
-            finish_poll_wait_locked(chan, tid, &wakes);
-            st_mutex_unlock(&chan->pool->mu);
-            expired++;
-        } else {
-            if (chan->recv_waiters[i].has_deadline && chan->recv_waiters[i].deadline_ns < min_dl) {
-                min_dl = chan->recv_waiters[i].deadline_ns;
-            }
-            i++;
-        }
-    }
-    for (st_blk_node_t *n = chan->blk_send_head; n; ) {
-        st_blk_node_t *next = n->next;
-        if (n->has_deadline && now_ns >= n->deadline_ns) {
-            slime_task_id_t tid = n->tid;
-            blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, n);
-            n->timed_out = true;
-            if (tid == 0) {
-                chan_notify_locked(chan);
-            } else {
-                st_mutex_lock(&chan->pool->mu);
-                stage_wake_locked(&wakes, chan->pool, tid);
-                st_mutex_unlock(&chan->pool->mu);
-                expired++;
-            }
-        } else if (n->tid != 0 && n->has_deadline && n->deadline_ns < min_dl) {
-            min_dl = n->deadline_ns;
-        }
-        n = next;
-    }
-    for (st_blk_node_t *n = chan->blk_recv_head; n; ) {
-        st_blk_node_t *next = n->next;
-        if (n->has_deadline && now_ns >= n->deadline_ns) {
-            slime_task_id_t tid = n->tid;
-            blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, n);
-            n->timed_out = true;
-            if (tid == 0) {
-                chan_notify_locked(chan);
-            } else {
-                st_mutex_lock(&chan->pool->mu);
-                stage_wake_locked(&wakes, chan->pool, tid);
-                st_mutex_unlock(&chan->pool->mu);
-                expired++;
-            }
-        } else if (n->tid != 0 && n->has_deadline && n->deadline_ns < min_dl) {
-            min_dl = n->deadline_ns;
-        }
-        n = next;
-    }
-    chan->earliest_deadline_ns = min_dl;
+    chan_set_earliest_locked(chan, min_dl);
     st_mutex_unlock(&chan->mu);
     publish_wakes(&wakes, chan->pool);
     if (out_min_deadline) *out_min_deadline = min_dl;
@@ -3911,7 +4794,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
 #if ST_HAS_FIBERS
         if (fib) {
             node.tid = fib->tid;
-            blk_push_tail(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+            blk_push_tail(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
             note_peak_rw(chan);
             if (node.has_deadline) {
                 chan_note_deadline_locked(chan, node.deadline_ns);
@@ -3930,22 +4813,22 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                     return -2;
                 }
                 if (chan->len > 0 || (chan->cap == 0 && (chan->blk_send_head || chan->sw_len > 0))) {
-                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                     st_mutex_unlock(&chan->mu);
                     goto recv_retry;
                 }
                 if (chan->closed) {
-                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                     st_mutex_unlock(&chan->mu);
                     return -1;
                 }
                 if (fib->frame->cancelled) {
-                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                     st_mutex_unlock(&chan->mu);
                     return -3;
                 }
                 if (node.has_deadline && slime_monotonic_now_ns() >= node.deadline_ns) {
-                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                    blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                     st_mutex_unlock(&chan->mu);
                     return -2;
                 }
@@ -3957,7 +4840,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
             }
         }
 #endif
-        blk_push_tail(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+        blk_push_tail(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
         note_peak_rw(chan);
         chan->os_waiters++;
         int result = 0;
@@ -3967,7 +4850,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 break;
             }
             if (node.closed_wake || chan->closed) {
-                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                 result = -1;
                 break;
             }
@@ -3976,7 +4859,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 break;
             }
             if (chan->sw_len > 0) {
-                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                 result = 0;
                 break;
             }
@@ -3986,7 +4869,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
             }
             now = slime_monotonic_now_ns();
             if (now >= deadline_ns) {
-                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
+                blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count, &node);
                 result = -2;
                 break;
             }
@@ -4099,7 +4982,7 @@ int slime_chan_send_wait_blocking(
 #if ST_HAS_FIBERS
         if (fib) {
             node.tid = fib->tid;
-            blk_push_tail(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+            blk_push_tail(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
             note_peak_sw(chan);
             if (node.has_deadline) {
                 chan_note_deadline_locked(chan, node.deadline_ns);
@@ -4120,13 +5003,13 @@ int slime_chan_send_wait_blocking(
                 } else if (node.cancelled_wake) {
                     fail_rc = -3;
                 } else if (fib->frame->cancelled) {
-                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
                     fail_rc = -3;
                 } else if (chan->closed) {
-                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
                     fail_rc = -1;
                 } else if (node.has_deadline && slime_monotonic_now_ns() >= node.deadline_ns) {
-                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
                     fail_rc = -2;
                 }
                 if (fail_rc != 0) {
@@ -4144,7 +5027,7 @@ int slime_chan_send_wait_blocking(
             }
         }
 #endif
-        blk_push_tail(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+        blk_push_tail(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
         note_peak_sw(chan);
         if (chan->cap == 0) {
             chan_signal_wake_locked(chan);
@@ -4157,7 +5040,7 @@ int slime_chan_send_wait_blocking(
                 break;
             }
             if (node.closed_wake || chan->closed) {
-                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
                 result = -1;
                 break;
             }
@@ -4166,7 +5049,7 @@ int slime_chan_send_wait_blocking(
                 break;
             }
             if (chan->rw_len > 0) {
-                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
                 result = 0;
                 break;
             }
@@ -4176,7 +5059,7 @@ int slime_chan_send_wait_blocking(
             }
             now = slime_monotonic_now_ns();
             if (now >= deadline_ns) {
-                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count, &node);
                 result = -2;
                 break;
             }
@@ -4222,32 +5105,44 @@ void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task) {
     chan_signal_wake_locked(chan);
     uint64_t seq = ++chan->seq;
     st_mutex_lock(&pool->mu);
-    for (size_t i = 0; i < chan->sw_len; i++) {
-        st_chan_sender_t *sender = &chan->send_waiters[i];
+    for (uint32_t idx = chan->sw_head; idx != UINT32_MAX; idx = chan->send_waiters[idx].next) {
+        st_chan_sender_t *sender = &chan->send_waiters[idx];
         record_send_res_locked(chan, sender->task_id, -1, sender->item);
         finish_poll_wait_locked(chan, sender->task_id, &wakes);
     }
-    for (size_t i = 0; i < chan->rw_len; i++) {
-        finish_poll_wait_locked(chan, chan->recv_waiters[i].task_id, &wakes);
+    for (uint32_t idx = chan->rw_head; idx != UINT32_MAX; idx = chan->recv_waiters[idx].next) {
+        free(chan->recv_waiters[idx].handoff);
+        chan->recv_waiters[idx].handoff = NULL;
+        finish_poll_wait_locked(chan, chan->recv_waiters[idx].task_id, &wakes);
     }
     while (chan->blk_send_head) {
-        st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len);
+        st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &chan->blk_timed_count);
         bs->closed_wake = true;
         stage_wake_locked(&wakes, pool, bs->tid);
     }
     while (chan->blk_recv_head) {
-        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len);
+        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &chan->blk_timed_count);
         br->closed_wake = true;
         stage_wake_locked(&wakes, pool, br->tid);
     }
     st_mutex_unlock(&pool->mu);
     free(chan->send_waiters);
     chan->send_waiters = NULL;
-    chan->sw_cap = chan->sw_len = 0;
-    for (size_t i = 0; i < chan->rw_len; i++) free(chan->recv_waiters[i].handoff);
+    chan->sw_cap = chan->sw_used = chan->sw_len = 0;
+    chan->sw_head = chan->sw_tail = chan->sw_free = UINT32_MAX;
+    st_id_map_free(&chan->sw_map);
+    free(chan->sw_heap);
+    chan->sw_heap = NULL;
+    chan->sw_heap_len = chan->sw_heap_cap = 0;
     free(chan->recv_waiters);
     chan->recv_waiters = NULL;
-    chan->rw_cap = chan->rw_len = 0;
+    chan->rw_cap = chan->rw_used = chan->rw_len = 0;
+    chan->rw_head = chan->rw_tail = chan->rw_free = UINT32_MAX;
+    st_id_map_free(&chan->rw_map);
+    free(chan->rw_heap);
+    chan->rw_heap = NULL;
+    chan->rw_heap_len = chan->rw_heap_cap = 0;
+    chan_set_earliest_locked(chan, UINT64_MAX);
     st_mutex_unlock(&chan->mu);
 
     slime_runtime_event_t ev;
@@ -4930,6 +5825,9 @@ bool slime_par_for_reduce(
     size_t workers = threads == 0 ? st_detect_hw_threads() : threads;
     if (workers == 0) {
         workers = 1;
+    }
+    if (workers > 64u) {
+        workers = 64u;
     }
     if (workers > n_ranges) {
         workers = n_ranges;
@@ -7619,7 +8517,7 @@ static st_thread_ret_t ST_THREAD_CALL st_blocking_worker_main(void *arg) {
             }
             size_t adm_blk_cap = pool->max_admission > 1u ? (pool->max_admission - 1u) : 1u;
             bool room = pool->active_blocking < adm_blk_cap
-                && (pool->active_cpu + pool->active_blocking < pool->max_admission || pool->max_admission == 0);
+                && (atomic_load_explicit(&pool->active_cpu_atomic, memory_order_seq_cst) + pool->active_blocking < pool->max_admission || pool->max_admission == 0);
             if (pool->blk_head && (pool->blk_stop || room)) break;
             st_cond_wait(&pool->blk_cv, &pool->blk_mu);
         }
@@ -7649,6 +8547,9 @@ static st_thread_ret_t ST_THREAD_CALL st_blocking_worker_main(void *arg) {
         }
         st_mutex_lock(&pool->blk_mu);
         pool->active_blocking--;
+        if (pool->active_blocking == 0u && pool->blk_queue_len == 0u && !pool->blk_stop) {
+            atomic_store_explicit(&pool->blk_engaged, 0u, memory_order_seq_cst);
+        }
         st_cond_broadcast(&pool->blk_cv);
         st_mutex_unlock(&pool->blk_mu);
         st_blocking_job_unref(job);
@@ -7659,6 +8560,7 @@ static st_thread_ret_t ST_THREAD_CALL st_blocking_worker_main(void *arg) {
 static void st_blocking_pool_shutdown(slime_task_pool_t *pool) {
     st_mutex_lock(&pool->blk_mu);
     pool->blk_stop = true;
+    atomic_store_explicit(&pool->blk_engaged, 1u, memory_order_seq_cst);
     st_cond_broadcast(&pool->blk_cv);
     size_t n = pool->blk_helper_count;
     st_thread_t *threads = pool->blk_helpers;
@@ -7688,6 +8590,9 @@ static bool st_blocking_unlink_locked(slime_task_pool_t *pool, st_blocking_job_t
     job->next = NULL;
     job->queued = false;
     if (pool->blk_queue_len > 0) pool->blk_queue_len--;
+    if (pool->active_blocking == 0u && pool->blk_queue_len == 0u && !pool->blk_stop) {
+        atomic_store_explicit(&pool->blk_engaged, 0u, memory_order_seq_cst);
+    }
     return true;
 }
 
@@ -7723,6 +8628,45 @@ void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t 
     st_mutex_unlock(&pool->blk_mu);
     out->parked_count = slime_task_pool_parked_count(pool);
     out->approx_bytes = slime_task_pool_approx_bytes(pool);
+    size_t ready = atomic_load_explicit(&pool->ready_count, memory_order_relaxed);
+    size_t running = atomic_load_explicit(&pool->running_count, memory_order_relaxed);
+    size_t waiting_permit = atomic_load_explicit(&pool->waiting_permit_count, memory_order_relaxed);
+    out->ready_count = ready;
+    out->running_count = running;
+    out->runnable_count = ready + running + waiting_permit;
+    out->live_tasks = out->runnable_count + out->parked_count;
+    size_t stack_res = atomic_load_explicit(&pool->reserved_stack_bytes, memory_order_relaxed);
+    out->reserved_bytes = out->approx_bytes + stack_res;
+    size_t stack_committed = 0;
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    st_mutex_lock(&pool->mu);
+    for (size_t i = 0; i < pool->slots_cap; i++) {
+        for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
+            if (e->fiber && atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
+                stack_committed += st_fiber_resident_bytes(e->fiber);
+            }
+        }
+    }
+    st_mutex_unlock(&pool->mu);
+    for (size_t i = 0; i < pool->num_workers; i++) {
+        st_queue_t *q = &pool->queues[i];
+        st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
+        if (sp) {
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            stack_committed += st_fiber_resident_bytes(sp);
+            st_fiber_release(pool, i, sp);
+        }
+        st_mutex_lock(&q->mu);
+        for (size_t j = 0; j < q->extra_fibers_len; j++) {
+            stack_committed += st_fiber_resident_bytes(q->extra_fibers[j]);
+        }
+        st_mutex_unlock(&q->mu);
+    }
+#endif
+    out->committed_bytes = out->approx_bytes + stack_committed;
+    out->fiber_cache_count = atomic_load_explicit(&pool->fiber_cache_count, memory_order_relaxed);
+    out->fiber_cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
+    out->stack_bytes = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
 #if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
     out->reactor_wake_count = atomic_load_explicit(&pool->reactor_wake_count, memory_order_relaxed);
     out->last_wake_latency_ns = atomic_load_explicit(&pool->last_wake_latency_ns, memory_order_relaxed);
@@ -7795,6 +8739,7 @@ int slime_task_run_blocking(
         free(job);
         return err;
     }
+    atomic_store_explicit(&pool->blk_engaged, 1u, memory_order_seq_cst);
     job->queued = true;
     job->prev = pool->blk_tail;
     if (pool->blk_tail) pool->blk_tail->next = job;
@@ -7817,6 +8762,9 @@ int slime_task_run_blocking(
     }
     if (pool->blk_helper_count == 0) {
         (void)st_blocking_unlink_locked(pool, job);
+        if (pool->active_blocking == 0u && pool->blk_queue_len == 0u && !pool->blk_stop) {
+            atomic_store_explicit(&pool->blk_engaged, 0u, memory_order_seq_cst);
+        }
         st_mutex_unlock(&pool->blk_mu);
         st_cond_destroy(&job->cv);
         st_mutex_destroy(&job->mu);

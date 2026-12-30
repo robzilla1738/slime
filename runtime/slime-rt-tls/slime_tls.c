@@ -1119,6 +1119,13 @@ int slime_tls_connect_fd(
     char host_buf[256];
     const char *verify_name = server_name;
     size_t sn_len = strlen(server_name);
+    for (size_t i = 0; i < sn_len; i++) {
+        unsigned char c = (unsigned char)server_name[i];
+        if (c <= 0x20U || c == 0x7fU) {
+            SSL_free(ssl);
+            return SLIME_TLS_ERR_INVAL;
+        }
+    }
     if (sn_len >= 2 && server_name[0] == '[' && server_name[sn_len - 1] == ']' && sn_len - 2 < sizeof(host_buf)) {
         memcpy(host_buf, server_name + 1, sn_len - 2);
         host_buf[sn_len - 2] = '\0';
@@ -1169,10 +1176,14 @@ int slime_tls_connect_fd(
     if (out_verify_code) {
         *out_verify_code = vr;
     }
-    if (hs != 1 || vr != X509_V_OK) {
+    int min_proto = (ctx->min_version == 0x0303U) ? TLS1_2_VERSION : TLS1_3_VERSION;
+    X509 *peer_cert = (hs == 1) ? SSL_get1_peer_certificate(ssl) : NULL;
+    if (hs != 1 || vr != X509_V_OK || !peer_cert || SSL_version(ssl) < min_proto) {
+        if (peer_cert) X509_free(peer_cert);
         SSL_free(ssl);
         return SLIME_TLS_ERR_VERIFY;
     }
+    X509_free(peer_cert);
     slime_tls_conn_t *conn = (slime_tls_conn_t *)calloc(1, sizeof(*conn));
     if (!conn) {
         SSL_free(ssl);
