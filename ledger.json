@@ -638,6 +638,12 @@
    "since": "2026-12-30T22:02:46Z",
    "until": "2026-12-31T10:02:46Z"
   },
+  "M02": {
+   "agent": "m02-builder",
+   "branch": "v0.1.0/work/M02-gradients-of-any-function",
+   "since": "2026-12-30T22:48:57Z",
+   "until": "2026-12-31T10:48:57Z"
+  },
   "X02": {
    "agent": "x02-builder",
    "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
