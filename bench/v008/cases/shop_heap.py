@@ -20,45 +20,128 @@ CONTROLS = {
 
 def inject(source, condition, transient, retained):
     """Finish a short-lived copy, then hold independent strings through ResponseSent."""
-    old_import = "use std.http.{read_request_buffered, write_response_to_stream, HttpServerOptions, HttpServerResp, HttpError}"
-    new_import = "use std.http.{read_request_buffered, status_reason_str, HttpServerOptions, HttpServerResp, HttpError}"
-    write = "let _ = write_response_to_stream(mut stream, resp, false, 1000u64)"
-    marker = "                    " + write
+    old_import = "use std.http.{write_response_to_stream, HttpServerResp}"
+    new_import = "use std.http.{status_reason_str, write_response_to_stream, HttpServerResp}"
+    send_fn = "\n".join([
+        "fn send_http_reply(mut stream: TcpStream, take reply: HttpReply) uses { Net, Http, Clock } {",
+        "    let resp = HttpServerResp {",
+        "        status: reply.status,",
+        '        content_type: String.from("application/json"),',
+        "        extra_headers: String.new(),",
+        "        body: reply.body,",
+        "    }",
+        "    let _ = write_response_to_stream(mut stream, resp, false, 1000u64)",
+        "    let _ = stream.shutdown_write()",
+        "}",
+    ])
+    call_marker = "                            send_http_reply(mut stream, take reply)"
     assert source.count(old_import) == 1, "Review the Shop std.http import"
-    assert source.count(marker) == 1, "Review the Shop response boundary"
-    send_wire = [
-        "let mut off = 0usize",
-        "let data = wire.as_slice()",
-        "while off < data.len() {",
-        "    match stream.write(data[off..data.len()], write_dl) {",
-        "        Ok(0usize) => { off = data.len() }",
-        "        Ok(n) => { off = off + n }",
-        "        Err(_) => { off = data.len() }",
-        "    }",
+    assert source.count(send_fn) == 1, "Review the Shop response helper"
+    assert source.count(call_marker) == 1, "Review the Shop response boundary"
+    assert "shop_heap_" not in source, "Review injected helper names"
+    # Mirror std.http.write_response_to_stream (for empty extra_headers, keep_alive=false,
+    # 1000 ms timeout) so the healthy baseline and injected controls perform identical
+    # Slime-heap allocations before the socket write emits ResponseSent.
+    send_call = "shop_heap_write_all(mut stream, combined.as_slice(), write_dl)"
+    body_lines = [
+        "if hit {",
+        '    let burst = String.from("' + "t" * transient + '")',
+        "    let _ = burst.as_str()",
         "}",
+        "if hit {",
     ]
-    inner = [f"if {condition} {{",
-             '    let burst = String.from("' + 't' * transient + '")',
-             '    let _ = burst.as_str()',
-             '}',
-             f'if {condition} {{']
     for index, length in enumerate(retained):
-        inner.append(f'    let held{index} = String.from("{"r" * length}")')
-    inner.extend("    " + line for line in send_wire)
+        body_lines.append(f'    let held{index} = String.from("{"r" * length}")')
+    body_lines.append("    " + send_call)
     for index in range(len(retained)):
-        inner.append(f'    let _ = held{index}.as_str()')
-    inner.extend(["} else {", *("    " + line for line in send_wire), "}"])
-    lines = [
-        "let write_dl = Clock.deadline_after_ns(1000u64 * 1000000u64)",
-        "match Http.encode_response(resp.status, status_reason_str(resp.status), resp.content_type.as_str(), resp.extra_headers.as_str(), resp.body.as_slice(), false) {",
-        "    Ok(wire) => {",
-        *("        " + line for line in inner),
+        body_lines.append(f"    let _ = held{index}.as_str()")
+    body_lines.extend(["} else {", "    " + send_call, "}"])
+    helpers = "\n".join([
+        "fn shop_heap_u64_dec(b_in: u64) -> String {",
+        '    if b_in == 0u64 { return String.from("0") }',
+        "    let mut rev: Vec<u8> = Vec.new()",
+        "    let mut n = b_in",
+        "    while n > 0u64 {",
+        "        rev.push((48u64 + (n % 10u64)).to_u8())",
+        "        n = n / 10u64",
         "    }",
-        "    Err(_) => {}",
+        "    let mut out = String.new()",
+        "    let mut i = rev.len()",
+        "    while i > 0usize {",
+        "        i = i - 1usize",
+        "        let _ = out.push_scalar(rev[i].to_u32())",
+        "    }",
+        "    out",
         "}",
-    ]
-    return source.replace(old_import, new_import, 1).replace(
-        marker, "\n".join("                    " + line for line in lines), 1)
+        "",
+        "fn shop_heap_write_all(mut stream: TcpStream, data: [u8], write_dl: u64) uses { Net } {",
+        "    let mut off = 0usize",
+        "    while off < data.len() {",
+        "        match stream.write(data[off..data.len()], write_dl) {",
+        "            Ok(0usize) => { return }",
+        "            Ok(n) => { off = off + n }",
+        "            Err(_) => { return }",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "fn shop_heap_write_response(mut stream: TcpStream, resp: HttpServerResp, hit: bool) uses { Net, Clock } {",
+        "    let write_dl = Clock.deadline_after_ns(1000u64 * 1000000u64)",
+        '    let mut hdr = String.from("HTTP/1.1 ")',
+        "    let st_s = shop_heap_u64_dec(resp.status.to_u64())",
+        "    hdr.push_str(st_s.as_str())",
+        '    hdr.push_str(" ")',
+        "    hdr.push_str(status_reason_str(resp.status))",
+        '    hdr.push_str("\\r\\n")',
+        "    if resp.content_type.len() > 0usize {",
+        '        hdr.push_str("Content-Type: ")',
+        "        hdr.push_str(resp.content_type.as_str())",
+        '        hdr.push_str("\\r\\n")',
+        "    }",
+        '    hdr.push_str("Content-Length: ")',
+        "    let cl_s = shop_heap_u64_dec(resp.body.len().to_u64())",
+        "    hdr.push_str(cl_s.as_str())",
+        '    hdr.push_str("\\r\\n")',
+        '    hdr.push_str("Connection: close\\r\\n")',
+        '    hdr.push_str("\\r\\n")',
+        "    let hb = hdr.as_bytes()",
+        "    let body = resp.body.as_slice()",
+        "    if body.len() == 0usize {",
+        "        shop_heap_write_all(mut stream, hb, write_dl)",
+        "        return",
+        "    }",
+        "    if body.len() <= 2048usize {",
+        "        let mut combined: Vec<u8> = Vec.with_capacity(hb.len() + body.len())",
+        "        let mut i = 0usize",
+        "        while i < hb.len() { combined.push(hb[i]); i = i + 1usize }",
+        "        let mut j = 0usize",
+        "        while j < body.len() { combined.push(body[j]); j = j + 1usize }",
+        *("        " + line for line in body_lines),
+        "        return",
+        "    }",
+        "    shop_heap_write_all(mut stream, hb, write_dl)",
+        "    shop_heap_write_all(mut stream, body, write_dl)",
+        "}",
+        "",
+        send_fn,
+    ])
+    pad = " " * 28
+    call_replacement = "\n".join(pad + line for line in [
+        f"let shop_heap_hit = {condition}",
+        "let resp = HttpServerResp {",
+        "    status: reply.status,",
+        '    content_type: String.from("application/json"),',
+        "    extra_headers: String.new(),",
+        "    body: reply.body,",
+        "}",
+        "shop_heap_write_response(mut stream, resp, shop_heap_hit)",
+        "let _ = stream.shutdown_write()",
+    ])
+    return (
+        source.replace(old_import, new_import, 1)
+        .replace(send_fn, helpers, 1)
+        .replace(call_marker, call_replacement, 1)
+    )
 
 
 def predict(baseline, request, transient, retained):
