@@ -298,4 +298,99 @@ fn f() -> i32 {
 }
 "#,
     );
+
+    assert_err(
+        "duplicate_drop_impl_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Dup { id: i32 }
+impl Drop for Dup { fn drop(mut self) { self.id = 0 } }
+impl Drop for Dup { fn drop(mut self) { self.id = 1 } }
+"#,
+        "E0317",
+    );
+
+    assert_err(
+        "drop_try_escape_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+fn may_fail() -> Result<i32, i32> { Err(1) }
+struct Bad { id: i32 }
+impl Drop for Bad {
+    fn drop(mut self) {
+        let _ = may_fail()?
+        self.id = 0
+    }
+}
+"#,
+        "E0320",
+    );
+
+    assert_err(
+        "drop_extra_method_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Bad { id: i32 }
+impl Drop for Bad {
+    fn drop(mut self) { self.id = 0 }
+    fn extra(mut self) { self.id = 1 }
+}
+"#,
+        "E0320",
+    );
+
+    assert_err(
+        "real_time_rejects_blocking_drop",
+        r#"
+trait Drop { fn drop(mut self) }
+@worker_blocking
+fn close_blocking(fd: i32) { let _ = fd }
+struct BlockingGuard { fd: i32 }
+impl Drop for BlockingGuard {
+    fn drop(mut self) { close_blocking(self.fd) }
+}
+@real_time
+fn tick() {
+    let _g = BlockingGuard { fd: 3 }
+}
+"#,
+        "E_BLOCKING_IN_REAL_TIME",
+    );
+
+    assert_ok(
+        "enum_and_generic_drop_valid",
+        r#"
+trait Drop { fn drop(mut self) }
+enum Handle { Open(i32), Closed }
+impl Drop for Handle {
+    fn drop(mut self) { self = Handle.Closed }
+}
+struct Wrap<T> { val: T }
+impl<T> Drop for Wrap<T> {
+    fn drop(mut self) {}
+}
+fn use_both() {
+    let _h = Handle.Open(7)
+    let _w = Wrap { val: 42 }
+}
+"#,
+    );
+
+    assert_err(
+        "match_destructure_drop_enum_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Named { label: String }
+impl Drop for Named {
+    fn drop(mut self) { let _ = self.label.len() }
+}
+fn f() -> usize {
+    let n = Named { label: String.from("hi") }
+    match n {
+        Named { label } => label.len(),
+    }
+}
+"#,
+        "E0320",
+    );
 }

@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 pub mod borrow;
+pub mod cleanup;
 pub mod limits;
 pub mod ops;
 pub mod passes;
