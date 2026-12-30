@@ -222,6 +222,13 @@ impl Checker<'_> {
                 Ty::Range(Box::new(elem))
             }
             HirExprKind::Try(inner) => {
+                if !self.defer_scopes.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot use `?` inside `defer` or `errdefer`")
+                            .with_code("E0313")
+                            .with_primary(expr.span, "error propagation cannot leave a cleanup body"),
+                    );
+                }
                 let inner_ty = self.check_expr(inner, None);
                 match self.tctx.resolve(&inner_ty) {
                     Ty::Result(ok, err) => {
@@ -628,6 +635,17 @@ impl Checker<'_> {
                 }
             }
             HirExprKind::Break(val) => {
+                if self
+                    .defer_scopes
+                    .last()
+                    .is_some_and(|&base| self.loops.len() <= base)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot `break` out of `defer` or `errdefer`")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                    );
+                }
                 let result = match self.loops.last_mut() {
                     Some(Some((ty, seen))) => {
                         *seen = true;
@@ -655,6 +673,17 @@ impl Checker<'_> {
                 Ty::Never
             }
             HirExprKind::Continue => {
+                if self
+                    .defer_scopes
+                    .last()
+                    .is_some_and(|&base| self.loops.len() <= base)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot `continue` out of `defer` or `errdefer`")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                    );
+                }
                 if self.loops.is_empty() {
                     self.diagnostics.push(
                         Diagnostic::error("`continue` outside of a loop")
@@ -665,6 +694,13 @@ impl Checker<'_> {
                 Ty::Never
             }
             HirExprKind::Return(val) if self.task_body.is_some() => {
+                if !self.defer_scopes.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot `return` from inside `defer` or `errdefer`")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                    );
+                }
                 // The worker reports a status to its join. It cannot return a
                 // borrowed result via the enclosing function's loan contract.
                 if let Some(value) = val {
@@ -684,6 +720,13 @@ impl Checker<'_> {
                 Ty::Never
             }
             HirExprKind::Return(val) => {
+                if !self.defer_scopes.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot `return` from inside `defer` or `errdefer`")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                    );
+                }
                 let ret_exp = self.cur_ret_ty.clone();
                 if let Some(v) = val {
                     let vt = self.check_expr(v, ret_exp.as_ref());

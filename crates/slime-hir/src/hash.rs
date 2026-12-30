@@ -159,6 +159,14 @@ pub(crate) fn hash_block(h: &mut Hasher, b: &Block) {
                 h.write_str("expr");
                 hash_expr(h, expr);
             }
+            StmtKind::Defer { body } => {
+                h.write_str("defer");
+                hash_expr(h, body);
+            }
+            StmtKind::ErrDefer { body } => {
+                h.write_str("errdefer");
+                hash_expr(h, body);
+            }
             _ => {}
         }
     }

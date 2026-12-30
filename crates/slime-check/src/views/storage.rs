@@ -487,7 +487,9 @@ pub(crate) fn for_each_loop_break_block<'a>(
                 for_each_loop_break_expr(target, visit);
                 for_each_loop_break_expr(value, visit);
             }
-            HirStmtKind::Expr { expr, .. } => for_each_loop_break_expr(expr, visit),
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => for_each_loop_break_expr(expr, visit),
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }

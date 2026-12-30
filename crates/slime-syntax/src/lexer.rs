@@ -16,12 +16,22 @@ pub struct LexResult {
 
 /// Lexes a Slime source string into tokens with exact spans and preserved trivia.
 pub fn lex(file: FileId, source: &str) -> LexResult {
-    lex_from(file, source, 0)
+    lex_from_with_edition(file, source, 0, crate::Edition::V04)
 }
 
-/// Start at a known token boundary, retaining absolute source offsets.
-pub(crate) fn lex_from(file: FileId, source: &str, start: usize) -> LexResult {
-    let mut lexer = Lexer::new(file, source);
+/// Lexes a Slime source string under the given [`crate::Edition`].
+pub fn lex_with_edition(file: FileId, source: &str, edition: crate::Edition) -> LexResult {
+    lex_from_with_edition(file, source, 0, edition)
+}
+
+/// Start at a known token boundary under the given [`crate::Edition`].
+pub(crate) fn lex_from_with_edition(
+    file: FileId,
+    source: &str,
+    start: usize,
+    edition: crate::Edition,
+) -> LexResult {
+    let mut lexer = Lexer::new(file, source, edition);
     lexer.pos = start;
     let tokens = lexer.run();
     LexResult {
@@ -30,19 +40,29 @@ pub(crate) fn lex_from(file: FileId, source: &str, start: usize) -> LexResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrCtx {
+    Interp(usize),
+    Quote,
+    RawQuote(usize),
+    Char,
+}
+
 struct Lexer<'a> {
     file: FileId,
     source: &'a str,
     pos: usize,
+    edition: crate::Edition,
     diagnostics: DiagnosticBag,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(file: FileId, source: &'a str) -> Self {
+    fn new(file: FileId, source: &'a str, edition: crate::Edition) -> Self {
         Self {
             file,
             source,
             pos: 0,
+            edition,
             diagnostics: DiagnosticBag::new(),
         }
     }
@@ -589,19 +609,161 @@ impl<'a> Lexer<'a> {
         let _ = self.bump(); // opening '"'
         let mut value = String::new();
         let mut closed = false;
+        let interpolate = self.edition == crate::Edition::V05;
+        let mut stack: Vec<StrCtx> = Vec::new();
 
         while let Some(ch) = self.bump() {
-            match ch {
-                '"' => {
-                    closed = true;
-                    break;
-                }
-                '\\' => {
-                    if let Some(escaped) = self.scan_escape(start) {
-                        value.push(escaped);
+            match stack.last_mut() {
+                None => match ch {
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    '\\' => {
+                        if let Some(escaped) = self.scan_escape(start) {
+                            value.push(escaped);
+                        }
+                    }
+                    '{' if interpolate => {
+                        if self.eat('{') {
+                            value.push_str("{{");
+                        } else {
+                            value.push('{');
+                            stack.push(StrCtx::Interp(1));
+                        }
+                    }
+                    '}' if interpolate => {
+                        if self.eat('}') {
+                            value.push_str("}}");
+                        } else {
+                            value.push('}');
+                        }
+                    }
+                    other => value.push(other),
+                },
+                Some(StrCtx::Interp(depth)) => match ch {
+                    'r' if matches!(self.peek(), Some('"' | '#'))
+                        && !self
+                            .source
+                            .get(..self.pos.saturating_sub(1))
+                            .and_then(|s| s.chars().next_back())
+                            .is_some_and(is_ident_continue) =>
+                    {
+                        let saved = self.pos;
+                        let mut hashes = 0usize;
+                        while self.eat('#') {
+                            hashes += 1;
+                        }
+                        if self.eat('"') {
+                            value.push('r');
+                            for _ in 0..hashes {
+                                value.push('#');
+                            }
+                            value.push('"');
+                            stack.push(StrCtx::RawQuote(hashes));
+                        } else {
+                            self.pos = saved;
+                            value.push('r');
+                        }
+                    }
+                    '"' => {
+                        value.push('"');
+                        stack.push(StrCtx::Quote);
+                    }
+                    '\'' => {
+                        value.push('\'');
+                        stack.push(StrCtx::Char);
+                    }
+                    '{' => {
+                        value.push('{');
+                        *depth += 1;
+                    }
+                    '}' => {
+                        value.push('}');
+                        *depth -= 1;
+                        if *depth == 0 {
+                            let _ = stack.pop();
+                        }
+                    }
+                    '\\' => {
+                        if let Some(escaped) = self.scan_escape(start) {
+                            value.push(escaped);
+                        }
+                    }
+                    other => value.push(other),
+                },
+                Some(StrCtx::Quote) => match ch {
+                    '"' => {
+                        value.push('"');
+                        let _ = stack.pop();
+                    }
+                    '\\' => {
+                        value.push('\\');
+                        if let Some(next) = self.bump() {
+                            value.push(next);
+                            if next == 'u' && self.eat('{') {
+                                value.push('{');
+                                while let Some(h) = self.bump() {
+                                    value.push(h);
+                                    if h == '}' {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    '{' => {
+                        if self.eat('{') {
+                            value.push_str("{{");
+                        } else {
+                            value.push('{');
+                            stack.push(StrCtx::Interp(1));
+                        }
+                    }
+                    '}' => {
+                        if self.eat('}') {
+                            value.push_str("}}");
+                        } else {
+                            value.push('}');
+                        }
+                    }
+                    other => value.push(other),
+                },
+                Some(StrCtx::RawQuote(hashes)) => {
+                    value.push(ch);
+                    if ch == '"' {
+                        let mut matched = 0usize;
+                        while matched < *hashes && self.eat('#') {
+                            value.push('#');
+                            matched += 1;
+                        }
+                        if matched == *hashes {
+                            let _ = stack.pop();
+                        }
                     }
                 }
-                other => value.push(other),
+                Some(StrCtx::Char) => match ch {
+                    '\'' => {
+                        value.push('\'');
+                        let _ = stack.pop();
+                    }
+                    '\\' => {
+                        value.push('\\');
+                        if let Some(next) = self.bump() {
+                            value.push(next);
+                            if next == 'u' && self.eat('{') {
+                                value.push('{');
+                                while let Some(h) = self.bump() {
+                                    value.push(h);
+                                    if h == '}' {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => value.push(other),
+                },
             }
         }
 

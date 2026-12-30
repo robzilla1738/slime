@@ -1771,6 +1771,14 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
             h.write_bool(*has_semi);
             hash_expr(h, hir, expr);
         }
+        HirStmtKind::Defer { body } => {
+            h.write_u64(6);
+            hash_expr(h, hir, body);
+        }
+        HirStmtKind::ErrDefer { body } => {
+            h.write_u64(7);
+            hash_expr(h, hir, body);
+        }
         HirStmtKind::WorkgroupVar { name, ty, .. } => {
             h.write_u64(5);
             h.write_str(name);
