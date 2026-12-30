@@ -1,0 +1,3 @@
+slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
+                [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, or build diff

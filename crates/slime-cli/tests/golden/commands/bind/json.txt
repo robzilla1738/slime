@@ -1,0 +1,35 @@
+{"schema_version":1,"package":"api","out_dir":"bindout","functions":1,"structs":0,"enums":0,"linear_handles":0,"audit":{
+  "schema_version": 1,
+  "overall_fidelity": "value_logged",
+  "total_symbols": 1,
+  "value_logged_count": 1,
+  "boundary_tainted_count": 0,
+  "trusted_packages": [
+    {
+      "name": "api",
+      "trusted": true,
+      "source_header": "api.h",
+      "capabilities": ["ApiCap"],
+      "linear_handles": [],
+      "skipped_symbols": [],
+      "symbols": [
+        {
+          "name": "add",
+          "ret_ty": "i32",
+          "ret_pointer_kind": null,
+          "raw_ptr_count": 0,
+          "has_mut_ptr": false,
+          "has_callback": false,
+          "capability": "ApiCap",
+          "fidelity": "value_logged",
+          "reason": "pure values and/or read-only Ptr<T> inputs",
+          "params": [
+            {"name": "a", "ty": "i32", "pointer_kind": null},
+            {"name": "b", "ty": "i32", "pointer_kind": null}
+          ]
+        }
+      ]
+    }
+  ]
+}
+}

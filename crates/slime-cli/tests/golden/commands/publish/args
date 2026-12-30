@@ -1,0 +1,4 @@
+publish
+pkg
+--dry-run
+--json

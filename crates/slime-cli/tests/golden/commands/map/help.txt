@@ -1,0 +1,1 @@
+slime map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures

@@ -1,0 +1,15 @@
+slime build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
+                   [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
+                   [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE]
+                   [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
+                   [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
+                   [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
+                   [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 --emit-glsl-es adds WebGL2 GLSL ES 3.00 and manifest bindings to --emit-shaders
+                                                 --host-allocator raw exports take read-only slices as (ptr, len) and mut slices by reference
+                                                 See docs/v0.3-wasm-memory.md for the ABI and __slime_trap_code
+                                                 --reuse verifies local native, C, Rust or Wasm backend results
+                                                 --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
+                                                 --emit-compute --simd128 adds native f32 maps for --lib --target native|c|windows-x86_64-msvc

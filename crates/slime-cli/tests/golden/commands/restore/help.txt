@@ -1,0 +1,1 @@
+slime restore NAME                                   Restore an exact signed registry pin from slime.lock

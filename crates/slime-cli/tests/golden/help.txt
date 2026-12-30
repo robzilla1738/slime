@@ -1,0 +1,129 @@
+Slime v0.0.10 — native + WebAssembly + unified CPU/GPU systems language toolchain
+
+Usage: slime <command> [options]
+
+Commands:
+  vendor <package> --into <client>               Install a pinned source package offline
+  yank NAME@VERSION --registry DIR               Withdraw a local registry version from new adds
+  restore NAME                                   Restore an exact signed registry pin from slime.lock
+  new <name> [--template app|game|lib|service|dispatch]   Scaffold a new Slime project
+  package [file|pkg] [--format deb|appimage|appdir|nsis|app|all] [--name NAME]
+                     [--id ID] [--version VER] [--description DESC] [--categories LIST]
+                     [--icon PATH] [--binary PATH] [--include PATH]... [--triple TRIPLE]
+                     [--no-window] [--out DIR] [--sign-cmd CMD] [--json]
+                                                 Package a desktop app (.deb, AppImage, NSIS, .app)
+  map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
+  explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
+  explain --list [--json]                        List all error codes and documentation topics
+  explain codegen <file|pkg> --fn NAME [--target native|web|gpu] [--opt speed|size|none]
+                  [--target-cpu generic|x86-64-v3|apple-m1|native]
+                  [--simd128|--no-simd128] [--json]
+                                                 Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings
+  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]
+      --watch --json --stdin emits startup, then one report per check line. EOF exits.
+                                                 Parse, resolve, and type-check source or package
+  ci --plan --base REV [--json]                  Report affected jobs and prerequisites in shadow mode
+  fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
+                                                 Apply safe, verified compiler quick-fixes
+  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
+                                                 Emit token-budgeted semantic context slice
+  guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)
+  mcp                                            Run zero-dep stdio MCP server (JSON-RPC 2.0)
+  upgrade-diff <path> [--baseline OLD.wasm] [--json]
+                                                 Audit v0.2/v0.3 compatibility and v0.4 upgrades
+  upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
+                                                 Check package changes and consumers (exit 3 on breakage)
+  fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
+  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+                 [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
+                 [--record-clock] [--save-run [PATH]] [--no-record]
+    Execute a function (default main on the VM). Recording is off by default.
+    Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
+      --grant-fs DIR              Read and write beneath an existing directory
+      --grant-fs-ro               Make the preceding --grant-fs read-only
+      --grant-net SPEC            Allow loopback, 127.0.0.1:PORT, listen:IP:PORT|*, or connect:HOST:PORT|* (repeatable)
+      --grant-db PATH             Allow one database, a directory ending in / or :memory:
+      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --record-io PATH            Save provider responses for offline replay (VM or JIT)
+      --replay-io PATH            Supply the transcript for --io-mode recorded
+    Examples
+      slime run write.slime --io-mode os --grant-fs ./data
+      slime run read.slime --grant-fs ./data --grant-fs-ro
+      slime run server.slime --grant-net 127.0.0.1:8080 --grant-db ./shop.db
+      slime run demo.slime --io-mode memory --record-io calls.tsv
+      slime run demo.slime --io-mode recorded --replay-io calls.tsv
+      slime run math.slime --fn square --arg i32:7 --backend jit --jit-verify --json
+      slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
+      slime run demo.slime --record-clock --save-run clock.slimerun
+      slime run demo.slime --no-record
+    For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
+    SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment.
+  test TEST.slimecase --offline --candidate PATH [--json]
+  test TEST.slime --offline --candidate PATH [--json]
+  keep TEST.slimecase --out TEST.slime [--max-opens N]
+  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT]... [--backend vm|jit] [--max-steps N] [--jobs N] [--jit-verify] [--gpu-oracle]
+                  [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
+                                                 Run tests in VM/JIT, GPU oracle, and `forall` properties
+                                                 --sims N requires N additional sibling orders per selected plain VM test
+                                                 --plan predicts reuse and runs all requested tests
+                                                 --reuse accepts eligible local VM passes
+  build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
+                   [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
+                   [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE]
+                   [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
+                   [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
+                   [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
+                   [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
+                                                 --emit-glsl-es adds WebGL2 GLSL ES 3.00 and manifest bindings to --emit-shaders
+                                                 --host-allocator raw exports take read-only slices as (ptr, len) and mut slices by reference
+                                                 See docs/v0.3-wasm-memory.md for the ABI and __slime_trap_code
+                                                 --reuse verifies local native, C, Rust or Wasm backend results
+                                                 --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
+                                                 --emit-compute --simd128 adds native f32 maps for --lib --target native|c|windows-x86_64-msvc
+  size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
+                [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, or build diff
+  size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
+                                                 Measure complete files using portable level-9 gzip
+  size <binary> --why [--source FILE] [--target native|web] [--json]
+  inspect layout <file|pkg> --type NAME [--target native|web] [--json]
+  query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
+  inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
+  query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
+  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
+                                                 Live Cranelift hot-swap + Naga shader reload
+  replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
+                                                 Replay a recorded `.tape` and inspect tick N
+  branch <orig> --tape T --after N --candidate C [--observe F] [--json]
+                                                 Branch from tick N onto edited code & trace diff
+  compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
+                                                 Diff baseline vs edited outcome over a `.tape`
+  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]
+  open TEST.slimecase [--json]   Inspect recorded order without running code
+  keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
+                                                 Emit a runnable `.slime` regression test
+  keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
+                                                 Emit a `test "..."` snippet from a `forall` replay token
+  keep <file.slimerun> [--sims N] --name NAME --source FILE --expect T:V [--original FILE] [--out FILE] [--json]
+                                                 Verify a scalar regression test against both revisions
+  open <file.slimerun> [--json]                  Inspect a `.slimerun` timeline summary
+  query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
+  dap [<file.slimerun>]                          Run Content-Length stdio DAP server
+  diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
+                                                 Compare ordered VM observations
+  rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]
+                                                 Step backward and inspect recorded request state offline
+  prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]
+                                                 Verify a candidate offline against recorded inputs and contract.
+                                                 --sims N checks N alternative whole-task orders in the VM.
+  gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
+  bind <header.h> --out DIR [--name N] [--lib L] [--json]
+                                                 Generate safe Slime FFI bindings from C11 header
+  audit [<file|pkg>] [--json]                    Audit `trusted` FFI packages and replay fidelity
+  add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
+                                                 Add pinned Git or signed registry package + Trust Card
+  publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
+                                                 Run pre-publish check, Trust Card & semver diff
+  lsp                                            Run Slime LSP 3.17 server over stdio

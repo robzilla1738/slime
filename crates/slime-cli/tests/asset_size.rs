@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn whole_asset_measurement_matches_file_stdin_and_binary_size_encoder() {
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/commands.rs");
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/commands/shared.rs");
     let bytes = std::fs::read(file).expect("read fixture");
     let raw = bytes.len();
     let gzip = slime_interop::gzip_len(&bytes).expect("reference gzip");

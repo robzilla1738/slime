@@ -1,0 +1,1 @@
+{"schema_version":1,"plan":true,"edition":null,"files":[{"file":"ok.slime","changed":false,"errors_before":0,"errors_after":0,"applied":0,"skipped":0,"edition_edits":0,"edits":[]}]}
