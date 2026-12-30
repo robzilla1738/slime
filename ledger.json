@@ -727,22 +727,6 @@
     "runtime/slime-rt-web/slime_web.mjs",
     "tools/slime_web.mjs"
    ]
-  },
-  "Z01": {
-   "agent": "z01-builder",
-   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
-   "commit": "67163fb37d8636fcbce3b1f2ac4dacf5e3873714",
-   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
-   "returned": "Round 2 (67163fb3) resolved all 14 Round 1 items and differential parity passes (diff_real outputs_match=true, -34.15%), but new Round 2 blind adversarial tests caught 6 reproducible defects: (1) emit_expr.rs:492-502 & emit_item.rs:42-55 pending_obligations leaks from const K = unsafe { 42 } into the next unrelated function pure_fn; (2) emit_expr.rs:106-114 & :492-502 if unsafe { flag } { let a = 1; a } drains the condition's pending_obligations inside the then branch instead of above if; (3) emit_expr.rs:550-566 Expr::Closure fails to push type_scope/bind closure params (|x: u32| !x under outer x: bool emits logical !x, clean=true); (4) emit_expr.rs:395-420 Expr::Match fails to push type_scope/shadow pattern bindings (Some(x) => !x under outer x: u32 emits bitwise ~x on bool, clean=true); (5) emit_expr.rs:1272 is_widening_cast_safe marks bool->i32 (and other ints) safe via .to_i32(), which fails Slime with E0310 (no method named to_i32 found for type bool; help: did you mean to_u32?); (6) emit_item.rs:155-189 #[cfg(unix)] pub mod silently drops cfg attribute with zero M_CFG_ATTR (apply non_test_cfg_attr uniformly to mod/const/static/type/impl/trait). Minor: verify.rs count_json_diagnostics counts stale-lockfile warning on check_ok=true.",
-   "since": "2026-12-30T14:59:51Z",
-   "submitted": "2026-12-30T15:46:12Z",
-   "until": "2026-12-31T03:48:55Z",
-   "writes": [
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-migrate",
-    "docs/v0.1.0/evidence/orders/Z01"
-   ]
   }
  },
  "held": {},
@@ -922,5 +906,21 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "Z01": {
+   "agent": "z01-builder",
+   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
+   "commit": "f957b73b05a0e57c7e2d9954af98d02100ee6db4",
+   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
+   "returned": "Round 2 (67163fb3) resolved all 14 Round 1 items and differential parity passes (diff_real outputs_match=true, -34.15%), but new Round 2 blind adversarial tests caught 6 reproducible defects: (1) emit_expr.rs:492-502 & emit_item.rs:42-55 pending_obligations leaks from const K = unsafe { 42 } into the next unrelated function pure_fn; (2) emit_expr.rs:106-114 & :492-502 if unsafe { flag } { let a = 1; a } drains the condition's pending_obligations inside the then branch instead of above if; (3) emit_expr.rs:550-566 Expr::Closure fails to push type_scope/bind closure params (|x: u32| !x under outer x: bool emits logical !x, clean=true); (4) emit_expr.rs:395-420 Expr::Match fails to push type_scope/shadow pattern bindings (Some(x) => !x under outer x: u32 emits bitwise ~x on bool, clean=true); (5) emit_expr.rs:1272 is_widening_cast_safe marks bool->i32 (and other ints) safe via .to_i32(), which fails Slime with E0310 (no method named to_i32 found for type bool; help: did you mean to_u32?); (6) emit_item.rs:155-189 #[cfg(unix)] pub mod silently drops cfg attribute with zero M_CFG_ATTR (apply non_test_cfg_attr uniformly to mod/const/static/type/impl/trait). Minor: verify.rs count_json_diagnostics counts stale-lockfile warning on check_ok=true.",
+   "since": "2026-12-30T14:59:51Z",
+   "submitted": "2026-12-30T16:00:01Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-migrate",
+    "docs/v0.1.0/evidence/orders/Z01"
+   ]
+  }
+ }
 }
