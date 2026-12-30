@@ -232,12 +232,6 @@
    "since": "2026-12-30T03:45:47Z",
    "until": "2026-12-30T15:45:47Z"
   },
-  "H11": {
-   "agent": "spruce",
-   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
-   "since": "2026-12-30T03:46:12Z",
-   "until": "2026-12-30T15:46:12Z"
-  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
@@ -319,6 +313,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
    "since": "2026-12-30T03:45:42Z",
    "submitted": "2026-12-30T03:48:39Z"
+  },
+  "H11": {
+   "agent": "spruce",
+   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
+   "commit": "e5b00f603de55ae0719ac916eb94ba64fa410774",
+   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
+   "since": "2026-12-30T03:46:12Z",
+   "submitted": "2026-12-30T03:57:07Z"
   },
   "H12": {
    "agent": "maple",
