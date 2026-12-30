@@ -982,6 +982,15 @@ fn emit_write_expr(
                 detail: format!("nested fat pointer {ty:?} inside indirect aggregate"),
             });
         }
+        AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => {
+            return Err(AbiError::InvalidSliceElement {
+                detail: format!("ABI v1 boundary envelope {ty:?} is not yet supported in JS wrappers"),
+            });
+        }
     })
 }
 
@@ -1032,6 +1041,15 @@ fn emit_read_expr(
                 detail: format!("nested fat pointer {ty:?} inside indirect aggregate"),
             });
         }
+        AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => {
+            return Err(AbiError::InvalidSliceElement {
+                detail: format!("ABI v1 boundary envelope {ty:?} is not yet supported in JS wrappers"),
+            });
+        }
     })
 }
 
@@ -1079,6 +1097,11 @@ fn ts_type_name(module: &ExportModule, ty: &AbiType) -> String {
             ts_type_name(module, ok),
             ts_type_name(module, err)
         ),
+        AbiType::Callback { .. } => "SlimeCallback".to_string(),
+        AbiType::AsyncCompletion { .. } => "SlimeAsyncCompletion".to_string(),
+        AbiType::CallerBuffer => "SlimeCallerBuffer".to_string(),
+        AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_string(),
+        AbiType::AbiError => "SlimeAbiError".to_string(),
     }
 }
 
