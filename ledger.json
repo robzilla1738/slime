@@ -443,6 +443,35 @@
   }
  },
  "active": {
+  "D07": {
+   "agent": "d07-builder",
+   "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
+   "since": "2026-12-30T11:57:13Z",
+   "until": "2026-12-30T23:57:13Z",
+   "writes": [
+    "crates/slime-check/src/checker.rs",
+    "crates/slime-check/src/checker/items.rs",
+    "crates/slime-check/src/cleanup",
+    "crates/slime-check/src/effects/inference.rs",
+    "crates/slime-check/src/effects/mod.rs",
+    "crates/slime-check/src/effects/suspension.rs",
+    "crates/slime-check/src/output/mod.rs",
+    "crates/slime-check/src/output/scan.rs",
+    "crates/slime-lower/src/conc/mod.rs",
+    "crates/slime-lower/src/core/bodies.rs",
+    "crates/slime-lower/src/generic_sharing.rs",
+    "crates/slime-lower/src/t10.rs",
+    "crates/slime-mir/src/borrow/checks.rs",
+    "crates/slime-mir/src/borrow/drops.rs",
+    "crates/slime-mir/src/cleanup",
+    "crates/slime-mir/src/passes/no_alloc/mod.rs",
+    "crates/slime-mir/src/passes/shake.rs",
+    "crates/slime-mir/src/passes/verify/function.rs",
+    "crates/slime-mir/src/semantics.rs",
+    "crates/slime-syntax/src/forms/cleanup",
+    "docs/v0.1.0/evidence/orders/D07"
+   ]
+  },
   "G04": {
    "agent": "g04-builder",
    "branch": "v0.1.0/work/G04-give-wasm-a-complete-execution-path",
