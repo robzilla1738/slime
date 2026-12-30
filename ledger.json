@@ -323,8 +323,9 @@
    "agent": "d02-builder",
    "branch": "v0.1.0/work/D02-make-everyday-syntax-effortless",
    "since": "2026-12-30T06:42:24Z",
-   "until": "2026-12-30T18:50:12Z",
+   "until": "2026-12-30T19:02:44Z",
    "writes": [
+    "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-check/src/calls/methods.rs",
     "crates/slime-check/src/checker.rs",
     "crates/slime-check/src/checker/expr.rs",
@@ -354,6 +355,7 @@
     "crates/slime-hir/src/forms/statement/mod.rs",
     "crates/slime-hir/src/hash.rs",
     "crates/slime-hir/src/hir/expr.rs",
+    "crates/slime-hir/src/lower.rs",
     "crates/slime-hir/src/method_names.rs",
     "crates/slime-hir/src/relocate.rs",
     "crates/slime-hir/src/relower.rs",
@@ -366,6 +368,7 @@
     "crates/slime-lower/src/gpu/entry.rs",
     "crates/slime-lower/src/gpu/values.rs",
     "crates/slime-lower/src/patterns",
+    "crates/slime-lower/tests/d02_everyday_syntax.rs",
     "crates/slime-syntax/src/ast.rs",
     "crates/slime-syntax/src/format/expr.rs",
     "crates/slime-syntax/src/format/mod.rs",
@@ -376,7 +379,9 @@
     "crates/slime-syntax/src/incremental/relocate.rs",
     "crates/slime-syntax/src/lexer.rs",
     "crates/slime-syntax/src/lib.rs",
+    "crates/slime-syntax/src/parser.rs",
     "crates/slime-syntax/src/token.rs",
+    "docs/v0.1.0/evidence/orders/D02",
     "docs/v0.1.0/evidence/orders/D02/README.md",
     "std/str.slime"
    ]
