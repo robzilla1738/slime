@@ -12,12 +12,13 @@ guarded-program binary sizes do not grow; guarded check latency stays inside the
 
 - Order: H09, builder `oak`
 - Base: `277f87ad33db70de63874a77c860d5663b1f65c0` (`v0.1.0/integration`,
-  accepted R19 merge; merged into the work branch at `3b4c73fbee6409e63b78155a475bf9c36a3e9c05`). The identity
-  baseline was taken on `4cc90f0b` before the split; `4cc90f0b..277f87ad` changed
-  only two test files, one tools test and R19 evidence docs (no `.slime` files).
+  accepted R19 merge; merged into the work branch at `3b4c73fbee6409e63b78155a475bf9c36a3e9c05`).
 - Work branch: `v0.1.0/work/H09-split-lowering-and-mir`
 - Implementation commit: `7d592196393f5910347336f6e94d6c3a1076818c`
-- Submitted tip: HEAD (this evidence commit; run `git rev-parse HEAD`)
+- Submitted tip: the pushed HEAD commit containing this file (`git rev-parse HEAD`).
+- Final build SHAs (git commits used for base/after comparisons):
+  base `277f87ad33db70de63874a77c860d5663b1f65c0`; after work tree at the
+  implementation/merge commits above plus the evidence and blank-line fixes.
 - Host: BGM-D9NM7V4QQX, macOS 27.3.1 arm64, Apple silicon, Darwin 27.3.0
 - Toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`,
   `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew LLVM/Clang/LLD 23.1.8,
@@ -106,11 +107,10 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo run --locked --offline -q \
   -p slime-lower --example h09_mir_identity > after.txt
 cmp baseline.txt after.txt
 shasum -a 256 baseline.txt after.txt
-# after merging 277f87ad, the same after run is 44b3c4b6...0443a0debd
 ```
 
-Both runs, one on `4cc90f0b` before the split and one on the split work tree,
-produced:
+Both the baseline run (on the `277f87ad` base work tree with the same harness
+copied in) and the after run (on the split work tree) produced:
 
 ```text
 44b3c4b68d8747be0b3c1e76481ba166df1377f66ce513c726d904e253a0debd  baseline.txt
@@ -118,9 +118,64 @@ produced:
 files=1166 rows=3498
 ```
 
+Exact commands used for the final base (`277f87ad`) and after comparison:
+
+```sh
+cd <base worktree at 277f87ad with the two H09 examples copied in>
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$PROOF_TARGET \
+  cargo run --locked --offline -q -p slime-lower --example h09_mir_identity > $LOGS/mir-base.txt
+cd <H09 work branch>
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$PROOF_TARGET \
+  cargo run --locked --offline -q -p slime-lower --example h09_mir_identity > $LOGS/mir-after.txt
+cmp $LOGS/mir-base.txt $LOGS/mir-after.txt
+```
+
 A second baseline run confirmed the timing-only field was the only source of
-run-to-run difference in the harness. The after run was repeated after merging
-`277f87ad` and produced the same `44b3c4b6...0443a0debd` digest.
+run-to-run difference in the harness.
+
+### Backend output identity (VM, JIT, native LLVM, Wasm, GPU)
+
+`crates/slime-lower/examples/h09_backend_identity.rs` executes a representative
+corpus of repository `.slime` functions (21 repo files, 33 functions, including
+Slimefall cases, examples, shop catalog/payments, varint, CRC, backoff and
+APEX Vela core math) on:
+
+- VM (`slime-vm`),
+- Cranelift JIT with structural and memory verification,
+- native LLVM `-O0` and `-O3` (generated C harness linked by `slime-llvm`),
+- wasm32 `-O3` compiled and executed via Node.
+
+It asserts every backend result equals the VM result, and emits a
+deterministic row per backend/function/result (165 rows). It also compiles
+three representative repository `@gpu` programs (`examples/02_particle_arena.slime`,
+`apps/slime_synth/main.slime`, `apps/slime_asteroids/main.slime`) through
+`slime_gpu::compile_gpu_module` (Naga validation + WGSL, SPIR-V words, MSL and
+HLSL emission) and hashes the emitted backend sources (3 rows; 168 rows total).
+
+Same base/after comparison commands:
+
+```sh
+cd <base worktree at 277f87ad with the two H09 examples copied in>
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$PROOF_TARGET \
+  cargo run --locked --offline -q -p slime-lower --example h09_backend_identity > $LOGS/backend-base.txt
+cd <H09 work branch>
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$PROOF_TARGET \
+  cargo run --locked --offline -q -p slime-lower --example h09_backend_identity > $LOGS/backend-after.txt
+cmp $LOGS/backend-base.txt $LOGS/backend-after.txt
+shasum -a 256 $LOGS/backend-base.txt $LOGS/backend-after.txt
+```
+
+Result: both sides exit 0 and produce byte-identical output:
+
+```text
+rows=168 sha256=4c365cff7bdfff47a1beeb565a6190b7e858cca4d325042b845f6d448ca27bdc
+4c365cff7bdfff47a1beeb565a6190b7e858cca4d325042b845f6d448ca27bdc  backend-base.txt
+4c365cff7bdfff47a1beeb565a6190b7e858cca4d325042b845f6d448ca27bdc  backend-after.txt
+```
+
+The after run was repeated twice with the same digest. The base and after runs
+took 41.08 s and 26.16 s wall time with the shared proof target on the shared
+host.
 
 ### Full suite and gates
 
@@ -224,6 +279,9 @@ find crates/slime-lower crates/slime-mir -type f | xargs wc -l
   the plan and ledger checks; `swarm.py verify --source` is expected to report
   moved anchor paths until future orders follow the folders.
 - No engine behaviour changed: MIR is identical for all repository `.slime`
-  files, all backend and frontend suites pass, and guarded output sizes and
-  latencies stay inside limits. Reviewer should independently rerun the proof
-  from a clean clone.
+  files, VM/JIT/native/Wasm/GPU backend outputs on representative repository
+  files are byte-for-byte identical, all backend and frontend suites pass, and
+  guarded output sizes and latencies stay inside limits. Reviewer should
+  independently rerun the proof from a clean clone.
+- Trailing blank lines at EOF found by review were removed; `git diff --check`
+  exits 0.

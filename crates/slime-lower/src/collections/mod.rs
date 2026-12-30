@@ -748,4 +748,3 @@ pub(crate) struct EntryKey {
     str_view: Option<Place>,
     scalar_key: Option<Operand>,
 }
-
