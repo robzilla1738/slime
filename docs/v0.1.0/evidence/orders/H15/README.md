@@ -1,15 +1,17 @@
 # H15 evidence — Hunt for bugs without pause
 
-**Status:** substantial verified cycle completed on the repaired integration base; re-verified after the R19 test-harness re-accept.
-**Base:** `v0.1.0/integration` at `277f87ad33db70de63874a77c860d5663b1f65c0` (R19 re-accept merge after qualification test-harness fixes). The measured cycle ran on the compiler-identical base `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`; between those commits only `crates/slime-cli/tests/owner_moves.rs`, `crates/slime-llvm/tests/t18_asin_acos_parity.rs`, the R19 evidence and a new workflow test changed, with zero compiler/runtime/std/Cargo changes. Newest integration merged into the work branch at `df3d1c1bb74ffb592f6c4cce4d4aeeb27d957bac`.
+**Status:** substantial verified cycle completed on the repaired integration base; re-verified after the R19 test-harness re-accept and again after the R19 fiber-swap flush fix.
+**Base:** `v0.1.0/integration` at `3d0dca12b504af23994f5f674a8b4f2900856fd9` (R19 re-accept merge with the fiber-swap recording TLS flush fix). The measured cycle ran on `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`; the R19 test-harness merge `277f87ad` changed only tests/evidence, and the later R19 merge `3d0dca12` changed `runtime/slime-rt-tasks/slime_tasks.c`, `bench/v008/ci/audit.py`, the W7 public pin and R19 evidence/tests. Newest integration was merged into the work branch at `e4de524466243184f7ac2f3315b5b7d214d56f67`.
 **Work branch:** `v0.1.0/work/H15-hunt-for-bugs-without-pause`.
 **Pull request:** #52 (draft) to `v0.1.0/integration`.
 **Code commit:** `90282e9e2854f8c90644320fbe8ca914b9c4ff32` (`tools/hunt/` only).
 **Evidence commit:** the commit containing this README.
 **Machine:** Apple M5 Max, 18 logical CPUs, macOS 27.3.1 arm64, shared with other swarm agents.
 **Tool versions:** rustc/cargo 1.100.1 (`20ddd0171`), Homebrew clang/LLVM/LLD 23.1.8, Python 3.15.3, Node v26.15.1, git 2.56.1, gh 2.108.0.
-**Compiler under test:** release `slime` from the base above, SHA-256
+**Compiler under test:** the measured cycle used release `slime` SHA-256
 `c74a83edd8ffeef3a4203deb0e25e695e63c0570b6a47d278604b69cb45a0b8a`
+(26,521,184 bytes); the `3d0dca12` rebuild including the runtime task flush fix
+is SHA-256 `dcf4fd3694422bd12c0a053415969467cb6543953239b4661dbe22b267f599ab`
 (26,521,184 bytes), built with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`.
 **H03/H07/H04 harness checkout:** `v0.1.0/next` at
 `c009ebe90f6ead26815e8a76cae200d5e6cbf6f1`; `slime-fuzz` SHA-256
@@ -273,6 +275,65 @@ Reverify logs: `reverify-build.log`
 `9be88368e904ea459aed382fcc95ff0cb691e6a8dcba001679b501132ed3633e`,
 `reverify-plan.log`
 `2b593de3a590c48a299049350c7c866105111b55570cc6b5c04955178f597eff`.
+
+### Post-reaccept focused re-verification on `3d0dca12`
+
+After R19 was re-accepted on `3d0dca12` with the fiber-swap recording TLS
+flush fix in `runtime/slime-rt-tasks/slime_tasks.c`, newest
+`origin/v0.1.0/integration` was merged normally into the H15 branch and the
+affected focused checks were rerun with the rebuilt CLI
+(`dcf4fd36...f599ab`):
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 \
+  cargo build --locked --release -p slime-cli
+python3 -B -m unittest discover -s tools/hunt/tests -v
+python3 -B tools/hunt/known.py verify
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+python3 -B tools/hunt/parser_format_fuzz.py --slime target/release/slime \
+  --repo "$PWD" --out "$OUT/reverify2-parser" --count 1500 --seed 20261229 \
+  --workers 8 --timeout 10 --corpus-sweep
+python3 -B tools/hunt/crash_sweep.py --slime target/release/slime \
+  --repo "$PWD" --out "$OUT/reverify2-crash" --workers 8 --timeout 20
+python3 -B tools/hunt/sanitizer_run.py --repo "$PWD" \
+  --out "$OUT/reverify2-sanitizers" --rust-jobs 2
+python3 -B "$NEXT/formal/semantics/runner.py" hand --slime target/release/slime \
+  --out "$OUT/reverify2-hand" --json-out "$OUT/reverify2-hand.json"
+"$SLIME_FUZZ" check --slime target/release/slime --dir "$OUT/reverify2-positive" \
+  --seed 20261229 --count 4 --engines vm,jit,native,wasm,gpu-oracle --timeout 60
+H15_NEXT_REPO="$NEXT" python3 -B \
+  tools/hunt/tests/filed/H07_refusal_borrow_parent_contract.py
+git diff --check 3d0dca12b504af23994f5f674a8b4f2900856fd9...HEAD
+```
+
+Observed: release build 2m18s, exit 0; unit tests 11/11 OK; register verify
+ok (27 failures, 11 expected skips); plan verify valid (177 orders, 45 gates,
+28 inherited tickets, 427 source items, nothing dropped or reworded); parser
+1,166 corpus files + 1,500 mutations, 0 failures; crash sweep 1,166 files +
+10 synthetic + 6 CLI boundaries, 0 crashes; sanitizers 6/6 C ASan+UBSan
+suites and Rust ASan pass (Linux-only `check_jit_asan.sh` still blocked on
+macOS); hand fixtures 29 Core + 52 reject cases, 226 rows, 0 failures across
+check/VM/JIT/native/Wasm; generator positive 4/4 on VM, JIT, native, Wasm and
+GPU oracle; filed H07 test still fails as expected (F-027 open); `git diff
+--check` clean. Logs kept outside Git:
+`reverify2-build.log`
+`ca215a360e8e915795b53a6b9939ca77a0723de86a35849e71eeaa607f45ed55`,
+`reverify2-tests.log`
+`165bc79d411e162523bebce77ddd6d9bdd680e09efaf9ab41168ec4760b4fa07`,
+`reverify2-known.log`
+`9be88368e904ea459aed382fcc95ff0cb691e6a8dcba001679b501132ed3633e`,
+`reverify2-plan.log`
+`bca9ac710addbf1cd7d77d00050e7c92df73ad83a0a3ae97be6bcf395f5e53d1`,
+`reverify2-sanitizers.log`
+`5380a566ed2fc80a3d62284520da553b9f3ecb4783633443a2b421a327b63971`,
+`reverify2-parser.log`
+`de31baf35e3b99fe3b23d6970d1018f8eae37cf2b0652e8bf3a3408424d49423`,
+`reverify2-crash.log`
+`eb2bfd08f51b8e200e8351ce8e2178747565f344cc780696268bc70fb33015a5`,
+`reverify2-positive.log`
+`62d72cd9ed48929c93ab88b3446c7e69d670a794d0971d6de62e14082388968e`,
+`reverify2-hand.json`
+`74884f74b9252f9abb40fc8b43d4f2edc92e2e58b193d440e1afb8de39b19e64`.
 
 ## Failing and passing controls
 
