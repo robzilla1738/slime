@@ -515,7 +515,7 @@ impl<'a> Lexer<'a> {
         let suffix = self.scan_numeric_suffix();
 
         if let Some(ref suf) = suffix {
-            if matches!(suf.as_str(), "f32" | "f64") {
+            if matches!(suf.as_str(), "f16" | "bf16" | "f32" | "f64") {
                 is_float = true;
             }
         }

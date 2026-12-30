@@ -299,6 +299,8 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Ptr(t) => Ty::Ptr(Box::new(subst_ty(t, args))),
         Ty::MutPtr(t) => Ty::MutPtr(Box::new(subst_ty(t, args))),
         Ty::Secret(t) => Ty::Secret(Box::new(subst_ty(t, args))),
+        Ty::Wrapping(t) => Ty::Wrapping(Box::new(subst_ty(t, args))),
+        Ty::Saturating(t) => Ty::Saturating(Box::new(subst_ty(t, args))),
         Ty::Chan(t) => Ty::Chan(Box::new(subst_ty(t, args))),
         Ty::RecvState(t) => Ty::RecvState(Box::new(subst_ty(t, args))),
         Ty::SendOwnedResult(t) => Ty::SendOwnedResult(Box::new(subst_ty(t, args))),

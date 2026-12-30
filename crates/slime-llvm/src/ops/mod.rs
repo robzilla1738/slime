@@ -1,6 +1,7 @@
 pub(crate) mod arith;
 pub(crate) mod emitter;
 pub(crate) mod module;
+pub(crate) mod overflow_elide;
 pub(crate) mod place;
 pub(crate) mod rvalue;
 pub(crate) mod slow_loop;

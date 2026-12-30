@@ -750,11 +750,11 @@ pub(crate) fn emit_module_inner(
 
     // Only declare helpers referenced by this translation unit. Transcendentals
     // use the shared correctly-rounded freestanding C runtime across native and wasm32.
-    for name in ["exp", "log", "log2", "tan", "atan2", "sin", "cos", "asin", "acos", "pow", "round"] {
+    for name in ["exp", "log", "log2", "tan", "atan2", "sin", "cos", "asin", "acos", "pow", "fmod", "round"] {
         for (suffix, ty) in [("f", "float"), ("", "double")] {
             let symbol = math_symbol(options.target, name, suffix == "f");
             if out.contains(&format!(" {ty} @{symbol}(")) {
-                let second = if matches!(name, "atan2" | "pow") { format!(", {ty}") } else { String::new() };
+                let second = if matches!(name, "atan2" | "pow" | "fmod") { format!(", {ty}") } else { String::new() };
                 let _ = writeln!(out, "declare {ty} @{symbol}({ty}{second})");
             }
         }
