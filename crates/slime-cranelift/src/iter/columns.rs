@@ -2,8 +2,25 @@
 //!
 //! Zero `unsafe` code lives in this module; all raw pointer access goes through
 //! the audited scoped helpers in [`crate::trampoline`].
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::*;
+use slime_mir::{Module, TrapCode, Type};
+use slime_vm::Value;
+
+use crate::layout::{
+    array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi,
+    unmarshal_value_with_cols, CollectionHandle,
+};
+use crate::shadow::{
+    RegionKind, RetireReason, ShadowVerifier,
+};
+use crate::trampoline::{
+    call_dispatch, with_bytes, with_bytes_mut, with_host_mut, with_u32_slice, with_u64_slice, write_raw_u32, write_raw_u64, AlignedBuf, JitContext,
+};
+use crate::runtime::*;
+use crate::iter::buffer::{fetch_table_with_cols, insert_buffer_tree, Buffer};
+
 use slime_vm::ColumnsInstance;
 
 struct ColBuf {
@@ -16,16 +33,16 @@ struct ColBuf {
 }
 
 /// Persistent handle-free `columns<T>` entry owned by [`JitHostState`].
-pub(super) struct HostColumns {
-    pub(super) instance: ColumnsInstance,
-    pub(super) elem_ty: Type,
+pub(crate) struct HostColumns {
+    pub(crate) instance: ColumnsInstance,
+    pub(crate) elem_ty: Type,
     col_tys: Vec<Type>,
     /// Optional contiguous ABI mirrors materialized for `ColumnsProject` views.
     col_bufs: Vec<Option<ColBuf>>,
 }
 
 impl HostColumns {
-    pub(super) fn new(module: &Module, instance: ColumnsInstance, elem_ty: Type) -> Self {
+    pub(crate) fn new(module: &Module, instance: ColumnsInstance, elem_ty: Type) -> Self {
         let col_tys: Vec<Type> = module
             .soa_columns_for(&elem_ty)
             .into_iter()
@@ -40,7 +57,7 @@ impl HostColumns {
         }
     }
 
-    pub(super) fn flush_dirty(
+    pub(crate) fn flush_dirty(
         &mut self,
         module: &Module,
         tables: &HashMap<u64, HostTable>,
@@ -91,7 +108,7 @@ impl HostColumns {
         Ok(())
     }
 
-    pub(super) fn verify_canaries(&self, shadow: &mut ShadowVerifier, module: &Module) -> u32 {
+    pub(crate) fn verify_canaries(&self, shadow: &mut ShadowVerifier, module: &Module) -> u32 {
         for col in self.col_bufs.iter().flatten() {
             if let Err(off) = col.buf.verify_canary() {
                 return shadow.record_canary_error(
@@ -106,7 +123,7 @@ impl HostColumns {
         0
     }
 
-    pub(super) fn invalidate_bufs(
+    pub(crate) fn invalidate_bufs(
         &mut self,
         shadow: &mut ShadowVerifier,
         module: &Module,
@@ -248,7 +265,7 @@ fn cols_elem_spec(module: &Module, elem_type_id: u32) -> Result<TableElemSpec, T
     Ok((sid, module.soa_columns_for(&tt.elem_ty), tt.elem_ty.clone()))
 }
 
-pub(super) extern "C" fn rt_columns_new(
+pub(crate) extern "C" fn rt_columns_new(
     ctx: *mut JitContext,
     elem_type_id: u32,
     cap: u32,
@@ -280,12 +297,12 @@ pub(super) extern "C" fn rt_columns_new(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_drop_columns(ctx: *mut JitContext, handle: u64) -> u32 {
+pub(crate) extern "C" fn rt_drop_columns(ctx: *mut JitContext, handle: u64) -> u32 {
     with_host_mut(ctx, |host| host.release_collections([CollectionHandle::Columns(handle)], true))
         .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_len(
+pub(crate) extern "C" fn rt_columns_len(
     ctx: *mut JitContext,
     handle: u64,
     out_ptr: *mut u8,
@@ -302,7 +319,7 @@ pub(super) extern "C" fn rt_columns_len(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_cap(
+pub(crate) extern "C" fn rt_columns_cap(
     ctx: *mut JitContext,
     handle: u64,
     out_ptr: *mut u8,
@@ -319,7 +336,7 @@ pub(super) extern "C" fn rt_columns_cap(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_reserve(
+pub(crate) extern "C" fn rt_columns_reserve(
     ctx: *mut JitContext,
     handle: u64,
     additional: u32,
@@ -351,7 +368,7 @@ pub(super) extern "C" fn rt_columns_reserve(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_clear(ctx: *mut JitContext, handle: u64) -> u32 {
+pub(crate) extern "C" fn rt_columns_clear(ctx: *mut JitContext, handle: u64) -> u32 {
     with_host_mut(ctx, |host| {
         let module = Arc::clone(&host.module);
         let Some(mut cols) = host.columns.remove(&handle) else {
@@ -365,7 +382,7 @@ pub(super) extern "C" fn rt_columns_clear(ctx: *mut JitContext, handle: u64) -> 
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_push(
+pub(crate) extern "C" fn rt_columns_push(
     ctx: *mut JitContext,
     handle: u64,
     val_ptr: *const u8,
@@ -418,7 +435,7 @@ pub(super) extern "C" fn rt_columns_push(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_try_push(
+pub(crate) extern "C" fn rt_columns_try_push(
     ctx: *mut JitContext,
     handle: u64,
     val_ptr: *const u8,
@@ -494,7 +511,7 @@ pub(super) extern "C" fn rt_columns_try_push(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_get_at(
+pub(crate) extern "C" fn rt_columns_get_at(
     ctx: *mut JitContext,
     handle: u64,
     idx: u32,
@@ -529,7 +546,7 @@ pub(super) extern "C" fn rt_columns_get_at(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_set_at(
+pub(crate) extern "C" fn rt_columns_set_at(
     ctx: *mut JitContext,
     handle: u64,
     idx: u32,
@@ -632,7 +649,7 @@ fn marshal_removed(
     }
 }
 
-pub(super) extern "C" fn rt_columns_pop(
+pub(crate) extern "C" fn rt_columns_pop(
     ctx: *mut JitContext,
     handle: u64,
     out_ptr: *mut u8,
@@ -667,7 +684,7 @@ pub(super) extern "C" fn rt_columns_pop(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_remove(
+pub(crate) extern "C" fn rt_columns_remove(
     ctx: *mut JitContext,
     handle: u64,
     idx: u32,
@@ -677,7 +694,7 @@ pub(super) extern "C" fn rt_columns_remove(
     columns_remove_impl(ctx, handle, idx, false, out_ptr, out_len)
 }
 
-pub(super) extern "C" fn rt_columns_swap_remove(
+pub(crate) extern "C" fn rt_columns_swap_remove(
     ctx: *mut JitContext,
     handle: u64,
     idx: u32,
@@ -728,7 +745,7 @@ fn columns_remove_impl(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_retain_mut(
+pub(crate) extern "C" fn rt_columns_retain_mut(
     ctx: *mut JitContext,
     handle: u64,
     callback_id: u32,
@@ -894,7 +911,7 @@ pub(super) extern "C" fn rt_columns_retain_mut(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) extern "C" fn rt_columns_with_at(
+pub(crate) extern "C" fn rt_columns_with_at(
     ctx: *mut JitContext,
     handle: u64,
     idx: u32,
@@ -1081,7 +1098,7 @@ pub(super) extern "C" fn rt_columns_with_at(
     ok()
 }
 
-pub(super) extern "C" fn rt_columns_project(
+pub(crate) extern "C" fn rt_columns_project(
     ctx: *mut JitContext,
     handle: u64,
     fields_ptr: *const u32,
@@ -1153,7 +1170,7 @@ pub(super) extern "C" fn rt_columns_project(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_table_into_columns(
+pub(crate) extern "C" fn rt_table_into_columns(
     ctx: *mut JitContext,
     tbl_handle: u64,
     out_ptr: *mut u8,
@@ -1184,7 +1201,7 @@ pub(super) extern "C" fn rt_table_into_columns(
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-pub(super) extern "C" fn rt_columns_into_table(
+pub(crate) extern "C" fn rt_columns_into_table(
     ctx: *mut JitContext,
     cols_handle: u64,
     table_id: u32,

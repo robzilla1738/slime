@@ -1,22 +1,39 @@
 //! Contiguous ABI storage shared by JIT array indexing and borrowed slices.
 //! The backing allocation stays at a stable address until a verified exclusive
 //! operation grows the owner. VM values are marshalled only at host boundaries.
-use super::*;
+use std::collections::HashMap;
+
+use slime_mir::{Module, TrapCode, Type};
+use slime_vm::TableInstance;
+
+use crate::layout::{
+    array_elem_stride, marshal_value_with_cols,
+    unmarshal_value_with_cols, CollectionHandle,
+};
+use crate::shadow::{
+    RegionKind, RetireReason, ShadowVerifier,
+};
+use crate::trampoline::{
+    with_bytes, with_bytes_mut, with_host_mut, write_raw_handle,
+    write_raw_u8, AlignedBuf, JitContext,
+};
+use crate::runtime::*;
+use crate::iter::columns::HostColumns;
 use slime_vm::HandleValue;
 
-pub(super) struct Buffer {
+pub(crate) struct Buffer {
     table_id: u32,
-    pub(super) elem: Type,
-    pub(super) data: AlignedBuf,
+    pub(crate) elem: Type,
+    pub(crate) data: AlignedBuf,
     stride: usize,
     capacity: u32,
-    pub(super) len: u32,
-    pub(super) shadow_id: u64,
-    pub(super) shadow_epoch: u64,
+    pub(crate) len: u32,
+    pub(crate) shadow_id: u64,
+    pub(crate) shadow_epoch: u64,
 }
 
 impl Buffer {
-    pub(super) fn new(
+    pub(crate) fn new(
         module: &Module,
         table_id: u32,
         elem: Type,
@@ -45,7 +62,7 @@ impl Buffer {
     /// Share this buffer's backing storage copy-on-write with a scoped child task.
     /// Reads see the same bytes; the parent keeps its own handle map and can keep
     /// working on unrelated buffers while children run.
-    pub(super) fn share_for_scope(&self) -> Self {
+    pub(crate) fn share_for_scope(&self) -> Self {
         Self {
             table_id: self.table_id,
             elem: self.elem.clone(),
@@ -58,7 +75,7 @@ impl Buffer {
         }
     }
 
-    pub(super) fn verify_canary(&self, shadow: &mut ShadowVerifier, module: &Module) -> u32 {
+    pub(crate) fn verify_canary(&self, shadow: &mut ShadowVerifier, module: &Module) -> u32 {
         if let Err(off) = self.data.verify_canary() {
             return shadow.record_canary_error(
                 module,
@@ -71,7 +88,7 @@ impl Buffer {
         0
     }
 
-    pub(super) fn reserve(
+    pub(crate) fn reserve(
         &mut self,
         additional: u32,
         shadow: &mut ShadowVerifier,
@@ -116,13 +133,13 @@ impl Buffer {
         Ok(true)
     }
 
-    pub(super) fn sync_shadow_len(&self, shadow: &mut ShadowVerifier) {
+    pub(crate) fn sync_shadow_len(&self, shadow: &mut ShadowVerifier) {
         shadow.resize_heap(self.shadow_id, self.len as usize * self.stride, true);
     }
 
     /// Ignore spare capacity. A moved or compacted row can leave stale bytes
     /// beyond the live prefix, including handles now owned by another value.
-    pub(super) fn owned_handles(
+    pub(crate) fn owned_handles(
         &self,
         module: &Module,
         rows: impl Iterator<Item = u32>,
@@ -144,7 +161,7 @@ impl Buffer {
 
     /// Extract discarded owners before compaction overwrites them. Survivors
     /// move into the live prefix, so their original bytes must never be dropped.
-    pub(super) fn retain(
+    pub(crate) fn retain(
         &mut self,
         module: &Module,
         keep: &[bool],
@@ -182,12 +199,12 @@ impl Buffer {
         Ok(start..start + len as usize)
     }
 
-    pub(super) fn read(&self, i: u32, out: *mut u8, len: u32) -> Result<(), TrapCode> {
+    pub(crate) fn read(&self, i: u32, out: *mut u8, len: u32) -> Result<(), TrapCode> {
         let row = &self.data.as_bytes()[self.range(i, len)?];
         with_bytes_mut(out, len as usize, |dst| dst.copy_from_slice(row)).ok_or(TrapCode::Panic)
     }
 
-    pub(super) fn write(&mut self, i: u32, src: *const u8, len: u32) -> Result<(), TrapCode> {
+    pub(crate) fn write(&mut self, i: u32, src: *const u8, len: u32) -> Result<(), TrapCode> {
         let range = self.range(i, len)?;
         with_bytes(src, len as usize, |row| {
             self.data.as_bytes_mut()[range].copy_from_slice(row)
@@ -195,7 +212,7 @@ impl Buffer {
         .ok_or(TrapCode::Panic)
     }
 
-    pub(super) fn handle(&self, i: u32, out: *mut u8) -> Result<(), TrapCode> {
+    pub(crate) fn handle(&self, i: u32, out: *mut u8) -> Result<(), TrapCode> {
         if i >= self.len {
             return Err(TrapCode::OutOfBounds);
         }
@@ -209,7 +226,7 @@ impl Buffer {
             .ok_or(TrapCode::Panic)
     }
 
-    pub(super) fn push(
+    pub(crate) fn push(
         &mut self,
         src: *const u8,
         len: u32,
@@ -229,7 +246,7 @@ impl Buffer {
     }
 
     #[cfg(test)]
-    pub(super) fn pop(
+    pub(crate) fn pop(
         &mut self,
         h: HandleValue,
         out: *mut u8,
@@ -249,7 +266,7 @@ impl Buffer {
         Ok(())
     }
 
-    pub(super) fn remove(
+    pub(crate) fn remove(
         &mut self,
         h: HandleValue,
         out: *mut u8,
@@ -281,7 +298,7 @@ impl Buffer {
         Ok(())
     }
 
-    pub(super) fn from_host_with_cols(
+    pub(crate) fn from_host_with_cols(
         module: &Module,
         t: &TableInstance,
         elem: Type,
@@ -306,7 +323,7 @@ impl Buffer {
         Ok(buffer)
     }
 
-    pub(super) fn to_host_with_cols(
+    pub(crate) fn to_host_with_cols(
         &self,
         module: &Module,
         get_table: &dyn Fn(u64) -> Option<TableInstance>,
@@ -333,7 +350,7 @@ impl Buffer {
     }
 }
 
-pub(super) fn fetch_table_with_cols(
+pub(crate) fn fetch_table_with_cols(
     module: &Module,
     id: u64,
     buffers: &HashMap<u64, Buffer>,
@@ -353,7 +370,7 @@ pub(super) fn fetch_table_with_cols(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn insert_buffer_tree(
+pub(crate) fn insert_buffer_tree(
     module: &Module,
     id: u64,
     tbl: TableInstance,
@@ -407,7 +424,7 @@ pub(super) fn insert_buffer_tree(
     Ok(())
 }
 
-pub(super) fn is_buffer(module: &Module, table_id: u32) -> bool {
+pub(crate) fn is_buffer(module: &Module, table_id: u32) -> bool {
     module
         .tables
         .get(table_id as usize)
@@ -415,7 +432,7 @@ pub(super) fn is_buffer(module: &Module, table_id: u32) -> bool {
         .is_some_and(|tt| tt.buffer.is_some())
 }
 
-pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, mutable: u32, out: *mut u8) -> u32 {
+pub(crate) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, mutable: u32, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         if let Err(st) = host.shadow_check_write(out, 16) {
             return st;
@@ -441,7 +458,10 @@ pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, mutab
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slime_mir::{BufferLayout, ElemTypeId, TableDef, TableId, TableTypeDef};
+    use std::sync::Arc;
+    use slime_mir::{BufferLayout, ElemTypeId, Span, TableDef, TableId, TableTypeDef};
+    use slime_vm::Value;
+    use crate::iter::table::rt_table_new;
 
     fn buffer_module() -> Module {
         let mut m = Module::new("buf_test");

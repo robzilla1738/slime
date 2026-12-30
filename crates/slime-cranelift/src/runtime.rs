@@ -3,52 +3,45 @@
 //! Zero `unsafe` code lives in this module; all raw pointer access is delegated
 //! to the audited scoped helpers in [`crate::trampoline`].
 
-#[path = "buffer.rs"]
-mod buffer;
-use buffer::{Buffer, fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view};
+use crate::iter::buffer::{fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view};
 #[path = "collection_trace.rs"]
-mod collection_trace;
-use collection_trace::CollectionTrace;
-#[path = "columns.rs"]
-mod columns;
-use columns::HostColumns;
-#[path = "conc.rs"]
-mod conc;
-use conc::JitSyncState;
+pub(crate) mod collection_trace;
+pub(crate) use collection_trace::{CollectionTrace, ReleaseLog};
+use crate::iter::buffer::Buffer;
+use crate::iter::columns::HostColumns;
+use crate::conc::JitSyncState;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use slime_mir::{pack_pair_u32, BlockId, FuncId, Module, Span, TrapCode, TrapOperandKind, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
-    array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi,
-    unmarshal_value_with_cols, write_default_bytes, CollectionHandle,
+    marshal_value_with_cols, type_size_abi,
+    unmarshal_value_with_cols, CollectionHandle,
 };
 use crate::shadow::{
     AccessMode, RegionKind, RetireReason, ShadowVerifier, SlotAction, JIT_VERIFY_TRAP_CODE,
 };
 use crate::trampoline::{
-    call_dispatch, read_arg_bytes, read_raw_handle, with_bytes, with_bytes_mut, with_host_mut,
-    with_str, with_u32_slice, with_u64_slice, write_raw_handle, write_raw_u32, write_raw_u64,
-    write_raw_u8, AlignedBuf, JitContext, ScopedCapsSlot,
+    with_bytes, with_bytes_mut, with_host_mut, AlignedBuf, JitContext, ScopedCapsSlot,
 };
 
 /// Active `TableGetMut` row buffer waiting to be synchronized back to its SoA table.
-struct PendingRowBorrow {
-    tbl_handle: u64,
-    slot: u32,
-    elem_ty: Type,
-    buf: AlignedBuf,
-    shadow_id: u64,
-    shadow_epoch: u64,
+pub(crate) struct PendingRowBorrow {
+    pub(crate) tbl_handle: u64,
+    pub(crate) slot: u32,
+    pub(crate) elem_ty: Type,
+    pub(crate) buf: AlignedBuf,
+    pub(crate) shadow_id: u64,
+    pub(crate) shadow_epoch: u64,
 }
 
 /// Persistent table entry owned by [`JitHostState`].
-struct HostTable {
-    instance: TableInstance,
-    elem_ty: Type,
+pub(crate) struct HostTable {
+    pub(crate) instance: TableInstance,
+    pub(crate) elem_ty: Type,
 }
 
 /// Host-side execution state shared across calls in a [`crate::LiveSession`].
@@ -63,28 +56,28 @@ pub struct JitHostState {
     /// Interned MIR types referenced by runtime hooks (`rt_alloc`, `rt_capability_call`).
     pub type_pool: Vec<Type>,
     /// Type-interning lookup table.
-    type_intern: HashMap<Type, u32>,
+    pub(crate) type_intern: HashMap<Type, u32>,
     /// Live SoA table instances keyed by non-zero handle IDs.
-    tables: HashMap<u64, HostTable>,
-    buffers: HashMap<u64, Buffer>,
-    parent_inputs: Option<Arc<conc::ScopedInputs>>,
-    next_table_handle: u64,
+    pub(crate) tables: HashMap<u64, HostTable>,
+    pub(crate) buffers: HashMap<u64, Buffer>,
+    pub(crate) parent_inputs: Option<Arc<crate::conc::ScopedInputs>>,
+    pub(crate) next_table_handle: u64,
     /// Live handle-free `columns<T>` instances keyed by non-zero handle IDs.
-    columns: HashMap<u64, HostColumns>,
-    next_columns_handle: u64,
-    collection_trace: Option<Box<CollectionTrace>>,
+    pub(crate) columns: HashMap<u64, HostColumns>,
+    pub(crate) next_columns_handle: u64,
+    pub(crate) collection_trace: Option<Box<CollectionTrace>>,
     /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
-    heap_cells: HashMap<u64, (AlignedBuf, u64, u64)>,
-    heap_by_ptr: HashMap<usize, u64>,
-    next_heap_id: u64,
+    pub(crate) heap_cells: HashMap<u64, (AlignedBuf, u64, u64)>,
+    pub(crate) heap_by_ptr: HashMap<usize, u64>,
+    pub(crate) next_heap_id: u64,
     /// Active materialized row borrows produced by `Rvalue::TableGetMut`.
-    pending_row_borrows: Vec<PendingRowBorrow>,
+    pub(crate) pending_row_borrows: Vec<PendingRowBorrow>,
     /// Single-owner heap cells backing `Box<dyn Trait>` and stored closures `(buf, shadow_id)`.
-    fat_cells: HashMap<u64, (AlignedBuf, u64)>,
-    next_fat_id: u64,
+    pub(crate) fat_cells: HashMap<u64, (AlignedBuf, u64)>,
+    pub(crate) next_fat_id: u64,
     /// Temporary contiguous buffers lent to a single `MirIntrinsic::ExternCall` for narrow slices.
-    extern_scratch: HashMap<u64, AlignedBuf>,
-    next_extern_scratch_id: u64,
+    pub(crate) extern_scratch: HashMap<u64, AlignedBuf>,
+    pub(crate) next_extern_scratch_id: u64,
     /// Set whenever an `extern "c"` call carrying `MutPtr<T>` executes.
     pub boundary_tainted: bool,
     /// Shared T12b concurrency primitives across scoped worker threads.
@@ -92,7 +85,7 @@ pub struct JitHostState {
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
     /// Synchronous callbacks need identities distinct from sibling fibers.
-    callback_task_id: std::sync::OnceLock<slime_tasks::TaskId>,
+    pub(crate) callback_task_id: std::sync::OnceLock<slime_tasks::TaskId>,
     /// Explicit fiber handle for this task (avoids TLS reads across migrating fibers).
     pub(crate) fiber: Option<crate::trampoline::fiber::FiberHandle>,
     /// Scoped active capability provider installed during host calls.
@@ -398,7 +391,7 @@ impl JitHostState {
     /// Remove each owner before following its children. Zeroed move sentinels and
     /// already retired handles cannot trigger a second free. Only program drops
     /// contribute to the observable counters, unlike temporary call arguments.
-    fn release_collections(&mut self, roots: impl IntoIterator<Item = CollectionHandle>, count: bool) -> u32 {
+    pub(crate) fn release_collections(&mut self, roots: impl IntoIterator<Item = CollectionHandle>, count: bool) -> u32 {
         // Keep one deferred buffer per nesting level. The pending stack
         // contains only handles, even for very wide rows. Leaf releases
         // allocate neither stack.
@@ -604,7 +597,7 @@ impl JitHostState {
     }
 
     /// Removes pending row borrows belonging to a dropped table or removed slot.
-    fn drop_pending_for(&mut self, tbl_handle: u64, slot: Option<u32>) {
+    pub(crate) fn drop_pending_for(&mut self, tbl_handle: u64, slot: Option<u32>) {
         let mut i = 0;
         while i < self.pending_row_borrows.len() {
             let remove = self.pending_row_borrows[i].tbl_handle == tbl_handle
@@ -693,131 +686,131 @@ impl JitHostState {
         &[
             ("slime_rt_read_global", rt_read_global as *const u8),
             ("slime_rt_write_global", rt_write_global as *const u8),
-            ("slime_rt_f32_min", rt_f32_min as *const u8),
-            ("slime_rt_f32_max", rt_f32_max as *const u8),
-            ("slime_rt_f32_pow", rt_f32_pow as *const u8),
-            ("slime_rt_f32_round", rt_f32_round as *const u8),
-            ("slime_rt_f32_sin", rt_f32_sin as *const u8),
-            ("slime_rt_f32_cos", rt_f32_cos as *const u8),
-            ("slime_rt_f32_asin", rt_f32_asin as *const u8),
-            ("slime_rt_f32_acos", rt_f32_acos as *const u8),
-            ("slime_rt_f32_exp", rt_f32_exp as *const u8),
-            ("slime_rt_f32_log", rt_f32_log as *const u8),
-            ("slime_rt_f32_log2", rt_f32_log2 as *const u8),
-            ("slime_rt_f32_tan", rt_f32_tan as *const u8),
-            ("slime_rt_f32_atan2", rt_f32_atan2 as *const u8),
-            ("slime_rt_f64_min", rt_f64_min as *const u8),
-            ("slime_rt_f64_max", rt_f64_max as *const u8),
-            ("slime_rt_f64_pow", rt_f64_pow as *const u8),
-            ("slime_rt_f64_round", rt_f64_round as *const u8),
-            ("slime_rt_f64_sin", rt_f64_sin as *const u8),
-            ("slime_rt_f64_cos", rt_f64_cos as *const u8),
-            ("slime_rt_f64_asin", rt_f64_asin as *const u8),
-            ("slime_rt_f64_acos", rt_f64_acos as *const u8),
-            ("slime_rt_f64_exp", rt_f64_exp as *const u8),
-            ("slime_rt_f64_log", rt_f64_log as *const u8),
-            ("slime_rt_f64_log2", rt_f64_log2 as *const u8),
-            ("slime_rt_f64_tan", rt_f64_tan as *const u8),
-            ("slime_rt_f64_atan2", rt_f64_atan2 as *const u8),
-            ("slime_rt_alloc", rt_alloc as *const u8),
-            ("slime_rt_drop_table", rt_drop_table as *const u8),
-            ("slime_rt_drop_heap_ptr", rt_drop_heap_ptr as *const u8),
-            ("slime_rt_table_new", rt_table_new as *const u8),
+            ("slime_rt_f32_min", crate::numeric::rt::rt_f32_min as *const u8),
+            ("slime_rt_f32_max", crate::numeric::rt::rt_f32_max as *const u8),
+            ("slime_rt_f32_pow", crate::numeric::rt::rt_f32_pow as *const u8),
+            ("slime_rt_f32_round", crate::numeric::rt::rt_f32_round as *const u8),
+            ("slime_rt_f32_sin", crate::numeric::rt::rt_f32_sin as *const u8),
+            ("slime_rt_f32_cos", crate::numeric::rt::rt_f32_cos as *const u8),
+            ("slime_rt_f32_asin", crate::numeric::rt::rt_f32_asin as *const u8),
+            ("slime_rt_f32_acos", crate::numeric::rt::rt_f32_acos as *const u8),
+            ("slime_rt_f32_exp", crate::numeric::rt::rt_f32_exp as *const u8),
+            ("slime_rt_f32_log", crate::numeric::rt::rt_f32_log as *const u8),
+            ("slime_rt_f32_log2", crate::numeric::rt::rt_f32_log2 as *const u8),
+            ("slime_rt_f32_tan", crate::numeric::rt::rt_f32_tan as *const u8),
+            ("slime_rt_f32_atan2", crate::numeric::rt::rt_f32_atan2 as *const u8),
+            ("slime_rt_f64_min", crate::numeric::rt::rt_f64_min as *const u8),
+            ("slime_rt_f64_max", crate::numeric::rt::rt_f64_max as *const u8),
+            ("slime_rt_f64_pow", crate::numeric::rt::rt_f64_pow as *const u8),
+            ("slime_rt_f64_round", crate::numeric::rt::rt_f64_round as *const u8),
+            ("slime_rt_f64_sin", crate::numeric::rt::rt_f64_sin as *const u8),
+            ("slime_rt_f64_cos", crate::numeric::rt::rt_f64_cos as *const u8),
+            ("slime_rt_f64_asin", crate::numeric::rt::rt_f64_asin as *const u8),
+            ("slime_rt_f64_acos", crate::numeric::rt::rt_f64_acos as *const u8),
+            ("slime_rt_f64_exp", crate::numeric::rt::rt_f64_exp as *const u8),
+            ("slime_rt_f64_log", crate::numeric::rt::rt_f64_log as *const u8),
+            ("slime_rt_f64_log2", crate::numeric::rt::rt_f64_log2 as *const u8),
+            ("slime_rt_f64_tan", crate::numeric::rt::rt_f64_tan as *const u8),
+            ("slime_rt_f64_atan2", crate::numeric::rt::rt_f64_atan2 as *const u8),
+            ("slime_rt_alloc", crate::patterns::rt::rt_alloc as *const u8),
+            ("slime_rt_drop_table", crate::patterns::rt::rt_drop_table as *const u8),
+            ("slime_rt_drop_heap_ptr", crate::patterns::rt::rt_drop_heap_ptr as *const u8),
+            ("slime_rt_table_new", crate::iter::table::rt_table_new as *const u8),
             ("slime_rt_buffer_view", rt_buffer_view as *const u8),
-            ("slime_rt_table_len", rt_table_len as *const u8),
-            ("slime_rt_table_reserve", rt_table_reserve as *const u8),
-            ("slime_rt_table_contains", rt_table_contains as *const u8),
-            ("slime_rt_table_insert", rt_table_insert as *const u8),
-            ("slime_rt_table_try_insert", rt_table_try_insert as *const u8),
-            ("slime_rt_table_get", rt_table_get as *const u8),
-            ("slime_rt_table_get_mut", rt_table_get_mut as *const u8),
-            ("slime_rt_table_get_at", rt_table_get_at as *const u8),
-            ("slime_rt_table_handle_at", rt_table_handle_at as *const u8),
-            ("slime_rt_table_set", rt_table_set as *const u8),
-            ("slime_rt_table_set_at", rt_table_set_at as *const u8),
-            ("slime_rt_table_remove", rt_table_remove as *const u8),
-            ("slime_rt_table_swap_remove", rt_table_swap_remove as *const u8),
-            ("slime_rt_table_retain_mut", rt_table_retain_mut as *const u8),
-            ("slime_rt_table_pair_mut", rt_table_pair_mut as *const u8),
+            ("slime_rt_table_len", crate::iter::table::rt_table_len as *const u8),
+            ("slime_rt_table_reserve", crate::iter::table::rt_table_reserve as *const u8),
+            ("slime_rt_table_contains", crate::iter::table::rt_table_contains as *const u8),
+            ("slime_rt_table_insert", crate::iter::table::rt_table_insert as *const u8),
+            ("slime_rt_table_try_insert", crate::iter::table::rt_table_try_insert as *const u8),
+            ("slime_rt_table_get", crate::iter::table::rt_table_get as *const u8),
+            ("slime_rt_table_get_mut", crate::iter::table::rt_table_get_mut as *const u8),
+            ("slime_rt_table_get_at", crate::iter::table::rt_table_get_at as *const u8),
+            ("slime_rt_table_handle_at", crate::iter::table::rt_table_handle_at as *const u8),
+            ("slime_rt_table_set", crate::iter::table::rt_table_set as *const u8),
+            ("slime_rt_table_set_at", crate::iter::table::rt_table_set_at as *const u8),
+            ("slime_rt_table_remove", crate::iter::table::rt_table_remove as *const u8),
+            ("slime_rt_table_swap_remove", crate::iter::table::rt_table_swap_remove as *const u8),
+            ("slime_rt_table_retain_mut", crate::iter::table::rt_table_retain_mut as *const u8),
+            ("slime_rt_table_pair_mut", crate::iter::table::rt_table_pair_mut as *const u8),
             (
                 "slime_rt_table_for_each_pair_mut",
-                rt_table_for_each_pair_mut as *const u8,
+                crate::iter::table::rt_table_for_each_pair_mut as *const u8,
             ),
-            ("slime_rt_columns_new", columns::rt_columns_new as *const u8),
-            ("slime_rt_drop_columns", columns::rt_drop_columns as *const u8),
-            ("slime_rt_columns_len", columns::rt_columns_len as *const u8),
-            ("slime_rt_columns_cap", columns::rt_columns_cap as *const u8),
-            ("slime_rt_columns_reserve", columns::rt_columns_reserve as *const u8),
-            ("slime_rt_columns_clear", columns::rt_columns_clear as *const u8),
-            ("slime_rt_columns_push", columns::rt_columns_push as *const u8),
-            ("slime_rt_columns_try_push", columns::rt_columns_try_push as *const u8),
-            ("slime_rt_columns_get_at", columns::rt_columns_get_at as *const u8),
-            ("slime_rt_columns_set_at", columns::rt_columns_set_at as *const u8),
-            ("slime_rt_columns_pop", columns::rt_columns_pop as *const u8),
-            ("slime_rt_columns_remove", columns::rt_columns_remove as *const u8),
-            ("slime_rt_columns_swap_remove", columns::rt_columns_swap_remove as *const u8),
-            ("slime_rt_columns_retain_mut", columns::rt_columns_retain_mut as *const u8),
-            ("slime_rt_columns_with_at", columns::rt_columns_with_at as *const u8),
-            ("slime_rt_columns_project", columns::rt_columns_project as *const u8),
-            ("slime_rt_table_into_columns", columns::rt_table_into_columns as *const u8),
-            ("slime_rt_columns_into_table", columns::rt_columns_into_table as *const u8),
-            ("slime_rt_capability_call", rt_capability_call as *const u8),
-            ("slime_rt_print_empty", rt_print_empty as *const u8),
-            ("slime_rt_print_str", rt_print_str as *const u8),
-            ("slime_rt_print_string", rt_print_string as *const u8),
-            ("slime_rt_print_bool", rt_print_bool as *const u8),
-            ("slime_rt_print_signed", rt_print_signed as *const u8),
-            ("slime_rt_print_unsigned", rt_print_unsigned as *const u8),
+            ("slime_rt_columns_new", crate::iter::columns::rt_columns_new as *const u8),
+            ("slime_rt_drop_columns", crate::iter::columns::rt_drop_columns as *const u8),
+            ("slime_rt_columns_len", crate::iter::columns::rt_columns_len as *const u8),
+            ("slime_rt_columns_cap", crate::iter::columns::rt_columns_cap as *const u8),
+            ("slime_rt_columns_reserve", crate::iter::columns::rt_columns_reserve as *const u8),
+            ("slime_rt_columns_clear", crate::iter::columns::rt_columns_clear as *const u8),
+            ("slime_rt_columns_push", crate::iter::columns::rt_columns_push as *const u8),
+            ("slime_rt_columns_try_push", crate::iter::columns::rt_columns_try_push as *const u8),
+            ("slime_rt_columns_get_at", crate::iter::columns::rt_columns_get_at as *const u8),
+            ("slime_rt_columns_set_at", crate::iter::columns::rt_columns_set_at as *const u8),
+            ("slime_rt_columns_pop", crate::iter::columns::rt_columns_pop as *const u8),
+            ("slime_rt_columns_remove", crate::iter::columns::rt_columns_remove as *const u8),
+            ("slime_rt_columns_swap_remove", crate::iter::columns::rt_columns_swap_remove as *const u8),
+            ("slime_rt_columns_retain_mut", crate::iter::columns::rt_columns_retain_mut as *const u8),
+            ("slime_rt_columns_with_at", crate::iter::columns::rt_columns_with_at as *const u8),
+            ("slime_rt_columns_project", crate::iter::columns::rt_columns_project as *const u8),
+            ("slime_rt_table_into_columns", crate::iter::columns::rt_table_into_columns as *const u8),
+            ("slime_rt_columns_into_table", crate::iter::columns::rt_columns_into_table as *const u8),
+            ("slime_rt_capability_call", crate::calls::rt::rt_capability_call as *const u8),
+            ("slime_rt_print_empty", crate::text::rt::rt_print_empty as *const u8),
+            ("slime_rt_print_str", crate::text::rt::rt_print_str as *const u8),
+            ("slime_rt_print_string", crate::text::rt::rt_print_string as *const u8),
+            ("slime_rt_print_bool", crate::text::rt::rt_print_bool as *const u8),
+            ("slime_rt_print_signed", crate::text::rt::rt_print_signed as *const u8),
+            ("slime_rt_print_unsigned", crate::text::rt::rt_print_unsigned as *const u8),
             ("slime_rt_shadow_frame_push", rt_shadow_frame_push as *const u8),
             ("slime_rt_shadow_frame_pop", rt_shadow_frame_pop as *const u8),
             ("slime_rt_shadow_register_slot", rt_shadow_register_slot as *const u8),
             ("slime_rt_shadow_set_block", rt_shadow_set_block as *const u8),
             ("slime_rt_shadow_check_access", rt_shadow_check_access as *const u8),
             ("slime_rt_shadow_mark_slot", rt_shadow_mark_slot as *const u8),
-            ("slime_rt_mark_tainted", rt_mark_tainted as *const u8),
-            ("slime_rt_shared_new", rt_shared_new as *const u8),
-            ("slime_rt_shared_clone", rt_shared_clone as *const u8),
-            ("slime_rt_shared_get", rt_shared_get as *const u8),
-            ("slime_rt_shared_rc", rt_shared_rc as *const u8),
-            ("slime_rt_shared_drop_take", rt_shared_drop_take as *const u8),
-            ("slime_rt_fat_alloc", rt_fat_alloc as *const u8),
-            ("slime_rt_fat_resolve", rt_fat_resolve as *const u8),
-            ("slime_rt_fat_free", rt_fat_free as *const u8),
-            ("slime_rt_atomic_u64_new", conc::rt_atomic_u64_new as *const u8),
-            ("slime_rt_atomic_u64_load", conc::rt_atomic_u64_load as *const u8),
-            ("slime_rt_atomic_u64_store", conc::rt_atomic_u64_store as *const u8),
-            ("slime_rt_atomic_u64_fetch_add", conc::rt_atomic_u64_fetch_add as *const u8),
-            ("slime_rt_atomic_u64_cas", conc::rt_atomic_u64_cas as *const u8),
-            ("slime_rt_atomic_u64_drop", conc::rt_atomic_u64_drop as *const u8),
-            ("slime_rt_atomic_bool_new", conc::rt_atomic_bool_new as *const u8),
-            ("slime_rt_atomic_bool_load", conc::rt_atomic_bool_load as *const u8),
-            ("slime_rt_atomic_bool_store", conc::rt_atomic_bool_store as *const u8),
-            ("slime_rt_atomic_bool_swap", conc::rt_atomic_bool_swap as *const u8),
-            ("slime_rt_atomic_bool_drop", conc::rt_atomic_bool_drop as *const u8),
-            ("slime_rt_chan_new", conc::rt_chan_new as *const u8),
-            ("slime_rt_chan_new_rendezvous", conc::rt_chan_new_rendezvous as *const u8),
-            ("slime_rt_chan_send", conc::rt_chan_send as *const u8),
-            ("slime_rt_chan_try_send_owned", conc::rt_chan_try_send_owned as *const u8),
-            ("slime_rt_chan_recv", conc::rt_chan_recv as *const u8),
-            ("slime_rt_chan_try_recv", conc::rt_chan_try_recv as *const u8),
-            ("slime_rt_chan_recv_state", conc::rt_chan_recv_state as *const u8),
-            ("slime_rt_net_wait", conc::rt_net_wait as *const u8),
-            ("slime_rt_chan_recv_wait", conc::rt_chan_recv_wait as *const u8),
-            ("slime_rt_chan_send_wait", conc::rt_chan_send_wait as *const u8),
-            ("slime_rt_chan_close", conc::rt_chan_close as *const u8),
-            ("slime_rt_chan_drop", conc::rt_chan_drop as *const u8),
-            ("slime_rt_lock_new", conc::rt_lock_new as *const u8),
-            ("slime_rt_lock_acquire", conc::rt_lock_acquire as *const u8),
-            ("slime_rt_lock_release", conc::rt_lock_release as *const u8),
-            ("slime_rt_lock_with", conc::rt_lock_with as *const u8),
-            ("slime_rt_lock_drop", conc::rt_lock_drop as *const u8),
-            ("slime_rt_task_scope_new", conc::rt_task_scope_new as *const u8),
-            ("slime_rt_task_scope_set_limit", conc::rt_task_scope_set_limit as *const u8),
-            ("slime_rt_task_spawn", conc::rt_task_spawn as *const u8),
-            ("slime_rt_task_scope_join", conc::rt_task_scope_join as *const u8),
-            ("slime_rt_par_for_reduce", conc::rt_par_for_reduce as *const u8),
-            ("slime_rt_extern_pack_slice", rt_extern_pack_slice as *const u8),
-            ("slime_rt_extern_unpack_slice", rt_extern_unpack_slice as *const u8),
+            ("slime_rt_mark_tainted", crate::calls::rt::rt_mark_tainted as *const u8),
+            ("slime_rt_shared_new", crate::calls::rt::rt_shared_new as *const u8),
+            ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
+            ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
+            ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),
+            ("slime_rt_shared_drop_take", crate::calls::rt::rt_shared_drop_take as *const u8),
+            ("slime_rt_fat_alloc", crate::calls::rt::rt_fat_alloc as *const u8),
+            ("slime_rt_fat_resolve", crate::calls::rt::rt_fat_resolve as *const u8),
+            ("slime_rt_fat_free", crate::calls::rt::rt_fat_free as *const u8),
+            ("slime_rt_atomic_u64_new", crate::conc::rt_atomic_u64_new as *const u8),
+            ("slime_rt_atomic_u64_load", crate::conc::rt_atomic_u64_load as *const u8),
+            ("slime_rt_atomic_u64_store", crate::conc::rt_atomic_u64_store as *const u8),
+            ("slime_rt_atomic_u64_fetch_add", crate::conc::rt_atomic_u64_fetch_add as *const u8),
+            ("slime_rt_atomic_u64_cas", crate::conc::rt_atomic_u64_cas as *const u8),
+            ("slime_rt_atomic_u64_drop", crate::conc::rt_atomic_u64_drop as *const u8),
+            ("slime_rt_atomic_bool_new", crate::conc::rt_atomic_bool_new as *const u8),
+            ("slime_rt_atomic_bool_load", crate::conc::rt_atomic_bool_load as *const u8),
+            ("slime_rt_atomic_bool_store", crate::conc::rt_atomic_bool_store as *const u8),
+            ("slime_rt_atomic_bool_swap", crate::conc::rt_atomic_bool_swap as *const u8),
+            ("slime_rt_atomic_bool_drop", crate::conc::rt_atomic_bool_drop as *const u8),
+            ("slime_rt_chan_new", crate::conc::rt_chan_new as *const u8),
+            ("slime_rt_chan_new_rendezvous", crate::conc::rt_chan_new_rendezvous as *const u8),
+            ("slime_rt_chan_send", crate::conc::rt_chan_send as *const u8),
+            ("slime_rt_chan_try_send_owned", crate::conc::rt_chan_try_send_owned as *const u8),
+            ("slime_rt_chan_recv", crate::conc::rt_chan_recv as *const u8),
+            ("slime_rt_chan_try_recv", crate::conc::rt_chan_try_recv as *const u8),
+            ("slime_rt_chan_recv_state", crate::conc::rt_chan_recv_state as *const u8),
+            ("slime_rt_net_wait", crate::conc::rt_net_wait as *const u8),
+            ("slime_rt_chan_recv_wait", crate::conc::rt_chan_recv_wait as *const u8),
+            ("slime_rt_chan_send_wait", crate::conc::rt_chan_send_wait as *const u8),
+            ("slime_rt_chan_close", crate::conc::rt_chan_close as *const u8),
+            ("slime_rt_chan_drop", crate::conc::rt_chan_drop as *const u8),
+            ("slime_rt_lock_new", crate::conc::rt_lock_new as *const u8),
+            ("slime_rt_lock_acquire", crate::conc::rt_lock_acquire as *const u8),
+            ("slime_rt_lock_release", crate::conc::rt_lock_release as *const u8),
+            ("slime_rt_lock_with", crate::conc::rt_lock_with as *const u8),
+            ("slime_rt_lock_drop", crate::conc::rt_lock_drop as *const u8),
+            ("slime_rt_task_scope_new", crate::conc::rt_task_scope_new as *const u8),
+            ("slime_rt_task_scope_set_limit", crate::conc::rt_task_scope_set_limit as *const u8),
+            ("slime_rt_task_spawn", crate::conc::rt_task_spawn as *const u8),
+            ("slime_rt_task_scope_join", crate::conc::rt_task_scope_join as *const u8),
+            ("slime_rt_par_for_reduce", crate::conc::rt_par_for_reduce as *const u8),
+            ("slime_rt_extern_pack_slice", crate::calls::rt::rt_extern_pack_slice as *const u8),
+            ("slime_rt_extern_unpack_slice", crate::calls::rt::rt_extern_unpack_slice as *const u8),
         ]
     }
 
@@ -832,9 +825,9 @@ impl JitHostState {
     }
 }
 
-type TableElemSpec = (Option<slime_mir::StructId>, Vec<(String, Type)>, Type);
+pub(crate) type TableElemSpec = (Option<slime_mir::StructId>, Vec<(String, Type)>, Type);
 
-fn table_elem_ty_for_id(module: &Module, table_id: u32) -> Result<TableElemSpec, TrapCode> {
+pub(crate) fn table_elem_ty_for_id(module: &Module, table_id: u32) -> Result<TableElemSpec, TrapCode> {
     let tdef = module
         .tables
         .get(table_id as usize)
@@ -851,15 +844,15 @@ fn table_elem_ty_for_id(module: &Module, table_id: u32) -> Result<TableElemSpec,
     Ok((sid, cols, tt.elem_ty.clone()))
 }
 
-fn ok() -> u32 {
+pub(crate) fn ok() -> u32 {
     0
 }
 
-fn err_code(code: TrapCode) -> u32 {
+pub(crate) fn err_code(code: TrapCode) -> u32 {
     code as u32
 }
 
-fn record_table_trap_ops(
+pub(crate) fn record_table_trap_ops(
     host: &mut JitHostState,
     table_id: u32,
     len: u32,
@@ -943,1822 +936,97 @@ extern "C" fn rt_write_global(ctx: *mut JitContext, gid: u32, in_ptr: *const u8,
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
-extern "C" fn rt_f32_exp(x: f32) -> f32 {
-    slime_math::expf(x)
-}
 
-extern "C" fn rt_f32_log(x: f32) -> f32 {
-    slime_math::logf(x)
-}
-extern "C" fn rt_f32_log2(x: f32) -> f32 {
-    slime_math::log2f(x)
-}
 
-extern "C" fn rt_f32_tan(x: f32) -> f32 {
-    slime_math::tanf(x)
-}
 
-extern "C" fn rt_f32_atan2(y: f32, x: f32) -> f32 {
-    slime_math::atan2f(y, x)
-}
 
-extern "C" fn rt_f32_round(x: f32) -> f32 {
-    x.round()
-}
 
-extern "C" fn rt_f32_sin(x: f32) -> f32 {
-    slime_math::sinf(x)
-}
 
-extern "C" fn rt_f32_cos(x: f32) -> f32 {
-    slime_math::cosf(x)
-}
 
-extern "C" fn rt_f32_asin(x: f32) -> f32 {
-    slime_math::asinf(x)
-}
 
-extern "C" fn rt_f32_acos(x: f32) -> f32 {
-    slime_math::acosf(x)
-}
 
-extern "C" fn rt_f32_pow(a: f32, b: f32) -> f32 {
-    slime_math::powf(a, b)
-}
 
-extern "C" fn rt_f64_exp(x: f64) -> f64 {
-    slime_math::exp(x)
-}
 
-extern "C" fn rt_f64_log(x: f64) -> f64 {
-    slime_math::log(x)
-}
-extern "C" fn rt_f64_log2(x: f64) -> f64 {
-    slime_math::log2(x)
-}
 
-extern "C" fn rt_f64_tan(x: f64) -> f64 {
-    slime_math::tan(x)
-}
 
-extern "C" fn rt_f64_atan2(y: f64, x: f64) -> f64 {
-    slime_math::atan2(y, x)
-}
 
-extern "C" fn rt_f64_round(x: f64) -> f64 {
-    x.round()
-}
 
-extern "C" fn rt_f64_sin(x: f64) -> f64 {
-    slime_math::sin(x)
-}
 
-extern "C" fn rt_f64_cos(x: f64) -> f64 {
-    slime_math::cos(x)
-}
 
-extern "C" fn rt_f64_asin(x: f64) -> f64 {
-    slime_math::asin(x)
-}
 
-extern "C" fn rt_f64_acos(x: f64) -> f64 {
-    slime_math::acos(x)
-}
 
-extern "C" fn rt_f64_pow(a: f64, b: f64) -> f64 {
-    slime_math::pow(a, b)
-}
 
-extern "C" fn rt_f32_min(a: f32, b: f32) -> f32 {
-    slime_mir::semantics::min_f32(a, b)
-}
 
-extern "C" fn rt_f32_max(a: f32, b: f32) -> f32 {
-    slime_mir::semantics::max_f32(a, b)
-}
 
-extern "C" fn rt_f64_min(a: f64, b: f64) -> f64 {
-    slime_mir::semantics::min_f64(a, b)
-}
 
-extern "C" fn rt_f64_max(a: f64, b: f64) -> f64 {
-    slime_mir::semantics::max_f64(a, b)
-}
 
-extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u32, out_ptr: *mut u8) -> u32 {
-    with_host_mut(ctx, |host| {
-        let Some(ty) = host.read_type(type_idx as usize).cloned() else {
-            return err_code(TrapCode::Panic);
-        };
-        let Ok(elem_size) = type_size_abi(&host.module, &ty) else {
-            return err_code(TrapCode::Panic);
-        };
-        let stride = if count <= 1 {
-            elem_size
-        } else {
-            let Some(s) = array_elem_stride(&host.module, &ty) else {
-                return err_code(TrapCode::Panic);
-            };
-            s
-        };
-        let total = if count == 0 {
-            // Allocate 1 byte sentinel slot so unique pointer tracking works cleanly.
-            1usize
-        } else {
-            let Some(bytes) = stride.checked_mul(count) else {
-                return err_code(TrapCode::OutOfMemory);
-            };
-            (bytes as usize).max(1)
-        };
-        let guard_id = host.shadow.next_guard_id();
-        let mut buf = AlignedBuf::new_zeroed_for(total, guard_id);
-        {
-            let bytes = buf.as_bytes_mut();
-            if count <= 1 {
-                if elem_size > 0
-                    && write_default_bytes(&host.module, &ty, &mut bytes[..elem_size as usize])
-                        .is_err()
-                {
-                    return err_code(TrapCode::Panic);
-                }
-            } else {
-                let s = stride as usize;
-                let e = elem_size as usize;
-                for i in 0..(count as usize) {
-                    if e > 0
-                        && write_default_bytes(&host.module, &ty, &mut bytes[i * s..i * s + e])
-                            .is_err()
-                    {
-                        return err_code(TrapCode::Panic);
-                    }
-                }
-            }
-        }
-        let ptr_addr = buf.as_mut_ptr() as usize;
-        if let Err(st) = host.shadow_check_write(out_ptr, 8) {
-            return st;
-        }
-        if !write_raw_u64(out_ptr, ptr_addr as u64) {
-            return err_code(TrapCode::Panic);
-        }
-        let (sid, epoch) = host.shadow.register_heap(
-            guard_id,
-            ptr_addr,
-            total,
-            RegionKind::HeapCell,
-            true,
-            true,
-        );
-        let id = host.next_heap_id;
-        host.next_heap_id += 1;
-        host.heap_cells.insert(id, (buf, sid, epoch));
-        host.heap_by_ptr.insert(ptr_addr, id);
-        host.alloc_count += 1;
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_drop_table(ctx: *mut JitContext, tbl_handle: u64) -> u32 {
-    if tbl_handle == 0 {
-        return ok();
-    }
-    with_host_mut(ctx, |host| host.release_collections([CollectionHandle::Table(tbl_handle)], true))
-        .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_drop_heap_ptr(ctx: *mut JitContext, ptr: u64) -> u32 {
-    if ptr == 0 {
-        return ok();
-    }
-    with_host_mut(ctx, |host| {
-        if let Some(id) = host.heap_by_ptr.remove(&(ptr as usize)) {
-            if let Some((buf, sid, epoch)) = host.heap_cells.remove(&id) {
-                let can_st = host.check_buf_canary(&buf, epoch);
-                host.shadow.retire_heap(sid, RetireReason::Freed);
-                host.drop_count += 1;
-                host.free_count += 1;
-                if can_st != 0 {
-                    return can_st;
-                }
-            }
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_new(
-    ctx: *mut JitContext,
-    table_id: u32,
-    capacity: u32,
-    out_handle: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let (sid, cols, elem_ty) = match table_elem_ty_for_id(&host.module, table_id) {
-            Ok(v) => v,
-            Err(code) => return err_code(code),
-        };
-        if out_handle.is_null() {
-            return err_code(TrapCode::Panic);
-        }
-        if let Err(st) = host.shadow_check_write(out_handle, 8) {
-            return st;
-        }
-        let id = host.next_table_handle;
-        if is_buffer(&host.module, table_id) {
-            let buf = match Buffer::new(&host.module, table_id, elem_ty, capacity, &mut host.shadow) {
-                Ok(buf) => buf,
-                Err(code) => return err_code(code),
-            };
-            host.buffers.insert(id, buf);
-        } else {
-            host.tables.insert(id, HostTable {
-                instance: TableInstance::new(table_id, sid, cols, capacity), elem_ty,
-            });
-        }
-        host.next_table_handle += 1;
-        if capacity > 0 {
-            host.alloc_count += 1;
-        }
-        if !write_raw_u64(out_handle, id) {
-            return err_code(TrapCode::Panic);
-        }
-        if let Some(trace) = &mut host.collection_trace {
-            trace.create(CollectionHandle::Table(id));
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut u8) -> u32 {
-    with_host_mut(ctx, |host| {
-        if let Err(st) = host.shadow_check_write(out_len, 4) {
-            return st;
-        }
-        if let Some(buf) = host.read_buffer(tbl_handle) {
-            return if write_raw_u32(out_len, buf.len) { ok() } else { err_code(TrapCode::Panic) };
-        }
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        if !write_raw_u32(out_len, tbl.instance.len()) {
-            return err_code(TrapCode::Panic);
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64, additional: u32) -> u32 {
-    with_host_mut(ctx, |host| {
-        let module = Arc::clone(&host.module);
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return match buf.reserve(additional, &mut host.shadow, &module) {
-                Ok(grew) => {
-                    host.alloc_count += u64::from(grew);
-                    ok()
-                }
-                Err(code) => code,
-            };
-        }
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        if tbl.instance.reserve(additional) {
-            host.alloc_count += 1;
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_contains(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    h_ptr: *const u8,
-    out_bool: *mut u8,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        host.shadow_check_write(out_bool, 1)
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let has = tbl.instance.contains(h);
-        if !write_raw_u8(out_bool, u8::from(has)) {
-            return err_code(TrapCode::Panic);
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_insert(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    val_ptr: *const u8,
-    val_len: u32,
-    out_h_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        if val_len > 0 {
-            if let Err(st) = host.shadow_check_read(val_ptr, val_len as usize) {
-                return st;
-            }
-        }
-        if let Err(st) = host.shadow_check_write(out_h_ptr, 12) {
-            return st;
-        }
-        let module = Arc::clone(&host.module);
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return match buf.push(val_ptr, val_len, out_h_ptr, &mut host.shadow, &module) {
-                Ok(grew) => {
-                    host.alloc_count += u64::from(grew);
-                    ok()
-                }
-                Err(code) => code,
-            };
-        }
-        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
-        }) {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        };
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        match tbl.instance.insert(val) {
-            Ok((h, did_alloc)) => {
-                if did_alloc {
-                    host.alloc_count += 1;
-                }
-                if !write_raw_handle(out_h_ptr, h) {
-                    return err_code(TrapCode::Panic);
-                }
-                ok()
-            }
-            Err(code) => err_code(code),
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_try_insert(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    val_ptr: *const u8,
-    val_len: u32,
-    result_enum_id: u32,
-    out_enum_ptr: *mut u8,
-    out_enum_len: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        if val_len > 0 {
-            if let Err(st) = host.shadow_check_read(val_ptr, val_len as usize) {
-                return st;
-            }
-        }
-        if let Err(st) = host.shadow_check_write(out_enum_ptr, out_enum_len as usize) {
-            return st;
-        }
-        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
-        }) {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        };
-        let maybe_h = {
-            let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-                return err_code(TrapCode::StaleHandle);
-            };
-            match tbl.instance.try_insert(val) {
-                Ok(h) => h,
-                Err(code) => return err_code(code),
-            }
-        };
-        let eid = slime_mir::EnumId(result_enum_id);
-        let module = Arc::clone(&host.module);
-        let res = with_bytes_mut(out_enum_ptr, out_enum_len as usize, |dst| {
-            dst.fill(0);
-            let Some(edef) = module.enums.get(eid.index()) else {
-                return Err(TrapCode::InvalidEnumTag);
-            };
-            let Some(elay) = crate::layout::compute_enum_layout(&module, eid) else {
-                return Err(TrapCode::InvalidEnumTag);
-            };
-            match maybe_h {
-                Some(h) => {
-                    let ev = Value::Enum {
-                        id: eid,
-                        variant: 0,
-                        payload: vec![Value::Handle(h)],
-                    };
-                    marshal_value(&module, &Type::Enum(eid), &ev, dst, &mut |_| Err(TrapCode::Panic))
-                }
-                None => {
-                    let Some(tag_slot) = dst.get_mut(0..4) else {
-                        return Err(TrapCode::Panic);
-                    };
-                    tag_slot.copy_from_slice(&1u32.to_ne_bytes());
-                    if let (Some(vdef), Some(vlay)) = (edef.variants.get(1), elay.variants.get(1)) {
-                        for (pty, &off) in vdef.payload.iter().zip(vlay.field_offsets.iter()) {
-                            let psz = type_size_abi(&module, pty).map_err(|_| TrapCode::Panic)? as usize;
-                            let start = off as usize;
-                            let end = start + psz;
-                            let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
-                            write_default_bytes(&module, pty, slice).map_err(|_| TrapCode::Panic)?;
-                        }
-                    }
-                    Ok(())
-                }
-            }
-        });
-        match res {
-            Some(Ok(())) => ok(),
-            Some(Err(code)) => err_code(code),
-            None => err_code(TrapCode::Panic),
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_get(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    h_ptr: *const u8,
-    out_val_ptr: *mut u8,
-    out_val_len: u32,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        host.shadow_check_write(out_val_ptr, out_val_len as usize)
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let val = match tbl.instance.get(h) {
-            Ok(v) => v,
-            Err(code) => {
-                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
-                record_table_trap_ops(host, tid, tbl.instance.len(), expected, Some(h), None, code);
-                return err_code(code);
-            }
-        };
-        let elem_ty = tbl.elem_ty.clone();
-        let module = Arc::clone(&host.module);
-        let mut new_nested = Vec::new();
-        let mut next_id = host.next_table_handle;
-        let mut new_nested_cols = Vec::new();
-        let mut next_col_id = host.next_columns_handle;
-        let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
-            marshal_value_with_cols(
-                &module,
-                &elem_ty,
-                &val,
-                dst,
-                &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = next_col_id;
-                    next_col_id += 1;
-                    new_nested_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
-            )
-        });
-        match res {
-            Some(Ok(())) => host
-                .commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols)
-                .map_or_else(err_code, |()| ok()),
-            Some(Err(code)) => err_code(code),
-            None => err_code(TrapCode::Panic),
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_get_mut(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    h_ptr: *const u8,
-    out_ref_ptr: *mut u8,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        host.shadow_check_write(out_ref_ptr, 8)
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let dense = match tbl.instance.resolve_handle(h) {
-            Ok(d) => d,
-            Err(code) => {
-                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
-                record_table_trap_ops(host, tid, tbl.instance.len(), expected, Some(h), None, code);
-                return err_code(code);
-            }
-        };
-        let elem_ty = tbl.elem_ty.clone();
-        let Ok(elem_size) = type_size_abi(&host.module, &elem_ty) else {
-            return err_code(TrapCode::Panic);
-        };
-        let val = tbl.instance.read_row(dense);
-        let guard_id = host.shadow.next_guard_id();
-        let mut buf = AlignedBuf::new_zeroed_for(elem_size as usize, guard_id);
-        let module = Arc::clone(&host.module);
-        let mut new_nested = Vec::new();
-        let mut next_id = host.next_table_handle;
-        let mut new_nested_cols = Vec::new();
-        let mut next_col_id = host.next_columns_handle;
-        let mres = if elem_size > 0 {
-            marshal_value_with_cols(
-                &module,
-                &elem_ty,
-                &val,
-                buf.as_bytes_mut(),
-                &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = next_col_id;
-                    next_col_id += 1;
-                    new_nested_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
-            )
-        } else {
-            Ok(())
-        };
-        if let Err(code) = mres {
-            return err_code(code);
-        }
-        if let Err(code) = host.commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols) {
-            return err_code(code);
-        }
-        let ptr_addr = buf.as_mut_ptr() as u64;
-        let (shadow_id, shadow_epoch) = host.shadow.register_heap(
-            guard_id,
-            ptr_addr as usize,
-            elem_size as usize,
-            RegionKind::TableRowBorrow,
-            true,
-            true,
-        );
-        host.pending_row_borrows.push(PendingRowBorrow {
-            tbl_handle,
-            slot: h.slot,
-            elem_ty,
-            buf,
-            shadow_id,
-            shadow_epoch,
-        });
-        if !write_raw_u64(out_ref_ptr, ptr_addr) {
-            return err_code(TrapCode::Panic);
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_get_at(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    dense_idx: u32,
-    out_val_ptr: *mut u8,
-    out_val_len: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        if let Err(st) = host.shadow_check_write(out_val_ptr, out_val_len as usize) {
-            return st;
-        }
-        if let Some(buf) = host.read_buffer(tbl_handle) {
-            return buf.read(dense_idx, out_val_ptr, out_val_len).map_or_else(err_code, |()| ok());
-        }
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let val = match tbl.instance.get_at(dense_idx) {
-            Ok(v) => v,
-            Err(code) => {
-                let tid = tbl.instance.table_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
-                return err_code(code);
-            }
-        };
-        let elem_ty = tbl.elem_ty.clone();
-        let module = Arc::clone(&host.module);
-        let mut new_nested = Vec::new();
-        let mut next_id = host.next_table_handle;
-        let mut new_nested_cols = Vec::new();
-        let mut next_col_id = host.next_columns_handle;
-        let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
-            marshal_value_with_cols(
-                &module,
-                &elem_ty,
-                &val,
-                dst,
-                &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = next_col_id;
-                    next_col_id += 1;
-                    new_nested_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
-            )
-        });
-        match res {
-            Some(Ok(())) => host
-                .commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols)
-                .map_or_else(err_code, |()| ok()),
-            Some(Err(code)) => err_code(code),
-            None => err_code(TrapCode::Panic),
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_handle_at(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    dense_idx: u32,
-    out_h_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        if let Err(st) = host.shadow_check_write(out_h_ptr, 12) {
-            return st;
-        }
-        if let Some(buf) = host.read_buffer(tbl_handle) {
-            return buf.handle(dense_idx, out_h_ptr).map_or_else(err_code, |()| ok());
-        }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        match tbl.instance.handle_at(dense_idx) {
-            Ok(h) => {
-                if !write_raw_handle(out_h_ptr, h) {
-                    return err_code(TrapCode::Panic);
-                }
-                ok()
-            }
-            Err(code) => {
-                let tid = tbl.instance.table_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
-                err_code(code)
-            }
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_set(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    h_ptr: *const u8,
-    val_ptr: *const u8,
-    val_len: u32,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        host.shadow_check_read(val_ptr, val_len as usize)
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
-        }) {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        };
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        match tbl.instance.set(h, val) {
-            Ok(()) => {
-                host.drop_pending_for(tbl_handle, Some(h.slot));
-                ok()
-            }
-            Err(code) => {
-                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
-                err_code(code)
-            }
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_set_at(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    dense_idx: u32,
-    val_ptr: *const u8,
-    val_len: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        if val_len > 0 {
-            if let Err(st) = host.shadow_check_read(val_ptr, val_len as usize) {
-                return st;
-            }
-        }
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.write(dense_idx, val_ptr, val_len).map_or_else(err_code, |()| ok());
-        }
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
-        }) {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        };
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        let slot = tbl.instance.dense_to_slot.get(dense_idx as usize).copied();
-        match tbl.instance.set_at(dense_idx, val) {
-            Ok(()) => {
-                if let Some(s) = slot {
-                    host.drop_pending_for(tbl_handle, Some(s));
-                }
-                ok()
-            }
-            Err(code) => {
-                let tid = tbl.instance.table_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
-                err_code(code)
-            }
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_remove(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    h_ptr: *const u8,
-    out_bool: *mut u8,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        if !out_bool.is_null() {
-            host.shadow_check_write(out_bool, 1)?;
-        }
-        Ok(())
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.remove(h, out_bool, &mut host.shadow, false).map_or_else(err_code, |()| ok());
-        }
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        match tbl.instance.remove_stable(h) {
-            Ok(removed) => {
-                if removed {
-                    host.drop_pending_for(tbl_handle, Some(h.slot));
-                }
-                if !out_bool.is_null() && !write_raw_u8(out_bool, u8::from(removed)) {
-                    return err_code(TrapCode::Panic);
-                }
-                ok()
-            }
-            Err(code) => {
-                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
-                err_code(code)
-            }
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_swap_remove(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    h_ptr: *const u8,
-    out_bool: *mut u8,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        if !out_bool.is_null() {
-            host.shadow_check_write(out_bool, 1)?;
-        }
-        Ok(())
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.remove(h, out_bool, &mut host.shadow, true).map_or_else(err_code, |()| ok());
-        }
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        match tbl.instance.swap_remove(h) {
-            Ok(removed) => {
-                if removed {
-                    host.drop_pending_for(tbl_handle, Some(h.slot));
-                }
-                if !out_bool.is_null() && !write_raw_u8(out_bool, u8::from(removed)) {
-                    return err_code(TrapCode::Panic);
-                }
-                ok()
-            }
-            Err(code) => {
-                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
-                err_code(code)
-            }
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_retain_mut(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    callback_id: u32,
-    extra_ptr: *const u64,
-    extra_len: u32,
-) -> u32 {
-    if extra_len > 0 {
-        let st = with_host_mut(ctx, |host| {
-            host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
-                .err()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-        if st != 0 {
-            return st;
-        }
-    }
-    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
-        return err_code(TrapCode::Panic);
-    };
-    let buf_info = with_host_mut(ctx, |host| {
-        let buf = host.buffers.get(&tbl_handle)?;
-        Some(buf.len)
-    })
-    .flatten();
-    if let Some(orig_len) = buf_info {
-        let mut keep = Vec::with_capacity(orig_len as usize);
-        let mut cb_args = Vec::with_capacity(1 + extras.len());
-        let elem_size = match with_host_mut(ctx, |host| {
-            let buf = host.buffers.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-            type_size_abi(&host.module, &buf.elem)
-                .map(|s| s as usize)
-                .map_err(|_| TrapCode::Panic)
-        }) {
-            Some(Ok(sz)) => sz,
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        };
-        let mut row_buf = with_host_mut(ctx, |host| host.alloc_buf_zeroed(elem_size))
-            .unwrap_or_else(|| AlignedBuf::new_zeroed(elem_size));
-        for dense_idx in 0..orig_len {
-            let rd = with_host_mut(ctx, |host| {
-                let buf = host.buffers.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-                buf.read(dense_idx, row_buf.as_mut_ptr(), elem_size as u32)
-            });
-            match rd {
-                Some(Ok(())) => {}
-                Some(Err(code)) => return err_code(code),
-                None => return err_code(TrapCode::Panic),
-            }
-            let (row_sid, row_epoch) = with_host_mut(ctx, |host| {
-                host.shadow.register_heap(
-                    row_buf.guard_id(),
-                    row_buf.as_mut_ptr() as usize,
-                    elem_size,
-                    RegionKind::TableRowBorrow,
-                    true,
-                    true,
-                )
-            })
-            .unwrap_or((0, 0));
-            cb_args.clear();
-            cb_args.push(row_buf.as_mut_ptr() as u64);
-            cb_args.extend_from_slice(&extras);
-            let mut ret_byte = [0u8; 1];
-            let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
-            let can_st = with_host_mut(ctx, |host| {
-                let st = host.check_buf_canary(&row_buf, row_epoch);
-                host.shadow.retire_heap(row_sid, RetireReason::ScopeExit);
-                st
-            })
-            .unwrap_or(0);
-            if can_st != 0 {
-                return can_st;
-            }
-            if status != 0 {
-                return status;
-            }
-            let wr = with_host_mut(ctx, |host| {
-                let buf = host.buffers.get_mut(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-                buf.write(dense_idx, row_buf.as_bytes().as_ptr(), elem_size as u32)
-            });
-            match wr {
-                Some(Ok(())) => {}
-                Some(Err(code)) => return err_code(code),
-                None => return err_code(TrapCode::Panic),
-            }
-            keep.push(ret_byte[0] != 0);
-        }
-        return with_host_mut(ctx, |host| {
-            let Some(buf) = host.buffers.get_mut(&tbl_handle) else {
-                return err_code(TrapCode::StaleHandle);
-            };
-            let discarded = match buf.retain(&host.module, &keep, &mut host.shadow) {
-                Ok(discarded) => discarded,
-                Err(code) => return err_code(code),
-            };
-            host.release_collections(discarded, true)
-        })
-        .unwrap_or_else(|| err_code(TrapCode::Panic));
-    }
-    let setup = with_host_mut(ctx, |host| {
-        host.flush_table_borrows(Some(tbl_handle))?;
-        host.drop_pending_for(tbl_handle, None);
-        let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-        let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
-        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize))
-    });
-    let (orig_len, elem_ty, elem_size) = match setup {
-        Some(Ok(v)) => v,
-        Some(Err(code)) => return err_code(code),
-        None => return err_code(TrapCode::Panic),
-    };
 
-    let mut keep = Vec::with_capacity(orig_len as usize);
-    let mut row_buf = with_host_mut(ctx, |host| host.alloc_buf_zeroed(elem_size))
-        .unwrap_or_else(|| AlignedBuf::new_zeroed(elem_size));
-    let mut cb_args = Vec::with_capacity(1 + extras.len());
 
-    for dense_idx in 0..orig_len {
-        let read_res = with_host_mut(ctx, |host| {
-            let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-            let row = tbl.instance.read_row(dense_idx as usize);
-            if elem_size > 0 {
-                let module = Arc::clone(&host.module);
-                let mut new_nested = Vec::new();
-                let mut next_id = host.next_table_handle;
-                let mut new_nested_cols = Vec::new();
-                let mut next_col_id = host.next_columns_handle;
-                marshal_value_with_cols(
-                    &module,
-                    &elem_ty,
-                    &row,
-                    row_buf.as_bytes_mut(),
-                    &mut |t| {
-                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                        let nid = next_id;
-                        next_id += 1;
-                        new_nested.push((nid, t.clone(), nt_ty));
-                        Ok(nid)
-                    },
-                    &mut |et, c| {
-                        let cid = next_col_id;
-                        next_col_id += 1;
-                        new_nested_cols.push((cid, c.clone(), et.clone()));
-                        Ok(cid)
-                    },
-                )?;
-                host.next_table_handle = next_id;
-                host.next_columns_handle = next_col_id;
-                for (nid, nt, nt_ty) in new_nested {
-                    insert_buffer_tree(
-                        &module,
-                        nid,
-                        nt,
-                        nt_ty,
-                        &mut host.next_table_handle,
-                        &mut host.next_columns_handle,
-                        &mut host.buffers,
-                        &mut host.tables,
-                        &mut host.columns,
-                        &mut host.shadow,
-                    )?;
-                }
-                for (cid, nc, n_et) in new_nested_cols {
-                    host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-                }
-            }
-            Ok(())
-        });
-        match read_res {
-            Some(Ok(())) => {}
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        }
 
-        let (row_sid, row_epoch) = with_host_mut(ctx, |host| {
-            host.shadow.register_heap(
-                row_buf.guard_id(),
-                row_buf.as_mut_ptr() as usize,
-                elem_size,
-                RegionKind::TableRowBorrow,
-                true,
-                true,
-            )
-        })
-        .unwrap_or((0, 0));
-        cb_args.clear();
-        cb_args.push(row_buf.as_mut_ptr() as u64);
-        cb_args.extend_from_slice(&extras);
-        let mut ret_byte = [0u8; 1];
-        let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
-        let can_st = with_host_mut(ctx, |host| {
-            let st = host.check_buf_canary(&row_buf, row_epoch);
-            host.shadow.retire_heap(row_sid, RetireReason::ScopeExit);
-            st
-        })
-        .unwrap_or(0);
-        if can_st != 0 {
-            return can_st;
-        }
-        if status != 0 {
-            return status;
-        }
 
-        let write_res = with_host_mut(ctx, |host| {
-            let updated = if elem_size == 0 {
-                Value::Unit
-            } else {
-                unmarshal_value_with_cols(
-                    &host.module,
-                    &elem_ty,
-                    row_buf.as_bytes(),
-                    &|id| host.fetch_table(id),
-                    &|id| host.fetch_columns(id),
-                )?
-            };
-            let tbl = host
-                .tables
-                .get_mut(&tbl_handle)
-                .ok_or(TrapCode::StaleHandle)?;
-            tbl.instance.write_row(dense_idx as usize, updated)
-        });
-        match write_res {
-            Some(Ok(())) => {}
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::Panic),
-        }
-        keep.push(ret_byte[0] != 0);
-    }
 
-    with_host_mut(ctx, |host| {
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        tbl.instance.compact_by_mask(&keep);
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_pair_mut(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    ha_ptr: *const u8,
-    hb_ptr: *const u8,
-    callback_id: u32,
-    extra_ptr: *const u64,
-    extra_len: u32,
-) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(ha_ptr, 12)?;
-        host.shadow_check_read(hb_ptr, 12)?;
-        host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let (Some(ha), Some(hb)) = (read_raw_handle(ha_ptr), read_raw_handle(hb_ptr)) else {
-        return err_code(TrapCode::Panic);
-    };
-    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
-        return err_code(TrapCode::Panic);
-    };
 
-    let prep = with_host_mut(ctx, |host| {
-        host.flush_table_borrows(Some(tbl_handle))?;
-        host.drop_pending_for(tbl_handle, None);
-        let (da, db, elem_ty, elem_size, ra, rb) = {
-            let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-            let (da, db) = match tbl.instance.resolve_pair_mut(ha, hb) {
-                Ok(pair) => pair,
-                Err(code) => {
-                    let tid = tbl.instance.table_id;
-                    let len = tbl.instance.len();
-                    let expected = tbl.instance.slots.get(ha.slot as usize).map_or(0, |e| e.gen);
-                    record_table_trap_ops(host, tid, len, expected, Some(ha), None, code);
-                    return Err(code);
-                }
-            };
-            let elem_ty = tbl.elem_ty.clone();
-            let elem_size =
-                type_size_abi(&host.module, &elem_ty).map_err(|_| TrapCode::Panic)? as usize;
-            let (ra, rb) = if elem_size > 0 {
-                (Some(tbl.instance.read_row(da)), Some(tbl.instance.read_row(db)))
-            } else {
-                (None, None)
-            };
-            (da, db, elem_ty, elem_size, ra, rb)
-        };
-        let mut buf_a = host.alloc_buf_zeroed(elem_size);
-        let mut buf_b = host.alloc_buf_zeroed(elem_size);
-        if let (Some(ra), Some(rb)) = (ra, rb) {
-            let module = Arc::clone(&host.module);
-            let mut new_nested = Vec::new();
-            let mut next_id = host.next_table_handle;
-            let mut new_nested_cols = Vec::new();
-            let mut next_col_id = host.next_columns_handle;
-            let mut reg_t = |t: &TableInstance| {
-                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                let nid = next_id;
-                next_id += 1;
-                new_nested.push((nid, t.clone(), nt_ty));
-                Ok(nid)
-            };
-            let mut reg_c = |et: &Type, c: &slime_vm::ColumnsInstance| {
-                let cid = next_col_id;
-                next_col_id += 1;
-                new_nested_cols.push((cid, c.clone(), et.clone()));
-                Ok(cid)
-            };
-            marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-            marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-            host.next_table_handle = next_id;
-            host.next_columns_handle = next_col_id;
-            for (nid, nt, nt_ty) in new_nested {
-                insert_buffer_tree(
-                    &module,
-                    nid,
-                    nt,
-                    nt_ty,
-                    &mut host.next_table_handle,
-                    &mut host.next_columns_handle,
-                    &mut host.buffers,
-                    &mut host.tables,
-                    &mut host.columns,
-                    &mut host.shadow,
-                )?;
-            }
-            for (cid, nc, n_et) in new_nested_cols {
-                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-            }
-        }
-        let (sid_a, ep_a) = host.shadow.register_heap(
-            buf_a.guard_id(),
-            buf_a.as_mut_ptr() as usize,
-            elem_size,
-            RegionKind::TableRowBorrow,
-            true,
-            true,
-        );
-        let (sid_b, ep_b) = host.shadow.register_heap(
-            buf_b.guard_id(),
-            buf_b.as_mut_ptr() as usize,
-            elem_size,
-            RegionKind::TableRowBorrow,
-            true,
-            true,
-        );
-        Ok((da, db, elem_ty, elem_size, buf_a, buf_b, sid_a, ep_a, sid_b, ep_b))
-    });
-    let (da, db, elem_ty, elem_size, mut buf_a, mut buf_b, sid_a, ep_a, sid_b, ep_b) = match prep {
-        Some(Ok(v)) => v,
-        Some(Err(code)) => return err_code(code),
-        None => return err_code(TrapCode::Panic),
-    };
 
-    let mut cb_args = Vec::with_capacity(2 + extras.len());
-    cb_args.push(buf_a.as_mut_ptr() as u64);
-    cb_args.push(buf_b.as_mut_ptr() as u64);
-    cb_args.extend_from_slice(&extras);
-    let mut ret_dummy = [0u8; 0];
-    let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);
-    let can_st = with_host_mut(ctx, |host| {
-        let sa = host.check_buf_canary(&buf_a, ep_a);
-        let sb = host.check_buf_canary(&buf_b, ep_b);
-        host.shadow.retire_heap_many(&[sid_a, sid_b], RetireReason::ScopeExit);
-        if sa != 0 { sa } else { sb }
-    })
-    .unwrap_or(0);
-    if can_st != 0 {
-        return can_st;
-    }
-    if status != 0 {
-        return status;
-    }
 
-    with_host_mut(ctx, |host| {
-        let ua = if elem_size == 0 {
-            Value::Unit
-        } else {
-            match unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                buf_a.as_bytes(),
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            ) {
-                Ok(v) => v,
-                Err(code) => return err_code(code),
-            }
-        };
-        let ub = if elem_size == 0 {
-            Value::Unit
-        } else {
-            match unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                buf_b.as_bytes(),
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            ) {
-                Ok(v) => v,
-                Err(code) => return err_code(code),
-            }
-        };
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        if let Err(code) = tbl.instance.write_row(da, ua) {
-            return err_code(code);
-        }
-        if let Err(code) = tbl.instance.write_row(db, ub) {
-            return err_code(code);
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
 
-extern "C" fn rt_table_for_each_pair_mut(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    callback_id: u32,
-    extra_ptr: *const u64,
-    extra_len: u32,
-) -> u32 {
-    if extra_len > 0 {
-        let st = with_host_mut(ctx, |host| {
-            host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
-                .err()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-        if st != 0 {
-            return st;
-        }
-    }
-    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
-        return err_code(TrapCode::Panic);
-    };
-    let setup = with_host_mut(ctx, |host| {
-        host.flush_table_borrows(Some(tbl_handle))?;
-        host.drop_pending_for(tbl_handle, None);
-        let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-        let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
-        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize))
-    });
-    let (len, elem_ty, elem_size) = match setup {
-        Some(Ok(v)) => v,
-        Some(Err(code)) => return err_code(code),
-        None => return err_code(TrapCode::Panic),
-    };
 
-    let (mut buf_a, mut buf_b) = with_host_mut(ctx, |host| {
-        (host.alloc_buf_zeroed(elem_size), host.alloc_buf_zeroed(elem_size))
-    })
-    .unwrap_or_else(|| (AlignedBuf::new_zeroed(elem_size), AlignedBuf::new_zeroed(elem_size)));
-    let mut cb_args = Vec::with_capacity(2 + extras.len());
 
-    for i in 0..len {
-        for j in (i + 1)..len {
-            let read_res = with_host_mut(ctx, |host| {
-                let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-                if elem_size > 0 {
-                    let ra = tbl.instance.read_row(i as usize);
-                    let rb = tbl.instance.read_row(j as usize);
-                    let module = Arc::clone(&host.module);
-                    let mut new_nested = Vec::new();
-                    let mut next_id = host.next_table_handle;
-                    let mut new_nested_cols = Vec::new();
-                    let mut next_col_id = host.next_columns_handle;
-                    let mut reg_t = |t: &TableInstance| {
-                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                        let nid = next_id;
-                        next_id += 1;
-                        new_nested.push((nid, t.clone(), nt_ty));
-                        Ok(nid)
-                    };
-                    let mut reg_c = |et: &Type, c: &slime_vm::ColumnsInstance| {
-                        let cid = next_col_id;
-                        next_col_id += 1;
-                        new_nested_cols.push((cid, c.clone(), et.clone()));
-                        Ok(cid)
-                    };
-                    marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-                    marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-                    host.next_table_handle = next_id;
-                    host.next_columns_handle = next_col_id;
-                    for (nid, nt, nt_ty) in new_nested {
-                        insert_buffer_tree(
-                            &module,
-                            nid,
-                            nt,
-                            nt_ty,
-                            &mut host.next_table_handle,
-                            &mut host.next_columns_handle,
-                            &mut host.buffers,
-                            &mut host.tables,
-                            &mut host.columns,
-                            &mut host.shadow,
-                        )?;
-                    }
-                    for (cid, nc, n_et) in new_nested_cols {
-                        host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-                    }
-                }
-                Ok(())
-            });
-            match read_res {
-                Some(Ok(())) => {}
-                Some(Err(code)) => return err_code(code),
-                None => return err_code(TrapCode::Panic),
-            }
 
-            let (sid_a, ep_a, sid_b, ep_b) = with_host_mut(ctx, |host| {
-                let (sa, ea) = host.shadow.register_heap(
-                    buf_a.guard_id(),
-                    buf_a.as_mut_ptr() as usize,
-                    elem_size,
-                    RegionKind::TableRowBorrow,
-                    true,
-                    true,
-                );
-                let (sb, eb) = host.shadow.register_heap(
-                    buf_b.guard_id(),
-                    buf_b.as_mut_ptr() as usize,
-                    elem_size,
-                    RegionKind::TableRowBorrow,
-                    true,
-                    true,
-                );
-                (sa, ea, sb, eb)
-            })
-            .unwrap_or((0, 0, 0, 0));
-            cb_args.clear();
-            cb_args.push(buf_a.as_mut_ptr() as u64);
-            cb_args.push(buf_b.as_mut_ptr() as u64);
-            cb_args.extend_from_slice(&extras);
-            let mut ret_dummy = [0u8; 0];
-            let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);
-            let can_st = with_host_mut(ctx, |host| {
-                let sa = host.check_buf_canary(&buf_a, ep_a);
-                let sb = host.check_buf_canary(&buf_b, ep_b);
-                host.shadow.retire_heap_many(&[sid_a, sid_b], RetireReason::ScopeExit);
-                if sa != 0 { sa } else { sb }
-            })
-            .unwrap_or(0);
-            if can_st != 0 {
-                return can_st;
-            }
-            if status != 0 {
-                return status;
-            }
 
-            let write_res = with_host_mut(ctx, |host| {
-                let ua = if elem_size == 0 {
-                    Value::Unit
-                } else {
-                    unmarshal_value_with_cols(
-                        &host.module,
-                        &elem_ty,
-                        buf_a.as_bytes(),
-                        &|id| host.fetch_table(id),
-                        &|id| host.fetch_columns(id),
-                    )?
-                };
-                let ub = if elem_size == 0 {
-                    Value::Unit
-                } else {
-                    unmarshal_value_with_cols(
-                        &host.module,
-                        &elem_ty,
-                        buf_b.as_bytes(),
-                        &|id| host.fetch_table(id),
-                        &|id| host.fetch_columns(id),
-                    )?
-                };
-                let tbl = host
-                    .tables
-                    .get_mut(&tbl_handle)
-                    .ok_or(TrapCode::StaleHandle)?;
-                tbl.instance.write_row(i as usize, ua)?;
-                tbl.instance.write_row(j as usize, ub)
-            });
-            match write_res {
-                Some(Ok(())) => {}
-                Some(Err(code)) => return err_code(code),
-                None => return err_code(TrapCode::Panic),
-            }
-        }
-    }
-    ok()
-}
 
-#[allow(clippy::too_many_arguments)]
-extern "C" fn rt_capability_call(
-    ctx: *mut JitContext,
-    cap_ptr: *const u8,
-    cap_len: u32,
-    method_ptr: *const u8,
-    method_len: u32,
-    arg_types_ptr: *const u32,
-    arg_vals_ptr: *const u64,
-    arg_count: u32,
-    ret_type_idx: u32,
-    out_ptr: *mut u8,
-    out_len: u32,
-) -> u32 {
-    if arg_count > 0 {
-        let st = with_host_mut(ctx, |host| {
-            host.shadow_check_read(arg_vals_ptr.cast::<u8>(), arg_count as usize * 8)
-                .err()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-        if st != 0 {
-            return st;
-        }
-    }
-    let Some(cap) = with_str(cap_ptr, cap_len as usize, str::to_string) else {
-        return err_code(TrapCode::Panic);
-    };
-    let Some(method) = with_str(method_ptr, method_len as usize, str::to_string) else {
-        return err_code(TrapCode::Panic);
-    };
-    let Some(arg_type_ids) = with_u32_slice(arg_types_ptr, arg_count as usize, |s| s.to_vec()) else {
-        return err_code(TrapCode::Panic);
-    };
-    let Some(arg_raws) = with_u64_slice(arg_vals_ptr, arg_count as usize, |s| s.to_vec()) else {
-        return err_code(TrapCode::Panic);
-    };
 
-    with_host_mut(ctx, |host| {
-        let mut vals = Vec::with_capacity(arg_count as usize);
-        let mut slice_ptrs: Vec<Option<(*mut u8, usize, usize)>> = Vec::with_capacity(arg_count as usize);
-        for (&tid, &raw) in arg_type_ids.iter().zip(arg_raws.iter()) {
-            let Some(ty) = host.read_type(tid as usize).cloned() else {
-                return err_code(TrapCode::Panic);
-            };
-            let mut sptr = None;
-            let v = match ty {
-                Type::Unit => Value::Unit,
-                Type::Bool => Value::Bool(raw != 0),
-                Type::I32 => Value::I32(raw as u32 as i32),
-                Type::U32 => Value::U32(raw as u32),
-                Type::I64 => Value::I64(raw as i64),
-                Type::U64 => Value::U64(raw),
-                Type::F32 => Value::F32(f32::from_bits(raw as u32)),
-                Type::F64 => Value::F64(f64::from_bits(raw)),
-                Type::Func(_) => Value::Func(slime_mir::FuncId(raw as u32)),
-                Type::Slice { ref elem, .. } => {
-                    let stride = array_elem_stride(&host.module, elem).unwrap_or(1) as usize;
-                    if let Err(st) = host.shadow_check_read(raw as *const u8, 16) {
-                        return st;
-                    }
-                    let hdr = read_arg_bytes(raw as *const u8, 16, |b| {
-                        let ptr = u64::from_ne_bytes(b[0..8].try_into().unwrap_or([0; 8])) as usize;
-                        let len = u64::from_ne_bytes(b[8..16].try_into().unwrap_or([0; 8])) as usize;
-                        (ptr, len)
-                    });
-                    let Some((data_ptr, len)) = hdr else {
-                        return err_code(TrapCode::Panic);
-                    };
-                    let byte_len = len.saturating_mul(stride);
-                    if byte_len > 0 {
-                        if let Err(st) = host.shadow_check_read(data_ptr as *const u8, byte_len) {
-                            return st;
-                        }
-                    }
-                    let Some(raw_bytes) = read_arg_bytes(data_ptr as *const u8, byte_len, |b| b.to_vec()) else {
-                        return err_code(TrapCode::Panic);
-                    };
-                    sptr = Some((data_ptr as *mut u8, len, stride));
-                    let elems = (0..len)
-                        .map(|i| {
-                            let off = i * stride;
-                            let v = if stride >= 4 {
-                                u32::from_ne_bytes(raw_bytes[off..off + 4].try_into().unwrap_or([0; 4]))
-                            } else {
-                                u32::from(raw_bytes[off])
-                            };
-                            Value::U32(v)
-                        })
-                        .collect();
-                    Value::Array(elems)
-                }
-                Type::Columns(_) => {
-                    let Some(cols) = host.fetch_columns(raw) else {
-                        return err_code(TrapCode::StaleHandle);
-                    };
-                    Value::Columns(cols)
-                }
-                _ => {
-                    let Ok(sz) = type_size_abi(&host.module, &ty) else {
-                        return err_code(TrapCode::Panic);
-                    };
-                    if let Err(st) = host.shadow_check_read(raw as *const u8, sz as usize) {
-                        return st;
-                    }
-                    let decoded = read_arg_bytes(raw as *const u8, sz as usize, |b| {
-                        unmarshal_value_with_cols(
-                            &host.module,
-                            &ty,
-                            b,
-                            &|id| host.fetch_table(id),
-                            &|id| host.fetch_columns(id),
-                        )
-                    });
-                    match decoded {
-                        Some(Ok(v)) => v,
-                        Some(Err(code)) => return err_code(code),
-                        None => return err_code(TrapCode::Panic),
-                    }
-                }
-            };
-            slice_ptrs.push(sptr);
-            vals.push(v);
-        }
 
-        let read_wb = if (cap == "Fs" && method == "file_read")
-            || (cap == "Net" && method == "tcpstream_read")
-            || (cap == "Tls" && method == "tlsstream_read")
-        {
-            slice_ptrs.get(1).copied().flatten()
-        } else {
-            None
-        };
-        let (call_method, call_vals): (&str, Vec<Value>) = if let Some((_, cap_len, _)) = read_wb {
-            let mut cv = vec![vals[0].clone(), Value::U64(cap_len as u64)];
-            if cap == "Net" {
-                if let Some(dl) = vals.get(2) {
-                    cv.push(dl.clone());
-                }
-            }
-            let mname = match cap.as_str() {
-                "Fs" => "file_read_into",
-                "Net" => "tcpstream_read_into",
-                _ => "tlsstream_read_into",
-            };
-            (mname, cv)
-        } else {
-            (method.as_str(), vals)
-        };
 
-        let call_res = host.call_capability(&cap, call_method, call_vals);
-        let mut val = match call_res {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => {
-                host.record_rt_trap_ops(
-                    TrapOperandKind::None,
-                    0,
-                    0,
-                    Some(format!("capability call `{cap}.{method}` failed")),
-                );
-                return err_code(code);
-            }
-            None => {
-                host.record_rt_trap_ops(
-                    TrapOperandKind::None,
-                    0,
-                    0,
-                    Some(format!("capability call `{cap}.{method}` failed")),
-                );
-                return err_code(TrapCode::MissingCapability);
-            }
-        };
 
-        if let Some((buf_ptr, cap_len, stride)) = read_wb {
-            if let Value::Enum { id, variant: 0, ref payload } = val {
-                let bytes: Vec<u8> = match payload.first() {
-                    Some(Value::Array(items)) => items
-                        .iter()
-                        .filter_map(|v| match v {
-                            Value::U32(b) => Some(*b as u8),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let n = bytes.len().min(cap_len);
-                let byte_n = n.saturating_mul(stride);
-                if byte_n > 0 {
-                    if let Err(st) = host.shadow_check_write(buf_ptr, byte_n) {
-                        return st;
-                    }
-                    if with_bytes_mut(buf_ptr, byte_n, |dst| {
-                        if stride >= 4 {
-                            for (i, &b) in bytes[..n].iter().enumerate() {
-                                dst[i * stride..i * stride + 4].copy_from_slice(&u32::from(b).to_ne_bytes());
-                            }
-                        } else {
-                            dst[..n].copy_from_slice(&bytes[..n]);
-                        }
-                    }).is_none() {
-                        return err_code(TrapCode::Panic);
-                    }
-                }
-                val = Value::Enum { id, variant: 0, payload: vec![Value::U64(n as u64)] };
-            }
-        }
 
-        if ret_type_idx != u32::MAX {
-            if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
-                return st;
-            }
-            let Some(ret_ty) = host.read_type(ret_type_idx as usize).cloned() else {
-                return err_code(TrapCode::Panic);
-            };
-            slime_vm::normalize_cap_value(&host.module, &ret_ty, &mut val);
-            let module = Arc::clone(&host.module);
-            let mut new_tables = Vec::new();
-            let mut new_cols = Vec::new();
-            let mut next_id = host.next_table_handle;
-            let mut next_col_id = host.next_columns_handle;
-            let marshalled = with_bytes_mut(out_ptr, out_len as usize, |dst| {
-                marshal_value_with_cols(
-                    &module,
-                    &ret_ty,
-                    &val,
-                    dst,
-                    &mut |tbl| {
-                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, tbl.table_id)?;
-                        let id = next_id;
-                        next_id += 1;
-                        new_tables.push((id, tbl.clone(), nt_ty));
-                        Ok(id)
-                    },
-                    &mut |elem_ty, cols| {
-                        let id = next_col_id;
-                        next_col_id += 1;
-                        new_cols.push((id, cols.clone(), elem_ty.clone()));
-                        Ok(id)
-                    },
-                )
-            });
-            let res = match marshalled {
-                Some(Ok(())) => host.commit_nested_handles(next_id, new_tables, next_col_id, new_cols),
-                Some(Err(code)) => Err(code),
-                None => Err(TrapCode::Panic),
-            };
-            if let Err(code) = res {
-                return err_code(code);
-            }
-        }
-        ok()
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 extern "C" fn rt_shadow_frame_push(
     ctx: *mut JitContext,
@@ -2853,470 +1121,4 @@ extern "C" fn rt_shadow_mark_slot(
         0
     })
     .unwrap_or(JIT_VERIFY_TRAP_CODE)
-}
-
-extern "C" fn rt_print_empty(ctx: *mut JitContext) -> u32 {
-    with_host_mut(ctx, |host| {
-        host.stdout.push('\n');
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_str(
-    ctx: *mut JitContext,
-    ptr: *const u8,
-    len: i64,
-    newline: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let count = len.max(0) as usize;
-        let byte_len = count.saturating_mul(4);
-        if count > 0 {
-            if let Err(st) = host.shadow_check_read(ptr, byte_len) {
-                return st;
-            }
-            let ok = with_bytes(ptr, byte_len, |raw| {
-                let mut bytes = Vec::with_capacity(count);
-                for &chunk in raw.as_chunks::<4>().0 {
-                    bytes.push(u32::from_ne_bytes(chunk) as u8);
-                }
-                host.stdout.push_str(&String::from_utf8_lossy(&bytes));
-            });
-            if ok.is_none() {
-                return TrapCode::Panic as u32;
-            }
-        }
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_string(
-    ctx: *mut JitContext,
-    tbl_handle: u64,
-    newline: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let Some(buf) = host.read_buffer(tbl_handle) else {
-            return TrapCode::WrongTable as u32;
-        };
-        let used = buf.len as usize * 4;
-        let raw = &buf.data.as_bytes()[..used];
-        let mut bytes = Vec::with_capacity(buf.len as usize);
-        for &chunk in raw.as_chunks::<4>().0 {
-            bytes.push(u32::from_ne_bytes(chunk) as u8);
-        }
-        host.stdout.push_str(&String::from_utf8_lossy(&bytes));
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_bool(ctx: *mut JitContext, val: u32, newline: u32) -> u32 {
-    with_host_mut(ctx, |host| {
-        host.stdout.push_str(if val != 0 { "true" } else { "false" });
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_signed(ctx: *mut JitContext, val: i64, newline: u32) -> u32 {
-    use std::fmt::Write as _;
-    with_host_mut(ctx, |host| {
-        let _ = write!(host.stdout, "{val}");
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_print_unsigned(ctx: *mut JitContext, val: u64, newline: u32) -> u32 {
-    use std::fmt::Write as _;
-    with_host_mut(ctx, |host| {
-        let _ = write!(host.stdout, "{val}");
-        if newline != 0 {
-            host.stdout.push('\n');
-        }
-        0
-    })
-    .unwrap_or(1)
-}
-
-extern "C" fn rt_mark_tainted(ctx: *mut JitContext) -> u32 {
-    with_host_mut(ctx, |host| {
-        host.boundary_tainted = true;
-        0
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_shared_new(
-    ctx: *mut JitContext,
-    src_ptr: *const u8,
-    byte_len: u32,
-    _align: u32,
-    out_handle_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let n = byte_len as usize;
-        let mut buf = AlignedBuf::new_zeroed(n);
-        if n > 0 {
-            let copied = with_bytes(src_ptr, n, |src| {
-                buf.as_bytes_mut()[..n].copy_from_slice(src);
-            });
-            if copied.is_none() {
-                return TrapCode::Panic as u32;
-            }
-        }
-        let id = host.sync.next_shared_id.fetch_add(1, Ordering::Relaxed);
-        host.alloc_count += 1;
-        host.sync
-            .shared_cells
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (Arc::new(AtomicU64::new(1)), buf));
-        if write_raw_u64(out_handle_ptr, id) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_shared_clone(
-    ctx: *mut JitContext,
-    handle: u64,
-    out_handle_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((rc, _)) = cells.get(&handle) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        rc.fetch_add(1, Ordering::Relaxed);
-        drop(cells);
-        if write_raw_u64(out_handle_ptr, handle) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_shared_get(
-    ctx: *mut JitContext,
-    handle: u64,
-    out_ptr: *mut u8,
-    byte_len: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, buf)) = cells.get(&handle) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        let n = byte_len as usize;
-        if n == 0 {
-            return 0;
-        }
-        if n > buf.as_bytes().len() {
-            return TrapCode::OutOfBounds as u32;
-        }
-        if with_bytes_mut(out_ptr, n, |dst| {
-            dst.copy_from_slice(&buf.as_bytes()[..n]);
-        })
-        .is_some()
-        {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
-    with_host_mut(ctx, |host| {
-        let rc = host
-            .sync
-            .shared_cells
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&handle)
-            .map_or(0, |(c, _)| c.load(Ordering::Acquire));
-        if write_raw_u64(out_rc_ptr, rc) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_shared_drop_take(
-    ctx: *mut JitContext,
-    handle: u64,
-    out_payload_ptr: *mut u8,
-    byte_len: u32,
-    out_is_last_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let removed = {
-            let mut cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((rc, _)) = cells.get(&handle) else {
-                return TrapCode::StaleHandle as u32;
-            };
-            if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
-                cells.remove(&handle).map(|(_, buf)| buf)
-            } else {
-                None
-            }
-        };
-        if let Some(buf) = removed {
-            let n = byte_len as usize;
-            if n > buf.as_bytes().len() {
-                return TrapCode::OutOfBounds as u32;
-            }
-            if n > 0
-                && with_bytes_mut(out_payload_ptr, n, |dst| {
-                    dst.copy_from_slice(&buf.as_bytes()[..n]);
-                })
-                .is_none()
-            {
-                return TrapCode::Panic as u32;
-            }
-            host.free_count += 1;
-            host.drop_count += 1;
-            if write_raw_u32(out_is_last_ptr, 1) {
-                0
-            } else {
-                TrapCode::Panic as u32
-            }
-        } else if write_raw_u32(out_is_last_ptr, 0) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_fat_alloc(
-    ctx: *mut JitContext,
-    src_ptr: *const u8,
-    byte_len: u32,
-    _vtable_id: u32,
-    out_data_id_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let n = byte_len as usize;
-        let mut buf = AlignedBuf::new_zeroed(n);
-        if n > 0 {
-            let copied = with_bytes(src_ptr, n, |src| {
-                buf.as_bytes_mut()[..n].copy_from_slice(src);
-            });
-            if copied.is_none() {
-                return TrapCode::Panic as u32;
-            }
-        }
-        let id = host.next_fat_id;
-        host.next_fat_id += 1;
-        host.alloc_count += 1;
-        let (sid, _) = host.shadow.register_heap(
-            None,
-            buf.as_mut_ptr() as usize,
-            n,
-            RegionKind::HeapCell,
-            true,
-            true,
-        );
-        host.fat_cells.insert(id, (buf, sid));
-        if write_raw_u64(out_data_id_ptr, id) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_fat_resolve(
-    ctx: *mut JitContext,
-    data_id: u64,
-    owned: u32,
-    out_ptr: *mut u8,
-) -> u32 {
-    if owned == 0 {
-        return if write_raw_u64(out_ptr, data_id) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        };
-    }
-    with_host_mut(ctx, |host| {
-        let Some((buf, _)) = host.fat_cells.get_mut(&data_id) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        let ptr_val = buf.as_mut_ptr() as usize as u64;
-        if write_raw_u64(out_ptr, ptr_val) {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_fat_free(ctx: *mut JitContext, data_id: u64, owned: u32) -> u32 {
-    if owned == 0 {
-        return 0;
-    }
-    with_host_mut(ctx, |host| {
-        let Some((_, sid)) = host.fat_cells.remove(&data_id) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        if sid != 0 {
-            host.shadow.retire_heap(sid, RetireReason::Freed);
-        }
-        host.free_count += 1;
-        host.drop_count += 1;
-        0
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_extern_pack_slice(
-    ctx: *mut JitContext,
-    slice_hdr: *const u8,
-    narrow_bits: u32,
-    out_id_ptr: *mut u8,
-    out_ptr: *mut u8,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
-            return TrapCode::Panic as u32;
-        };
-        let bytes_per_elem = match narrow_bits {
-            8 => 1usize,
-            16 => 2usize,
-            _ => return TrapCode::Panic as u32,
-        };
-        let packed_len = match count.checked_mul(bytes_per_elem) {
-            Some(n) => n,
-            None => return TrapCode::IntegerOverflow as u32,
-        };
-        let mut buf = AlignedBuf::new_zeroed(packed_len);
-        if count > 0 {
-            let wide_len = match count.checked_mul(4) {
-                Some(n) => n,
-                None => return TrapCode::IntegerOverflow as u32,
-            };
-            let ok = with_bytes(base_addr as *const u8, wide_len, |raw| {
-                let dst = buf.as_bytes_mut();
-                for (i, &chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
-                    let word = u32::from_ne_bytes(chunk);
-                    if narrow_bits == 8 {
-                        dst[i] = word as u8;
-                    } else {
-                        let le = (word as u16).to_le_bytes();
-                        dst[i * 2] = le[0];
-                        dst[i * 2 + 1] = le[1];
-                    }
-                }
-            });
-            if ok.is_none() {
-                return TrapCode::OutOfBounds as u32;
-            }
-        }
-        let ptr_val = buf.as_mut_ptr() as usize as u64;
-        let id = host.next_extern_scratch_id;
-        host.next_extern_scratch_id = id.wrapping_add(1).max(1);
-        host.extern_scratch.insert(id, buf);
-        if write_raw_u64(out_id_ptr, id) && write_raw_u64(out_ptr, ptr_val) {
-            0
-        } else {
-            host.extern_scratch.remove(&id);
-            TrapCode::Panic as u32
-        }
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-extern "C" fn rt_extern_unpack_slice(
-    ctx: *mut JitContext,
-    scratch_id: u64,
-    slice_hdr: *const u8,
-    narrow_bits: u32,
-    writeback: u32,
-    signed: u32,
-) -> u32 {
-    with_host_mut(ctx, |host| {
-        let Some(buf) = host.extern_scratch.remove(&scratch_id) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        if writeback == 0 {
-            return 0;
-        }
-        let bytes_per_elem = match narrow_bits {
-            8 => 1usize,
-            16 => 2usize,
-            _ => return TrapCode::Panic as u32,
-        };
-        let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
-            return TrapCode::Panic as u32;
-        };
-        if count > 0 {
-            let Some(packed_len) = count.checked_mul(bytes_per_elem) else {
-                return TrapCode::IntegerOverflow as u32;
-            };
-            let Some(wide_len) = count.checked_mul(4) else {
-                return TrapCode::IntegerOverflow as u32;
-            };
-            let src = buf.as_bytes();
-            if src.len() < packed_len {
-                return TrapCode::OutOfBounds as u32;
-            }
-            let ok = with_bytes_mut(base_addr as *mut u8, wide_len, |dst| {
-                for (i, chunk) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let word = match (narrow_bits, signed != 0) {
-                        (8, false) => u32::from(src[i]),
-                        (8, true) => src[i] as i8 as i32 as u32,
-                        (16, false) => u32::from(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]])),
-                        (16, true) => i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) as i32 as u32,
-                        _ => unreachable!("narrow_bits validated as 8 or 16"),
-                    };
-                    *chunk = word.to_ne_bytes();
-                }
-            });
-            if ok.is_none() {
-                return TrapCode::OutOfBounds as u32;
-            }
-        }
-        0
-    })
-    .unwrap_or(TrapCode::Panic as u32)
-}
-
-fn read_slice_header(slice_hdr: *const u8) -> Option<(usize, usize)> {
-    with_bytes(slice_hdr, crate::NATIVE_SLICE_SIZE as usize, |raw| {
-        let p_off = crate::NATIVE_SLICE_PTR_OFF as usize;
-        let l_off = crate::NATIVE_SLICE_LEN_OFF as usize;
-        let base = u64::from_ne_bytes(raw[p_off..p_off + 8].try_into().ok()?) as usize;
-        let len = u64::from_ne_bytes(raw[l_off..l_off + 8].try_into().ok()?) as usize;
-        Some((base, len))
-    })
-    .flatten()
 }
