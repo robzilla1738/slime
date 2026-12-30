@@ -265,6 +265,16 @@
    "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
    "since": "2026-12-30T04:59:56Z",
    "until": "2026-12-30T16:59:56Z"
+  },
+  "S01": {
+   "agent": "heron",
+   "branch": "v0.1.0/work/S01-define-task-semantics-once",
+   "since": "2026-12-30T05:03:30Z",
+   "until": "2026-12-30T17:03:30Z",
+   "writes": [
+    "crates/slime-tasks",
+    "docs/v0.0.10-runtime.md"
+   ]
   }
  },
  "held": {},
