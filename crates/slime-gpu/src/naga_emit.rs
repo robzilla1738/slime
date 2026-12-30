@@ -38,6 +38,10 @@ pub struct CompileOptions {
     pub spv_combined_samplers: bool,
     /// Metal Shading Language version `(major, minor)`. Default: `(2, 1)`.
     pub msl_version: (u8, u8),
+    /// Zero-initialize MSL threadgroup variables in entry-point prologues. Default: `true`.
+    pub msl_zero_init_workgroup: bool,
+    /// Inject Naga's `LOOP_IS_BOUNDED` guard inside MSL loops. Default: `true`.
+    pub msl_force_loop_bounding: bool,
     /// HLSL Shader Model. Default: `V5_1`.
     pub hlsl_shader_model: naga::back::hlsl::ShaderModel,
 }
@@ -51,9 +55,58 @@ impl Default for CompileOptions {
             spv_adjust_coordinate_space: true,
             spv_combined_samplers: false,
             msl_version: (2, 1),
+            msl_zero_init_workgroup: true,
+            msl_force_loop_bounding: true,
             hlsl_shader_model: naga::back::hlsl::ShaderModel::V5_1,
         }
     }
+}
+
+impl CompileOptions {
+    /// Configure Naga capabilities and backend target versions for modern GPU features.
+    pub fn with_features(features: crate::capabilities::GpuFeatureFlags) -> Self {
+        let mut opts = Self::default();
+        if features.contains(crate::capabilities::GpuFeatureFlags::SUBGROUPS)
+            || features.contains(crate::capabilities::GpuFeatureFlags::SUBGROUP_BALLOT)
+            || features.contains(crate::capabilities::GpuFeatureFlags::SUBGROUP_ARITHMETIC)
+            || features.contains(crate::capabilities::GpuFeatureFlags::SUBGROUP_SHUFFLE)
+        {
+            opts.capabilities |= Capabilities::SUBGROUP | Capabilities::SUBGROUP_BARRIER;
+            opts.spv_version = (1, 3);
+            opts.msl_version = (2, 4);
+            opts.hlsl_shader_model = naga::back::hlsl::ShaderModel::V6_0;
+        }
+        if features.contains(crate::capabilities::GpuFeatureFlags::STORAGE_ATOMICS_F32) {
+            opts.capabilities |= Capabilities::SHADER_FLOAT32_ATOMIC;
+        }
+        opts
+    }
+}
+
+/// Convert IEEE-754 binary16 bits into exact IEEE-754 binary32.
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e: i32 = -14;
+            let mut m = frac;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
 }
 
 /// All validated shader outputs produced from one [`GpuModule`].
@@ -108,6 +161,8 @@ struct NagaLowerer<'a> {
     func_handles: HashMap<GpuFuncId, Handle<Function>>,
     specialized_handles: HashMap<(GpuFuncId, Vec<Option<GpuGlobalId>>), Handle<Function>>,
     span_table: Vec<crate::ir::GpuSpan>,
+    hlsl_cas_mode: bool,
+    hlsl_cas_count: usize,
 }
 
 impl<'a> NagaLowerer<'a> {
@@ -128,6 +183,8 @@ impl<'a> NagaLowerer<'a> {
             func_handles: HashMap::new(),
             specialized_handles: HashMap::new(),
             span_table: Vec::new(),
+            hlsl_cas_mode: false,
+            hlsl_cas_count: 0,
         }
     }
 
@@ -218,7 +275,8 @@ impl<'a> NagaLowerer<'a> {
             GpuScalar::Bool => Scalar::BOOL,
             GpuScalar::I32 => Scalar::I32,
             GpuScalar::U32 => Scalar::U32,
-            GpuScalar::F32 => Scalar::F32,
+            // Naga 24 lacks native f16 scalar storage; lower via f32 + QuantizeToF16 fallback.
+            GpuScalar::F16 | GpuScalar::F32 => Scalar::F32,
         }
     }
 
@@ -302,6 +360,7 @@ impl<'a> NagaLowerer<'a> {
                     GpuScalar::Bool => "Bool",
                     GpuScalar::I32 => "I",
                     GpuScalar::U32 => "U",
+                    GpuScalar::F16 => "H",
                     GpuScalar::F32 => "F",
                 };
                 (format!("SlimeUniformElem{tag}"), self.intern_scalar(*s), 4u32)
@@ -314,6 +373,7 @@ impl<'a> NagaLowerer<'a> {
                     GpuScalar::Bool => "VecTwoBool",
                     GpuScalar::I32 => "VecTwoI",
                     GpuScalar::U32 => "VecTwoU",
+                    GpuScalar::F16 => "VecTwoH",
                     GpuScalar::F32 => "VecTwoF",
                 };
                 (
@@ -438,9 +498,12 @@ impl<'a> NagaLowerer<'a> {
                 })?;
                 let rule = layout_rule.unwrap_or(LayoutRule::Std430);
                 let tl = compute_type_layout(self.src, ty, rule)?;
-                let stride = tl.stride.ok_or_else(|| {
+                let mut stride = tl.stride.ok_or_else(|| {
                     GpuError::new(GpuErrorKind::Lowering, "missing array stride")
                 })?;
+                if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F16)) {
+                    stride = stride.max(4);
+                }
                 Ok(self.naga.types.insert(
                     Type {
                         name: None,
@@ -456,9 +519,12 @@ impl<'a> NagaLowerer<'a> {
             GpuType::RuntimeArray { elem } => {
                 let base = self.intern_type(elem, layout_rule)?;
                 let tl = compute_type_layout(self.src, ty, LayoutRule::Std430)?;
-                let stride = tl.stride.ok_or_else(|| {
+                let mut stride = tl.stride.ok_or_else(|| {
                     GpuError::new(GpuErrorKind::Lowering, "missing runtime array stride")
                 })?;
+                if matches!(elem.as_ref(), GpuType::Scalar(GpuScalar::F16)) {
+                    stride = stride.max(4);
+                }
                 Ok(self.naga.types.insert(
                     Type {
                         name: None,
@@ -485,6 +551,19 @@ impl<'a> NagaLowerer<'a> {
                     GpuTextureKind::Depth2d => {
                         (ImageDimension::D2, ImageClass::Depth { multi: false })
                     }
+                    GpuTextureKind::Storage2d { format, read, write } => {
+                        let nf = match format {
+                            crate::ir::GpuStorageFormat::R32Uint => naga::StorageFormat::R32Uint,
+                            crate::ir::GpuStorageFormat::R32Sint => naga::StorageFormat::R32Sint,
+                            crate::ir::GpuStorageFormat::R32Float => naga::StorageFormat::R32Float,
+                            crate::ir::GpuStorageFormat::Rgba8Unorm => naga::StorageFormat::Rgba8Unorm,
+                            crate::ir::GpuStorageFormat::Rgba32Float => naga::StorageFormat::Rgba32Float,
+                        };
+                        let mut access = StorageAccess::empty();
+                        if *read { access |= StorageAccess::LOAD; }
+                        if *write { access |= StorageAccess::STORE; }
+                        (ImageDimension::D2, ImageClass::Storage { format: nf, access })
+                    }
                 };
                 Ok(self.naga.types.insert(
                     Type { name: None, inner: TypeInner::Image { dim, arrayed: false, class } },
@@ -493,6 +572,10 @@ impl<'a> NagaLowerer<'a> {
             }
             GpuType::Sampler { comparison } => Ok(self.naga.types.insert(
                 Type { name: None, inner: TypeInner::Sampler { comparison: *comparison } },
+                Span::UNDEFINED,
+            )),
+            GpuType::Atomic(s) => Ok(self.naga.types.insert(
+                Type { name: None, inner: TypeInner::Atomic(Self::lower_scalar(*s)) },
                 Span::UNDEFINED,
             )),
         }
@@ -604,6 +687,10 @@ impl<'a> NagaLowerer<'a> {
                 GpuBuiltin::LocalInvocationIndex => BuiltIn::LocalInvocationIndex,
                 GpuBuiltin::WorkgroupId => BuiltIn::WorkGroupId,
                 GpuBuiltin::NumWorkgroups => BuiltIn::NumWorkGroups,
+                GpuBuiltin::SubgroupSize => BuiltIn::SubgroupSize,
+                GpuBuiltin::SubgroupInvocationId => BuiltIn::SubgroupInvocationId,
+                GpuBuiltin::SubgroupId => BuiltIn::SubgroupId,
+                GpuBuiltin::NumSubgroups => BuiltIn::NumSubgroups,
             }),
             GpuIoBinding::FlatLocation(location) => Binding::Location {
                 location,
@@ -631,7 +718,7 @@ impl<'a> NagaLowerer<'a> {
                 };
                 let (interpolation, sampling) = match scalar {
                     Some(GpuScalar::I32 | GpuScalar::U32) => (Some(Interpolation::Flat), None),
-                    Some(GpuScalar::F32) => {
+                    Some(GpuScalar::F16 | GpuScalar::F32) => {
                         (Some(Interpolation::Perspective), Some(Sampling::Center))
                     }
                     _ => (None, None),
@@ -652,6 +739,7 @@ impl<'a> NagaLowerer<'a> {
                 GpuLiteral::Bool(v) => (GpuScalar::Bool, Literal::Bool(v)),
                 GpuLiteral::I32(v) => (GpuScalar::I32, Literal::I32(v)),
                 GpuLiteral::U32(v) => (GpuScalar::U32, Literal::U32(v)),
+                GpuLiteral::F16(bits) => (GpuScalar::F32, Literal::F32(f16_bits_to_f32(bits))),
                 GpuLiteral::F32(v) => (GpuScalar::F32, Literal::F32(v)),
             };
             let ty = self.intern_scalar(scalar);
@@ -945,6 +1033,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 GpuLiteral::Bool(_) => GpuType::bool(),
                 GpuLiteral::I32(_) => GpuType::i32(),
                 GpuLiteral::U32(_) => GpuType::u32(),
+                GpuLiteral::F16(_) => GpuType::f16(),
                 GpuLiteral::F32(_) => GpuType::f32(),
             }),
             GpuExpr::Param(idx) => self
@@ -975,6 +1064,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuLiteral::Bool(_) => GpuType::bool(),
                     GpuLiteral::I32(_) => GpuType::i32(),
                     GpuLiteral::U32(_) => GpuType::u32(),
+                    GpuLiteral::F16(_) => GpuType::f16(),
                     GpuLiteral::F32(_) => GpuType::f32(),
                 })
             }
@@ -1043,7 +1133,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             GpuExpr::Index { base, .. } => match self.infer_expr_type(base)? {
-                GpuType::Array { elem, .. } | GpuType::RuntimeArray { elem } => Ok(*elem),
+                GpuType::Array { elem, .. } | GpuType::RuntimeArray { elem } => match elem.as_ref() {
+                GpuType::Atomic(s) => Ok(GpuType::Scalar(*s)),
+                other => Ok(other.clone()),
+            },
                 GpuType::Vector { scalar, .. } => Ok(GpuType::Scalar(scalar)),
                 GpuType::Matrix { rows, .. } => Ok(GpuType::Vector {
                     size: rows,
@@ -1203,7 +1296,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 GpuStmt::Assign { target, value } => {
                     let ptr = self.lower_place_ptr(target, block)?;
-                    let val = self.lower_expr_val(value, block)?;
+                    let mut val = self.lower_expr_val(value, block)?;
+                    if self
+                        .infer_place_type(target)
+                        .is_ok_and(|t| is_f16_type(&t))
+                    {
+                        val = self.emit_quantize_f16(val, block);
+                    }
                     block.push(
                         Statement::Store {
                             pointer: ptr,
@@ -1295,8 +1394,260 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         GpuBarrier::WorkGroup => Barrier::WORK_GROUP,
                         GpuBarrier::Storage => Barrier::STORAGE,
                         GpuBarrier::All => Barrier::WORK_GROUP | Barrier::STORAGE,
+                        GpuBarrier::Subgroup => Barrier::SUB_GROUP,
                     };
                     block.push(Statement::Barrier(flags), Span::UNDEFINED);
+                }
+                GpuStmt::Atomic { target, op, value, compare, result_local } => {
+                    let atomic_scalar = match self.infer_place_type(target)? {
+                        GpuType::Atomic(s @ (GpuScalar::U32 | GpuScalar::I32))
+                        | GpuType::Scalar(s @ (GpuScalar::U32 | GpuScalar::I32)) => s,
+                        other => {
+                            return Err(GpuError::with_context(
+                                GpuErrorKind::Unsupported,
+                                self.func_name,
+                                format!("atomic operation unsupported on element type {other:?}"),
+                            ));
+                        }
+                    };
+                    let naga_scalar = NagaLowerer::lower_scalar(atomic_scalar);
+                    let ptr = self.lower_place_ptr(target, block)?;
+                    let val = self.lower_expr_val(value, block)?;
+                    let res_expr = match op {
+                        crate::ir::GpuAtomicOp::Load => {
+                            let h = self.emit_expr(block, Expression::Load { pointer: ptr });
+                            Some(h)
+                        }
+                        crate::ir::GpuAtomicOp::Store => {
+                            block.push(Statement::Store { pointer: ptr, value: val }, Span::UNDEFINED);
+                            None
+                        }
+                        other => {
+                            let is_cas = matches!(other, crate::ir::GpuAtomicOp::CompareExchange);
+                            let cmp = match compare {
+                                Some(c) => Some(self.lower_expr_val(c, block)?),
+                                None => None,
+                            };
+                            let hlsl_cas = is_cas && self.lowerer.hlsl_cas_mode;
+                            if hlsl_cas {
+                                let cmp_expr = cmp.ok_or_else(|| {
+                                    GpuError::with_context(
+                                        GpuErrorKind::Lowering,
+                                        self.func_name,
+                                        "CompareExchange missing compare operand",
+                                    )
+                                })?;
+                                let cas_id = self.lowerer.hlsl_cas_count;
+                                self.lowerer.hlsl_cas_count += 1;
+                                let cmp_ty = self.lowerer.intern_scalar(atomic_scalar);
+                                let cmp_lv = self.func.local_variables.append(
+                                    LocalVariable {
+                                        name: Some(format!("_slime_cas_cmp_{cas_id}")),
+                                        ty: cmp_ty,
+                                        init: None,
+                                    },
+                                    Span::UNDEFINED,
+                                );
+                                let cmp_ptr = self.append_no_emit(Expression::LocalVariable(cmp_lv));
+                                block.push(
+                                    Statement::Store { pointer: cmp_ptr, value: cmp_expr },
+                                    Span::UNDEFINED,
+                                );
+                            }
+                            let fun = match other {
+                                crate::ir::GpuAtomicOp::Add => naga::AtomicFunction::Add,
+                                crate::ir::GpuAtomicOp::Sub => naga::AtomicFunction::Subtract,
+                                crate::ir::GpuAtomicOp::And => naga::AtomicFunction::And,
+                                crate::ir::GpuAtomicOp::Or => naga::AtomicFunction::InclusiveOr,
+                                crate::ir::GpuAtomicOp::Xor => naga::AtomicFunction::ExclusiveOr,
+                                crate::ir::GpuAtomicOp::Min => naga::AtomicFunction::Min,
+                                crate::ir::GpuAtomicOp::Max => naga::AtomicFunction::Max,
+                                crate::ir::GpuAtomicOp::Exchange => {
+                                    naga::AtomicFunction::Exchange { compare: None }
+                                }
+                                crate::ir::GpuAtomicOp::CompareExchange => {
+                                    if hlsl_cas {
+                                        naga::AtomicFunction::Exchange { compare: None }
+                                    } else {
+                                        naga::AtomicFunction::Exchange { compare: cmp }
+                                    }
+                                }
+                                crate::ir::GpuAtomicOp::Load | crate::ir::GpuAtomicOp::Store => unreachable!(),
+                            };
+                            let comparison = is_cas && !hlsl_cas;
+                            let res_ty = if comparison {
+                                self.lowerer.naga.generate_predeclared_type(
+                                    naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga_scalar),
+                                )
+                            } else {
+                                self.lowerer.intern_scalar(atomic_scalar)
+                            };
+                            let result = self.append_no_emit(Expression::AtomicResult {
+                                ty: res_ty,
+                                comparison,
+                            });
+                            block.push(
+                                Statement::Atomic {
+                                    pointer: ptr,
+                                    fun,
+                                    value: val,
+                                    result: Some(result),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            if comparison {
+                                Some(self.emit_expr(block, Expression::AccessIndex { base: result, index: 0 }))
+                            } else {
+                                Some(result)
+                            }
+                        }
+                    };
+                    if let (Some(id), Some(expr)) = (result_local, res_expr) {
+                        if let Some(&(lv, _)) = self.locals.get(id) {
+                            let lp = self.append_no_emit(Expression::LocalVariable(lv));
+                            block.push(Statement::Store { pointer: lp, value: expr }, Span::UNDEFINED);
+                        }
+                    }
+                }
+                GpuStmt::TextureStore { texture, coord, value } => {
+                    let image = self.lower_expr_val(texture, block)?;
+                    let coordinate = self.lower_expr_val(coord, block)?;
+                    let val = self.lower_expr_val(value, block)?;
+                    block.push(
+                        Statement::ImageStore {
+                            image,
+                            coordinate,
+                            array_index: None,
+                            value: val,
+                        },
+                        Span::UNDEFINED,
+                    );
+                }
+                GpuStmt::SubgroupBallot { predicate, result_local } => {
+                    let pred = match predicate {
+                        Some(p) => Some(self.lower_expr_val(p, block)?),
+                        None => None,
+                    };
+                    let result = self.append_no_emit(Expression::SubgroupBallotResult);
+                    block.push(Statement::SubgroupBallot { result, predicate: pred }, Span::UNDEFINED);
+                    if let Some(&(lv, _)) = self.locals.get(result_local) {
+                        let lp = self.append_no_emit(Expression::LocalVariable(lv));
+                        block.push(Statement::Store { pointer: lp, value: result }, Span::UNDEFINED);
+                    }
+                }
+                GpuStmt::SubgroupCollective { op, collective, value, result_local } => {
+                    let argument = self.lower_expr_val(value, block)?;
+                    let res_ty_ir = self.infer_expr_type(value)?;
+                    let ty = self.lowerer.intern_type(&res_ty_ir, None)?;
+                    let n_op = match op {
+                        crate::ir::GpuSubgroupOp::All => naga::SubgroupOperation::All,
+                        crate::ir::GpuSubgroupOp::Any => naga::SubgroupOperation::Any,
+                        crate::ir::GpuSubgroupOp::Add => naga::SubgroupOperation::Add,
+                        crate::ir::GpuSubgroupOp::Mul => naga::SubgroupOperation::Mul,
+                        crate::ir::GpuSubgroupOp::Min => naga::SubgroupOperation::Min,
+                        crate::ir::GpuSubgroupOp::Max => naga::SubgroupOperation::Max,
+                        crate::ir::GpuSubgroupOp::And => naga::SubgroupOperation::And,
+                        crate::ir::GpuSubgroupOp::Or => naga::SubgroupOperation::Or,
+                        crate::ir::GpuSubgroupOp::Xor => naga::SubgroupOperation::Xor,
+                    };
+                    let n_col = match collective {
+                        crate::ir::GpuCollectiveOp::Reduce => naga::CollectiveOperation::Reduce,
+                        crate::ir::GpuCollectiveOp::InclusiveScan => naga::CollectiveOperation::InclusiveScan,
+                        crate::ir::GpuCollectiveOp::ExclusiveScan => naga::CollectiveOperation::ExclusiveScan,
+                    };
+                    let result = self.append_no_emit(Expression::SubgroupOperationResult { ty });
+                    block.push(
+                        Statement::SubgroupCollectiveOperation {
+                            op: n_op,
+                            collective_op: n_col,
+                            argument,
+                            result,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    if let Some(&(lv, _)) = self.locals.get(result_local) {
+                        let lp = self.append_no_emit(Expression::LocalVariable(lv));
+                        block.push(Statement::Store { pointer: lp, value: result }, Span::UNDEFINED);
+                    }
+                }
+                GpuStmt::SubgroupShuffle { mode, value, lane_or_mask, result_local } => {
+                    let argument = self.lower_expr_val(value, block)?;
+                    let res_ty_ir = self.infer_expr_type(value)?;
+                    let ty = self.lowerer.intern_type(&res_ty_ir, None)?;
+                    let n_mode = match mode {
+                        crate::ir::GpuShuffleMode::BroadcastFirst => naga::GatherMode::BroadcastFirst,
+                        crate::ir::GpuShuffleMode::Broadcast => {
+                            let idx = lane_or_mask.as_ref().ok_or_else(|| {
+                                GpuError::with_context(GpuErrorKind::Lowering, self.func_name, "Broadcast requires lane index")
+                            })?;
+                            naga::GatherMode::Broadcast(self.lower_expr_val(idx, block)?)
+                        }
+                        crate::ir::GpuShuffleMode::Shuffle => {
+                            let idx = lane_or_mask.as_ref().ok_or_else(|| {
+                                GpuError::with_context(GpuErrorKind::Lowering, self.func_name, "Shuffle requires lane index")
+                            })?;
+                            naga::GatherMode::Shuffle(self.lower_expr_val(idx, block)?)
+                        }
+                        crate::ir::GpuShuffleMode::ShuffleDown => {
+                            let idx = lane_or_mask.as_ref().ok_or_else(|| {
+                                GpuError::with_context(GpuErrorKind::Lowering, self.func_name, "ShuffleDown requires delta")
+                            })?;
+                            naga::GatherMode::ShuffleDown(self.lower_expr_val(idx, block)?)
+                        }
+                        crate::ir::GpuShuffleMode::ShuffleUp => {
+                            let idx = lane_or_mask.as_ref().ok_or_else(|| {
+                                GpuError::with_context(GpuErrorKind::Lowering, self.func_name, "ShuffleUp requires delta")
+                            })?;
+                            naga::GatherMode::ShuffleUp(self.lower_expr_val(idx, block)?)
+                        }
+                        crate::ir::GpuShuffleMode::ShuffleXor => {
+                            let idx = lane_or_mask.as_ref().ok_or_else(|| {
+                                GpuError::with_context(GpuErrorKind::Lowering, self.func_name, "ShuffleXor requires mask")
+                            })?;
+                            naga::GatherMode::ShuffleXor(self.lower_expr_val(idx, block)?)
+                        }
+                    };
+                    let result = self.append_no_emit(Expression::SubgroupOperationResult { ty });
+                    block.push(
+                        Statement::SubgroupGather {
+                            mode: n_mode,
+                            argument,
+                            result,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    if let Some(&(lv, _)) = self.locals.get(result_local) {
+                        let lp = self.append_no_emit(Expression::LocalVariable(lv));
+                        block.push(Statement::Store { pointer: lp, value: result }, Span::UNDEFINED);
+                    }
+                }
+                GpuStmt::MatrixUnitMulAdd { dst, a, b, c, m, n, k } => {
+                    // Portable tiled f32 fallback when lowering through Naga IR.
+                    let (m, n, k) = (*m, *n, *k);
+                    let a_base = self.lower_place_ptr(a, block)?;
+                    let b_base = self.lower_place_ptr(b, block)?;
+                    let c_base = self.lower_place_ptr(c, block)?;
+                    let d_base = self.lower_place_ptr(dst, block)?;
+                    for row in 0..m {
+                        for col in 0..n {
+                            let c_idx = self.append_no_emit(Expression::Literal(Literal::U32(row * n + col)));
+                            let c_ptr = self.emit_expr(block, Expression::Access { base: c_base, index: c_idx });
+                            let mut acc = self.emit_expr(block, Expression::Load { pointer: c_ptr });
+                            for kk in 0..k {
+                                let a_idx = self.append_no_emit(Expression::Literal(Literal::U32(row * k + kk)));
+                                let b_idx = self.append_no_emit(Expression::Literal(Literal::U32(kk * n + col)));
+                                let a_ptr = self.emit_expr(block, Expression::Access { base: a_base, index: a_idx });
+                                let b_ptr = self.emit_expr(block, Expression::Access { base: b_base, index: b_idx });
+                                let av = self.emit_expr(block, Expression::Load { pointer: a_ptr });
+                                let bv = self.emit_expr(block, Expression::Load { pointer: b_ptr });
+                                let prod = self.emit_expr(block, Expression::Binary { op: BinaryOperator::Multiply, left: av, right: bv });
+                                acc = self.emit_expr(block, Expression::Binary { op: BinaryOperator::Add, left: acc, right: prod });
+                            }
+                            let d_idx = self.append_no_emit(Expression::Literal(Literal::U32(row * n + col)));
+                            let d_ptr = self.emit_expr(block, Expression::Access { base: d_base, index: d_idx });
+                            block.push(Statement::Store { pointer: d_ptr, value: acc }, Span::UNDEFINED);
+                        }
+                    }
                 }
                 GpuStmt::Expr(expr) => {
                     let _ = self.lower_expr_stmt(expr, block)?;
@@ -1304,6 +1655,83 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    fn emit_quantize_f16(&mut self, arg: Handle<Expression>, block: &mut Block) -> Handle<Expression> {
+        self.emit_expr(
+            block,
+            Expression::Math {
+                fun: MathFunction::QuantizeToF16,
+                arg,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            },
+        )
+    }
+
+    fn infer_place_type(&self, place: &GpuPlace) -> Result<GpuType, GpuError> {
+        let mut ty = match place.root {
+            GpuPlaceRoot::Param(i) => self
+                .param_tys
+                .get(i as usize)
+                .cloned()
+                .ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("invalid param index {i}"),
+                    )
+                })?,
+            GpuPlaceRoot::Local(id) => self
+                .locals
+                .get(&id)
+                .map(|(_, t)| t.clone())
+                .ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("unknown local id {id}"),
+                    )
+                })?,
+            GpuPlaceRoot::Global(gid) => self
+                .lowerer
+                .src
+                .globals
+                .get(gid.0 as usize)
+                .map(|g| g.ty.clone())
+                .ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("unknown global id {}", gid.0),
+                    )
+                })?,
+        };
+        for proj in &place.projections {
+            ty = match (proj, ty) {
+                (GpuPlaceProj::Index(_), GpuType::RuntimeArray { elem } | GpuType::Array { elem, .. }) => {
+                    *elem
+                }
+                (GpuPlaceProj::Index(_), GpuType::Vector { scalar, .. }) => GpuType::Scalar(scalar),
+                (GpuPlaceProj::Field(index), GpuType::Struct(sid)) => self
+                    .lowerer
+                    .src
+                    .structs
+                    .get(sid.0 as usize)
+                    .and_then(|s| s.fields.get(*index as usize))
+                    .map(|f| f.ty.clone())
+                    .ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("invalid field index {index} on struct {}", sid.0),
+                        )
+                    })?,
+                (_, other) => return Ok(other),
+            };
+        }
+        Ok(ty)
     }
 
     fn lower_place_ptr(&mut self, place: &GpuPlace, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
@@ -1827,9 +2255,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return Ok(self.emit_expr(block, Expression::Load { pointer: inner_ptr }));
         }
         let loaded = self.emit_expr(block, Expression::Load { pointer: ptr });
-        if matches!(info, Some((LayoutRule::Std140, false))) {
+        let loaded = if matches!(info, Some((LayoutRule::Std140, false))) {
             let ty = self.infer_expr_type(expr)?;
-            self.convert_from_std140(loaded, &ty, block)
+            self.convert_from_std140(loaded, &ty, block)?
+        } else {
+            loaded
+        };
+        if self.infer_expr_type(expr).is_ok_and(|t| is_f16_type(&t)) {
+            Ok(self.emit_quantize_f16(loaded, block))
         } else {
             Ok(loaded)
         }
@@ -1843,6 +2276,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuLiteral::Bool(v) => Literal::Bool(v),
                     GpuLiteral::I32(v) => Literal::I32(v),
                     GpuLiteral::U32(v) => Literal::U32(v),
+                    GpuLiteral::F16(bits) => Literal::F32(f16_bits_to_f32(bits)),
                     GpuLiteral::F32(v) => Literal::F32(v),
                 };
                 Ok(self.append_no_emit(Expression::Literal(nl)))
@@ -2093,14 +2527,27 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuBinaryOp::Shl => BinaryOperator::ShiftLeft,
                     GpuBinaryOp::Shr => BinaryOperator::ShiftRight,
                 };
-                Ok(self.emit_expr(
+                let res = self.emit_expr(
                     block,
                     Expression::Binary {
                         op: nop,
                         left: lh,
                         right: rh,
                     },
-                ))
+                );
+                let is_arith = matches!(
+                    op,
+                    GpuBinaryOp::Add
+                        | GpuBinaryOp::Sub
+                        | GpuBinaryOp::Mul
+                        | GpuBinaryOp::Div
+                        | GpuBinaryOp::Rem
+                );
+                if is_arith && (is_f16_type(&left_ty) || is_f16_type(&right_ty)) {
+                    Ok(self.emit_quantize_f16(res, block))
+                } else {
+                    Ok(res)
+                }
             }
             GpuExpr::Math { func, args } => {
                 let broadcast = matches!(func, GpuMathFn::Min | GpuMathFn::Max | GpuMathFn::Clamp
@@ -2343,14 +2790,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             GpuExpr::Cast { expr, to } => {
                 let h = self.lower_expr_val(expr, block)?;
                 let kind = NagaLowerer::lower_scalar(*to).kind;
-                Ok(self.emit_expr(
+                let cast_h = self.emit_expr(
                     block,
                     Expression::As {
                         expr: h,
                         kind,
                         convert: Some(if *to == GpuScalar::Bool { 1 } else { 4 }),
                     },
-                ))
+                );
+                if *to == GpuScalar::F16 {
+                    Ok(self.emit_quantize_f16(cast_h, block))
+                } else {
+                    Ok(cast_h)
+                }
             }
             GpuExpr::Select {
                 cond,
@@ -2431,6 +2883,43 @@ fn collect_callees(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees(body, out);
             }
             GpuStmt::Return(Some(e)) | GpuStmt::Expr(e) => collect_callees_expr(e, out),
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                for p in &target.projections {
+                    if let GpuPlaceProj::Index(idx) = p {
+                        collect_callees_expr(idx, out);
+                    }
+                }
+                collect_callees_expr(value, out);
+                if let Some(c) = compare {
+                    collect_callees_expr(c, out);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                collect_callees_expr(texture, out);
+                collect_callees_expr(coord, out);
+                collect_callees_expr(value, out);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    collect_callees_expr(p, out);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => collect_callees_expr(value, out),
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                collect_callees_expr(value, out);
+                if let Some(l) = lane_or_mask {
+                    collect_callees_expr(l, out);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for place in [dst, a, b, c] {
+                    for p in &place.projections {
+                        if let GpuPlaceProj::Index(idx) = p {
+                            collect_callees_expr(idx, out);
+                        }
+                    }
+                }
+            }
             GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue
@@ -2519,6 +3008,10 @@ pub fn lower_and_emit(
     let naga_module = lowerer.naga;
 
     let mut validator = Validator::new(ValidationFlags::all(), options.capabilities);
+    if options.capabilities.contains(Capabilities::SUBGROUP) {
+        validator.subgroup_stages(naga::valid::ShaderStages::COMPUTE);
+        validator.subgroup_operations(naga::valid::SubgroupOperationSet::all());
+    }
     let module_info = validator.validate(&naga_module).map_err(|e| {
         let mut resolved_span = None;
         let mut label_note = String::new();
@@ -2548,7 +3041,7 @@ pub fn lower_and_emit(
         GpuError::with_context(
             GpuErrorKind::NagaValidation,
             &module.name,
-            format!("{}{label_note}", e.as_inner()),
+            format!("{:?}{label_note}", e.as_inner()),
         )
         .with_span(resolved_span)
     })?;
@@ -2559,16 +3052,26 @@ pub fn lower_and_emit(
         naga::back::wgsl::WriterFlags::empty(),
     )
     .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "wgsl", e.to_string()))?;
-    let wgsl = annotate_wgsl_struct_align(&raw_wgsl, &naga_module, &std140_aligned_structs);
+    let mut wgsl = annotate_wgsl_struct_align(&raw_wgsl, &naga_module, &std140_aligned_structs);
 
     if options.verify_wgsl_roundtrip {
         let reparsed = naga::front::wgsl::parse_str(&wgsl)
             .map_err(|e| GpuError::with_context(GpuErrorKind::WgslRoundTrip, "wgsl-in", e.emit_to_string(&wgsl)))?;
         let mut rt_validator = Validator::new(ValidationFlags::all(), options.capabilities);
+        if options.capabilities.contains(Capabilities::SUBGROUP) {
+            rt_validator.subgroup_stages(naga::valid::ShaderStages::COMPUTE);
+            rt_validator.subgroup_operations(naga::valid::SubgroupOperationSet::all());
+        }
         rt_validator
             .validate(&reparsed)
             .map_err(|e| GpuError::with_context(GpuErrorKind::WgslRoundTrip, "wgsl-validate", e.emit_to_string(&wgsl)))?;
         verify_wgsl_struct_layouts(&naga_module, &reparsed, &std140_aligned_structs)?;
+    }
+
+    // Naga 24 omits the WGSL `enable subgroups;` directive required by browser
+    // Tint/WebGPU compilers when subgroup built-ins or ops are emitted.
+    if options.capabilities.contains(Capabilities::SUBGROUP) && wgsl_uses_subgroups(&wgsl) {
+        wgsl = format!("enable subgroups;\n{wgsl}");
     }
 
     let mut spv_opts = naga::back::spv::Options {
@@ -2648,6 +3151,8 @@ pub fn lower_and_emit(
         fake_missing_bindings: false,
         per_entry_point_map: msl_maps,
         lang_version: options.msl_version,
+        zero_initialize_workgroup_memory: options.msl_zero_init_workgroup,
+        force_loop_bounding: options.msl_force_loop_bounding,
         ..Default::default()
     };
     let msl_pipeline_opts = naga::back::msl::PipelineOptions::default();
@@ -2677,13 +3182,44 @@ pub fn lower_and_emit(
         ..Default::default()
     };
     let mut hlsl = String::new();
-    let mut hlsl_writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts);
-    let hlsl_reflection = hlsl_writer
-        .write(&naga_module, &module_info, None)
-        .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string()))?;
-    let hlsl_entry_names = hlsl_reflection.entry_point_names.into_iter().map(|result|
-        result.map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string())))
-        .collect::<Result<Vec<_>, _>>()?;
+    let hlsl_entry_names = if module_has_compare_exchange(module) {
+        // Naga 24's HLSL backend lacks `InterlockedCompareExchange`; re-lower
+        // strictly for HLSL using a tracked compare temporary and rewrite the
+        // paired `InterlockedExchange` calls with balanced argument parsing.
+        let mut cas_lowerer = NagaLowerer::new(module);
+        cas_lowerer.hlsl_cas_mode = true;
+        cas_lowerer.lower_all()?;
+        let cas_count = cas_lowerer.hlsl_cas_count;
+        let cas_naga = cas_lowerer.naga;
+        let mut cas_validator = Validator::new(ValidationFlags::all(), options.capabilities);
+        if options.capabilities.contains(Capabilities::SUBGROUP) {
+            cas_validator.subgroup_stages(naga::valid::ShaderStages::COMPUTE);
+            cas_validator.subgroup_operations(naga::valid::SubgroupOperationSet::all());
+        }
+        let cas_info = cas_validator.validate(&cas_naga).map_err(|e| {
+            GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl-cas", format!("{:?}", e.as_inner()))
+        })?;
+        let mut hlsl_writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts);
+        let hlsl_reflection = hlsl_writer
+            .write(&cas_naga, &cas_info, None)
+            .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string()))?;
+        hlsl = rewrite_hlsl_compare_exchange(&hlsl, cas_count)?;
+        hlsl_reflection
+            .entry_point_names
+            .into_iter()
+            .map(|r| r.map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let mut hlsl_writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts);
+        let hlsl_reflection = hlsl_writer
+            .write(&naga_module, &module_info, None)
+            .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string()))?;
+        hlsl_reflection
+            .entry_point_names
+            .into_iter()
+            .map(|r| r.map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?
+    };
 
     Ok(EmittedShaders {
         naga_module,
@@ -2697,6 +3233,216 @@ pub fn lower_and_emit(
         hlsl,
         hlsl_entry_names,
     })
+}
+
+fn is_f16_type(ty: &GpuType) -> bool {
+    matches!(
+        ty,
+        GpuType::Scalar(GpuScalar::F16) | GpuType::Vector { scalar: GpuScalar::F16, .. }
+    )
+}
+
+fn strip_wgsl_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn wgsl_uses_subgroups(wgsl: &str) -> bool {
+    let code = strip_wgsl_comments(wgsl);
+    // Match `@builtin(subgroup_*)` attributes (allowing whitespace inside parens).
+    let mut off = 0usize;
+    while let Some(rel) = code[off..].find("@builtin") {
+        let pos = off + rel + "@builtin".len();
+        let after = code[pos..].trim_start();
+        if let Some(rest) = after.strip_prefix('(') {
+            if let Some(end) = rest.find(')') {
+                let name = rest[..end].trim();
+                if matches!(
+                    name,
+                    "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups"
+                ) {
+                    return true;
+                }
+            }
+        }
+        off = pos;
+    }
+    // Match word-bounded subgroup built-in calls followed by `(`.
+    const CALLS: &[&str] = &[
+        "subgroupBallot",
+        "subgroupAdd",
+        "subgroupExclusiveAdd",
+        "subgroupInclusiveAdd",
+        "subgroupMul",
+        "subgroupExclusiveMul",
+        "subgroupInclusiveMul",
+        "subgroupMin",
+        "subgroupMax",
+        "subgroupAnd",
+        "subgroupOr",
+        "subgroupXor",
+        "subgroupAll",
+        "subgroupAny",
+        "subgroupBroadcast",
+        "subgroupShuffle",
+        "subgroupShuffleUp",
+        "subgroupShuffleDown",
+        "subgroupShuffleXor",
+    ];
+    for name in CALLS {
+        let mut cursor = 0usize;
+        while let Some(rel) = code[cursor..].find(name) {
+            let pos = cursor + rel;
+            let before_ok = pos == 0
+                || !code[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after_ok = code[pos + name.len()..].trim_start().starts_with('(');
+            if before_ok && after_ok {
+                return true;
+            }
+            cursor = pos + name.len();
+        }
+    }
+    false
+}
+
+fn stmt_has_compare_exchange(stmt: &GpuStmt) -> bool {
+    match stmt {
+        GpuStmt::Atomic { op: crate::ir::GpuAtomicOp::CompareExchange, .. } => true,
+        GpuStmt::If { then_body, else_body, .. } => {
+            then_body.iter().any(stmt_has_compare_exchange)
+                || else_body.iter().any(stmt_has_compare_exchange)
+        }
+        GpuStmt::For { init, step, body, .. } => {
+            init.as_deref().is_some_and(stmt_has_compare_exchange)
+                || step.as_deref().is_some_and(stmt_has_compare_exchange)
+                || body.iter().any(stmt_has_compare_exchange)
+        }
+        GpuStmt::Loop { body, continuing } => {
+            body.iter().any(stmt_has_compare_exchange)
+                || continuing.iter().any(stmt_has_compare_exchange)
+        }
+        _ => false,
+    }
+}
+
+fn module_has_compare_exchange(module: &GpuModule) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|f| f.body.iter().any(stmt_has_compare_exchange))
+}
+
+fn split_top_level_args(inner: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(inner[start..].trim());
+    args
+}
+
+fn rewrite_hlsl_compare_exchange(hlsl: &str, expected: usize) -> Result<String, GpuError> {
+    let mut out = String::with_capacity(hlsl.len() + expected * 32);
+    let mut pending_cmp: Option<String> = None;
+    let mut replaced = 0usize;
+    for line in hlsl.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(eq_idx) = trimmed.find(" = ") {
+            let lhs = trimmed[..eq_idx].trim();
+            if lhs.starts_with("_slime_cas_cmp_") && trimmed.ends_with(';') {
+                pending_cmp = Some(lhs.to_owned());
+                out.push_str(line);
+                continue;
+            }
+        }
+        if let Some(call_pos) = line.find("InterlockedExchange(") {
+            if let Some(cmp_var) = pending_cmp.take() {
+                let open = call_pos + "InterlockedExchange".len();
+                let bytes = line.as_bytes();
+                let mut depth = 0usize;
+                let mut close_opt = None;
+                for (offset, &b) in bytes[open..].iter().enumerate() {
+                    match b {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_opt = Some(open + offset);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let close = close_opt.ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::BackendEmit,
+                        "hlsl",
+                        "unclosed InterlockedExchange call during CAS lowering",
+                    )
+                })?;
+                let args = split_top_level_args(&line[open + 1..close]);
+                if args.len() != 3 {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::BackendEmit,
+                        "hlsl",
+                        format!("expected 3 InterlockedExchange args for CAS, got {}", args.len()),
+                    ));
+                }
+                out.push_str(&line[..call_pos]);
+                out.push_str(&format!(
+                    "InterlockedCompareExchange({}, {cmp_var}, {}, {})",
+                    args[0], args[1], args[2]
+                ));
+                out.push_str(&line[close + 1..]);
+                replaced += 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    if pending_cmp.is_some() || replaced != expected {
+        return Err(GpuError::with_context(
+            GpuErrorKind::BackendEmit,
+            "hlsl",
+            format!("HLSL CAS rewrite mismatch: replaced {replaced}, expected {expected}"),
+        ));
+    }
+    Ok(out)
 }
 
 /// Naga 24's WGSL writer drops struct member `@align(...)` attributes.

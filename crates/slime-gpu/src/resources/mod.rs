@@ -809,6 +809,14 @@ impl GpuResourceTracker {
         })
     }
 
+    /// True while `handle` still has live backing storage (caller-live or active consumers).
+    pub fn is_buffer_retained(&self, handle: DeviceBufferHandle) -> bool {
+        self.slots
+            .get(handle.id as usize)
+            .and_then(|s| s.live.as_ref())
+            .is_some_and(|b| b.epoch == handle.epoch && b.generation == handle.generation)
+    }
+
     /// Release the caller's ownership of `handle`.
     ///
     /// Immediately invalidates `handle` for new operations (`E_GPU_STALE_HANDLE`), while
