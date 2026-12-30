@@ -919,6 +919,12 @@ pub fn compile_native_with_units(
     if release && linux {
         clang_cmd.args(["-ffunction-sections", "-fdata-sections"]);
     }
+    if is_win && !is_msvc {
+        // MinGW-w64 GNU targets link via gcc-mingw-w64 / binutils ld, which
+        // expect libgcc emulated TLS; Clang's native `.tls$` / `gs:0x58`
+        // codegen causes 0xC0000005 access violations on Windows.
+        clang_cmd.arg("-femulated-tls");
+    }
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
@@ -995,7 +1001,7 @@ pub fn compile_native_with_units(
         }
         if uses_threads && gcc_has_pthread {
             if is_win {
-                cmd.args(["-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic"]);
+                cmd.args(["-Wl,-Bstatic", "-lgcc", "-lwinpthread", "-Wl,-Bdynamic"]);
             } else {
                 cmd.arg("-pthread");
             }
