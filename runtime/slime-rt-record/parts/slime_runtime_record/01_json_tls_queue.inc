@@ -29,6 +29,7 @@
 #include <sys/file.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -40,6 +41,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
 /* The 64 MiB archive reader also reserves up to 16 MiB for its header. */
@@ -85,19 +89,9 @@ static inline int json_reserve(json_buf *b, size_t n) {
     return json_grow(b, n);
 }
 
-static void json_bytes(json_buf *b, const char *s, size_t n) {
-    if (!n || !json_reserve(b, n)) return;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-}
-
-static void json_text(json_buf *b, const char *s) {
-    json_bytes(b, s, strlen(s));
-}
-
-static void json_char(json_buf *b, char c) {
-    if (json_reserve(b, 1)) b->data[b->len++] = c;
-}
+static void json_bytes(json_buf *b, const char *s, size_t n) { if (n && json_reserve(b, n)) { memcpy(b->data + b->len, s, n); b->len += n; } }
+static void json_text(json_buf *b, const char *s) { json_bytes(b, s, strlen(s)); }
+static void json_char(json_buf *b, char c) { if (json_reserve(b, 1)) b->data[b->len++] = c; }
 
 static void json_uint(json_buf *b, uint64_t x) {
     char digits[20], *end = digits + sizeof(digits), *p = end;
@@ -124,13 +118,8 @@ static void json_uint(json_buf *b, uint64_t x) {
     json_bytes(b, p, (size_t)(end - p));
 }
 
-static void json_int(json_buf *b, int64_t x) {
-    if (x < 0) json_char(b, '-');
-    json_uint(b, x < 0 ? 0u - (uint64_t)x : (uint64_t)x);
-}
-
-static void json_format(json_buf *b, const char *format, ...)
-    __attribute__((format(printf, 2, 3)));
+static void json_int(json_buf *b, int64_t x) { if (x < 0) json_char(b, '-'); json_uint(b, x < 0 ? 0u - (uint64_t)x : (uint64_t)x); }
+static void json_format(json_buf *b, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 static void json_format(json_buf *b, const char *format, ...) {
     if (!json_reserve(b, 64)) return;
@@ -147,19 +136,11 @@ static void json_format(json_buf *b, const char *format, ...) {
 }
 
 static char *json_finish(json_buf *b) {
-    if (!json_reserve(b, 0)) {
-        if (!b->borrowed) free(b->data);
-        return NULL;
-    }
-    b->data[b->len] = '\0';
-    return b->data;
+    if (!json_reserve(b, 0)) { if (!b->borrowed) free(b->data); return NULL; }
+    b->data[b->len] = '\0'; return b->data;
 }
-
 static uint64_t fnv1a64_update(uint64_t h, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)data[i];
-        h *= 0x00000100000001b3ULL;
-    }
+    for (size_t i = 0; i < len; i++) { h ^= (uint64_t)data[i]; h *= 0x00000100000001b3ULL; }
     return h;
 }
 
@@ -167,41 +148,15 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     return fnv1a64_update(0xcbf29ce484222325ULL, data, len);
 }
 
+static uint64_t rd_u64_le(const uint8_t *p) { uint64_t v = 0u; for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8)); return v; }
 #ifdef SLIME_CAP_DB_ACTIVE
-static uint16_t rd_u16_le(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-static uint32_t rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static uint64_t rd_u64_le(const uint8_t *p) {
-    uint64_t v = 0u;
-    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
-    return v;
-}
+static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd_u32_le(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 #endif
-
-static void put_u16_le(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xffu);
-    p[1] = (uint8_t)((v >> 8) & 0xffu);
-}
-
-static void put_u32_le(uint8_t *p, uint32_t v) {
-    for (int i = 0; i < 4; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
-}
-
-static void put_u64_le(uint8_t *p, uint64_t v) {
-    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
-}
-
-static uint64_t mono_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
+static void put_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_u32_le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (i * 8)); }
+static void put_u64_le(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (i * 8)); }
+static uint64_t mono_ns(void) { struct timespec ts; return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0u : (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }
 
 static const char *const k_mandatory_deny[] = {
     "authorization", "proxy-authorization", "cookie", "set-cookie",
@@ -552,5 +507,10 @@ static inline void init_adaptive_mutex(pthread_mutex_t *mu) {
 #endif
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static size_t s_event_budget = SIZE_MAX;
+static int s_rec_tier = 0, s_mm_backp = -1; /* tier: 0=complete, 1=flight_history, 2=counters; backp: -1=default, 0=stop, 1=drop_oldest, 2=sample */
+static size_t s_ring_bytes = 0u;
+static size_t s_sample_every = 1u;
+static int s_compress_content = 1;
+static uint64_t s_ring_ev_seen = 0u;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];
