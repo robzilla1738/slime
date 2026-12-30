@@ -398,7 +398,7 @@ fn task_worker_failure_trap_code_avoids_frame_restore_symbol() {
 #[test]
 fn wasm32_big_frame_uses_link_time_max_stack_bytes_global() {
     let mut m = Module::new("wasm_max_stack");
-    let big_ty = Type::Array(Box::new(Type::U8), 128 * 1024);
+    let big_ty = Type::Array(Box::new(Type::U64), 16 * 1024);
     let mut f = Function::new("big_rec", Type::U64, sp());
     f.is_pub = true;
     let n = f.add_param("n", Type::U64, false, sp());
@@ -439,7 +439,7 @@ fn wasm32_big_frame_uses_link_time_max_stack_bytes_global() {
     idx0.projections.push(slime_mir::Projection::Index(i0));
     f.block_mut(rec).push(Statement::Assign {
         place: idx0,
-        rvalue: Rvalue::Use(Operand::Const(ConstValue::U8(1))),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(1))),
         span: sp(),
     });
     f.block_mut(rec).push(Statement::Assign {
