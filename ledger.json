@@ -567,6 +567,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/W04/README.md",
    "reviewer": "w04-reviewer"
   },
+  "W05": {
+   "at": "2026-12-30T19:22:27Z",
+   "author": "w05-builder",
+   "commit": "87e9594b099cd3358d8f697357fa560e431eeab1",
+   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
+   "reviewer": "w05-reviewer"
+  },
   "Y04": {
    "at": "2026-12-30T18:34:48Z",
    "author": "y04-builder",
@@ -961,22 +968,6 @@
     "crates/slime-replay/src/multicore",
     "crates/slime-replay/tests/w01_multicore_replay.rs",
     "docs/v0.1.0/evidence/orders/W01"
-   ]
-  },
-  "W05": {
-   "agent": "w05-builder",
-   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
-   "commit": "d5e851bb233e17f96d09ac696d3c09283bbed788",
-   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
-   "returned": "Round 2 (088db08c, PR #148): all 11 #1070 defects + 5 static findings verified fixed live on boat.dev (16/19 R1 blind + 8/8 R2 blind + 17/17 w05_world_sim + slime-replay 27/27 + clippy 0w + std/sim.slime 6/6 + docs 95/95). One real clean-store idempotency bug surfaced by unseen seed=5006 once WakeupReorder & NetFlap became active: replicated_store.rs:1599-1611 returns current self.kv[key] instead of cached WriteOk reply on retry (duplicate req_id=56 returned 486 != 352), and apply_committed:902-906 applies duplicate StoreOp::Put without checking !self.has_seen_req(req_id).",
-   "since": "2026-12-30T17:49:04Z",
-   "submitted": "2026-12-30T19:16:23Z",
-   "writes": [
-    "crates/slime-replay/src/sim.rs",
-    "crates/slime-replay/src/world",
-    "crates/slime-replay/tests/w05_world_sim.rs",
-    "docs/v0.1.0/evidence/orders/W05",
-    "std/sim.slime"
    ]
   }
  }
