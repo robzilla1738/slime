@@ -1,0 +1,14 @@
+(program
+  (fn sum_buf ((b Buf)) -> Int
+    (add (len b) (get b 0)))
+  (fn mk2 () -> Buf
+    (let mut v (buf)
+      (do
+        (push! v 11)
+        (push! v 22)
+        (move v))))
+  (fn probe () -> Int
+    (let v (call mk2)
+      (tasks
+        (spawn (call sum_buf v))
+        (spawn (call sum_buf v))))))

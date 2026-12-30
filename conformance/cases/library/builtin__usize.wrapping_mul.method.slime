@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2usize).wrapping_mul(3usize) == 6usize
+}

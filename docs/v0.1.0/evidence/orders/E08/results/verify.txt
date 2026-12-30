@@ -1,0 +1,1 @@
+verify cells_checked=1200 mismatches=0 kernels=30 sizes=10

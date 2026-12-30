@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/07-kernel-ir/schema.json",
+  "title": "slime.kernel v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.kernel"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/module"}
+  },
+  "$defs": {
+    "scalar": {"enum": ["bool", "i32", "u32", "f32"]},
+    "gpu_type": {
+      "oneOf": [
+        {"$ref": "#/$defs/scalar"},
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "size", "scalar"],
+          "properties": {"kind": {"const": "vector"}, "size": {"enum": [2, 3, 4]}, "scalar": {"$ref": "#/$defs/scalar"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "elem"],
+          "properties": {"kind": {"const": "array"}, "elem": {"$ref": "#/$defs/gpu_type"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "name"],
+          "properties": {"kind": {"const": "struct"}, "name": {"type": "string", "minLength": 1}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "dim", "sampled"],
+          "properties": {"kind": {"const": "texture"}, "dim": {"enum": ["2d", "cube", "depth_2d"]}, "sampled": {"$ref": "#/$defs/scalar"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "comparison"],
+          "properties": {"kind": {"const": "sampler"}, "comparison": {"type": "boolean"}}
+        }
+      ]
+    },
+    "binding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["group", "binding", "name", "space", "access", "ty"],
+      "properties": {
+        "group": {"type": "integer", "minimum": 0},
+        "binding": {"type": "integer", "minimum": 0},
+        "name": {"type": "string", "minLength": 1},
+        "space": {"enum": ["storage", "uniform", "handle"]},
+        "access": {"enum": ["read", "write", "read_write", "sample"]},
+        "ty": {"$ref": "#/$defs/gpu_type"}
+      }
+    },
+    "param": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "builtin", "ty"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "builtin": {"enum": ["global_invocation_id", "local_invocation_id", "workgroup_id"]},
+        "ty": {"$ref": "#/$defs/gpu_type"}
+      }
+    },
+    "expr": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "ty", "value"],
+          "properties": {"kind": {"const": "const"}, "ty": {"$ref": "#/$defs/scalar"}, "value": {"type": ["integer", "boolean"]}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "id"],
+          "properties": {"kind": {"const": "local"}, "id": {"type": "integer", "minimum": 0}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "name"],
+          "properties": {"kind": {"const": "param"}, "name": {"type": "string", "minLength": 1}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "expr", "component"],
+          "properties": {"kind": {"const": "component"}, "expr": {"$ref": "#/$defs/expr"}, "component": {"enum": ["x", "y", "z", "w"]}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "buffer", "index"],
+          "properties": {"kind": {"const": "load"}, "buffer": {"type": "string", "minLength": 1}, "index": {"$ref": "#/$defs/expr"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "op", "lhs", "rhs"],
+          "properties": {"kind": {"const": "binary"}, "op": {"enum": ["add", "sub", "mul", "div"]}, "lhs": {"$ref": "#/$defs/expr"}, "rhs": {"$ref": "#/$defs/expr"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "to", "operand"],
+          "properties": {"kind": {"const": "cast"}, "to": {"$ref": "#/$defs/scalar"}, "operand": {"$ref": "#/$defs/expr"}}
+        }
+      ]
+    },
+    "stmt": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "id", "name", "expr"],
+          "properties": {"kind": {"const": "let"}, "id": {"type": "integer", "minimum": 0}, "name": {"type": "string", "minLength": 1}, "expr": {"$ref": "#/$defs/expr"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "buffer", "index", "value"],
+          "properties": {"kind": {"const": "store"}, "buffer": {"type": "string", "minLength": 1}, "index": {"$ref": "#/$defs/expr"}, "value": {"$ref": "#/$defs/expr"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "scope"],
+          "properties": {"kind": {"const": "barrier"}, "scope": {"enum": ["workgroup", "storage"]}}
+        }
+      ]
+    },
+    "module": {
+      "type": "object", "additionalProperties": false,
+      "required": ["entry", "stage", "workgroup_size", "bindings", "params", "body"],
+      "properties": {
+        "entry": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "stage": {"enum": ["compute", "vertex", "fragment"]},
+        "workgroup_size": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "integer", "minimum": 0}},
+        "bindings": {"type": "array", "items": {"$ref": "#/$defs/binding"}},
+        "params": {"type": "array", "items": {"$ref": "#/$defs/param"}},
+        "body": {"type": "array", "items": {"$ref": "#/$defs/stmt"}}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "entry",
+        "stage",
+        "workgroup_size",
+        "bindings",
+        "shader"
+      ],
+      "properties": {
+        "valid": {
+          "const": true
+        },
+        "entry": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "stage": {
+          "const": "compute"
+        },
+        "workgroup_size": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024
+          }
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "group",
+              "binding",
+              "name",
+              "space",
+              "access",
+              "elem"
+            ],
+            "properties": {
+              "group": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "binding": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "space": {
+                "enum": [
+                  "storage",
+                  "uniform",
+                  "handle"
+                ]
+              },
+              "access": {
+                "enum": [
+                  "read",
+                  "write",
+                  "read_write",
+                  "sample"
+                ]
+              },
+              "elem": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "shader": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

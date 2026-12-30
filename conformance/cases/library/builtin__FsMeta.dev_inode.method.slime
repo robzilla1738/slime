@@ -1,0 +1,13 @@
+fn run() -> bool uses { Fs } {
+    let f = match Fs.open("meta_fixture.txt", 15u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match f.write("abc".as_bytes()) { Ok(n) => n == 3usize, Err(_) => false }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    let m = match Fs.stat("meta_fixture.txt") { Ok(v) => v, Err(_) => { return false } }
+    let d1 = m.dev_inode()
+    let d2 = m.dev_inode()
+    assert d1 == d2
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

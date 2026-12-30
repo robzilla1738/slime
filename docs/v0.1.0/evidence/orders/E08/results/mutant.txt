@@ -1,0 +1,3 @@
+MISMATCH backend=simd kernel=0(add) size=64 index=0
+verify cells_checked=2 mismatches=1 kernels=1 sizes=1
+mutant_exit_code=1

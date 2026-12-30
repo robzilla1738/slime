@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("hi")
+    assert text.chars().len() == 2usize
+}

@@ -1,0 +1,6 @@
+struct Owned { s: String }
+pub fn main() {
+    let a = Owned { s: String.from("hi") }
+    let b = a
+    assert a.s == "hi"
+}

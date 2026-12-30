@@ -1,0 +1,26 @@
+//! Speed-lab guarded workload: xorshift32 state mixed into a wrapping checksum.
+//! The program prints `(acc & 0x7fffffff)` in decimal and exits 0 for a valid `n`.
+//! `n` is the first CLI argument; the manifest registers the measured sizes.
+
+pub fn main() -> i32 uses { Process } {
+    let mut n = 0u32
+    if Process.arg_count() > 1u32 {
+        let b = Process.arg(1u32).as_bytes()
+        let mut k = 0usize
+        while k < b.len() {
+            n = n * 10u32 + (b[k] - 48u8).to_u32()
+            k += 1usize
+        }
+    }
+    let mut state = 2463534242u32
+    let mut acc = 0u32
+    let mut i = 0u32
+    while i < n {
+        state = state ^ state.wrapping_shl(13u32)
+        state = state ^ state.wrapping_shr(17u32)
+        state = state ^ state.wrapping_shl(5u32)
+        acc = acc.wrapping_mul(31u32).wrapping_add(state)
+        i = i.wrapping_add(1u32)
+    }
+    (acc & 0x7FFFFFFFu32).to_i32()
+}

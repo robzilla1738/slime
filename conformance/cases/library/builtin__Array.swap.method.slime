@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut a = [1, 2]
+    a.swap(0usize, 1usize)
+    assert a[0] == 2
+}

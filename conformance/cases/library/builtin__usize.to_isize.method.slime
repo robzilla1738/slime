@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7usize).to_isize() == 7isize
+}

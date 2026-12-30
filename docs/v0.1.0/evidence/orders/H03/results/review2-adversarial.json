@@ -1,0 +1,36 @@
+{
+  "command": "review2-adversarial",
+  "binary_sha256": "008247c073305b19be2add0321bd2f69328f6d9fdafbab9ec5e9ec7405f187c6",
+  "before_commit": "4ae09219",
+  "before": [
+    "rev1_len core=[] interp={'status': 'ok', 'value': 6, 'effects': [], 'steps': 17} slime_rc=1 slime=['E0404'] MISMATCH",
+    "rev1_get core=[] interp={'status': 'ok', 'value': 6, 'effects': [], 'steps': 18} slime_rc=1 slime=['E0404'] MISMATCH",
+    "helper_read_live core=['C0202'] interp=None slime_rc=1 slime=['E0404'] AGREE",
+    "read_in_set_index core=[] interp={'status': 'ok', 'value': 0, 'effects': [], 'steps': 13} slime_rc=1 slime=['E0404'] MISMATCH",
+    "read_after_last_use core=[] interp={'status': 'ok', 'value': 6, 'effects': [], 'steps': 14} slime_rc=0 slime=[] AGREE",
+    "read_before_mview core=[] interp={'status': 'ok', 'value': 1, 'effects': [], 'steps': 14} slime_rc=0 slime=[] AGREE",
+    "len_mview_then_owner core=[] interp={'status': 'ok', 'value': 2, 'effects': [], 'steps': 11} slime_rc=0 slime=[] AGREE",
+    "owner_read_then_mview_len core=[] interp={'status': 'ok', 'value': 2, 'effects': [], 'steps': 11} slime_rc=1 slime=['E0404'] MISMATCH",
+    "rev2_fs core=[] interp={'status': 'ok', 'value': 3, 'effects': [], 'steps': 2} slime_rc=1 slime=['E0315'] MISMATCH",
+    "fs_clock_mix core=[] interp={'status': 'ok', 'value': 7, 'effects': ['Clock'], 'steps': 2} slime_rc=1 slime=['E0315'] MISMATCH",
+    "fs_uncalled_private core=[] interp={'status': 'ok', 'value': 4, 'effects': [], 'steps': 1} slime_rc=0 slime=[] AGREE",
+    "fs_on_probe core=[] interp={'status': 'ok', 'value': 4, 'effects': [], 'steps': 1} slime_rc=0 slime=[] AGREE"
+  ],
+  "before_mismatches": 6,
+  "after": [
+    "rev1_len core=['C0202'] interp=None slime_rc=1 slime=['E0404'] AGREE",
+    "rev1_get core=['C0202'] interp=None slime_rc=1 slime=['E0404'] AGREE",
+    "helper_read_live core=['C0202'] interp=None slime_rc=1 slime=['E0404'] AGREE",
+    "read_in_set_index core=['C0202'] interp=None slime_rc=1 slime=['E0404'] AGREE",
+    "read_after_last_use core=[] interp={'status': 'ok', 'value': 6, 'effects': [], 'steps': 14} slime_rc=0 slime=[] AGREE",
+    "read_before_mview core=[] interp={'status': 'ok', 'value': 1, 'effects': [], 'steps': 14} slime_rc=0 slime=[] AGREE",
+    "len_mview_then_owner core=[] interp={'status': 'ok', 'value': 2, 'effects': [], 'steps': 11} slime_rc=0 slime=[] AGREE",
+    "owner_read_then_mview_len core=['C0202'] interp=None slime_rc=1 slime=['E0404'] AGREE",
+    "rev2_fs core=['C0303'] interp=None slime_rc=1 slime=['E0315'] AGREE",
+    "fs_clock_mix core=['C0303'] interp=None slime_rc=1 slime=['E0315'] AGREE",
+    "fs_uncalled_private core=['C0303'] interp=None slime_rc=1 slime=['E0315'] AGREE",
+    "fs_on_probe core=['C0303'] interp=None slime_rc=1 slime=['E0315'] AGREE"
+  ],
+  "after_mismatches": 0,
+  "ok": true
+}

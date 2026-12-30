@@ -1,0 +1,4 @@
+pub fn main() {
+    assert abs(-3) == 3
+    assert abs(-2.5) == 2.5
+}

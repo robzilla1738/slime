@@ -1,0 +1,12 @@
+@no_alloc
+fn check() -> i32 {
+    let mut buf = [0u8; 16]
+    let x = 42i32
+    match fmt_into(mut buf, "{x}") {
+        Ok(s) => { s.len().to_i32() }
+        Err(_) => { 0i32 }
+    }
+}
+pub fn main() {
+    assert check() == 2i32
+}

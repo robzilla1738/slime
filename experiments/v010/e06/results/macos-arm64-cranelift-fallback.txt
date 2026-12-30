@@ -1,0 +1,14 @@
+running 1 test
+warm single-fn hot-swap latency (n=10): min=0.037ms median=0.044ms max=0.135ms
+swap delta_fn generation=2 total=134.916µs verify=115.416µs compile=14.125µs publish=5.167µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=3 total=50.291µs verify=39.375µs compile=6.75µs publish=3.959µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=4 total=44.209µs verify=36.042µs compile=4.25µs publish=3.542µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=5 total=44.959µs verify=37.583µs compile=3.958µs publish=3.292µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=6 total=46.25µs verify=37.375µs compile=5.5µs publish=3.166µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=7 total=42.25µs verify=35.291µs compile=3.75µs publish=3.042µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=8 total=41µs verify=34.5µs compile=3.417µs publish=2.958µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=9 total=38.542µs verify=32.292µs compile=3.25µs publish=2.959µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=10 total=40.5µs verify=34.333µs compile=3.25µs publish=2.75µs reused_code=true scheduler(wait,slices)=None
+swap delta_fn generation=11 total=36.625µs verify=30.625µs compile=3.208µs publish=2.667µs reused_code=true scheduler(wait,slices)=None
+test live_hot_swap_latency_state_preservation_and_rollback ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.03s

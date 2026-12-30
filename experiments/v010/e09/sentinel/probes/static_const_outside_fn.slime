@@ -1,0 +1,4 @@
+@copy
+struct S { x: u32 }
+pub const SPAN_DUMMY: S = S { x: 0u32 }
+test "const" { assert SPAN_DUMMY.x == 0u32 }

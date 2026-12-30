@@ -1,0 +1,4 @@
+pub fn main() uses { Process } {
+    let arg = Process.arg(0u32)
+    assert arg.len() <= 1048576usize
+}

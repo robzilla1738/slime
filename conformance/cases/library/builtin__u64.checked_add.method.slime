@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2u64).checked_add(3u64).unwrap() == 5u64
+}

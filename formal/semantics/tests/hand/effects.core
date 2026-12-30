@@ -1,0 +1,7 @@
+(program
+  (fn ticker () -> Int
+    (clock))
+  (pub fn step () -> Int (uses Clock)
+    (add (clock) 1))
+  (fn probe () -> Int
+    (add (call ticker) (call step))))

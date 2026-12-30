@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0i8).leading_zeros() > 0u32
+}

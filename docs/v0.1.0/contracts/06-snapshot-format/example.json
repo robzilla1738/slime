@@ -1,0 +1,118 @@
+{
+  "input": {
+    "contract": "slime.snapshot",
+    "encoding": "binary",
+    "version": 1,
+    "payload": {
+      "world_type": "GameWorld",
+      "value": {
+        "kind": "struct",
+        "fields": [
+          {"name": "flags", "value": {"kind": "bool", "value": true}},
+          {"name": "name", "value": {"kind": "string", "value": "slime"}},
+          {"name": "ratio", "value": {"kind": "f32", "bits": "0xbf800000"}},
+          {"name": "score", "value": {"kind": "i32", "value": 42}},
+          {"name": "tag", "value": {"kind": "u64", "value": "18446744073709551615"}},
+          {
+            "name": "vec",
+            "value": {
+              "kind": "array",
+              "items": [
+                {"kind": "i32", "value": 1},
+                {"kind": "i32", "value": 2},
+                {"kind": "i32", "value": 3}
+              ]
+            }
+          }
+        ]
+      },
+      "tables": [
+        {
+          "name": "players",
+          "columns": [
+            {"name": "active", "ty": "bool", "cells": [{"kind": "bool", "value": true}, {"kind": "bool", "value": false}]},
+            {"name": "id", "ty": "u64", "cells": [{"kind": "u64", "value": "7"}, {"kind": "u64", "value": "9"}]},
+            {"name": "score", "ty": "i32", "cells": [{"kind": "i32", "value": 10}, {"kind": "i32", "value": 20}]}
+          ],
+          "generations": [1, 2, 3],
+          "free_list": [2]
+        },
+        {
+          "name": "zones",
+          "columns": [
+            {"name": "hp", "ty": "i32", "cells": [{"kind": "i32", "value": 100}]}
+          ],
+          "generations": [1],
+          "free_list": []
+        }
+      ]
+    }
+  },
+  "expected": {
+    "contract": "slime.snapshot",
+    "encoding": "binary",
+    "version": 1,
+    "payload": {
+      "world_type": "GameWorld",
+      "value": {
+        "kind": "struct",
+        "fields": [
+          {"name": "flags", "value": {"kind": "bool", "value": true}},
+          {"name": "name", "value": {"kind": "string", "value": "slime"}},
+          {"name": "ratio", "value": {"kind": "f32", "bits": "0xbf800000"}},
+          {"name": "score", "value": {"kind": "i32", "value": 42}},
+          {"name": "tag", "value": {"kind": "u64", "value": "18446744073709551615"}},
+          {
+            "name": "vec",
+            "value": {
+              "kind": "array",
+              "items": [
+                {"kind": "i32", "value": 1},
+                {"kind": "i32", "value": 2},
+                {"kind": "i32", "value": 3}
+              ]
+            }
+          }
+        ]
+      },
+      "tables": [
+        {
+          "name": "players",
+          "columns": [
+            {"name": "active", "ty": "bool", "cells": [{"kind": "bool", "value": true}, {"kind": "bool", "value": false}]},
+            {"name": "id", "ty": "u64", "cells": [{"kind": "u64", "value": "7"}, {"kind": "u64", "value": "9"}]},
+            {"name": "score", "ty": "i32", "cells": [{"kind": "i32", "value": 10}, {"kind": "i32", "value": 20}]}
+          ],
+          "generations": [1, 2, 3],
+          "free_list": [2]
+        },
+        {
+          "name": "zones",
+          "columns": [
+            {"name": "hp", "ty": "i32", "cells": [{"kind": "i32", "value": 100}]}
+          ],
+          "generations": [1],
+          "free_list": []
+        }
+      ]
+    }
+  },
+  "negative_wire": [],
+  "negative_input": [
+    {
+      "name": "unsorted_struct_fields",
+      "patch": [{"path": ["payload", "value", "fields", 0, "name"], "value": "zzz"}],
+      "expect_error": "E_SNAPSHOT_CANONICAL"
+    },
+    {
+      "name": "free_list_out_of_range",
+      "patch": [{"path": ["payload", "tables", 0, "free_list", 0], "value": 3}],
+      "expect_error": "E_SNAPSHOT_TABLE"
+    },
+    {
+      "name": "i32_out_of_range",
+      "patch": [{"path": ["payload", "value", "fields", 3, "value", "value"], "value": 9999999999}],
+      "expect_error": "E_SNAPSHOT_RANGE"
+    }
+  ]
+}

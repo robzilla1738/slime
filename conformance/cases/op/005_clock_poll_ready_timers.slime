@@ -1,0 +1,6 @@
+pub fn main() uses { Clock } {
+    let dl = Clock.deadline_after_ns(0u64)
+    let timer = Clock.sleep_until_ns(dl)
+    assert timer > 0u64
+    let _ = Clock.poll_ready_timers()
+}

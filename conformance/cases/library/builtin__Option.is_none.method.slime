@@ -1,0 +1,6 @@
+pub fn main() {
+    let x: Option<i32> = None
+    assert x.is_none()
+    let y: Option<i32> = Some(7)
+    assert !y.is_none()
+}

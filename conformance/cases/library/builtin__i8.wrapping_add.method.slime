@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2i8).wrapping_add(3i8) == 5i8
+}

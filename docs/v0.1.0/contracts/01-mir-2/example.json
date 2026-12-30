@@ -1,0 +1,162 @@
+{
+  "input": {
+    "module": "demo",
+    "function": {
+      "name": "answer",
+      "params": [],
+      "ret": "i32",
+      "expr": {"kind": "add", "lhs": 40, "rhs": 2}
+    }
+  },
+  "expected": {
+    "verified": true,
+    "module": "demo",
+    "entry": "answer",
+    "signature": "() -> i32",
+    "value": 42,
+    "instruction_count": 4
+  },
+  "negative_wire": [
+    {
+      "name": "dangling_local",
+      "patch": [{"path": ["payload", "functions", 0, "blocks", 0, "terminator", "value", "place", "local"], "value": 99}],
+      "expect_error": "E_MIR_LOCAL"
+    },
+    {
+      "name": "dangling_entry_block",
+      "patch": [{"path": ["payload", "functions", 0, "entry_block"], "value": 5}],
+      "expect_error": "E_MIR_BLOCK"
+    },
+    {
+      "name": "assignment_type_mismatch",
+      "patch": [{"path": ["payload", "functions", 0, "locals", 1, "ty"], "value": "bool"}],
+      "expect_error": "E_MIR_TYPE"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "unknown_operator",
+      "patch": [{"path": ["function", "expr", "kind"], "value": "xor"}],
+      "expect_error": "E_MIR_LOWER"
+    }
+  ],
+  "conversion": {
+    "fixture": "fixture.v1.json",
+    "expect": {
+      "verified": true,
+      "module": "demo",
+      "entry": "answer",
+      "signature": "() -> i32",
+      "value": 42
+    }
+  },
+  "extra_cases": [
+    {
+      "name": "nop_statement",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "functions",
+            0,
+            "blocks",
+            0,
+            "statements"
+          ],
+          "value": [
+            {
+              "kind": "assign",
+              "place": {
+                "local": 1,
+                "projections": []
+              },
+              "rvalue": {
+                "kind": "use",
+                "operand": {
+                  "kind": "const",
+                  "value": {
+                    "kind": "i32",
+                    "value": 40
+                  }
+                }
+              },
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            },
+            {
+              "kind": "assign",
+              "place": {
+                "local": 2,
+                "projections": []
+              },
+              "rvalue": {
+                "kind": "use",
+                "operand": {
+                  "kind": "const",
+                  "value": {
+                    "kind": "i32",
+                    "value": 2
+                  }
+                }
+              },
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            },
+            {
+              "kind": "nop",
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            },
+            {
+              "kind": "assign",
+              "place": {
+                "local": 0,
+                "projections": []
+              },
+              "rvalue": {
+                "kind": "binary",
+                "op": "add",
+                "lhs": {
+                  "kind": "copy",
+                  "place": {
+                    "local": 1,
+                    "projections": []
+                  }
+                },
+                "rhs": {
+                  "kind": "copy",
+                  "place": {
+                    "local": 2,
+                    "projections": []
+                  }
+                }
+              },
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 0
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "verified": true,
+        "module": "demo",
+        "entry": "answer",
+        "signature": "() -> i32",
+        "value": 42,
+        "instruction_count": 5
+      }
+    }
+  ]
+}

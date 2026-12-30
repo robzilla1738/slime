@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (9u64).clamp(0u64, 5u64) == 5u64
+}

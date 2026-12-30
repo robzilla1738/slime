@@ -1,0 +1,5 @@
+@!trusted
+extern "c" fn slime_peek8(address: usize) -> u8;
+pub fn main() {
+    assert 1i32 == 1i32
+}

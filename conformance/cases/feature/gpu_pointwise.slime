@@ -1,0 +1,7 @@
+@cpu_gpu
+fn integrate(x: f32, velocity: f32, @uniform dt: f32) -> f32 {
+    x + velocity * dt
+}
+pub fn main() {
+    assert integrate(1.0f32, 2.0f32, 0.25f32) == 1.5f32
+}

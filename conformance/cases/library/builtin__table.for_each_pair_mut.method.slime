@@ -1,0 +1,2 @@
+@copy struct Row { v: i32 }
+pub fn main() { let mut t = table.<Row>.new(); let _ = t.insert(Row { v: 1 }); let _ = t.insert(Row { v: 2 }); t.for_each_pair_mut(|mut a, mut b| { a.v = a.v + b.v }) }

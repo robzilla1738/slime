@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7isize).to_u64() == 7u64
+}

@@ -1,0 +1,8 @@
+@linear
+struct Tx { id: i64 }
+pub fn bad(early: bool) -> Result<i64, i32> {
+    let tx = Tx { id: 1i64 }
+    if early { return Err(-1) }
+    let Tx { id } = tx
+    Ok(id)
+}

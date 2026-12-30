@@ -1,0 +1,14 @@
+git_head=bf1c3211e817c79216d6d8499f731cb250f47bd0
+git_status_porcelain:
+?? docs/v0.1.0/evidence/orders/E07/
+platform=Darwin 27.3.0 arm64
+cpu=Apple M1 Pro
+ncpu=10
+source_sha256:
+bf371e84fd8d17a9def6a0ad755f30017d22bd1fe7d3a678455956a3e730bed4  world.h
+80b4fe0a13ce48f20f23d1f84eb871773403422f0eaf6ab6bdae98349e5d6bf7  scalar.c
+bf4594c0b2c429d0100b57b8e70391793b7e6d637a73ec162bb13b6bbaa3692c  packed.c
+272f1f1ce50f28fbe99d77d276c461badd8d8b25701916f9733d509e986cbf71  main.c
+1b7f17d94ff59ed1795818675feae0f8d26096f17f9263b6ee5295721ef51ede  build.sh
+323b874a730c54b85b14b822a47e460a73a55e16d6b3a6789672638e85ea752d  check_asm.sh
+e14027f337cd3b7b07ec18aaf2d1ac471c8e5d373e4671179620b0f85a6ebd6e  run_experiment.sh

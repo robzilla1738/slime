@@ -1,0 +1,11 @@
+@copy
+struct Copyable { x: i32 }
+struct Owned { s: String }
+pub fn main() {
+    let a = Copyable { x: 1 }
+    let b = a
+    assert a.x == 1 && b.x == 1
+    let o = Owned { s: String.from("hi") }
+    let p = o
+    assert p.s == "hi"
+}

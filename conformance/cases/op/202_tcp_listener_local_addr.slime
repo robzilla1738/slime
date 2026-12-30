@@ -1,0 +1,10 @@
+fn run() -> bool uses { Net, Clock } {
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(v) => v, Err(_) => { return false } }
+    let addr = match listener.local_addr() { Ok(v) => v, Err(_) => { let _ = listener.close(); return false } }
+    assert addr.port() > 0u32
+    assert match listener.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Net, Clock } {
+    assert run()
+}

@@ -1,0 +1,6 @@
+fn f(o: Option<String>) -> usize {
+    let mut n = 0usize
+    if let Some(s) = o { n = s.len() }
+    if let Some(s2) = o { n += s2.len() }
+    n
+}

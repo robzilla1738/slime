@@ -1,0 +1,9 @@
+@!budget(binary_kb <= 512)
+@export("main")
+pub fn main() -> i32 {
+    assert step(41) == 42
+    0
+}
+@export("conformance_step")
+@no_alloc
+pub fn step(x: i32) -> i32 { x + 1i32 }

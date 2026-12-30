@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("  hi")
+    assert text.trim_start() == "hi"
+}

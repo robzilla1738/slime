@@ -1,0 +1,4 @@
+pub fn main() {
+    let s = Shared.new(42)
+    assert s.get() == 42
+}

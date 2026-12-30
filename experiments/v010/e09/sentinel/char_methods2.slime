@@ -1,0 +1,7 @@
+test "char probes 2" {
+    let c = 'a'
+    let x = c.to_u32()
+    assert x == 97u32
+    let b = 53u8
+    assert b.is_ascii_digit()
+}

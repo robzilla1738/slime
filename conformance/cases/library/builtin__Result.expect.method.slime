@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Result<i32, str> = Ok(11)
+    assert a.expect("boom") == 11
+}

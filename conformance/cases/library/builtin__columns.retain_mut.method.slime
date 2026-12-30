@@ -1,0 +1,2 @@
+@copy struct Row { v: i32 }
+pub fn main() { let mut c = columns.<Row>.new(); c.push(Row { v: 1 }); c.retain_mut(|mut r| r.v > 2); assert c.is_empty() }

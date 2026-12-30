@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "slime-e04-edit-cache"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+slime-diagnostics = { path = "../../../crates/slime-diagnostics" }
+slime-syntax = { path = "../../../crates/slime-syntax" }
+slime-hir = { path = "../../../crates/slime-hir" }
+slime-check = { path = "../../../crates/slime-check" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

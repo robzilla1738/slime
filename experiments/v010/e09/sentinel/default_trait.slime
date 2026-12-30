@@ -1,0 +1,9 @@
+@copy
+struct S { x: i32 }
+impl Default for S {
+    fn default() -> S { S { x: 7 } }
+}
+test "default trait" {
+    let s = S.default()
+    assert s.x == 7
+}

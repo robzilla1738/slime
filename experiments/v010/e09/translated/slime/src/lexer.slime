@@ -1,0 +1,974 @@
+//! Lossless lexer for Slime producing exact byte spans and preserved trivia.
+
+use crate.diag.{Diagnostic, DiagnosticBag, FileId, Span}
+
+use crate.token.{IntBase, Token, TokenKind, Trivia, TriviaKind}
+
+/// Output of lexing a single Slime source file.
+@derive(Clone) 
+pub struct LexResult {
+    /// Non-trivia tokens terminated by a single [`TokenKind::Eof`] token whose
+    /// `leading_trivia` captures any trailing whitespace or comments.
+    pub tokens: Vec<Token>,
+    /// Diagnostics emitted during lexing (never causes a panic).
+    pub diagnostics: DiagnosticBag,
+}
+
+/// Lexes a Slime source string into tokens with exact spans and preserved trivia.
+pub fn lex(file: FileId, source: str) -> LexResult {
+    lex_from(file, source, 0)
+}
+
+/// Start at a known token boundary, retaining absolute source offsets.
+pub fn lex_from(file: FileId, source: str, start: usize) -> LexResult {
+    let mut lexer = Lexer.new(file, source);
+    lexer.pos = start;
+    let tokens = lexer.run();
+    LexResult {
+        tokens,
+        diagnostics: lexer.diagnostics,
+    }
+}
+
+view struct Lexer {
+    file: FileId,
+    source:  str,
+    pos: usize,
+    diagnostics: DiagnosticBag,
+}
+
+impl Lexer {
+    fn new(file: FileId, source: str) -> Lexer from source {
+        Lexer {
+            file,
+            source,
+            pos: 0,
+            diagnostics: DiagnosticBag.new(),
+        }
+    }
+
+    
+    fn rest(self) -> str from self {
+        self.source[self.pos..self.source.len()]
+    }
+
+    
+    fn peek(self) -> Option<char> {
+        let cs = self.rest().chars()
+        if cs.len() > 0usize { Some(cs[0usize]) } else { None }
+    }
+
+    
+    fn peek_second(self) -> Option<char> {
+        let mut chars = self.rest().chars();
+        let _ = chars.next()?;
+        chars.next()
+    }
+
+    
+    fn peek_third(self) -> Option<char> {
+        let mut chars = self.rest().chars();
+        let _ = chars.next()?;
+        let _ = chars.next()?;
+        chars.next()
+    }
+
+    
+    fn bump(mut self) -> Option<char> {
+        let ch = match self.peek() {
+            Some(c) => c,
+            None => return None,
+        }
+        self.pos += char_len(ch)
+        Some(ch)
+    }
+
+    
+    fn eat(mut self, expected: char) -> bool {
+        match self.peek() {
+            Some(c) if c == expected => {
+                self.pos += char_len(expected)
+                true
+            },
+            _ => false,
+        }
+    }
+
+    
+    fn span_from(self, start: usize) -> Span {
+        Span.from_usize(self.file, start, self.pos)
+    }
+
+    fn run(mut self) -> Vec<Token> {
+        let mut tokens = Vec.new();
+        loop {
+            let (leading_trivia, has_newline_before) = self.scan_trivia();
+            let start = self.pos;
+            let ch = match self.peek() {
+                Some(c) => c,
+                None => {
+                    tokens.push(Token {
+                        kind: TokenKind.Eof,
+                        span: self.span_from(start),
+                        leading_trivia,
+                        has_newline_before,
+                    });
+                    break
+                },
+            }
+
+            let kind = self.scan_token(ch, start);
+            let span = self.span_from(start);
+            tokens.push(Token {
+                kind,
+                span,
+                leading_trivia,
+                has_newline_before,
+            });
+        }
+        tokens
+    }
+
+    fn scan_trivia(mut self) -> (Vec<Trivia>, bool) {
+        let mut trivia = Vec.new();
+        let mut has_newline = false;
+
+        while let Some(ch) = self.peek() {
+            let start = self.pos;
+            if ch == '\n' {
+                let _ = self.bump();
+                has_newline = true;
+                trivia.push(Trivia {
+                    kind: TriviaKind.Newline,
+                    span: self.span_from(start),
+                    text: String.from("\n"),
+                });
+            } else if ch == '\r' {
+                let _ = self.bump();
+                let _ = self.eat('\n');
+                has_newline = true;
+                let text = self.source[start..self.pos].to_string();
+                trivia.push(Trivia {
+                    kind: TriviaKind.Newline,
+                    span: self.span_from(start),
+                    text,
+                });
+            } else if is_unicode_ws(ch) {
+                while let Some(ws) = self.peek() {
+                    if ws == '\n' || ws == '\r' || !is_unicode_ws(ws) {
+                        break;
+                    }
+                    let _ = self.bump();
+                }
+                let text = self.source[start..self.pos].to_string();
+                trivia.push(Trivia {
+                    kind: TriviaKind.Whitespace,
+                    span: self.span_from(start),
+                    text,
+                });
+            } else if ch == '/' && self.peek_second() == Some('/') {
+                let kind = match self.peek_third() {
+                    Some('/') if (self.rest().as_bytes().len() <= 3usize || self.rest().as_bytes()[3usize] != 47u8) => {
+                        TriviaKind.DocComment
+                    }
+                    Some('!') => TriviaKind.InnerDocComment,
+                    _ => TriviaKind.LineComment,
+                };
+                while let Some(c) = self.peek() {
+                    if c == '\n' || c == '\r' {
+                        break;
+                    }
+                    let _ = self.bump();
+                }
+                let text = self.source[start..self.pos].to_string();
+                trivia.push(Trivia {
+                    kind,
+                    span: self.span_from(start),
+                    text,
+                });
+            } else if ch == '/' && self.peek_second() == Some('*') {
+                let saw_nl = self.scan_block_comment(start);
+                if saw_nl {
+                    has_newline = true;
+                }
+                let text = self.source[start..self.pos].to_string();
+                trivia.push(Trivia {
+                    kind: TriviaKind.BlockComment,
+                    span: self.span_from(start),
+                    text,
+                });
+            } else {
+                break;
+            }
+        }
+
+        (trivia, has_newline)
+    }
+
+    fn scan_block_comment(mut self, start: usize) -> bool {
+        let _ = self.bump(); // '/'
+        let _ = self.bump(); // '*'
+        let mut depth = 1usize;
+        let mut saw_newline = false;
+
+        while let Some(ch) = self.bump() {
+            if ch == '\n' || ch == '\r' {
+                saw_newline = true;
+            } else if ch == '/' && self.eat('*') {
+                depth += 1;
+            } else if ch == '*' && self.eat('/') {
+                depth -= 1;
+                if depth == 0 {
+                    return saw_newline;
+                }
+            }
+        }
+
+        let span = self.span_from(start);
+        self.diagnostics.push(
+            Diagnostic.error("unterminated block comment")
+                .with_code("E0002")
+                .with_primary(span, "missing closing `*/`")
+                .with_help("Slime supports nested `/* ... */` comments; ensure every `/*` is closed"),
+        );
+        saw_newline
+    }
+
+    fn scan_token(mut self, ch: char, start: usize) -> TokenKind {
+        if ch == 'r' && (match self.peek_second() { Some('"' | '#') => true, _ => false }) {
+            if let Some(raw) = self.try_scan_raw_string(start) {
+                return raw;
+            }
+        }
+        if is_ident_start(ch) {
+            return self.scan_ident_or_keyword(start);
+        }
+        if is_ascii_digit_char(ch) {
+            return self.scan_number(start);
+        }
+        if ch == '"' {
+            return self.scan_string(start);
+        }
+        if ch == '\'' {
+            return self.scan_char(start);
+        }
+
+        let _ = self.bump();
+        match ch {
+            '(' => TokenKind.LParen,
+            ')' => TokenKind.RParen,
+            '{' => TokenKind.LBrace,
+            '}' => TokenKind.RBrace,
+            '[' => TokenKind.LBracket,
+            ']' => TokenKind.RBracket,
+            ',' => TokenKind.Comma,
+            ';' => TokenKind.Semi,
+            '@' => {
+                if self.eat('!') {
+                    TokenKind.AtBang
+                } else {
+                    TokenKind.At
+                }
+            }
+            '?' => TokenKind.Question,
+            '~' => TokenKind.Tilde,
+            ':' => {
+                if self.eat(':') {
+                    let span = self.span_from(start);
+                    self.diagnostics.push(
+                        Diagnostic.error("`::` is not used in Slime")
+                            .with_code("E0008")
+                            .with_primary(span, "unexpected path separator `::`")
+                            .with_help("use `.` for all module paths, associated functions, and enum variants"),
+                    );
+                    TokenKind.Dot
+                } else {
+                    TokenKind.Colon
+                }
+            }
+            '.' => {
+                if self.eat('.') {
+                    if self.eat('=') {
+                        TokenKind.DotDotEq
+                    } else {
+                        TokenKind.DotDot
+                    }
+                } else {
+                    TokenKind.Dot
+                }
+            }
+            '+' => {
+                if self.eat('=') {
+                    TokenKind.PlusEq
+                } else {
+                    TokenKind.Plus
+                }
+            }
+            '-' => {
+                if self.eat('>') {
+                    TokenKind.Arrow
+                } else if self.eat('=') {
+                    TokenKind.MinusEq
+                } else {
+                    TokenKind.Minus
+                }
+            }
+            '*' => {
+                if self.eat('=') {
+                    TokenKind.StarEq
+                } else {
+                    TokenKind.Star
+                }
+            }
+            '/' => {
+                if self.eat('=') {
+                    TokenKind.SlashEq
+                } else {
+                    TokenKind.Slash
+                }
+            }
+            '%' => {
+                if self.eat('=') {
+                    TokenKind.PercentEq
+                } else {
+                    TokenKind.Percent
+                }
+            }
+            '=' => {
+                if self.eat('=') {
+                    TokenKind.EqEq
+                } else if self.eat('>') {
+                    TokenKind.FatArrow
+                } else {
+                    TokenKind.Eq
+                }
+            }
+            '!' => {
+                if self.eat('=') {
+                    TokenKind.BangEq
+                } else {
+                    TokenKind.Bang
+                }
+            }
+            '<' => {
+                if self.eat('<') {
+                    if self.eat('=') {
+                        TokenKind.ShlEq
+                    } else {
+                        TokenKind.Shl
+                    }
+                } else if self.eat('=') {
+                    TokenKind.LtEq
+                } else {
+                    TokenKind.Lt
+                }
+            }
+            '>' => {
+                if self.eat('>') {
+                    if self.eat('=') {
+                        TokenKind.ShrEq
+                    } else {
+                        TokenKind.Shr
+                    }
+                } else if self.eat('=') {
+                    TokenKind.GtEq
+                } else {
+                    TokenKind.Gt
+                }
+            }
+            '&' => {
+                if self.eat('&') {
+                    TokenKind.AmpAmp
+                } else if self.eat('=') {
+                    TokenKind.AmpEq
+                } else {
+                    TokenKind.Amp
+                }
+            }
+            '|' => {
+                if self.eat('|') {
+                    TokenKind.PipePipe
+                } else if self.eat('=') {
+                    TokenKind.PipeEq
+                } else {
+                    TokenKind.Pipe
+                }
+            }
+            '^' => {
+                if self.eat('=') {
+                    TokenKind.CaretEq
+                } else {
+                    TokenKind.Caret
+                }
+            }
+            other => {
+                let span = self.span_from(start);
+                self.diagnostics.push(
+                    Diagnostic.error("unexpected character `{other}`")
+                        .with_code("E0001")
+                        .with_primary(span, "unrecognized token"),
+                );
+                TokenKind.Error(other)
+            }
+        }
+    }
+
+    fn scan_ident_or_keyword(mut self, start: usize) -> TokenKind {
+        let _ = self.bump();
+        while let Some(ch) = self.peek() {
+            if is_ident_continue(ch) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+        let word = self.source[start..self.pos];
+        if word == "_" {
+            TokenKind.Underscore
+        } else if let Some(kw) = TokenKind.keyword(word) {
+            kw
+        } else {
+            TokenKind.Ident(word.to_string())
+        }
+    }
+
+    fn scan_number(mut self, start: usize) -> TokenKind {
+        // Check radix prefix for non-decimal integers.
+        if self.peek() == Some('0') {
+            match self.peek_second() {
+                Some('x' | 'X') => return self.scan_radix_int(start, IntBase.Hex),
+                Some('b' | 'B') => return self.scan_radix_int(start, IntBase.Binary),
+                Some('o' | 'O') => return self.scan_radix_int(start, IntBase.Octal),
+                _ => {}
+            }
+        }
+
+        while let Some(ch) = self.peek() {
+            if is_ascii_digit_char(ch) || ch == '_' {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+
+        let mut is_float = false;
+
+        // Fractional part: only when `.` is followed by an ASCII digit so
+        // `0..10`, `12..=14`, and `1.max(2)` remain distinct tokens.
+        if self.peek() == Some('.') && (match self.peek_second() { Some(c) => is_ascii_digit_char(c), None => false }) {
+            is_float = true;
+            let _ = self.bump(); // '.'
+            while let Some(ch) = self.peek() {
+                if is_ascii_digit_char(ch) || ch == '_' {
+                    let _ = self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Exponent part (`e`/`E` followed by optional `+`/`-` and digits).
+        if (match self.peek() { Some('e' | 'E') => true, _ => false }) {
+            is_float = true;
+            let _ = self.bump();
+            if (match self.peek() { Some('+' | '-') => true, _ => false }) {
+                let _ = self.bump();
+            }
+            let exp_start = self.pos;
+            while let Some(ch) = self.peek() {
+                if is_ascii_digit_char(ch) || ch == '_' {
+                    let _ = self.bump();
+                } else {
+                    break;
+                }
+            }
+            let exp_slice = self.source[exp_start..self.pos]
+            let mut exp_has_digit = false
+            for c in exp_slice.chars() {
+                if is_ascii_digit_char(c) { exp_has_digit = true }
+            }
+            if !exp_has_digit {
+                let span = self.span_from(start);
+                self.diagnostics.push(
+                    Diagnostic.error("expected at least one digit in floating-point exponent")
+                        .with_code("E0005")
+                        .with_primary(span, "incomplete exponent"),
+                );
+            }
+        }
+
+        let num_end = self.pos;
+        let text = self.source[start..self.pos].to_string();
+        let suffix = self.scan_numeric_suffix();
+        match suffix {
+            Some(suf) => {
+                let suffix_is_float = match suf.as_str() { "f32" | "f64" => true, _ => false };
+                if is_float || suffix_is_float {
+                    TokenKind.Float { text, suffix: Some(suf) }
+                } else {
+                    TokenKind.Int { base: IntBase.Decimal, text, suffix: Some(suf) }
+                }
+            },
+            None => {
+                if is_float {
+                    TokenKind.Float { text, suffix: None }
+                } else {
+                    TokenKind.Int { base: IntBase.Decimal, text, suffix: None }
+                }
+            },
+        }
+    }
+
+    fn scan_radix_int(mut self, start: usize, base: IntBase) -> TokenKind {
+        let _ = self.bump(); // '0'
+        let _ = self.bump(); // 'x'/'b'/'o'
+        let digits_start = self.pos;
+        let mut saw_digit = false;
+        let mut invalid_digit = None;
+
+        while let Some(ch) = self.peek() {
+            if ch == '_' {
+                let _ = self.bump();
+                continue;
+            }
+            let valid = match base {
+                IntBase.Binary => (match ch { '0' | '1' => true, _ => false }),
+                IntBase.Octal => is_octal_char(ch),
+                IntBase.Hex => is_ascii_hex_char(ch),
+                IntBase.Decimal => is_ascii_digit_char(ch),
+            };
+            if valid {
+                saw_digit = true;
+                let _ = self.bump();
+            } else if is_ascii_digit_char(ch) {
+                if invalid_digit.is_none() {
+                    invalid_digit = Some(ch);
+                }
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+
+        let text = self.source[digits_start..self.pos].to_string();
+        let suffix = self.scan_numeric_suffix();
+        let span = self.span_from(start);
+
+        if let Some(bad) = invalid_digit {
+            self.diagnostics.push(
+                Diagnostic.error("invalid digit `{bad}` for integer literal")
+                    .with_code("E0006")
+                    .with_primary(span, "not valid in {base.prefix()} literal"),
+            );
+        } else if !saw_digit {
+            self.diagnostics.push(
+                Diagnostic.error("expected digits after integer radix prefix")
+                    .with_code("E0006")
+                    .with_primary(span, "missing digits"),
+            );
+        }
+
+        TokenKind.Int { base, text, suffix }
+    }
+
+    fn scan_numeric_suffix(mut self) -> Option<String> {
+        let start = self.pos;
+        let first = self.peek()?;
+        if !is_ident_start(first) {
+            return None;
+        }
+        let _ = self.bump();
+        while let Some(ch) = self.peek() {
+            if is_ident_continue(ch) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+        let suf = self.source[start..self.pos];
+        Some(suf.to_string())
+    }
+
+    fn scan_string(mut self, start: usize) -> TokenKind {
+        let _ = self.bump(); // opening '"'
+        let mut value = String.new();
+        let mut closed = false;
+
+        while let Some(ch) = self.bump() {
+            match ch {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => {
+                    if let Some(escaped) = self.scan_escape(start) {
+                        value.push(escaped);
+                    }
+                }
+                other => value.push(other),
+            }
+        }
+
+        if !closed {
+            let span = self.span_from(start);
+            self.diagnostics.push(
+                Diagnostic.error("unterminated string literal")
+                    .with_code("E0003")
+                    .with_primary(span, "missing closing `\"`"),
+            );
+        }
+
+        TokenKind.String(value)
+    }
+
+    fn scan_char(mut self, start: usize) -> TokenKind {
+        let _ = self.bump(); // opening '\''
+        let value = match self.bump() {
+            Some('\\') => self.scan_escape(start).unwrap_or('\0'),
+            Some('\'') | None => {
+                let span = self.span_from(start);
+                self.diagnostics.push(
+                    Diagnostic.error("empty or unterminated character literal")
+                        .with_code("E0004")
+                        .with_primary(span, "expected a single character"),
+                );
+                return TokenKind.Char('\0');
+            }
+            Some(ch) => ch,
+        };
+
+        if !self.eat('\'') {
+            while let Some(ch) = self.peek() {
+                if ch == '\'' {
+                    let _ = self.bump();
+                    break;
+                }
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                let _ = self.bump();
+            }
+            let span = self.span_from(start);
+            self.diagnostics.push(
+                Diagnostic.error("unterminated or multi-character literal")
+                    .with_code("E0004")
+                    .with_primary(span, "expected closing `'` after one character"),
+            );
+        }
+
+        TokenKind.Char(value)
+    }
+
+    fn scan_escape(mut self, lit_start: usize) -> Option<char> {
+        let esc_start = self.pos.saturating_sub(1);
+        let ch = self.bump()?;
+        match ch {
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            '\\' => Some('\\'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '0' => Some('\0'),
+            'x' => {
+                let h1 = self.bump();
+                let h2 = self.bump();
+                let hex = match (h1, h2) {
+                    (Some(a), Some(b)) => {
+                        let mut s = String.with_capacity(2);
+                        s.push(a);
+                        s.push(b);
+                        match parse_hex_u32(s.as_str()) {
+                            Some(v) => if v <= 255u32 { Some(v.to_u8()) } else { None },
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match hex {
+                    Some(byte) if byte <= 0x7F => Some(byte.to_char()),
+                    _ => {
+                        let span = self.span_from(esc_start);
+                        self.diagnostics.push(
+                            Diagnostic.error("invalid `\\x` escape sequence")
+                                .with_code("E0007")
+                                .with_primary(
+                                    span,
+                                    "expected two hex digits in range 00..=7f",
+                                ),
+                        );
+                        None
+                    }
+                }
+            }
+            'u' => {
+                if !self.eat('{') {
+                    let span = self.span_from(esc_start);
+                    self.diagnostics.push(
+                        Diagnostic.error("invalid unicode escape sequence")
+                            .with_code("E0007")
+                            .with_primary(span, "expected `{{` after `\\u`"),
+                    );
+                    return None;
+                }
+                let hex_start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c == '}' || c == '\n' || c == '"' {
+                        break;
+                    }
+                    let _ = self.bump();
+                }
+                let hex = self.source[hex_start..self.pos].to_string();
+                let closed = self.eat('}');
+                let parsed = if closed && !hex.is_empty() && hex.len() <= 6 {
+                    match parse_hex_u32(hex.as_str()) {
+                        Some(v) => {
+                            if v <= 55295u32 || (v >= 57344u32 && v <= 1114111u32) {
+                                Some(scalar_to_char(v))
+                            } else {
+                                None
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if parsed.is_none() {
+                    let span = self.span_from(esc_start);
+                    self.diagnostics.push(
+                        Diagnostic.error("invalid unicode scalar escape")
+                            .with_code("E0007")
+                            .with_primary(
+                                span,
+                                "expected `\\u{{HEX}}` with a valid Unicode scalar value",
+                            ),
+                    );
+                }
+                parsed
+            }
+            other => {
+                let _ = lit_start;
+                let span = self.span_from(esc_start);
+                self.diagnostics.push(
+                    Diagnostic.error("unknown escape sequence `\\{other}`")
+                        .with_code("E0007")
+                        .with_primary(span, "unsupported escape"),
+                );
+                None
+            }
+        }
+    }
+    fn try_scan_raw_string(mut self, start: usize) -> Option<TokenKind> {
+        let saved = self.pos;
+        let _ = self.bump(); // 'r'
+        let mut hashes = 0usize;
+        while self.eat('#') {
+            hashes += 1;
+        }
+        if !self.eat('"') {
+            self.pos = saved;
+            return None;
+        }
+        let body_start = self.pos;
+        let mut closed = false;
+        let mut content_end = self.pos;
+
+        while let Some(ch) = self.bump() {
+            if ch == '"' {
+                let candidate_end = self.pos - 1;
+                let mut matched = 0usize;
+                while matched < hashes && self.eat('#') {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    content_end = candidate_end;
+                    closed = true;
+                    break;
+                }
+            }
+        }
+
+        if !closed {
+            content_end = self.pos;
+            let span = self.span_from(start);
+            self.diagnostics.push(
+                Diagnostic.error("unterminated raw string literal")
+                    .with_code("E0003")
+                    .with_primary(span, "missing closing quote and matching `#` delimiters"),
+            );
+        }
+
+        let value = self.source[body_start..content_end].to_string();
+        Some(TokenKind.RawString {
+            hashes: u8.try_from(hashes).unwrap_or(255u8),
+            value,
+        })
+    }
+}
+
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || is_ascii_alpha_char(ch)
+}
+
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || is_ascii_alnum_char(ch)
+}
+
+
+
+    
+
+fn is_octal_char(c: char) -> bool {
+    let v = c.to_u32()
+    v >= 48u32 && v <= 55u32
+}
+
+fn scalar_to_char(v: u32) -> char {
+    let mut s = String.new()
+    let _ = s.push_scalar(v)
+    let cs = s.chars()
+    cs[0usize]
+}
+
+fn parse_hex_u32(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize || b.len() > 8usize { return None }
+    let mut acc = 0u32
+    let mut i = 0usize
+    while i < b.len() {
+        let d = hex_digit_val(b[i])
+        if d < 0i32 { return None }
+        acc = acc * 16u32 + d.to_u32()
+        i += 1usize
+    }
+    Some(acc)
+}
+
+fn hex_digit_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+    else { -1i32 }
+}
+
+fn char_len(c: char) -> usize {
+    let v = c.to_u32()
+    if v < 128u32 { 1usize } else if v < 2048u32 { 2usize } else if v < 65536u32 { 3usize } else { 4usize }
+}
+
+fn is_ascii_digit_char(c: char) -> bool {
+    let v = c.to_u32()
+    v >= 48u32 && v <= 57u32
+}
+
+fn is_ascii_alpha_char(c: char) -> bool {
+    let v = c.to_u32()
+    (v >= 65u32 && v <= 90u32) || (v >= 97u32 && v <= 122u32)
+}
+
+fn is_ascii_alnum_char(c: char) -> bool {
+    is_ascii_alpha_char(c) || is_ascii_digit_char(c)
+}
+
+fn is_ascii_hex_char(c: char) -> bool {
+    let v = c.to_u32()
+    is_ascii_digit_char(c) || (v >= 65u32 && v <= 70u32) || (v >= 97u32 && v <= 102u32)
+}
+
+fn is_unicode_ws(c: char) -> bool {
+    let v = c.to_u32()
+    (v >= 9u32 && v <= 13u32) || v == 32u32 || v == 133u32 || v == 160u32
+        || v == 5760u32 || (v >= 8192u32 && v <= 8202u32) || v == 8232u32
+        || v == 8233u32 || v == 8239u32 || v == 8287u32 || v == 12288u32
+}
+
+fn kinds(src: str) -> (Vec<TokenKind>, usize) {
+    let res = lex(FileId.new(0u32), src)
+    let errs = res.diagnostics.error_count()
+    let mut k: Vec<TokenKind> = Vec.new()
+    let mut i = 0usize
+    while i < res.tokens.len() {
+        let kind = res.tokens[i].kind.clone()
+        if kind != TokenKind.Eof {
+            k.push(kind)
+        }
+        i += 1usize
+    }
+    (k, errs)
+}
+
+    test "lexes_nested_block_and_doc_comments" {
+        let src = "/// doc\n/* outer /* inner */ still outer */ fn main() // line\n{{}}";
+        let res = lex(FileId.new(0u32), src);
+        assert res.diagnostics.is_empty(), "unexpected diagnostics";
+        assert res.tokens[0].kind == TokenKind.Fn;
+        assert res.tokens[0].leading_trivia.len() == 4;
+        assert res.tokens[0].leading_trivia[0].kind == TriviaKind.DocComment;
+        assert res.tokens[0].leading_trivia[1].kind == TriviaKind.Newline;
+        assert res.tokens[0].leading_trivia[2].kind == TriviaKind.BlockComment;
+        assert res.tokens[0].leading_trivia[3].kind == TriviaKind.Whitespace;
+        assert res.tokens[4].has_newline_before;
+        assert res.tokens[4].kind == TokenKind.LBrace;
+    }
+
+    test "lexes_numbers_ranges_and_suffixes_accurately" {
+        let (k, errs) = kinds("0..10 12..=14 10u32 1.5f32 0xff_00 0b1010 0o755 1e-4 5.max");
+        assert errs == 0;
+        let expected = [
+                TokenKind.Int { base: IntBase.Decimal, text: String.from("0"), suffix: None },
+                TokenKind.DotDot,
+                TokenKind.Int { base: IntBase.Decimal, text: String.from("10"), suffix: None },
+                TokenKind.Int { base: IntBase.Decimal, text: String.from("12"), suffix: None },
+                TokenKind.DotDotEq,
+                TokenKind.Int { base: IntBase.Decimal, text: String.from("14"), suffix: None },
+                TokenKind.Int { base: IntBase.Decimal, text: String.from("10"), suffix: Some(String.from("u32")) },
+                TokenKind.Float { text: String.from("1.5"), suffix: Some(String.from("f32")) },
+                TokenKind.Int { base: IntBase.Hex, text: String.from("ff_00"), suffix: None },
+                TokenKind.Int { base: IntBase.Binary, text: String.from("1010"), suffix: None },
+                TokenKind.Int { base: IntBase.Octal, text: String.from("755"), suffix: None },
+                TokenKind.Float { text: String.from("1e-4"), suffix: None },
+                TokenKind.Int { base: IntBase.Decimal, text: String.from("5"), suffix: None },
+                TokenKind.Dot,
+                TokenKind.Ident(String.from("max")),
+            ];
+        assert k.len() == expected.len();
+        let mut i = 0usize;
+        while i < expected.len() {
+            assert k[i] == expected[i];
+            i += 1usize;
+        }
+    }
+
+    test "lexes_strings_escapes_and_reports_errors_without_panicking" {
+        let (k, errs) = kinds("\"hi\\n\\t\\x41\\u{{2603}}\" 'a' '\\''");
+        assert errs == 0;
+        let expected = [
+                TokenKind.String(String.from("hi\n\tA\u{2603}")),
+                TokenKind.Char('a'),
+                TokenKind.Char('\''),
+            ];
+        assert k.len() == expected.len();
+        let mut i = 0usize;
+        while i < expected.len() {
+            assert k[i] == expected[i];
+            i += 1usize;
+        }
+
+        for bad in [
+            "/* unclosed /* nested */",
+            "\"unterminated",
+            "\"bad \\q escape\"",
+            "0x 0b2 1e+",
+            "$",
+            "'ab'",
+            "''",
+            "\"\\u{{ZZZZ}}\"",
+        ] {
+            let res = lex(FileId.new(0u32), bad);
+            assert res.diagnostics.has_errors(), "expected error for: {bad}";
+        }
+    }
+
