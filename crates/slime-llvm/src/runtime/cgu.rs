@@ -223,6 +223,27 @@ pub fn partition_module_ir(
         fn_cross_unit[fi] = (0..count).any(|u| u != owner && unit_refs[u].contains(f.name));
     }
 
+    // Internal/private IR symbols do not belong to the C/libc linker namespace.
+    // Mangle them before promoting linkage so user names like `send` or `read`
+    // cannot hijack libc or runtime symbols across codegen units.
+    let mut taken: BTreeSet<String> = globals
+        .iter()
+        .map(|g| g.name.to_owned())
+        .chain(declares.iter().map(|d| d.name.to_owned()))
+        .chain(functions.iter().map(|f| f.name.to_owned()))
+        .collect();
+    let mut renames: BTreeMap<&str, String> = BTreeMap::new();
+    for (fi, f) in functions.iter().enumerate() {
+        if fn_cross_unit[fi] && f.is_internal {
+            renames.insert(f.name, allocate_promoted_name(f.name, &mut taken));
+        }
+    }
+    for (gi, g) in globals.iter().enumerate() {
+        if global_shared[gi] && g.is_internal {
+            renames.insert(g.name, allocate_promoted_name(g.name, &mut taken));
+        }
+    }
+
     let mut unit_fns: Vec<Vec<usize>> = vec![Vec::new(); count];
     for (fi, &u) in unit_of_fn.iter().enumerate() {
         unit_fns[u].push(fi);
@@ -243,23 +264,24 @@ pub fn partition_module_ir(
         for (gi, g) in globals.iter().enumerate() {
             if g.is_duplicable_const {
                 if unit_consts[u].contains(&gi) {
-                    out.push_str(g.line);
+                    out.push_str(&rewrite_symbols(g.line, &renames));
                     out.push('\n');
                 }
                 continue;
             }
             if global_owner[gi] == Some(u) {
-                if global_shared[gi] && g.is_internal {
-                    out.push_str(&promote_global_def(g.line, is_windows));
+                let def = if global_shared[gi] && g.is_internal {
+                    promote_global_def(g.line, is_windows)
                 } else {
-                    out.push_str(g.line);
-                }
+                    g.line.to_owned()
+                };
+                out.push_str(&rewrite_symbols(&def, &renames));
                 out.push('\n');
             } else if unit_refs[u].contains(g.name) {
                 let Some(ext) = global_to_extern(g.line, g.is_internal, is_windows) else {
                     return Ok(None);
                 };
-                out.push_str(&ext);
+                out.push_str(&rewrite_symbols(&ext, &renames));
                 out.push('\n');
             }
         }
@@ -272,7 +294,7 @@ pub fn partition_module_ir(
         for (fi, f) in functions.iter().enumerate() {
             if unit_of_fn[fi] != u && unit_refs[u].contains(f.name) {
                 let decl = define_to_declare(f.header, f.is_internal, is_windows);
-                out.push_str(&decl);
+                out.push_str(&rewrite_symbols(&decl, &renames));
                 out.push('\n');
             }
         }
@@ -281,13 +303,13 @@ pub fn partition_module_ir(
             let f = &functions[fi];
             if fn_cross_unit[fi] && f.is_internal {
                 let promoted = promote_define_header(f.header, is_windows);
-                out.push_str(&promoted);
+                out.push_str(&rewrite_symbols(&promoted, &renames));
                 out.push('\n');
                 if let Some(rest) = f.text.split_once('\n').map(|(_, r)| r) {
-                    out.push_str(rest);
+                    out.push_str(&rewrite_symbols(rest, &renames));
                 }
             } else {
-                out.push_str(&f.text);
+                out.push_str(&rewrite_symbols(&f.text, &renames));
             }
             out.push('\n');
         }
@@ -371,7 +393,7 @@ fn first_symbol(line: &str) -> Option<&str> {
     (len > 0).then_some(&line[start..start + len])
 }
 
-fn scan_refs<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
+fn scan_symbol_spans(text: &str, mut visit: impl FnMut(usize, usize)) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -396,7 +418,7 @@ fn scan_refs<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
                         end += 1;
                     }
                     if end < bytes.len() {
-                        out.insert(&text[start..end + 1]);
+                        visit(start, end + 1);
                         i = end + 1;
                     } else {
                         break;
@@ -410,7 +432,7 @@ fn scan_refs<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
                         end += 1;
                     }
                     if end > start {
-                        out.insert(&text[start..end]);
+                        visit(start, end);
                     }
                     i = end;
                 }
@@ -418,6 +440,53 @@ fn scan_refs<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
             _ => i += 1,
         }
     }
+}
+
+fn scan_refs<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
+    scan_symbol_spans(text, |start, end| {
+        out.insert(&text[start..end]);
+    });
+}
+
+fn rewrite_symbols<'a>(
+    text: &'a str,
+    renames: &BTreeMap<&str, String>,
+) -> std::borrow::Cow<'a, str> {
+    if renames.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    scan_symbol_spans(text, |start, end| {
+        let Some(new_name) = renames.get(&text[start..end]) else {
+            return;
+        };
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
+        buf.push_str(&text[copied..start]);
+        buf.push_str(new_name);
+        copied = end;
+    });
+    match out {
+        None => std::borrow::Cow::Borrowed(text),
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+    }
+}
+
+fn allocate_promoted_name(name: &str, taken: &mut BTreeSet<String>) -> String {
+    let (quote, raw) = name
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map_or(("", name), |inner| ("\"", inner));
+    let mut candidate = format!("{quote}__slime_cgu_{raw}{quote}");
+    let mut suffix = 1usize;
+    while !taken.insert(candidate.clone()) {
+        candidate = format!("{quote}__slime_cgu_{suffix}_{raw}{quote}");
+        suffix += 1;
+    }
+    candidate
 }
 
 fn replace_linkage(line: &str, old: &str, new: &str) -> Option<String> {
@@ -601,13 +670,70 @@ mod tests {
         assert_eq!(u2.len(), 4);
         let changed = (0..4).filter(|&i| u1[i] != u2[i]).count();
         assert_eq!(changed, 1, "editing one package must change exactly 1 unit");
-        assert!(u1.iter().any(|u| u.contains("@__slime_seq = hidden global i64 1, align 8")));
-        assert!(u1.iter().any(|u| u.contains("@__slime_seq = external hidden global i64, align 8")));
-        assert!(u1.iter().any(|u| u.contains("declare hidden i64 @__pkg_m")));
+        assert!(u1.iter().any(|u| u.contains("@__slime_cgu___slime_seq = hidden global i64 1, align 8")));
+        assert!(u1.iter().any(|u| u.contains("@__slime_cgu___slime_seq = external hidden global i64, align 8")));
+        assert!(u1.iter().any(|u| u.contains("declare hidden i64 @__slime_cgu___pkg_m")));
         assert_eq!(
-            u1.iter().map(|u| u.matches("declare hidden i64 @__pkg_m").count()).sum::<usize>(),
+            u1.iter().map(|u| u.matches("declare hidden i64 @__slime_cgu___pkg_m").count()).sum::<usize>(),
             3,
             "the 3 packages outside main's unit must have hidden cross-unit declares"
         );
+    }
+
+    #[test]
+    fn partition_mangles_promoted_internal_names_without_touching_externs_or_literals() {
+        let ir = "\
+source_filename = \"svc\"\n\
+target triple = \"x86_64-pc-linux-gnu\"\n\
+@errno = internal global i32 0, align 4\n\
+@.note = private unnamed_addr constant [7 x i8] c\"@send\\00\", align 1\n\
+declare i64 @recv(i32, ptr, i64, i32)\n\
+define internal void @send(ptr %p) nounwind #0 {\n\
+  ; keep @send comment untouched\n\
+  store i32 1, ptr @errno\n\
+  %n = call i64 @recv(i32 0, ptr %p, i64 1, i32 0)\n\
+  ret void\n\
+}\n\
+define internal void @\"close\"() nounwind #0 {\n\
+  %e = load i32, ptr @errno\n\
+  ret void\n\
+}\n\
+define internal void @send_reply() nounwind #0 {\n\
+  ret void\n\
+}\n\
+define internal void @__slime_cgu_send() nounwind #0 {\n\
+  ret void\n\
+}\n\
+define i32 @main() nounwind #0 {\n\
+  %g = load i32, ptr @errno\n\
+  call void @send(ptr @.note)\n\
+  call void @\"close\"()\n\
+  call void @send_reply()\n\
+  call void @__slime_cgu_send()\n\
+  ret i32 %g\n\
+}\n\
+attributes #0 = { \"target-cpu\"=\"x86-64\" }\n";
+        for is_windows in [false, true] {
+            let units = partition_module_ir(ir, 4, is_windows)
+                .expect("ok")
+                .expect("partitioned");
+            let joined = units.join("\n");
+            let vis = if is_windows { "" } else { "hidden " };
+            assert!(!joined.contains(&format!("define {vis}void @send(")), "{joined}");
+            assert!(!joined.contains(&format!("declare {vis}void @send(")), "{joined}");
+            assert!(!joined.contains(&format!("define {vis}void @\"close\"(")), "{joined}");
+            assert!(!joined.contains(&format!("@errno = {vis}global")), "{joined}");
+            assert!(joined.contains("declare i64 @recv(i32, ptr, i64, i32)"), "{joined}");
+            assert!(joined.contains("c\"@send\\00\""), "{joined}");
+            assert!(joined.contains("; keep @send comment untouched"), "{joined}");
+            assert!(joined.contains("@__slime_cgu_1_send("), "{joined}");
+            assert!(joined.contains("@\"__slime_cgu_close\"("), "{joined}");
+            assert!(joined.contains("@__slime_cgu_errno"), "{joined}");
+            // Same-unit `@send_reply` stays internal and is not partially rewritten by `@send`.
+            assert!(joined.contains("define internal void @send_reply()"), "{joined}");
+            assert!(joined.contains("call void @send_reply()"), "{joined}");
+            // Existing user symbol `@__slime_cgu_send` must not collide with promoted `@send`.
+            assert!(joined.contains("@__slime_cgu___slime_cgu_send("), "{joined}");
+        }
     }
 }
