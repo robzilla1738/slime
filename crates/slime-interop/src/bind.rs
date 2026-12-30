@@ -66,6 +66,10 @@ pub struct BindOptions {
     pub link_lib: Option<String>,
     /// Include declarations originating in transitively included system headers.
     pub allow_system_decls: bool,
+    /// Include sibling headers directly included by an umbrella header (e.g. `SDL3/SDL.h`
+    /// -> `SDL3/SDL_*.h`, or macOS `stdio.h` -> `_stdio.h`) without pulling unrelated
+    /// subdirectory or transitive system headers.
+    pub include_umbrella_siblings: bool,
     /// Emit `src/raw.slime` plus safe `pub fn` wrapper functions in `src/lib.slime`
     /// so untrusted consumers using `allow_trusted = true` never touch `Ptr<T>`/`MutPtr<T>`.
     pub emit_safe_wrappers: bool,
@@ -89,6 +93,7 @@ impl BindOptions {
             target_abi: TargetAbi::NATIVE64,
             link_lib: None,
             allow_system_decls: false,
+            include_umbrella_siblings: false,
             emit_safe_wrappers: false,
         }
     }
@@ -399,17 +404,51 @@ pub fn bind_header(opts: &BindOptions) -> Result<BoundResult, BindError> {
     let ast_json = run_clang_ast_json(opts)?;
     let macro_defs = run_clang_macros(opts).unwrap_or_default();
     let header_text = fs::read_to_string(header_path).unwrap_or_default();
-    let header_macro_names = collect_header_macro_names(&header_text);
+    let mut header_macro_names = collect_header_macro_names(&header_text);
 
     let long_is_64 = target_long_is_64(opts.target_abi, opts.target_triple.as_deref());
-    let mut bound = parse_clang_ast_json_with_long_width(
+    let explicit_siblings = if opts.include_umbrella_siblings {
+        collect_umbrella_siblings(header_path, &header_text, opts)
+    } else {
+        BTreeSet::new()
+    };
+    let mut bound = parse_clang_ast_json_with_siblings(
         &ast_json,
         &header_path.to_string_lossy(),
         &opts.package_name,
         opts.target_abi,
         opts.allow_system_decls,
         long_is_64,
+        &explicit_siblings,
     )?;
+
+    let mut active_siblings = explicit_siblings;
+    if !opts.allow_system_decls && !opts.include_umbrella_siblings && bound.functions.is_empty() {
+        let auto_siblings = collect_umbrella_siblings(header_path, &header_text, opts);
+        if !auto_siblings.is_empty() {
+            let expanded = parse_clang_ast_json_with_siblings(
+                &ast_json,
+                &header_path.to_string_lossy(),
+                &opts.package_name,
+                opts.target_abi,
+                false,
+                long_is_64,
+                &auto_siblings,
+            )?;
+            if !expanded.functions.is_empty()
+                || expanded.structs.len() > bound.structs.len()
+                || expanded.enums.len() > bound.enums.len()
+            {
+                bound = expanded;
+                active_siblings = auto_siblings;
+            }
+        }
+    }
+    for sib in &active_siblings {
+        if let Ok(sib_text) = fs::read_to_string(sib) {
+            header_macro_names.extend(collect_header_macro_names(&sib_text));
+        }
+    }
 
     let mut constants = extract_macro_constants(&macro_defs, &header_macro_names);
     let existing_consts: BTreeSet<String> = bound
@@ -540,6 +579,26 @@ fn parse_clang_ast_json_with_long_width(
     allow_system_decls: bool,
     long_is_64: bool,
 ) -> Result<BoundHeader, BindError> {
+    parse_clang_ast_json_with_siblings(
+        ast_json,
+        source_header,
+        package_name,
+        target_abi,
+        allow_system_decls,
+        long_is_64,
+        &BTreeSet::new(),
+    )
+}
+
+fn parse_clang_ast_json_with_siblings(
+    ast_json: &str,
+    source_header: &str,
+    package_name: &str,
+    target_abi: TargetAbi,
+    allow_system_decls: bool,
+    long_is_64: bool,
+    umbrella_siblings: &BTreeSet<PathBuf>,
+) -> Result<BoundHeader, BindError> {
     let root = Json::parse(ast_json).map_err(BindError::InvalidAstJson)?;
     let inner = root
         .get("inner")
@@ -595,7 +654,11 @@ fn parse_clang_ast_json_with_long_width(
         }
         let in_target = allow_system_decls
             || match &last_file {
-                Some(f) => header_matches(f, &target_key),
+                Some(f) => {
+                    header_matches(f, &target_key)
+                        || (!umbrella_siblings.is_empty()
+                            && umbrella_siblings.contains(&normalize_header_key(f)))
+                }
                 None => true,
             };
         if !in_target {
@@ -2381,6 +2444,259 @@ fn normalize_header_key(path: &str) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+fn collect_umbrella_siblings(
+    header_path: &Path,
+    header_text: &str,
+    opts: &BindOptions,
+) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let canon_hdr = normalize_header_key(&header_path.to_string_lossy());
+    let Some(hdr_dir) = canon_hdr.parent() else {
+        return out;
+    };
+    let mut search_roots = vec![hdr_dir.to_path_buf()];
+    if let Some(grand) = hdr_dir.parent() {
+        search_roots.push(grand.to_path_buf());
+    }
+    for dir in &opts.include_dirs {
+        search_roots.push(dir.clone());
+    }
+    if let Some(sysroot) = &opts.sysroot {
+        search_roots.push(sysroot.join("usr/include"));
+    } else if cfg!(target_os = "macos") {
+        if let Ok(o) = Command::new("xcrun").arg("--show-sdk-path").output() {
+            if o.status.success() {
+                let sdk = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                if !sdk.is_empty() {
+                    search_roots.push(PathBuf::from(sdk).join("usr/include"));
+                }
+            }
+        }
+    }
+    for line in header_text.lines() {
+        let t = line.trim_start();
+        let Some(after_hash) = t.strip_prefix('#') else {
+            continue;
+        };
+        let Some(rest) = after_hash.trim_start().strip_prefix("include") else {
+            continue;
+        };
+        let arg = rest.trim_start();
+        let inc_rel = if let Some(s) = arg.strip_prefix('"') {
+            s.split('"').next()
+        } else if let Some(s) = arg.strip_prefix('<') {
+            s.split('>').next()
+        } else {
+            None
+        };
+        let Some(inc_rel) = inc_rel.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        for root in &search_roots {
+            let candidate = root.join(inc_rel);
+            if !candidate.is_file() {
+                continue;
+            }
+            let canon_cand = normalize_header_key(&candidate.to_string_lossy());
+            // Strictly require same parent directory so `sub/api.h` never leaks into `api.h`.
+            if canon_cand != canon_hdr && canon_cand.parent() == Some(hdr_dir) {
+                out.insert(canon_cand);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Validates strict RFC 8259 JSON syntax (reused by `cpp_bind`).
+pub(crate) fn parse_json(src: &str) -> Result<Json, String> {
+    Json::parse(src)
+}
+
+/// Emits a C11 debug-build ownership-checker shim wired to `slime_ownership_debug.h`
+/// for the proposed ownership notes on every bound function in `bound`.
+pub fn emit_ownership_debug_shim(bound: &BoundHeader, include_header: &str) -> String {
+    let mut out = String::new();
+    let mut raw_guard = bound
+        .package_name
+        .to_ascii_uppercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    while raw_guard.contains("__") {
+        raw_guard = raw_guard.replace("__", "_");
+    }
+    let guard = format!("SLIME_OWN_DBG_{}_H", raw_guard.trim_matches('_'));
+    let _ = writeln!(out, "/* Generated debug ownership shim for `{}`. */", bound.package_name);
+    let _ = writeln!(out, "#ifndef {guard}");
+    let _ = writeln!(out, "#define {guard}");
+    let _ = writeln!(out, "#include \"{include_header}\"");
+    let _ = writeln!(out, "#include \"slime_ownership_debug.h\"");
+    out.push('\n');
+    for f in &bound.functions {
+        let is_dtor = bound.linear_handles.iter().any(|h| h.destructor == f.name);
+        let dtor_handle_ty = bound
+            .linear_handles
+            .iter()
+            .find(|h| h.destructor == f.name)
+            .map(|h| h.handle_type.as_str());
+        let is_ctor = bound
+            .linear_handles
+            .iter()
+            .any(|h| h.constructors.contains(&f.name));
+        if !is_ctor && !is_dtor && f.params.iter().all(|p| !matches!(p.ty, CType::Ptr { .. })) {
+            continue;
+        }
+        let note = propose_ownership_note(f, &bound.linear_handles);
+        let _ = writeln!(out, "/* ownership: {note} */");
+        let mut sig_params = vec!["SlimeOwnerTracker *tracker".to_owned(), "SlimeAbiError *out_err".to_owned()];
+        for (i, p) in f.params.iter().enumerate() {
+            if matches!(p.ty, CType::Ptr { .. }) {
+                sig_params.push(format!("const void *arg_{i}"));
+            }
+        }
+        if matches!(f.ret, CType::Ptr { .. }) {
+            sig_params.push("const void *ret_ptr".to_owned());
+        }
+        let _ = writeln!(
+            out,
+            "static inline int32_t slime_dbg_begin_{}({}) {{",
+            sanitize_ident(&f.name),
+            sig_params.join(", ")
+        );
+        out.push_str("    uint64_t tid = slime_owner_current_thread_id();\n");
+        out.push_str("    int32_t rc = SLIME_ABI_OK;\n");
+        let mut dtor_consumed = false;
+        for (i, p) in f.params.iter().enumerate() {
+            let matches_dtor_ty = dtor_handle_ty.is_some_and(|ht| {
+                matches!(&p.ty, CType::Ptr { pointee, const_pointee: false }
+                    if matches!(pointee.as_ref(), CType::Named(n) if n == ht))
+            });
+            match &p.ty {
+                CType::Ptr { const_pointee: false, .. } if is_dtor && !dtor_consumed && (i == 0 || matches_dtor_ty) => {
+                    dtor_consumed = true;
+                    let _ = writeln!(out, "    rc = slime_owner_consume(tracker, arg_{i}, 0u, tid, out_err);");
+                    out.push_str("    if (rc != SLIME_ABI_OK) return rc;\n");
+                }
+                CType::Ptr { pointee, const_pointee: false }
+                    if is_ctor && matches!(pointee.as_ref(), CType::Ptr { .. }) =>
+                {
+                    let _ = writeln!(out, "    /* owned_out_transfer: register *arg_{i} via slime_dbg_end_{} */", sanitize_ident(&f.name));
+                    let _ = writeln!(out, "    rc = slime_owner_borrow_begin(tracker, arg_{i}, 0u, 1, 0, tid, out_err);");
+                    out.push_str("    if (rc != SLIME_ABI_OK) return rc;\n");
+                }
+                CType::Ptr { const_pointee, .. } => {
+                    let mut_flag = if *const_pointee { 0 } else { 1 };
+                    let _ = writeln!(
+                        out,
+                        "    rc = slime_owner_borrow_begin(tracker, arg_{i}, 0u, {mut_flag}, 1, tid, out_err);"
+                    );
+                    out.push_str("    if (rc != SLIME_ABI_OK) return rc;\n");
+                }
+                _ => {}
+            }
+        }
+        if matches!(f.ret, CType::Ptr { const_pointee: false, .. }) && is_ctor {
+            out.push_str("    if (ret_ptr) {\n");
+            out.push_str("        rc = slime_owner_acquire(tracker, ret_ptr, 0u, tid, out_err);\n");
+            out.push_str("        if (rc != SLIME_ABI_OK) return rc;\n");
+            out.push_str("    }\n");
+        }
+        out.push_str("    return rc;\n}\n");
+        let _ = writeln!(
+            out,
+            "static inline void slime_dbg_end_{}({}) {{",
+            sanitize_ident(&f.name),
+            sig_params.join(", ")
+        );
+        out.push_str("    (void)tracker;\n");
+        out.push_str("    (void)out_err;\n");
+        out.push_str("    uint64_t tid = slime_owner_current_thread_id();\n");
+        out.push_str("    (void)tid;\n");
+        let mut dtor_skipped = false;
+        for (i, p) in f.params.iter().enumerate() {
+            let matches_dtor_ty = dtor_handle_ty.is_some_and(|ht| {
+                matches!(&p.ty, CType::Ptr { pointee, const_pointee: false }
+                    if matches!(pointee.as_ref(), CType::Named(n) if n == ht))
+            });
+            if matches!(&p.ty, CType::Ptr { const_pointee: false, .. }) && is_dtor && !dtor_skipped && (i == 0 || matches_dtor_ty) {
+                dtor_skipped = true;
+                let _ = writeln!(out, "    (void)arg_{i};");
+                continue;
+            }
+            if let CType::Ptr { pointee, const_pointee } = &p.ty {
+                let mut_flag = if *const_pointee { 0 } else { 1 };
+                let _ = writeln!(out, "    (void)slime_owner_borrow_end(tracker, arg_{i}, {mut_flag}, tid, NULL);");
+                if is_ctor && !*const_pointee && matches!(pointee.as_ref(), CType::Ptr { .. }) {
+                    let _ = writeln!(out, "    if (arg_{i}) {{ void *const *out_p = (void *const *)arg_{i}; if (*out_p) (void)slime_owner_acquire(tracker, *out_p, 0u, tid, NULL); }}");
+                }
+            }
+        }
+        if matches!(f.ret, CType::Ptr { .. }) {
+            out.push_str("    (void)ret_ptr;\n");
+        }
+        out.push_str("}\n\n");
+    }
+    let _ = writeln!(out, "#endif /* {guard} */");
+    out
+}
+
+/// Emits C11 strict-aliasing-safe (`memcpy`) typed accessor helpers for bound unions.
+pub fn emit_union_accessors(bound: &BoundHeader) -> String {
+    let mut out = String::from("#include <string.h>\n#include <stdint.h>\n\n");
+    for st in bound.structs.iter().filter(|s| s.is_union && !s.is_opaque) {
+        let size = st.layout.as_ref().map_or(1, |l| l.size.max(1));
+        let align = st.layout.as_ref().map_or(1, |l| l.align.max(1));
+        let uname = sanitize_ident(&st.name);
+        let _ = writeln!(out, "/* union `{}`: size={size}, align={align} */", st.name);
+        for f in &st.fields {
+            if let Some(c_ty) = ctype_to_c_scalar(&f.ty) {
+                let fname = sanitize_ident(&f.name);
+                let _ = writeln!(
+                    out,
+                    "static inline {c_ty} slime_union_{uname}_get_{fname}(const unsigned char bytes[{size}]) {{\n\
+                     \x20   {c_ty} v; memcpy(&v, bytes, sizeof(v) <= {size}u ? sizeof(v) : {size}u); return v;\n\
+                     }}\n\
+                     static inline void slime_union_{uname}_set_{fname}(unsigned char bytes[{size}], {c_ty} v) {{\n\
+                     \x20   if (sizeof(v) <= {size}u) memcpy(bytes, &v, sizeof(v));\n\
+                     }}"
+                );
+            }
+        }
+    }
+    out
+}
+
+fn ctype_to_c_scalar(ty: &CType) -> Option<&'static str> {
+    Some(match ty {
+        CType::Bool => "uint8_t",
+        CType::I8 => "int8_t",
+        CType::U8 => "uint8_t",
+        CType::I16 => "int16_t",
+        CType::U16 => "uint16_t",
+        CType::I32 => "int32_t",
+        CType::U32 => "uint32_t",
+        CType::I64 => "int64_t",
+        CType::U64 => "uint64_t",
+        CType::F32 => "float",
+        CType::F64 => "double",
+        CType::ISize => "ptrdiff_t",
+        CType::USize => "size_t",
+        _ => return None,
+    })
+}
+
+/// Renders explicit diagnostics for every skipped variadic C function.
+pub fn format_variadic_wrapper_notes(bound: &BoundHeader) -> String {
+    let mut out = String::new();
+    for sk in bound.skipped.iter().filter(|s| s.reason.contains("variadic")) {
+        let _ = writeln!(
+            out,
+            "variadic `{}`: {} — provide a fixed-arity C trampoline before calling from Slime",
+            sk.name, sk.reason
+        );
+    }
+    out
+}
+
 fn header_matches(file: &str, target_path: &Path) -> bool {
     let candidate = Path::new(file);
     let cand_has_dir = candidate.parent().is_some_and(|p| !p.as_os_str().is_empty());
@@ -2501,7 +2817,7 @@ fn to_pascal_case(s: &str) -> String {
 // --- Minimal zero-dependency RFC 8259 JSON parser (bounded recursion depth) ---
 
 #[derive(Clone, Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Num,
@@ -2525,28 +2841,28 @@ impl Json {
         Ok(v)
     }
 
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.get(key),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[Json]> {
+    pub(crate) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a.as_slice()),
             _ => None,
