@@ -30,7 +30,7 @@ impl Units {
             && !req.debug
             && req.target_cpu != TargetCpu::Native
         {
-            Self::cache(req).ok()
+            Self::cache(req, is_windows).ok()
         } else {
             None
         };
@@ -45,7 +45,7 @@ impl Units {
         }
     }
 
-    fn cache(req: &BuildRequest) -> io::Result<(PathBuf, Key)> {
+    fn cache(req: &BuildRequest, is_windows: bool) -> io::Result<(PathBuf, Key)> {
         let root = env::var_os("SLIME_CACHE_DIR")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/slime")))
@@ -56,10 +56,23 @@ impl Units {
         let project_hash = blake3::hash(project.as_os_str().as_encoded_bytes());
         let profile = if req.release { "rel" } else { "dev" };
         let opt = req.opt.map_or("default", slime_llvm::OptLevel::as_flag);
+        let mut cfg = blake3::Hasher::new();
+        for part in [
+            req.target_triple.unwrap_or(""),
+            &format!("{:?}", req.target_cpu),
+            if req.record { "rec" } else { "norec" },
+            if req.fault_inject { "fi" } else { "nofi" },
+            if is_windows { "win" } else { "unix" },
+        ] {
+            cfg.update(&(part.len() as u64).to_le_bytes());
+            cfg.update(part.as_bytes());
+        }
+        let cfg_hex = cfg.finalize().to_hex();
         let slot = format!(
-            "{}-{profile}-{}",
+            "{}-{profile}-{}-{}",
             &project_hash.to_hex()[..16],
-            opt.trim_start_matches('-')
+            opt.trim_start_matches('-'),
+            &cfg_hex[..8],
         );
         let root = root.join(slot);
         fs::create_dir_all(&root)?;
@@ -238,8 +251,28 @@ fn checksum(path: &Path, key: &blake3::Hash) -> io::Result<blake3::Hash> {
 const FORMAT: &[u8; 4] = b"SLZ1";
 const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 
+static NEXT_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn unique_tmp_path(target: &Path) -> PathBuf {
+    let seq = NEXT_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    target.with_extension(format!("{}.{nanos}.{seq}.tmp", std::process::id()))
+}
+
 fn restore(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
-    let mut file = File::open(path)?;
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(path)?;
     let mut format = [0; 4];
     file.read_exact(&mut format)?;
     if &format != FORMAT {
@@ -247,22 +280,31 @@ fn restore(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     }
     let mut expected = [0; 32];
     file.read_exact(&mut expected)?;
-    let mut decoder = ZlibDecoder::new(BufReader::new(file));
-    let len = io::copy(&mut decoder.by_ref().take(MAX_OBJECT + 1), &mut File::create(object)?)?;
-    if !(1..=MAX_OBJECT).contains(&len)
-        || decoder.total_in() + 36 != decoder.get_ref().get_ref().metadata()?.len()
-        || checksum(object, key)?.as_bytes() != &expected
-    {
-        return Err(io::ErrorKind::InvalidData.into());
+    let tmp = unique_tmp_path(object);
+    let result = (|| {
+        let mut decoder = ZlibDecoder::new(BufReader::new(file));
+        let mut out = File::create_new(&tmp)?;
+        let len = io::copy(&mut decoder.by_ref().take(MAX_OBJECT + 1), &mut out)?;
+        drop(out);
+        if !(1..=MAX_OBJECT).contains(&len)
+            || decoder.total_in() + 36 != decoder.get_ref().get_ref().metadata()?.len()
+            || checksum(&tmp, key)?.as_bytes() != &expected
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        fs::rename(&tmp, object)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    Ok(())
+    result
 }
 
 fn store(path: &Path, key: &blake3::Hash, object: &Path) -> io::Result<()> {
     if object.metadata()?.len() > MAX_OBJECT {
         return Ok(());
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = unique_tmp_path(path);
     let mut file = File::create_new(&tmp)?;
     let result = (|| {
         file.write_all(FORMAT)?;

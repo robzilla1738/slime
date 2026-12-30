@@ -1159,7 +1159,12 @@ fn registered_function_contract_matches(previous: &Function, registered: &Functi
         && previous.needs == registered.needs
         && previous.param_count == registered.param_count
         && previous.param_takes == registered.param_takes
-        && previous.carried_transfer == registered.carried_transfer
+        && previous.carried_transfer.len() == registered.carried_transfer.len()
+        && previous
+            .carried_transfer
+            .iter()
+            .zip(&registered.carried_transfer)
+            .all(|(a, b)| (&a.value, a.certainty, a.origin) == (&b.value, b.certainty, b.origin))
         && previous.narrow_views == registered.narrow_views
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io
