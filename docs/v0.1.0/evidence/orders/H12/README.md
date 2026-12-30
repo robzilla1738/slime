@@ -12,8 +12,20 @@
   (`crates/slime-llvm/src/driver.rs`, `runtime/*`, R19 evidence and
   `tools/tests/r19_review_mingw_compat.test.mjs`), none under
   `crates/slime-syntax/` or `crates/slime-hir/`.
-- Submitted HEAD is the evidence commit on top of `09b601c8` on branch
-  `v0.1.0/work/H12-split-the-parser-and-name-resolution`.
+- R19 reopen re-merge: `277f87ad33db70de63874a77c860d5663b1f65c0` merged into
+  the work branch as `ff3e0892`; that merge changed only
+  `crates/slime-cli/tests/owner_moves.rs`,
+  `crates/slime-llvm/tests/t18_asin_acos_parity.rs`, R19 evidence and
+  `tools/tests/r19_review_harness_fixes.test.mjs`, none under
+  `crates/slime-syntax/` or `crates/slime-hir/`. Re-merge validation reran
+  syntax+hir tests (all passed, `remerge-targeted-tests.log` SHA-256
+  `154e6b34a60d9ad5dc36267b77c817707765f781dee8958593ed54089392aa61`) and
+  both corpus digests (identical hashes below).
+- Submitted HEAD is the evidence commit above `ff3e0892` on branch
+  `v0.1.0/work/H12-split-the-parser-and-name-resolution` (the earlier
+  submission was `ba6bfdd3`; the reviewer's EOF-blank-line nit in
+  `crates/slime-syntax/tests/parser_fuzz.rs` is fixed without changing any
+  test expectation).
 - Host: macOS 27.3.1 arm64 (Mac17,6, Apple silicon, 18 cores), Darwin 27.3.0,
   hostname `BGM-D9NM7V4QQX`.
 - Toolchain: rustc/cargo 1.100.1 (`20ddd0171`, `3acc79c0c`), Homebrew clang
@@ -114,9 +126,10 @@ shasum -a 256 target/h12/corpus-baseline.tsv target/h12/corpus-final.tsv \
 
 - Deterministic token-soup/raw-character fuzzer, fixed seed `20261229`, both
   editions. A paired 10M-execution run gave identical checksums
-  (`000000000bb0858e`) for baseline and submitted binaries; paired 9-sample
+  (`000000000bb0858e`) for baseline and submitted binaries; paired 5-sample
   CPU medians were 33.980 s baseline vs 34.081 s after (+0.30%), wall medians
-  4.603 s vs 4.637 s (+0.74%) on a shared host.
+  from the same five paired runs 4.603 s vs 4.637 s (+0.74%) on a shared host;
+  a separate 9-sample wall-only pairing measured 4.571 s vs 4.372 s.
 - One billion execution run on the submitted build:
   `parser_fuzz iterations=1000000000 threads=8 seed=20261229
   checksum=0000000490b6cc81 seconds=409.118` with exit code 0; `/usr/bin/time
@@ -144,11 +157,10 @@ shasum -a 256 target/h12/corpus-baseline.tsv target/h12/corpus-final.tsv \
   `e924d75c29022748b6b85ab2fd363173e88fd9a0f1cacffcd0262e064390d236`).
   The failure was a timing/coalescing mismatch while eight other agents were
   compiling and testing on the same 18-core host (watch monitor observed a
-  partial batch); it is outside H12's owned paths. On the final merged tree
-  the same target passed 6/6 twice, including the isolated rerun
-  (`watch-repair-full-rerun.log` SHA-256
-  `15bed618743a5cf512c7e043c507923e05208d245342ddad29e015dbfc1bcd6a`;
-  isolated single-test log also passed).
+  partial batch); it is outside H12's owned paths. On the merged tree
+  the full target passed 6/6 (`watch-repair-full-rerun.log` SHA-256
+  `15bed618743a5cf512c7e043c507923e05208d245342ddad29e015dbfc1bcd6a`); an
+  isolated single-test rerun before that merge also passed.
 - Final merged tree targeted syntax+hir+stdlib tests passed
   (`b40689391a3dc8e9543f74b9d7aba1df79e0f485c87636feff11fb0c461fbc8d`).
 
