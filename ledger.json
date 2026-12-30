@@ -503,35 +503,6 @@
     "crates/slime-vm/src/value.rs",
     "docs/spec/01-grammar-and-types.md"
    ]
-  },
-  "T06": {
-   "agent": "t06-builder",
-   "branch": "v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents",
-   "since": "2026-12-30T07:56:26Z",
-   "until": "2026-12-30T20:13:53Z",
-   "writes": [
-    "crates/slime-cli/src/commands/check/mod.rs",
-    "crates/slime-cli/src/commands/fix/mod.rs",
-    "crates/slime-cli/src/commands/query/mod.rs",
-    "crates/slime-cli/src/context.rs",
-    "crates/slime-cli/src/context/facts.rs",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/src/mcp.rs",
-    "crates/slime-cli/src/watch_repair.rs",
-    "crates/slime-cli/tests/golden/commands/check/help.txt",
-    "crates/slime-cli/tests/golden/commands/lsp/json.txt",
-    "crates/slime-cli/tests/golden/commands/mcp/json.txt",
-    "crates/slime-cli/tests/golden/commands/query/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/t06_proof.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/lib.rs",
-    "crates/slime-db/src/queries.rs",
-    "crates/slime-db/src/workspace.rs",
-    "crates/slime-diagnostics",
-    "crates/slime-lsp",
-    "editors/vscode-slime/src/extension.js"
-   ]
   }
  },
  "held": {},
@@ -620,6 +591,37 @@
     "crates/slime-vm/src/tiered_hook.rs",
     "crates/slime-vm/src/vm.rs",
     "docs/v0.1.0/evidence/orders/B04/README.md"
+   ]
+  },
+  "T06": {
+   "agent": "t06-builder",
+   "branch": "v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents",
+   "commit": "7a636c74c176c39c9ee3288a63d2c88db18d1b7c",
+   "evidence": "docs/v0.1.0/evidence/orders/T06/README.md",
+   "since": "2026-12-30T07:56:26Z",
+   "submitted": "2026-12-30T08:46:27Z",
+   "writes": [
+    "crates/slime-cli/src/commands/check/mod.rs",
+    "crates/slime-cli/src/commands/fix/mod.rs",
+    "crates/slime-cli/src/commands/query/mod.rs",
+    "crates/slime-cli/src/context.rs",
+    "crates/slime-cli/src/context/facts.rs",
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/src/mcp.rs",
+    "crates/slime-cli/src/watch_repair.rs",
+    "crates/slime-cli/tests/golden/commands/check/help.txt",
+    "crates/slime-cli/tests/golden/commands/lsp/json.txt",
+    "crates/slime-cli/tests/golden/commands/mcp/json.txt",
+    "crates/slime-cli/tests/golden/commands/query/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/t06_proof.rs",
+    "crates/slime-db/src/index.rs",
+    "crates/slime-db/src/lib.rs",
+    "crates/slime-db/src/queries.rs",
+    "crates/slime-db/src/workspace.rs",
+    "crates/slime-diagnostics",
+    "crates/slime-lsp",
+    "editors/vscode-slime/src/extension.js"
    ]
   }
  }
