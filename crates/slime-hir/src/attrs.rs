@@ -55,6 +55,8 @@ pub struct ValidatedAttrs {
     pub is_params: bool,
     /// `@no_alloc` transitive zero-allocation contract.
     pub is_no_alloc: bool,
+    /// `@specialize` opt-in dedicated monomorphized copy bypassing layout sharing.
+    pub is_specialize: bool,
     /// `@fast_math` opt-in relaxed floating-point contraction/reassociation.
     pub is_fast_math: bool,
     /// `@on_cancel` cleanup method invoked when a task cancels holding a `@linear` value.
@@ -161,6 +163,10 @@ fn validate_for_site(
             "no_alloc" => {
                 require_no_args(attr, diagnostics);
                 out.is_no_alloc = true;
+            }
+            "specialize" => {
+                require_no_args(attr, diagnostics);
+                out.is_specialize = true;
             }
             "cpu_gpu" => {
                 require_no_args(attr, diagnostics);

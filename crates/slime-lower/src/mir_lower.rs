@@ -19,6 +19,8 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 
 use crate::BuildProfile;
 
+#[path = "generic_sharing.rs"]
+pub(crate) mod generic_sharing;
 #[path = "generic_structs.rs"]
 mod generic_structs;
 #[path = "iter/ranges.rs"]
@@ -80,6 +82,25 @@ pub fn lower_to_mir(
     lower_to_mir_with_profile(name, hir, check, BuildProfile::Dev)
 }
 
+/// Lowers checked Slime HIR into a [`slime_mir::Module`], returning its [`generic_sharing::SizeLedger`]
+/// and [`generic_sharing::DispatchReport`]. When `share_generics` is `true`, generic instantiations
+/// with identical layout and MIR behavior share one compiled body (except `@specialize` functions).
+pub fn lower_to_mir_with_sharing(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
+    share_generics: bool,
+) -> Result<(Module, generic_sharing::SizeLedger, generic_sharing::DispatchReport), Vec<Diagnostic>> {
+    let (module, _, ledger, dispatch) =
+        lower_to_mir_reusing_inner(name, hir, check, profile, None, None, Some(share_generics))?;
+    Ok((
+        module,
+        ledger.expect("ledger requested"),
+        dispatch.expect("dispatch report requested"),
+    ))
+}
+
 /// Lowers checked Slime HIR into a [`slime_mir::Module`] under an explicit [`BuildProfile`].
 ///
 /// Under [`BuildProfile::Release`], all `test` blocks are excluded and any non-test function
@@ -91,7 +112,9 @@ pub fn lower_to_mir_with_profile(
     check: &CheckResult,
     profile: BuildProfile,
 ) -> Result<Module, Vec<Diagnostic>> {
-    lower_to_mir_reusing(name, hir, check, profile, None).map(|(module, _)| module)
+    let share = std::env::var_os("SLIME_NO_GENERIC_SHARING").is_none();
+    lower_to_mir_reusing_inner(name, hir, check, profile, None, None, Some(share))
+        .map(|(module, _, _, _)| module)
 }
 
 /// Lowers checked Slime HIR into a [`slime_mir::Module`] with an explicit package root for `embed(...)`.
@@ -102,7 +125,9 @@ pub fn lower_to_mir_with_embed_root(
     profile: BuildProfile,
     embed_root: Option<std::path::PathBuf>,
 ) -> Result<Module, Vec<Diagnostic>> {
-    lower_to_mir_reusing_inner(name, hir, check, profile, None, embed_root).map(|(module, _)| module)
+    let share = std::env::var_os("SLIME_NO_GENERIC_SHARING").is_none();
+    lower_to_mir_reusing_inner(name, hir, check, profile, None, embed_root, Some(share))
+        .map(|(module, _, _, _)| module)
 }
 
 /// Previous verified revision and definitions whose HIR contracts were reused.
@@ -847,9 +872,11 @@ pub fn lower_to_mir_reusing(
     profile: BuildProfile,
     reuse: Option<&MirReuse<'_>>,
 ) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
-    lower_to_mir_reusing_inner(name, hir, check, profile, reuse, None)
+    lower_to_mir_reusing_inner(name, hir, check, profile, reuse, None, None)
+        .map(|(module, reused, _, _)| (module, reused))
 }
 
+#[allow(clippy::type_complexity)]
 fn lower_to_mir_reusing_inner(
     name: &str,
     hir: &HirModule,
@@ -857,7 +884,16 @@ fn lower_to_mir_reusing_inner(
     profile: BuildProfile,
     reuse: Option<&MirReuse<'_>>,
     embed_root: Option<std::path::PathBuf>,
-) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
+    share_generics: Option<bool>,
+) -> Result<
+    (
+        Module,
+        Vec<FuncId>,
+        Option<generic_sharing::SizeLedger>,
+        Option<generic_sharing::DispatchReport>,
+    ),
+    Vec<Diagnostic>,
+> {
     let mut ctx = MirLowerCtx::new(name, hir, check);
     ctx.profile = profile;
     ctx.embed_root = embed_root;
@@ -896,7 +932,23 @@ fn lower_to_mir_reusing_inner(
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
-    Ok((ctx.module, reused))
+    if let Some(enabled) = share_generics {
+        let specialized_fids: std::collections::HashSet<FuncId> = ctx
+            .specializations
+            .iter()
+            .filter(|(spec, _)| {
+                hir.fns
+                    .get(&spec.definition)
+                    .is_some_and(|f| f.attrs.is_specialize)
+            })
+            .map(|(_, &fid)| fid)
+            .collect();
+        let ledger =
+            generic_sharing::share_generic_bodies(&mut ctx.module, &specialized_fids, enabled);
+        let dispatch = generic_sharing::report_call_dispatch(&ctx.module);
+        return Ok((ctx.module, reused, Some(ledger), Some(dispatch)));
+    }
+    Ok((ctx.module, reused, None, None))
 }
 
 fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {

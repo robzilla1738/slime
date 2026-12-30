@@ -516,11 +516,19 @@ pub fn run_mut_captures() -> i32 {
 
 #[test]
 fn ticket02_negative_diagnostics() {
-    // 1. Type-level arithmetic expression in const generic arg rejected (E0320).
+    // 1. L04: valid const-generic arithmetic `1 + 2` is normalized and accepted;
+    // invalid arithmetic (division by zero / negative / overflow) is still rejected (E0320).
+    let ok_codes = check_error_codes(
+        r#"
+struct Ring<T, const N: usize> { buf: [T; N] }
+fn ok(r: Ring<f32, 1 + 2>) {}
+"#,
+    );
+    assert!(ok_codes.is_empty(), "expected valid const arithmetic accepted, got {ok_codes:?}");
     let codes = check_error_codes(
         r#"
 struct Ring<T, const N: usize> { buf: [T; N] }
-fn bad(r: Ring<f32, 1 + 2>) {}
+fn bad(r: Ring<f32, 1 / 0>) {}
 "#,
     );
     assert!(codes.iter().any(|c| c == "E0320"), "expected E0320, got {codes:?}");

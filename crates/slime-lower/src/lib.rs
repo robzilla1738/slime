@@ -18,9 +18,13 @@ pub use interop_lower::{inspect_type, lower_exports_to_interop, lower_to_interop
 pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,
     lower_to_mir_reusing, lower_to_mir_reusing_owned, lower_to_mir_reusing_same_bindings,
-    lower_to_mir_reusing_same_bindings_indexed,
-    lower_to_mir_with_embed_root, lower_to_mir_with_profile, snapshot_fn_meta, InPlaceMirOutcome, MirFnIndex, MirReuse,
-    MirReuseOwned, MirSameBindings, PrevFnMeta,
+    lower_to_mir_reusing_same_bindings_indexed, lower_to_mir_with_embed_root,
+    lower_to_mir_with_profile, lower_to_mir_with_sharing, snapshot_fn_meta, InPlaceMirOutcome,
+    MirFnIndex, MirReuse, MirReuseOwned, MirSameBindings, PrevFnMeta,
+};
+pub use mir_lower::generic_sharing::{
+    report_call_dispatch, share_generic_bodies, CallDispatchKind, CallDispatchSite, CopyReason,
+    DispatchReport, SizeLedger, SizeLedgerEntry,
 };
 
 use slime_check::{CheckResult, PointerWidth};

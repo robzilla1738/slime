@@ -4,6 +4,16 @@ use crate::forms::prelude::*;
 
 mod paths;
 
+fn const_len_has_param(expr: &ConstLenExpr) -> bool {
+    match expr {
+        ConstLenExpr::Param(_, _) => true,
+        ConstLenExpr::Lit(_) => false,
+        ConstLenExpr::Binary { lhs, rhs, .. } => {
+            const_len_has_param(lhs) || const_len_has_param(rhs)
+        }
+    }
+}
+
 impl<'a> LowerCtx<'a> {
     pub(crate) fn array_length(&mut self, expr: &Expr) -> Option<usize> {
         let scopes = &self.scopes;
@@ -34,7 +44,9 @@ impl<'a> LowerCtx<'a> {
 
     pub(crate) fn const_len_expr_from_ast(&mut self, expr: &Expr) -> Option<ConstLenExpr> {
         match &expr.kind {
-            ExprKind::Literal(Literal::Int { text, base, .. }) => {
+            ExprKind::Literal(Literal::Int { text, base, suffix })
+                if suffix.is_none() || suffix.as_deref() == Some("usize") =>
+            {
                 let val = usize::from_str_radix(&text.replace('_', ""), base.radix()).ok()?;
                 Some(ConstLenExpr::Lit(val))
             }
@@ -71,27 +83,17 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(crate) fn const_expr_has_param(expr: &ConstLenExpr) -> bool {
-        match expr {
-            ConstLenExpr::Lit(_) => false,
-            ConstLenExpr::Param(..) => true,
-            ConstLenExpr::Binary { lhs, rhs, .. } => {
-                Self::const_expr_has_param(lhs) || Self::const_expr_has_param(rhs)
-            }
-        }
-    }
-
     pub(crate) fn lower_const_array_len(&mut self, id: HirId, expr: &Expr) -> Option<usize> {
         if let Some((pidx, pname)) = self.const_param_from_expr(expr) {
             self.array_const_params.insert(id, (pidx, pname));
             return None;
         }
         if let Some(cexpr) = self.const_len_expr_from_ast(expr) {
-            if Self::const_expr_has_param(&cexpr) {
-                match cexpr.eval(&|_| None) {
-                    Ok(Some(n)) => return Some(n),
-                    Ok(None) => {
-                        self.array_const_exprs.insert(id, cexpr);
+            if const_len_has_param(&cexpr) {
+                match crate::normalize_const_len(&cexpr) {
+                    Ok(ConstLenExpr::Lit(n)) => return Some(n),
+                    Ok(norm) => {
+                        self.array_const_exprs.insert(id, norm);
                         return None;
                     }
                     Err(reason) => {
@@ -176,22 +178,59 @@ impl<'a> LowerCtx<'a> {
                         self.const_generic_args
                             .insert(aid, HirConstArg::Param(pidx, pname.clone()));
                         pname
-                    } else if matches!(e.kind, ExprKind::Literal(Literal::Int { .. })) {
-                        if let Some(n) = self.array_length(e) {
-                            self.const_generic_args.insert(aid, HirConstArg::Literal(n));
-                            n.to_string()
-                        } else {
-                            "{error}".to_owned()
+                    } else if let Some(cexpr) =
+                        self.const_len_expr_from_ast(e).filter(const_len_has_param)
+                    {
+                        match crate::normalize_const_len(&cexpr) {
+                            Ok(ConstLenExpr::Lit(n)) => {
+                                self.const_generic_args.insert(aid, HirConstArg::Literal(n));
+                                n.to_string()
+                            }
+                            Ok(ConstLenExpr::Param(pidx, pname)) => {
+                                self.const_generic_args
+                                    .insert(aid, HirConstArg::Param(pidx, pname.clone()));
+                                pname
+                            }
+                            Ok(norm) => {
+                                let label = norm.display();
+                                self.array_const_exprs.insert(aid, norm);
+                                label
+                            }
+                            Err(reason) => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!("invalid const generic argument: {reason}"))
+                                        .with_code("E0320")
+                                        .with_primary(e.span, reason),
+                                );
+                                "{error}".to_owned()
+                            }
                         }
                     } else {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "const generic argument must be an integer literal or forwarded const parameter",
+                        let scopes = &self.scopes;
+                        match self.constants.length(e, &|name| {
+                            matches!(
+                                scopes.iter().rev().find_map(|s| s.get(name)),
+                                Some(Resolution::Local(_))
                             )
-                            .with_code("E0320")
-                            .with_primary(e.span, "type-level arithmetic expressions are not supported in v0.4"),
-                        );
-                        "{error}".to_owned()
+                        }) {
+                            Ok(n) => {
+                                self.const_generic_args.insert(aid, HirConstArg::Literal(n));
+                                n.to_string()
+                            }
+                            Err(reason) => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "invalid const generic argument: {reason}"
+                                    ))
+                                    .with_code("E0320")
+                                    .with_primary(
+                                        e.span,
+                                        "expected integer constant or const-generic arithmetic",
+                                    ),
+                                );
+                                "{error}".to_owned()
+                            }
+                        }
                     };
                     HirType {
                         id: aid,

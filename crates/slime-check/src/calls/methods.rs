@@ -343,8 +343,12 @@ impl Checker<'_> {
                     } else {
                         raw_tid
                     };
-                    if !t10::implements_trait(self.hir, &resolved_v, target_tid)
-                        && resolved_v != Ty::Error
+                    if !t10::implements_trait_in_scope(
+                        self.hir,
+                        &resolved_v,
+                        target_tid,
+                        &self.active_type_param_bounds,
+                    ) && resolved_v != Ty::Error
                     {
                         let tname = self.hir.traits.get(&target_tid).map_or("?", |t| t.name.as_str());
                         self.diagnostics.push(
@@ -355,6 +359,20 @@ impl Checker<'_> {
                             .with_code("E0311")
                             .with_primary(args[0].span, format!("expected an implementor of `{tname}`")),
                         );
+                    }
+                    if let Some(diag) = t10::check_object_safety(self.hir, target_tid, call_span) {
+                        self.diagnostics.push(diag);
+                    }
+                    if resolved_v != Ty::Error {
+                        if let Some(diag) = t10::check_trait_object_transfer(
+                            self.hir,
+                            &resolved_v,
+                            target_tid,
+                            &self.active_type_param_bounds,
+                            call_span,
+                        ) {
+                            self.diagnostics.push(diag);
+                        }
                     }
                     self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
                     let out = Ty::BoxDyn(target_tid);
@@ -553,6 +571,24 @@ impl Checker<'_> {
             }
         }
 
+        // Opaque `-> impl Trait` returns expose only their declared trait bounds (and supertraits),
+        // regardless of whether the producer function has already been checked.
+        if let Some(bounds) = self.opaque_exprs.get(&base.id).cloned() {
+            let names = bounds.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>().join(" + ");
+            if let Some((trait_id, mid)) = self.resolve_trait_method_on_bounds(
+                &format!("opaque return type `impl {names}`"),
+                &bounds,
+                method,
+                method_span,
+                args,
+            ) {
+                return self.check_bounded_trait_method(
+                    call_id, base, &resolved, trait_id, mid, method, type_args, args, call_span,
+                );
+            }
+            return Ty::Error;
+        }
+
         // Trait-bounded generic type parameter method calls (`src.next_byte()` where `S: ByteSource`).
         if let Ty::TypeParam(tp_idx, ref tp_name) = resolved {
             if method == "clone"
@@ -567,44 +603,9 @@ impl Checker<'_> {
             if let Some((trait_id, mid)) =
                 self.resolve_type_param_trait_method(tp_idx, tp_name, method, method_span, args)
             {
-                if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
-                    self.record_call_edge(mid);
-                    if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
-                        self.mut_access_exprs.insert(base.id);
-                        self.check_receiver_mut_exclusivity(base, args, call_span);
-                        if let Some(root) = self.place_root_local(base) {
-                            self.invalidate_place_views(root, base, None, call_span);
-                        }
-                    } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
-                        if self.non_copy_index_ids.contains(&base.id) && !resolved.is_copy(self.hir) {
-                            self.diagnostics.push(
-                                Diagnostic::error("cannot copy non-Copy element out of collection")
-                                    .with_code("E0401")
-                                    .with_primary(base.span, "cannot pass non-Copy element by `take`"),
-                            );
-                        }
-                        self.mark_moved_if_non_copy(base, &resolved);
-                    }
-                    self.require_capabilities(&sig.needs, call_span);
-                    let sig = subst_trait_self_sig(&sig, trait_id, &resolved);
-                    let g_vars: Vec<Ty> = (0..sig.num_generics)
-                        .map(|i| {
-                            type_args
-                                .get(i)
-                                .map(|t| self.lower_hir_type(t))
-                                .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
-                        })
-                        .collect();
-                    self.check_call_against_sig(method, &sig, &g_vars, args, true, Some(base), call_span);
-                    self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
-                    self.call_trait_ids.insert(call_id, trait_id);
-                    if !g_vars.is_empty() {
-                        self.generic_call(call_id, mid, call_span, g_vars.clone());
-                    }
-                    let ret = subst_ty(&sig.ret, &g_vars);
-                    self.reject_t10_in_restricted_fn(&ret, call_span);
-                    return ret;
-                }
+                return self.check_bounded_trait_method(
+                    call_id, base, &resolved, trait_id, mid, method, type_args, args, call_span,
+                );
             }
             return Ty::Error;
         }
@@ -623,24 +624,79 @@ impl Checker<'_> {
             _ => (None, None),
         };
         if let Some((def_id, recv_args)) = recv_named {
+            let mut matched_trait_id = None;
             let resolved_mid = if let Some(&mid) =
                 self.hir.inherent_methods.get(&(def_id, method.to_owned()))
             {
+                Some(mid)
+            } else if let Some((tid, mid)) = self.hir.traits.contains_key(&def_id).then(|| {
+                let (tids, _) = crate::checker::traits::coherence::expand_trait_supertraits(self.hir, def_id);
+                tids.into_iter().find_map(|tid| {
+                    let tr = self.hir.traits.get(&tid)?;
+                    let mid = tr.methods.iter().copied().find(|m| {
+                        self.hir.fns.get(m).is_some_and(|f| f.name == method)
+                    })?;
+                    Some((tid, mid))
+                })
+            }).flatten() {
+                matched_trait_id = Some(tid);
                 Some(mid)
             } else if let Some(cands) =
                 self.hir.all_trait_impl_methods.get(&(def_id, method.to_owned()))
             {
                 if cands.len() > 1 {
-                    self.emit_ambiguous_trait_method(def_id, method, method_span, cands);
-                    for a in args {
-                        let _ = self.check_expr(&a.value, None);
+                    let arg_tys: Vec<Ty> = args
+                        .iter()
+                        .map(|a| self.check_expr(&a.value, None))
+                        .collect();
+                    let same_trait = cands.iter().all(|c| c.trait_id == cands[0].trait_id);
+                    let picked: Vec<_> = if same_trait {
+                        cands
+                            .iter()
+                            .filter(|c| {
+                                let Some(sig) = self.fn_sigs.get(&c.fn_id) else {
+                                    return false;
+                                };
+                                let params: Vec<_> =
+                                    sig.params.iter().skip(1).collect();
+                                if params.len() != arg_tys.len() {
+                                    return false;
+                                }
+                                let mut probe = self.tctx.clone();
+                                let g_vars: Vec<Ty> = (0..sig.num_generics)
+                                    .map(|i| {
+                                        recv_args
+                                            .get(i)
+                                            .cloned()
+                                            .unwrap_or_else(|| probe.fresh(InferKind::General))
+                                    })
+                                    .collect();
+                                params.iter().zip(&arg_tys).all(|(p, at)| {
+                                    let exp = subst_ty(&p.2, &g_vars);
+                                    probe.unify_coerce(at, &exp)
+                                })
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if picked.len() == 1 {
+                        matched_trait_id = Some(picked[0].trait_id);
+                        Some(picked[0].fn_id)
+                    } else {
+                        self.emit_ambiguous_trait_method(def_id, method, method_span, cands);
+                        return Ty::Error;
                     }
-                    return Ty::Error;
+                } else {
+                    matched_trait_id = cands.first().map(|c| c.trait_id);
+                    cands.first().map(|c| c.fn_id)
                 }
-                cands.first().map(|c| c.fn_id)
             } else {
                 None
             };
+            if let Some(tid) = matched_trait_id {
+                self.call_trait_ids.insert(call_id, tid);
+            }
             if let Some(mid) = resolved_mid {
                 if let Some(ret) = self.check_resolved_inherent_method(
                     base,
@@ -655,6 +711,81 @@ impl Checker<'_> {
                     mid,
                 ) {
                     return ret;
+                }
+            } else if !self.hir.traits.is_empty() {
+                let mut found: Vec<(DefId, DefId, Vec<Ty>)> = Vec::new();
+                let mut trait_ids: Vec<DefId> = self.hir.traits.keys().copied().collect();
+                trait_ids.sort();
+                let concrete_recv = match &resolved {
+                    Ty::View(inner) | Ty::MutView(inner) => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                for tid in trait_ids {
+                    if let Some((mid, impl_args)) =
+                        crate::checker::traits::coherence::resolve_trait_method_impl(
+                            self.hir,
+                            &concrete_recv,
+                            tid,
+                            method,
+                            &self.active_type_param_bounds,
+                        )
+                    {
+                        found.push((tid, mid, impl_args));
+                    }
+                }
+                if found.len() == 1 {
+                    let (tid, mid, _impl_args) = found.pop().expect("len 1");
+                    if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                        self.record_call_edge(mid);
+                        self.require_callee_caps(mid, &sig.needs, call_span);
+                        let mut sig = subst_trait_self_sig(&sig, tid, &concrete_recv);
+                        if sig.params.first().is_some_and(|p| p.0 == "self") {
+                            let self_mode = sig.params.remove(0).1;
+                            if self_mode == ParamMode::Mut {
+                                self.check_receiver_mut_exclusivity(base, args, call_span);
+                                if let Some(root) = self.place_root_local(base) {
+                                    self.invalidate_place_views(root, base, None, call_span);
+                                }
+                            }
+                        }
+                        let g_vars: Vec<Ty> = (0..sig.num_generics)
+                            .map(|i| {
+                                type_args
+                                    .get(i)
+                                    .map(|t| self.lower_hir_type(t))
+                                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+                            })
+                            .collect();
+                        self.check_call_against_sig(method, &sig, &g_vars, args, false, None, call_span);
+                        self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
+                        self.call_trait_ids.insert(call_id, tid);
+                        if !g_vars.is_empty() {
+                            self.generic_call(call_id, mid, call_span, g_vars.clone());
+                        }
+                        let ret = subst_ty(&sig.ret, &g_vars);
+                        self.reject_t10_in_restricted_fn(&ret, call_span);
+                        return ret;
+                    }
+                } else if found.len() > 1 {
+                    let mut diag = Diagnostic::error(format!(
+                        "ambiguous trait method `{method}` on type `{}`",
+                        concrete_recv.display(self.hir)
+                    ))
+                    .with_code("E0317")
+                    .with_primary(method_span, "multiple trait implementations apply");
+                    for (tid, _, _) in found {
+                        if let Some(tr) = self.hir.traits.get(&tid) {
+                            diag = diag.with_secondary(
+                                tr.span,
+                                format!("candidate from trait `{}`", tr.name),
+                            );
+                        }
+                    }
+                    self.diagnostics.push(diag);
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::Error;
                 }
             }
         }
@@ -988,4 +1119,57 @@ impl Checker<'_> {
         Some(ret)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_bounded_trait_method(
+        &mut self,
+        call_id: HirId,
+        base: &HirExpr,
+        resolved: &Ty,
+        trait_id: DefId,
+        mid: DefId,
+        method: &str,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        let Some(sig) = self.fn_sigs.get(&mid).cloned() else {
+            return Ty::Error;
+        };
+        self.record_call_edge(mid);
+        if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
+            self.mut_access_exprs.insert(base.id);
+            self.check_receiver_mut_exclusivity(base, args, call_span);
+            if let Some(root) = self.place_root_local(base) {
+                self.invalidate_place_views(root, base, None, call_span);
+            }
+        } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+            if self.non_copy_index_ids.contains(&base.id) && !resolved.is_copy(self.hir) {
+                self.diagnostics.push(
+                    Diagnostic::error("cannot copy non-Copy element out of collection")
+                        .with_code("E0401")
+                        .with_primary(base.span, "cannot pass non-Copy element by `take`"),
+                );
+            }
+            self.mark_moved_if_non_copy(base, resolved);
+        }
+        self.require_capabilities(&sig.needs, call_span);
+        let sig = subst_trait_self_sig(&sig, trait_id, resolved);
+        let g_vars: Vec<Ty> = (0..sig.num_generics)
+            .map(|i| {
+                type_args
+                    .get(i)
+                    .map(|t| self.lower_hir_type(t))
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+            })
+            .collect();
+        self.check_call_against_sig(method, &sig, &g_vars, args, true, Some(base), call_span);
+        self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
+        self.call_trait_ids.insert(call_id, trait_id);
+        if !g_vars.is_empty() {
+            self.generic_call(call_id, mid, call_span, g_vars.clone());
+        }
+        let ret = subst_ty(&sig.ret, &g_vars);
+        self.reject_t10_in_restricted_fn(&ret, call_span);
+        ret
+    }
 }

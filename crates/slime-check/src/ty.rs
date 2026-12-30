@@ -452,6 +452,8 @@ pub enum Ty {
     Array(Box<Ty>, Option<ConstLen>),
     /// Concrete compile-time integer generic argument (e.g. `4` in `Ring<f32, 4>`).
     ConstVal(usize),
+    /// Symbolic const-generic arithmetic argument (e.g. `N + 1` in `Ring<f32, N + 1>`).
+    ConstExpr(Box<slime_hir::ConstLenExpr>),
     /// Borrowed contiguous slice view `[T]`.
     Slice(Box<Ty>),
     /// Contextual read-only borrowed view `view T`.
@@ -753,9 +755,10 @@ impl Ty {
             Self::Array(t, Some(ConstLen::Value(n))) => format!("[{}; {n}]", t.display(hir)),
             Self::Array(t, Some(ConstLen::Param(_, name))) => format!("[{}; {name}]", t.display(hir)),
             Self::Array(t, Some(ConstLen::Expr(e))) => format!("[{}; {}]", t.display(hir), e.display()),
-            Self::Array(t, Some(ConstLen::Infer(v))) => format!("[{}; _c{}]", t.display(hir), v.id),
+            Self::Array(t, Some(ConstLen::Infer(_))) => format!("[{}; _]", t.display(hir)),
             Self::Array(t, None) => format!("[{}; _]", t.display(hir)),
             Self::ConstVal(n) => n.to_string(),
+            Self::ConstExpr(expr) => expr.display(),
             Self::Slice(t) => format!("[{}]", t.display(hir)),
             Self::View(t) => format!("view {}", t.display(hir)),
             Self::MutView(t) => format!("mut {}", t.display(hir)),
@@ -783,10 +786,10 @@ impl Ty {
             Self::TypeRef(inner) => inner.display(hir),
             Self::Capability(name) => name.clone(),
             Self::Infer(v) => match v.kind {
-                InferKind::General => format!("_{}", v.id),
+                InferKind::General => "_".to_owned(),
                 InferKind::Int => "{integer}".to_owned(),
                 InferKind::Float => "{float}".to_owned(),
-                InferKind::Const => format!("_c{}", v.id),
+                InferKind::Const => "_".to_owned(),
             },
             Self::Never => "!".to_owned(),
             Self::Error => "{error}".to_owned(),
@@ -815,6 +818,7 @@ impl Ty {
             | Self::TapeError
             | Self::CheckError
             | Self::ConstVal(_)
+            | Self::ConstExpr(_)
             | Self::Never
             | Self::StrSpan
             | Self::ByteSpan
@@ -1042,7 +1046,7 @@ impl TypeCtx {
             InferKind::General => !self.occurs(v.id, &value),
             InferKind::Int => matches!(value, Ty::Int(_)),
             InferKind::Float => matches!(value, Ty::Float(_)),
-            InferKind::Const => matches!(value, Ty::ConstVal(_) | Ty::TypeParam(..)),
+            InferKind::Const => matches!(value, Ty::ConstVal(_) | Ty::ConstExpr(_) | Ty::TypeParam(..)),
         };
         if !valid {
             return false;
@@ -1130,6 +1134,14 @@ impl TypeCtx {
                     Some(ConstLen::Expr(expr)) => *len = Some(self.eval_const_expr_in_ctx(expr)),
                     _ => {}
                 }
+            }
+            Ty::ConstExpr(expr) => {
+                *ty = match self.eval_const_expr_in_ctx(expr) {
+                    ConstLen::Value(k) => Ty::ConstVal(k),
+                    ConstLen::Param(idx, name) => Ty::TypeParam(idx, name),
+                    ConstLen::Expr(norm) => Ty::ConstExpr(norm),
+                    ConstLen::Infer(v) => Ty::Infer(v),
+                };
             }
             Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter_mut().for_each(visit),
             Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
@@ -1226,7 +1238,13 @@ impl TypeCtx {
                     (None, _) | (_, None) => true,
                     (Some(ConstLen::Value(x)), Some(ConstLen::Value(y))) => x == y,
                     (Some(ConstLen::Param(i, _)), Some(ConstLen::Param(j, _))) => i == j,
-                    (Some(ConstLen::Expr(ea)), Some(ConstLen::Expr(eb))) => ea == eb,
+                    (Some(ConstLen::Expr(ea)), Some(ConstLen::Expr(eb))) => {
+                        slime_hir::const_len_equiv(ea, eb)
+                    }
+                    (Some(ConstLen::Expr(expr)), Some(ConstLen::Param(idx, _)))
+                    | (Some(ConstLen::Param(idx, _)), Some(ConstLen::Expr(expr))) => {
+                        slime_hir::const_len_equiv(expr, &slime_hir::ConstLenExpr::Param(*idx, String::new()))
+                    }
                     (Some(ConstLen::Expr(expr)), Some(ConstLen::Value(n)))
                     | (Some(ConstLen::Value(n)), Some(ConstLen::Expr(expr))) => {
                         matches!(self.eval_const_expr_in_ctx(expr), ConstLen::Value(k) if k == *n)
@@ -1252,6 +1270,15 @@ impl TypeCtx {
                     _ => false,
                 };
                 len_ok && self.unify(a, b)
+            }
+            (Ty::ConstExpr(ea), Ty::ConstExpr(eb)) => slime_hir::const_len_equiv(ea, eb),
+            (Ty::ConstExpr(expr), Ty::TypeParam(idx, _))
+            | (Ty::TypeParam(idx, _), Ty::ConstExpr(expr)) => {
+                slime_hir::const_len_equiv(expr, &slime_hir::ConstLenExpr::Param(*idx, String::new()))
+            }
+            (Ty::ConstExpr(expr), Ty::ConstVal(n))
+            | (Ty::ConstVal(n), Ty::ConstExpr(expr)) => {
+                matches!(self.eval_const_expr_in_ctx(expr), ConstLen::Value(k) if k == *n)
             }
             (Ty::Tuple(aa), Ty::Tuple(ab)) if aa.len() == ab.len() => {
                 aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
@@ -1336,9 +1363,11 @@ impl TypeCtx {
     }
 
     fn eval_const_expr_in_ctx(&self, expr: &slime_hir::ConstLenExpr) -> ConstLen {
-        match expr.eval(&|_| None) {
-            Ok(Some(n)) => ConstLen::Value(n),
-            _ => ConstLen::Expr(Box::new(expr.clone())),
+        match slime_hir::normalize_const_len(expr) {
+            Ok(slime_hir::ConstLenExpr::Lit(n)) => ConstLen::Value(n),
+            Ok(slime_hir::ConstLenExpr::Param(idx, name)) => ConstLen::Param(idx, name),
+            Ok(norm) => ConstLen::Expr(Box::new(norm)),
+            Err(_) => ConstLen::Expr(Box::new(expr.clone())),
         }
     }
 
