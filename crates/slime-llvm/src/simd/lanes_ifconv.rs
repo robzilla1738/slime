@@ -23,7 +23,7 @@ pub use super::lanes_plan::{
 };
 use super::lanes_plan::{emit_lanes_guard, fmt_const_scalar, operand_local_ty, ptr_param_list};
 use super::vec_elem::{fmt_splat, fmt_vec_or_scalar, SimdIsa, VecElemTy};
-use super::vector_ops::{emit_vec_binop, VecBinOp};
+use super::vector_ops::{emit_exact_fminmax, emit_vec_binop, VecBinOp};
 
 struct PredBuilder<'a> {
     out: String,
@@ -31,6 +31,7 @@ struct PredBuilder<'a> {
     plan: &'a LanesPlan,
     lanes: u32,
     strict_nan: bool,
+    prefix: &'static str,
     tmp: usize,
     trap_mask: Option<String>,
     trap_code_masks: Vec<(TrapCode, String)>,
@@ -40,7 +41,47 @@ impl<'a> PredBuilder<'a> {
     fn fresh(&mut self, pfx: &str) -> String {
         let id = self.tmp;
         self.tmp += 1;
-        format!("%{pfx}_{id}")
+        format!("%{}{pfx}_{id}", self.prefix)
+    }
+
+    fn merge_edge(
+        &mut self,
+        edge_mask: &mut BTreeMap<(BlockId, BlockId), String>,
+        edge_state: &mut BTreeMap<(BlockId, BlockId), Vec<Option<String>>>,
+        from: BlockId,
+        to: BlockId,
+        mask: String,
+        state: Vec<Option<String>>,
+    ) {
+        let key = (from, to);
+        let Some(prev_mask) = edge_mask.remove(&key) else {
+            edge_mask.insert(key, mask);
+            edge_state.insert(key, state);
+            return;
+        };
+        let bty = self.mask_ty();
+        let prev_state = edge_state.remove(&key).expect("prev edge state");
+        let merged_mask = self.fresh("em");
+        let _ = writeln!(self.out, "  {merged_mask} = or {bty} {prev_mask}, {mask}");
+        let mut merged_state = Vec::with_capacity(state.len());
+        for (li, (p_opt, n_opt)) in prev_state.into_iter().zip(state).enumerate() {
+            let val = match (p_opt, n_opt) {
+                (None, v) | (v, None) => v,
+                (Some(p), Some(n)) if p == n => Some(p),
+                (Some(p), Some(n)) => {
+                    let lty = self.plan.local_tys[li].llvm_ty(self.lanes);
+                    let sel = self.fresh("es");
+                    let _ = writeln!(
+                        self.out,
+                        "  {sel} = select {bty} {mask}, {lty} {n}, {lty} {p}"
+                    );
+                    Some(sel)
+                }
+            };
+            merged_state.push(val);
+        }
+        edge_mask.insert(key, merged_mask);
+        edge_state.insert(key, merged_state);
     }
 
     fn mask_ty(&self) -> String {
@@ -301,51 +342,17 @@ impl<'a> PredBuilder<'a> {
                     other => return Err(format!("unsupported `@lanes` binop {other:?}")),
                 };
                 if matches!(vop, VecBinOp::Min | VecBinOp::Max) && elem.is_float() {
-                    let is_min = vop == VecBinOp::Min;
-                    let sty = fmt_vec_or_scalar(elem.llvm_ty(), lanes);
-                    let ity = fmt_vec_or_scalar(elem.llvm_int_ty(), lanes);
-                    let bty = fmt_vec_or_scalar("i1", lanes);
-                    let stem = if is_min { "minnum" } else { "maxnum" };
-                    let intr = if lanes == 1 {
-                        format!("llvm.{stem}.{}", elem.llvm_vec_suffix())
-                    } else {
-                        format!("llvm.{stem}.v{lanes}{}", elem.llvm_vec_suffix())
-                    };
-                    self.decls
-                        .insert(format!("declare {sty} @{intr}({sty}, {sty})"));
-                    let canon =
-                        fmt_splat(elem.llvm_int_ty(), elem.canonical_qnan_bits(), lanes);
-                    let tie_op = if is_min { "or" } else { "and" };
-                    let m = self.fresh("mm");
-                    let eq = self.fresh("mmeq");
-                    let li = self.fresh("mmli");
-                    let ri = self.fresh("mmri");
-                    let mi = self.fresh("mmmi");
-                    let ti = self.fresh("mmti");
-                    let s1 = self.fresh("mms1");
-                    let un = self.fresh("mmun");
-                    let sr = self.fresh("mmsr");
-                    let res = self.fresh("mmr");
-                    let _ = writeln!(
-                        self.out,
-                        "  {m} = call {sty} @{intr}({sty} {l_val}, {sty} {r_val})"
-                    );
-                    let _ = writeln!(self.out, "  {eq} = fcmp oeq {sty} {l_val}, {r_val}");
-                    let _ = writeln!(self.out, "  {li} = bitcast {sty} {l_val} to {ity}");
-                    let _ = writeln!(self.out, "  {ri} = bitcast {sty} {r_val} to {ity}");
-                    let _ = writeln!(self.out, "  {mi} = bitcast {sty} {m} to {ity}");
-                    let _ = writeln!(self.out, "  {ti} = {tie_op} {ity} {li}, {ri}");
-                    let _ = writeln!(
-                        self.out,
-                        "  {s1} = select {bty} {eq}, {ity} {ti}, {ity} {mi}"
-                    );
-                    let _ = writeln!(self.out, "  {un} = fcmp uno {sty} {m}, {m}");
-                    let _ = writeln!(
-                        self.out,
-                        "  {sr} = select {bty} {un}, {ity} {canon}, {ity} {s1}"
-                    );
-                    let _ = writeln!(self.out, "  {res} = bitcast {ity} {sr} to {sty}");
-                    return Ok(res);
+                    let pfx = self.fresh("fmm");
+                    let pfx_name = pfx.trim_start_matches('%');
+                    return Ok(emit_exact_fminmax(
+                        &mut self.out,
+                        vop == VecBinOp::Min,
+                        elem,
+                        lanes,
+                        l_val,
+                        r_val,
+                        pfx_name,
+                    ));
                 }
                 let pfx = self.fresh("op");
                 let pfx_name = pfx.trim_start_matches('%').to_owned();
@@ -617,8 +624,7 @@ impl<'a> PredBuilder<'a> {
 
             match &bb.terminator {
                 Terminator::Goto(target) => {
-                    edge_mask.insert((bid, *target), cur_mask);
-                    edge_state.insert((bid, *target), state);
+                    self.merge_edge(&mut edge_mask, &mut edge_state, bid, *target, cur_mask, state);
                 }
                 Terminator::Branch {
                     cond,
@@ -634,10 +640,22 @@ impl<'a> PredBuilder<'a> {
                     let _ = writeln!(self.out, "  {nc} = xor {bty} {cv}, {ones}");
                     let _ = writeln!(self.out, "  {tm} = and {bty} {cur_mask}, {cv}");
                     let _ = writeln!(self.out, "  {fm} = and {bty} {cur_mask}, {nc}");
-                    edge_mask.insert((bid, *then_block), tm);
-                    edge_state.insert((bid, *then_block), state.clone());
-                    edge_mask.insert((bid, *else_block), fm);
-                    edge_state.insert((bid, *else_block), state);
+                    self.merge_edge(
+                        &mut edge_mask,
+                        &mut edge_state,
+                        bid,
+                        *then_block,
+                        tm,
+                        state.clone(),
+                    );
+                    self.merge_edge(
+                        &mut edge_mask,
+                        &mut edge_state,
+                        bid,
+                        *else_block,
+                        fm,
+                        state,
+                    );
                 }
                 Terminator::SwitchInt {
                     discr,
@@ -664,12 +682,17 @@ impl<'a> PredBuilder<'a> {
                         let _ = writeln!(self.out, "  {m} = and {bty} {rem}, {eq}");
                         let _ = writeln!(self.out, "  {nm} = xor {bty} {eq}, {ones}");
                         let _ = writeln!(self.out, "  {next_rem} = and {bty} {rem}, {nm}");
-                        edge_mask.insert((bid, target), m);
-                        edge_state.insert((bid, target), state.clone());
+                        self.merge_edge(
+                            &mut edge_mask,
+                            &mut edge_state,
+                            bid,
+                            target,
+                            m,
+                            state.clone(),
+                        );
                         rem = next_rem;
                     }
-                    edge_mask.insert((bid, *otherwise), rem);
-                    edge_state.insert((bid, *otherwise), state);
+                    self.merge_edge(&mut edge_mask, &mut edge_state, bid, *otherwise, rem, state);
                 }
                 Terminator::Return { value, .. } => {
                     let (rv, _) = self.read_op(value, &state)?;
@@ -758,6 +781,7 @@ pub fn emit_lanes_scalar_body(
         plan,
         lanes: 1,
         strict_nan: opts.strict_nan && !defer_canon,
+        prefix: "",
         tmp: 0,
         trap_mask: None,
         trap_code_masks: Vec::new(),
@@ -921,13 +945,15 @@ pub fn emit_lanes_fixed_variant(
                         let _ = writeln!(ir, "  %in4_{k}_{pi} = bitcast {vty} %raw4_{k}_{pi} to {vty}");
                     }
                 }
+                const CHUNK_PFX: [&str; 4] = ["c0_", "c1_", "c2_", "c3_"];
                 let mut b4 = PredBuilder {
                     out: String::new(),
                     decls: &mut decls,
                     plan,
                     lanes,
                     strict_nan: opts.strict_nan && !defer_canon,
-                    tmp: (k as usize + 1) * 1000,
+                    prefix: CHUNK_PFX[k as usize],
+                    tmp: 0,
                     trap_mask: None,
                     trap_code_masks: Vec::new(),
                 };
@@ -1028,6 +1054,7 @@ pub fn emit_lanes_fixed_variant(
             plan,
             lanes,
             strict_nan: opts.strict_nan && !defer_canon,
+            prefix: "",
             tmp: 0,
             trap_mask: None,
             trap_code_masks: Vec::new(),

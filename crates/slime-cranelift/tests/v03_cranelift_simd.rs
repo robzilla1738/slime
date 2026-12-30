@@ -356,3 +356,256 @@ fn cranelift_lanes_shade_and_masked_traps_match_scalar() {
     );
     assert_eq!(rc_trap, TrapCode::IntegerOverflow as u32);
 }
+
+#[test]
+fn round2_cranelift_adversarial_regressions() {
+    use slime_mir::{CastKind, UnOp};
+    let mut jit = make_jit();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let sp = Span::synthetic();
+
+    // #7: exact TrapCode::DivideByZero preserved.
+    let mut div_fn = Function::new("cl_div", Type::I32, sp);
+    let da = LocalId(div_fn.add_local("a", Type::I32, false, sp).0);
+    let db = LocalId(div_fn.add_local("b", Type::I32, false, sp).0);
+    div_fn.param_count = 2;
+    let dr = LocalId(div_fn.add_local("r", Type::I32, false, sp).0);
+    let dbb = div_fn.add_block();
+    div_fn.entry_block = dbb;
+    div_fn.block_mut(dbb).push(Statement::Assign {
+        place: Place::local(dr),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedDiv,
+            lhs: Operand::copy_local(da),
+            rhs: Operand::copy_local(db),
+        },
+        span: sp,
+    });
+    div_fn.block_mut(dbb).set_term(Terminator::Return {
+        value: Operand::copy_local(dr),
+        span: sp,
+    });
+    let div_id = compile_lanes_kernel(&mut jit, &mut fb_ctx, "cl_div", &div_fn).expect("cl_div");
+
+    // #7b: Terminator::Trap { code: DivideByZero } preserved.
+    let mut trap_dz = Function::new("cl_trap_dz", Type::I32, sp);
+    let _tx = trap_dz.add_local("x", Type::I32, false, sp);
+    trap_dz.param_count = 1;
+    let tbb = trap_dz.add_block();
+    trap_dz.entry_block = tbb;
+    trap_dz.block_mut(tbb).set_term(Terminator::Trap {
+        code: TrapCode::DivideByZero,
+        span: sp,
+    });
+    let trap_dz_id =
+        compile_lanes_kernel(&mut jit, &mut fb_ctx, "cl_trap_dz", &trap_dz).expect("cl_trap_dz");
+
+    // #9: Branch same-target preserves all lanes.
+    let mut br_same = Function::new("cl_br_same", Type::I32, sp);
+    let bx = LocalId(br_same.add_local("x", Type::I32, false, sp).0);
+    br_same.param_count = 1;
+    let bc = LocalId(br_same.add_local("c", Type::Bool, false, sp).0);
+    let b0 = br_same.add_block();
+    let b1 = br_same.add_block();
+    br_same.entry_block = b0;
+    br_same.block_mut(b0).push(Statement::Assign {
+        place: Place::local(bc),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Gt,
+            lhs: Operand::copy_local(bx),
+            rhs: Operand::Const(ConstValue::I32(0)),
+        },
+        span: sp,
+    });
+    br_same.block_mut(b0).set_term(Terminator::Branch {
+        cond: Operand::copy_local(bc),
+        then_block: b1,
+        else_block: b1,
+        span: sp,
+    });
+    br_same.block_mut(b1).set_term(Terminator::Return {
+        value: Operand::copy_local(bx),
+        span: sp,
+    });
+    let br_same_id =
+        compile_lanes_kernel(&mut jit, &mut fb_ctx, "cl_br_same", &br_same).expect("cl_br_same");
+
+    // #10: In-place shuffle alias (a_ptr == out_ptr) must not corrupt.
+    let sh_id = compile_vec_shuffle_kernel(
+        &mut jit,
+        &mut fb_ctx,
+        "cl_sh_inplace",
+        CraneliftSimdTy::new(CraneliftSimdElem::I32, 4).expect("ty"),
+        &[3, 2, 1, 0],
+        false,
+    )
+    .expect("cl_sh_inplace");
+
+    // #11: Canonical NaN on float division output.
+    let mut fdiv = Function::new("cl_fdiv", Type::F32, sp);
+    let fa = LocalId(fdiv.add_local("a", Type::F32, false, sp).0);
+    let fb = LocalId(fdiv.add_local("b", Type::F32, false, sp).0);
+    fdiv.param_count = 2;
+    let fr = LocalId(fdiv.add_local("r", Type::F32, false, sp).0);
+    let fbb = fdiv.add_block();
+    fdiv.entry_block = fbb;
+    fdiv.block_mut(fbb).push(Statement::Assign {
+        place: Place::local(fr),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::FDiv,
+            lhs: Operand::copy_local(fa),
+            rhs: Operand::copy_local(fb),
+        },
+        span: sp,
+    });
+    fdiv.block_mut(fbb).set_term(Terminator::Return {
+        value: Operand::copy_local(fr),
+        span: sp,
+    });
+    let fdiv_id = compile_lanes_kernel(&mut jit, &mut fb_ctx, "cl_fdiv", &fdiv).expect("cl_fdiv");
+
+    // #12: Error inside builder must leave fb_ctx reusable.
+    let mut bad_fn = Function::new("cl_bad", Type::I32, sp);
+    let _bx2 = bad_fn.add_local("x", Type::I32, false, sp);
+    bad_fn.param_count = 1;
+    let bbb = bad_fn.add_block();
+    bad_fn.entry_block = bbb;
+    bad_fn.block_mut(bbb).set_term(Terminator::Call {
+        callee: slime_mir::Operand::FuncRef(slime_mir::FuncId(0)),
+        args: Vec::new(),
+        dst: None,
+        next: bbb,
+        span: sp,
+    });
+    assert!(compile_lanes_kernel(&mut jit, &mut fb_ctx, "cl_bad", &bad_fn).is_err());
+
+    // #13: SwitchInt + SatAdd + CountOnes + F32ToI32Checked + Shl/Shr.
+    let mut par = Function::new("cl_parity", Type::I32, sp);
+    let px = LocalId(par.add_local("x", Type::F32, false, sp).0);
+    par.param_count = 1;
+    let pix = LocalId(par.add_local("ix", Type::I32, false, sp).0);
+    let psat = LocalId(par.add_local("sat", Type::I32, false, sp).0);
+    let ppop = LocalId(par.add_local("pop", Type::I32, false, sp).0);
+    let psh = LocalId(par.add_local("sh", Type::I32, false, sp).0);
+    let p0 = par.add_block();
+    let p_hi = par.add_block();
+    let p_lo = par.add_block();
+    par.entry_block = p0;
+    par.block_mut(p0).push(Statement::Assign {
+        place: Place::local(pix),
+        rvalue: Rvalue::Cast {
+            kind: CastKind::F32ToI32Checked,
+            operand: Operand::copy_local(px),
+        },
+        span: sp,
+    });
+    par.block_mut(p0).push(Statement::Assign {
+        place: Place::local(psat),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::SatAdd,
+            lhs: Operand::copy_local(pix),
+            rhs: Operand::Const(ConstValue::I32(1)),
+        },
+        span: sp,
+    });
+    par.block_mut(p0).push(Statement::Assign {
+        place: Place::local(ppop),
+        rvalue: Rvalue::UnaryOp {
+            op: UnOp::CountOnes,
+            operand: Operand::copy_local(psat),
+        },
+        span: sp,
+    });
+    par.block_mut(p0).push(Statement::Assign {
+        place: Place::local(psh),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Shl,
+            lhs: Operand::copy_local(psat),
+            rhs: Operand::Const(ConstValue::I32(1)),
+        },
+        span: sp,
+    });
+    par.block_mut(p0).set_term(Terminator::SwitchInt {
+        discr: Operand::copy_local(ppop),
+        targets: vec![(1, p_hi), (2, p_hi)],
+        otherwise: p_lo,
+        span: sp,
+    });
+    par.block_mut(p_hi).set_term(Terminator::Return {
+        value: Operand::copy_local(psh),
+        span: sp,
+    });
+    par.block_mut(p_lo).set_term(Terminator::Return {
+        value: Operand::copy_local(ppop),
+        span: sp,
+    });
+    let par_id = compile_lanes_kernel(&mut jit, &mut fb_ctx, "cl_parity", &par).expect("cl_parity");
+
+    jit.finalize_definitions().expect("finalize");
+
+    // Verify #7
+    let mut dout = [0i32; 5];
+    assert_eq!(
+        call_simd_kernel(
+            &jit,
+            div_id,
+            &[5, [10i32, 20, 30, 40, 50].as_ptr() as u64, [2i32, 4, 0, 5, 1].as_ptr() as u64, dout.as_mut_ptr() as u64],
+        ),
+        TrapCode::DivideByZero as u32
+    );
+    let mut tout = [0i32; 2];
+    assert_eq!(
+        call_simd_kernel(&jit, trap_dz_id, &[2, [1i32, 2].as_ptr() as u64, tout.as_mut_ptr() as u64]),
+        TrapCode::DivideByZero as u32
+    );
+
+    // Verify #8: count > i32::MAX must NOT truncate to 4 and write output.
+    let mut sentinel = [99i32; 8];
+    assert_eq!(
+        call_simd_kernel(
+            &jit,
+            br_same_id,
+            &[0x1_0000_0004u64, [1i32, 2, 3, 4, 5, 6, 7, 8].as_ptr() as u64, sentinel.as_mut_ptr() as u64],
+        ),
+        0
+    );
+    assert_eq!(sentinel, [99i32; 8]);
+
+    // Verify #9
+    let bx = [5i32, -3, 7, -1, 11, 0, 13];
+    let mut bo = [0i32; 7];
+    assert_eq!(
+        call_simd_kernel(&jit, br_same_id, &[7, bx.as_ptr() as u64, bo.as_mut_ptr() as u64]),
+        0
+    );
+    assert_eq!(bo, bx);
+
+    // Verify #10
+    let mut sh_buf = [10i32, 20, 30, 40];
+    let sh_ptr = sh_buf.as_mut_ptr() as u64;
+    assert_eq!(call_simd_kernel(&jit, sh_id, &[sh_ptr, sh_ptr, sh_ptr]), 0);
+    assert_eq!(sh_buf, [40, 30, 20, 10]);
+
+    // Verify #11
+    let fa = [f32::from_bits(0x7fc0_1234), 3.0, -0.0, f32::from_bits(0xffc0_9999), 5.0];
+    let fb = [1.0f32, 2.0, 1.0, 1.0, 2.0];
+    let mut fo = [0.0f32; 5];
+    assert_eq!(
+        call_simd_kernel(&jit, fdiv_id, &[5, fa.as_ptr() as u64, fb.as_ptr() as u64, fo.as_mut_ptr() as u64]),
+        0
+    );
+    assert_eq!(fo[0].to_bits(), 0x7fc0_0000);
+    assert_eq!(fo[1].to_bits(), (1.5f32).to_bits());
+    assert_eq!(fo[3].to_bits(), 0x7fc0_0000);
+    assert_eq!(fo[4].to_bits(), (2.5f32).to_bits());
+
+    // Verify #13
+    let pf = [0.0f32, 1.0, 2.0, 6.0, 4.0];
+    let mut po = [0i32; 5];
+    assert_eq!(
+        call_simd_kernel(&jit, par_id, &[5, pf.as_ptr() as u64, po.as_mut_ptr() as u64]),
+        0
+    );
+    // 0->1(pop=1)->2, 1->2(pop=1)->4, 2->3(pop=2)->6, 6->7(pop=3)->3, 4->5(pop=2)->10
+    assert_eq!(po, [2, 4, 6, 3, 10]);
+}

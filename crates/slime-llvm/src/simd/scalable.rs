@@ -15,6 +15,7 @@ use slime_mir::{
 use super::lanes_ifconv::{
     emit_lanes_scalar_body, EmittedLanesVariant, LaneLocalTy, LanesOptions, LanesPlan,
 };
+use super::lanes_plan::emit_lanes_guard;
 use super::vec_elem::{SimdIsa, VecElemTy};
 use crate::emit::{fmt_f32, fmt_f64};
 
@@ -69,6 +70,46 @@ impl<'a> ScalableBuilder<'a> {
     fn splat(&mut self, scalar_ty: &str, lit: &str) -> String {
         let name = self.fresh("sp");
         splat_expr(&mut self.out, scalar_ty, lit, self.k, name.trim_start_matches('%'))
+    }
+
+    fn merge_edge(
+        &mut self,
+        edge_mask: &mut BTreeMap<(BlockId, BlockId), String>,
+        edge_state: &mut BTreeMap<(BlockId, BlockId), Vec<Option<String>>>,
+        from: BlockId,
+        to: BlockId,
+        mask: String,
+        state: Vec<Option<String>>,
+    ) {
+        let key = (from, to);
+        let Some(prev_mask) = edge_mask.remove(&key) else {
+            edge_mask.insert(key, mask);
+            edge_state.insert(key, state);
+            return;
+        };
+        let mty = self.mty();
+        let prev_state = edge_state.remove(&key).expect("prev edge state");
+        let merged_mask = self.fresh("em");
+        let _ = writeln!(self.out, "  {merged_mask} = or {mty} {prev_mask}, {mask}");
+        let mut merged_state = Vec::with_capacity(state.len());
+        for (li, (p_opt, n_opt)) in prev_state.into_iter().zip(state).enumerate() {
+            let val = match (p_opt, n_opt) {
+                (None, v) | (v, None) => v,
+                (Some(p), Some(n)) if p == n => Some(p),
+                (Some(p), Some(n)) => {
+                    let lty = self.vty(self.plan.local_tys[li]);
+                    let sel = self.fresh("es");
+                    let _ = writeln!(
+                        self.out,
+                        "  {sel} = select {mty} {mask}, {lty} {n}, {lty} {p}"
+                    );
+                    Some(sel)
+                }
+            };
+            merged_state.push(val);
+        }
+        edge_mask.insert(key, merged_mask);
+        edge_state.insert(key, merged_state);
     }
 
     fn record_trap(&mut self, mask: &str, raw: &str) {
@@ -195,6 +236,21 @@ impl<'a> ScalableBuilder<'a> {
                 let _ = writeln!(self.out, "  {out} = xor {vty} {v}, {ones}");
                 Ok(out)
             }
+            (UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros, LaneLocalTy::Val(elem))
+                if elem.is_int() =>
+            {
+                let (stem, extra_sig, extra_arg) = match op {
+                    UnOp::CountOnes => ("ctpop", "", ""),
+                    UnOp::LeadingZeros => ("ctlz", ", i1 immarg", ", i1 false"),
+                    UnOp::TrailingZeros => ("cttz", ", i1 immarg", ", i1 false"),
+                    _ => unreachable!(),
+                };
+                let intr = format!("llvm.{stem}.nxv{}{}", self.k, elem.llvm_vec_suffix());
+                self.decls.insert(format!("declare {vty} @{intr}({vty}{extra_sig})"));
+                let out = self.fresh(stem);
+                let _ = writeln!(self.out, "  {out} = call {vty} @{intr}({vty} {v}{extra_arg})");
+                Ok(out)
+            }
             _ => Err(format!("unsupported scalable unary op {op:?} on {ty:?}")),
         }
     }
@@ -291,6 +347,15 @@ impl<'a> ScalableBuilder<'a> {
                 let _ = writeln!(self.out, "  {pfx}_s3 = select {mty} {pfx}_bn, {vty} {l}, {vty} {pfx}_s2");
                 let _ = writeln!(self.out, "  {pfx}_res = select {mty} {pfx}_both, {vty} {pfx}_cf, {vty} {pfx}_s3");
                 Ok(format!("{pfx}_res"))
+            }
+            (BinOp::SatAdd | BinOp::SatSub, LaneLocalTy::Val(elem)) if elem.is_int() => {
+                let sign = if elem.is_signed() { "s" } else { "u" };
+                let stem = if op == BinOp::SatAdd { "add" } else { "sub" };
+                let intr = format!("llvm.{sign}{stem}.sat.nxv{}{}", self.k, elem.llvm_vec_suffix());
+                self.decls.insert(format!("declare {vty} @{intr}({vty}, {vty})"));
+                let out = self.fresh("sat");
+                let _ = writeln!(self.out, "  {out} = call {vty} @{intr}({vty} {l}, {vty} {r})");
+                Ok(out)
             }
             (BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, LaneLocalTy::Val(_)) => {
                 let kw = match op {
@@ -514,7 +579,72 @@ impl<'a> ScalableBuilder<'a> {
                                         let _ = writeln!(self.out, "  {o} = bitcast {svty} {v} to {dvty}");
                                         o
                                     }
-                                    other => return Err(format!("unsupported scalable cast {other:?}")),
+                                    CastKind::I32ToU32Checked | CastKind::I64ToU64Checked => {
+                                        let z = self.splat(st.llvm_scalar_ty(), "0");
+                                        let bad = self.fresh("cneg");
+                                        let _ = writeln!(self.out, "  {bad} = icmp slt {svty} {v}, {z}");
+                                        self.record_trap(&cur_mask, &bad);
+                                        v
+                                    }
+                                    CastKind::U32ToI32Checked | CastKind::U64ToI64Checked => {
+                                        let z = self.splat(st.llvm_scalar_ty(), "0");
+                                        let bad = self.fresh("cpos");
+                                        let _ = writeln!(self.out, "  {bad} = icmp slt {svty} {v}, {z}");
+                                        self.record_trap(&cur_mask, &bad);
+                                        v
+                                    }
+                                    CastKind::I64ToI32Checked => {
+                                        let lo = self.splat("i64", "-2147483648");
+                                        let hi = self.splat("i64", "2147483647");
+                                        let bl = self.fresh("clo");
+                                        let bh = self.fresh("chi");
+                                        let bad = self.fresh("cbad");
+                                        let o = self.fresh("trunc");
+                                        let _ = writeln!(self.out, "  {bl} = icmp slt {svty} {v}, {lo}");
+                                        let _ = writeln!(self.out, "  {bh} = icmp sgt {svty} {v}, {hi}");
+                                        let _ = writeln!(self.out, "  {bad} = or {mty} {bl}, {bh}");
+                                        self.record_trap(&cur_mask, &bad);
+                                        let _ = writeln!(self.out, "  {o} = trunc {svty} {v} to {dvty}");
+                                        o
+                                    }
+                                    CastKind::U64ToU32Checked => {
+                                        let hi = self.splat("i64", "4294967295");
+                                        let bad = self.fresh("chi");
+                                        let o = self.fresh("trunc");
+                                        let _ = writeln!(self.out, "  {bad} = icmp ugt {svty} {v}, {hi}");
+                                        self.record_trap(&cur_mask, &bad);
+                                        let _ = writeln!(self.out, "  {o} = trunc {svty} {v} to {dvty}");
+                                        o
+                                    }
+                                    CastKind::F32ToI32Checked
+                                    | CastKind::F32ToU32Checked
+                                    | CastKind::F64ToU32Checked
+                                    | CastKind::F64ToI64Checked => {
+                                        let (lo_lit, hi_lit, kw) = match kind {
+                                            CastKind::F32ToI32Checked => ("-2147483648.0", "2147483648.0", "fptosi"),
+                                            CastKind::F32ToU32Checked => ("0.0", "4294967296.0", "fptoui"),
+                                            CastKind::F64ToU32Checked => ("0.0", "4294967296.0", "fptoui"),
+                                            CastKind::F64ToI64Checked => ("-9223372036854775808.0", "9223372036854775808.0", "fptosi"),
+                                            _ => unreachable!(),
+                                        };
+                                        let lo = self.splat(st.llvm_scalar_ty(), lo_lit);
+                                        let hi = self.splat(st.llvm_scalar_ty(), hi_lit);
+                                        let zf = self.splat(st.llvm_scalar_ty(), "0.0");
+                                        let ok_lo = self.fresh("flo");
+                                        let ok_hi = self.fresh("fhi");
+                                        let ok = self.fresh("fok");
+                                        let bad = self.fresh("fbad");
+                                        let safe = self.fresh("fsafe");
+                                        let o = self.fresh("f2i");
+                                        let _ = writeln!(self.out, "  {ok_lo} = fcmp oge {svty} {v}, {lo}");
+                                        let _ = writeln!(self.out, "  {ok_hi} = fcmp olt {svty} {v}, {hi}");
+                                        let _ = writeln!(self.out, "  {ok} = and {mty} {ok_lo}, {ok_hi}");
+                                        let _ = writeln!(self.out, "  {bad} = xor {mty} {ok}, {ones}");
+                                        self.record_trap(&cur_mask, &bad);
+                                        let _ = writeln!(self.out, "  {safe} = select {mty} {ok}, {svty} {v}, {svty} {zf}");
+                                        let _ = writeln!(self.out, "  {o} = {kw} {svty} {safe} to {dvty}");
+                                        o
+                                    }
                                 }
                             }
                             other => return Err(format!("unsupported scalable rvalue {other:?}")),
@@ -527,8 +657,7 @@ impl<'a> ScalableBuilder<'a> {
 
             match &bb.terminator {
                 Terminator::Goto(t) => {
-                    edge_mask.insert((bid, *t), cur_mask);
-                    edge_state.insert((bid, *t), state);
+                    self.merge_edge(&mut edge_mask, &mut edge_state, bid, *t, cur_mask, state);
                 }
                 Terminator::Branch { cond, then_block, else_block, .. } => {
                     let (cv, _) = self.read_op(cond, &state)?;
@@ -538,10 +667,32 @@ impl<'a> ScalableBuilder<'a> {
                     let _ = writeln!(self.out, "  {nc} = xor {mty} {cv}, {ones}");
                     let _ = writeln!(self.out, "  {tm} = and {mty} {cur_mask}, {cv}");
                     let _ = writeln!(self.out, "  {fm} = and {mty} {cur_mask}, {nc}");
-                    edge_mask.insert((bid, *then_block), tm);
-                    edge_state.insert((bid, *then_block), state.clone());
-                    edge_mask.insert((bid, *else_block), fm);
-                    edge_state.insert((bid, *else_block), state);
+                    self.merge_edge(&mut edge_mask, &mut edge_state, bid, *then_block, tm, state.clone());
+                    self.merge_edge(&mut edge_mask, &mut edge_state, bid, *else_block, fm, state);
+                }
+                Terminator::SwitchInt { discr, targets, otherwise, .. } => {
+                    let (dv, dty) = self.read_op(discr, &state)?;
+                    let lvty = self.vty(dty);
+                    let mut rem = cur_mask.clone();
+                    for &(case_val, target) in targets {
+                        let lit = if dty == LaneLocalTy::Bool {
+                            if case_val != 0 { "true" } else { "false" }.to_owned()
+                        } else {
+                            (case_val as i64).to_string()
+                        };
+                        let cv = self.splat(dty.llvm_scalar_ty(), &lit);
+                        let eq = self.fresh("sweq");
+                        let m = self.fresh("swm");
+                        let nm = self.fresh("swnm");
+                        let next_rem = self.fresh("swrem");
+                        let _ = writeln!(self.out, "  {eq} = icmp eq {lvty} {dv}, {cv}");
+                        let _ = writeln!(self.out, "  {m} = and {mty} {rem}, {eq}");
+                        let _ = writeln!(self.out, "  {nm} = xor {mty} {eq}, {ones}");
+                        let _ = writeln!(self.out, "  {next_rem} = and {mty} {rem}, {nm}");
+                        self.merge_edge(&mut edge_mask, &mut edge_state, bid, target, m, state.clone());
+                        rem = next_rem;
+                    }
+                    self.merge_edge(&mut edge_mask, &mut edge_state, bid, *otherwise, rem, state);
                 }
                 Terminator::Return { value, .. } => {
                     let (rv, _) = self.read_op(value, &state)?;
@@ -611,31 +762,7 @@ pub fn emit_lanes_scalable_variant(
         ir,
         "\ndefine i32 @{symbol}(i32 %count, {p_params}) nounwind #{attr_id} {{\nentry:"
     );
-    let _ = writeln!(ir, "  %neg = icmp slt i32 %count, 0");
-    let _ = writeln!(ir, "  %oo = ptrtoint ptr %out to i64");
-    let _ = writeln!(ir, "  %null_acc0 = icmp eq i64 %oo, 0");
-    let _ = writeln!(ir, "  %len64 = zext i32 %count to i64");
-    let _ = writeln!(ir, "  %out_bytes = mul i64 %len64, {}", plan.ret_elem.mem_bytes());
-    let mut alias = "false".to_owned();
-    for (i, ty) in plan.param_elems.iter().enumerate() {
-        let n = i + 1;
-        let _ = writeln!(ir, "  %pi{i} = ptrtoint ptr %in{i} to i64");
-        let _ = writeln!(ir, "  %ni{i} = icmp eq i64 %pi{i}, 0");
-        let _ = writeln!(ir, "  %null_acc{n} = or i1 %null_acc{i}, %ni{i}");
-        let _ = writeln!(ir, "  %in_b{i} = mul i64 %len64, {}", ty.mem_bytes());
-        let _ = writeln!(ir, "  %dio{i} = sub i64 %pi{i}, %oo");
-        let _ = writeln!(ir, "  %doi{i} = sub i64 %oo, %pi{i}");
-        let _ = writeln!(ir, "  %aio{i} = icmp ult i64 %dio{i}, %out_bytes");
-        let _ = writeln!(ir, "  %aoi{i} = icmp ult i64 %doi{i}, %in_b{i}");
-        let _ = writeln!(ir, "  %al{i} = or i1 %aio{i}, %aoi{i}");
-        let na = format!("%al_acc{n}");
-        let _ = writeln!(ir, "  {na} = or i1 {alias}, %al{i}");
-        alias = na;
-    }
-    let np = plan.param_elems.len();
-    let _ = writeln!(ir, "  %bad0 = or i1 %neg, %null_acc{np}");
-    let _ = writeln!(ir, "  %bad = or i1 %bad0, {alias}");
-    let _ = writeln!(ir, "  br i1 %bad, label %invalid, label %check_empty\ninvalid:\n  ret i32 0\ncheck_empty:");
+    ir.push_str(&emit_lanes_guard(&plan.param_elems, plan.ret_elem, 0));
     let _ = writeln!(ir, "  %empty = icmp eq i32 %count, 0\n  br i1 %empty, label %done, label %prep\nprep:");
     let _ = writeln!(ir, "  %vscale = call i64 @llvm.vscale.i64()");
     let _ = writeln!(ir, "  %step = mul i64 %vscale, {k}");
@@ -788,19 +915,25 @@ pub fn emit_scalable_ordered_sum(
         ir,
         "\ndefine {sty} @{symbol}(i32 %count, ptr %in) nounwind #{attr_id} {{\nentry:"
     );
+    let identity = if elem.is_float() { "-0.0" } else { "0" };
     let _ = writeln!(ir, "  %empty = icmp sle i32 %count, 0\n  br i1 %empty, label %ret0, label %prep");
     let _ = writeln!(ir, "ret0:\n  ret {sty} {}\nprep:", elem.zero_lit());
     let _ = writeln!(ir, "  %len64 = zext i32 %count to i64");
     let _ = writeln!(ir, "  %vscale = call i64 @llvm.vscale.i64()");
     let _ = writeln!(ir, "  %step = mul i64 %vscale, {k}");
+    let passthru = if elem.is_float() {
+        splat_expr(&mut ir, sty, identity, k, "id_vec")
+    } else {
+        "zeroinitializer".to_owned()
+    };
     let _ = writeln!(ir, "  br label %loop\nloop:");
     let _ = writeln!(ir, "  %i = phi i64 [0, %prep], [%next, %loop]");
-    let _ = writeln!(ir, "  %acc = phi {sty} [{}, %prep], [%nacc, %loop]", elem.zero_lit());
+    let _ = writeln!(ir, "  %acc = phi {sty} [{identity}, %prep], [%nacc, %loop]");
     let _ = writeln!(ir, "  %mask = call <vscale x {k} x i1> @{mask_intr}(i64 %i, i64 %len64)");
     let _ = writeln!(ir, "  %p = getelementptr {sty}, ptr %in, i64 %i");
     let _ = writeln!(
         ir,
-        "  %v = call {vty} @{ld}(ptr %p, i32 1, <vscale x {k} x i1> %mask, {vty} zeroinitializer)"
+        "  %v = call {vty} @{ld}(ptr %p, i32 1, <vscale x {k} x i1> %mask, {vty} {passthru})"
     );
     if elem.is_float() {
         let red = format!("llvm.vector.reduce.fadd.nxv{k}{sfx}");

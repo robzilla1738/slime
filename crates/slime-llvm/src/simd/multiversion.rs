@@ -40,6 +40,25 @@ pub struct MultiVersionBundle {
     pub ir: String,
     pub decls: BTreeSet<String>,
     pub attr_groups: Vec<String>,
+    /// Internal startup initializer symbol (`None` on `wasm32`, which resolves lazily).
+    pub init_fn: Option<String>,
+}
+
+/// Emits a single combined `@llvm.global_ctors` array for one or more multi-version
+/// bundles placed into the same LLVM IR module.
+pub fn emit_combined_global_ctors(init_fns: &[&str]) -> String {
+    if init_fns.is_empty() {
+        return String::new();
+    }
+    let entries = init_fns
+        .iter()
+        .map(|f| format!("{{ i32, ptr, ptr }} {{ i32 65535, ptr @{f}, ptr null }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "@llvm.global_ctors = appending global [{} x {{ i32, ptr, ptr }}] [{entries}]\n",
+        init_fns.len()
+    )
 }
 
 /// Returns the ordered (lowest -> highest) ISA tiers compiled into a single
@@ -114,6 +133,21 @@ pub fn emit_multiversion_lanes(
     tiers: &[SimdIsa],
     opts: LanesOptions,
     base_attr_id: usize,
+) -> Result<MultiVersionBundle, String> {
+    emit_multiversion_lanes_with_ctor(func, symbol, triple, tiers, opts, base_attr_id, true)
+}
+
+/// Emits a multi-version `@lanes` bundle while letting the caller emit a single
+/// combined `@llvm.global_ctors` via [`emit_combined_global_ctors`] when bundling
+/// multiple kernels into one LLVM IR module.
+pub fn emit_multiversion_lanes_with_ctor(
+    func: &Function,
+    symbol: &str,
+    triple: &str,
+    tiers: &[SimdIsa],
+    opts: LanesOptions,
+    base_attr_id: usize,
+    emit_ctor_global: bool,
 ) -> Result<MultiVersionBundle, String> {
     let plan = plan_lanes_func(func).map_err(|r| format!("{r}"))?;
     let mut ir = String::with_capacity(8192);
@@ -293,17 +327,19 @@ pub fn emit_multiversion_lanes(
     let _ = writeln!(ir, "  ret ptr @{scalar_sym}\n}}");
 
     // Startup constructor (native targets only; Wasm32 resolves lazily on first call).
-    if !triple.starts_with("wasm32") {
+    let init_fn_opt = if !triple.starts_with("wasm32") {
         let init_fn = format!("{symbol}_startup_init");
         let _ = writeln!(
             ir,
             "\ndefine internal void @{init_fn}() nounwind #{scalar_attr} {{\n  %p = call ptr @{resolve_fn}()\n  ret void\n}}"
         );
-        let _ = writeln!(
-            ir,
-            "@llvm.global_ctors = appending global [1 x {{ i32, ptr, ptr }}] [{{ i32, ptr, ptr }} {{ i32 65535, ptr @{init_fn}, ptr null }}]"
-        );
-    }
+        if emit_ctor_global {
+            ir.push_str(&emit_combined_global_ctors(&[&init_fn]));
+        }
+        Some(init_fn)
+    } else {
+        None
+    };
 
     // Selected-tier getter (triggers resolve if not yet initialized).
     let _ = writeln!(
@@ -333,6 +369,7 @@ pub fn emit_multiversion_lanes(
         ir,
         decls,
         attr_groups,
+        init_fn: init_fn_opt,
     })
 }
 

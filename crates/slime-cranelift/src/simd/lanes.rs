@@ -316,13 +316,16 @@ pub fn compile_vec_shuffle_kernel(
         let b_ptr = b.ins().load(ptr_ty, mem, args_ptr, 8);
         let o_ptr = b.ins().load(ptr_ty, mem, args_ptr, 16);
 
-        for (out_i, &idx) in indices.iter().enumerate() {
+        let mut loaded = Vec::with_capacity(indices.len());
+        for &idx in indices {
             let (src, src_lane) = if idx < vty.lanes {
                 (a_ptr, idx)
             } else {
                 (b_ptr, idx - vty.lanes)
             };
-            let v = b.ins().load(s_cl, mem, src, (src_lane as i32) * stride);
+            loaded.push(b.ins().load(s_cl, mem, src, (src_lane as i32) * stride));
+        }
+        for (out_i, v) in loaded.into_iter().enumerate() {
             b.ins().store(mem, v, o_ptr, (out_i as i32) * stride);
         }
         let ok = b.ins().iconst(types::I32, 0);
@@ -596,7 +599,7 @@ fn topo_sort_cfg(func: &Function) -> Result<LanesCfg, LanesKernelError> {
 /// Returns `0` on success, or a [`TrapCode`] value on active-lane trap.
 pub fn compile_lanes_kernel(
     jit: &mut JITModule,
-    fb_ctx: &mut FunctionBuilderContext,
+    _fb_ctx: &mut FunctionBuilderContext,
     name: &str,
     mir_func: &Function,
 ) -> Result<ClFuncId, LanesKernelError> {
@@ -660,7 +663,10 @@ pub fn compile_lanes_kernel(
     let ptr_ty = jit.target_config().pointer_type();
 
     {
-        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        // Use a scoped builder context so an early `Err` never leaves the caller's
+        // `FunctionBuilderContext` poisoned for subsequent compilations.
+        let mut local_fb_ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut local_fb_ctx);
         let entry = b.create_block();
         let vec_loop = b.create_block();
         let tail_hdr = b.create_block();
@@ -678,13 +684,17 @@ pub fn compile_lanes_kernel(
         let args_ptr = b.block_params(entry)[1];
         let mem = MemFlagsData::new();
         let count_u64 = b.ins().load(types::I64, mem, args_ptr, 0);
-        let count = b.ins().ireduce(types::I32, count_u64);
-        let zero_i32 = b.ins().iconst(types::I32, 0);
-        let non_pos = b.ins().icmp(IntCC::SignedLessThanOrEqual, count, zero_i32);
+        let max_i32 = b.ins().iconst(types::I64, i64::from(i32::MAX));
+        let zero_u64 = b.ins().iconst(types::I64, 0);
+        let too_big = b.ins().icmp(IntCC::UnsignedGreaterThan, count_u64, max_i32);
+        let is_zero = b.ins().icmp(IntCC::Equal, count_u64, zero_u64);
+        let invalid_count = b.ins().bor(too_big, is_zero);
         let run_entry = b.create_block();
-        b.ins().brif(non_pos, done, &[], run_entry, &[]);
+        b.ins().brif(invalid_count, done, &[], run_entry, &[]);
         b.switch_to_block(run_entry);
         b.seal_block(run_entry);
+        let count = b.ins().ireduce(types::I32, count_u64);
+        let zero_i32 = b.ins().iconst(types::I32, 0);
         let mut in_ptrs = Vec::with_capacity(mir_func.param_count);
         for i in 0..mir_func.param_count {
             let off = ((i + 1) * 8) as i32;
@@ -713,7 +723,7 @@ pub fn compile_lanes_kernel(
             };
             v_inputs.push(val);
         }
-        let (v_res, v_trap) = emit_cl_pred_cfg(
+        let (v_res, v_traps) = emit_cl_pred_cfg(
             &mut b,
             mir_func,
             &local_tys,
@@ -732,9 +742,13 @@ pub fn compile_lanes_kernel(
         let o_addr = b.ins().iadd(out_ptr, o_off);
 
         let v_commit = b.create_block();
-        if let Some(tmask) = v_trap {
+        if let Some((_, first_mask)) = v_traps.first().copied() {
             // Check if any lane trapped; if so, replay `vi..count` in ascending scalar order.
-            let any = any_lane_nonzero(&mut b, tmask, lanes);
+            let mut merged = first_mask;
+            for &(_, tm) in v_traps.iter().skip(1) {
+                merged = b.ins().bor(merged, tm);
+            }
+            let any = any_lane_nonzero(&mut b, merged, lanes);
             b.ins().brif(any, tail_loop, &[vi.into()], v_commit, &[]);
         } else {
             b.ins().jump(v_commit, &[]);
@@ -782,7 +796,7 @@ pub fn compile_lanes_kernel(
             };
             s_inputs.push(val);
         }
-        let (s_res, s_trap) = emit_cl_pred_cfg(
+        let (s_res, s_traps) = emit_cl_pred_cfg(
             &mut b,
             mir_func,
             &local_tys,
@@ -796,11 +810,17 @@ pub fn compile_lanes_kernel(
             mask_sty,
         )?;
         let s_store = b.create_block();
-        if let Some(tflag) = s_trap {
+        if !s_traps.is_empty() {
             let z = b.ins().iconst(mask_sty, 0);
-            let hit = b.ins().icmp(IntCC::NotEqual, tflag, z);
-            let code = b.ins().iconst(types::I32, i64::from(TrapCode::IntegerOverflow as u32));
-            b.ins().brif(hit, trap_blk, &[code.into()], s_store, &[]);
+            for (tcode, tflag) in s_traps {
+                let next_chk = b.create_block();
+                let hit = b.ins().icmp(IntCC::NotEqual, tflag, z);
+                let code = b.ins().iconst(types::I32, i64::from(tcode as u32));
+                b.ins().brif(hit, trap_blk, &[code.into()], next_chk, &[]);
+                b.switch_to_block(next_chk);
+                b.seal_block(next_chk);
+            }
+            b.ins().jump(s_store, &[]);
         } else {
             b.ins().jump(s_store, &[]);
         }
@@ -895,6 +915,36 @@ fn any_lane_nonzero(b: &mut FunctionBuilder<'_>, v: ClValue, lanes: u32) -> ClVa
     b.ins().icmp_imm_s(IntCC::NotEqual, acc, 0)
 }
 
+fn emit_cl_canon_nan(
+    b: &mut FunctionBuilder<'_>,
+    elem: CraneliftSimdElem,
+    val: ClValue,
+    is_vec: bool,
+) -> ClValue {
+    if !elem.is_float() {
+        return val;
+    }
+    let mem = MemFlagsData::new();
+    let s_i = elem.int_scalar_ty();
+    let qnan_bits: i64 = if elem == CraneliftSimdElem::F32 {
+        0x7fc0_0000_u32 as i64
+    } else {
+        0x7ff8_0000_0000_0000_u64 as i64
+    };
+    let is_nan = b.ins().fcmp(FloatCC::NotEqual, val, val);
+    let qnan_s = b.ins().iconst(s_i, qnan_bits);
+    if is_vec {
+        let i_cl = elem.mask128_ty();
+        let qnan_v = b.ins().splat(i_cl, qnan_s);
+        let vi = b.ins().bitcast(i_cl, mem, val);
+        let ri = b.ins().bitselect(is_nan, qnan_v, vi);
+        b.ins().bitcast(elem.vec128_ty(), mem, ri)
+    } else {
+        let qnan_f = b.ins().bitcast(elem.scalar_ty(), mem, qnan_s);
+        b.ins().select(is_nan, qnan_f, val)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_cl_pred_cfg(
     b: &mut FunctionBuilder<'_>,
@@ -908,7 +958,7 @@ fn emit_cl_pred_cfg(
     lanes: u32,
     mask_vty: ClType,
     mask_sty: ClType,
-) -> Result<(ClValue, Option<ClValue>), LanesKernelError> {
+) -> Result<(ClValue, Vec<(TrapCode, ClValue)>), LanesKernelError> {
     let all_true = if is_vec {
         let neg1 = b.ins().iconst(mask_sty, -1);
         b.ins().splat(mask_vty, neg1)
@@ -971,15 +1021,44 @@ fn emit_cl_pred_cfg(
     }
     let mut ret_val = zero_val(b, ret_ty);
     let mut returned = all_false;
-    let mut trap_acc: Option<ClValue> = None;
+    let mut trap_code_masks: Vec<(TrapCode, ClValue)> = Vec::new();
     let mut entry_state = Some(init_state);
 
-    let push_trap = |b: &mut FunctionBuilder<'_>, acc: &mut Option<ClValue>, active: ClValue, raw: ClValue| {
+    let push_trap = |b: &mut FunctionBuilder<'_>,
+                     acc: &mut Vec<(TrapCode, ClValue)>,
+                     code: TrapCode,
+                     active: ClValue,
+                     raw: ClValue| {
         let masked = b.ins().band(active, raw);
-        *acc = Some(match *acc {
-            None => masked,
-            Some(prev) => b.ins().bor(prev, masked),
-        });
+        acc.push((code, masked));
+    };
+
+    let merge_edge = |b: &mut FunctionBuilder<'_>,
+                      edge_mask: &mut BTreeMap<(BlockId, BlockId), ClValue>,
+                      edge_state: &mut BTreeMap<(BlockId, BlockId), Vec<Option<ClValue>>>,
+                      from: BlockId,
+                      to: BlockId,
+                      mask: ClValue,
+                      state: Vec<Option<ClValue>>| {
+        let key = (from, to);
+        let Some(prev_mask) = edge_mask.remove(&key) else {
+            edge_mask.insert(key, mask);
+            edge_state.insert(key, state);
+            return;
+        };
+        let prev_state = edge_state.remove(&key).expect("prev edge state");
+        let merged_mask = b.ins().bor(prev_mask, mask);
+        let mut merged_state = Vec::with_capacity(state.len());
+        for (li, (p_opt, n_opt)) in prev_state.into_iter().zip(state).enumerate() {
+            let val = match (p_opt, n_opt) {
+                (None, v) | (v, None) => v,
+                (Some(p), Some(n)) if p == n => Some(p),
+                (Some(p), Some(n)) => Some(sel(b, local_tys[li], mask, n, p)),
+            };
+            merged_state.push(val);
+        }
+        edge_mask.insert(key, merged_mask);
+        edge_state.insert(key, merged_state);
     };
 
     for &bid in topo {
@@ -1015,10 +1094,10 @@ fn emit_cl_pred_cfg(
                 Statement::StorageLive { .. }
                 | Statement::StorageDead { .. }
                 | Statement::Nop { .. } => {}
-                Statement::Assert { cond, .. } => {
+                Statement::Assert { cond, code, .. } => {
                     let (cv, _) = read_cl_op(b, cond, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
                     let nc = b.ins().bnot(cv);
-                    push_trap(b, &mut trap_acc, cur_mask, nc);
+                    push_trap(b, &mut trap_code_masks, *code, cur_mask, nc);
                 }
                 Statement::Assign { place, rvalue, .. } if place.projections.is_empty() => {
                     let dst = place.local.index();
@@ -1029,28 +1108,22 @@ fn emit_cl_pred_cfg(
                         }
                         Rvalue::UnaryOp { op, operand } => {
                             let (v, ty) = read_cl_op(b, operand, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
-                            emit_cl_unop(b, *op, ty, v, is_vec, mask_vty, mask_sty, &mut |b, raw| {
-                                let masked = b.ins().band(cur_mask, raw);
-                                trap_acc = Some(match trap_acc {
-                                    None => masked,
-                                    Some(prev) => b.ins().bor(prev, masked),
-                                });
+                            emit_cl_unop(b, *op, ty, v, is_vec, lanes, mask_vty, mask_sty, &mut |b, code, raw| {
+                                push_trap(b, &mut trap_code_masks, code, cur_mask, raw);
                             })?
                         }
                         Rvalue::BinaryOp { op, lhs, rhs } => {
                             let (lv, lty) = read_cl_op(b, lhs, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
                             let (rv, _) = read_cl_op(b, rhs, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
-                            emit_cl_pred_binop(b, *op, lty, lv, rv, is_vec, lanes, mask_vty, mask_sty, &mut |b, raw| {
-                                let masked = b.ins().band(cur_mask, raw);
-                                trap_acc = Some(match trap_acc {
-                                    None => masked,
-                                    Some(prev) => b.ins().bor(prev, masked),
-                                });
+                            emit_cl_pred_binop(b, *op, lty, lv, rv, is_vec, lanes, mask_vty, mask_sty, &mut |b, code, raw| {
+                                push_trap(b, &mut trap_code_masks, code, cur_mask, raw);
                             })?
                         }
                         Rvalue::Cast { kind, operand } => {
                             let (v, src_ty) = read_cl_op(b, operand, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
-                            emit_cl_cast(b, *kind, src_ty, dst_ty, v, is_vec)?
+                            emit_cl_cast(b, *kind, src_ty, dst_ty, v, is_vec, lanes, mask_vty, mask_sty, &mut |b, code, raw| {
+                                push_trap(b, &mut trap_code_masks, code, cur_mask, raw);
+                            })?
                         }
                         other => return Err(LanesKernelError(format!("unsupported Cranelift `@lanes` rvalue {other:?}"))),
                     };
@@ -1062,18 +1135,43 @@ fn emit_cl_pred_cfg(
 
         match &bb.terminator {
             Terminator::Goto(t) => {
-                edge_mask.insert((bid, *t), cur_mask);
-                edge_state.insert((bid, *t), state);
+                merge_edge(b, &mut edge_mask, &mut edge_state, bid, *t, cur_mask, state);
             }
             Terminator::Branch { cond, then_block, else_block, .. } => {
                 let (cv, _) = read_cl_op(b, cond, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
                 let nc = b.ins().bnot(cv);
                 let tm = b.ins().band(cur_mask, cv);
                 let fm = b.ins().band(cur_mask, nc);
-                edge_mask.insert((bid, *then_block), tm);
-                edge_state.insert((bid, *then_block), state.clone());
-                edge_mask.insert((bid, *else_block), fm);
-                edge_state.insert((bid, *else_block), state);
+                merge_edge(b, &mut edge_mask, &mut edge_state, bid, *then_block, tm, state.clone());
+                merge_edge(b, &mut edge_mask, &mut edge_state, bid, *else_block, fm, state);
+            }
+            Terminator::SwitchInt { discr, targets, otherwise, .. } => {
+                let (dv, dty) = read_cl_op(b, discr, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
+                let mut rem = cur_mask;
+                for &(case_val, target) in targets {
+                    let raw_eq = match dty {
+                        ClLaneTy::Bool => {
+                            let cv = if case_val != 0 { all_true } else { all_false };
+                            let eq = b.ins().icmp(IntCC::Equal, dv, cv);
+                            bool_to_mask(b, eq, is_vec, mask_sty)
+                        }
+                        ClLaneTy::Val(elem) => {
+                            let cs = b.ins().iconst(elem.int_scalar_ty(), case_val as i64);
+                            let cv = if is_vec {
+                                b.ins().splat(elem.mask128_ty(), cs)
+                            } else {
+                                cs
+                            };
+                            let eq = b.ins().icmp(IntCC::Equal, dv, cv);
+                            bool_to_mask(b, eq, is_vec, mask_sty)
+                        }
+                    };
+                    let m = b.ins().band(rem, raw_eq);
+                    let not_eq = b.ins().bnot(raw_eq);
+                    rem = b.ins().band(rem, not_eq);
+                    merge_edge(b, &mut edge_mask, &mut edge_state, bid, target, m, state.clone());
+                }
+                merge_edge(b, &mut edge_mask, &mut edge_state, bid, *otherwise, rem, state);
             }
             Terminator::Return { value, .. } => {
                 let (rv, _) = read_cl_op(b, value, local_tys, &state, is_vec, mask_vty, mask_sty, all_true, all_false)?;
@@ -1082,13 +1180,17 @@ fn emit_cl_pred_cfg(
                 ret_val = sel(b, ret_ty, take, rv, ret_val);
                 returned = b.ins().bor(returned, take);
             }
-            Terminator::Trap { .. } => push_trap(b, &mut trap_acc, cur_mask, all_true),
+            Terminator::Trap { code, .. } => push_trap(b, &mut trap_code_masks, *code, cur_mask, all_true),
             Terminator::Unreachable { .. } => {}
             other => return Err(LanesKernelError(format!("unsupported Cranelift `@lanes` terminator {other:?}"))),
         }
     }
-    let _ = lanes;
-    Ok((ret_val, trap_acc))
+    if let ClLaneTy::Val(elem) = ret_ty {
+        if elem.is_float() {
+            ret_val = emit_cl_canon_nan(b, elem, ret_val, is_vec);
+        }
+    }
+    Ok((ret_val, trap_code_masks))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1173,18 +1275,28 @@ fn emit_cl_unop(
     ty: ClLaneTy,
     v: ClValue,
     is_vec: bool,
+    lanes: u32,
     mask_vty: ClType,
     mask_sty: ClType,
-    on_trap: &mut dyn FnMut(&mut FunctionBuilder<'_>, ClValue),
+    on_trap: &mut dyn FnMut(&mut FunctionBuilder<'_>, TrapCode, ClValue),
 ) -> Result<ClValue, LanesKernelError> {
     let _ = (mask_vty, mask_sty);
     Ok(match (op, ty) {
         (UnOp::Not, ClLaneTy::Bool) | (UnOp::BitNot, ClLaneTy::Val(_)) => b.ins().bnot(v),
         (UnOp::FNeg, ClLaneTy::Val(e)) if e.is_float() => b.ins().fneg(v),
         (UnOp::FAbs, ClLaneTy::Val(e)) if e.is_float() => b.ins().fabs(v),
-        (UnOp::FSqrt, ClLaneTy::Val(e)) if e.is_float() => b.ins().sqrt(v),
-        (UnOp::FFloor, ClLaneTy::Val(e)) if e.is_float() => b.ins().floor(v),
-        (UnOp::FCeil, ClLaneTy::Val(e)) if e.is_float() => b.ins().ceil(v),
+        (UnOp::FSqrt, ClLaneTy::Val(e)) if e.is_float() => {
+            let r = b.ins().sqrt(v);
+            emit_cl_canon_nan(b, e, r, is_vec)
+        }
+        (UnOp::FFloor, ClLaneTy::Val(e)) if e.is_float() => {
+            let r = b.ins().floor(v);
+            emit_cl_canon_nan(b, e, r, is_vec)
+        }
+        (UnOp::FCeil, ClLaneTy::Val(e)) if e.is_float() => {
+            let r = b.ins().ceil(v);
+            emit_cl_canon_nan(b, e, r, is_vec)
+        }
         (UnOp::WrapNeg, ClLaneTy::Val(e)) if e.is_int() => b.ins().ineg(v),
         (UnOp::CheckedNeg, ClLaneTy::Val(e)) if e.is_signed() => {
             let min_i: i64 = if e.bits() == 32 { i32::MIN as i64 } else { i64::MIN };
@@ -1192,8 +1304,33 @@ fn emit_cl_unop(
             let mv = if is_vec { b.ins().splat(e.vec128_ty(), ms) } else { ms };
             let ov = b.ins().icmp(IntCC::Equal, v, mv);
             let flag = bool_to_mask(b, ov, is_vec, mask_sty);
-            on_trap(b, flag);
+            on_trap(b, TrapCode::IntegerOverflow, flag);
             b.ins().ineg(v)
+        }
+        (UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros, ClLaneTy::Val(e))
+            if e.is_int() =>
+        {
+            if !is_vec {
+                match op {
+                    UnOp::CountOnes => b.ins().popcnt(v),
+                    UnOp::LeadingZeros => b.ins().clz(v),
+                    UnOp::TrailingZeros => b.ins().ctz(v),
+                    _ => unreachable!(),
+                }
+            } else {
+                let mut res_v = v;
+                for li in 0..lanes {
+                    let le = b.ins().extractlane(v, li as u8);
+                    let r = match op {
+                        UnOp::CountOnes => b.ins().popcnt(le),
+                        UnOp::LeadingZeros => b.ins().clz(le),
+                        UnOp::TrailingZeros => b.ins().ctz(le),
+                        _ => unreachable!(),
+                    };
+                    res_v = b.ins().insertlane(res_v, r, li as u8);
+                }
+                res_v
+            }
         }
         _ => return Err(LanesKernelError(format!("unsupported Cranelift `@lanes` unop {op:?} on {ty:?}"))),
     })
@@ -1220,7 +1357,7 @@ fn emit_cl_pred_binop(
     lanes: u32,
     mask_vty: ClType,
     mask_sty: ClType,
-    on_trap: &mut dyn FnMut(&mut FunctionBuilder<'_>, ClValue),
+    on_trap: &mut dyn FnMut(&mut FunctionBuilder<'_>, TrapCode, ClValue),
 ) -> Result<ClValue, LanesKernelError> {
     let _ = (lanes, mask_vty);
     Ok(match (op, ty) {
@@ -1295,7 +1432,7 @@ fn emit_cl_pred_binop(
                 b.ins().uadd_overflow(l, r)
             };
             let m = bool_to_mask(b, ov, false, mask_sty);
-            on_trap(b, m);
+            on_trap(b, TrapCode::IntegerOverflow, m);
             res
         }
         (BinOp::CheckedSub, ClLaneTy::Val(e)) if e.is_int() && !is_vec => {
@@ -1305,7 +1442,7 @@ fn emit_cl_pred_binop(
                 b.ins().usub_overflow(l, r)
             };
             let m = bool_to_mask(b, ov, false, mask_sty);
-            on_trap(b, m);
+            on_trap(b, TrapCode::IntegerOverflow, m);
             res
         }
         (BinOp::CheckedMul, ClLaneTy::Val(e)) if e.is_int() && !is_vec => {
@@ -1315,14 +1452,13 @@ fn emit_cl_pred_binop(
                 b.ins().umul_overflow(l, r)
             };
             let m = bool_to_mask(b, ov, false, mask_sty);
-            on_trap(b, m);
+            on_trap(b, TrapCode::IntegerOverflow, m);
             res
         }
         (BinOp::CheckedAdd | BinOp::CheckedSub | BinOp::CheckedMul, ClLaneTy::Val(e))
             if e.is_int() && is_vec =>
         {
             // Vector lane-by-lane exact overflow check using Cranelift scalar overflow ops.
-            let s_cl = e.scalar_ty();
             let mut res_v = l;
             let zm = b.ins().iconst(mask_sty, 0);
             let mut ovf_v = b.ins().splat(mask_vty, zm);
@@ -1339,25 +1475,170 @@ fn emit_cl_pred_binop(
                     (BinOp::CheckedMul, false) => b.ins().umul_overflow(le, re),
                     _ => unreachable!(),
                 };
-                let _ = s_cl;
                 res_v = b.ins().insertlane(res_v, rv, li as u8);
                 let ov_m = b.ins().select(ov, neg1, zm);
                 ovf_v = b.ins().insertlane(ovf_v, ov_m, li as u8);
             }
-            on_trap(b, ovf_v);
+            on_trap(b, TrapCode::IntegerOverflow, ovf_v);
             res_v
+        }
+        (BinOp::CheckedDiv | BinOp::CheckedRem, ClLaneTy::Val(e)) if e.is_int() => {
+            let s_i = e.int_scalar_ty();
+            let zero_s = b.ins().iconst(s_i, 0);
+            let one_s = b.ins().iconst(s_i, 1);
+            let min_s = b.ins().iconst(s_i, if e.bits() == 32 { i32::MIN as i64 } else { i64::MIN });
+            let neg1_s = b.ins().iconst(s_i, -1);
+            let lane_div = |b: &mut FunctionBuilder<'_>, le: ClValue, re: ClValue| -> (ClValue, ClValue, Option<ClValue>) {
+                let dz = b.ins().icmp(IntCC::Equal, re, zero_s);
+                let (safe_r, ov_opt) = if e.is_signed() {
+                    let lm = b.ins().icmp(IntCC::Equal, le, min_s);
+                    let rn = b.ins().icmp(IntCC::Equal, re, neg1_s);
+                    let ov = b.ins().band(lm, rn);
+                    let bad = b.ins().bor(dz, ov);
+                    (b.ins().select(bad, one_s, re), Some(ov))
+                } else {
+                    (b.ins().select(dz, one_s, re), None)
+                };
+                let r = match (op, e.is_signed()) {
+                    (BinOp::CheckedDiv, true) => b.ins().sdiv(le, safe_r),
+                    (BinOp::CheckedDiv, false) => b.ins().udiv(le, safe_r),
+                    (BinOp::CheckedRem, true) => b.ins().srem(le, safe_r),
+                    (BinOp::CheckedRem, false) => b.ins().urem(le, safe_r),
+                    _ => unreachable!(),
+                };
+                (r, dz, ov_opt)
+            };
+            if !is_vec {
+                let (r, dz, ov_opt) = lane_div(b, l, r);
+                let dz_m = bool_to_mask(b, dz, false, mask_sty);
+                on_trap(b, TrapCode::DivideByZero, dz_m);
+                if let Some(ov) = ov_opt {
+                    let ov_m = bool_to_mask(b, ov, false, mask_sty);
+                    on_trap(b, TrapCode::IntegerOverflow, ov_m);
+                }
+                r
+            } else {
+                let zm = b.ins().iconst(mask_sty, 0);
+                let neg1 = b.ins().iconst(mask_sty, -1);
+                let mut res_v = l;
+                let mut dz_v = b.ins().splat(mask_vty, zm);
+                let mut ov_v = b.ins().splat(mask_vty, zm);
+                for li in 0..lanes {
+                    let le = b.ins().extractlane(l, li as u8);
+                    let re = b.ins().extractlane(r, li as u8);
+                    let (rv, dz, ov_opt) = lane_div(b, le, re);
+                    res_v = b.ins().insertlane(res_v, rv, li as u8);
+                    let dz_m = b.ins().select(dz, neg1, zm);
+                    dz_v = b.ins().insertlane(dz_v, dz_m, li as u8);
+                    if let Some(ov) = ov_opt {
+                        let ov_m = b.ins().select(ov, neg1, zm);
+                        ov_v = b.ins().insertlane(ov_v, ov_m, li as u8);
+                    }
+                }
+                on_trap(b, TrapCode::DivideByZero, dz_v);
+                if e.is_signed() {
+                    on_trap(b, TrapCode::IntegerOverflow, ov_v);
+                }
+                res_v
+            }
+        }
+        (BinOp::Shl | BinOp::Shr, ClLaneTy::Val(e)) if e.is_int() => {
+            let s_i = e.int_scalar_ty();
+            let lim_s = b.ins().iconst(s_i, i64::from(e.bits()));
+            let zero_s = b.ins().iconst(s_i, 0);
+            let lane_sh = |b: &mut FunctionBuilder<'_>, le: ClValue, re: ClValue| -> (ClValue, ClValue) {
+                let bad = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, re, lim_s);
+                let safe_r = b.ins().select(bad, zero_s, re);
+                let rv = match (op, e.is_signed()) {
+                    (BinOp::Shl, _) => b.ins().ishl(le, safe_r),
+                    (BinOp::Shr, true) => b.ins().sshr(le, safe_r),
+                    (BinOp::Shr, false) => b.ins().ushr(le, safe_r),
+                    _ => unreachable!(),
+                };
+                (rv, bad)
+            };
+            if !is_vec {
+                let (rv, bad) = lane_sh(b, l, r);
+                let bad_m = bool_to_mask(b, bad, false, mask_sty);
+                on_trap(b, TrapCode::IntegerOverflow, bad_m);
+                rv
+            } else {
+                let zm = b.ins().iconst(mask_sty, 0);
+                let neg1 = b.ins().iconst(mask_sty, -1);
+                let mut res_v = l;
+                let mut bad_v = b.ins().splat(mask_vty, zm);
+                for li in 0..lanes {
+                    let le = b.ins().extractlane(l, li as u8);
+                    let re = b.ins().extractlane(r, li as u8);
+                    let (rv, bad) = lane_sh(b, le, re);
+                    res_v = b.ins().insertlane(res_v, rv, li as u8);
+                    let bad_m = b.ins().select(bad, neg1, zm);
+                    bad_v = b.ins().insertlane(bad_v, bad_m, li as u8);
+                }
+                on_trap(b, TrapCode::IntegerOverflow, bad_v);
+                res_v
+            }
+        }
+        (BinOp::SatAdd | BinOp::SatSub, ClLaneTy::Val(e)) if e.is_int() => {
+            let s_i = e.int_scalar_ty();
+            let smin = b.ins().iconst(s_i, if e.bits() == 32 { i32::MIN as i64 } else { i64::MIN });
+            let smax = b.ins().iconst(s_i, if e.bits() == 32 { i32::MAX as i64 } else { i64::MAX });
+            let umax = b.ins().iconst(s_i, if e.bits() == 32 { u32::MAX as i64 } else { u64::MAX as i64 });
+            let zero_s = b.ins().iconst(s_i, 0);
+            let lane_sat = |b: &mut FunctionBuilder<'_>, le: ClValue, re: ClValue| -> ClValue {
+                match (op, e.is_signed()) {
+                    (BinOp::SatAdd, true) => {
+                        let (r, ov) = b.ins().sadd_overflow(le, re);
+                        let rneg = b.ins().icmp(IntCC::SignedLessThan, re, zero_s);
+                        let clamped = b.ins().select(rneg, smin, smax);
+                        b.ins().select(ov, clamped, r)
+                    }
+                    (BinOp::SatAdd, false) => {
+                        let (r, ov) = b.ins().uadd_overflow(le, re);
+                        b.ins().select(ov, umax, r)
+                    }
+                    (BinOp::SatSub, true) => {
+                        let (r, ov) = b.ins().ssub_overflow(le, re);
+                        let rpos = b.ins().icmp(IntCC::SignedGreaterThan, re, zero_s);
+                        let clamped = b.ins().select(rpos, smin, smax);
+                        b.ins().select(ov, clamped, r)
+                    }
+                    (BinOp::SatSub, false) => {
+                        let (r, ov) = b.ins().usub_overflow(le, re);
+                        b.ins().select(ov, zero_s, r)
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            if !is_vec {
+                lane_sat(b, l, r)
+            } else {
+                let mut res_v = l;
+                for li in 0..lanes {
+                    let le = b.ins().extractlane(l, li as u8);
+                    let re = b.ins().extractlane(r, li as u8);
+                    let rv = lane_sat(b, le, re);
+                    res_v = b.ins().insertlane(res_v, rv, li as u8);
+                }
+                res_v
+            }
         }
         _ => return Err(LanesKernelError(format!("unsupported Cranelift `@lanes` binop {op:?} on {ty:?}"))),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_cl_cast(
     b: &mut FunctionBuilder<'_>,
     kind: CastKind,
-    _src: ClLaneTy,
+    src: ClLaneTy,
     dst: ClLaneTy,
     v: ClValue,
     is_vec: bool,
+    lanes: u32,
+    mask_vty: ClType,
+    mask_sty: ClType,
+    on_trap: &mut dyn FnMut(&mut FunctionBuilder<'_>, TrapCode, ClValue),
 ) -> Result<ClValue, LanesKernelError> {
     let mem = MemFlagsData::new();
     match (kind, dst) {
@@ -1369,9 +1650,44 @@ fn emit_cl_cast(
             _,
         ) => Ok(v),
         (
-            CastKind::F32ToBits | CastKind::F64ToBits | CastKind::BitsToF32 | CastKind::BitsToF64,
+            CastKind::I32ToU32Checked
+            | CastKind::U32ToI32Checked
+            | CastKind::I64ToU64Checked
+            | CastKind::U64ToI64Checked,
+            _,
+        ) => {
+            if let ClLaneTy::Val(e) = src {
+                let zs = b.ins().iconst(e.int_scalar_ty(), 0);
+                let zv = if is_vec { b.ins().splat(e.vec128_ty(), zs) } else { zs };
+                let bad = b.ins().icmp(IntCC::SignedLessThan, v, zv);
+                let m = bool_to_mask(b, bad, is_vec, mask_sty);
+                on_trap(b, TrapCode::IntegerOverflow, m);
+            }
+            Ok(v)
+        }
+        (CastKind::BoolToU32, ClLaneTy::Val(d)) => {
+            let one_s = b.ins().iconst(d.int_scalar_ty(), 1);
+            let one_v = if is_vec { b.ins().splat(d.vec128_ty(), one_s) } else { one_s };
+            Ok(b.ins().band(v, one_v))
+        }
+        (CastKind::U32ToBool, ClLaneTy::Bool) => {
+            let zs = b.ins().iconst(types::I32, 0);
+            let zv = if is_vec { b.ins().splat(types::I32X4, zs) } else { zs };
+            let nz = b.ins().icmp(IntCC::NotEqual, v, zv);
+            Ok(bool_to_mask(b, nz, is_vec, mask_sty))
+        }
+        (
+            CastKind::F32ToBits | CastKind::F64ToBits,
             ClLaneTy::Val(d),
         ) => {
+            let cv = match src {
+                ClLaneTy::Val(se) if se.is_float() => emit_cl_canon_nan(b, se, v, is_vec),
+                _ => v,
+            };
+            let target = if is_vec { d.vec128_ty() } else { d.scalar_ty() };
+            Ok(b.ins().bitcast(target, mem, cv))
+        }
+        (CastKind::BitsToF32 | CastKind::BitsToF64, ClLaneTy::Val(d)) => {
             let target = if is_vec { d.vec128_ty() } else { d.scalar_ty() };
             Ok(b.ins().bitcast(target, mem, v))
         }
@@ -1382,6 +1698,58 @@ fn emit_cl_cast(
         (CastKind::U32ToF32 | CastKind::U64ToF64, ClLaneTy::Val(d)) => {
             let target = if is_vec { d.vec128_ty() } else { d.scalar_ty() };
             Ok(b.ins().fcvt_from_uint(target, v))
+        }
+        (
+            CastKind::F32ToI32Checked | CastKind::F32ToU32Checked | CastKind::F64ToI64Checked,
+            ClLaneTy::Val(d),
+        ) => {
+            let (is_f32, is_signed, lo_f, hi_f) = match kind {
+                CastKind::F32ToI32Checked => (true, true, -2147483648.0_f64, 2147483648.0_f64),
+                CastKind::F32ToU32Checked => (true, false, 0.0_f64, 4294967296.0_f64),
+                CastKind::F64ToI64Checked => (false, true, -9223372036854775808.0_f64, 9223372036854775808.0_f64),
+                _ => unreachable!(),
+            };
+            let lo_s = if is_f32 { b.ins().f32const(lo_f as f32) } else { b.ins().f64const(lo_f) };
+            let hi_s = if is_f32 { b.ins().f32const(hi_f as f32) } else { b.ins().f64const(hi_f) };
+            let zf_s = if is_f32 { b.ins().f32const(0.0) } else { b.ins().f64const(0.0) };
+            if !is_vec {
+                let ok_lo = b.ins().fcmp(FloatCC::GreaterThanOrEqual, v, lo_s);
+                let ok_hi = b.ins().fcmp(FloatCC::LessThan, v, hi_s);
+                let ok = b.ins().band(ok_lo, ok_hi);
+                let bad = b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                let bad_m = bool_to_mask(b, bad, false, mask_sty);
+                on_trap(b, TrapCode::IntegerOverflow, bad_m);
+                let safe = b.ins().select(ok, v, zf_s);
+                Ok(if is_signed {
+                    b.ins().fcvt_to_sint(d.scalar_ty(), safe)
+                } else {
+                    b.ins().fcvt_to_uint(d.scalar_ty(), safe)
+                })
+            } else {
+                let zm = b.ins().iconst(mask_sty, 0);
+                let neg1 = b.ins().iconst(mask_sty, -1);
+                let zs = b.ins().iconst(d.int_scalar_ty(), 0);
+                let mut res_v = b.ins().splat(d.vec128_ty(), zs);
+                let mut bad_v = b.ins().splat(mask_vty, zm);
+                for li in 0..lanes {
+                    let le = b.ins().extractlane(v, li as u8);
+                    let ok_lo = b.ins().fcmp(FloatCC::GreaterThanOrEqual, le, lo_s);
+                    let ok_hi = b.ins().fcmp(FloatCC::LessThan, le, hi_s);
+                    let ok = b.ins().band(ok_lo, ok_hi);
+                    let bad = b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                    let safe = b.ins().select(ok, le, zf_s);
+                    let rv = if is_signed {
+                        b.ins().fcvt_to_sint(d.scalar_ty(), safe)
+                    } else {
+                        b.ins().fcvt_to_uint(d.scalar_ty(), safe)
+                    };
+                    res_v = b.ins().insertlane(res_v, rv, li as u8);
+                    let bm = b.ins().select(bad, neg1, zm);
+                    bad_v = b.ins().insertlane(bad_v, bm, li as u8);
+                }
+                on_trap(b, TrapCode::IntegerOverflow, bad_v);
+                Ok(res_v)
+            }
         }
         _ => Err(LanesKernelError(format!(
             "unsupported Cranelift `@lanes` cast {kind:?} -> {dst:?}"

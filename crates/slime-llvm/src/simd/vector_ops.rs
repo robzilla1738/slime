@@ -523,10 +523,9 @@ pub fn emit_fixed_vec_shuffle(
     );
     if vty.lanes == 1 {
         let _ = writeln!(ir, "  %v0 = load {sty}, ptr %a, align {al}");
-        let _ = writeln!(
-            ir,
-            "  %v1 = load {sty}, ptr %b, align {al}"
-        );
+        if two_input {
+            let _ = writeln!(ir, "  %v1 = load {sty}, ptr %b, align {al}");
+        }
         for (k, &idx) in indices.iter().enumerate() {
             let src = if idx == 0 { "%v0" } else { "%v1" };
             let _ = writeln!(ir, "  %po{k} = getelementptr {sty}, ptr %out, i32 {k}");

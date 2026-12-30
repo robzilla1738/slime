@@ -516,6 +516,22 @@ static int cmp_dbl(const void *a, const void *b) {
 }
 static uint32_t f32b(float v) { uint32_t u; memcpy(&u, &v, 4); return u; }
 static uint64_t f64b(double v) { uint64_t u; memcpy(&u, &v, 8); return u; }
+static float scalar_fmin_f32(float x, float y) {
+    int xn = (x != x), yn = (y != y);
+    if (xn && yn) { float q; uint32_t b = 0x7fc00000u; memcpy(&q, &b, 4); return q; }
+    if (xn) return y;
+    if (yn) return x;
+    if (x == y) { uint32_t r = f32b(x) | f32b(y); float f; memcpy(&f, &r, 4); return f; }
+    return (x < y) ? x : y;
+}
+static float scalar_fmax_f32(float x, float y) {
+    int xn = (x != x), yn = (y != y);
+    if (xn && yn) { float q; uint32_t b = 0x7fc00000u; memcpy(&q, &b, 4); return q; }
+    if (xn) return y;
+    if (yn) return x;
+    if (x == y) { uint32_t r = f32b(x) & f32b(y); float f; memcpy(&f, &r, 4); return f; }
+    return (x > y) ? x : y;
+}
 
 extern int32_t k01_shade_f32_selected_tier(void);
 #define DECL_MAP(name, ty) \
@@ -598,30 +614,40 @@ static void ht_k08_smooth_f32(int n, const float *a, const float *b, float *o) {
     } for (; i < n; i++) { float t = a[i] < 0.0f ? 0.0f : (a[i] > 1.0f ? 1.0f : a[i]); o[i] = (t * t) * (3.0f - 2.0f * t); }
 }
 static void ht_k09_fmin_f32(int n, const float *a, const float *b, float *o) {
-    /* Exact IEEE-754 fmin (-0.0 < +0.0, number-preferred, canonical qNaN). */
+    /* Exact IEEE-754 fmin (-0.0 < +0.0, number-preferred incl. sNaN, canonical qNaN). */
     uint32x4_t qnan = vdupq_n_u32(0x7fc00000u);
     int i = 0; for (; i + 4 <= n; i += 4) {
         float32x4_t x = vld1q_f32(a + i), y = vld1q_f32(b + i);
-        float32x4_t m = vminnmq_f32(x, y);
+        uint32x4_t an = vmvnq_u32(vceqq_f32(x, x));
+        uint32x4_t bn = vmvnq_u32(vceqq_f32(y, y));
+        uint32x4_t both = vandq_u32(an, bn);
+        uint32x4_t lt = vcltq_f32(x, y);
         uint32x4_t eq = vceqq_f32(x, y);
-        uint32x4_t ti = vorrq_u32(vreinterpretq_u32_f32(x), vreinterpretq_u32_f32(y));
-        uint32x4_t s1 = vbslq_u32(eq, ti, vreinterpretq_u32_f32(m));
-        uint32x4_t un = vmvnq_u32(vceqq_f32(m, m));
-        vst1q_f32(o + i, vreinterpretq_f32_u32(vbslq_u32(un, qnan, s1)));
-    } for (; i < n; i++) o[i] = (a[i] < b[i]) ? a[i] : b[i];
+        uint32x4_t xi = vreinterpretq_u32_f32(x), yi = vreinterpretq_u32_f32(y);
+        uint32x4_t s = vbslq_u32(lt, xi, yi);
+        s = vbslq_u32(eq, vorrq_u32(xi, yi), s);
+        s = vbslq_u32(an, yi, s);
+        s = vbslq_u32(bn, xi, s);
+        vst1q_f32(o + i, vreinterpretq_f32_u32(vbslq_u32(both, qnan, s)));
+    } for (; i < n; i++) o[i] = scalar_fmin_f32(a[i], b[i]);
 }
 static void ht_k10_fmax_f32(int n, const float *a, const float *b, float *o) {
-    /* Exact IEEE-754 fmax (-0.0 < +0.0, number-preferred, canonical qNaN). */
+    /* Exact IEEE-754 fmax (-0.0 < +0.0, number-preferred incl. sNaN, canonical qNaN). */
     uint32x4_t qnan = vdupq_n_u32(0x7fc00000u);
     int i = 0; for (; i + 4 <= n; i += 4) {
         float32x4_t x = vld1q_f32(a + i), y = vld1q_f32(b + i);
-        float32x4_t m = vmaxnmq_f32(x, y);
+        uint32x4_t an = vmvnq_u32(vceqq_f32(x, x));
+        uint32x4_t bn = vmvnq_u32(vceqq_f32(y, y));
+        uint32x4_t both = vandq_u32(an, bn);
+        uint32x4_t gt = vcgtq_f32(x, y);
         uint32x4_t eq = vceqq_f32(x, y);
-        uint32x4_t ti = vandq_u32(vreinterpretq_u32_f32(x), vreinterpretq_u32_f32(y));
-        uint32x4_t s1 = vbslq_u32(eq, ti, vreinterpretq_u32_f32(m));
-        uint32x4_t un = vmvnq_u32(vceqq_f32(m, m));
-        vst1q_f32(o + i, vreinterpretq_f32_u32(vbslq_u32(un, qnan, s1)));
-    } for (; i < n; i++) o[i] = (a[i] > b[i]) ? a[i] : b[i];
+        uint32x4_t xi = vreinterpretq_u32_f32(x), yi = vreinterpretq_u32_f32(y);
+        uint32x4_t s = vbslq_u32(gt, xi, yi);
+        s = vbslq_u32(eq, vandq_u32(xi, yi), s);
+        s = vbslq_u32(an, yi, s);
+        s = vbslq_u32(bn, xi, s);
+        vst1q_f32(o + i, vreinterpretq_f32_u32(vbslq_u32(both, qnan, s)));
+    } for (; i < n; i++) o[i] = scalar_fmax_f32(a[i], b[i]);
 }
 static void ht_k11_sdiv_f32(int n, const float *a, const float *b, float *o) {
     float32x4_t z = vdupq_n_f32(0.0f);
@@ -764,7 +790,7 @@ static void ht_k09_fmin_f32(int n, const float *a, const float *b, float *o) {
         r = _mm512_mask_blend_ps(bn, r, x);
         r = _mm512_mask_blend_ps(an & bn, r, _mm512_castsi512_ps(qnan));
         _mm512_storeu_ps(o + i, r);
-    } for (; i < n; i++) o[i] = a[i] < b[i] ? a[i] : b[i];
+    } for (; i < n; i++) o[i] = scalar_fmin_f32(a[i], b[i]);
 }
 static void ht_k10_fmax_f32(int n, const float *a, const float *b, float *o) {
     /* Exact IEEE-754 fmax (-0.0 < +0.0, number-preferred, canonical qNaN). */
@@ -782,7 +808,7 @@ static void ht_k10_fmax_f32(int n, const float *a, const float *b, float *o) {
         r = _mm512_mask_blend_ps(bn, r, x);
         r = _mm512_mask_blend_ps(an & bn, r, _mm512_castsi512_ps(qnan));
         _mm512_storeu_ps(o + i, r);
-    } for (; i < n; i++) o[i] = a[i] > b[i] ? a[i] : b[i];
+    } for (; i < n; i++) o[i] = scalar_fmax_f32(a[i], b[i]);
 }
 static void ht_k11_sdiv_f32(int n, const float *a, const float *b, float *o) {
     __m512 z = _mm512_setzero_ps();
@@ -865,7 +891,10 @@ static volatile uint32_t g_sink_u;
     double ts[ROUNDS], tv[ROUNDS], th[ROUNDS]; \
     name##_scalar(N, a_arr, b_arr, os); name##_dispatch(N, a_arr, b_arr, ov); ht_##name(N, a_arr, b_arr, oh); \
     for (int i = 0; i < N; i++) { \
-        if (cmp_fn(os[i]) != cmp_fn(ov[i])) { fprintf(stderr, "BIT MISMATCH %s i=%d\n", #name, i); return 2; } \
+        if (cmp_fn(os[i]) != cmp_fn(ov[i]) || cmp_fn(os[i]) != cmp_fn(oh[i])) { \
+            fprintf(stderr, "BIT MISMATCH %s i=%d s=%08x v=%08x h=%08x\n", #name, i, (unsigned)cmp_fn(os[i]), (unsigned)cmp_fn(ov[i]), (unsigned)cmp_fn(oh[i])); \
+            return 2; \
+        } \
     } \
     for (int r = 0; r < ROUNDS; r++) { \
         double t0 = now_ns(); for (int it = 0; it < ITERS; it++) { name##_scalar(N, a_arr, b_arr, os); } ts[r] = (now_ns() - t0) / ITERS; \

@@ -208,7 +208,7 @@ pub fn validate_lanes_fn(f: &FnItem, attr: LanesAttr) -> Result<LanesAttr, Box<D
         ));
     }
 
-    let mut elem_bits: Option<u32> = None;
+    let mut elem_bits: Vec<u32> = Vec::new();
     for param in &f.params {
         if param.mode != ParamMode::Read {
             return Err(lane_err(
@@ -233,7 +233,9 @@ pub fn validate_lanes_fn(f: &FnItem, attr: LanesAttr) -> Result<LanesAttr, Box<D
             ));
         };
         if let Some(bits) = lane_scalar_bits(name).filter(|&b| b >= 8) {
-            elem_bits.get_or_insert(bits);
+            if !elem_bits.contains(&bits) {
+                elem_bits.push(bits);
+            }
         }
     }
 
@@ -252,20 +254,25 @@ pub fn validate_lanes_fn(f: &FnItem, attr: LanesAttr) -> Result<LanesAttr, Box<D
         ));
     };
     if let Some(ret_bits) = lane_scalar_bits(ret_name).filter(|&b| b >= 8) {
-        elem_bits.get_or_insert(ret_bits);
+        if !elem_bits.contains(&ret_bits) {
+            elem_bits.push(ret_bits);
+        }
     }
 
-    if let (Some(width), Some(lanes), Some(bits)) = (attr.width_bits, attr.lanes, elem_bits) {
-        if width > 0 && lanes.saturating_mul(bits) != width {
-            // Reject contradictory explicit width/lanes pairs early.
-            return Err(lane_err(
-                format!(
-                    "`@lanes(width = {width}, lanes = {lanes})` does not match {bits}-bit elements ({lanes} * {bits} = {} bits)",
-                    lanes.saturating_mul(bits)
-                ),
-                attr.span,
-                "inconsistent `width` and `lanes`",
-            ));
+    if let (Some(width), Some(lanes)) = (attr.width_bits, attr.lanes) {
+        if width > 0 {
+            for bits in elem_bits {
+                if lanes.saturating_mul(bits) != width {
+                    return Err(lane_err(
+                        format!(
+                            "`@lanes(width = {width}, lanes = {lanes})` does not match {bits}-bit elements ({lanes} * {bits} = {} bits)",
+                            lanes.saturating_mul(bits)
+                        ),
+                        attr.span,
+                        "inconsistent `width` and `lanes`",
+                    ));
+                }
+            }
         }
     }
 
@@ -369,6 +376,8 @@ fn shade(depth: f32, light: f32) -> f32 {
             "@lanes(lanes = 0)\nfn k(x: f32) -> f32 { x }",
             "@lanes(lanes = 2048)\nfn k(x: f32) -> f32 { x }",
             "@lanes(width = 256, lanes = 4)\nfn k(x: f32) -> f32 { x }",
+            "@lanes(width = 256, lanes = 8)\nfn mixed(a: i32, b: i64) -> i32 { a }",
+            "@lanes(width = 256, lanes = 8)\nfn mixed_ret(a: i32) -> i64 { a }",
             "@lanes(foo = 1)\nfn k(x: f32) -> f32 { x }",
             "@lanes\nfn k(x: String) -> f32 { 0.0f32 }",
             "@lanes\nfn k(x: f32) { }",
