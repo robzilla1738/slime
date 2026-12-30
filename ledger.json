@@ -140,6 +140,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
    "reviewer": "moss"
   },
+  "H12": {
+   "at": "2026-12-30T05:11:09Z",
+   "author": "maple",
+   "commit": "671b64bfe098e1423f464485ce517edeabee29d4",
+   "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
+   "reviewer": "rowan"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -348,14 +355,6 @@
   }
  },
  "review": {
-  "H12": {
-   "agent": "maple",
-   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
-   "commit": "04e2e9d3d9215d56bc91c4d2321167fb9e58f88e",
-   "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
-   "since": "2026-12-30T03:45:53Z",
-   "submitted": "2026-12-30T03:48:49Z"
-  },
   "H13": {
    "agent": "birch",
    "branch": "v0.1.0/work/H13-split-the-command-line-tool",
