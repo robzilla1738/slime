@@ -1,8 +1,9 @@
 # H15 evidence — Hunt for bugs without pause
 
-**Status:** substantial verified cycle completed on the repaired integration base.
-**Base:** `v0.1.0/integration` at `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd` (R19 re-accept merge).
+**Status:** substantial verified cycle completed on the repaired integration base; re-verified after the R19 test-harness re-accept.
+**Base:** `v0.1.0/integration` at `277f87ad33db70de63874a77c860d5663b1f65c0` (R19 re-accept merge after qualification test-harness fixes). The measured cycle ran on the compiler-identical base `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`; between those commits only `crates/slime-cli/tests/owner_moves.rs`, `crates/slime-llvm/tests/t18_asin_acos_parity.rs`, the R19 evidence and a new workflow test changed, with zero compiler/runtime/std/Cargo changes. Newest integration merged into the work branch at `df3d1c1bb74ffb592f6c4cce4d4aeeb27d957bac`.
 **Work branch:** `v0.1.0/work/H15-hunt-for-bugs-without-pause`.
+**Pull request:** #52 (draft) to `v0.1.0/integration`.
 **Code commit:** `90282e9e2854f8c90644320fbe8ca914b9c4ff32` (`tools/hunt/` only).
 **Evidence commit:** the commit containing this README.
 **Machine:** Apple M5 Max, 18 logical CPUs, macOS 27.3.1 arm64, shared with other swarm agents.
@@ -243,6 +244,35 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 
 Observed: 177 work orders valid, 45 gates, 28 inherited tickets, 427 source
 items traced, nothing dropped or reworded.
+
+### Post-reaccept focused re-verification on `277f87ad`
+
+After R19 was reopened for qualification test-harness fixes and re-accepted
+on `277f87ad`, the newest `origin/v0.1.0/integration` was merged into the H15
+work branch and the affected focused checks were rerun:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 \
+  cargo build --locked --release -p slime-cli
+python3 -B -m unittest discover -s tools/hunt/tests -v
+python3 -B tools/hunt/known.py verify
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+H15_NEXT_REPO="$NEXT" python3 -B \
+  tools/hunt/tests/filed/H07_refusal_borrow_parent_contract.py
+```
+
+Observed: release build up to date (exit 0; binary SHA-256 still
+`c74a83ed...45a0b8a`), unit tests 11/11 OK, register verify ok (27 failures,
+11 expected skips), plan verify valid with nothing dropped or reworded, and
+the filed H07 contract test still fails as expected (exit 1, F-027 open).
+Reverify logs: `reverify-build.log`
+`f434982bd3837288f3215feef8890fc3b5394127da90a240ee257a45b67c9ada`,
+`reverify-tests.log`
+`620185b7c94dc46d9bd7a1d4884ecfbd85c27b20a7664b16f810163649422d4e`,
+`reverify-known.log`
+`9be88368e904ea459aed382fcc95ff0cb691e6a8dcba001679b501132ed3633e`,
+`reverify-plan.log`
+`2b593de3a590c48a299049350c7c866105111b55570cc6b5c04955178f597eff`.
 
 ## Failing and passing controls
 
