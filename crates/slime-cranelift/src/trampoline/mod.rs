@@ -367,6 +367,7 @@ impl ScopedCapsSlot {
 /// recursion traps with `TrapCode::OutOfMemory` before hitting the OS guard page,
 /// even on 512 KiB / 2 MiB worker or test threads.
 pub(crate) fn safe_max_stack_bytes() -> u64 {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     const GUARD_HEADROOM: usize = 256 * 1024;
     let cap = crate::limits::DEFAULT_MAX_STACK_BYTES;
     #[cfg(target_os = "macos")]

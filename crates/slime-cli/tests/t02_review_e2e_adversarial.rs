@@ -9,17 +9,27 @@
 //!    and forced saturation + secret non-leakage (query `?password=`, fragment `#access_token=`,
 //!    camelCase `clientSecret`/`cardNumber` JSON body, headers `Authorization`/`X-Private`).
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use slime_replay::request_run::RequestArchive;
 
+#[cfg(unix)]
 struct TempDir(PathBuf);
+#[cfg(unix)]
 impl TempDir {
     fn new(label: &str) -> Self {
         let nanos = SystemTime::now()
@@ -36,16 +46,19 @@ impl TempDir {
         &self.0
     }
 }
+#[cfg(unix)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(unix)]
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
 }
 
+#[cfg(unix)]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -55,6 +68,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+#[cfg(unix)]
 fn wait_port(stdout: &mut impl Read) -> u16 {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
@@ -81,6 +95,7 @@ fn wait_port(stdout: &mut impl Read) -> u16 {
         .unwrap_or_else(|_| panic!("bad port in `{trimmed}`"))
 }
 
+#[cfg(unix)]
 fn http_send(port: u16, raw: &str) -> String {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
