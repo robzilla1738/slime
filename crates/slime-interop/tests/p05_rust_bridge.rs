@@ -679,7 +679,28 @@ fn round2_regressions_rust_emit_defects_1_through_9() {
     assert!(f7.lib_rs.contains("pub struct OwnedBuffer"), "{}", f7.lib_rs);
     assert!(f7.lib_rs.contains("offset_of!(SlimeOwnedBuffer, provenance)"), "{}", f7.lib_rs);
     assert!(f7.lib_rs.contains("size_of::<SlimeStr>()"), "{}", f7.lib_rs);
+    assert!(f7.lib_rs.contains("pub unsafe fn from_raw"), "OwnedBuffer::from_raw must be unsafe:\n{}", f7.lib_rs);
     check_compiles_strict("r2_d79", "owned_cb", &f7.lib_rs);
+
+    // Ensure `#![forbid(unsafe_code)]` caller cannot call `OwnedBuffer::from_raw`.
+    let tmp_forbid = TmpDir::new("r3_owned_forbid_unsafe");
+    let forbid_src = format!(
+        "{}\n#[forbid(unsafe_code)]\npub fn _forbid(raw: ffi::SlimeOwnedBuffer) -> OwnedBuffer {{ OwnedBuffer::from_raw(raw) }}\n",
+        f7.lib_rs
+    );
+    let forbid_rs = tmp_forbid.0.join("lib.rs");
+    fs::write(&forbid_rs, forbid_src).expect("write forbid lib.rs");
+    let forbid_out = Command::new(&rustc_bin)
+        .args(["--edition=2021", "--crate-type=lib", "--crate-name=owned_cb", "-o"])
+        .arg(tmp_forbid.0.join("libowned_cb.rlib"))
+        .arg(&forbid_rs)
+        .output()
+        .expect("rustc forbid check");
+    let forbid_err = String::from_utf8_lossy(&forbid_out.stderr);
+    assert!(
+        !forbid_out.status.success() && forbid_err.contains("E0133"),
+        "expected E0133 unsafe error calling OwnedBuffer::from_raw:\n{forbid_err}"
+    );
 
     // Execute OwnedBuffer::try_free verifying dealloc runs exactly once.
     let tmp9 = TmpDir::new("r2_d9_owned_buf");
@@ -713,7 +734,7 @@ fn owned_buffer_drop_calls_dealloc_once() {
         ptr: &mut dummy, len: 1, cap: 1, align: 1, flags: 0, reserved: 0,
         provenance: ffi::SlimeAllocProvenance { owner_id: 7, vtable: (&VT as *const _) as *const core::ffi::c_void, ctx: core::ptr::null_mut() },
     };
-    let buf = OwnedBuffer::from_raw(raw);
+    let buf = unsafe { OwnedBuffer::from_raw(raw) };
     assert_eq!(buf.try_free(), Ok(()));
     assert_eq!(FREES.load(Ordering::SeqCst), 1);
 }
@@ -875,6 +896,86 @@ pub async fn triple(x: i32) -> i32 { x * 3 }
     assert!(
         shim_out.status.success(),
         "r2 shim failed rustc:\n{}\n---SHIM---\n{}",
+        String::from_utf8_lossy(&shim_out.stderr),
+        bound.shim_lib_rs
+    );
+}
+
+#[test]
+fn round3_regressions_dup_submodule_types_dst_and_default_features() {
+    let Some(rustdoc) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("r3_rust_bind");
+    let src = tmp.0.join("lib.rs");
+    fs::write(
+        &src,
+        r#"
+#![allow(dead_code)]
+pub struct Macro { x: i32 }
+pub mod token {
+    pub struct Macro { y: i32 }
+}
+#[repr(transparent)]
+pub struct DynBytes([u8]);
+impl DynBytes {
+    pub fn len(&self) -> usize { self.0.len() }
+}
+pub enum BorrowEnum { Msg(Vec<u8>), Code(i32) }
+"#,
+    )
+    .expect("write lib.rs");
+    assert!(
+        Command::new(&rustdoc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=dup_dst"])
+            .arg(&src)
+            .args(["-Z", "unstable-options", "--output-format", "json", "-o"])
+            .arg(&tmp.0)
+            .status()
+            .expect("rustdoc")
+            .success()
+    );
+    let json = fs::read_to_string(tmp.0.join("dup_dst.json")).expect("read json");
+    let bound = bind_rust_crate_from_json(
+        &json,
+        &RustBindOptions {
+            default_features: false,
+            ..Default::default()
+        },
+    )
+    .expect("bind");
+    assert!(bound.slime_lib.contains("pub struct Macro {"), "{}", bound.slime_lib);
+    assert!(bound.slime_lib.contains("pub struct token_Macro {"), "{}", bound.slime_lib);
+    assert!(!bound.shim_lib_rs.contains("DynBytes"), "DST must not emit drop shim:\n{}", bound.shim_lib_rs);
+    assert!(!bound.slime_lib.contains("pub enum BorrowEnum"), "borrow enum must be skipped:\n{}", bound.slime_lib);
+    assert!(bound.shim_cargo_toml.contains("default-features = false"), "{}", bound.shim_cargo_toml);
+
+    // Compile shim against actual rlib (fails with E0607 if DynBytes DST leaked).
+    let rustc_bin = rustc();
+    let rlib = tmp.0.join("libdup_dst.rlib");
+    assert!(
+        Command::new(&rustc_bin)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=dup_dst", "-o"])
+            .arg(&rlib)
+            .arg(&src)
+            .status()
+            .expect("rustc dup_dst")
+            .success()
+    );
+    let shim_rs = tmp.0.join("shim.rs");
+    fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
+    let shim_out = Command::new(&rustc_bin)
+        .args(["--edition=2021", "--crate-type=staticlib", "--crate-name=dup_dst_slime_shim", "--extern"])
+        .arg(format!("dup_dst={}", rlib.display()))
+        .arg("-o")
+        .arg(tmp.0.join("libdup_dst_slime_shim.a"))
+        .arg(&shim_rs)
+        .output()
+        .expect("rustc shim");
+    assert!(
+        shim_out.status.success(),
+        "r3 shim failed:\n{}\n---SHIM---\n{}",
         String::from_utf8_lossy(&shim_out.stderr),
         bound.shim_lib_rs
     );

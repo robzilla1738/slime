@@ -76,6 +76,8 @@ pub struct RustBindOptions {
     pub allow_unsafe: bool,
     /// Optional Cargo package name (e.g. hyphenated `foo-bar`) when different from Rust crate ident.
     pub cargo_package_name: Option<String>,
+    /// Whether generated shim `Cargo.toml` enables the target crate's default features.
+    pub default_features: bool,
 }
 
 impl Default for RustBindOptions {
@@ -87,6 +89,7 @@ impl Default for RustBindOptions {
             max_queue: 64,
             allow_unsafe: false,
             cargo_package_name: None,
+            default_features: true,
         }
     }
 }
@@ -381,6 +384,11 @@ pub fn bind_rust_crate_from_json(
         value_structs: BTreeSet::new(),
         handles: BTreeSet::new(),
         enums: BTreeSet::new(),
+        value_struct_ids: BTreeSet::new(),
+        handle_ids: BTreeSet::new(),
+        enum_ids: BTreeSet::new(),
+        item_slime_names: BTreeMap::new(),
+        used_slime_names: BTreeSet::new(),
         emitted_struct_defs: Vec::new(),
         emitted_enum_defs: Vec::new(),
         emitted_trait_defs: Vec::new(),
@@ -408,9 +416,9 @@ pub fn bind_rust_crate_from_json(
 
     // Pass 1: discover top-level & submodule public types (preferring shortest `pub use` path).
     let top_items = collect_module_items(index, root_item);
-    for (id, _mod_path) in &top_items {
+    for (id, mod_path) in &top_items {
         if let Some(item) = index.get(id) {
-            ctx.classify_type_item(item);
+            ctx.classify_type_item(id, item, mod_path);
         }
     }
 
@@ -486,13 +494,20 @@ pub fn bind_rust_crate_from_json(
 
     let cargo_pkg = infer_cargo_package_name(options, root_item, &crate_name, &crate_version);
     let rust_dep_ident = sanitize_ident(&ctx.report.crate_name);
-    let dep_line = if cargo_pkg.replace('-', "_") == rust_dep_ident {
-        format!("{cargo_pkg} = \"={}\"", ctx.report.crate_version)
-    } else {
-        format!(
+    let dep_line = match (cargo_pkg.replace('-', "_") == rust_dep_ident, options.default_features) {
+        (true, true) => format!("{cargo_pkg} = \"={}\"", ctx.report.crate_version),
+        (true, false) => format!(
+            "{cargo_pkg} = {{ version = \"={}\", default-features = false }}",
+            ctx.report.crate_version
+        ),
+        (false, true) => format!(
             "{rust_dep_ident} = {{ package = \"{cargo_pkg}\", version = \"={}\" }}",
             ctx.report.crate_version
-        )
+        ),
+        (false, false) => format!(
+            "{rust_dep_ident} = {{ package = \"{cargo_pkg}\", version = \"={}\", default-features = false }}",
+            ctx.report.crate_version
+        ),
     };
     let shim_cargo_toml = format!(
         "[package]\n\
@@ -723,6 +738,11 @@ struct BindCtx<'a> {
     value_structs: BTreeSet<String>,
     handles: BTreeSet<String>,
     enums: BTreeSet<String>,
+    value_struct_ids: BTreeSet<String>,
+    handle_ids: BTreeSet<String>,
+    enum_ids: BTreeSet<String>,
+    item_slime_names: BTreeMap<String, String>,
+    used_slime_names: BTreeSet<String>,
     emitted_struct_defs: Vec<String>,
     emitted_enum_defs: Vec<String>,
     emitted_trait_defs: Vec<String>,
@@ -888,7 +908,38 @@ impl BindCtx<'_> {
         });
     }
 
-    fn classify_type_item(&mut self, item: &Json) {
+    fn alloc_slime_name(&mut self, id: &str, mod_path: &[String], name: &str) -> String {
+        let base = sanitize_ident(name);
+        let candidate = if !self.used_slime_names.contains(&base) {
+            base
+        } else if !mod_path.is_empty() {
+            let prefix = mod_path
+                .iter()
+                .map(|s| sanitize_ident(s))
+                .collect::<Vec<_>>()
+                .join("_");
+            format!("{prefix}_{base}")
+        } else {
+            base
+        };
+        let mut unique = candidate.clone();
+        let mut n = 2usize;
+        while !self.used_slime_names.insert(unique.clone()) {
+            unique = format!("{candidate}_{n}");
+            n += 1;
+        }
+        self.item_slime_names.insert(id.to_owned(), unique.clone());
+        unique
+    }
+
+    fn slime_name_for(&self, id: &str, fallback: &str) -> String {
+        self.item_slime_names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| sanitize_ident(fallback))
+    }
+
+    fn classify_type_item(&mut self, id: &str, item: &Json, mod_path: &[String]) {
         let Some(name) = item.get("name").and_then(Json::as_str) else {
             return;
         };
@@ -896,17 +947,24 @@ impl BindCtx<'_> {
             return;
         };
         if let Some(s) = inner.get("struct") {
-            if has_any_non_synthetic_generic_params(s.get("generics")) {
+            if has_any_non_synthetic_generic_params(s.get("generics"))
+                || is_unsized_struct(self.index, s)
+            {
                 return;
             }
+            let slime_name = self.alloc_slime_name(id, mod_path, name);
             if self.struct_is_copy_value(s) {
-                self.value_structs.insert(name.to_owned());
+                self.value_struct_ids.insert(id.to_owned());
+                self.value_structs.insert(slime_name);
             } else {
-                self.handles.insert(name.to_owned());
+                self.handle_ids.insert(id.to_owned());
+                self.handles.insert(slime_name);
             }
         } else if let Some(e) = inner.get("enum") {
             if !has_any_non_synthetic_generic_params(e.get("generics")) {
-                self.enums.insert(name.to_owned());
+                let slime_name = self.alloc_slime_name(id, mod_path, name);
+                self.enum_ids.insert(id.to_owned());
+                self.enums.insert(slime_name);
             }
         }
     }
@@ -967,9 +1025,9 @@ impl BindCtx<'_> {
             return;
         };
         if let Some(s) = inner.get("struct") {
-            self.process_struct(&name, s, mod_path);
+            self.process_struct(id, &name, s, mod_path);
         } else if let Some(e) = inner.get("enum") {
-            self.process_enum(&name, e, mod_path);
+            self.process_enum(id, &name, e, mod_path);
         } else if let Some(t) = inner.get("trait") {
             self.process_trait(&name, t);
         } else if let Some(f) = inner.get("function") {
@@ -991,7 +1049,7 @@ impl BindCtx<'_> {
         }
     }
 
-    fn process_struct(&mut self, name: &str, s: &Json, mod_path: &[String]) {
+    fn process_struct(&mut self, id: &str, name: &str, s: &Json, mod_path: &[String]) {
         if has_const_generic_params(s.get("generics")) {
             self.skip(
                 name,
@@ -1019,9 +1077,18 @@ impl BindCtx<'_> {
             );
             return;
         }
+        if is_unsized_struct(self.index, s) {
+            self.skip(
+                name,
+                "struct",
+                R_BIND_EXTERN_TYPE,
+                "unsized (`!Sized`) DST struct cannot cross a thin C pointer without custom fat-pointer glue",
+            );
+            return;
+        }
         let prefix = sanitize_ident(&self.crate_name);
-        let name_s = sanitize_ident(name);
-        if self.value_structs.contains(name) {
+        let name_s = self.slime_name_for(id, name);
+        if self.value_struct_ids.contains(id) {
             let mut def = format!("@copy\npub struct {name_s} {{\n");
             if let Some(kind) = s.get("kind") {
                 if let Some(fields) = kind
@@ -1098,7 +1165,7 @@ impl BindCtx<'_> {
         self.process_impls(name, s.get("impls").and_then(Json::as_array), mod_path);
     }
 
-    fn process_enum(&mut self, name: &str, e: &Json, mod_path: &[String]) {
+    fn process_enum(&mut self, id: &str, name: &str, e: &Json, mod_path: &[String]) {
         if has_const_generic_params(e.get("generics")) {
             self.skip(
                 name,
@@ -1129,7 +1196,7 @@ impl BindCtx<'_> {
         let Some(variants) = e.get("variants").and_then(Json::as_array) else {
             return;
         };
-        let mut def = format!("pub enum {} {{\n", sanitize_ident(name));
+        let mut def = format!("pub enum {} {{\n", self.slime_name_for(id, name));
         let mut ok = true;
         for vid in variants {
             let Some(vi) = vid.as_id().and_then(|id| self.index.get(&id)) else {
@@ -1154,8 +1221,10 @@ impl BindCtx<'_> {
                         .and_then(|i| i.get("struct_field"))
                         .and_then(|ty| self.map_type_dry(ty));
                     match mapped {
-                        Some(t) => payload.push(t.slime_name()),
-                        None => {
+                        Some(t) if is_enum_variant_payload_storable(&t) => {
+                            payload.push(t.slime_name())
+                        }
+                        _ => {
                             ok = false;
                             break;
                         }
@@ -1749,6 +1818,19 @@ impl BindCtx<'_> {
                 }
                 _ => {}
             }
+            if let Some(id) = rp.get("id").and_then(Json::as_id) {
+                if let Some(sn) = self.item_slime_names.get(&id) {
+                    if self.value_struct_ids.contains(&id) {
+                        return Ok(MappedType::ValueStruct(sn.clone()));
+                    }
+                    if self.enum_ids.contains(&id) {
+                        return Ok(MappedType::Enum(sn.clone()));
+                    }
+                    if self.handle_ids.contains(&id) {
+                        return Ok(MappedType::Handle(sn.clone()));
+                    }
+                }
+            }
             if self.value_structs.contains(short) {
                 return Ok(MappedType::ValueStruct(short.to_owned()));
             }
@@ -1928,6 +2010,58 @@ fn has_generic_type_params(generics: Option<&Json>) -> bool {
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
                 kind.and_then(|k| k.get("type")).is_some() && !is_synth
+            })
+        })
+}
+
+fn is_enum_variant_payload_storable(t: &MappedType) -> bool {
+    match t {
+        MappedType::Unit
+        | MappedType::Scalar { .. }
+        | MappedType::ValueStruct(_)
+        | MappedType::Enum(_)
+        | MappedType::Handle(_) => true,
+        MappedType::Array { elem, .. } | MappedType::Option(elem) => {
+            is_enum_variant_payload_storable(elem)
+        }
+        MappedType::Result(ok, err) => {
+            is_enum_variant_payload_storable(ok) && is_enum_variant_payload_storable(err)
+        }
+        MappedType::Str
+        | MappedType::OwnedString
+        | MappedType::Slice { .. }
+        | MappedType::Vec { .. }
+        | MappedType::Iterator(_)
+        | MappedType::Future(_) => false,
+    }
+}
+
+fn is_unsized_struct(index: &HashMap<String, Json>, s: &Json) -> bool {
+    s.get("impls")
+        .and_then(Json::as_array)
+        .is_some_and(|impls| {
+            impls.iter().any(|iid| {
+                let Some(id) = iid.as_id() else { return false };
+                let Some(imp) = index
+                    .get(&id)
+                    .and_then(|i| i.get("inner"))
+                    .and_then(|i| i.get("impl"))
+                else {
+                    return false;
+                };
+                if !imp
+                    .get("is_negative")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+                let path = imp
+                    .get("trait")
+                    .and_then(|t| t.get("path"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                path == "Sized" || path.ends_with("::Sized")
             })
         })
 }

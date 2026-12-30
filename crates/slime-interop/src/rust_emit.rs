@@ -2213,7 +2213,13 @@ const OWNED_BUF_FLAG_FREED: u32 = 1 << 0;
 const OWNED_BUF_FLAG_ZERO_SIZE: u32 = 1 << 1;
 
 impl OwnedBuffer {
-    pub fn from_raw(raw: ffi::SlimeOwnedBuffer) -> Self {
+    /// Wraps a raw `SlimeOwnedBuffer` returned across the C ABI.
+    ///
+    /// # Safety
+    /// The caller must guarantee unique ownership of `raw` and that, when `ptr` is non-null
+    /// and `SLIME_OWNED_BUF_FLAG_ZERO_SIZE` is unset, `provenance.vtable` points to a valid
+    /// live `SlimeMemResourceVtable` whose `dealloc` hook matches `(provenance.ctx, ptr, cap, align)`.
+    pub unsafe fn from_raw(raw: ffi::SlimeOwnedBuffer) -> Self {
         Self { raw, alive: true, _not_send_sync: core::marker::PhantomData }
     }
     pub fn len(&self) -> usize { self.raw.len }
