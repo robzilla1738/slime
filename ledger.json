@@ -772,6 +772,16 @@
    "reviewer": "p05-reviewer",
    "second": "p05-second-reviewer"
   },
+  "P07": {
+   "at": "2026-12-30T15:27:45Z",
+   "author": "p07-builder",
+   "commit": "f1bd4bebf8a9a8a46924394fc20af950b228b173",
+   "evidence": "docs/v0.1.0/evidence/orders/P07/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bars I01/I02/I06 partially uncompleted: I01 lacks bundled C compiler (awaiting owner vendoring approval), callable variadic wrappers, OS fs/net sandbox confinement (seccomp/Landlock/sandbox-exec), and Linux/Windows unmodified-header runs (all 6 headers + crc32 1.013x proven on macOS ARM64). I02 lacks 3 large open-source C++ projects replaced/tested and only round-trips free functions (not Calc methods/templates/std::string_view/std::vector into Slime). I06 ran full ecosystems on macOS ARM64 only (Linux C11/wasm32 only, Windows unrun), kotlinc absent (JVM via javac/java), Node test ran 4-elem Float32Array instead of 1M million_sum, and python/go/kotlin/csharp reject Result/Option/Tuple/payload Enum/Callback/AsyncCompletion (+ Struct in kotlin). For owner decision / follow-up closure PR.",
+   "reviewer": "p07-reviewer",
+   "second": "p07-second-reviewer"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -841,38 +851,6 @@
     "apps/dispatch/live/web",
     "docs/v0.1.0/evidence/orders/F02",
     "packages/dispatch_live"
-   ]
-  },
-  "P07": {
-   "agent": "p07-builder",
-   "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
-   "commit": "826b2d80d0ed30d9513454f2867f6573c58899dc",
-   "evidence": "docs/v0.1.0/evidence/orders/P07/README.md",
-   "returned": "Round 2 blind review of 8b101444 (PR #107) verified all 11 Round 1 defect groups fixed (blind C runtime O2/ASan/TSan PASS, blind Rust 13/13 PASS, slime-interop 74/74 PASS, check_docs_codeblocks 95/95, swarm.py verify & diff --check clean), returned per #649 for Round 3: (1) cpp_bind.rs:346,353 slime_source drops all params/out-pointers (ABI arity mismatch vs c_shim_cpp) and :417-419 casts non-const & params to const T *; (2) replace hand-written C slime_wrap_crc32 probe with a real Slime-imported extern \"c\" call-cost parity measurement; (3) wait for S04 to free check_contracts.py + trusted/mod.rs, then merge origin/v0.1.0/integration and update FULL_RUNTIME_RATCHET_LINES to exact count (slime-rt-c/ untouched at 4126).",
-   "since": "2026-12-30T13:27:17Z",
-   "submitted": "2026-12-30T15:16:29Z",
-   "writes": [
-    "crates/slime-cli/src/commands/bind/mod.rs",
-    "crates/slime-cli/tests/golden/commands/bind/help.txt",
-    "crates/slime-interop/src/bind.rs",
-    "crates/slime-interop/src/c_emit.rs",
-    "crates/slime-interop/src/c_sandbox.rs",
-    "crates/slime-interop/src/conformance.rs",
-    "crates/slime-interop/src/cpp_bind.rs",
-    "crates/slime-interop/src/csharp_emit.rs",
-    "crates/slime-interop/src/go_emit.rs",
-    "crates/slime-interop/src/kotlin_emit.rs",
-    "crates/slime-interop/src/pkg_emit.rs",
-    "crates/slime-interop/src/python_emit.rs",
-    "crates/slime-interop/src/slime_wasm.rs",
-    "crates/slime-interop/src/swift_emit.rs",
-    "crates/slime-interop/src/ts_emit.rs",
-    "crates/slime-interop/src/wit_emit.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "docs/spec/05-interop-and-budgets.md",
-    "docs/v0.1.0/evidence/orders/P07",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-abi"
    ]
   },
   "V05": {
