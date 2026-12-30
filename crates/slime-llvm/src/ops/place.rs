@@ -521,9 +521,11 @@ impl<'a> FnEmitter<'a> {
         if is_zst(self.m, ty, self.opts.target) {
             return "zeroinitializer".into();
         }
-        let lty = llvm_type(self.m, ty);
+        let shape = self.view_shapes[l.index()].as_ref();
+        let lty = shaped_storage_type(self.m, ty, shape);
+        let (_, al) = shaped_storage_layout(self.m, ty, self.opts.target, shape);
         let t = self.next_tmp();
-        let _ = writeln!(self.out, "  {} = load {}, ptr %l{}", t, lty, l.0);
+        let _ = writeln!(self.out, "  {} = load {}, ptr %l{}, align {}", t, lty, l.0, al.max(1));
         t
     }
 
@@ -550,14 +552,16 @@ impl<'a> FnEmitter<'a> {
                 let shape = place_shape
                     .filter(|_| ty.is_int_or_int_array() || matches!(&ty, Type::Array(..) | Type::Tuple(_)));
                 let lty = shaped_storage_type(self.m, &ty, shape.as_ref());
+                let (_, al) = shaped_storage_layout(self.m, &ty, self.opts.target, shape.as_ref());
+                let alias_suffix = self.tbaa.alias_suffix_for_place(p);
                 let t = self.next_tmp();
-                let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}");
+                let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}, align {}{alias_suffix}", al.max(1));
                 let val = match shape {
                     Some(ref s) => self.convert_storage_shape(&t, &ty, s, true),
                     None => t,
                 };
                 if matches!(op, Operand::Move(_)) && self.m.type_needs_drop(&ty) {
-                    let _ = writeln!(self.out, "  store {lty} zeroinitializer, ptr {ptr}");
+                    let _ = writeln!(self.out, "  store {lty} zeroinitializer, ptr {ptr}, align {}{alias_suffix}", al.max(1));
                 }
                 Ok((val, ty))
             }
@@ -565,23 +569,45 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn store_place(&mut self, place: &Place, ptr: &str, ty: &Type, val: &str) {
+        let alias_suffix = self.tbaa.alias_suffix_for_place(place);
         if let Some(shape) = self
             .place_narrow_shape(place)
             .filter(|_| ty.is_int_or_int_array() || matches!(ty, Type::Array(..) | Type::Tuple(_)))
         {
             let v = self.convert_storage_shape(val, ty, &shape, false);
             let lty = shaped_storage_type(self.m, ty, Some(&shape));
-            let _ = writeln!(self.out, "  store {lty} {v}, ptr {ptr}");
+            let (_, al) = shaped_storage_layout(self.m, ty, self.opts.target, Some(&shape));
+            let _ = writeln!(self.out, "  store {lty} {v}, ptr {ptr}, align {}{alias_suffix}", al.max(1));
         } else {
-            self.store_value(ptr, ty, val);
+            let escaped_float = self.tbaa.defer_canon_nan()
+                && matches!(ty, Type::F32 | Type::F64)
+                && place.projections.iter().any(|pr| {
+                    matches!(pr, Projection::Deref | Projection::Index(_))
+                });
+            if escaped_float {
+                let is_f32 = *ty == Type::F32;
+                let canon = self.emit_canon_nan_arith(
+                    if is_f32 { "float" } else { "double" },
+                    is_f32,
+                    val,
+                );
+                self.store_value_with_alias(ptr, ty, &canon, &alias_suffix);
+            } else {
+                self.store_value_with_alias(ptr, ty, val, &alias_suffix);
+            }
         }
     }
 
     pub(crate) fn store_value(&mut self, ptr: &str, ty: &Type, val: &str) {
+        self.store_value_with_alias(ptr, ty, val, "");
+    }
+
+    fn store_value_with_alias(&mut self, ptr: &str, ty: &Type, val: &str, alias_suffix: &str) {
         if is_zst(self.m, ty, self.opts.target) {
             return;
         }
         let lty = llvm_type(self.m, ty);
-        let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, val, ptr);
+        let (_, al) = llvm_type_size_align(self.m, ty, self.opts.target);
+        let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}{alias_suffix}", lty, val, ptr, al.max(1));
     }
 }

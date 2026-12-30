@@ -1,0 +1,1289 @@
+//! V02 / A33 — 60 matched compute kernels for Slime vs Rust benchmarking.
+//! All 60 kernels are `@no_alloc`, zero-syscall, pure deterministic functions
+//! returning an exact `i64` checksum matching `kernels_rust.rs` bit-for-bit.
+//!
+//! Families (10 each):
+//!   k01..k10  Planets N-body & particle physics
+//!   k11..k20  Checked integer loops (overflow/bounds removal & hoisting)
+//!   k21..k30  Disjoint buffer/slice loops (`noalias` + `!alias.scope`)
+//!   k31..k40  Pure invariant helpers & cross-module/diamond inlining
+//!   k41..k50  DSP & audio processing
+//!   k51..k60  Hashing, filtering, bitwork & private padded struct layouts
+
+@copy
+struct Body {
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    m: f64,
+}
+
+@copy
+struct Particle {
+    px: f32,
+    py: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+}
+
+@copy
+struct PrivPaddedA {
+    flag0: bool,
+    val0: i64,
+    flag1: bool,
+    tag: i32,
+}
+
+@copy
+struct PrivPaddedB {
+    a: bool,
+    b: u64,
+    c: bool,
+    d: u32,
+    e: bool,
+    f: u64,
+}
+
+@no_alloc
+fn xs64(state: u64) -> u64 {
+    let mut s = state
+    if s == 0u64 {
+        s = 88172645463325252u64
+    }
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(7u32)
+    s = s ^ s.wrapping_shl(17u32)
+    s
+}
+
+@no_alloc
+fn xs32(state: u32) -> u32 {
+    let mut s = state
+    if s == 0u32 {
+        s = 2463534242u32
+    }
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+@no_alloc
+fn u32_unit(s: u32) -> f32 {
+    (s & 65535u32).to_f32() * (1.0 / 65536.0)
+}
+
+@no_alloc
+fn u64_unit(s: u64) -> f64 {
+    (s & 1048575u64).to_f64() * (1.0f64 / 1048576.0f64)
+}
+
+@no_alloc
+fn pkg_clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+@no_alloc
+fn pkg_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+@no_alloc
+fn pkg_softclip_f32(x: f32) -> f32 {
+    let c = pkg_clamp_f32(x, -1.0, 1.0)
+    c - (c * c * c) / 3.0
+}
+
+@no_alloc
+fn pkg_pure_mix(a: u64, b: u64) -> u64 {
+    let mut x = a.wrapping_add(b.wrapping_mul(2654435761u64))
+    x = x ^ x.wrapping_shr(16u32)
+    x = x.wrapping_mul(2246822507u64)
+    x ^ x.wrapping_shr(13u32)
+}
+
+@no_alloc
+fn pkg_diamond_weight(x: i64) -> i64 {
+    if x < 10i64 {
+        return x.wrapping_mul(3i64).wrapping_add(1i64)
+    }
+    if x < 100i64 {
+        return x.wrapping_mul(2i64).wrapping_add(7i64)
+    }
+    x.wrapping_add(50i64)
+}
+
+@no_alloc
+fn pkg_tax_bracket(cents: i64) -> i64 {
+    if cents <= 1000i64 {
+        return cents / 10i64
+    }
+    if cents <= 5000i64 {
+        return 100i64.wrapping_add((cents - 1000i64) / 5i64)
+    }
+    900i64.wrapping_add((cents - 5000i64) / 3i64)
+}
+
+@no_alloc
+fn pkg_leaky_i32(x: i32) -> i32 {
+    if x > 0i32 {
+        return x
+    }
+    x / 4i32
+}
+
+@no_alloc
+fn pkg_abs_f32(x: f32) -> f32 {
+    if x < 0.0 {
+        return -x
+    }
+    x
+}
+
+@no_alloc
+fn pkg_abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 {
+        return -x
+    }
+    x
+}
+
+@no_alloc
+fn pkg_sat_mix_u32(a: u32, b: u32) -> u32 {
+    let s = a.wrapping_add(b)
+    if s < a {
+        return 4294967295u32
+    }
+    s
+}
+
+@no_alloc
+fn pkg_horner_f64(x: f64) -> f64 {
+    (((x * 0.25f64 + 0.5f64) * x - 0.125f64) * x + 1.0f64) * x + 0.75f64
+}
+
+@no_alloc
+fn pkg_tonemap_f32(x: f32) -> f32 {
+    let p = pkg_clamp_f32(x, 0.0, 100.0)
+    p / (1.0 + p)
+}
+
+// ============================================================================
+// Family 1: Planets N-body & particle physics (k01..k10)
+// ============================================================================
+
+@export
+@no_alloc
+pub fn s_k01_planets_nbody(n: u64, seed: u64) -> i64 {
+    let mut b0 = Body { x: 0.0f64, y: 0.0f64, z: 0.0f64, vx: 0.0f64, vy: 0.0f64, vz: 0.0f64, m: 39.4784176f64 }
+    let mut b1 = Body { x: 4.8414314f64, y: -1.1603200f64, z: -0.1036220f64, vx: 0.606326f64, vy: 2.811986f64, vz: -0.025218f64, m: 0.03769f64 }
+    let mut b2 = Body { x: 8.3433667f64, y: 4.1247985f64, z: -0.4035234f64, vx: -1.010774f64, vy: 1.825662f64, vz: 0.008415f64, m: 0.01128f64 }
+    let mut b3 = Body { x: 12.8943695f64, y: -15.1111514f64, z: -0.2233075f64, vx: 1.082791f64, vy: 0.868713f64, vz: -0.010832f64, m: 0.00172f64 }
+    let mut b4 = Body { x: 15.3796971f64, y: -25.9193146f64, z: 0.1792587f64, vx: 0.979090f64, vy: 0.594698f64, vz: -0.034755f64, m: 0.00203f64 }
+    let dt = 0.01f64 + (seed & 7u64).to_f64() * 0.0001f64
+    for _ in 0u64..n {
+        let mut dx = b0.x - b1.x
+        let mut dy = b0.y - b1.y
+        let mut dz = b0.z - b1.z
+        let mut d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        let mut mag = dt / (d2 * d2.sqrt())
+        b0.vx = b0.vx - dx * b1.m * mag
+        b0.vy = b0.vy - dy * b1.m * mag
+        b0.vz = b0.vz - dz * b1.m * mag
+        b1.vx = b1.vx + dx * b0.m * mag
+        b1.vy = b1.vy + dy * b0.m * mag
+        b1.vz = b1.vz + dz * b0.m * mag
+
+        dx = b0.x - b2.x
+        dy = b0.y - b2.y
+        dz = b0.z - b2.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b0.vx = b0.vx - dx * b2.m * mag
+        b0.vy = b0.vy - dy * b2.m * mag
+        b0.vz = b0.vz - dz * b2.m * mag
+        b2.vx = b2.vx + dx * b0.m * mag
+        b2.vy = b2.vy + dy * b0.m * mag
+        b2.vz = b2.vz + dz * b0.m * mag
+
+        dx = b0.x - b3.x
+        dy = b0.y - b3.y
+        dz = b0.z - b3.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b0.vx = b0.vx - dx * b3.m * mag
+        b0.vy = b0.vy - dy * b3.m * mag
+        b0.vz = b0.vz - dz * b3.m * mag
+        b3.vx = b3.vx + dx * b0.m * mag
+        b3.vy = b3.vy + dy * b0.m * mag
+        b3.vz = b3.vz + dz * b0.m * mag
+
+        dx = b0.x - b4.x
+        dy = b0.y - b4.y
+        dz = b0.z - b4.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b0.vx = b0.vx - dx * b4.m * mag
+        b0.vy = b0.vy - dy * b4.m * mag
+        b0.vz = b0.vz - dz * b4.m * mag
+        b4.vx = b4.vx + dx * b0.m * mag
+        b4.vy = b4.vy + dy * b0.m * mag
+        b4.vz = b4.vz + dz * b0.m * mag
+
+        dx = b1.x - b2.x
+        dy = b1.y - b2.y
+        dz = b1.z - b2.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b1.vx = b1.vx - dx * b2.m * mag
+        b1.vy = b1.vy - dy * b2.m * mag
+        b1.vz = b1.vz - dz * b2.m * mag
+        b2.vx = b2.vx + dx * b1.m * mag
+        b2.vy = b2.vy + dy * b1.m * mag
+        b2.vz = b2.vz + dz * b1.m * mag
+
+        dx = b1.x - b3.x
+        dy = b1.y - b3.y
+        dz = b1.z - b3.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b1.vx = b1.vx - dx * b3.m * mag
+        b1.vy = b1.vy - dy * b3.m * mag
+        b1.vz = b1.vz - dz * b3.m * mag
+        b3.vx = b3.vx + dx * b1.m * mag
+        b3.vy = b3.vy + dy * b1.m * mag
+        b3.vz = b3.vz + dz * b1.m * mag
+
+        dx = b1.x - b4.x
+        dy = b1.y - b4.y
+        dz = b1.z - b4.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b1.vx = b1.vx - dx * b4.m * mag
+        b1.vy = b1.vy - dy * b4.m * mag
+        b1.vz = b1.vz - dz * b4.m * mag
+        b4.vx = b4.vx + dx * b1.m * mag
+        b4.vy = b4.vy + dy * b1.m * mag
+        b4.vz = b4.vz + dz * b1.m * mag
+
+        dx = b2.x - b3.x
+        dy = b2.y - b3.y
+        dz = b2.z - b3.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b2.vx = b2.vx - dx * b3.m * mag
+        b2.vy = b2.vy - dy * b3.m * mag
+        b2.vz = b2.vz - dz * b3.m * mag
+        b3.vx = b3.vx + dx * b2.m * mag
+        b3.vy = b3.vy + dy * b2.m * mag
+        b3.vz = b3.vz + dz * b2.m * mag
+
+        dx = b2.x - b4.x
+        dy = b2.y - b4.y
+        dz = b2.z - b4.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b2.vx = b2.vx - dx * b4.m * mag
+        b2.vy = b2.vy - dy * b4.m * mag
+        b2.vz = b2.vz - dz * b4.m * mag
+        b4.vx = b4.vx + dx * b2.m * mag
+        b4.vy = b4.vy + dy * b2.m * mag
+        b4.vz = b4.vz + dz * b2.m * mag
+
+        dx = b3.x - b4.x
+        dy = b3.y - b4.y
+        dz = b3.z - b4.z
+        d2 = dx * dx + dy * dy + dz * dz + 0.0001f64
+        mag = dt / (d2 * d2.sqrt())
+        b3.vx = b3.vx - dx * b4.m * mag
+        b3.vy = b3.vy - dy * b4.m * mag
+        b3.vz = b3.vz - dz * b4.m * mag
+        b4.vx = b4.vx + dx * b3.m * mag
+        b4.vy = b4.vy + dy * b3.m * mag
+        b4.vz = b4.vz + dz * b3.m * mag
+
+        b0.x = b0.x + dt * b0.vx
+        b0.y = b0.y + dt * b0.vy
+        b0.z = b0.z + dt * b0.vz
+        b1.x = b1.x + dt * b1.vx
+        b1.y = b1.y + dt * b1.vy
+        b1.z = b1.z + dt * b1.vz
+        b2.x = b2.x + dt * b2.vx
+        b2.y = b2.y + dt * b2.vy
+        b2.z = b2.z + dt * b2.vz
+        b3.x = b3.x + dt * b3.vx
+        b3.y = b3.y + dt * b3.vy
+        b3.z = b3.z + dt * b3.vz
+        b4.x = b4.x + dt * b4.vx
+        b4.y = b4.y + dt * b4.vy
+        b4.z = b4.z + dt * b4.vz
+    }
+    let e = b0.x + b1.x + b2.y + b3.z + b4.vx
+    (e * 1000000.0f64).trunc_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k02_planets_soa(n: u64, seed: u64) -> i64 {
+    let mut x = 1.5f64 + (seed & 15u64).to_f64() * 0.1f64
+    let mut y = -2.0f64
+    let mut vx = 0.25f64
+    let mut vy = 0.75f64
+    let dt = 0.005f64
+    for _ in 0u64..n {
+        let r2 = x * x + y * y + 0.01f64
+        let inv = 1.0f64 / (r2 * r2.sqrt())
+        vx = vx - x * inv * dt
+        vy = vy - y * inv * dt
+        x = x + vx * dt
+        y = y + vy * dt
+    }
+    ((x + y + vx - vy) * 1000000.0f64).trunc_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k03_particle_step(n: u64, seed: u64) -> i64 {
+    let mut p = Particle {
+        px: u32_unit((seed & 4294967295u64).to_u32()) * 100.0,
+        py: 50.0,
+        vx: 12.5,
+        vy: -3.25,
+        life: 100.0,
+    }
+    let dt = 0.016
+    for _ in 0u64..n {
+        p.vy = p.vy - 9.81 * dt
+        p.px = p.px + p.vx * dt
+        p.py = p.py + p.vy * dt
+        if p.px < 0.0 {
+            p.px = -p.px
+            p.vx = -p.vx
+        }
+        if p.px > 1000.0 {
+            p.px = 2000.0 - p.px
+            p.vx = -p.vx
+        }
+        if p.py < 0.0 {
+            p.py = -p.py
+            p.vy = -p.vy
+        }
+        if p.py > 1000.0 {
+            p.py = 2000.0 - p.py
+            p.vy = -p.vy
+        }
+        p.life = p.life - 0.001
+    }
+    ((p.px + p.py + p.vx + p.vy + p.life) * 1024.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k04_particle_bounce(n: u64, seed: u64) -> i64 {
+    let mut px = 10.0 + (seed & 31u64).to_f32()
+    let mut vx = 17.0
+    for _ in 0u64..n {
+        px = px + vx * 0.02
+        if px > 100.0 {
+            px = 200.0 - px
+            vx = -vx * 0.99
+        }
+        if px < 0.0 {
+            px = -px
+            vx = -vx * 0.99
+        }
+    }
+    ((px + vx) * 10000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k05_particle_drag(n: u64, seed: u64) -> i64 {
+    let mut vx = 100.0 + (seed & 63u64).to_f32()
+    let mut vy = 50.0
+    let mut px = 0.0
+    let mut py = 0.0
+    for _ in 0u64..n {
+        vx = vx * 0.9999 - 0.001
+        vy = vy * 0.9999 - 0.002
+        px = px + vx * 0.01
+        py = py + vy * 0.01
+    }
+    ((px + py) * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k06_spring_hooke(n: u64, seed: u64) -> i64 {
+    let mut x = 1.0f64 + (seed & 7u64).to_f64() * 0.25f64
+    let mut v = 0.0f64
+    let dt = 0.001f64
+    for _ in 0u64..n {
+        let a = -4.0f64 * x - 0.1f64 * v
+        v = v + a * dt
+        x = x + v * dt
+    }
+    ((x * 1000000.0f64) + (v * 10000.0f64)).trunc_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k07_verlet_step(n: u64, seed: u64) -> i64 {
+    let mut x = 1.0f64 + (seed & 3u64).to_f64() * 0.5f64
+    let mut prev = x - 0.001f64
+    for _ in 0u64..n {
+        let a = -x * 2.0f64
+        let next = 2.0f64 * x - prev + a * 0.000001f64
+        prev = x
+        x = next
+    }
+    (x * 10000000.0f64).trunc_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k08_kepler_iter(n: u64, seed: u64) -> i64 {
+    let m = 0.5f64 + (seed & 15u64).to_f64() * 0.05f64
+    let ecc = 0.2f64
+    let mut e = m
+    for _ in 0u64..n {
+        let f = e - ecc * e * 0.5f64 - m
+        let fp = 1.0f64 - ecc * e
+        e = e - f / (fp + 1.0f64)
+        e = e * 0.99999f64 + m * 0.00001f64
+    }
+    (e * 1000000000.0f64).trunc_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k09_gravity_pot(n: u64, seed: u64) -> i64 {
+    let mut acc = 0.0f64
+    let mut s = seed ^ 99112233u64
+    for _ in 0u64..n {
+        s = xs64(s)
+        let dx = u64_unit(s) + 0.5f64
+        s = xs64(s)
+        let dy = u64_unit(s) + 0.5f64
+        acc = acc + 1.0f64 / (dx * dx + dy * dy).sqrt()
+    }
+    (acc * 1000.0f64).trunc_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k10_momentum_sum(n: u64, seed: u64) -> i64 {
+    let mut px = 0.0f64
+    let mut py = 0.0f64
+    let mut s = seed ^ 42u64
+    for _ in 0u64..n {
+        s = xs64(s)
+        let m = u64_unit(s) + 0.1f64
+        let vx = u64_unit(s.wrapping_shr(11u32)) - 0.5f64
+        let vy = u64_unit(s.wrapping_shr(23u32)) - 0.5f64
+        px = px + m * vx
+        py = py + m * vy
+    }
+    ((px + py) * 10000.0f64).trunc_i64()
+}
+
+// ============================================================================
+// Family 2: Checked integer loops (k11..k20) — V02 bounds_hoist territory!
+// ============================================================================
+
+@export
+@no_alloc
+pub fn s_k11_sum_u64_checked(n: u64, seed: u64) -> i64 {
+    let mut i = 0u64
+    let mut acc = seed & 255u64
+    while i < n {
+        i = i + 1u64
+        acc = acc + 1u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k12_sum_step3_u64(n: u64, seed: u64) -> i64 {
+    let mut i = 0u64
+    let mut acc = seed & 255u64
+    while i < n {
+        i = i + 1u64
+        acc = acc + 3u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k13_affine_loop_u64(n: u64, seed: u64) -> i64 {
+    let mut i = 0u64
+    let mut a = seed & 15u64
+    let mut b = (seed.wrapping_shr(4u32)) & 15u64
+    while i < n {
+        i = i + 1u64
+        a = a + 7u64
+        b = b + 11u64
+    }
+    (a.wrapping_add(b) & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k14_tri_sum_u64(n: u64, seed: u64) -> i64 {
+    let mut i = 0u64
+    let mut acc = seed & 7u64
+    while i < n {
+        acc = acc.wrapping_add(i)
+        i = i + 1u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k15_collatz_steps(n: u64, seed: u64) -> i64 {
+    let mut total = 0u64
+    let lim = if n < 1u64 { 1u64 } else { n }
+    for k in 1u64..lim {
+        let mut v = k.wrapping_add(seed & 127u64)
+        if v == 0u64 { v = 1u64 }
+        let mut steps = 0u64
+        while v > 1u64 {
+            if (v & 1u64) == 0u64 {
+                v = v / 2u64
+            } else {
+                v = v.wrapping_mul(3u64).wrapping_add(1u64)
+            }
+            steps = steps.wrapping_add(1u64)
+        }
+        total = total.wrapping_add(steps)
+    }
+    (total & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k16_gcd_euclid(n: u64, seed: u64) -> i64 {
+    let mut acc = 0u64
+    let mut s = seed ^ 12345u64
+    for _ in 0u64..n {
+        s = xs64(s)
+        let mut a = (s & 1048575u64) + 1u64
+        let mut b = ((s.wrapping_shr(20u32)) & 1048575u64) + 1u64
+        while b != 0u64 {
+            let t = a % b
+            a = b
+            b = t
+        }
+        acc = acc.wrapping_add(a)
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k17_fib_checked_u64(n: u64, seed: u64) -> i64 {
+    let mut acc = 0u64
+    for k in 0u64..n {
+        let mut a = 0u64
+        let mut b = 1u64
+        let it = ((k.wrapping_add(seed)) & 31u64) + 1u64
+        let mut j = 0u64
+        while j < it {
+            let c = a.wrapping_add(b)
+            a = b
+            b = c
+            j = j + 1u64
+        }
+        acc = acc.wrapping_add(a)
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k18_prefix_acc_u64(n: u64, seed: u64) -> i64 {
+    let mut i = 0u64
+    let mut acc = seed & 31u64
+    let mut acc2 = 0u64
+    while i < n {
+        i = i + 1u64
+        acc = acc + 5u64
+        acc2 = acc2.wrapping_add(acc)
+    }
+    (acc2 & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k19_stride_sum_u64(n: u64, seed: u64) -> i64 {
+    let mut i = 0u64
+    let mut acc = seed & 15u64
+    while i < n {
+        i = i + 1u64
+        acc = acc + 17u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k20_countdown_u64(n: u64, seed: u64) -> i64 {
+    let mut i = n
+    let mut acc = seed & 63u64
+    while i > 0u64 {
+        i = i - 1u64
+        acc = acc.wrapping_add(i & 255u64)
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+// ============================================================================
+// Family 3: Disjoint buffer/slice loops (k21..k30)
+// ============================================================================
+
+@export
+@no_alloc
+pub fn s_k21_saxpy_f32(mut out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = out.len()
+    let mut i = 0usize
+    while i < len {
+        out[i] = a[i] * 2.5 + b[i]
+        i = i + 1usize
+    }
+    (out[0usize] * 1000.0 + out[len - 1usize] * 1000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k22_dot_f32(mut _out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = a.len()
+    let mut acc = 0.0
+    let mut i = 0usize
+    while i < len {
+        acc = acc + a[i] * b[i]
+        i = i + 1usize
+    }
+    (acc * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k23_axpby_f32(mut out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = out.len()
+    let mut i = 0usize
+    while i < len {
+        out[i] = a[i] * 0.75 + b[i] * 0.25
+        i = i + 1usize
+    }
+    (out[0usize] * 1000.0 + out[len - 1usize] * 1000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k24_vscale_add_f32(mut out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = out.len()
+    let mut i = 0usize
+    let mut acc = 0.0
+    while i < len {
+        let v = (a[i] + b[i]) * 1.125
+        out[i] = v
+        acc = acc + v
+        i = i + 1usize
+    }
+    (acc * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k25_lerp_buf_f32(mut out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = out.len()
+    let mut i = 0usize
+    while i < len {
+        out[i] = a[i] + (b[i] - a[i]) * 0.375
+        i = i + 1usize
+    }
+    (out[len / 2usize] * 10000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k26_clamp_buf_f32(mut out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = out.len()
+    let mut i = 0usize
+    while i < len {
+        out[i] = pkg_clamp_f32(a[i] - b[i], -1.0, 1.0)
+        i = i + 1usize
+    }
+    (out[0usize] * 10000.0 + out[len - 1usize] * 10000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k27_absdiff_sum_f32(mut _out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = a.len()
+    let mut acc = 0.0
+    let mut i = 0usize
+    while i < len {
+        acc = acc + pkg_abs_f32(a[i] - b[i])
+        i = i + 1usize
+    }
+    (acc * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k28_stencil3_f32(mut out: [f32], a: [f32], _b: [f32]) -> i64 {
+    let len = out.len()
+    if len < 3usize {
+        return 0i64
+    }
+    let lim = len - 1usize
+    let mut i = 1usize
+    while i < lim {
+        out[i] = a[i - 1usize] * 0.25 + a[i] * 0.5 + a[i + 1usize] * 0.25
+        i = i + 1usize
+    }
+    (out[len / 2usize] * 10000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k29_fma_chain_f32(mut out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = out.len()
+    let mut i = 0usize
+    while i < len {
+        let x = a[i]
+        let y = b[i]
+        out[i] = x * y + x * 0.5 - y * 0.25
+        i = i + 1usize
+    }
+    (out[len - 1usize] * 10000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k30_norm_sq_f32(mut _out: [f32], a: [f32], b: [f32]) -> i64 {
+    let len = a.len()
+    let mut acc = 0.0
+    let mut i = 0usize
+    while i < len {
+        let d = a[i] - b[i]
+        acc = acc + d * d
+        i = i + 1usize
+    }
+    (acc * 100.0).trunc_i32().to_i64()
+}
+
+// ============================================================================
+// Family 4: Pure effect hoisting & cross-module/diamond inlining (k31..k40)
+// ============================================================================
+
+@export
+@no_alloc
+pub fn s_k31_inv_pure_mul(n: u64, seed: u64) -> i64 {
+    let mut acc = 0u64
+    let mut i = 0u64
+    while i < n {
+        let k = pkg_pure_mix(seed, 997u64)
+        acc = acc.wrapping_add(i.wrapping_mul(k))
+        i = i + 1u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k32_diamond_clamp_i32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0i64
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x = (s & 511u32).to_i32() - 256i32
+        acc = acc.wrapping_add(pkg_clamp_i32(x, -100i32, 100i32).to_i64())
+        i = i + 1u64
+    }
+    acc
+}
+
+@export
+@no_alloc
+pub fn s_k33_leaky_relu_i32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0i64
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x = (s & 1023u32).to_i32() - 512i32
+        acc = acc.wrapping_add(pkg_leaky_i32(x).to_i64())
+        i = i + 1u64
+    }
+    acc
+}
+
+@export
+@no_alloc
+pub fn s_k34_smooth_poly_f32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let t = pkg_clamp_f32(u32_unit(s) * 1.5 - 0.25, 0.0, 1.0)
+        acc = acc + t * t * (3.0 - 2.0 * t)
+        i = i + 1u64
+    }
+    (acc * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k35_branch_weight_i64(n: u64, seed: u64) -> i64 {
+    let mut acc = 0i64
+    let mut i = 0u64
+    while i < n {
+        let x = ((i.wrapping_add(seed)) & 255u64).to_i64()
+        acc = acc.wrapping_add(pkg_diamond_weight(x))
+        i = i + 1u64
+    }
+    acc
+}
+
+@export
+@no_alloc
+pub fn s_k36_piecewise_tax_i64(n: u64, seed: u64) -> i64 {
+    let mut acc = 0i64
+    let mut i = 0u64
+    while i < n {
+        let cents = ((i.wrapping_mul(37u64).wrapping_add(seed)) & 16383u64).to_i64()
+        acc = acc.wrapping_add(pkg_tax_bracket(cents))
+        i = i + 1u64
+    }
+    acc
+}
+
+@export
+@no_alloc
+pub fn s_k37_color_tonemap_f32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        acc = acc + pkg_tonemap_f32(u32_unit(s) * 8.0)
+        i = i + 1u64
+    }
+    (acc * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k38_saturating_mix_u32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0u32
+    let mut i = 0u64
+    let base = (seed & 4294967295u64).to_u32()
+    while i < n {
+        acc = pkg_sat_mix_u32(acc.wrapping_shr(1u32), base.wrapping_add(i.to_u32()))
+        i = i + 1u64
+    }
+    acc.to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k39_hash_round_u64(n: u64, seed: u64) -> i64 {
+    let mut h = seed
+    let mut i = 0u64
+    while i < n {
+        h = pkg_pure_mix(h, i)
+        i = i + 1u64
+    }
+    (h & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k40_poly_horner_f64(n: u64, seed: u64) -> i64 {
+    let mut acc = 0.0f64
+    let mut i = 0u64
+    let off = (seed & 15u64).to_f64() * 0.01f64
+    while i < n {
+        let x = (i & 127u64).to_f64() * 0.0078125f64 + off
+        acc = acc + pkg_horner_f64(x)
+        i = i + 1u64
+    }
+    (acc * 1000.0f64).trunc_i64()
+}
+
+// ============================================================================
+// Family 5: DSP & audio (k41..k50)
+// ============================================================================
+
+@export
+@no_alloc
+pub fn s_k41_onepole_lp_f32(n: u64, seed: u64) -> i64 {
+    let mut y = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x = u32_unit(s) * 2.0 - 1.0
+        y = y + (x - y) * 0.125
+        i = i + 1u64
+    }
+    (y * 1000000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k42_biquad_f32(n: u64, seed: u64) -> i64 {
+    let mut x1 = 0.0
+    let mut x2 = 0.0
+    let mut y1 = 0.0
+    let mut y2 = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x0 = u32_unit(s) * 2.0 - 1.0
+        let y0 = 0.2 * x0 + 0.4 * x1 + 0.2 * x2 + 0.3 * y1 - 0.1 * y2
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
+        i = i + 1u64
+    }
+    (y1 * 1000000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k43_softclip_f32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        acc = acc + pkg_softclip_f32(u32_unit(s) * 3.0 - 1.5)
+        i = i + 1u64
+    }
+    (acc * 1000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k44_gain_ramp_f32(n: u64, seed: u64) -> i64 {
+    let mut gain = 0.0
+    let step = if n == 0u64 { 0.0 } else { 1.0 / n.to_f32() }
+    let mut acc = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        acc = acc + (u32_unit(s) - 0.5) * gain
+        gain = gain + step
+        i = i + 1u64
+    }
+    (acc * 1000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k45_pan_mix_f32(n: u64, seed: u64) -> i64 {
+    let mut l_acc = 0.0
+    let mut r_acc = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x = u32_unit(s) * 2.0 - 1.0
+        l_acc = l_acc + x * 0.70710678
+        r_acc = r_acc + x * 0.70710678
+        i = i + 1u64
+    }
+    ((l_acc - r_acc) * 10000.0 + l_acc * 100.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k46_rms_f32(n: u64, seed: u64) -> i64 {
+    let mut sq = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x = u32_unit(s) * 2.0 - 1.0
+        sq = sq + x * x
+        i = i + 1u64
+    }
+    if n == 0u64 {
+        return 0i64
+    }
+    ((sq / n.to_f32()).sqrt() * 1000000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k47_zero_cross_i32(n: u64, seed: u64) -> i64 {
+    let mut crossings = 0i64
+    let mut prev = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let cur = u32_unit(s) - 0.5
+        if (prev < 0.0 && cur >= 0.0) || (prev >= 0.0 && cur < 0.0) {
+            crossings = crossings + 1i64
+        }
+        prev = cur
+        i = i + 1u64
+    }
+    crossings
+}
+
+@export
+@no_alloc
+pub fn s_k48_env_follow_f32(n: u64, seed: u64) -> i64 {
+    let mut env = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let a = pkg_abs_f32(u32_unit(s) * 2.0 - 1.0)
+        if a > env {
+            env = env + (a - env) * 0.25
+        } else {
+            env = env + (a - env) * 0.01
+        }
+        i = i + 1u64
+    }
+    (env * 1000000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k49_waveshape_f32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x = u32_unit(s) * 2.0 - 1.0
+        acc = acc + x / (1.0 + pkg_abs_f32(x))
+        i = i + 1u64
+    }
+    (acc * 1000.0).trunc_i32().to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k50_dc_block_f32(n: u64, seed: u64) -> i64 {
+    let mut x1 = 0.0
+    let mut y1 = 0.0
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        let x0 = u32_unit(s) * 2.0 - 0.5
+        let y0 = x0 - x1 + 0.995 * y1
+        x1 = x0
+        y1 = y0
+        i = i + 1u64
+    }
+    (y1 * 1000000.0).trunc_i32().to_i64()
+}
+
+// ============================================================================
+// Family 6: Hashing, filtering, bitwork & private padded structs (k51..k60)
+// ============================================================================
+
+@export
+@no_alloc
+pub fn s_k51_fnv1a_u64(n: u64, seed: u64) -> i64 {
+    let mut h = 14695981039346656037u64 ^ seed
+    let mut i = 0u64
+    while i < n {
+        h = (h ^ (i & 255u64)).wrapping_mul(1099511628211u64)
+        i = i + 1u64
+    }
+    (h & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k52_xorshift_sum_u32(n: u64, seed: u64) -> i64 {
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut acc = 0u64
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        acc = acc.wrapping_add(s.to_u64())
+        i = i + 1u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k53_bitmix_u64(n: u64, seed: u64) -> i64 {
+    let mut h = seed
+    let mut i = 0u64
+    while i < n {
+        h = h.wrapping_add(i)
+        h = (h ^ h.wrapping_shr(30u32)).wrapping_mul(13787848793156543929u64)
+        h = (h ^ h.wrapping_shr(27u32)).wrapping_mul(10723151780598845931u64)
+        h = h ^ h.wrapping_shr(31u32)
+        i = i + 1u64
+    }
+    (h & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k54_crc_step_u32(n: u64, seed: u64) -> i64 {
+    let mut crc = (seed & 4294967295u64).to_u32() ^ 4294967295u32
+    let mut i = 0u64
+    while i < n {
+        crc = crc ^ (i & 255u64).to_u32()
+        for _ in 0u32..8u32 {
+            let mask = (crc & 1u32).wrapping_neg()
+            crc = crc.wrapping_shr(1u32) ^ (3988292384u32 & mask)
+        }
+        i = i + 1u64
+    }
+    (crc ^ 4294967295u32).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k55_lcg_checksum_u64(n: u64, seed: u64) -> i64 {
+    let mut s = seed
+    let mut acc = 0u64
+    let mut i = 0u64
+    while i < n {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        acc = acc ^ s.wrapping_shr(32u32)
+        i = i + 1u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k56_bit_interleave_u32(n: u64, seed: u64) -> i64 {
+    let mut acc = 0u64
+    let mut i = 0u64
+    while i < n {
+        let mut x = (i.wrapping_add(seed) & 65535u64).to_u32()
+        x = (x | x.wrapping_shl(8u32)) & 16711935u32
+        x = (x | x.wrapping_shl(4u32)) & 252645135u32
+        x = (x | x.wrapping_shl(2u32)) & 858993459u32
+        x = (x | x.wrapping_shl(1u32)) & 1431655765u32
+        acc = acc.wrapping_add(x.to_u64())
+        i = i + 1u64
+    }
+    (acc & 9223372036854775807u64).to_i64()
+}
+
+@export
+@no_alloc
+pub fn s_k57_count_gt_i32(n: u64, seed: u64) -> i64 {
+    let mut cnt = 0i64
+    let mut s = (seed & 4294967295u64).to_u32()
+    let mut i = 0u64
+    while i < n {
+        s = xs32(s)
+        if (s & 1023u32) > 700u32 {
+            cnt = cnt + 1i64
+        }
+        i = i + 1u64
+    }
+    cnt
+}
+
+@export
+@no_alloc
+pub fn s_k58_find_max_i64(n: u64, seed: u64) -> i64 {
+    let mut best = 0i64
+    let mut s = seed ^ 777u64
+    let mut i = 0u64
+    while i < n {
+        s = xs64(s)
+        let v = (s & 1073741823u64).to_i64()
+        if v > best {
+            best = v
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+@export
+@no_alloc
+pub fn s_k59_private_padded_sum_i64(n: u64, seed: u64) -> i64 {
+    let mut acc = 0i64
+    let mut i = 0u64
+    while i < n {
+        let rec = PrivPaddedA {
+            flag0: (i & 1u64) == 0u64,
+            val0: (i.wrapping_add(seed) & 9223372036854775807u64).to_i64(),
+            flag1: (i & 2u64) == 0u64,
+            tag: (i & 63u64).to_i32(),
+        }
+        if rec.flag0 {
+            acc = acc.wrapping_add(rec.val0)
+        } else {
+            acc = acc.wrapping_add(rec.tag.to_i64())
+        }
+        if rec.flag1 {
+            acc = acc.wrapping_add(1i64)
+        }
+        i = i + 1u64
+    }
+    acc
+}
+
+@export
+@no_alloc
+pub fn s_k60_private_record_step_u64(n: u64, seed: u64) -> i64 {
+    let mut rec = PrivPaddedB {
+        a: true,
+        b: seed,
+        c: false,
+        d: 3u32,
+        e: true,
+        f: 1u64,
+    }
+    let mut i = 0u64
+    while i < n {
+        rec = PrivPaddedB {
+            a: (rec.b & 1u64) == 0u64,
+            b: rec.b.wrapping_add(rec.f).wrapping_add(rec.d.to_u64()),
+            c: (i & 3u64) == 0u64,
+            d: rec.d.wrapping_add(1u32),
+            e: !rec.e,
+            f: rec.f ^ (i & 7u64),
+        }
+        i = i + 1u64
+    }
+    (rec.b.wrapping_add(rec.f) & 9223372036854775807u64).to_i64()
+}
