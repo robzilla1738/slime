@@ -681,16 +681,6 @@
     "docs/v0.1.0/evidence/orders/V04"
    ]
   },
-  "X02": {
-   "agent": "x02-builder",
-   "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
-   "commit": "681c91c0f75bb978aead558061c552bdf17d67db",
-   "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
-   "returned": "PR #177 (681c91c0) returned from static adversarial audit (#1495): 9 concrete defects (P0 unrevocable 65th grant; P1 ignored grant_save + non-recursive mkdir + fd leak on flush fail; P1 FIFO blocking fopen before O_NONBLOCK+fstat; P1 embedded-NUL/dup-id/path-alias grant validation; P1 EV_MENU_ACTION/EV_A11Y_ACTION modal bypass + out-of-modal Revoke All; P1 create_replay >4096 events + coalescing + ctx-scoped pending_drop_path; P1 ZWJ/FE0F emoji split + dead dy; P2 per-line RTL arrows + MAX_VISIBLE_GRANTS hidden 17..64 + 4-byte RTL check; docs slime.lock sha256 mismatch + trailing whitespace).",
-   "since": "2026-12-30T22:02:39Z",
-   "submitted": "2026-12-30T22:35:26Z",
-   "until": "2026-12-31T10:38:45Z"
-  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
@@ -1030,5 +1020,15 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "X02": {
+   "agent": "x02-builder",
+   "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
+   "commit": "7efe1c732e18c99e598bb2f84a5f0e647f906fc6",
+   "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
+   "returned": "PR #177 (681c91c0) returned from static adversarial audit (#1495): 9 concrete defects (P0 unrevocable 65th grant; P1 ignored grant_save + non-recursive mkdir + fd leak on flush fail; P1 FIFO blocking fopen before O_NONBLOCK+fstat; P1 embedded-NUL/dup-id/path-alias grant validation; P1 EV_MENU_ACTION/EV_A11Y_ACTION modal bypass + out-of-modal Revoke All; P1 create_replay >4096 events + coalescing + ctx-scoped pending_drop_path; P1 ZWJ/FE0F emoji split + dead dy; P2 per-line RTL arrows + MAX_VISIBLE_GRANTS hidden 17..64 + 4-byte RTL check; docs slime.lock sha256 mismatch + trailing whitespace).",
+   "since": "2026-12-30T22:02:39Z",
+   "submitted": "2026-12-30T22:52:31Z"
+  }
+ }
 }
