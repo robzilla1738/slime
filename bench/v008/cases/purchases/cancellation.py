@@ -25,7 +25,10 @@ def exercise(binary, peer, fault, *, folder=None, first=4101, cents=379):
         actual, payload = response
         replies.append([str(key), actual, payload.decode()])
         expected = {} if purchase is None else {"purchase": purchase, "cents": cents}
-        assert (actual, payload) == (status, json.dumps(expected, separators=(",", ":")).encode())
+        want = json.dumps(expected, separators=(",", ":")).encode()
+        assert (actual, payload) == (status, want), (
+            f"key={key} expected=({status}, {want!r}) actual=({actual}, {payload!r})"
+        )
 
     db = folder / "register.sqlite"
     archive = folder / "register.slimerun"

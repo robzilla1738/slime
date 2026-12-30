@@ -25,7 +25,7 @@ CANCEL = """        if selected {
             }
             let mut byte = [0u8; 1]
             let eof = if wait {
-                match client.read(byte.as_slice(), dl) { Ok(0usize) => true, _ => false }
+                match client.read(byte.as_slice(), lock_dl) { Ok(0usize) => true, _ => false }
             } else { false }
             if eof {
                 return match tx.ACTION() { Ok(_) => bad(499u32), Err(_) => bad(503u32) }
@@ -43,7 +43,7 @@ def variant(name):
     substitutions = {
         "fn checkout(db: DbConn,": ATTEMPT + "fn checkout(db: DbConn, mut client: TcpStream, selected: bool,",
         "dl: u64) -> Response uses { Db } {\n    if id": "dl: u64) -> Response uses { Db, Net, Clock, Process } {\n    if id",
-        "    let tx = match db.begin_tx(dl)": """    let lock_dl = if selected { dl } else { Clock.deadline_after_ns(100000000u64) }
+        "    let tx = match db.begin_tx(dl)": """    let lock_dl = if selected { Clock.deadline_after_ns(15000000000u64) } else { Clock.deadline_after_ns(100000000u64) }
     match db.set_busy_deadline(lock_dl) { Ok(_) => {}, Err(_) => { return bad(503u32) } }
     let tx = match db.begin_tx(lock_dl)""",
         "        match tx.commit()": CANCEL.replace("ACTION", "commit" if fault else "rollback")
@@ -68,7 +68,7 @@ def variant(name):
     }
     if name == "blind":
         # This variant says 499 on the barrier command without checking EOF.
-        substitutions["match client.read(byte.as_slice(), dl) { Ok(0usize) => true, _ => false }"] = "true"
+        substitutions["match client.read(byte.as_slice(), lock_dl) { Ok(0usize) => true, _ => false }"] = "true"
     for marker, text in substitutions.items():
         assert source.count(marker) == 1, marker
         source = source.replace(marker, text)

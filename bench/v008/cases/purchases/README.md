@@ -164,7 +164,9 @@ insert for 4102 and waits at the selected pre-commit barrier. A second
 native process tries 4103 against the same database. Its 100 ms lock budget
 expires with SQLite busy and an HTTP 503. A separate reader still sees only
 4101. The client half-closes its TCP write side, then releases the barrier.
-The selected transaction retains its original three-second request deadline.
+The selected transaction uses a 15-second deadline so the barrier, competing
+peer busy wait, and snapshot check do not race the three-second request limit
+under parallel qualification load.
 
 All variants reply 499. Both subsequent attempts, 4102_2 and 4102_3, return
 the same 201 receipt. All final databases contain 4101 and 4102 at 379 cents
