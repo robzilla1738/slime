@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use slime_mir::graph::{
     select_device, BufferHandle, BufferShape, BufferValue, ComputeGraph, DeviceCapabilities,
-    DeviceKind, GraphDiagnostic, GraphOp, NodeId, ScanReduceOp, ScatterConflict,
+    DeviceKind, GraphDiagnostic, GraphOp, NodeId, OverflowPolicy, ScanReduceOp, ScatterConflict,
 };
 use slime_mir::{Module, TrapCode};
 
@@ -302,9 +302,9 @@ pub fn execute_compute_graph(
                 for (i, v) in data.values.into_iter().enumerate() {
                     if *exclusive {
                         out.push(acc.clone());
-                        acc = apply_scan_op(&mut vm, *op, acc, v, node.id, i)?;
+                        acc = apply_scan_op(&mut vm, *op, node.numeric.overflow, acc, v, node.id, i)?;
                     } else {
-                        acc = apply_scan_op(&mut vm, *op, acc, v, node.id, i)?;
+                        acc = apply_scan_op(&mut vm, *op, node.numeric.overflow, acc, v, node.id, i)?;
                         out.push(acc.clone());
                     }
                 }
@@ -332,7 +332,7 @@ pub fn execute_compute_graph(
                 let n = data.values.len();
                 stats.chunks_dispatched += n.div_ceil(chunk_limit).max(1) as u64;
                 for (i, v) in data.values.into_iter().enumerate() {
-                    acc = apply_scan_op(&mut vm, *op, acc, v, node.id, i)?;
+                    acc = apply_scan_op(&mut vm, *op, node.numeric.overflow, acc, v, node.id, i)?;
                 }
                 stats.elements_processed += n as u64;
                 if let Some(h) = out_handle {
@@ -427,6 +427,7 @@ pub fn execute_compute_graph(
                                 out[idx] = apply_scan_op(
                                     &mut vm,
                                     ScanReduceOp::Add,
+                                    node.numeric.overflow,
                                     out[idx].clone(),
                                     v,
                                     node.id,
@@ -442,6 +443,7 @@ pub fn execute_compute_graph(
                                 out[idx] = apply_scan_op(
                                     &mut vm,
                                     ScanReduceOp::Min,
+                                    node.numeric.overflow,
                                     out[idx].clone(),
                                     v,
                                     node.id,
@@ -457,6 +459,7 @@ pub fn execute_compute_graph(
                                 out[idx] = apply_scan_op(
                                     &mut vm,
                                     ScanReduceOp::Max,
+                                    node.numeric.overflow,
                                     out[idx].clone(),
                                     v,
                                     node.id,
@@ -583,9 +586,106 @@ fn call_vm(
     })
 }
 
+fn apply_int_overflow_i32(
+    x: i32,
+    y: i32,
+    policy: OverflowPolicy,
+    is_mul: bool,
+    node: NodeId,
+    element: usize,
+) -> Result<Value, GraphExecError> {
+    let r = match (policy, is_mul) {
+        (OverflowPolicy::CheckedTrap, false) => x.checked_add(y),
+        (OverflowPolicy::CheckedTrap, true) => x.checked_mul(y),
+        (OverflowPolicy::Wrapping, false) => Some(x.wrapping_add(y)),
+        (OverflowPolicy::Wrapping, true) => Some(x.wrapping_mul(y)),
+        (OverflowPolicy::Saturating, false) => Some(x.saturating_add(y)),
+        (OverflowPolicy::Saturating, true) => Some(x.saturating_mul(y)),
+    };
+    r.map(Value::I32).ok_or(GraphExecError::Trap {
+        node,
+        element,
+        code: TrapCode::IntegerOverflow,
+        detail: if is_mul { "i32 overflow in mul".into() } else { "i32 overflow in add".into() },
+    })
+}
+
+fn apply_int_overflow_u32(
+    x: u32,
+    y: u32,
+    policy: OverflowPolicy,
+    is_mul: bool,
+    node: NodeId,
+    element: usize,
+) -> Result<Value, GraphExecError> {
+    let r = match (policy, is_mul) {
+        (OverflowPolicy::CheckedTrap, false) => x.checked_add(y),
+        (OverflowPolicy::CheckedTrap, true) => x.checked_mul(y),
+        (OverflowPolicy::Wrapping, false) => Some(x.wrapping_add(y)),
+        (OverflowPolicy::Wrapping, true) => Some(x.wrapping_mul(y)),
+        (OverflowPolicy::Saturating, false) => Some(x.saturating_add(y)),
+        (OverflowPolicy::Saturating, true) => Some(x.saturating_mul(y)),
+    };
+    r.map(Value::U32).ok_or(GraphExecError::Trap {
+        node,
+        element,
+        code: TrapCode::IntegerOverflow,
+        detail: if is_mul { "u32 overflow in mul".into() } else { "u32 overflow in add".into() },
+    })
+}
+
+fn apply_int_overflow_i64(
+    x: i64,
+    y: i64,
+    policy: OverflowPolicy,
+    is_mul: bool,
+    node: NodeId,
+    element: usize,
+) -> Result<Value, GraphExecError> {
+    let r = match (policy, is_mul) {
+        (OverflowPolicy::CheckedTrap, false) => x.checked_add(y),
+        (OverflowPolicy::CheckedTrap, true) => x.checked_mul(y),
+        (OverflowPolicy::Wrapping, false) => Some(x.wrapping_add(y)),
+        (OverflowPolicy::Wrapping, true) => Some(x.wrapping_mul(y)),
+        (OverflowPolicy::Saturating, false) => Some(x.saturating_add(y)),
+        (OverflowPolicy::Saturating, true) => Some(x.saturating_mul(y)),
+    };
+    r.map(Value::I64).ok_or(GraphExecError::Trap {
+        node,
+        element,
+        code: TrapCode::IntegerOverflow,
+        detail: if is_mul { "i64 overflow in mul".into() } else { "i64 overflow in add".into() },
+    })
+}
+
+fn apply_int_overflow_u64(
+    x: u64,
+    y: u64,
+    policy: OverflowPolicy,
+    is_mul: bool,
+    node: NodeId,
+    element: usize,
+) -> Result<Value, GraphExecError> {
+    let r = match (policy, is_mul) {
+        (OverflowPolicy::CheckedTrap, false) => x.checked_add(y),
+        (OverflowPolicy::CheckedTrap, true) => x.checked_mul(y),
+        (OverflowPolicy::Wrapping, false) => Some(x.wrapping_add(y)),
+        (OverflowPolicy::Wrapping, true) => Some(x.wrapping_mul(y)),
+        (OverflowPolicy::Saturating, false) => Some(x.saturating_add(y)),
+        (OverflowPolicy::Saturating, true) => Some(x.saturating_mul(y)),
+    };
+    r.map(Value::U64).ok_or(GraphExecError::Trap {
+        node,
+        element,
+        code: TrapCode::IntegerOverflow,
+        detail: if is_mul { "u64 overflow in mul".into() } else { "u64 overflow in add".into() },
+    })
+}
+
 fn apply_scan_op(
     vm: &mut Vm<'_>,
     op: ScanReduceOp,
+    overflow: OverflowPolicy,
     a: Value,
     b: Value,
     node: NodeId,
@@ -595,61 +695,45 @@ fn apply_scan_op(
         return call_vm(vm, fid, vec![a, b], node, element);
     }
     match (a, b, op) {
-        (Value::I32(x), Value::I32(y), ScanReduceOp::Add) => x
-            .checked_add(y)
-            .map(Value::I32)
-            .ok_or(GraphExecError::Trap {
-                node,
-                element,
-                code: TrapCode::IntegerOverflow,
-                detail: "i32 overflow in add".into(),
-            }),
-        (Value::I32(x), Value::I32(y), ScanReduceOp::Mul) => x
-            .checked_mul(y)
-            .map(Value::I32)
-            .ok_or(GraphExecError::Trap {
-                node,
-                element,
-                code: TrapCode::IntegerOverflow,
-                detail: "i32 overflow in mul".into(),
-            }),
+        (Value::I32(x), Value::I32(y), ScanReduceOp::Add) => {
+            apply_int_overflow_i32(x, y, overflow, false, node, element)
+        }
+        (Value::I32(x), Value::I32(y), ScanReduceOp::Mul) => {
+            apply_int_overflow_i32(x, y, overflow, true, node, element)
+        }
         (Value::I32(x), Value::I32(y), ScanReduceOp::Min) => Ok(Value::I32(x.min(y))),
         (Value::I32(x), Value::I32(y), ScanReduceOp::Max) => Ok(Value::I32(x.max(y))),
         (Value::I32(x), Value::I32(y), ScanReduceOp::BitAnd) => Ok(Value::I32(x & y)),
         (Value::I32(x), Value::I32(y), ScanReduceOp::BitOr) => Ok(Value::I32(x | y)),
         (Value::I32(x), Value::I32(y), ScanReduceOp::BitXor) => Ok(Value::I32(x ^ y)),
-        (Value::U32(x), Value::U32(y), ScanReduceOp::Add) => x
-            .checked_add(y)
-            .map(Value::U32)
-            .ok_or(GraphExecError::Trap {
-                node,
-                element,
-                code: TrapCode::IntegerOverflow,
-                detail: "u32 overflow in add".into(),
-            }),
-        (Value::U32(x), Value::U32(y), ScanReduceOp::Mul) => x
-            .checked_mul(y)
-            .map(Value::U32)
-            .ok_or(GraphExecError::Trap {
-                node,
-                element,
-                code: TrapCode::IntegerOverflow,
-                detail: "u32 overflow in mul".into(),
-            }),
+        (Value::U32(x), Value::U32(y), ScanReduceOp::Add) => {
+            apply_int_overflow_u32(x, y, overflow, false, node, element)
+        }
+        (Value::U32(x), Value::U32(y), ScanReduceOp::Mul) => {
+            apply_int_overflow_u32(x, y, overflow, true, node, element)
+        }
         (Value::U32(x), Value::U32(y), ScanReduceOp::Min) => Ok(Value::U32(x.min(y))),
         (Value::U32(x), Value::U32(y), ScanReduceOp::Max) => Ok(Value::U32(x.max(y))),
         (Value::U32(x), Value::U32(y), ScanReduceOp::BitAnd) => Ok(Value::U32(x & y)),
         (Value::U32(x), Value::U32(y), ScanReduceOp::BitOr) => Ok(Value::U32(x | y)),
         (Value::U32(x), Value::U32(y), ScanReduceOp::BitXor) => Ok(Value::U32(x ^ y)),
-        (Value::I64(x), Value::I64(y), ScanReduceOp::Add) => Ok(Value::I64(x.wrapping_add(y))),
-        (Value::I64(x), Value::I64(y), ScanReduceOp::Mul) => Ok(Value::I64(x.wrapping_mul(y))),
+        (Value::I64(x), Value::I64(y), ScanReduceOp::Add) => {
+            apply_int_overflow_i64(x, y, overflow, false, node, element)
+        }
+        (Value::I64(x), Value::I64(y), ScanReduceOp::Mul) => {
+            apply_int_overflow_i64(x, y, overflow, true, node, element)
+        }
         (Value::I64(x), Value::I64(y), ScanReduceOp::Min) => Ok(Value::I64(x.min(y))),
         (Value::I64(x), Value::I64(y), ScanReduceOp::Max) => Ok(Value::I64(x.max(y))),
         (Value::I64(x), Value::I64(y), ScanReduceOp::BitAnd) => Ok(Value::I64(x & y)),
         (Value::I64(x), Value::I64(y), ScanReduceOp::BitOr) => Ok(Value::I64(x | y)),
         (Value::I64(x), Value::I64(y), ScanReduceOp::BitXor) => Ok(Value::I64(x ^ y)),
-        (Value::U64(x), Value::U64(y), ScanReduceOp::Add) => Ok(Value::U64(x.wrapping_add(y))),
-        (Value::U64(x), Value::U64(y), ScanReduceOp::Mul) => Ok(Value::U64(x.wrapping_mul(y))),
+        (Value::U64(x), Value::U64(y), ScanReduceOp::Add) => {
+            apply_int_overflow_u64(x, y, overflow, false, node, element)
+        }
+        (Value::U64(x), Value::U64(y), ScanReduceOp::Mul) => {
+            apply_int_overflow_u64(x, y, overflow, true, node, element)
+        }
         (Value::U64(x), Value::U64(y), ScanReduceOp::Min) => Ok(Value::U64(x.min(y))),
         (Value::U64(x), Value::U64(y), ScanReduceOp::Max) => Ok(Value::U64(x.max(y))),
         (Value::U64(x), Value::U64(y), ScanReduceOp::BitAnd) => Ok(Value::U64(x & y)),

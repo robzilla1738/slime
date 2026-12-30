@@ -169,18 +169,14 @@ pub fn lower_mir_fn_to_gpu(
         let Some(gty) = lowerer.lower_type(pty) else {
             continue;
         };
-        let storage_ty = if gty == GpuType::bool() {
-            GpuType::u32()
-        } else {
-            gty.clone()
-        };
+        let storage_ty = lowerer.storage_mirror_type(&gty);
         let gname = format!("{entry_name}_input_{pi}");
         let gid = lowerer.module.add_global(GpuGlobalVar {
             name: gname.clone(),
             group: 0,
             binding: binding_slot,
             space: GpuAddressSpace::StorageRead,
-            ty: GpuType::runtime_array(storage_ty),
+            ty: GpuType::runtime_array(storage_ty.clone()),
             source_table: None,
             source_column: None,
         });
@@ -190,22 +186,13 @@ pub fn lower_mir_fn_to_gpu(
             base: Box::new(GpuExpr::Global(gid)),
             index: Box::new(gid_x.clone()),
         };
-        let val = if gty == GpuType::bool() {
-            GpuExpr::Binary {
-                op: GpuBinaryOp::Ne,
-                lhs: Box::new(raw),
-                rhs: Box::new(GpuExpr::Literal(GpuLiteral::U32(0))),
-            }
-        } else {
-            raw
-        };
+        let val = lowerer.convert_storage_value(raw, &storage_ty, &gty);
         call_args.push(val);
     }
 
     let ret_gty = lowerer.lower_type(&return_type);
     let out_storage_ty = match &ret_gty {
-        Some(t) if *t == GpuType::bool() => GpuType::u32(),
-        Some(t) => t.clone(),
+        Some(t) => lowerer.storage_mirror_type(t),
         None => GpuType::u32(),
     };
     let out_name = format!("{entry_name}_output");
@@ -214,7 +201,7 @@ pub fn lower_mir_fn_to_gpu(
         group: 0,
         binding: binding_slot,
         space: GpuAddressSpace::StorageReadWrite,
-        ty: GpuType::runtime_array(out_storage_ty),
+        ty: GpuType::runtime_array(out_storage_ty.clone()),
         source_table: None,
         source_column: None,
     });
@@ -241,24 +228,16 @@ pub fn lower_mir_fn_to_gpu(
                 value: GpuExpr::Literal(GpuLiteral::U32(0)),
             },
         ],
-        Some(t) if *t == GpuType::bool() => vec![GpuStmt::Assign {
-            target: GpuPlace::global(out_gid).index(gid_x.clone()),
-            value: GpuExpr::Select {
-                cond: Box::new(GpuExpr::Call {
-                    func: elem_func,
-                    args: call_args,
-                }),
-                then_val: Box::new(GpuExpr::Literal(GpuLiteral::U32(1))),
-                else_val: Box::new(GpuExpr::Literal(GpuLiteral::U32(0))),
-            },
-        }],
-        Some(_) => vec![GpuStmt::Assign {
-            target: GpuPlace::global(out_gid).index(gid_x.clone()),
-            value: GpuExpr::Call {
+        Some(t) => {
+            let call = GpuExpr::Call {
                 func: elem_func,
                 args: call_args,
-            },
-        }],
+            };
+            vec![GpuStmt::Assign {
+                target: GpuPlace::global(out_gid).index(gid_x.clone()),
+                value: lowerer.convert_storage_value(call, t, &out_storage_ty),
+            }]
+        }
     };
 
     let entry_func = lowerer.module.add_function(GpuFunction {
@@ -382,6 +361,7 @@ struct MirGpuLowerer<'a> {
     struct_map: HashMap<StructId, StructLayoutMap>,
     enum_map: HashMap<EnumId, EnumLayoutMap>,
     tuple_map: HashMap<Vec<Type>, StructLayoutMap>,
+    storage_struct_map: HashMap<GpuStructId, GpuStructId>,
     fn_map: HashMap<(FuncId, BTreeMap<usize, FuncId>), GpuFuncId>,
     helpers: HashMap<&'static str, GpuFuncId>,
     div_rem_struct: Option<GpuStructId>,
@@ -397,6 +377,7 @@ impl<'a> MirGpuLowerer<'a> {
             struct_map: HashMap::new(),
             enum_map: HashMap::new(),
             tuple_map: HashMap::new(),
+            storage_struct_map: HashMap::new(),
             fn_map: HashMap::new(),
             helpers: HashMap::new(),
             div_rem_struct: None,
@@ -413,6 +394,114 @@ impl<'a> MirGpuLowerer<'a> {
             Some(feat.to_owned()),
             Some(func.to_owned()),
         ));
+    }
+
+    fn gpu_type_contains_bool(&self, ty: &GpuType) -> bool {
+        match ty {
+            GpuType::Scalar(GpuScalar::Bool) => true,
+            GpuType::Array { elem, .. } | GpuType::RuntimeArray { elem } => {
+                self.gpu_type_contains_bool(elem)
+            }
+            GpuType::Struct(sid) => self
+                .module
+                .structs
+                .get(sid.0 as usize)
+                .is_some_and(|sd| sd.fields.iter().any(|f| self.gpu_type_contains_bool(&f.ty))),
+            _ => false,
+        }
+    }
+
+    fn storage_mirror_type(&mut self, ty: &GpuType) -> GpuType {
+        if !self.gpu_type_contains_bool(ty) {
+            return ty.clone();
+        }
+        match ty {
+            GpuType::Scalar(GpuScalar::Bool) => GpuType::u32(),
+            GpuType::Array { elem, len } => {
+                GpuType::array(self.storage_mirror_type(elem), *len)
+            }
+            GpuType::Struct(sid) => {
+                if let Some(&mapped) = self.storage_struct_map.get(sid) {
+                    return GpuType::Struct(mapped);
+                }
+                let def = self.module.structs[sid.0 as usize].clone();
+                let mirror_fields: Vec<GpuStructField> = def
+                    .fields
+                    .iter()
+                    .map(|f| GpuStructField {
+                        name: f.name.clone(),
+                        ty: self.storage_mirror_type(&f.ty),
+                        binding: None,
+                    })
+                    .collect();
+                let mapped = self.module.add_struct(GpuStructDef {
+                    name: format!("{}_io", def.name),
+                    fields: mirror_fields,
+                    is_copy: true,
+                });
+                self.storage_struct_map.insert(*sid, mapped);
+                GpuType::Struct(mapped)
+            }
+            _ => ty.clone(),
+        }
+    }
+
+    fn convert_storage_value(&mut self, expr: GpuExpr, from: &GpuType, to: &GpuType) -> GpuExpr {
+        if from == to {
+            return expr;
+        }
+        match (from, to) {
+            (GpuType::Scalar(GpuScalar::U32), GpuType::Scalar(GpuScalar::Bool)) => {
+                GpuExpr::Binary {
+                    op: GpuBinaryOp::Ne,
+                    lhs: Box::new(expr),
+                    rhs: Box::new(GpuExpr::Literal(GpuLiteral::U32(0))),
+                }
+            }
+            (GpuType::Scalar(GpuScalar::Bool), GpuType::Scalar(GpuScalar::U32)) => {
+                GpuExpr::Select {
+                    cond: Box::new(expr),
+                    then_val: Box::new(GpuExpr::Literal(GpuLiteral::U32(1))),
+                    else_val: Box::new(GpuExpr::Literal(GpuLiteral::U32(0))),
+                }
+            }
+            (GpuType::Array { elem: fe, len }, GpuType::Array { elem: te, .. }) => {
+                let elems = (0..*len)
+                    .map(|i| {
+                        let e = GpuExpr::Index {
+                            base: Box::new(expr.clone()),
+                            index: Box::new(GpuExpr::Literal(GpuLiteral::U32(i))),
+                        };
+                        self.convert_storage_value(e, fe, te)
+                    })
+                    .collect();
+                GpuExpr::ArrayCompose {
+                    elem: *te.clone(),
+                    args: elems,
+                }
+            }
+            (GpuType::Struct(fs), GpuType::Struct(ts)) => {
+                let ffields = self.module.structs[fs.0 as usize].fields.clone();
+                let tfields = self.module.structs[ts.0 as usize].fields.clone();
+                let args = ffields
+                    .iter()
+                    .zip(&tfields)
+                    .enumerate()
+                    .map(|(idx, (ff, tf))| {
+                        let fe = GpuExpr::Field {
+                            base: Box::new(expr.clone()),
+                            index: idx as u32,
+                        };
+                        self.convert_storage_value(fe, &ff.ty, &tf.ty)
+                    })
+                    .collect();
+                GpuExpr::StructCompose {
+                    struct_id: *ts,
+                    args,
+                }
+            }
+            _ => expr,
+        }
     }
 
     fn lower_type(&mut self, ty: &Type) -> Option<GpuType> {

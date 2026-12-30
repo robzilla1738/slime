@@ -603,15 +603,27 @@ impl<'a> MirGpuLowerer<'a> {
         if matches!(lty, Type::I64 | Type::U64) {
             let signed = matches!(lty, Type::I64);
             return match op {
-                BinOp::CheckedAdd | BinOp::WrapAdd | BinOp::SatAdd => {
+                BinOp::CheckedAdd | BinOp::WrapAdd => {
                     self.call_helper("u64_add", vec![lhs, rhs])
                 }
-                BinOp::CheckedSub | BinOp::WrapSub | BinOp::SatSub => {
+                BinOp::SatAdd => self.call_helper(
+                    if signed { "i64_sat_add" } else { "u64_sat_add" },
+                    vec![lhs, rhs],
+                ),
+                BinOp::CheckedSub | BinOp::WrapSub => {
                     self.call_helper("u64_sub", vec![lhs, rhs])
                 }
-                BinOp::CheckedMul | BinOp::WrapMul | BinOp::SatMul => {
+                BinOp::SatSub => self.call_helper(
+                    if signed { "i64_sat_sub" } else { "u64_sat_sub" },
+                    vec![lhs, rhs],
+                ),
+                BinOp::CheckedMul | BinOp::WrapMul => {
                     self.call_helper("u64_mul", vec![lhs, rhs])
                 }
+                BinOp::SatMul => self.call_helper(
+                    if signed { "i64_sat_mul" } else { "u64_sat_mul" },
+                    vec![lhs, rhs],
+                ),
                 BinOp::CheckedDiv => self.call_helper(
                     if signed { "i64_div" } else { "u64_div" },
                     vec![lhs, rhs],
@@ -693,14 +705,38 @@ impl<'a> MirGpuLowerer<'a> {
         }
 
         match op {
-            BinOp::CheckedAdd | BinOp::WrapAdd | BinOp::SatAdd | BinOp::FAdd | BinOp::VecAdd => {
+            BinOp::SatAdd => {
+                let helper = if matches!(lty, Type::I32) {
+                    "i32_sat_add"
+                } else {
+                    "u32_sat_add"
+                };
+                self.call_helper(helper, vec![lhs, rhs])
+            }
+            BinOp::SatSub => {
+                let helper = if matches!(lty, Type::I32) {
+                    "i32_sat_sub"
+                } else {
+                    "u32_sat_sub"
+                };
+                self.call_helper(helper, vec![lhs, rhs])
+            }
+            BinOp::SatMul => {
+                let helper = if matches!(lty, Type::I32) {
+                    "i32_sat_mul"
+                } else {
+                    "u32_sat_mul"
+                };
+                self.call_helper(helper, vec![lhs, rhs])
+            }
+            BinOp::CheckedAdd | BinOp::WrapAdd | BinOp::FAdd | BinOp::VecAdd => {
                 GpuExpr::Binary {
                     op: GpuBinaryOp::Add,
                     lhs: Box::new(lhs),
                     rhs: Box::new(rhs),
                 }
             }
-            BinOp::CheckedSub | BinOp::WrapSub | BinOp::SatSub | BinOp::FSub | BinOp::VecSub => {
+            BinOp::CheckedSub | BinOp::WrapSub | BinOp::FSub | BinOp::VecSub => {
                 GpuExpr::Binary {
                     op: GpuBinaryOp::Sub,
                     lhs: Box::new(lhs),
@@ -709,7 +745,6 @@ impl<'a> MirGpuLowerer<'a> {
             }
             BinOp::CheckedMul
             | BinOp::WrapMul
-            | BinOp::SatMul
             | BinOp::FMul
             | BinOp::VecMul
             | BinOp::VecScale
@@ -921,7 +956,7 @@ impl<'a> MirGpuLowerer<'a> {
                 self.call_helper("i64_to_f64", vec![i64v])
             }
             CastKind::F64ToU32Checked => GpuExpr::Swizzle {
-                base: Box::new(self.call_helper("f64_to_i64", vec![v])),
+                base: Box::new(self.call_helper("f64_to_u64", vec![v])),
                 components: vec![0],
             },
             CastKind::F64ToI64Checked => self.call_helper("f64_to_i64", vec![v]),

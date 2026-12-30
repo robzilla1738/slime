@@ -78,6 +78,9 @@ impl BufferShape {
     /// True if `self` and `other` can flow directly without reshaping.
     pub fn compatible_with(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Dynamic1D { max_len: Some(m) }, Self::Dense1D(n))
+            | (Self::Dense1D(n), Self::Dynamic1D { max_len: Some(m) }) => *n <= *m,
+            (Self::Dynamic1D { max_len: Some(a) }, Self::Dynamic1D { max_len: Some(b) }) => a == b || *a <= *b,
             (Self::Dynamic1D { .. }, Self::Dense1D(_))
             | (Self::Dense1D(_), Self::Dynamic1D { .. })
             | (Self::Dynamic1D { .. }, Self::Dynamic1D { .. }) => true,
@@ -615,4 +618,3 @@ pub struct ValidatedGraph {
     /// Nodes whose inputs require chunked dispatch on the chosen device.
     pub chunked_nodes: Vec<NodeId>,
 }
-

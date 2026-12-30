@@ -17,7 +17,7 @@ pub fn validate_compute_graph(
     module: &Module,
 ) -> Result<ValidatedGraph, Vec<GraphDiagnostic>> {
     let mut diags = Vec::new();
-    let mut producers: BTreeMap<BufferHandle, NodeId> = BTreeMap::new();
+    let mut producers: BTreeMap<BufferHandle, Vec<(Option<u32>, NodeId)>> = BTreeMap::new();
     let mut boundary_produced: BTreeMap<BufferHandle, StepId> = BTreeMap::new();
 
     // 1. Purity and callback effect closure MUST run first (before device selection).
@@ -129,27 +129,56 @@ pub fn validate_compute_graph(
                 );
                 continue;
             };
-            if let Some(prev) = producers.insert(edge.buffer, node.id) {
+            if let Some(entries) = producers.get(&edge.buffer) {
+                if let Some((_, prev)) = entries.iter().find(|(pc, _)| col_overlaps(*pc, edge.column)) {
+                    diags.push(
+                        GraphDiagnostic::new(
+                            "E_GRAPH_VERSION",
+                            format!(
+                                "buffer `{}` version {} produced twice (nodes {} and {})",
+                                decl.name, edge.buffer.version.0, prev.0, node.id.0
+                            ),
+                            edge.span,
+                        )
+                        .with_node(node.id),
+                    );
+                }
+            }
+            if boundary_produced.contains_key(&edge.buffer) {
                 diags.push(
                     GraphDiagnostic::new(
                         "E_GRAPH_VERSION",
                         format!(
-                            "buffer `{}` version {} produced twice (nodes {} and {})",
-                            decl.name, edge.buffer.version.0, prev.0, node.id.0
+                            "buffer `{}` version {} produced by both a step boundary and node `{}`",
+                            decl.name, edge.buffer.version.0, node.name
                         ),
                         edge.span,
                     )
                     .with_node(node.id),
                 );
             }
+            producers
+                .entry(edge.buffer)
+                .or_default()
+                .push((edge.column, node.id));
             if let (Some(cap), Some(count), Some(elem_bytes)) = (
                 decl.byte_capacity,
                 decl.shape.element_count(),
                 estimate_elem_bytes(module, &decl.elem_ty),
             ) {
-                let needed = count.saturating_mul(elem_bytes);
-                if needed > cap {
-                    diags.push(
+                match count.checked_mul(elem_bytes) {
+                    None => diags.push(
+                        GraphDiagnostic::new(
+                            "E_GRAPH_CAPACITY",
+                            format!(
+                                "buffer `{}` byte size overflows u64 (elements={count}, elem_bytes={elem_bytes})",
+                                decl.name
+                            ),
+                            edge.span,
+                        )
+                        .with_node(node.id),
+                    ),
+                    Some(needed) if needed > cap => diags.push(
                         GraphDiagnostic::new(
                             "E_GRAPH_CAPACITY",
                             format!(
@@ -159,7 +188,8 @@ pub fn validate_compute_graph(
                             edge.span,
                         )
                         .with_node(node.id),
-                    );
+                    ),
+                    Some(_) => {}
                 }
             }
         }
@@ -193,8 +223,10 @@ pub fn validate_compute_graph(
     for node in &graph.nodes {
         for edge in &node.inputs {
             let ok = graph.external_inputs.contains(&edge.buffer)
-                || producers.contains_key(&edge.buffer)
-                || boundary_produced.contains_key(&edge.buffer);
+                || boundary_produced.contains_key(&edge.buffer)
+                || producers
+                    .get(&edge.buffer)
+                    .is_some_and(|ps| ps.iter().any(|(pc, _)| col_overlaps(*pc, edge.column)));
             if !ok {
                 diags.push(
                     GraphDiagnostic::new(
@@ -240,40 +272,60 @@ pub fn validate_compute_graph(
             }
         }
         for edge in &node.inputs {
-            if let Some(&prod) = producers.get(&edge.buffer) {
-                let prod_node = &graph.nodes[prod.index()];
-                if prod_node.step == node.step {
-                    if prod == node.id {
-                        diags.push(
-                            GraphDiagnostic::new(
-                                "E_GRAPH_CYCLE",
-                                format!(
-                                    "node `{}` depends on its own output buffer {} version {} without a step boundary",
-                                    node.name, edge.buffer.id.0, edge.buffer.version.0
-                                ),
-                                edge.span,
-                            )
-                            .with_node(node.id),
-                        );
-                    } else if adj[prod.index()].insert(node.id) {
-                        indeg[node.id.index()] += 1;
-                    }
-                } else if prod_node.step > node.step {
+            if let Some(&to_step) = boundary_produced.get(&edge.buffer) {
+                if node.step < to_step {
                     diags.push(
                         GraphDiagnostic::new(
                             "E_GRAPH_CYCLE",
                             format!(
-                                "node `{}` in step {} reads buffer {} v{} produced later in step {} without a step boundary",
-                                node.name,
-                                node.step.0,
-                                edge.buffer.id.0,
-                                edge.buffer.version.0,
-                                prod_node.step.0
+                                "node `{}` in step {} reads buffer {} v{} carried across step boundary to step {}",
+                                node.name, node.step.0, edge.buffer.id.0, edge.buffer.version.0, to_step.0
                             ),
                             edge.span,
                         )
                         .with_node(node.id),
                     );
+                }
+            }
+            if let Some(entries) = producers.get(&edge.buffer) {
+                for &(pc, prod) in entries {
+                    if !col_overlaps(pc, edge.column) {
+                        continue;
+                    }
+                    let prod_node = &graph.nodes[prod.index()];
+                    if prod_node.step == node.step {
+                        if prod == node.id {
+                            diags.push(
+                                GraphDiagnostic::new(
+                                    "E_GRAPH_CYCLE",
+                                    format!(
+                                        "node `{}` depends on its own output buffer {} version {} without a step boundary",
+                                        node.name, edge.buffer.id.0, edge.buffer.version.0
+                                    ),
+                                    edge.span,
+                                )
+                                .with_node(node.id),
+                            );
+                        } else if adj[prod.index()].insert(node.id) {
+                            indeg[node.id.index()] += 1;
+                        }
+                    } else if prod_node.step > node.step {
+                        diags.push(
+                            GraphDiagnostic::new(
+                                "E_GRAPH_CYCLE",
+                                format!(
+                                    "node `{}` in step {} reads buffer {} v{} produced later in step {} without a step boundary",
+                                    node.name,
+                                    node.step.0,
+                                    edge.buffer.id.0,
+                                    edge.buffer.version.0,
+                                    prod_node.step.0
+                                ),
+                                edge.span,
+                            )
+                            .with_node(node.id),
+                        );
+                    }
                 }
             }
         }
@@ -497,9 +549,19 @@ fn check_graph_on_device(
             decl.shape.element_count(),
             estimate_elem_bytes(module, &decl.elem_ty),
         ) {
-            let bytes = count.saturating_mul(elem_bytes);
-            if bytes > dev.max_buffer_bytes {
-                errs.push(
+            match count.checked_mul(elem_bytes) {
+                None => errs.push(
+                    GraphDiagnostic::new(
+                        "E_GRAPH_CAPACITY",
+                        format!(
+                            "buffer `{}` byte size overflows u64 (elements={count}, elem_bytes={elem_bytes})",
+                            decl.name
+                        ),
+                        decl.span,
+                    )
+                    .with_feature("max_buffer_bytes"),
+                ),
+                Some(bytes) if bytes > dev.max_buffer_bytes => errs.push(
                     GraphDiagnostic::new(
                         "E_GRAPH_CAPACITY",
                         format!(
@@ -509,7 +571,8 @@ fn check_graph_on_device(
                         decl.span,
                     )
                     .with_feature("max_buffer_bytes"),
-                );
+                ),
+                Some(_) => {}
             }
         }
     }
@@ -769,12 +832,17 @@ fn check_callback_purity(
                 .with_package(pkg.clone()),
             );
         }
-        if f.extern_c.is_some() {
+        if f.extern_c.is_some() || f.intrinsic.is_some() {
+            let what = if f.extern_c.is_some() {
+                "extern \"c\""
+            } else {
+                "runtime intrinsic"
+            };
             diags.push(
                 GraphDiagnostic::new(
                     "E_GRAPH_EFFECT",
                     format!(
-                        "callback `{}` used by node `{}` calls extern \"c\"",
+                        "callback `{}` used by node `{}` calls {what}",
                         f.name, node.name
                     ),
                     f.span,
@@ -831,22 +899,53 @@ fn check_callback_purity(
                             .with_package(pkg.clone()),
                         );
                     }
-                    Statement::Assign {
-                        rvalue:
+                    Statement::Assign { rvalue, span, .. } => {
+                        if matches!(
+                            rvalue,
                             Rvalue::Alloc { .. }
-                            | Rvalue::TableNew { .. }
-                            | Rvalue::ColumnsNew { .. }
-                            | Rvalue::TableInsert { .. }
-                            | Rvalue::TableTryInsert { .. }
-                            | Rvalue::ColumnsTryPush { .. },
-                        span,
-                        ..
-                    } => {
+                                | Rvalue::TableNew { .. }
+                                | Rvalue::ColumnsNew { .. }
+                                | Rvalue::TableInsert { .. }
+                                | Rvalue::TableTryInsert { .. }
+                                | Rvalue::ColumnsTryPush { .. }
+                        ) {
+                            diags.push(
+                                GraphDiagnostic::new(
+                                    "E_GRAPH_EFFECT",
+                                    format!(
+                                        "hidden heap allocation in `{}` reached from node `{}`",
+                                        f.name, node.name
+                                    ),
+                                    *span,
+                                )
+                                .with_node(node.id)
+                                .with_package(pkg.clone()),
+                            );
+                        }
+                        visit_rvalue_funcrefs(rvalue, &mut |cb| {
+                            if visited.insert(cb) {
+                                queue.push_back(cb);
+                            }
+                        });
+                    }
+                    Statement::TableReserve { span, .. }
+                    | Statement::TableSet { span, .. }
+                    | Statement::TableSetAt { span, .. }
+                    | Statement::TableRemove { span, .. }
+                    | Statement::TableSwapRemove { span, .. }
+                    | Statement::TableTake { span, .. }
+                    | Statement::ColumnsReserve { span, .. }
+                    | Statement::ColumnsClear { span, .. }
+                    | Statement::ColumnsPush { span, .. }
+                    | Statement::ColumnsSetAt { span, .. }
+                    | Statement::ColumnsPop { span, .. }
+                    | Statement::ColumnsRemove { span, .. }
+                    | Statement::ColumnsSwapRemove { span, .. } => {
                         diags.push(
                             GraphDiagnostic::new(
                                 "E_GRAPH_EFFECT",
                                 format!(
-                                    "hidden heap allocation in `{}` reached from node `{}`",
+                                    "hidden host collection mutation in `{}` reached from node `{}`",
                                     f.name, node.name
                                 ),
                                 *span,
@@ -858,28 +957,45 @@ fn check_callback_purity(
                     Statement::TableRetainMut {
                         callback,
                         extra_args,
+                        span,
                         ..
                     }
                     | Statement::TablePairMut {
                         callback,
                         extra_args,
+                        span,
                         ..
                     }
                     | Statement::TableForEachPairMut {
                         callback,
                         extra_args,
+                        span,
                         ..
                     }
                     | Statement::ColumnsRetainMut {
                         callback,
                         extra_args,
+                        span,
                         ..
                     }
                     | Statement::ColumnsWithAt {
                         callback,
                         extra_args,
+                        span,
                         ..
                     } => {
+                        diags.push(
+                            GraphDiagnostic::new(
+                                "E_GRAPH_EFFECT",
+                                format!(
+                                    "hidden host collection mutation in `{}` reached from node `{}`",
+                                    f.name, node.name
+                                ),
+                                *span,
+                            )
+                            .with_node(node.id)
+                            .with_package(pkg.clone()),
+                        );
                         if visited.insert(*callback) {
                             queue.push_back(*callback);
                         }
@@ -894,10 +1010,56 @@ fn check_callback_purity(
                     _ => {}
                 }
             }
-            if let Terminator::Call { callee, args, .. } = &block.terminator {
-                if let Operand::FuncRef(callee_id) = callee {
-                    if visited.insert(*callee_id) {
-                        queue.push_back(*callee_id);
+            if let Terminator::Call { callee, args, span, .. } = &block.terminator {
+                match callee {
+                    Operand::FuncRef(callee_id) => {
+                        if visited.insert(*callee_id) {
+                            queue.push_back(*callee_id);
+                        }
+                    }
+                    Operand::Copy(place) | Operand::Move(place)
+                        if place.projections.is_empty() =>
+                    {
+                        let backed_by_funcref = f.blocks.iter().any(|bb| {
+                            bb.stmts.iter().any(|st| {
+                                matches!(
+                                    st,
+                                    Statement::Assign {
+                                        place: dst,
+                                        rvalue: Rvalue::Use(Operand::FuncRef(_)),
+                                        ..
+                                    } if dst.local == place.local && dst.projections.is_empty()
+                                )
+                            })
+                        });
+                        if !backed_by_funcref && place.local.index() >= f.param_count {
+                            diags.push(
+                                GraphDiagnostic::new(
+                                    "E_GRAPH_EFFECT",
+                                    format!(
+                                        "opaque indirect call in `{}` reached from node `{}` cannot be proven pure",
+                                        f.name, node.name
+                                    ),
+                                    *span,
+                                )
+                                .with_node(node.id)
+                                .with_package(pkg.clone()),
+                            );
+                        }
+                    }
+                    _ => {
+                        diags.push(
+                            GraphDiagnostic::new(
+                                "E_GRAPH_EFFECT",
+                                format!(
+                                    "opaque indirect call in `{}` reached from node `{}` cannot be proven pure",
+                                    f.name, node.name
+                                ),
+                                *span,
+                            )
+                            .with_node(node.id)
+                            .with_package(pkg.clone()),
+                        );
                     }
                 }
                 for op in args {
@@ -909,6 +1071,50 @@ fn check_callback_purity(
                 }
             }
         }
+    }
+}
+
+fn col_overlaps(a: Option<u32>, b: Option<u32>) -> bool {
+    a.is_none() || b.is_none() || a == b
+}
+
+fn visit_rvalue_funcrefs(rvalue: &Rvalue, f: &mut impl FnMut(FuncId)) {
+    let mut op = |o: &Operand| {
+        if let Operand::FuncRef(fid) = o {
+            f(*fid);
+        }
+    };
+    match rvalue {
+        Rvalue::Use(o)
+        | Rvalue::UnaryOp { operand: o, .. }
+        | Rvalue::Cast { operand: o, .. }
+        | Rvalue::TableNew { capacity: o, .. }
+        | Rvalue::TableContains { handle: o, .. }
+        | Rvalue::TableInsert { value: o, .. }
+        | Rvalue::TableTryInsert { value: o, .. }
+        | Rvalue::TableGet { handle: o, .. }
+        | Rvalue::TableGetMut { handle: o, .. }
+        | Rvalue::TableGetAt { dense_index: o, .. }
+        | Rvalue::TableHandleAt { dense_index: o, .. }
+        | Rvalue::HandleParts(o)
+        | Rvalue::ColumnsNew { capacity: o, .. }
+        | Rvalue::ColumnsTryPush { value: o, .. }
+        | Rvalue::ColumnsGetAt { index: o, .. }
+        | Rvalue::Alloc { count: o, .. } => op(o),
+        Rvalue::BinaryOp { lhs, rhs, .. } => {
+            op(lhs);
+            op(rhs);
+        }
+        Rvalue::Subslice { start, end, .. } => {
+            op(start);
+            op(end);
+        }
+        Rvalue::Aggregate { operands, .. } => {
+            for o in operands {
+                op(o);
+            }
+        }
+        _ => {}
     }
 }
 

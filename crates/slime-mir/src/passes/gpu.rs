@@ -487,6 +487,14 @@ fn check_gpu_impl(
                             d.notes.push("missing_feature=heap_allocation".to_owned());
                             diags.push(d);
                         }
+                        Statement::Assign {
+                            rvalue: Rvalue::Use(Operand::FuncRef(cb)),
+                            ..
+                        } if profile.allow_closures_static => {
+                            if visited.insert(*cb) {
+                                queue.push_back(*cb);
+                            }
+                        }
                         Statement::TableReserve { span, .. }
                         | Statement::TableSet { span, .. }
                         | Statement::TableSetAt { span, .. }
@@ -542,6 +550,38 @@ fn check_gpu_impl(
                         .with_func(&f.name);
                         d.notes.push("missing_feature=indirect_calls".to_owned());
                         diags.push(d);
+                    } else {
+                        let is_static_callee = match callee {
+                            Operand::Copy(place) | Operand::Move(place)
+                                if place.projections.is_empty() =>
+                            {
+                                let is_param = place.local.index() < f.param_count;
+                                let local_assigned_funcref = f.blocks.iter().any(|bb| {
+                                    bb.stmts.iter().any(|st| {
+                                        matches!(
+                                            st,
+                                            Statement::Assign {
+                                                place: dst,
+                                                rvalue: Rvalue::Use(Operand::FuncRef(_)),
+                                                ..
+                                            } if dst.local == place.local && dst.projections.is_empty()
+                                        )
+                                    })
+                                });
+                                is_param || local_assigned_funcref
+                            }
+                            _ => false,
+                        };
+                        if !is_static_callee {
+                            let mut d = MirDiagnostic::error(
+                                "E_GPU_ILLEGAL_OP",
+                                "@gpu code cannot make non-static indirect function calls (missing feature: indirect_calls)",
+                                *span,
+                            )
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=indirect_calls".to_owned());
+                            diags.push(d);
+                        }
                     }
                     // Transitive check for compile-time-known closure/callback arguments.
                     if profile.allow_closures_static {

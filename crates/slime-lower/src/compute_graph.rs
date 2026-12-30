@@ -56,7 +56,12 @@ pub fn compile_pipeline_from_source(
     let mir = lower_to_mir(name, &hir, &check).map_err(PipelineLowerError::Frontend)?;
     let mut graph = lower_explicit_pipeline(name, &hir, &mir, pipeline_fn)?;
     for (fn_name, pkg) in fn_packages {
-        if let Some(fid) = find_mir_fn(&mir, fn_name) {
+        if let Some(fid) = find_mir_fn(&mir, fn_name)
+            .or_else(|| {
+                let suffix = format!("::{fn_name}");
+                mir.functions.iter().find(|f| f.name.ends_with(&suffix)).map(|f| f.id)
+            })
+        {
             graph.fn_packages.insert(fid, pkg.clone());
         }
     }
@@ -108,13 +113,14 @@ pub fn lower_explicit_pipeline(
     let mut current_step = StepId(0);
     let mut last_node_in_step: Option<NodeId> = None;
 
-    // Seed input buffers from composer parameters.
+    // Seed input buffers from composer parameters, preserving element type from parameter annotations.
     for p in &hfn.params {
         let span = to_mir_span(p.span);
+        let elem_ty = p.ty.as_ref().map_or(Type::F32, hir_ty_to_mir_elem_ty);
         let bid = graph.add_buffer(BufferDecl {
             id: BufferId(0),
             name: p.name.clone(),
-            elem_ty: Type::F32,
+            elem_ty,
             shape: BufferShape::Dynamic1D { max_len: None },
             layout: BufferLayoutKind::Std430,
             lifetime: BufferLifetime::Input,
@@ -421,6 +427,7 @@ fn lower_pipeline_expr(
             let elem_ty = graph
                 .buffer(input.id)
                 .map_or(Type::I32, |d| d.elem_ty.clone());
+            let identity = zero_identity_for_ty(&elem_ty);
             let out_h = new_stage_buffer(graph, "scan", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
             let after = prev_node.iter().copied().collect();
             let nid = graph.add_node(GraphNode {
@@ -431,7 +438,7 @@ fn lower_pipeline_expr(
                     input,
                     op: ScanReduceOp::Add,
                     exclusive: false,
-                    identity: BufferValue::I32(0),
+                    identity,
                 },
                 inputs: vec![EdgeAccess::read(input, span)],
                 outputs: vec![EdgeAccess::write(out_h, span)],
@@ -453,6 +460,7 @@ fn lower_pipeline_expr(
             let elem_ty = graph
                 .buffer(input.id)
                 .map_or(Type::I32, |d| d.elem_ty.clone());
+            let identity = zero_identity_for_ty(&elem_ty);
             let out_h = new_stage_buffer(graph, "reduce", elem_ty, BufferShape::Scalar, span);
             let after = prev_node.iter().copied().collect();
             let nid = graph.add_node(GraphNode {
@@ -462,7 +470,7 @@ fn lower_pipeline_expr(
                 op: GraphOp::Reduce {
                     input,
                     op: ScanReduceOp::Add,
-                    identity: BufferValue::I32(0),
+                    identity,
                 },
                 inputs: vec![EdgeAccess::read(input, span)],
                 outputs: vec![EdgeAccess::write(out_h, span)],
@@ -482,10 +490,19 @@ fn lower_pipeline_expr(
         "scatter" | "pipeline_scatter" => {
             let values = resolve_buf_expr(&args.first()?.value, env)?;
             let indices = resolve_buf_expr(&args.get(1)?.value, env)?;
+            let target_len = args
+                .get(2)
+                .and_then(|a| parse_u64_literal(&a.value))
+                .unwrap_or(0);
+            let shape = if target_len > 0 {
+                BufferShape::Dense1D(target_len)
+            } else {
+                BufferShape::Dynamic1D { max_len: None }
+            };
             let elem_ty = graph
                 .buffer(values.id)
                 .map_or(Type::I32, |d| d.elem_ty.clone());
-            let out_h = new_stage_buffer(graph, "scatter", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
+            let out_h = new_stage_buffer(graph, "scatter", elem_ty, shape.clone(), span);
             let after = prev_node.iter().copied().collect();
             let nid = graph.add_node(GraphNode {
                 id: NodeId(0),
@@ -494,7 +511,7 @@ fn lower_pipeline_expr(
                 op: GraphOp::Scatter {
                     values,
                     indices,
-                    target_len: 0,
+                    target_len,
                     conflict: ScatterConflict::KeepLast,
                     identity: None,
                 },
@@ -504,7 +521,7 @@ fn lower_pipeline_expr(
                 ],
                 outputs: vec![EdgeAccess::write(out_h, span)],
                 after,
-                shape: BufferShape::Dynamic1D { max_len: None },
+                shape,
                 layout: BufferLayoutKind::Std430,
                 numeric: NumericPolicy::default(),
                 ordering: OrderingPolicy::ConflictResolved(ScatterConflict::KeepLast),
@@ -619,6 +636,68 @@ fn resolve_fn_id(expr: &HirExpr, hir: &HirModule, mir: &Module) -> Option<FuncId
 
 fn to_mir_span(s: slime_diagnostics::Span) -> MirSpan {
     MirSpan::new(s.file.0, s.start, s.end)
+}
+
+fn hir_ty_to_mir_elem_ty(ty: &slime_hir::HirType) -> Type {
+    use slime_hir::HirTypeKind;
+    match &ty.kind {
+        HirTypeKind::Named { name, args, .. } => {
+            if matches!(name.as_str(), "gpu_buf" | "columns" | "Vec" | "table") {
+                if let Some(inner) = args.first() {
+                    return hir_ty_to_mir_elem_ty(inner);
+                }
+            }
+            match name.as_str() {
+                "bool" => Type::Bool,
+                "i32" | "i16" | "i8" => Type::I32,
+                "i64" => Type::I64,
+                "u32" | "u16" | "u8" => Type::U32,
+                "u64" | "usize" => Type::U64,
+                "f32" => Type::F32,
+                "f64" => Type::F64,
+                "vec2" => Type::Vec2,
+                "vec3" => Type::Vec3,
+                "vec4" => Type::Vec4,
+                "mat4" => Type::Mat4,
+                _ => Type::F32,
+            }
+        }
+        HirTypeKind::Slice(inner) => hir_ty_to_mir_elem_ty(inner),
+        HirTypeKind::Array { elem, .. } => hir_ty_to_mir_elem_ty(elem),
+        _ => Type::F32,
+    }
+}
+
+fn zero_identity_for_ty(ty: &Type) -> BufferValue {
+    match ty {
+        Type::Bool => BufferValue::Bool(false),
+        Type::I32 => BufferValue::I32(0),
+        Type::I64 => BufferValue::I64(0),
+        Type::U32 => BufferValue::U32(0),
+        Type::U64 => BufferValue::U64(0),
+        Type::F32 => BufferValue::F32(0.0),
+        Type::F64 => BufferValue::F64(0.0),
+        Type::Vec2 => BufferValue::Vec2([0.0; 2]),
+        Type::Vec3 => BufferValue::Vec3([0.0; 3]),
+        Type::Vec4 => BufferValue::Vec4([0.0; 4]),
+        _ => BufferValue::I32(0),
+    }
+}
+
+fn parse_u64_literal(expr: &HirExpr) -> Option<u64> {
+    match &expr.kind {
+        HirExprKind::Literal(slime_syntax::ast::Literal::Int { base, text, .. }) => {
+            let clean: String = text.chars().filter(|c| *c != '_').collect();
+            let radix = match base {
+                slime_syntax::token::IntBase::Decimal => 10,
+                slime_syntax::token::IntBase::Hex => 16,
+                slime_syntax::token::IntBase::Binary => 2,
+                slime_syntax::token::IntBase::Octal => 8,
+            };
+            u64::from_str_radix(&clean, radix).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Convenience helper: compile a named Slime function from `source` straight through

@@ -303,17 +303,23 @@ impl<'a> MirGpuLowerer<'a> {
                     ret(sel(l(5), GpuExpr::Call { func: neg, args: vec![l(4)] }, l(4))),
                 ])
             }
-            "u64_to_f32" => self.add_fn("__slime_u64_to_f32", vec![param("a", GpuType::vec2u())], GpuType::f32(), vec![
-                ret(GpuExpr::Binary {
-                    op: GpuBinaryOp::Add,
-                    lhs: Box::new(GpuExpr::Binary {
-                        op: GpuBinaryOp::Mul,
-                        lhs: Box::new(GpuExpr::Cast { expr: Box::new(py(0)), to: GpuScalar::F32 }),
-                        rhs: Box::new(GpuExpr::Literal(GpuLiteral::F32(4_294_967_296.0))),
-                    }),
-                    rhs: Box::new(GpuExpr::Cast { expr: Box::new(px(0)), to: GpuScalar::F32 }),
-                }),
-            ]),
+            "u64_to_f32" => {
+                let clz = self.ensure_helper("u64_clz");
+                let shl64 = self.ensure_helper("u64_shl");
+                self.add_fn("__slime_u64_to_f32", vec![param("a", GpuType::vec2u())], GpuType::f32(), vec![
+                    GpuStmt::If { cond: eq(bor(px(0), py(0)), u32l(0)), then_body: vec![ret(GpuExpr::Literal(GpuLiteral::F32(0.0)))], else_body: vec![] },
+                    let_u32(0, "lz", GpuExpr::Call { func: clz, args: vec![p(0)] }),
+                    let_u32(1, "exp", uadd(usub(u32l(63), l(0)), u32l(127))),
+                    let_v2u(2, "norm", GpuExpr::Call { func: shl64, args: vec![p(0), l(0)] }),
+                    let_u32(3, "hi", v2y(l(2))),
+                    let_u32(4, "lo", v2x(l(2))),
+                    let_u32(5, "sig", band(shr(l(3), u32l(8)), u32l(0x007f_ffff))),
+                    let_u32(6, "rb", band(shr(l(3), u32l(7)), u32l(1))),
+                    let_u32(7, "st", sel(ne(bor(band(l(3), u32l(0x7f)), l(4)), u32l(0)), u32l(1), u32l(0))),
+                    let_u32(8, "inc", sel(band_bool(eq(l(6), u32l(1)), bor_bool(eq(l(7), u32l(1)), eq(band(l(5), u32l(1)), u32l(1)))), u32l(1), u32l(0))),
+                    ret(GpuExpr::Bitcast { expr: Box::new(uadd(bor(shl(l(1), u32l(23)), l(5)), l(8))), to: GpuScalar::F32 }),
+                ])
+            }
             "i64_to_f32" => {
                 let neg = self.ensure_helper("u64_neg");
                 let u2f = self.ensure_helper("u64_to_f32");
@@ -375,6 +381,9 @@ impl<'a> MirGpuLowerer<'a> {
                 self.add_u64_bin_fn("__slime_f64_min", vec![
                     GpuStmt::If { cond: f64_is_nan_expr(p(0)), then_body: vec![ret(p(1))], else_body: vec![] },
                     GpuStmt::If { cond: f64_is_nan_expr(p(1)), then_body: vec![ret(p(0))], else_body: vec![] },
+                    let_bool(0, "za", eq(bor(band(py(0), u32l(0x7fff_ffff)), px(0)), u32l(0))),
+                    let_bool(1, "zb", eq(bor(band(py(1), u32l(0x7fff_ffff)), px(1)), u32l(0))),
+                    GpuStmt::If { cond: band_bool(l(0), l(1)), then_body: vec![ret(v2u(u32l(0), bor(py(0), py(1))))], else_body: vec![] },
                     ret(sel(GpuExpr::Call { func: flt, args: vec![p(0), p(1)] }, p(0), p(1))),
                 ])
             }
@@ -383,6 +392,9 @@ impl<'a> MirGpuLowerer<'a> {
                 self.add_u64_bin_fn("__slime_f64_max", vec![
                     GpuStmt::If { cond: f64_is_nan_expr(p(0)), then_body: vec![ret(p(1))], else_body: vec![] },
                     GpuStmt::If { cond: f64_is_nan_expr(p(1)), then_body: vec![ret(p(0))], else_body: vec![] },
+                    let_bool(0, "za", eq(bor(band(py(0), u32l(0x7fff_ffff)), px(0)), u32l(0))),
+                    let_bool(1, "zb", eq(bor(band(py(1), u32l(0x7fff_ffff)), px(1)), u32l(0))),
+                    GpuStmt::If { cond: band_bool(l(0), l(1)), then_body: vec![ret(v2u(u32l(0), band(py(0), py(1))))], else_body: vec![] },
                     ret(sel(GpuExpr::Call { func: flt, args: vec![p(1), p(0)] }, p(0), p(1))),
                 ])
             }
@@ -419,41 +431,56 @@ impl<'a> MirGpuLowerer<'a> {
                 let_u32(8, "e64", uadd(usub(l(2), u32l(127)), u32l(1023))),
                 ret(v2u(shl(l(3), u32l(29)), bor(l(1), bor(shl(l(8), u32l(20)), shr(l(3), u32l(3)))))),
             ]),
-            "f64_to_f32" => self.add_fn("__slime_f64_to_f32", vec![param("a", GpuType::vec2u())], GpuType::f32(), vec![
-                let_u32(0, "sign", band(py(0), u32l(0x8000_0000))),
-                let_u32(1, "exp", band(shr(py(0), u32l(20)), u32l(0x7ff))),
-                let_u32(2, "mhi", band(py(0), u32l(0x000f_ffff))),
-                GpuStmt::If {
-                    cond: eq(l(1), u32l(0x7ff)),
-                    then_body: vec![
-                        let_u32(3, "qnan", sel(ne(bor(l(2), px(0)), u32l(0)), u32l(0x0040_0000), u32l(0))),
-                        ret(GpuExpr::Bitcast { expr: Box::new(bor(l(0), bor(u32l(0x7f80_0000), l(3)))), to: GpuScalar::F32 }),
-                    ],
-                    else_body: vec![],
-                },
-                GpuStmt::If {
-                    cond: eq(bor(l(1), bor(l(2), px(0))), u32l(0)),
-                    then_body: vec![ret(GpuExpr::Bitcast { expr: Box::new(l(0)), to: GpuScalar::F32 })],
-                    else_body: vec![],
-                },
-                let_i32(4, "e32", usub(GpuExpr::Bitcast { expr: Box::new(l(1)), to: GpuScalar::I32 }, i32l(1023 - 127))),
-                let_u32(5, "m23", bor(shl(l(2), u32l(3)), shr(px(0), u32l(29)))),
-                let_u32(6, "round_bit", band(shr(px(0), u32l(28)), u32l(1))),
-                let_u32(7, "sticky", sel(ne(band(px(0), u32l(0x0fff_ffff)), u32l(0)), u32l(1), u32l(0))),
-                GpuStmt::If {
-                    cond: lt(l(4), i32l(1)),
-                    then_body: vec![ret(GpuExpr::Bitcast { expr: Box::new(l(0)), to: GpuScalar::F32 })],
-                    else_body: vec![],
-                },
-                GpuStmt::If {
-                    cond: ge(l(4), i32l(255)),
-                    then_body: vec![ret(GpuExpr::Bitcast { expr: Box::new(bor(l(0), u32l(0x7f80_0000))), to: GpuScalar::F32 })],
-                    else_body: vec![],
-                },
-                let_u32(8, "inc", sel(band_bool(eq(l(6), u32l(1)), bor_bool(eq(l(7), u32l(1)), eq(band(l(5), u32l(1)), u32l(1)))), u32l(1), u32l(0))),
-                let_u32(9, "out", uadd(bor(l(0), bor(shl(GpuExpr::Bitcast { expr: Box::new(l(4)), to: GpuScalar::U32 }, u32l(23)), l(5))), l(8))),
-                ret(GpuExpr::Bitcast { expr: Box::new(l(9)), to: GpuScalar::F32 }),
-            ]),
+            "f64_to_f32" => {
+                let shr64 = self.ensure_helper("u64_shr");
+                let shl64 = self.ensure_helper("u64_shl");
+                let sub64 = self.ensure_helper("u64_sub");
+                self.add_fn("__slime_f64_to_f32", vec![param("a", GpuType::vec2u())], GpuType::f32(), vec![
+                    let_u32(0, "sign", band(py(0), u32l(0x8000_0000))),
+                    let_u32(1, "exp", band(shr(py(0), u32l(20)), u32l(0x7ff))),
+                    let_u32(2, "mhi", band(py(0), u32l(0x000f_ffff))),
+                    GpuStmt::If {
+                        cond: eq(l(1), u32l(0x7ff)),
+                        then_body: vec![
+                            let_u32(3, "qnan", sel(ne(bor(l(2), px(0)), u32l(0)), u32l(0x0040_0000), u32l(0))),
+                            ret(GpuExpr::Bitcast { expr: Box::new(bor(l(0), bor(u32l(0x7f80_0000), l(3)))), to: GpuScalar::F32 }),
+                        ],
+                        else_body: vec![],
+                    },
+                    GpuStmt::If {
+                        cond: eq(bor(l(1), bor(l(2), px(0))), u32l(0)),
+                        then_body: vec![ret(GpuExpr::Bitcast { expr: Box::new(l(0)), to: GpuScalar::F32 })],
+                        else_body: vec![],
+                    },
+                    let_i32(4, "e32", usub(GpuExpr::Bitcast { expr: Box::new(l(1)), to: GpuScalar::I32 }, i32l(1023 - 127))),
+                    let_u32(5, "m23", bor(shl(l(2), u32l(3)), shr(px(0), u32l(29)))),
+                    let_u32(6, "round_bit", band(shr(px(0), u32l(28)), u32l(1))),
+                    let_u32(7, "sticky", sel(ne(band(px(0), u32l(0x0fff_ffff)), u32l(0)), u32l(1), u32l(0))),
+                    GpuStmt::If {
+                        cond: lt(l(4), i32l(1)),
+                        then_body: vec![
+                            GpuStmt::If { cond: lt(l(4), i32l(-24)), then_body: vec![ret(GpuExpr::Bitcast { expr: Box::new(l(0)), to: GpuScalar::F32 })], else_body: vec![] },
+                            let_v2u(10, "m53", v2u(px(0), bor(l(2), u32l(0x0010_0000)))),
+                            let_u32(11, "sh", GpuExpr::Bitcast { expr: Box::new(usub(i32l(30), l(4))), to: GpuScalar::U32 }),
+                            let_u32(12, "q", v2x(GpuExpr::Call { func: shr64, args: vec![l(10), l(11)] })),
+                            let_u32(13, "rb", band(v2x(GpuExpr::Call { func: shr64, args: vec![l(10), usub(l(11), u32l(1))] }), u32l(1))),
+                            let_v2u(14, "mask", GpuExpr::Call { func: sub64, args: vec![GpuExpr::Call { func: shl64, args: vec![u64_lit(1), usub(l(11), u32l(1))] }, u64_lit(1)] }),
+                            let_u32(15, "st", sel(ne(bor(band(v2x(l(10)), v2x(l(14))), band(v2y(l(10)), v2y(l(14)))), u32l(0)), u32l(1), u32l(0))),
+                            let_u32(16, "inc", sel(band_bool(eq(l(13), u32l(1)), bor_bool(eq(l(15), u32l(1)), eq(band(l(12), u32l(1)), u32l(1)))), u32l(1), u32l(0))),
+                            ret(GpuExpr::Bitcast { expr: Box::new(bor(l(0), uadd(l(12), l(16)))), to: GpuScalar::F32 }),
+                        ],
+                        else_body: vec![],
+                    },
+                    GpuStmt::If {
+                        cond: ge(l(4), i32l(255)),
+                        then_body: vec![ret(GpuExpr::Bitcast { expr: Box::new(bor(l(0), u32l(0x7f80_0000))), to: GpuScalar::F32 })],
+                        else_body: vec![],
+                    },
+                    let_u32(8, "inc", sel(band_bool(eq(l(6), u32l(1)), bor_bool(eq(l(7), u32l(1)), eq(band(l(5), u32l(1)), u32l(1)))), u32l(1), u32l(0))),
+                    let_u32(9, "out", uadd(bor(l(0), bor(shl(GpuExpr::Bitcast { expr: Box::new(l(4)), to: GpuScalar::U32 }, u32l(23)), l(5))), l(8))),
+                    ret(GpuExpr::Bitcast { expr: Box::new(l(9)), to: GpuScalar::F32 }),
+                ])
+            }
             "u64_to_f64" => {
                 let clz = self.ensure_helper("u64_clz");
                 let shl64 = self.ensure_helper("u64_shl");
@@ -493,10 +520,17 @@ impl<'a> MirGpuLowerer<'a> {
                 let neg = self.ensure_helper("u64_neg");
                 let shl64 = self.ensure_helper("u64_shl");
                 let shr64 = self.ensure_helper("u64_shr");
+                // Trap-free GPU presentation profile: NaN -> 0, out-of-range saturates to i64::MIN/MAX.
                 self.add_fn("__slime_f64_to_i64", vec![param("a", GpuType::vec2u())], GpuType::vec2u(), vec![
+                    GpuStmt::If { cond: f64_is_nan_expr(p(0)), then_body: vec![ret(u64_lit(0))], else_body: vec![] },
                     let_bool(0, "sign", ne(band(py(0), u32l(0x8000_0000)), u32l(0))),
                     let_i32(1, "exp", usub(GpuExpr::Bitcast { expr: Box::new(band(shr(py(0), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }, i32l(1023))),
                     GpuStmt::If { cond: lt(l(1), i32l(0)), then_body: vec![ret(u64_lit(0))], else_body: vec![] },
+                    GpuStmt::If {
+                        cond: ge(l(1), i32l(63)),
+                        then_body: vec![ret(sel(l(0), u64_lit(0x8000_0000_0000_0000), u64_lit(0x7fff_ffff_ffff_ffff)))],
+                        else_body: vec![],
+                    },
                     let_v2u(2, "mant", v2u(px(0), bor(band(py(0), u32l(0x000f_ffff)), u32l(0x0010_0000)))),
                     let_v2u(3, "mag", GpuExpr::Select {
                         cond: Box::new(lt(l(1), i32l(52))),
@@ -504,6 +538,130 @@ impl<'a> MirGpuLowerer<'a> {
                         else_val: Box::new(GpuExpr::Call { func: shl64, args: vec![l(2), GpuExpr::Bitcast { expr: Box::new(usub(l(1), i32l(52))), to: GpuScalar::U32 }] }),
                     }),
                     ret(sel(l(0), GpuExpr::Call { func: neg, args: vec![l(3)] }, l(3))),
+                ])
+            }
+            "f64_to_u64" => {
+                let shl64 = self.ensure_helper("u64_shl");
+                let shr64 = self.ensure_helper("u64_shr");
+                self.add_fn("__slime_f64_to_u64", vec![param("a", GpuType::vec2u())], GpuType::vec2u(), vec![
+                    GpuStmt::If { cond: bor_bool(f64_is_nan_expr(p(0)), ne(band(py(0), u32l(0x8000_0000)), u32l(0))), then_body: vec![ret(u64_lit(0))], else_body: vec![] },
+                    let_i32(0, "exp", usub(GpuExpr::Bitcast { expr: Box::new(band(shr(py(0), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }, i32l(1023))),
+                    GpuStmt::If { cond: lt(l(0), i32l(0)), then_body: vec![ret(u64_lit(0))], else_body: vec![] },
+                    GpuStmt::If { cond: ge(l(0), i32l(64)), then_body: vec![ret(u64_lit(u64::MAX))], else_body: vec![] },
+                    let_v2u(1, "mant", v2u(px(0), bor(band(py(0), u32l(0x000f_ffff)), u32l(0x0010_0000)))),
+                    ret(GpuExpr::Select {
+                        cond: Box::new(lt(l(0), i32l(52))),
+                        then_val: Box::new(GpuExpr::Call { func: shr64, args: vec![l(1), GpuExpr::Bitcast { expr: Box::new(usub(i32l(52), l(0))), to: GpuScalar::U32 }] }),
+                        else_val: Box::new(GpuExpr::Call { func: shl64, args: vec![l(1), GpuExpr::Bitcast { expr: Box::new(usub(l(0), i32l(52))), to: GpuScalar::U32 }] }),
+                    }),
+                ])
+            }
+            "i32_sat_add" => self.add_fn("__slime_i32_sat_add", vec![param("a", GpuType::i32()), param("b", GpuType::i32())], GpuType::i32(), vec![
+                let_u32(0, "au", GpuExpr::Bitcast { expr: Box::new(p(0)), to: GpuScalar::U32 }),
+                let_u32(1, "bu", GpuExpr::Bitcast { expr: Box::new(p(1)), to: GpuScalar::U32 }),
+                let_u32(2, "ru", uadd(l(0), l(1))),
+                let_bool(3, "ov", ne(band(band(bxor(l(0), l(2)), bxor(l(1), l(2))), u32l(0x8000_0000)), u32l(0))),
+                ret(sel(l(3), sel(lt(p(0), i32l(0)), i32l(i32::MIN), i32l(i32::MAX)), bitcast_i32(l(2)))),
+            ]),
+            "i32_sat_sub" => self.add_fn("__slime_i32_sat_sub", vec![param("a", GpuType::i32()), param("b", GpuType::i32())], GpuType::i32(), vec![
+                let_u32(0, "au", GpuExpr::Bitcast { expr: Box::new(p(0)), to: GpuScalar::U32 }),
+                let_u32(1, "bu", GpuExpr::Bitcast { expr: Box::new(p(1)), to: GpuScalar::U32 }),
+                let_u32(2, "ru", usub(l(0), l(1))),
+                let_bool(3, "ov", ne(band(band(bxor(l(0), l(1)), bxor(l(0), l(2))), u32l(0x8000_0000)), u32l(0))),
+                ret(sel(l(3), sel(lt(p(0), i32l(0)), i32l(i32::MIN), i32l(i32::MAX)), bitcast_i32(l(2)))),
+            ]),
+            "u32_sat_add" => self.add_fn("__slime_u32_sat_add", vec![param("a", GpuType::u32()), param("b", GpuType::u32())], GpuType::u32(), vec![
+                let_u32(0, "r", uadd(p(0), p(1))),
+                ret(sel(lt(l(0), p(0)), u32l(u32::MAX), l(0))),
+            ]),
+            "u32_sat_sub" => self.add_fn("__slime_u32_sat_sub", vec![param("a", GpuType::u32()), param("b", GpuType::u32())], GpuType::u32(), vec![
+                ret(sel(lt(p(0), p(1)), u32l(0), usub(p(0), p(1)))),
+            ]),
+            "u32_sat_mul" => {
+                let u_mul = self.ensure_helper("u64_mul");
+                self.add_fn("__slime_u32_sat_mul", vec![param("a", GpuType::u32()), param("b", GpuType::u32())], GpuType::u32(), vec![
+                    let_v2u(0, "p", GpuExpr::Call { func: u_mul, args: vec![v2u(p(0), u32l(0)), v2u(p(1), u32l(0))] }),
+                    ret(sel(ne(v2y(l(0)), u32l(0)), u32l(u32::MAX), v2x(l(0)))),
+                ])
+            }
+            "i32_sat_mul" => {
+                let u_mul = self.ensure_helper("u64_mul");
+                let u_lt = self.ensure_helper("u64_lt");
+                self.add_fn("__slime_i32_sat_mul", vec![param("a", GpuType::i32()), param("b", GpuType::i32())], GpuType::i32(), vec![
+                    let_bool(0, "na", lt(p(0), i32l(0))),
+                    let_bool(1, "nb", lt(p(1), i32l(0))),
+                    let_u32(2, "ua", sel(l(0), usub(u32l(0), GpuExpr::Bitcast { expr: Box::new(p(0)), to: GpuScalar::U32 }), GpuExpr::Bitcast { expr: Box::new(p(0)), to: GpuScalar::U32 })),
+                    let_u32(3, "ub", sel(l(1), usub(u32l(0), GpuExpr::Bitcast { expr: Box::new(p(1)), to: GpuScalar::U32 }), GpuExpr::Bitcast { expr: Box::new(p(1)), to: GpuScalar::U32 })),
+                    let_v2u(4, "mag", GpuExpr::Call { func: u_mul, args: vec![v2u(l(2), u32l(0)), v2u(l(3), u32l(0))] }),
+                    let_bool(5, "neg", ne_bool(l(0), l(1))),
+                    let_v2u(6, "lim", sel(l(5), u64_lit(0x8000_0000), u64_lit(0x7fff_ffff))),
+                    GpuStmt::If { cond: GpuExpr::Call { func: u_lt, args: vec![l(6), l(4)] }, then_body: vec![ret(sel(l(5), i32l(i32::MIN), i32l(i32::MAX)))], else_body: vec![] },
+                    let_u32(7, "raw", v2x(l(4))),
+                    ret(bitcast_i32(sel(l(5), usub(u32l(0), l(7)), l(7)))),
+                ])
+            }
+            "u64_sat_add" => {
+                let u_add = self.ensure_helper("u64_add");
+                let u_lt = self.ensure_helper("u64_lt");
+                self.add_u64_bin_fn("__slime_u64_sat_add", vec![
+                    let_v2u(0, "r", GpuExpr::Call { func: u_add, args: vec![p(0), p(1)] }),
+                    ret(sel(GpuExpr::Call { func: u_lt, args: vec![l(0), p(0)] }, u64_lit(u64::MAX), l(0))),
+                ])
+            }
+            "u64_sat_sub" => {
+                let u_sub = self.ensure_helper("u64_sub");
+                let u_lt = self.ensure_helper("u64_lt");
+                self.add_u64_bin_fn("__slime_u64_sat_sub", vec![
+                    ret(sel(GpuExpr::Call { func: u_lt, args: vec![p(0), p(1)] }, u64_lit(0), GpuExpr::Call { func: u_sub, args: vec![p(0), p(1)] })),
+                ])
+            }
+            "u64_sat_mul" => {
+                let u_mul = self.ensure_helper("u64_mul");
+                let u_div = self.ensure_helper("u64_div");
+                let u_eq = self.ensure_helper("u64_eq");
+                self.add_u64_bin_fn("__slime_u64_sat_mul", vec![
+                    GpuStmt::If { cond: eq(bor(px(1), py(1)), u32l(0)), then_body: vec![ret(u64_lit(0))], else_body: vec![] },
+                    let_v2u(0, "r", GpuExpr::Call { func: u_mul, args: vec![p(0), p(1)] }),
+                    let_v2u(1, "chk", GpuExpr::Call { func: u_div, args: vec![l(0), p(1)] }),
+                    ret(sel(GpuExpr::Call { func: u_eq, args: vec![l(1), p(0)] }, l(0), u64_lit(u64::MAX))),
+                ])
+            }
+            "i64_sat_add" => {
+                let u_add = self.ensure_helper("u64_add");
+                self.add_u64_bin_fn("__slime_i64_sat_add", vec![
+                    let_v2u(0, "r", GpuExpr::Call { func: u_add, args: vec![p(0), p(1)] }),
+                    let_bool(1, "ov", ne(band(band(bxor(py(0), v2y(l(0))), bxor(py(1), v2y(l(0)))), u32l(0x8000_0000)), u32l(0))),
+                    let_bool(2, "neg", ne(band(py(0), u32l(0x8000_0000)), u32l(0))),
+                    ret(sel(l(1), sel(l(2), u64_lit(0x8000_0000_0000_0000), u64_lit(0x7fff_ffff_ffff_ffff)), l(0))),
+                ])
+            }
+            "i64_sat_sub" => {
+                let u_sub = self.ensure_helper("u64_sub");
+                self.add_u64_bin_fn("__slime_i64_sat_sub", vec![
+                    let_v2u(0, "r", GpuExpr::Call { func: u_sub, args: vec![p(0), p(1)] }),
+                    let_bool(1, "ov", ne(band(band(bxor(py(0), py(1)), bxor(py(0), v2y(l(0)))), u32l(0x8000_0000)), u32l(0))),
+                    let_bool(2, "neg", ne(band(py(0), u32l(0x8000_0000)), u32l(0))),
+                    ret(sel(l(1), sel(l(2), u64_lit(0x8000_0000_0000_0000), u64_lit(0x7fff_ffff_ffff_ffff)), l(0))),
+                ])
+            }
+            "i64_sat_mul" => {
+                let u_neg = self.ensure_helper("u64_neg");
+                let u_mul = self.ensure_helper("u64_mul");
+                let u_div = self.ensure_helper("u64_div");
+                let u_lt = self.ensure_helper("u64_lt");
+                let u_eq = self.ensure_helper("u64_eq");
+                self.add_u64_bin_fn("__slime_i64_sat_mul", vec![
+                    GpuStmt::If { cond: bor_bool(eq(bor(px(0), py(0)), u32l(0)), eq(bor(px(1), py(1)), u32l(0))), then_body: vec![ret(u64_lit(0))], else_body: vec![] },
+                    let_bool(0, "na", ne(band(py(0), u32l(0x8000_0000)), u32l(0))),
+                    let_bool(1, "nb", ne(band(py(1), u32l(0x8000_0000)), u32l(0))),
+                    let_v2u(2, "ua", sel(l(0), GpuExpr::Call { func: u_neg, args: vec![p(0)] }, p(0))),
+                    let_v2u(3, "ub", sel(l(1), GpuExpr::Call { func: u_neg, args: vec![p(1)] }, p(1))),
+                    let_bool(4, "neg", ne_bool(l(0), l(1))),
+                    let_v2u(5, "mag", GpuExpr::Call { func: u_mul, args: vec![l(2), l(3)] }),
+                    let_v2u(6, "chk", GpuExpr::Call { func: u_div, args: vec![l(5), l(3)] }),
+                    let_v2u(7, "lim", sel(l(4), u64_lit(0x8000_0000_0000_0000), u64_lit(0x7fff_ffff_ffff_ffff))),
+                    let_bool(8, "ov", bor_bool(not(GpuExpr::Call { func: u_eq, args: vec![l(6), l(2)] }), GpuExpr::Call { func: u_lt, args: vec![l(7), l(5)] })),
+                    ret(sel(l(8), l(7), sel(l(4), GpuExpr::Call { func: u_neg, args: vec![l(5)] }, l(5)))),
                 ])
             }
             "f64_add" | "f64_sub" => {
@@ -518,6 +676,7 @@ impl<'a> MirGpuLowerer<'a> {
                     self.build_f64_add()
                 }
             }
+            "f64_pack_sub" => self.build_f64_pack_subnormal(),
             "f64_mul" => self.build_f64_mul(),
             "f64_div" => self.build_f64_div(),
             "f64_sqrt" => self.build_f64_sqrt(),
@@ -649,30 +808,90 @@ impl<'a> MirGpuLowerer<'a> {
         ])
     }
 
+    fn build_f64_pack_subnormal(&mut self) -> GpuFuncId {
+        let u_add = self.ensure_helper("u64_add");
+        let u_sub = self.ensure_helper("u64_sub");
+        let u_shl = self.ensure_helper("u64_shl");
+        let u_shr = self.ensure_helper("u64_shr");
+        // Pack (sign, mant53, er<1, rb, st) as IEEE-754 binary64 subnormal or signed zero.
+        self.add_fn(
+            "__slime_f64_pack_sub",
+            vec![
+                param("sign", GpuType::u32()),
+                param("mant", GpuType::vec2u()),
+                param("er", GpuType::i32()),
+                param("rb", GpuType::u32()),
+                param("st", GpuType::u32()),
+            ],
+            GpuType::vec2u(),
+            vec![
+                let_u32(0, "sh", GpuExpr::Bitcast { expr: Box::new(usub(i32l(1), p(2))), to: GpuScalar::U32 }),
+                GpuStmt::If { cond: lt(u32l(54), l(0)), then_body: vec![ret(v2u(u32l(0), p(0)))], else_body: vec![] },
+                let_u32_mut(1, "st2", bor(p(4), p(3))),
+                let_u32_mut(2, "rb2", u32l(0)),
+                GpuStmt::If {
+                    cond: eq(l(0), u32l(1)),
+                    then_body: vec![
+                        GpuStmt::Assign { target: GpuPlace::local(2), value: band(px(1), u32l(1)) },
+                    ],
+                    else_body: vec![
+                        let_u32(3, "s1", usub(l(0), u32l(1))),
+                        let_v2u(4, "mask", GpuExpr::Call { func: u_sub, args: vec![GpuExpr::Call { func: u_shl, args: vec![u64_lit(1), l(3)] }, u64_lit(1)] }),
+                        GpuStmt::Assign { target: GpuPlace::local(1), value: bor(l(1), sel(ne(bor(band(px(1), v2x(l(4))), band(py(1), v2y(l(4)))), u32l(0)), u32l(1), u32l(0))) },
+                        GpuStmt::Assign { target: GpuPlace::local(2), value: band(v2x(GpuExpr::Call { func: u_shr, args: vec![p(1), l(3)] }), u32l(1)) },
+                    ],
+                },
+                let_v2u_mut(5, "m", GpuExpr::Call { func: u_shr, args: vec![p(1), l(0)] }),
+                GpuStmt::If {
+                    cond: band_bool(eq(l(2), u32l(1)), bor_bool(ne(l(1), u32l(0)), eq(band(v2x(l(5)), u32l(1)), u32l(1)))),
+                    then_body: vec![GpuStmt::Assign { target: GpuPlace::local(5), value: GpuExpr::Call { func: u_add, args: vec![l(5), u64_lit(1)] } }],
+                    else_body: vec![],
+                },
+                ret(v2u(v2x(l(5)), bor(p(0), v2y(l(5))))),
+            ],
+        )
+    }
+
     fn build_f64_mul(&mut self) -> GpuFuncId {
         // Compute via exact 53x53 -> 106-bit product using four 32x32->64 chunks (emulated via u64_mul/shr).
-        let f2f32 = self.ensure_helper("f64_to_f32");
-        let f32t64 = self.ensure_helper("f32_to_f64");
-        let _ = (f2f32, f32t64);
+        let pack_sub = self.ensure_helper("f64_pack_sub");
         let u_add = self.ensure_helper("u64_add");
         let u_mul = self.ensure_helper("u64_mul");
+        let u_shl = self.ensure_helper("u64_shl");
         let u_shr = self.ensure_helper("u64_shr");
+        let clz = self.ensure_helper("u64_clz");
         self.add_u64_bin_fn("__slime_f64_mul", vec![
             GpuStmt::If { cond: bor_bool(f64_is_nan_expr(p(0)), f64_is_nan_expr(p(1))), then_body: vec![ret(u64_lit(0x7ff8_0000_0000_0000))], else_body: vec![] },
             let_u32(0, "sign", bxor(band(py(0), u32l(0x8000_0000)), band(py(1), u32l(0x8000_0000)))),
-            let_u32_mut(1, "ea", band(shr(py(0), u32l(20)), u32l(0x7ff))),
-            let_u32_mut(2, "eb", band(shr(py(1), u32l(20)), u32l(0x7ff))),
+            let_i32_mut(1, "ea", GpuExpr::Bitcast { expr: Box::new(band(shr(py(0), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }),
+            let_i32_mut(2, "eb", GpuExpr::Bitcast { expr: Box::new(band(shr(py(1), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }),
             let_v2u_mut(3, "ma", v2u(px(0), band(py(0), u32l(0x000f_ffff)))),
             let_v2u_mut(4, "mb", v2u(px(1), band(py(1), u32l(0x000f_ffff)))),
-            let_bool(5, "za", eq(bor(l(1), bor(v2y(l(3)), v2x(l(3)))), u32l(0))),
-            let_bool(6, "zb", eq(bor(l(2), bor(v2y(l(4)), v2x(l(4)))), u32l(0))),
-            let_bool(7, "ia", eq(l(1), u32l(0x7ff))),
-            let_bool(8, "ib", eq(l(2), u32l(0x7ff))),
+            let_bool(5, "za", eq(bor(GpuExpr::Bitcast { expr: Box::new(l(1)), to: GpuScalar::U32 }, bor(v2y(l(3)), v2x(l(3)))), u32l(0))),
+            let_bool(6, "zb", eq(bor(GpuExpr::Bitcast { expr: Box::new(l(2)), to: GpuScalar::U32 }, bor(v2y(l(4)), v2x(l(4)))), u32l(0))),
+            let_bool(7, "ia", eq(l(1), i32l(0x7ff))),
+            let_bool(8, "ib", eq(l(2), i32l(0x7ff))),
             GpuStmt::If { cond: bor_bool(band_bool(l(7), l(6)), band_bool(l(8), l(5))), then_body: vec![ret(u64_lit(0x7ff8_0000_0000_0000))], else_body: vec![] },
             GpuStmt::If { cond: bor_bool(l(7), l(8)), then_body: vec![ret(v2u(u32l(0), bor(l(0), u32l(0x7ff0_0000))))], else_body: vec![] },
             GpuStmt::If { cond: bor_bool(l(5), l(6)), then_body: vec![ret(v2u(u32l(0), l(0)))], else_body: vec![] },
-            GpuStmt::Assign { target: GpuPlace::local(3), value: v2u(v2x(l(3)), bor(v2y(l(3)), u32l(0x0010_0000))) },
-            GpuStmt::Assign { target: GpuPlace::local(4), value: v2u(v2x(l(4)), bor(v2y(l(4)), u32l(0x0010_0000))) },
+            GpuStmt::If {
+                cond: eq(l(1), i32l(0)),
+                then_body: vec![
+                    let_u32(25, "sh", usub(GpuExpr::Call { func: clz, args: vec![l(3)] }, u32l(11))),
+                    GpuStmt::Assign { target: GpuPlace::local(3), value: GpuExpr::Call { func: u_shl, args: vec![l(3), l(25)] } },
+                    GpuStmt::Assign { target: GpuPlace::local(1), value: usub(i32l(1), GpuExpr::Bitcast { expr: Box::new(l(25)), to: GpuScalar::I32 }) },
+                ],
+                else_body: vec![GpuStmt::Assign { target: GpuPlace::local(3), value: v2u(v2x(l(3)), bor(v2y(l(3)), u32l(0x0010_0000))) }],
+            },
+            GpuStmt::If {
+                cond: eq(l(2), i32l(0)),
+                then_body: vec![
+                    let_u32(26, "sh", usub(GpuExpr::Call { func: clz, args: vec![l(4)] }, u32l(11))),
+                    GpuStmt::Assign { target: GpuPlace::local(4), value: GpuExpr::Call { func: u_shl, args: vec![l(4), l(26)] } },
+                    GpuStmt::Assign { target: GpuPlace::local(2), value: usub(i32l(1), GpuExpr::Bitcast { expr: Box::new(l(26)), to: GpuScalar::I32 }) },
+                ],
+                else_body: vec![GpuStmt::Assign { target: GpuPlace::local(4), value: v2u(v2x(l(4)), bor(v2y(l(4)), u32l(0x0010_0000))) }],
+            },
             // Split 53-bit mantissas into 26-bit lo + 27-bit hi pieces so every product fits cleanly in u64!
             let_u32(9, "a0", band(v2x(l(3)), u32l(0x03ff_ffff))),
             let_u32(10, "a1", v2x(GpuExpr::Call { func: u_shr, args: vec![l(3), u32l(26)] })),
@@ -682,14 +901,12 @@ impl<'a> MirGpuLowerer<'a> {
             let_v2u(14, "p01", GpuExpr::Call { func: u_mul, args: vec![v2u(l(9), u32l(0)), v2u(l(12), u32l(0))] }),
             let_v2u(15, "p10", GpuExpr::Call { func: u_mul, args: vec![v2u(l(10), u32l(0)), v2u(l(11), u32l(0))] }),
             let_v2u(16, "p11", GpuExpr::Call { func: u_mul, args: vec![v2u(l(10), u32l(0)), v2u(l(12), u32l(0))] }),
-            // Accumulate into high 64 bits (shifted down by 52 bits total) keeping sticky.
             let_v2u(17, "mid", GpuExpr::Call { func: u_add, args: vec![l(14), l(15)] }),
             let_v2u(18, "t", GpuExpr::Call { func: u_add, args: vec![GpuExpr::Call { func: u_shr, args: vec![l(13), u32l(26)] }, l(17)] }),
             let_v2u_mut(19, "res", GpuExpr::Call { func: u_add, args: vec![l(16), GpuExpr::Call { func: u_shr, args: vec![l(18), u32l(26)] }] }),
             let_u32(20, "rem26", band(v2x(l(18)), u32l(0x03ff_ffff))),
             let_u32(21, "st0", sel(ne(band(v2x(l(13)), u32l(0x03ff_ffff)), u32l(0)), u32l(1), u32l(0))),
-            let_i32_mut(22, "er", usub(GpuExpr::Bitcast { expr: Box::new(uadd(l(1), l(2))), to: GpuScalar::I32 }, i32l(1023))),
-            // Product is in [2^52, 2^54). Normalize to bit 52.
+            let_i32_mut(22, "er", usub(uadd(l(1), l(2)), i32l(1023))),
             let_u32_mut(23, "round_bit", shr(l(20), u32l(25))),
             let_u32_mut(24, "sticky", bor(l(21), sel(ne(band(l(20), u32l(0x01ff_ffff)), u32l(0)), u32l(1), u32l(0)))),
             GpuStmt::If {
@@ -702,7 +919,7 @@ impl<'a> MirGpuLowerer<'a> {
                 ],
                 else_body: vec![],
             },
-            // Round to nearest even.
+            GpuStmt::If { cond: lt(l(22), i32l(1)), then_body: vec![ret(GpuExpr::Call { func: pack_sub, args: vec![l(0), l(19), l(22), l(23), l(24)] })], else_body: vec![] },
             GpuStmt::If {
                 cond: band_bool(eq(l(23), u32l(1)), bor_bool(ne(l(24), u32l(0)), eq(band(v2x(l(19)), u32l(1)), u32l(1)))),
                 then_body: vec![
@@ -719,32 +936,51 @@ impl<'a> MirGpuLowerer<'a> {
                 else_body: vec![],
             },
             GpuStmt::If { cond: ge(l(22), i32l(0x7ff)), then_body: vec![ret(v2u(u32l(0), bor(l(0), u32l(0x7ff0_0000))))], else_body: vec![] },
-            GpuStmt::If { cond: lt(l(22), i32l(1)), then_body: vec![ret(v2u(u32l(0), l(0)))], else_body: vec![] },
             ret(v2u(v2x(l(19)), bor(l(0), bor(shl(GpuExpr::Bitcast { expr: Box::new(l(22)), to: GpuScalar::U32 }, u32l(20)), band(v2y(l(19)), u32l(0x000f_ffff)))))),
         ])
     }
 
     fn build_f64_div(&mut self) -> GpuFuncId {
+        let pack_sub = self.ensure_helper("f64_pack_sub");
         let u_add = self.ensure_helper("u64_add");
         let u_sub = self.ensure_helper("u64_sub");
         let u_lt = self.ensure_helper("u64_lt");
         let u_shl = self.ensure_helper("u64_shl");
         let u_shr = self.ensure_helper("u64_shr");
+        let clz = self.ensure_helper("u64_clz");
         self.add_u64_bin_fn("__slime_f64_div", vec![
             GpuStmt::If { cond: bor_bool(f64_is_nan_expr(p(0)), f64_is_nan_expr(p(1))), then_body: vec![ret(u64_lit(0x7ff8_0000_0000_0000))], else_body: vec![] },
             let_u32(0, "sign", bxor(band(py(0), u32l(0x8000_0000)), band(py(1), u32l(0x8000_0000)))),
-            let_u32(1, "ea", band(shr(py(0), u32l(20)), u32l(0x7ff))),
-            let_u32(2, "eb", band(shr(py(1), u32l(20)), u32l(0x7ff))),
-            let_bool(3, "za", eq(bor(l(1), bor(band(py(0), u32l(0x000f_ffff)), px(0))), u32l(0))),
-            let_bool(4, "zb", eq(bor(l(2), bor(band(py(1), u32l(0x000f_ffff)), px(1))), u32l(0))),
-            let_bool(5, "ia", eq(l(1), u32l(0x7ff))),
-            let_bool(6, "ib", eq(l(2), u32l(0x7ff))),
+            let_i32_mut(1, "ea", GpuExpr::Bitcast { expr: Box::new(band(shr(py(0), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }),
+            let_i32_mut(2, "eb", GpuExpr::Bitcast { expr: Box::new(band(shr(py(1), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }),
+            let_bool(3, "za", eq(bor(GpuExpr::Bitcast { expr: Box::new(l(1)), to: GpuScalar::U32 }, bor(band(py(0), u32l(0x000f_ffff)), px(0))), u32l(0))),
+            let_bool(4, "zb", eq(bor(GpuExpr::Bitcast { expr: Box::new(l(2)), to: GpuScalar::U32 }, bor(band(py(1), u32l(0x000f_ffff)), px(1))), u32l(0))),
+            let_bool(5, "ia", eq(l(1), i32l(0x7ff))),
+            let_bool(6, "ib", eq(l(2), i32l(0x7ff))),
             GpuStmt::If { cond: bor_bool(band_bool(l(3), l(4)), band_bool(l(5), l(6))), then_body: vec![ret(u64_lit(0x7ff8_0000_0000_0000))], else_body: vec![] },
             GpuStmt::If { cond: bor_bool(l(5), l(4)), then_body: vec![ret(v2u(u32l(0), bor(l(0), u32l(0x7ff0_0000))))], else_body: vec![] },
             GpuStmt::If { cond: bor_bool(l(3), l(6)), then_body: vec![ret(v2u(u32l(0), l(0)))], else_body: vec![] },
-            let_v2u_mut(7, "rem", v2u(px(0), bor(band(py(0), u32l(0x000f_ffff)), u32l(0x0010_0000)))),
-            let_v2u(8, "den", v2u(px(1), bor(band(py(1), u32l(0x000f_ffff)), u32l(0x0010_0000)))),
-            let_i32_mut(9, "er", uadd(usub(GpuExpr::Bitcast { expr: Box::new(l(1)), to: GpuScalar::I32 }, GpuExpr::Bitcast { expr: Box::new(l(2)), to: GpuScalar::I32 }), i32l(1023))),
+            let_v2u_mut(7, "rem", v2u(px(0), band(py(0), u32l(0x000f_ffff)))),
+            let_v2u_mut(8, "den", v2u(px(1), band(py(1), u32l(0x000f_ffff)))),
+            GpuStmt::If {
+                cond: eq(l(1), i32l(0)),
+                then_body: vec![
+                    let_u32(15, "sh", usub(GpuExpr::Call { func: clz, args: vec![l(7)] }, u32l(11))),
+                    GpuStmt::Assign { target: GpuPlace::local(7), value: GpuExpr::Call { func: u_shl, args: vec![l(7), l(15)] } },
+                    GpuStmt::Assign { target: GpuPlace::local(1), value: usub(i32l(1), GpuExpr::Bitcast { expr: Box::new(l(15)), to: GpuScalar::I32 }) },
+                ],
+                else_body: vec![GpuStmt::Assign { target: GpuPlace::local(7), value: v2u(v2x(l(7)), bor(v2y(l(7)), u32l(0x0010_0000))) }],
+            },
+            GpuStmt::If {
+                cond: eq(l(2), i32l(0)),
+                then_body: vec![
+                    let_u32(16, "sh", usub(GpuExpr::Call { func: clz, args: vec![l(8)] }, u32l(11))),
+                    GpuStmt::Assign { target: GpuPlace::local(8), value: GpuExpr::Call { func: u_shl, args: vec![l(8), l(16)] } },
+                    GpuStmt::Assign { target: GpuPlace::local(2), value: usub(i32l(1), GpuExpr::Bitcast { expr: Box::new(l(16)), to: GpuScalar::I32 }) },
+                ],
+                else_body: vec![GpuStmt::Assign { target: GpuPlace::local(8), value: v2u(v2x(l(8)), bor(v2y(l(8)), u32l(0x0010_0000))) }],
+            },
+            let_i32_mut(9, "er", uadd(usub(l(1), l(2)), i32l(1023))),
             GpuStmt::If {
                 cond: GpuExpr::Call { func: u_lt, args: vec![l(7), l(8)] },
                 then_body: vec![
@@ -753,7 +989,6 @@ impl<'a> MirGpuLowerer<'a> {
                 ],
                 else_body: vec![],
             },
-            // Compute 55 quotient bits (53 mantissa + guard + round).
             let_v2u_mut(10, "q", u64_lit(0)),
             let_u32_mut(11, "i", u32l(0)),
             GpuStmt::Loop {
@@ -777,6 +1012,7 @@ impl<'a> MirGpuLowerer<'a> {
             let_u32(13, "rb", band(v2x(l(10)), u32l(1))),
             let_u32(14, "gb", band(shr(v2x(l(10)), u32l(1)), u32l(1))),
             GpuStmt::Assign { target: GpuPlace::local(10), value: GpuExpr::Call { func: u_shr, args: vec![l(10), u32l(2)] } },
+            GpuStmt::If { cond: lt(l(9), i32l(1)), then_body: vec![ret(GpuExpr::Call { func: pack_sub, args: vec![l(0), l(10), l(9), l(14), bor(l(13), l(12))] })], else_body: vec![] },
             GpuStmt::If {
                 cond: band_bool(eq(l(14), u32l(1)), bor_bool(ne(bor(l(13), l(12)), u32l(0)), eq(band(v2x(l(10)), u32l(1)), u32l(1)))),
                 then_body: vec![
@@ -793,7 +1029,6 @@ impl<'a> MirGpuLowerer<'a> {
                 else_body: vec![],
             },
             GpuStmt::If { cond: ge(l(9), i32l(0x7ff)), then_body: vec![ret(v2u(u32l(0), bor(l(0), u32l(0x7ff0_0000))))], else_body: vec![] },
-            GpuStmt::If { cond: lt(l(9), i32l(1)), then_body: vec![ret(v2u(u32l(0), l(0)))], else_body: vec![] },
             ret(v2u(v2x(l(10)), bor(l(0), bor(shl(GpuExpr::Bitcast { expr: Box::new(l(9)), to: GpuScalar::U32 }, u32l(20)), band(v2y(l(10)), u32l(0x000f_ffff)))))),
         ])
     }
@@ -804,17 +1039,36 @@ impl<'a> MirGpuLowerer<'a> {
         let fadd = self.ensure_helper("f64_add");
         let fdiv = self.ensure_helper("f64_div");
         let fmul = self.ensure_helper("f64_mul");
-        // Seed with f32 sqrt, then 2 Newton steps in emulated f64 (converges to full 53-bit precision!).
+        let clz = self.ensure_helper("u64_clz");
+        let u_shl = self.ensure_helper("u64_shl");
+        // Scale input into [1.0, 4.0) by removing an even exponent 2*k before f32 seeding, then restore k.
         self.add_fn("__slime_f64_sqrt", vec![param("a", GpuType::vec2u())], GpuType::vec2u(), vec![
             GpuStmt::If { cond: f64_is_nan_expr(p(0)), then_body: vec![ret(u64_lit(0x7ff8_0000_0000_0000))], else_body: vec![] },
             GpuStmt::If { cond: eq(bor(band(py(0), u32l(0x7fff_ffff)), px(0)), u32l(0)), then_body: vec![ret(p(0))], else_body: vec![] },
             GpuStmt::If { cond: ne(band(py(0), u32l(0x8000_0000)), u32l(0)), then_body: vec![ret(u64_lit(0x7ff8_0000_0000_0000))], else_body: vec![] },
             GpuStmt::If { cond: eq(band(py(0), u32l(0x7ff0_0000)), u32l(0x7ff0_0000)), then_body: vec![ret(p(0))], else_body: vec![] },
-            let_v2u_mut(0, "x", GpuExpr::Call { func: f32t64, args: vec![GpuExpr::Math { func: GpuMathFn::Sqrt, args: vec![GpuExpr::Call { func: f2f32, args: vec![p(0)] }] }] }),
+            let_i32_mut(2, "e", GpuExpr::Bitcast { expr: Box::new(band(shr(py(0), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }),
+            let_v2u_mut(3, "m", v2u(px(0), band(py(0), u32l(0x000f_ffff)))),
+            GpuStmt::If {
+                cond: eq(l(2), i32l(0)),
+                then_body: vec![
+                    let_u32(4, "sh", usub(GpuExpr::Call { func: clz, args: vec![l(3)] }, u32l(11))),
+                    GpuStmt::Assign { target: GpuPlace::local(3), value: GpuExpr::Call { func: u_shl, args: vec![l(3), l(4)] } },
+                    GpuStmt::Assign { target: GpuPlace::local(2), value: usub(i32l(1), GpuExpr::Bitcast { expr: Box::new(l(4)), to: GpuScalar::I32 }) },
+                ],
+                else_body: vec![],
+            },
+            let_i32(5, "eu", usub(l(2), i32l(1023))),
+            let_i32(6, "odd", band(l(5), i32l(1))),
+            let_i32(7, "k", GpuExpr::Binary { op: GpuBinaryOp::Div, lhs: Box::new(usub(l(5), l(6))), rhs: Box::new(i32l(2)) }),
+            let_u32(8, "sc_exp", GpuExpr::Bitcast { expr: Box::new(uadd(i32l(1023), l(6))), to: GpuScalar::U32 }),
+            let_v2u(9, "scaled", v2u(v2x(l(3)), bor(shl(l(8), u32l(20)), band(v2y(l(3)), u32l(0x000f_ffff))))),
+            let_v2u_mut(0, "x", GpuExpr::Call { func: f32t64, args: vec![GpuExpr::Math { func: GpuMathFn::Sqrt, args: vec![GpuExpr::Call { func: f2f32, args: vec![l(9)] }] }] }),
             let_v2u(1, "half", u64_lit(0.5f64.to_bits())),
-            GpuStmt::Assign { target: GpuPlace::local(0), value: GpuExpr::Call { func: fmul, args: vec![l(1), GpuExpr::Call { func: fadd, args: vec![l(0), GpuExpr::Call { func: fdiv, args: vec![p(0), l(0)] }] }] } },
-            GpuStmt::Assign { target: GpuPlace::local(0), value: GpuExpr::Call { func: fmul, args: vec![l(1), GpuExpr::Call { func: fadd, args: vec![l(0), GpuExpr::Call { func: fdiv, args: vec![p(0), l(0)] }] }] } },
-            ret(l(0)),
+            GpuStmt::Assign { target: GpuPlace::local(0), value: GpuExpr::Call { func: fmul, args: vec![l(1), GpuExpr::Call { func: fadd, args: vec![l(0), GpuExpr::Call { func: fdiv, args: vec![l(9), l(0)] }] }] } },
+            GpuStmt::Assign { target: GpuPlace::local(0), value: GpuExpr::Call { func: fmul, args: vec![l(1), GpuExpr::Call { func: fadd, args: vec![l(0), GpuExpr::Call { func: fdiv, args: vec![l(9), l(0)] }] }] } },
+            let_i32(10, "out_exp", uadd(GpuExpr::Bitcast { expr: Box::new(band(shr(v2y(l(0)), u32l(20)), u32l(0x7ff))), to: GpuScalar::I32 }, l(7))),
+            ret(v2u(v2x(l(0)), bor(shl(GpuExpr::Bitcast { expr: Box::new(l(10)), to: GpuScalar::U32 }, u32l(20)), band(v2y(l(0)), u32l(0x000f_ffff))))),
         ])
     }
 
