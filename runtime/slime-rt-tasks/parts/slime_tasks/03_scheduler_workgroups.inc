@@ -923,7 +923,20 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
         }
         slime_task_id_t tid = 0;
         if (pop_any(pool, idx, &tid)) {
+            st_mutex_lock(&pool->blk_mu);
+            pool->cpu_waiters++;
+            while (!pool->blk_stop && pool->max_admission > 0u && pool->active_cpu > 0u &&
+                   pool->active_cpu + pool->active_blocking >= pool->max_admission) {
+                st_cond_wait(&pool->blk_cv, &pool->blk_mu);
+            }
+            pool->cpu_waiters--;
+            pool->active_cpu++;
+            st_mutex_unlock(&pool->blk_mu);
             (void)run_one_task(pool, tid, idx);
+            st_mutex_lock(&pool->blk_mu);
+            if (pool->active_cpu > 0u) pool->active_cpu--;
+            if (pool->blk_head || pool->cpu_waiters > 0u) st_cond_broadcast(&pool->blk_cv);
+            st_mutex_unlock(&pool->blk_mu);
             continue;
         }
         st_mutex_lock(&pool->mu);

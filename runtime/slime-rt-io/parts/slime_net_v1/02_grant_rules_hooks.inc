@@ -81,15 +81,24 @@ typedef struct {
     uint32_t gen;
     int fd;
     int write_closed;
+    uint32_t in_flight;
+    _Atomic uint8_t closing;
     _Atomic uint8_t want_write;
     uint8_t watched_events;
     int watched_fd;
 } net_slot_t;
 
+typedef struct net_waiter {
+    _Atomic uint8_t closed;
+    struct net_waiter *prev;
+    struct net_waiter *next;
+} net_waiter_t;
+
 struct slime_net_v1 {
     pthread_mutex_t mu;
     pthread_mutex_t reactor_mu;
     _Atomic uint8_t reactor_busy;
+    net_waiter_t *waiters_head;
     int reactor_fd;
     const void *reactor_chan_ptr;
     int reactor_chan_fd;
@@ -243,11 +252,13 @@ static int alloc_net_slot(net_slot_t *arr, size_t cap, size_t *hint, int fd, uin
         size_t i = (start + off) % cap;
         net_slot_t *s = &arr[i];
         pthread_mutex_lock(&s->mu);
-        if (!s->used && !s->exhausted) {
+        if (!s->used && !s->exhausted && !atomic_load_explicit(&s->closing, memory_order_relaxed)) {
             if (s->gen == 0) s->gen = 1;
             s->used = 1;
             s->fd = fd;
             s->write_closed = 0;
+            s->in_flight = 0;
+            atomic_store_explicit(&s->closing, 0, memory_order_relaxed);
             atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
             s->watched_events = 0;
             s->watched_fd = -1;
@@ -263,14 +274,106 @@ static int alloc_net_slot(net_slot_t *arr, size_t cap, size_t *hint, int fd, uin
 }
 
 static _Atomic(slime_net_wait_fn) g_wait_hook = NULL;
+static _Atomic(slime_net_wait_closing_fn) g_wait_closing_hook = NULL;
 static _Atomic(slime_net_wait_many_fn) g_wait_many_hook = NULL;
+static _Atomic(slime_net_wait_many_closing_fn) g_wait_many_closing_hook = NULL;
+static _Atomic(slime_net_cancel_fd_fn) g_cancel_fd_hook = NULL;
+static _Atomic(slime_net_blocking_fn) g_blocking_hook = NULL;
+static _Atomic(slime_net_dns_fn) g_dns_hook = NULL;
 
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook) {
     atomic_store_explicit(&g_wait_hook, hook, memory_order_release);
 }
 
+void slime_net_v1_set_wait_closing_hook(slime_net_wait_closing_fn hook) {
+    atomic_store_explicit(&g_wait_closing_hook, hook, memory_order_release);
+}
+
 void slime_net_v1_set_wait_many_hook(slime_net_wait_many_fn hook) {
     atomic_store_explicit(&g_wait_many_hook, hook, memory_order_release);
+}
+
+void slime_net_v1_set_wait_many_closing_hook(slime_net_wait_many_closing_fn hook) {
+    atomic_store_explicit(&g_wait_many_closing_hook, hook, memory_order_release);
+}
+
+static void net_waiter_add_locked(slime_net_v1_t *net, net_waiter_t *w) {
+    atomic_init(&w->closed, 0);
+    w->prev = NULL;
+    w->next = net->waiters_head;
+    if (net->waiters_head) net->waiters_head->prev = w;
+    net->waiters_head = w;
+}
+
+static void net_waiter_remove_locked(slime_net_v1_t *net, net_waiter_t *w) {
+    if (w->prev) w->prev->next = w->next;
+    else if (net->waiters_head == w) net->waiters_head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    w->prev = NULL;
+    w->next = NULL;
+}
+
+static int net_waiters_notify_close_locked(slime_net_v1_t *net) {
+    int any = 0;
+    for (net_waiter_t *w = net->waiters_head; w; w = w->next) {
+        atomic_store_explicit(&w->closed, 1, memory_order_release);
+        any = 1;
+    }
+    return any;
+}
+
+void slime_net_v1_set_cancel_fd_hook(slime_net_cancel_fd_fn hook) {
+    atomic_store_explicit(&g_cancel_fd_hook, hook, memory_order_release);
+}
+
+void slime_net_v1_set_blocking_hook(slime_net_blocking_fn hook) {
+    atomic_store_explicit(&g_blocking_hook, hook, memory_order_release);
+}
+
+void slime_net_v1_set_dns_hook(slime_net_dns_fn hook) {
+    atomic_store_explicit(&g_dns_hook, hook, memory_order_release);
+}
+
+static net_slot_t *slot_acquire(
+    net_slot_t *arr, size_t max_conns, uint64_t handle, int *out_fd, int *out_wclosed) {
+    if (!arr || !slime_handle_valid(handle)) return NULL;
+    uint32_t slot = slime_handle_slot(handle);
+    if (slot > max_conns) return NULL;
+    net_slot_t *s = &arr[slot - 1u];
+    pthread_mutex_lock(&s->mu);
+    if (!s->used || s->exhausted || atomic_load_explicit(&s->closing, memory_order_relaxed)
+        || s->gen != slime_handle_gen(handle) || s->fd < 0) {
+        pthread_mutex_unlock(&s->mu);
+        return NULL;
+    }
+    s->in_flight++;
+    if (out_fd) *out_fd = s->fd;
+    if (out_wclosed) *out_wclosed = s->write_closed;
+    pthread_mutex_unlock(&s->mu);
+    return s;
+}
+
+static void slot_release(slime_net_v1_t *net, net_slot_t *s, int is_listener) {
+    if (!s) return;
+    int fd_to_close = -1;
+    pthread_mutex_lock(&net->mu);
+    pthread_mutex_lock(&s->mu);
+    if (s->in_flight > 0) s->in_flight--;
+    if (s->in_flight == 0 && atomic_load_explicit(&s->closing, memory_order_relaxed)) {
+        fd_to_close = s->fd;
+        s->fd = -1;
+        atomic_store_explicit(&s->closing, 0, memory_order_relaxed);
+        if (s->gen == UINT32_MAX) s->exhausted = 1;
+        else s->gen++;
+        if (is_listener) {
+            atomic_fetch_sub_explicit(&net->live_listeners, 1, memory_order_release);
+        } else {
+            atomic_fetch_sub_explicit(&net->live_streams, 1, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&net->mu);
+    if (fd_to_close >= 0) (void)close(fd_to_close);
 }
 
 static void reactor_watch_fd_locked(slime_net_v1_t *n, int fd, uint8_t prev_events, uint8_t events, uint64_t tag) {
@@ -399,8 +502,17 @@ static void reactor_drop_stream(slime_net_v1_t *net, size_t idx) {
 }
 #endif
 
-static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+static int wait_fd_closing(
+    int fd, short events, uint64_t deadline_ns, short *out_revents, const _Atomic uint8_t *closing) {
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
     if (deadline_ns != 0) {
+        if (closing) {
+            slime_net_wait_closing_fn chook = atomic_load_explicit(&g_wait_closing_hook, memory_order_acquire);
+            if (chook) {
+                int hrc = chook(fd, events, deadline_ns, out_revents, (const void *)closing);
+                if (hrc != 1) return hrc;
+            }
+        }
         slime_net_wait_fn hook = atomic_load_explicit(&g_wait_hook, memory_order_acquire);
         if (hook) {
             int hrc = hook(fd, events, deadline_ns, out_revents);
@@ -408,6 +520,7 @@ static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revent
         }
     }
     for (;;) {
+        if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
         int timeout_ms = -1;
         if (deadline_ns == 0) {
             timeout_ms = 0;
@@ -433,4 +546,8 @@ static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revent
         if (out_revents) *out_revents = pfd.revents;
         return 0;
     }
+}
+
+static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    return wait_fd_closing(fd, events, deadline_ns, out_revents, NULL);
 }
