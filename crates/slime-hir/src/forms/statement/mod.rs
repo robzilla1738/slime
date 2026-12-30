@@ -74,6 +74,12 @@ impl<'a> LowerCtx<'a> {
                 expr: self.lower_expr(expr),
                 has_semi: *has_semi,
             },
+            StmtKind::Defer { body } => HirStmtKind::Defer {
+                body: self.lower_expr(body),
+            },
+            StmtKind::ErrDefer { body } => HirStmtKind::ErrDefer {
+                body: self.lower_expr(body),
+            },
             StmtKind::WorkgroupVar { name, ty } => {
                 self.has_shader_operations = true;
                 let hty = self.lower_type(ty);

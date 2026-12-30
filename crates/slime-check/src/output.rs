@@ -969,7 +969,9 @@ impl<'a> HirContractScan<'a> {
                     }
                     self.expr(value, AccessMode::Read);
                 }
-                HirStmtKind::Expr { expr, .. } => self.expr(expr, AccessMode::Read),
+                HirStmtKind::Expr { expr, .. }
+                | HirStmtKind::Defer { body: expr }
+                | HirStmtKind::ErrDefer { body: expr } => self.expr(expr, AccessMode::Read),
                 HirStmtKind::WorkgroupVar { local, name, .. } => {
                     self.local_names.insert(*local, name.clone());
                 }

@@ -797,6 +797,25 @@ impl Checker<'_> {
                 let _ = self.check_expr(expr, None);
                 self.warn_discarded_send(expr);
             }
+            HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
+                if matches!(&stmt.kind, HirStmtKind::ErrDefer { .. }) && !self.in_test {
+                    let ok = matches!(
+                        self.cur_ret_ty.as_ref().map(|r| self.tctx.resolve(r)),
+                        Some(Ty::Result(..) | Ty::Option(_) | Ty::Error)
+                    );
+                    if !ok {
+                        self.diagnostics.push(
+                            Diagnostic::error("`errdefer` requires enclosing function returning `Result` or `Option` (or a `test` block)")
+                                .with_code("E0313")
+                                .with_primary(stmt.span, "this function cannot exit with an error"),
+                        );
+                    }
+                }
+                self.defer_scopes.push(self.loops.len());
+                let _ = self.check_expr(body, None);
+                let _ = self.defer_scopes.pop();
+                self.warn_discarded_send(body);
+            }
             HirStmtKind::WorkgroupVar { local, name: _, ty } => {
                 if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
                     self.diagnostics.push(

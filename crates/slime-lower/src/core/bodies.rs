@@ -377,7 +377,7 @@ impl<'a> MirLowerCtx<'a> {
                 bc.locals.insert(hl, ml);
             }
             self.comptime_fuel_used = 0;
-            let _ = self.lower_block(&mut bc, &t.body);
+            let _ = self.lower_block_with_root(&mut bc, &t.body, None, true);
             if !bc.terminated {
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
                     value: Operand::Const(ConstValue::Unit),
@@ -435,10 +435,11 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         let ret_ty = bc.func.ret_ty.clone();
-        let tail_op = self.lower_block_coerced(
+        let tail_op = self.lower_block_with_root(
             &mut bc,
             body,
             (ret_ty != Type::Unit).then_some(&ret_ty),
+            true,
         );
         if !bc.terminated {
             if let Some(Operand::Move(p) | Operand::Copy(p)) = tail_op.as_ref() {
@@ -476,9 +477,20 @@ impl<'a> MirLowerCtx<'a> {
         block: &HirBlock,
         expected_ty: Option<&Type>,
     ) -> Option<Operand> {
+        self.lower_block_with_root(bc, block, expected_ty, false)
+    }
+
+    pub(crate) fn lower_block_with_root(
+        &mut self,
+        bc: &mut BodyCtx,
+        block: &HirBlock,
+        expected_ty: Option<&Type>,
+        is_fn_root: bool,
+    ) -> Option<Operand> {
         let block_span = Self::mir_span(block.span);
         bc.func.lexical_scopes.push(block_span);
         bc.owned_scopes.push(Vec::new());
+        self.cleanup_push_scope(bc);
         for stmt in &block.stmts {
             if bc.terminated {
                 break;
@@ -486,6 +498,7 @@ impl<'a> MirLowerCtx<'a> {
             self.lower_scoped_stmt(bc, stmt);
         }
         if bc.terminated {
+            let _ = self.cleanup_pop_scope(bc);
             bc.owned_scopes.pop();
             return None;
         }
@@ -497,7 +510,39 @@ impl<'a> MirLowerCtx<'a> {
             t10::mark_moved_expr(bc, t);
             op
         });
-        self.emit_pop_owned_scope(bc, block_span);
+        let cleanups = self.cleanup_pop_scope(bc);
+        let tail_is_result_or_opt = block.tail.as_ref().is_some_and(|t| {
+            matches!(
+                self.check.expr_types.get(&t.id),
+                Some(Ty::Result(..) | Ty::Option(_))
+            )
+        });
+        let tail = if !bc.terminated && !cleanups.is_empty() {
+            if is_fn_root || (tail_is_result_or_opt && cleanups.iter().any(|e| e.is_err)) {
+                self.emit_exit_cleanups_for_value(bc, tail, cleanups, block_span)
+            } else {
+                let defers: Vec<_> = cleanups
+                    .into_iter()
+                    .rev()
+                    .filter(|e| !e.is_err)
+                    .map(|e| e.body)
+                    .collect();
+                if defers.is_empty() {
+                    tail
+                } else {
+                    let saved = tail.map(|op| self.materialize_cleanup_value(bc, op, block_span));
+                    self.emit_cleanup_exprs(bc, &defers);
+                    saved
+                }
+            }
+        } else {
+            tail
+        };
+        if !bc.terminated {
+            self.emit_pop_owned_scope(bc, block_span);
+        } else {
+            bc.owned_scopes.pop();
+        }
         tail
     }
 }

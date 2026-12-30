@@ -4,6 +4,7 @@ pub(crate) mod item;
 pub(crate) mod r#type;
 pub(crate) mod pattern;
 pub(crate) mod statement;
+pub(crate) mod everyday;
 pub(crate) mod expression;
 
 #[allow(unused_imports)]

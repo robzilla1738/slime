@@ -69,6 +69,16 @@ pub enum HirStmtKind {
         /// Declared type.
         ty: Box<HirType>,
     },
+    /// `defer <expr>` — runs on every exit from the enclosing block.
+    Defer {
+        /// Cleanup expression.
+        body: HirExpr,
+    },
+    /// `errdefer <expr>` — runs on error exit from the enclosing block.
+    ErrDefer {
+        /// Cleanup expression.
+        body: HirExpr,
+    },
     /// Nested item ignored/lowered separately.
     Item,
 }

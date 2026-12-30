@@ -563,7 +563,9 @@ impl<'a> LoanAnalyzer<'a> {
                         self.record_stored_loans(target, value, stmt.span);
                     }
                 }
-                HirStmtKind::Expr { expr, .. } => self.collect_expr(expr),
+                HirStmtKind::Expr { expr, .. }
+                | HirStmtKind::Defer { body: expr }
+                | HirStmtKind::ErrDefer { body: expr } => self.collect_expr(expr),
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }

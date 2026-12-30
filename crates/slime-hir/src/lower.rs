@@ -74,12 +74,31 @@ fn lower_scoped_module_inner(
     names: &crate::ModuleScopes,
     std_module: Option<&str>,
 ) -> crate::hir::HirModule {
-    let mut ctx = LowerCtx::new(id, module, width, names);
+    let inline = (names.is_empty() && std_module.is_none())
+        .then(|| crate::forms::everyday::flatten_inline_modules(module))
+        .flatten();
+    let (active_module, inline_scopes, inline_diags) = match &inline {
+        Some((m, s, d)) => (m, Some(s), d.as_slice()),
+        None => (module, None, &[][..]),
+    };
+    let mut ctx = LowerCtx::new(id, active_module, width, names);
     ctx.std_module = std_module;
-    ctx.register_top_level(module);
-    ctx.resolve_pending_std_uses(module, width);
-    ctx.lower_all(module);
-    let mut hir = ctx.finish(module.edition);
+    ctx.diagnostics.extend(inline_diags.iter().cloned());
+    ctx.register_top_level(active_module);
+    ctx.resolve_pending_std_uses(active_module, width);
+    if let Some(scopes) = inline_scopes {
+        ctx.names = scopes;
+        ctx.constants = crate::constants::Constants::new(
+            active_module,
+            scopes,
+            match width {
+                PointerWidth::W32 => 32,
+                PointerWidth::W64 => 64,
+            },
+        );
+    }
+    ctx.lower_all(active_module);
+    let mut hir = ctx.finish(active_module.edition);
     crate::std_imports::attach_std_source_editions(&mut hir);
     hir
 }

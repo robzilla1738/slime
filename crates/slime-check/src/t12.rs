@@ -908,7 +908,9 @@ fn hir_type_has_gpu_buffer(
 
 pub(crate) fn block_contains_spawn(block: &HirBlock) -> bool {
     block.stmts.iter().any(|stmt| match &stmt.kind {
-        HirStmtKind::Expr { expr, .. } => expr_contains_spawn(expr),
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => expr_contains_spawn(expr),
         HirStmtKind::Let {
             init, else_branch, ..
         } => expr_contains_spawn(init) || else_branch.as_deref().is_some_and(block_contains_spawn),
