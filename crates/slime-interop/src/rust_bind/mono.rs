@@ -291,11 +291,25 @@ fn bounds_satisfied_by_scalar(doc: &CrateDoc, bounds: &[Json]) -> bool {
         {
             return false;
         }
-        let Some(tid) = tb
-            .get("trait")
-            .and_then(|t| t.get("id"))
-            .and_then(Json::as_id)
-        else {
+        let Some(tr) = tb.get("trait") else {
+            return false;
+        };
+        let has_args = tr
+            .get("args")
+            .and_then(|a| a.get("angle_bracketed"))
+            .is_some_and(|ab| {
+                ab.get("args")
+                    .and_then(Json::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                    || ab
+                        .get("constraints")
+                        .and_then(Json::as_array)
+                        .is_some_and(|c| !c.is_empty())
+            });
+        if has_args {
+            return false;
+        }
+        let Some(tid) = tr.get("id").and_then(Json::as_id) else {
             return false;
         };
         if !is_allowed_scalar_bound(doc, &tid) {

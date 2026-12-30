@@ -178,7 +178,7 @@ fn rejects_bounded_array_impl_and_doc_hidden_ext_dep_in_json() {
 
     // Regression for #1346 BUG #2: `#[doc(hidden)]` trait methods / dep structs present in JSON
     // (e.g. from `--document-hidden-items`) must never leak into Cargo.toml or emitted shims.
-    let dep_json = r#"{
+    let dep_json = r##"{
       "format_version": 62,
       "root": 0,
       "crate_version": "0.1.0",
@@ -195,8 +195,8 @@ fn rejects_bounded_array_impl_and_doc_hidden_ext_dep_in_json() {
         "1": { "crate_id": 0, "path": ["hdep2", "SecretTok"], "kind": "struct" }
       },
       "external_crates": {}
-    }"#;
-    let root_json = r#"{
+    }"##;
+    let root_json = r##"{
       "format_version": 62,
       "root": 0,
       "crate_version": "0.1.0",
@@ -249,7 +249,7 @@ fn rejects_bounded_array_impl_and_doc_hidden_ext_dep_in_json() {
         "99": { "crate_id": 1, "path": ["hdep2", "SecretTok"], "kind": "struct" }
       },
       "external_crates": { "1": { "name": "hdep2" } }
-    }"#;
+    }"##;
     let mut dep_jsons = BTreeMap::new();
     dep_jsons.insert("hdep2".to_owned(), dep_json.to_owned());
     let hidden = bind_rust_crate_from_json(
@@ -475,8 +475,13 @@ int main(void) {
         .status()
         .expect("clang driver");
     assert!(st.success(), "clang driver failed");
+    let asan_opts = if cfg!(target_os = "macos") {
+        "halt_on_error=1"
+    } else {
+        "detect_leaks=1:halt_on_error=1"
+    };
     let out = Command::new(&exe)
-        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .env("ASAN_OPTIONS", asan_opts)
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
         .output()
         .expect("run driver");
@@ -667,8 +672,13 @@ int main(void) {
         .status()
         .expect("clang driver");
     assert!(st.success(), "clang driver failed");
+    let asan_opts = if cfg!(target_os = "macos") {
+        "halt_on_error=1"
+    } else {
+        "detect_leaks=1:halt_on_error=1"
+    };
     let out = Command::new(&exe)
-        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .env("ASAN_OPTIONS", asan_opts)
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
         .output()
         .expect("run driver");
