@@ -383,6 +383,9 @@ impl<'m> Vm<'m> {
                 if !self.locks.contains_key(&h) {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
                 }
+                if let Some(poison) = self.poisoned_locks.get(&h).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, &poison.to_string(), span));
+                }
                 if self.locks[&h].locked && self.locks[&h].owner == Some(self.task_id) {
                     return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, "re-entrant lock deadlock in VM", span));
                 }
@@ -390,6 +393,14 @@ impl<'m> Vm<'m> {
                     let lk = self.locks.get_mut(&h).expect("lock");
                     lk.locked = true;
                     lk.owner = Some(self.task_id);
+                    self.push_lock_guard(crate::conc::parked::LockWithGuard::new(
+                        h,
+                        u64::MAX,
+                        usize::MAX,
+                        None,
+                        slime_mir::BlockId(0),
+                        span,
+                    ));
                     return Ok(Ok(Value::Unit));
                 }
                 Ok(Err(ParkRequest::LockAcquire {
@@ -405,6 +416,7 @@ impl<'m> Vm<'m> {
                 if !self.locks.contains_key(&h) {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
                 }
+                self.pop_lock_acquire_guard(h);
                 self.release_lock_id(h);
                 Ok(Ok(Value::Unit))
             }
@@ -414,6 +426,9 @@ impl<'m> Vm<'m> {
                 let extra = arg_u64(&args, 1, "LockWith")?;
                 if !self.locks.contains_key(&h) {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                }
+                if let Some(poison) = self.poisoned_locks.get(&h).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, &poison.to_string(), span));
                 }
                 if self.locks[&h].locked && self.locks[&h].owner == Some(self.task_id) {
                     return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, "re-entrant lock deadlock in VM", span));
@@ -445,6 +460,7 @@ impl<'m> Vm<'m> {
                 if self.locks.remove(&h).is_none() {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock double-drop", span));
                 }
+                self.poisoned_locks.remove(&h);
                 self.free_count += 1;
                 self.drop_count += 1;
                 Ok(Ok(Value::Unit))

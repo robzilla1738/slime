@@ -136,6 +136,7 @@ impl LiveSession {
         }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
+            host.unwind_held_locks_with_poison(code, trap_capture.span, code.as_str());
             return Err(finalize_jit_trap(host, &epoch.inner.module, code, trap_capture));
         }
         if let Err(code) = flush_res {

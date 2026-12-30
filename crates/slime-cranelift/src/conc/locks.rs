@@ -65,11 +65,33 @@ pub(crate) extern "C" fn rt_lock_with(
     if let Some(id) = region {
         with_host_mut(ctx, |host| host.shadow.retire_heap(id, RetireReason::ScopeExit));
     }
-    if lock.with_owner(task, |slot| *slot = data).is_err() || lock.release(task).is_err() {
-        return TrapCode::Panic as u32;
-    }
+    let _ = lock.with_owner(task, |slot| *slot = data);
+    let _ = with_host_mut(ctx, |host| host.pop_held_lock(handle));
     if status != 0 {
+        let cap = crate::trampoline::read_trap_capture(ctx);
+        let _ = with_host_mut(ctx, |host| {
+            host.sync
+                .poisoned_lock_spans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle, cap.span);
+        });
+        let info = slime_tasks::LockPoisonInfo {
+            lock_id: lock.id().0,
+            poisoned_by_task: task,
+            trap_code: status,
+            source_file: String::new(),
+            source_line: 0,
+            message: format!(
+                "callback trapped with code {status} (at file#{} offset {})",
+                cap.span.file, cap.span.start
+            ),
+        };
+        let _ = lock.release_poisoned(task, info);
         return status;
+    }
+    if lock.release(task).is_err() {
+        return TrapCode::Panic as u32;
     }
     if !result.is_empty() && with_bytes_mut(out, result.len(), |dst| dst.copy_from_slice(&result)).is_none() {
         return TrapCode::Panic as u32;

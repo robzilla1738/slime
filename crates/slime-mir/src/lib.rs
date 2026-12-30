@@ -3,6 +3,7 @@
 
 pub mod borrow;
 pub mod cleanup;
+pub mod containment;
 pub mod limits;
 pub use limits::{
     analyze_call_depth, checked_alloc_bytes, AllocError, AllocErrorKind, CallDepthPlan,

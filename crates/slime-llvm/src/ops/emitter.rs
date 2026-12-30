@@ -189,7 +189,7 @@ impl<'a> FnEmitter<'a> {
         fallback_label: &str,
     ) -> u32 {
         let span = self.cur_span;
-        let (file, line, col, expr) = resolve_site_loc(self.sources, span);
+        let (file, line, col, expr) = resolve_site_loc(self.trap_sources.or(self.sources), span);
         let label = if expr.is_empty() {
             fallback_label.to_string()
         } else {
