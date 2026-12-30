@@ -22,7 +22,7 @@ fn verify_module_executes_cleanly_on_w32_and_w64() {
     let verify = get_module("verify").expect("verify module");
     for width in [PointerWidth::W32, PointerWidth::W64] {
         let mut mir =
-            compile_to_mir_for_target("std_verify", verify.source, BuildProfile::Dev, width)
+            compile_to_mir_for_target("std_verify", verify.source(), BuildProfile::Dev, width)
                 .expect("verify compiles");
         verify_all(&mut mir).expect("verify MIR valid");
         let tests: Vec<String> = mir
@@ -52,7 +52,7 @@ pub fn clamped_add(a: i32, b: i32) -> i32 {
     let verify = get_module("verify").expect("verify module");
     let with_verify_tests = format!(
         "{base_src}\n{}\n\ntest \"extra verify check\" {{\n    let cfg = ExploreConfig {{ action_count: 2u32, max_depth: 4u32, max_states: 64u32 }}\n    let r = invariant(0u64, cfg, spsc_step_correct, spsc_ok)\n    assert r.visited_states > 0u32\n}}\n",
-        verify.source
+        verify.source()
     );
 
     for width in [PointerWidth::W32, PointerWidth::W64] {

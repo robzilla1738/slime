@@ -27,11 +27,11 @@ use crate::vm::{Vm, VmError};
 /// tasks atomic for dispatch-order exploration).
 pub const DEFAULT_YIELD_QUANTUM: u64 = 256;
 
-struct PendingStart {
-    func_id: FuncId,
-    context: u64,
-    on_cancel: Option<FuncId>,
-    discard: Option<FuncId>,
+pub(crate) struct PendingStart {
+    pub(crate) func_id: FuncId,
+    pub(crate) context: u64,
+    pub(crate) on_cancel: Option<FuncId>,
+    pub(crate) discard: Option<FuncId>,
 }
 
 pub(crate) struct VmTask {
@@ -49,13 +49,13 @@ pub(crate) struct VmTask {
     pub(crate) saved_frames: Option<CompactFrameBuf>,
     pub(crate) wait: Option<Box<WaitState>>,
     pub(crate) committed: Option<Box<WaitOutcome>>,
-    pending_start: Option<Box<PendingStart>>,
-    lock_guards: Option<Box<[LockWithGuard]>>,
+    pub(crate) pending_start: Option<Box<PendingStart>>,
+    pub(crate) lock_guards: Option<Box<[LockWithGuard]>>,
     /// Only populated when a task terminates with a trap before joining.
-    pending_trap: Option<i32>,
+    pub(crate) pending_trap: Option<i32>,
     /// True if a `NetWait` / `Socket` waiter was already polled at the current
     /// `net_progress_gen`.
-    polled_at_gen: u64,
+    pub(crate) polled_at_gen: u64,
 }
 
 impl VmTask {
@@ -188,7 +188,7 @@ pub(crate) struct VmScheduler {
     pub(crate) parked_bytes_report: VmParkedBytesReport,
     /// Temporary `next_scope_id` for `TaskScopeRun` scopes (`u64::MAX` downwards
     /// so they never collide with `Vm::next_sync_id`).
-    next_inline_scope: u64,
+    pub(crate) next_inline_scope: u64,
 }
 
 impl VmScheduler {
@@ -1776,6 +1776,23 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+}
+
+pub(crate) enum TaskStepOut {
+    ReturnedRoot(Value),
+    Paused,
+    Done,
+}
+
+pub(crate) enum SchedStepResult {
+    Returned(Value),
+    Paused {
+        resume_active: bool,
+        quantum_end: u64,
+    },
+}
+
+impl<'m> Vm<'m> {
     fn run_scheduler_loop(
         &mut self,
         entry_depth: usize,
@@ -1783,17 +1800,61 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
-        let root_tid = self.scheduler.as_ref().expect("sched").root_task;
-        self.park_active_task(initial, caps, tracer)?;
+        let mut qend = 0u64;
+        match self.drive_scheduler_body(entry_depth, Some(initial), u64::MAX, false, &mut qend, caps, tracer)? {
+            SchedStepResult::Returned(v) => Ok(v),
+            SchedStepResult::Paused { .. } => unreachable!("unbounded scheduler loop never pauses"),
+        }
+    }
 
-        // If `park_active_task` completed synchronously, step root inside the unified loop.
-        if self.scheduler.as_ref().expect("sched").tasks[&root_tid].wait.is_none() {
-            if let Some(ret) = self.step_task_until_event(root_tid, entry_depth, caps, tracer)? {
-                return Ok(ret);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drive_scheduler_body(
+        &mut self,
+        entry_depth: usize,
+        initial: Option<ParkRequest>,
+        pause_at: u64,
+        resume_active: bool,
+        quantum_end: &mut u64,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<SchedStepResult, VmError> {
+        let root_tid = self.scheduler.as_ref().expect("sched").root_task;
+        if let Some(req) = initial {
+            self.park_active_task(req, caps, tracer)?;
+            if self.scheduler.as_ref().expect("sched").tasks[&root_tid].wait.is_none() {
+                match self.step_task_until_event_bounded(root_tid, entry_depth, pause_at, quantum_end, caps, tracer)? {
+                    TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                    TaskStepOut::Paused => {
+                        return Ok(SchedStepResult::Paused {
+                            resume_active: true,
+                            quantum_end: *quantum_end,
+                        });
+                    }
+                    TaskStepOut::Done => {}
+                }
+            }
+        } else if resume_active {
+            let tid = self.scheduler.as_ref().expect("sched").active_task;
+            let base_depth = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
+            match self.step_task_until_event_bounded(tid, base_depth, pause_at, quantum_end, caps, tracer)? {
+                TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                TaskStepOut::Paused => {
+                    return Ok(SchedStepResult::Paused {
+                        resume_active: true,
+                        quantum_end: *quantum_end,
+                    });
+                }
+                TaskStepOut::Done => {}
             }
         }
 
         loop {
+            if self.steps >= pause_at {
+                return Ok(SchedStepResult::Paused {
+                    resume_active: false,
+                    quantum_end: 0,
+                });
+            }
             let next_tid = self.pick_next_ready_task()?;
             let Some(tid) = next_tid else {
                 // Nothing runnable: expire timers, advance virtual clock, wait
@@ -1858,10 +1919,15 @@ impl<'m> Vm<'m> {
                 }
                 let base_depth = self.frames.len();
                 self.push_frame(p.func_id, vec![Value::U64(p.context)], None, BlockId(0), true, Span::synthetic())?;
-                if let Some(ret) = self.step_task_until_event(tid, base_depth, caps, tracer)? {
-                    if tid == root_tid {
-                        return Ok(ret);
+                match self.step_task_until_event_bounded(tid, base_depth, pause_at, quantum_end, caps, tracer)? {
+                    TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                    TaskStepOut::Paused => {
+                        return Ok(SchedStepResult::Paused {
+                            resume_active: true,
+                            quantum_end: *quantum_end,
+                        });
                     }
+                    TaskStepOut::Done => {}
                 }
                 continue;
             }
@@ -1883,10 +1949,15 @@ impl<'m> Vm<'m> {
                         self.notify_net_activity();
                     }
                     let base_depth = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
-                    if let Some(ret) = self.step_task_until_event(tid, base_depth, caps, tracer)? {
-                        if tid == root_tid {
-                            return Ok(ret);
+                    match self.step_task_until_event_bounded(tid, base_depth, pause_at, quantum_end, caps, tracer)? {
+                        TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                        TaskStepOut::Paused => {
+                            return Ok(SchedStepResult::Paused {
+                                resume_active: true,
+                                quantum_end: *quantum_end,
+                            });
                         }
+                        TaskStepOut::Done => {}
                     }
                     continue;
                 }
@@ -1906,10 +1977,15 @@ impl<'m> Vm<'m> {
                             Ok(Some(code)) => {
                                 self.finish_wait_resume(w, WaitOutcome::NetWaitDone(code), tracer)?;
                                 let base_depth = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
-                                if let Some(ret) = self.step_task_until_event(tid, base_depth, caps, tracer)? {
-                                    if tid == root_tid {
-                                        return Ok(ret);
+                                match self.step_task_until_event_bounded(tid, base_depth, pause_at, quantum_end, caps, tracer)? {
+                                    TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                                    TaskStepOut::Paused => {
+                                        return Ok(SchedStepResult::Paused {
+                                            resume_active: true,
+                                            quantum_end: *quantum_end,
+                                        });
                                     }
+                                    TaskStepOut::Done => {}
                                 }
                             }
                             Ok(None) => {
@@ -1965,10 +2041,15 @@ impl<'m> Vm<'m> {
                                 Ok(()) => {
                                     self.notify_net_activity();
                                     let base_depth = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
-                                    if let Some(ret) = self.step_task_until_event(tid, base_depth, caps, tracer)? {
-                                        if tid == root_tid {
-                                            return Ok(ret);
+                                    match self.step_task_until_event_bounded(tid, base_depth, pause_at, quantum_end, caps, tracer)? {
+                                        TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                                        TaskStepOut::Paused => {
+                                            return Ok(SchedStepResult::Paused {
+                                                resume_active: true,
+                                                quantum_end: *quantum_end,
+                                            });
                                         }
+                                        TaskStepOut::Done => {}
                                     }
                                 }
                                 Err(VmError::Trap { code, .. }) if tid != root_tid => {
@@ -1995,10 +2076,15 @@ impl<'m> Vm<'m> {
 
             // Resuming a task that yielded on quantum expiry.
             let base_depth = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
-            if let Some(ret) = self.step_task_until_event(tid, base_depth, caps, tracer)? {
-                if tid == root_tid {
-                    return Ok(ret);
+            match self.step_task_until_event_bounded(tid, base_depth, pause_at, quantum_end, caps, tracer)? {
+                TaskStepOut::ReturnedRoot(ret) => return Ok(SchedStepResult::Returned(ret)),
+                TaskStepOut::Paused => {
+                    return Ok(SchedStepResult::Paused {
+                        resume_active: true,
+                        quantum_end: *quantum_end,
+                    });
                 }
+                TaskStepOut::Done => {}
             }
         }
     }
@@ -2057,23 +2143,30 @@ impl<'m> Vm<'m> {
         Ok(sched.ready.remove(idx))
     }
 
-    fn step_task_until_event(
+    fn step_task_until_event_bounded(
         &mut self,
         tid: u32,
         base_depth: usize,
+        pause_at: u64,
+        quantum_end: &mut u64,
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
-    ) -> Result<Option<Value>, VmError> {
+    ) -> Result<TaskStepOut, VmError> {
         let root_tid = self.scheduler.as_ref().expect("sched").root_task;
         let quantum = self.scheduler.as_ref().expect("sched").yield_quantum;
-        let start_steps = self.steps;
+        let mut qend = if *quantum_end > self.steps {
+            *quantum_end
+        } else {
+            self.steps.saturating_add(quantum)
+        };
+        *quantum_end = 0;
 
-        let mut local_start_steps = start_steps;
         loop {
-            match self.run_until_depth_step(base_depth, local_start_steps.saturating_add(quantum), caps, tracer) {
+            let yield_at = qend.min(pause_at);
+            match self.run_until_depth_step(base_depth, yield_at, caps, tracer) {
                 Ok(StepOutcome::Returned(val)) => {
                     if tid == root_tid {
-                        return Ok(Some(val));
+                        return Ok(TaskStepOut::ReturnedRoot(val));
                     }
                     let trap_rc = match val {
                         Value::I32(0) | Value::Unit => None,
@@ -2081,7 +2174,7 @@ impl<'m> Vm<'m> {
                         _ => Some(TrapCode::Panic as i32),
                     };
                     self.finish_task_in_scope(tid, trap_rc, Span::synthetic(), caps, tracer)?;
-                    return Ok(None);
+                    return Ok(TaskStepOut::Done);
                 }
                 Ok(StepOutcome::Parked(req)) => {
                     match self.park_active_task(*req, caps, tracer) {
@@ -2094,7 +2187,7 @@ impl<'m> Vm<'m> {
                                 .get(&tid)
                                 .is_some_and(|t| t.wait.is_some());
                             if parked {
-                                return Ok(None);
+                                return Ok(TaskStepOut::Done);
                             }
                             let terminal = self
                                 .scheduler
@@ -2104,7 +2197,7 @@ impl<'m> Vm<'m> {
                                 .get(&tid)
                                 .is_some_and(|t| t.terminal);
                             if terminal {
-                                return Ok(None);
+                                return Ok(TaskStepOut::Done);
                             }
                             // Synchronous completion without parking; keep executing this task.
                             continue;
@@ -2113,12 +2206,16 @@ impl<'m> Vm<'m> {
                             self.run_call_cleanups_down_to(base_depth, caps, tracer);
                             self.frames.truncate(base_depth);
                             self.finish_task_in_scope(tid, Some(code as i32), Span::synthetic(), caps, tracer)?;
-                            return Ok(None);
+                            return Ok(TaskStepOut::Done);
                         }
                         Err(e) => return Err(e),
                     }
                 }
                 Ok(StepOutcome::Continue) => {
+                    if self.steps >= pause_at && self.steps < qend {
+                        *quantum_end = qend;
+                        return Ok(TaskStepOut::Paused);
+                    }
                     // Cooperative quantum expired while other tasks are ready.
                     let should_yield = self
                         .scheduler
@@ -2137,10 +2234,14 @@ impl<'m> Vm<'m> {
                                 sched.ready.push_back(tid);
                             }
                         }
-                        return Ok(None);
+                        return Ok(TaskStepOut::Done);
                     }
                     // No other ready task; keep running for another quantum.
-                    local_start_steps = self.steps;
+                    qend = self.steps.saturating_add(quantum);
+                    if self.steps >= pause_at {
+                        *quantum_end = qend;
+                        return Ok(TaskStepOut::Paused);
+                    }
                     continue;
                 }
                 Err(VmError::Trap { code, span, message }) => {
@@ -2148,7 +2249,7 @@ impl<'m> Vm<'m> {
                         self.run_call_cleanups_down_to(base_depth, caps, tracer);
                         self.frames.truncate(base_depth);
                         self.finish_task_in_scope(tid, Some(code as i32), span, caps, tracer)?;
-                        return Ok(None);
+                        return Ok(TaskStepOut::Done);
                     }
                     self.unwind_task_locks(tid);
                     return Err(VmError::Trap { code, span, message });

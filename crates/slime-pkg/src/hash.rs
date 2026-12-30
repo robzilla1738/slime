@@ -159,8 +159,10 @@ fn package_json_has_install_hook(path: &Path) -> bool {
         "prepack",
         "postpack",
     ];
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        // Fail closed on unreadable package.json (e.g. non-UTF-8 or permission denied).
+        Err(_) => return true,
     };
     let Ok(crate::registry::JsonValue::Object(root)) = crate::registry::parse_json_value(&text)
     else {
@@ -323,6 +325,54 @@ pub(crate) fn walk_sources(
     walk_sources_inner(root, dir, out, None, visited, list)
 }
 
+fn scan_hidden_safety(root: &Path, dir: &Path, scan: &mut PackageSafetyScan) -> Result<(), String> {
+    let rel_of = |path: &Path| -> Result<String, String> {
+        Ok(path
+            .strip_prefix(root)
+            .map_err(|e| format!("strip prefix failed: {e}"))?
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))?
+            .replace('\\', "/"))
+    };
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
+        let file = entry.file_name();
+        if file == ".git" || file == ".slime" || file == "target" {
+            continue;
+        }
+        let path = dir.join(&file);
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {file:?}: {e}"))?;
+        if ft.is_symlink() {
+            scan.symlinks.push(rel_of(&path)?);
+        } else if ft.is_dir() {
+            scan_hidden_safety(root, &path, scan)?;
+        } else if ft.is_file() {
+            let name = file.to_string_lossy();
+            if is_install_action_name(&name)
+                || (name.eq_ignore_ascii_case("package.json")
+                    && package_json_has_install_hook(&path))
+            {
+                scan.install_actions.push(rel_of(&path)?);
+            }
+            if is_native_input(&path) {
+                let rel = rel_of(&path)?;
+                let f = fs::File::open(&path)
+                    .map_err(|e| format!("failed to read native input {}: {e}", path.display()))?;
+                let (_, digest) = sha256_reader(f)
+                    .map_err(|e| format!("failed to hash native input {}: {e}", path.display()))?;
+                scan.native_inputs.insert(rel, digest);
+            }
+        } else {
+            scan.symlinks.push(rel_of(&path)?);
+        }
+    }
+    Ok(())
+}
+
 fn walk_sources_inner(
     root: &Path,
     dir: &Path,
@@ -403,14 +453,44 @@ fn walk_sources_inner(
             let file = entry.file_name();
             if ignored(&file) {
                 if let Some(s) = scan.as_deref_mut() {
-                    if file == ".slime_hook" {
-                        s.install_actions.push(rel_of(&dir.join(&file))?);
-                    } else if file != "target" && file != ".git" && file != ".slime" {
-                        if let Ok(ft) = entry.file_type() {
-                            if ft.is_symlink() {
-                                s.symlinks.push(rel_of(&dir.join(&file))?);
-                            }
+                    let hidden_path = dir.join(&file);
+                    let ft = entry
+                        .file_type()
+                        .map_err(|e| format!("cannot inspect {file:?}: {e}"))?;
+                    if ft.is_symlink() {
+                        s.symlinks.push(rel_of(&hidden_path)?);
+                    } else if file == ".slime_hook" {
+                        s.install_actions.push(rel_of(&hidden_path)?);
+                    } else if file == "target" || file == ".git" || file == ".slime" {
+                        continue;
+                    } else if ft.is_dir() {
+                        scan_hidden_safety(root, &hidden_path, s)?;
+                    } else if ft.is_file() {
+                        let name = file.to_string_lossy();
+                        if is_install_action_name(&name)
+                            || (name.eq_ignore_ascii_case("package.json")
+                                && package_json_has_install_hook(&hidden_path))
+                        {
+                            s.install_actions.push(rel_of(&hidden_path)?);
                         }
+                        if is_native_input(&hidden_path) {
+                            let rel = rel_of(&hidden_path)?;
+                            let f = fs::File::open(&hidden_path).map_err(|e| {
+                                format!(
+                                    "failed to read native input {}: {e}",
+                                    hidden_path.display()
+                                )
+                            })?;
+                            let (_, digest) = sha256_reader(f).map_err(|e| {
+                                format!(
+                                    "failed to hash native input {}: {e}",
+                                    hidden_path.display()
+                                )
+                            })?;
+                            s.native_inputs.insert(rel, digest);
+                        }
+                    } else {
+                        s.symlinks.push(rel_of(&hidden_path)?);
                     }
                 }
                 continue;
