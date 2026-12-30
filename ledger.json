@@ -750,6 +750,18 @@
     "crates/slime-syntax/src/incremental.rs",
     "docs/v0.1.0/evidence/orders/V05"
    ]
+  },
+  "Z01": {
+   "agent": "z01-builder",
+   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
+   "since": "2026-12-30T14:59:51Z",
+   "until": "2026-12-31T02:59:51Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-migrate",
+    "docs/v0.1.0/evidence/orders/Z01"
+   ]
   }
  },
  "held": {},
