@@ -1,0 +1,1 @@
+pub fn main() uses { Db } { let _ = Db.canon_json("{{}}") }

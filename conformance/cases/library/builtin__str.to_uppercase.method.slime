@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "aBc".to_uppercase().as_str() == "ABC"
+}

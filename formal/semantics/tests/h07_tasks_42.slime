@@ -1,0 +1,91 @@
+// section tasks
+fn tasks_probe() -> i64 {
+    let counter = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _ = counter.fetch_add(9u64) }
+        spawn { let _ = counter.fetch_add(87u64) }
+    }
+    let spawned = counter.load().to_i64()
+
+    let ch: Chan<u64> = Chan.bounded(4usize)
+    let _s1 = ch.send(9u64)
+    let _s2 = ch.send(112u64)
+    let v1 = match ch.recv() { .Some(x) => x, .None => 0u64 }
+    let v2 = match ch.recv() { .Some(x) => x, .None => 0u64 }
+    let empty_rc = ch.try_recv()
+    ch.close()
+
+    let ch2: Chan<u64> = Chan.bounded(2usize)
+    tasks {
+        spawn { let _s = ch2.send(87u64) }
+        spawn { let _s = ch2.send(187u64) }
+    }
+    let c1 = match ch2.recv() { .Some(x) => x, .None => 0u64 }
+    let c2 = match ch2.recv() { .Some(x) => x, .None => 0u64 }
+
+    let par_sum = par for i in 0u64..58u64 {
+        i * 3u64 + 1u64
+    }
+    let par_side_counter = AtomicU64.new(0u64)
+    par for i in 0u64..4u64 {
+        let _ = par_side_counter.fetch_add(1u64)
+    }
+    let par_side = par_side_counter.load().to_i64()
+    let arr = [1i32, 2i32, 3i32, 4i32]
+    let par_arr = par for x in arr { x * x }
+
+    let lk = Lock.new(18i64)
+    let lk_out = lk.with(|mut x| {
+        x = x + 5i64
+        x
+    })
+    let flag = AtomicBool.new(false)
+    let was = flag.swap(true)
+    let now = flag.load()
+    flag.store(false)
+    let after = flag.load()
+    let bool_score = (if was { 1i32 } else { 0i32 }) + (if now { 2i32 } else { 0i32 })
+        + (if after { 4i32 } else { 0i32 })
+
+    spawned + empty_rc.to_i64() + (v1 + v2).to_i64() + (c1 + c2).to_i64()
+        + par_sum.to_i64() + par_side + par_arr.to_i64() + lk_out + bool_score.to_i64()
+}
+// section extra_tasks
+fn ex_publish<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn ex_relay<U>(ch: Chan<U>, x: U) -> bool { ex_publish(ch, x) }
+fn ex_apply<T>(f: fn(Chan<T>, T) -> bool, ch: Chan<T>, x: T) -> bool { f(ch, x) }
+
+fn extra_tasks_probe() -> i64 {
+    let mut nums_arr = [3i32, 4i32, 5i32]
+    let nums: [i32] = nums_arr[..]
+    let total = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _ = total.fetch_add(nums[0usize].to_u64()) }
+        spawn { let _ = total.fetch_add(nums[1usize].to_u64()) }
+    }
+    nums_arr.fill(0)
+    let zero_after = nums_arr[0usize].to_i64()
+    let borrow_sum = total.load().to_i64() + zero_after
+
+    let label: str = "iris"
+    let text_sum = AtomicU64.new(0u64)
+    tasks {
+        spawn { let _ = text_sum.fetch_add(label.len().to_u64()) }
+    }
+    let label_len = text_sum.load().to_i64()
+
+    let ch: Chan<u64> = Chan.bounded(4usize)
+    tasks {
+        spawn {
+            let _ = ex_relay(ch, 45u64)
+        }
+        spawn {
+            let publish = ex_publish
+            let _ = ex_apply(publish, ch, 51u64)
+        }
+    }
+    let r1 = match ch.recv() { .Some(v) => v, .None => 0u64 }
+    let r2 = match ch.recv() { .Some(v) => v, .None => 0u64 }
+    ch.close()
+    borrow_sum + label_len + (r1 + r2).to_i64()
+}

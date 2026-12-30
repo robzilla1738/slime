@@ -1,0 +1,2 @@
+struct F { index: u32 }
+fn f() -> F { F(0u32) }

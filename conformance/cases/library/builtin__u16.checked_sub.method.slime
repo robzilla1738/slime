@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (5u16).checked_sub(2u16).unwrap() == 3u16
+}

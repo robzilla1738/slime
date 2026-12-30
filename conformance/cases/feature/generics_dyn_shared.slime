@@ -1,0 +1,14 @@
+trait Price { fn cents(self) -> i32 }
+@copy
+struct Item { unit: i32, qty: i32 }
+impl Price for Item { fn cents(self) -> i32 { self.unit * self.qty } }
+fn quote(p: dyn Price) -> i32 { p.cents() }
+pub fn main() {
+    let base = Item { unit: 100, qty: 2 }
+    let more = Item { qty: 3, ..base }
+    let shared = Shared.new(take more)
+    let owned: Box<dyn Price> = Box.new(base)
+    let mul = |x: i32| x * 2
+    assert quote(base) == 200 && owned.cents() == 200
+    assert shared.get().cents() == 300 && mul(5) == 10
+}

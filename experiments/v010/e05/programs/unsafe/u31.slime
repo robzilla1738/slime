@@ -1,0 +1,10 @@
+fn main() {
+    let mut s = String.from(String.from("alpha beta alpha beta alpha beta"))
+    let mut slots: Vec<str> = Vec.new()
+    slots.push("static")
+    slots[0] = s.as_str()
+    let x = slots[0]
+    let y = x
+    s.clear()
+    println(y)
+}

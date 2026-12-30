@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "slime".find("im").unwrap() == 2usize
+}

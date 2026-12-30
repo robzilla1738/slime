@@ -1,0 +1,13 @@
+@no_alloc
+fn sum(n: usize) -> i32 {
+    let mut total = 0i32
+    let mut i = 0usize
+    while i < n {
+        total += i.to_i32()
+        i += 1usize
+    }
+    total
+}
+pub fn main() {
+    assert sum(5usize) == 10i32
+}

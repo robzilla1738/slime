@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2i32).checked_mul(3i32).unwrap() == 6i32
+}

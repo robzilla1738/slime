@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Option<i32> = Some(3)
+    assert a.and_then(|x| Some(x * 2)) == Some(6)
+}

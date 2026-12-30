@@ -1,0 +1,7 @@
+matched_worlds=1000/1000 mismatch_worlds=0 mismatch_fields=0
+layout=interleaved scalar_state_fnv64=0xde9dc50fca7fae9c
+VERIFY PASSED: 1000/1000 copies bit-exact, ticks=240 layout=interleaved
+STATS pair_vectors=1680000 pair_active_vectors=295120 pair_active_lanes=487478 pair_hist=155139,98292,31001,10688
+STATS impulse_vectors=216071 impulse_lanes=290463 impulse_hist=152682,54166,7443,1780
+STATS bounce_body_vectors=480000 bounce_bound_lanes=783,49542,546902,0 bounce_impact_lanes=588789
+STATS integrate_body_vectors=480000 integrate_active_lanes=1440000

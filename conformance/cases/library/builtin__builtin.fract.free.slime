@@ -1,0 +1,3 @@
+pub fn main() {
+    assert abs(fract(2.25) - 0.25) < 0.001
+}

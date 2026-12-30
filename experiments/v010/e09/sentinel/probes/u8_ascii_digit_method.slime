@@ -1,0 +1,3 @@
+fn f(b: u8) -> bool {
+    b.is_ascii_digit()
+}

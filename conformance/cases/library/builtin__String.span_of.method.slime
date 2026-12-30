@@ -1,0 +1,6 @@
+pub fn main() {
+    let s = String.from("hello world")
+    let sub = s.trim()
+    let sp = s.span_of(sub)
+    assert s.slice(sp) == "hello world"
+}

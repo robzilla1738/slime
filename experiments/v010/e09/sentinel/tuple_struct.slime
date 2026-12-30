@@ -1,0 +1,3 @@
+struct FileId { index: u32 }
+test "tuple and method" { let f = FileId { index: 0u32 }
+    assert f.index == 0u32 }

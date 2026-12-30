@@ -1,0 +1,5 @@
+(program
+  (pub fn helper () -> Int (uses Fs)
+    3)
+  (fn probe () -> Int
+    (call helper)))

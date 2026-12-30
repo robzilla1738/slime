@@ -1,0 +1,6 @@
+(program
+  (fn probe () -> Int
+    (tasks
+      (spawn (add 1 2))
+      (spawn (add 3 4))
+      (spawn 5))))

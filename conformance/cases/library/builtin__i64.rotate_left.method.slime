@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (1i64).rotate_left(1u32) == 2i64
+}

@@ -1,0 +1,5 @@
+mutant	unsafe_accepted	unsafe_rejected	valid_rejected	example_unsafe_accepted
+no_store_transfer	36	7	0	u01,u02,u03,u04,u05,u06,u07,u08
+no_mutate_invalidation	28	15	0	u01,u02,u03,u06,u07,u08,u09,u10
+no_move_invalidation	0	43	0	
+no_clear_children	0	43	0	

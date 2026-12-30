@@ -1,0 +1,15 @@
+{
+  "command": "bulk-backend",
+  "backend": "wasm",
+  "seed_start": 0,
+  "seed_end": 20000,
+  "scanned_programs": 20000,
+  "value_programs": 18845,
+  "batches": 20,
+  "batch_size": 1000,
+  "workers": 4,
+  "elapsed_s": 590.048,
+  "failures": [],
+  "binary_sha256": "008247c073305b19be2add0321bd2f69328f6d9fdafbab9ec5e9ec7405f187c6",
+  "ok": true
+}

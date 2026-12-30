@@ -1,0 +1,342 @@
+//! E09 hand-written Slime support port of the subset of `slime-diagnostics`
+//! used by `crates/slime-syntax`. This is test/translation support, not a
+//! translated module of the parser crate; see README.md (test-harness).
+
+@copy
+@derive(PartialEq)
+pub struct FileId {
+    pub index: u32,
+}
+
+@copy
+@derive(PartialEq)
+pub struct Span {
+    pub file: FileId,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub const SPAN_DUMMY: Span = Span {
+    file: FileId { index: 4294967295u32 },
+    start: 0u32,
+    end: 0u32,
+}
+
+impl FileId {
+    pub fn new(index: u32) -> FileId {
+        FileId { index }
+    }
+}
+
+impl Span {
+    pub fn new(file: FileId, start: u32, end: u32) -> Span {
+        let normalized_end = if end < start { start } else { end }
+        Span { file, start, end: normalized_end }
+    }
+
+    pub fn from_usize(file: FileId, start: usize, end: usize) -> Span {
+        let s = if start > 4294967295usize { 4294967295u32 } else { start.to_u32() }
+        let e = if end > 4294967295usize { 4294967295u32 } else { end.to_u32() }
+        Span.new(file, s, e)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.end <= self.start
+    }
+
+    pub fn len(self) -> usize {
+        if self.end <= self.start { 0usize } else { (self.end - self.start).to_usize() }
+    }
+
+    pub fn merge(self, other: Span) -> Span {
+        if self.file.index == 4294967295u32 {
+            return other
+        }
+        if other.file.index == 4294967295u32 || self.file.index != other.file.index {
+            return self
+        }
+        let start = if self.start < other.start { self.start } else { other.start }
+        let end = if self.end > other.end { self.end } else { other.end }
+        Span { file: self.file, start, end }
+    }
+}
+
+@copy
+@derive(PartialEq)
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+    Help,
+}
+
+impl Severity {
+    pub fn as_str(self) -> str {
+        match self {
+            .Error => "error",
+            .Warning => "warning",
+            .Note => "note",
+            .Help => "help",
+        }
+    }
+}
+
+@derive(Clone)
+pub struct ErrorCode {
+    pub code: String,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> str from self {
+        self.code.as_str()
+    }
+}
+
+@copy
+@derive(PartialEq)
+pub enum LabelStyle {
+    Primary,
+    Secondary,
+}
+
+@derive(Clone)
+pub struct Label {
+    pub style: LabelStyle,
+    pub span: Span,
+    pub message: String,
+}
+
+@derive(Clone)
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: Option<ErrorCode>,
+    pub message: String,
+    pub labels: Vec<Label>,
+    pub notes: Vec<String>,
+    pub helps: Vec<String>,
+}
+
+impl Diagnostic {
+    pub fn error(message: str) -> Diagnostic {
+        Diagnostic {
+            severity: .Error,
+            code: None,
+            message: String.from(message),
+            labels: Vec.new(),
+            notes: Vec.new(),
+            helps: Vec.new(),
+        }
+    }
+
+    pub fn warning(message: str) -> Diagnostic {
+        Diagnostic {
+            severity: .Warning,
+            code: None,
+            message: String.from(message),
+            labels: Vec.new(),
+            notes: Vec.new(),
+            helps: Vec.new(),
+        }
+    }
+
+    pub fn with_code(take self, code: str) -> Diagnostic {
+        let Diagnostic { severity, code: _, message, labels, notes, helps } = self
+        Diagnostic { severity, code: Some(ErrorCode { code: String.from(code) }), message, labels, notes, helps }
+    }
+
+    pub fn with_primary(take self, span: Span, message: str) -> Diagnostic {
+        let Diagnostic { severity, code, message: old_message, labels: old_labels, notes, helps } = self
+        let mut labels = old_labels
+        labels.push(Label { style: .Primary, span, message: String.from(message) })
+        Diagnostic { severity, code, message: old_message, labels, notes, helps }
+    }
+
+    pub fn with_secondary(take self, span: Span, message: str) -> Diagnostic {
+        let Diagnostic { severity, code, message: old_message, labels: old_labels, notes, helps } = self
+        let mut labels = old_labels
+        labels.push(Label { style: .Secondary, span, message: String.from(message) })
+        Diagnostic { severity, code, message: old_message, labels, notes, helps }
+    }
+
+    pub fn with_note(take self, note: str) -> Diagnostic {
+        let Diagnostic { severity, code, message, labels, notes: old_notes, helps } = self
+        let mut notes = old_notes
+        notes.push(String.from(note))
+        Diagnostic { severity, code, message, labels, notes, helps }
+    }
+
+    pub fn with_help(take self, help: str) -> Diagnostic {
+        let Diagnostic { severity, code, message, labels, notes, helps: old_helps } = self
+        let mut helps = old_helps
+        helps.push(String.from(help))
+        Diagnostic { severity, code, message, labels, notes, helps }
+    }
+
+    pub fn primary_span(self) -> Option<Span> {
+        for label in self.labels {
+            match label.style {
+                .Primary => return Some(label.span),
+                .Secondary => {},
+            }
+        }
+        None
+    }
+
+    pub fn is_error(self) -> bool {
+        self.severity == .Error
+    }
+}
+
+@derive(Clone)
+pub struct DiagnosticBag {
+    items: Vec<Diagnostic>,
+}
+
+impl DiagnosticBag {
+    pub fn new() -> DiagnosticBag {
+        DiagnosticBag { items: Vec.new() }
+    }
+
+    pub fn push(mut self, take diagnostic: Diagnostic) {
+        self.items.push(take diagnostic)
+    }
+
+    pub fn as_slice(self) -> [Diagnostic] from self {
+        self.items.as_slice()
+    }
+
+    pub fn into_vec(take self) -> Vec<Diagnostic> {
+        self.items
+    }
+
+    pub fn len(self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn has_errors(self) -> bool {
+        for item in self.items {
+            if item.is_error() { return true }
+        }
+        false
+    }
+
+    pub fn error_count(self) -> usize {
+        let mut count = 0usize
+        for item in self.items {
+            if item.is_error() { count += 1usize }
+        }
+        count
+    }
+
+    pub fn warning_count(self) -> usize {
+        let mut count = 0usize
+        for item in self.items {
+            if item.severity == .Warning { count += 1usize }
+        }
+        count
+    }
+}
+
+@derive(Clone)
+pub struct SourceFile {
+    pub id: FileId,
+    pub name: String,
+    pub source: String,
+}
+
+pub struct SourceMap {
+    pub files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn new() -> SourceMap {
+        SourceMap { files: Vec.new() }
+    }
+
+    pub fn add_file(mut self, name: str, source: str) -> FileId {
+        let id = FileId { index: self.files.len().to_u32() }
+        self.files.push(SourceFile {
+            id,
+            name: String.from(name),
+            source: String.from(source),
+        })
+        id
+    }
+
+    pub fn get(self, id: FileId) -> Option<SourceFile> {
+        let mut i = 0usize
+        while i < self.files.len() {
+            if self.files[i].id == id {
+                return Some(self.files[i].clone())
+            }
+            i += 1usize
+        }
+        None
+    }
+}
+
+pub struct RenderConfig {
+    pub color: bool,
+}
+
+impl RenderConfig {
+    pub fn default() -> RenderConfig {
+        RenderConfig { color: false }
+    }
+}
+
+@copy
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+pub fn render_diagnostics_human(diags: [Diagnostic], sm: SourceMap, cfg: RenderConfig) -> String {
+    let mut out = String.new()
+    for d in diags {
+        out.push_str(d.severity.as_str())
+        match d.code {
+            Some(c) => {
+                out.push_str("[")
+                out.push_str(c.as_str())
+                out.push_str("]")
+            },
+            None => {},
+        }
+        out.push_str(": ")
+        out.push_str(d.message.as_str())
+        out.push_str("\n")
+    }
+    out
+}
+
+pub fn render_diagnostics_json(diags: [Diagnostic], sm: SourceMap) -> String {
+    let mut out = String.new()
+    out.push_str("[")
+    let mut first = true
+    for d in diags {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{{\"severity\":\"")
+        out.push_str(d.severity.as_str())
+        out.push_str("\",\"message\":\"")
+        out.push_str(d.message.as_str())
+        out.push_str("\"")
+        match d.code {
+            Some(c) => {
+                out.push_str(",\"code\":\"")
+                out.push_str(c.as_str())
+                out.push_str("\"")
+            },
+            None => {},
+        }
+        out.push_str("}}")
+    }
+    out.push_str("]")
+    out
+}

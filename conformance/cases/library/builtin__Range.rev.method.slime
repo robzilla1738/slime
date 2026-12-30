@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut last = -1
+    for i in (0..4).rev() { last = i }
+    assert last == 0
+}

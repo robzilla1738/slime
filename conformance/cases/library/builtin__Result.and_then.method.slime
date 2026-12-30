@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Result<i32, i32> = Ok(4)
+    assert a.and_then(|x| Ok(x * 2)).unwrap() == 8
+}

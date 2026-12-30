@@ -1,0 +1,3 @@
+pub fn main() uses { Gpu } {
+    Gpu.workgroup_barrier()
+}

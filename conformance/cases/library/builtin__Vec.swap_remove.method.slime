@@ -1,0 +1,7 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    v.push(2)
+    assert v.swap_remove(0usize).unwrap() == 1
+    assert v[0] == 2
+}

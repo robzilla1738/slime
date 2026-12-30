@@ -1,0 +1,368 @@
+{
+  "input": {
+    "session": {
+      "id": "sess-1",
+      "grants": {
+        "clock": true,
+        "fs": {
+          "roots": [
+            {
+              "path": "data",
+              "readonly": true
+            }
+          ],
+          "open_limit": 64
+        },
+        "net": {
+          "rules": [
+            {
+              "host": "127.0.0.1",
+              "port": 8080,
+              "mode": "connect"
+            }
+          ]
+        },
+        "env": {
+          "names": [
+            "LOG_LEVEL"
+          ]
+        },
+        "desktop": {
+          "clipboard": true
+        }
+      }
+    },
+    "calls": [
+      {
+        "id": 1,
+        "op": "clock.monotonic_ns",
+        "args": {}
+      },
+      {
+        "id": 2,
+        "op": "fs.open",
+        "args": {
+          "path": "data/config.txt",
+          "mode": "read"
+        }
+      },
+      {
+        "id": 3,
+        "op": "fs.read",
+        "args": {
+          "handle": 1,
+          "max_bytes": 4096
+        }
+      },
+      {
+        "id": 4,
+        "op": "fs.open",
+        "args": {
+          "path": "data/../secrets.txt",
+          "mode": "read"
+        }
+      },
+      {
+        "id": 5,
+        "op": "fs.open",
+        "args": {
+          "path": "other/file.txt",
+          "mode": "read"
+        }
+      },
+      {
+        "id": 6,
+        "op": "net.tcp_connect",
+        "args": {
+          "host": "127.0.0.1",
+          "port": 8080
+        }
+      },
+      {
+        "id": 7,
+        "op": "process.env",
+        "args": {
+          "name": "LOG_LEVEL"
+        }
+      },
+      {
+        "id": 8,
+        "op": "process.env",
+        "args": {
+          "name": "HOME"
+        }
+      },
+      {
+        "id": 9,
+        "op": "desktop.clipboard.read",
+        "args": {
+          "max_bytes": 1024
+        }
+      },
+      {
+        "id": 10,
+        "op": "net.tcp_connect",
+        "args": {
+          "host": "127.0.0.1",
+          "port": 9090
+        }
+      },
+      {
+        "id": 11,
+        "op": "desktop.clipboard.read",
+        "args": {
+          "max_bytes": 2
+        }
+      }
+    ]
+  },
+  "expected": {
+    "verified": true,
+    "outcomes": [
+      {
+        "request_id": 1,
+        "status": "ok",
+        "op": "clock.monotonic_ns",
+        "value": {
+          "value": 1000000000
+        }
+      },
+      {
+        "request_id": 2,
+        "status": "ok",
+        "op": "fs.open",
+        "value": {
+          "handle": 1
+        }
+      },
+      {
+        "request_id": 3,
+        "status": "ok",
+        "op": "fs.read",
+        "value": {
+          "text": "hello",
+          "eof": true
+        }
+      },
+      {
+        "request_id": 4,
+        "status": "error",
+        "op": "fs.open",
+        "code": "path_escape"
+      },
+      {
+        "request_id": 5,
+        "status": "error",
+        "op": "fs.open",
+        "code": "permission_denied"
+      },
+      {
+        "request_id": 6,
+        "status": "ok",
+        "op": "net.tcp_connect",
+        "value": {
+          "connected": true,
+          "peer": "127.0.0.1:8080"
+        }
+      },
+      {
+        "request_id": 7,
+        "status": "ok",
+        "op": "process.env",
+        "value": {
+          "value": "info"
+        }
+      },
+      {
+        "request_id": 8,
+        "status": "error",
+        "op": "process.env",
+        "code": "permission_denied"
+      },
+      {
+        "request_id": 9,
+        "status": "ok",
+        "op": "desktop.clipboard.read",
+        "value": {
+          "text": "slime"
+        }
+      },
+      {
+        "request_id": 10,
+        "status": "error",
+        "op": "net.tcp_connect",
+        "code": "permission_denied"
+      },
+      {
+        "request_id": 11,
+        "status": "error",
+        "op": "desktop.clipboard.read",
+        "code": "limit_exceeded"
+      }
+    ]
+  },
+  "negative_wire": [
+    {
+      "name": "unknown_op",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "requests",
+            0,
+            "op"
+          ],
+          "value": "bogus"
+        }
+      ],
+      "expect_error": "E_HOST_UNKNOWN_OP"
+    },
+    {
+      "name": "empty_path",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "requests",
+            1,
+            "args",
+            "path"
+          ],
+          "value": ""
+        }
+      ],
+      "expect_error": "E_HOST_STRUCTURE"
+    },
+    {
+      "name": "repeated_request_id",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "requests",
+            1,
+            "request_id"
+          ],
+          "value": 1
+        }
+      ],
+      "expect_error": "E_HOST_STRUCTURE"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "unknown_op_in_scenario",
+      "patch": [
+        {
+          "path": [
+            "calls",
+            0,
+            "op"
+          ],
+          "value": "bogus"
+        }
+      ],
+      "expect_error": "E_HOST_INPUT"
+    },
+    {
+      "name": "zero_open_limit",
+      "patch": [
+        {
+          "path": [
+            "session",
+            "grants",
+            "fs",
+            "open_limit"
+          ],
+          "value": 0
+        }
+      ],
+      "expect_error": "E_HOST_INPUT"
+    },
+    {
+      "name": "invalid_open_mode",
+      "patch": [
+        {
+          "path": [
+            "calls",
+            1,
+            "args",
+            "mode"
+          ],
+          "value": "append"
+        }
+      ],
+      "expect_error": "E_HOST_INPUT"
+    },
+    {
+      "name": "duplicate_env_name",
+      "patch": [
+        {
+          "path": [
+            "session",
+            "grants",
+            "env",
+            "names"
+          ],
+          "value": [
+            "LOG_LEVEL",
+            "LOG_LEVEL"
+          ]
+        }
+      ],
+      "expect_error": "E_HOST_INPUT"
+    }
+  ],
+  "negative_verify": [
+    {
+      "name": "response_id_mismatch",
+      "patch": [
+        {
+          "path": [
+            "responses",
+            "payload",
+            "responses",
+            0,
+            "request_id"
+          ],
+          "value": 99
+        }
+      ],
+      "expect_error": "E_HOST_RESPONSE_MISMATCH"
+    },
+    {
+      "name": "denied_request_accepted",
+      "patch": [
+        {
+          "path": [
+            "requests",
+            "payload",
+            "requests",
+            1,
+            "args",
+            "path"
+          ],
+          "value": "data/../secrets.txt"
+        }
+      ],
+      "expect_error": "E_HOST_DENIED_ACCEPTED"
+    },
+    {
+      "name": "malformed_clock_value",
+      "patch": [
+        {
+          "path": [
+            "responses",
+            "payload",
+            "responses",
+            0,
+            "value",
+            "value"
+          ],
+          "value": "late"
+        }
+      ],
+      "expect_error": "E_HOST_RESPONSE_MISMATCH"
+    }
+  ]
+}

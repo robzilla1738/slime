@@ -1,0 +1,10 @@
+pub fn main() uses { Fs } {
+    let ok1 = match Fs.mkdir_p("sub") { Ok(_) => true, Err(_) => false }
+    assert ok1
+    let ok2 = match Fs.exists("sub") { Ok(v) => v, Err(_) => false }
+    assert ok2
+    let ok3 = match Fs.write_atomic("sub/a.txt", "x".as_bytes()) { Ok(_) => true, Err(_) => false }
+    assert ok3
+    let data = match Fs.read_bytes("sub/a.txt") { Ok(v) => v, Err(_) => Vec.new() }
+    assert data.len() == 1usize
+}

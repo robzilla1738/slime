@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/12-compiler-queries/schema.json",
+  "title": "slime.queries v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.queries"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "definition": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "signature", "body"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "signature": {"type": "string", "minLength": 1},
+        "body": {"type": "string"}
+      }
+    },
+    "test_ref": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "uses"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "uses": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "diagnostic": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "severity", "message", "def_id"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^E[0-9]{4}$"},
+        "severity": {"enum": ["error", "warning", "note", "help"]},
+        "message": {"type": "string", "minLength": 1},
+        "def_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "revision": {
+      "type": "object", "additionalProperties": false,
+      "required": ["revision", "definitions", "tests", "diagnostics"],
+      "properties": {
+        "revision": {"type": "integer", "minimum": 1},
+        "definitions": {"type": "array", "items": {"$ref": "#/$defs/definition"}},
+        "tests": {"type": "array", "items": {"$ref": "#/$defs/test_ref"}},
+        "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}}
+      }
+    },
+    "query": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["seq", "revision", "kind"],
+          "properties": {
+            "seq": {"type": "integer", "minimum": 1},
+            "revision": {"type": "integer", "minimum": 1},
+            "kind": {"enum": ["definition_fingerprints", "diagnostics", "affected"]}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["seq", "revision", "kind", "def_id"],
+          "properties": {
+            "seq": {"type": "integer", "minimum": 1},
+            "revision": {"type": "integer", "minimum": 1},
+            "kind": {"const": "hover"},
+            "def_id": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    },
+    "response": {
+      "type": "object", "additionalProperties": false,
+      "required": ["seq", "revision", "kind", "cache_hit", "changed_sigs", "changed_bodies", "rechecked_defs", "result"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1},
+        "revision": {"type": "integer", "minimum": 1},
+        "kind": {"enum": ["definition_fingerprints", "diagnostics", "affected", "hover"]},
+        "cache_hit": {"type": "boolean"},
+        "changed_sigs": {"type": "array", "items": {"type": "string"}},
+        "changed_bodies": {"type": "array", "items": {"type": "string"}},
+        "rechecked_defs": {"type": "array", "items": {"type": "string"}},
+        "result": {}
+      }
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["revisions", "queries", "responses"],
+      "properties": {
+        "revisions": {"type": "array", "items": {"$ref": "#/$defs/revision"}},
+        "queries": {"type": "array", "items": {"$ref": "#/$defs/query"}},
+        "responses": {"type": "array", "items": {"$ref": "#/$defs/response"}}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "query_count",
+        "latest_revision",
+        "latest_fingerprints",
+        "cache_hit_seqs",
+        "changed_bodies_at_latest",
+        "latest_affected_tests",
+        "latest_diagnostics"
+      ],
+      "properties": {
+        "valid": {
+          "const": true
+        },
+        "query_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "latest_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "latest_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "signature_hash",
+              "body_hash"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "signature_hash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "body_hash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "cache_hit_seqs": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "changed_bodies_at_latest": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "latest_affected_tests": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "latest_diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        }
+      }
+    }
+  }
+}

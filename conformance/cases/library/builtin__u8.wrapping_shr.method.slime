@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (8u8).wrapping_shr(2u32) == 2u8
+}

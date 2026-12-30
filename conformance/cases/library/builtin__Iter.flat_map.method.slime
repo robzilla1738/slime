@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = [1, 2]
+    assert a.iter().flat_map(|x| [x, x * 10]).sum() == 33
+}

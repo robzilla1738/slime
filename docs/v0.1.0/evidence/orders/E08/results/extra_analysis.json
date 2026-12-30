@@ -1,0 +1,385 @@
+{
+  "exploratory_simple_rules_trained_on_train_only": {
+    "median": {
+      "best_threshold_grid": {
+        "holdout": {
+          "cells": 52,
+          "geomean_ratio_to_cell_oracle": 1.125982934051223,
+          "max_ratio_to_cell_oracle": 2.972654492131334,
+          "mean_ratio_to_cell_oracle": 1.1737346657233323,
+          "p95_ratio_to_cell_oracle": 2.3483541321482155,
+          "picks": {
+            "gpu": 4,
+            "simd": 48
+          },
+          "winner_accuracy": 0.7307692307692307,
+          "winners": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_10pct_frac": 0.7692307692307693
+        },
+        "objective": [
+          0.8921568627450981,
+          -1.0671446106078388,
+          0.7647058823529411
+        ],
+        "rule": "gpu if n >= 262144 and ops >= 20 else simd",
+        "train": {
+          "cells": 102,
+          "geomean_ratio_to_cell_oracle": 1.0671446106078388,
+          "max_ratio_to_cell_oracle": 4.331744583037556,
+          "mean_ratio_to_cell_oracle": 1.1045235530782522,
+          "p95_ratio_to_cell_oracle": 1.6866550862581797,
+          "picks": {
+            "gpu": 1,
+            "simd": 101
+          },
+          "winner_accuracy": 0.7647058823529411,
+          "winners": {
+            "cores": 4,
+            "gpu": 1,
+            "scalar": 20,
+            "simd": 77
+          },
+          "within_10pct_frac": 0.8921568627450981
+        }
+      },
+      "size_majority": {
+        "holdout": {
+          "cells": 52,
+          "geomean_ratio_to_cell_oracle": 1.1175553087587669,
+          "max_ratio_to_cell_oracle": 5.923478131006541,
+          "mean_ratio_to_cell_oracle": 1.19915406833799,
+          "p95_ratio_to_cell_oracle": 1.9821414220412203,
+          "picks": {
+            "simd": 52
+          },
+          "winner_accuracy": 0.7692307692307693,
+          "winners": {
+            "cores": 5,
+            "gpu": 3,
+            "scalar": 4,
+            "simd": 40
+          },
+          "within_10pct_frac": 0.8076923076923077
+        },
+        "rule": "size-majority from train kernels: {\"16\": \"simd\", \"64\": \"simd\", \"256\": \"simd\", \"1024\": \"simd\", \"4096\": \"simd\", \"16384\": \"simd\", \"65536\": \"simd\", \"262144\": \"simd\", \"1048576\": \"simd\", \"8388608\": \"simd\"}"
+      }
+    },
+    "min": {
+      "best_threshold_grid": {
+        "holdout": {
+          "cells": 52,
+          "geomean_ratio_to_cell_oracle": 1.053023785447556,
+          "max_ratio_to_cell_oracle": 1.7618419566967298,
+          "mean_ratio_to_cell_oracle": 1.0632629000176965,
+          "p95_ratio_to_cell_oracle": 1.4827169811320755,
+          "picks": {
+            "cores": 26,
+            "simd": 26
+          },
+          "winner_accuracy": 0.7692307692307693,
+          "winners": {
+            "cores": 19,
+            "gpu": 2,
+            "scalar": 5,
+            "simd": 26
+          },
+          "within_10pct_frac": 0.8269230769230769
+        },
+        "objective": [
+          0.9313725490196079,
+          -1.0331805948343766,
+          0.7450980392156863
+        ],
+        "rule": "cores if n >= 262144 and ops >= 1 else simd",
+        "train": {
+          "cells": 102,
+          "geomean_ratio_to_cell_oracle": 1.0331805948343766,
+          "max_ratio_to_cell_oracle": 2.141016962783746,
+          "mean_ratio_to_cell_oracle": 1.0429479335554115,
+          "p95_ratio_to_cell_oracle": 1.2679018404907976,
+          "picks": {
+            "cores": 17,
+            "simd": 85
+          },
+          "winner_accuracy": 0.7450980392156863,
+          "winners": {
+            "cores": 22,
+            "gpu": 1,
+            "scalar": 19,
+            "simd": 60
+          },
+          "within_10pct_frac": 0.9313725490196079
+        }
+      },
+      "size_majority": {
+        "holdout": {
+          "cells": 52,
+          "geomean_ratio_to_cell_oracle": 1.053023785447556,
+          "max_ratio_to_cell_oracle": 1.7618419566967298,
+          "mean_ratio_to_cell_oracle": 1.0632629000176965,
+          "p95_ratio_to_cell_oracle": 1.4827169811320755,
+          "picks": {
+            "cores": 26,
+            "simd": 26
+          },
+          "winner_accuracy": 0.7692307692307693,
+          "winners": {
+            "cores": 19,
+            "gpu": 2,
+            "scalar": 5,
+            "simd": 26
+          },
+          "within_10pct_frac": 0.8269230769230769
+        },
+        "rule": "size-majority from train kernels: {\"16\": \"simd\", \"64\": \"simd\", \"256\": \"simd\", \"1024\": \"simd\", \"4096\": \"simd\", \"16384\": \"simd\", \"65536\": \"simd\", \"262144\": \"cores\", \"1048576\": \"cores\", \"8388608\": \"cores\"}"
+      }
+    }
+  },
+  "fallback": {
+    "trial1_median_vs_median_oracle": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 1.0,
+      "max_ratio_to_cell_oracle": 1.0,
+      "mean_ratio_to_cell_oracle": 1.0,
+      "p95_ratio_to_cell_oracle": 1.0,
+      "picks": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "winner_accuracy": 1.0,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 1.0
+    },
+    "trial1_sample_vs_median_oracle": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 1.2675952706472056,
+      "max_ratio_to_cell_oracle": 5.923478131006541,
+      "mean_ratio_to_cell_oracle": 1.4112240905083462,
+      "p95_ratio_to_cell_oracle": 2.9599421347365,
+      "picks": {
+        "cores": 9,
+        "gpu": 4,
+        "scalar": 8,
+        "simd": 31
+      },
+      "winner_accuracy": 0.5769230769230769,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 0.6346153846153846
+    }
+  },
+  "fixed_choices_vs_cell_oracle": {
+    "cores": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 17.172658707200767,
+      "max_ratio_to_cell_oracle": 4651.292910733426,
+      "mean_ratio_to_cell_oracle": 461.67426661547233,
+      "p95_ratio_to_cell_oracle": 2966.1580339619427,
+      "picks": {
+        "cores": 52
+      },
+      "total_ns": 144832846.874,
+      "winner_accuracy": 0.09615384615384616,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 0.15384615384615385
+    },
+    "gpu": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 53.662521854932976,
+      "max_ratio_to_cell_oracle": 26214.108712295212,
+      "mean_ratio_to_cell_oracle": 2458.0263913367658,
+      "p95_ratio_to_cell_oracle": 20069.34785391245,
+      "picks": {
+        "gpu": 52
+      },
+      "total_ns": 235309426.063,
+      "winner_accuracy": 0.057692307692307696,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 0.057692307692307696
+    },
+    "scalar": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 2.155401125041168,
+      "max_ratio_to_cell_oracle": 21.870069720812534,
+      "mean_ratio_to_cell_oracle": 2.9422401857186107,
+      "p95_ratio_to_cell_oracle": 8.310474244179922,
+      "picks": {
+        "scalar": 52
+      },
+      "total_ns": 856504685.437,
+      "winner_accuracy": 0.07692307692307693,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 0.23076923076923078
+    },
+    "simd": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 1.1175553087587669,
+      "max_ratio_to_cell_oracle": 5.923478131006541,
+      "mean_ratio_to_cell_oracle": 1.19915406833799,
+      "p95_ratio_to_cell_oracle": 1.9821414220412203,
+      "picks": {
+        "simd": 52
+      },
+      "total_ns": 267253766.624,
+      "winner_accuracy": 0.7692307692307693,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 0.8076923076923077
+    }
+  },
+  "min_statistic_sensitivity": {
+    "min_refit_weights": {
+      "cores": [
+        22425.668491813525,
+        0.0,
+        1964464.1158488982,
+        4192664.5731911147,
+        5870419.653372497,
+        0.0
+      ],
+      "gpu": [
+        201856.99566008584,
+        333221.93575314916,
+        549055.5330948924,
+        4442918.987752477,
+        10139645.558765583,
+        0.0
+      ],
+      "scalar": [
+        0.0,
+        0.0,
+        23053627.502638552,
+        0.0,
+        12702449.482472634,
+        0.0
+      ],
+      "simd": [
+        0.0,
+        0.0,
+        5414798.688609542,
+        11262628.148049934,
+        21273181.970912915,
+        0.0
+      ]
+    },
+    "posthoc_min_refit_vs_median_oracle": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 1.3580212973876205,
+      "max_ratio_to_cell_oracle": 3.5185045530815784,
+      "mean_ratio_to_cell_oracle": 1.4995590843060091,
+      "p95_ratio_to_cell_oracle": 3.2022678453403834,
+      "picks": {
+        "cores": 24,
+        "gpu": 2,
+        "scalar": 2,
+        "simd": 24
+      },
+      "winner_accuracy": 0.46153846153846156,
+      "winners": {
+        "cores": 5,
+        "gpu": 3,
+        "scalar": 4,
+        "simd": 40
+      },
+      "within_10pct_frac": 0.5576923076923077
+    },
+    "posthoc_min_refit_vs_min_oracle": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 1.1150781894227586,
+      "max_ratio_to_cell_oracle": 4.8493150684931505,
+      "mean_ratio_to_cell_oracle": 1.2014259673402148,
+      "p95_ratio_to_cell_oracle": 1.6041785714285715,
+      "picks": {
+        "cores": 24,
+        "gpu": 2,
+        "scalar": 2,
+        "simd": 24
+      },
+      "winner_accuracy": 0.7307692307692307,
+      "winners": {
+        "cores": 19,
+        "gpu": 2,
+        "scalar": 5,
+        "simd": 26
+      },
+      "within_10pct_frac": 0.7884615384615384
+    },
+    "preregistered_rule_vs_min_oracle": {
+      "cells": 52,
+      "geomean_ratio_to_cell_oracle": 1.0474458380772205,
+      "max_ratio_to_cell_oracle": 1.7618419566967298,
+      "mean_ratio_to_cell_oracle": 1.0573721780233383,
+      "p95_ratio_to_cell_oracle": 1.57927315844253,
+      "picks": {
+        "cores": 23,
+        "gpu": 1,
+        "simd": 28
+      },
+      "winner_accuracy": 0.7884615384615384,
+      "winners": {
+        "cores": 19,
+        "gpu": 2,
+        "scalar": 5,
+        "simd": 26
+      },
+      "within_10pct_frac": 0.8461538461538461
+    }
+  },
+  "min_total_fixed_backend": "cores",
+  "noise_min_over_median": {
+    "cores": {
+      "min_over_median_median": 0.37895869130111204,
+      "min_over_median_p10": 0.20270754418173223
+    },
+    "gpu": {
+      "min_over_median_median": 0.602228270381503,
+      "min_over_median_p10": 0.3162806512508829
+    },
+    "scalar": {
+      "min_over_median_median": 0.620861496988113,
+      "min_over_median_p10": 0.24672
+    },
+    "simd": {
+      "min_over_median_median": 0.5269130175743103,
+      "min_over_median_p10": 0.218304576144036
+    }
+  },
+  "note": "Post-hoc supplementary analysis of saved raw trials; primary pre-registered result is in summary.json/summary.md.",
+  "preregistered_rule_total_ns": 148989890.624,
+  "preregistered_rule_vs_min_total_fixed": 1.0287023547470313
+}

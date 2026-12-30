@@ -1,0 +1,8 @@
+Darwin arm64
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+cargo 1.99.1 (5f94df478 2026-08-27)
+Homebrew clang version 23.1.8
+Python 3.14.6
+v25.6.1
+slime 0.0.10
+Homebrew LLD 23.1.8 (compatible with GNU linkers)

@@ -1,0 +1,7 @@
+pub fn main() {
+    let mut values = [0, 0]
+    let mut a = values.as_mut_slice()
+    let b = [3, 4]
+    a.copy_from(b.as_slice())
+    assert a[1] == 4
+}

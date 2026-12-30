@@ -1,0 +1,19 @@
+const LIMIT: i32 = 10
+type Count = i32
+@copy
+struct Point { x: i32, y: i32 }
+enum Choice { One, Two(i32), Three { v: i32 } }
+trait Named { fn name(self) -> i32 }
+impl Named for Point {
+    fn name(self) -> i32 { self.x + self.y }
+}
+fn use_choice(c: Choice) -> i32 {
+    match c { .One => 1, .Two(v) => v, .Three { v } => v + 3 }
+}
+pub fn main() {
+    let p = Point { x: 1, y: 2 }
+    let n: Count = p.name()
+    assert n == 3 && LIMIT == 10
+    assert use_choice(Choice.Two(4)) == 4
+    assert use_choice(Choice.Three { v: 2 }) == 5
+}

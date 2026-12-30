@@ -1,0 +1,6 @@
+pub fn main() {
+    let a = [10, 20]
+    let mut s = 0
+    for (i, x) in a.iter().enumerate() { if i == 1usize { s = x } }
+    assert s == 20
+}

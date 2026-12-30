@@ -1,0 +1,13 @@
+@gpu(compute)
+@workgroup_size(64)
+fn copy_buf(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<f32>,
+    @storage(read_write) dst: gpu_buf<f32>,
+) {
+    let i = gid.x
+    dst[i] = src[i]
+}
+fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } {
+    Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf)
+}

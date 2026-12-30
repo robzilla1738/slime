@@ -1,0 +1,5 @@
+struct S { x: i32 }
+test "box" {
+    let b = Box.new(S { x: 3 })
+    assert b.x == 3
+}

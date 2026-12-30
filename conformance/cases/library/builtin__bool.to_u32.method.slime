@@ -1,0 +1,4 @@
+pub fn main() {
+    assert true.to_u32() == 1u32
+    assert false.to_u32() == 0u32
+}

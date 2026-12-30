@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2usize).pow(3u32) == 8usize
+}

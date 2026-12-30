@@ -1,0 +1,34 @@
+name: E06 Windows in-place patch experiment
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'experiments/v010/e06/**'
+      - '.github/workflows/e06-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-e06:
+    name: Windows x86-64 E06 experiment
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build and run E06 experiment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python experiments/v010/e06/run.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e06-windows-results
+          path: experiments/v010/e06/results/
+          if-no-files-found: warn

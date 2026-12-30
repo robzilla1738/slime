@@ -1,0 +1,11 @@
+fn bump(mut items: Vec<i32>) {
+    for mut item in items {
+        item += 1
+    }
+}
+test "bump" {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    bump(mut v)
+    assert v[0usize] == 2
+}
