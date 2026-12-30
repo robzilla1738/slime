@@ -659,26 +659,6 @@
     "runtime/slime-rt-web/slime_host.mjs"
    ]
   },
-  "V02": {
-   "agent": "v02-builder",
-   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
-   "since": "2026-12-30T20:13:09Z",
-   "until": "2026-12-31T08:13:09Z",
-   "writes": [
-    "bench/v02_kernels",
-    "crates/slime-llvm/src/calls/abi.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/facts",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/place.rs",
-    "crates/slime-llvm/src/ops/rvalue.rs",
-    "crates/slime-llvm/src/ops/stmt.rs",
-    "crates/slime-llvm/tests/v02_proved_facts.rs",
-    "crates/slime-mir/src/passes",
-    "crates/slime-mir/tests/v02_proved_passes.rs",
-    "docs/v0.1.0/evidence/orders/V02"
-   ]
-  },
   "X01": {
    "agent": "x01-builder",
    "branch": "v0.1.0/work/X01-run-professional-text-tools-on-real-inpu",
