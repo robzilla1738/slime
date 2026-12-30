@@ -1,6 +1,6 @@
-# Slime Specification — 00 · Overview and Design (compiler 0.0.6)
+# Slime Specification — 00 · Overview and Design (compiler 0.0.8)
 
-This specification covers compiler `0.0.6`. The language edition is set separately in each package’s `slime.toml`. Use `edition = "0.5"` for string interpolation. Omitting the edition or using the legacy value `"2026"` selects `"0.4"`. Keep the package’s own version independent of both settings.
+This specification covers compiler `0.0.8`, the version on `main`. Slime is experimental and can generate incorrect code. New to it? Start at [slimelang.org](https://slimelang.org) or the [README](../../README.md). The language edition is set separately in each package’s `slime.toml`. Use `edition = "0.5"` for string interpolation. Omitting the edition or using the legacy value `"2026"` selects `"0.4"`. Keep the package’s own version independent of both settings.
 
 See [01 · Grammar and types](01-grammar-and-types.md), [02 · Memory, exclusivity, views, and `@linear`](02-memory-and-tables.md), [03 · CPU and GPU shaders](03-gpu-and-shaders.md), [04 · Capabilities, `.slimerun`, and verification](04-capabilities-and-worlds.md), and [05 · Interop, packages, cartridges, and CLI](05-interop-and-budgets.md).
 
@@ -30,7 +30,7 @@ Opt-in deterministic replay (`.slimerun` / `SLMRUN01`, `@world`, `Tape<I>`, `Run
    - 3-tier **`.slimerun` (`SLMRUN01`)** flight recording, `Secret<T>` scrubbing, CoW checkpoints, `last-write` provenance, DAP debugging, differential **`slime prove`**, and `@!budget(...)` / `slime size --why` decimal byte attribution.
 
 5. **Safe FFI, Trust Cards & Universal Engine Cartridges**
-   - **`slime bind`** generates `@linear` C11 bindings with `trusted = true` and `links = [...]` (`E0221` unless trusted); Ed25519 **Trust Cards** guard `slime add` / `publish` across `24` capability-sandboxed packages.
+   - **`slime bind`** generates `@linear` C11 bindings with `trusted = true` and `links = [...]` (`E0221` unless trusted); Ed25519 **Trust Cards** guard `slime add` / `publish` across the sample packages in this repository.
    - One `slime build --lib --target <T>` packages **Web (`wasm32+simd128`)**, **`AudioWorklet`**, **CLAP 1.2**, **C11/C++17**, **Swift `.xcframework`**, **Safe Rust**, and **Windows x86-64 MSVC**.
 
 6. **Instant Incremental Loop & Agent Kit**
@@ -39,6 +39,8 @@ Opt-in deterministic replay (`.slimerun` / `SLMRUN01`, `@world`, `Tape<I>`, `Run
 ---
 
 ## 2. Differentiation Summary
+
+This table compares what comes built in, and was written for v0.5. Other languages reach many of the same results with libraries and tools. For example, [Rust GPU](https://rust-gpu.github.io/) compiles Rust to shaders.
 
 | Dimension | **Rust** | **Zig / Odin** | **C++ / Shader Glue** | **Slime v0.5** |
 | :--- | :--- | :--- | :--- | :--- |

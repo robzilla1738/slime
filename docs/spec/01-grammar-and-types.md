@@ -1,4 +1,4 @@
-# Slime Specification — 01 · Grammar and Type System (compiler 0.0.6)
+# Slime Specification — 01 · Grammar and Type System (compiler 0.0.8)
 
 ---
 

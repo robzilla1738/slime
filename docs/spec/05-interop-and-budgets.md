@@ -1,4 +1,4 @@
-# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (compiler 0.0.6)
+# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (compiler 0.0.8)
 
 Slime compiles one locked `.slime` package into sub-megabyte standalone apps and zero-glue multi-host **Engine Cartridges** with deterministic byte attribution.
 

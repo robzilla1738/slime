@@ -1,15 +1,19 @@
 # Slime diagnostic index
 
-Use `slime check PATH` for the source location and `slime check PATH --json` for editor integration. Errors in packages refer to the original dependency file.
+Use `slime check PATH` for the source location and `slime check PATH --json` for editor integration. Errors in packages refer to the original dependency file. This page covers the codes you are most likely to meet. `slime explain CODE` describes one code and `slime explain --list` lists them all.
 
 | Code | Meaning and action |
 |---|---|
-| E0203 | The module or imported name cannot be resolved. Check its path and the dependency alias in slime.toml. |
-| E0210 | The declaration is private. Expose the intended interface or use its public entry point. |
-| E0211 | The imported name is ambiguous. Use distinct aliases. |
+| E0202 | A `use` names an unknown module or package. For a file in the same package, declare `mod name` first. For a package, add it to `[dependencies]` in slime.toml. |
+| E0203 | The module file is missing, or the module does not export that name. Check the path and spelling. |
+| E0210 | The imported name is private, or the same name is declared twice. Use the public entry point, or rename one declaration. |
+| E0211 | A name is not in scope, or two imports bring in the same name. Check the spelling, or give the imports distinct aliases. |
+| E0221 | A dependency needs a permission your package has not granted, or it calls C. Read the package, then add `capabilities = ["Fs"]` or `allow_trusted = true` to that dependency in slime.toml. The same code reports a `slime.lock` that no longer matches its dependencies. See [permissions](spec/04-capabilities-and-worlds.md). |
+| E0301 | The types do not match. The label shows what was expected and what was found. |
 | E0310 | Method lookup failed. Check the receiver type and imported traits. |
 | E0312 | A match leaves an uncovered case. Add the missing pattern. A guarded arm can fall through. |
 | E0314 | A control-flow exit is invalid. A `let … else` failure block must diverge and only a `loop` accepts a value on `break`. |
+| E0315 | A public function uses files, the clock or another effect without declaring it. Add the suggested `uses { … }`. |
 | E0319 | The literal does not fit the chosen integer type. Check the suffix and target pointer width. |
 | E0320 | Check the primary label for a pattern incompatible with its input or an array beyond the supported size. See [pattern rules](spec/01-grammar-and-types.md#2-formal-ebnf-grammar). |
 | E0323 | The compiler cannot lower this expression. The primary label identifies the unsupported operation. |
@@ -24,6 +28,6 @@ Use `slime check PATH` for the source location and `slime check PATH --json` for
 | E_ALLOC_IN_NO_ALLOC | The displayed call chain may allocate. Pass preallocated storage or use a bounded operation. |
 | E_INDIRECT_IN_NO_ALLOC | An indirect call prevents proving the allocation bound. Use a statically resolved callee. |
 
-At the dev.2 checkpoint, [five known programs](v0.3-open-call-order.md) still pass source checking despite invalid loans, wrong results or failed MIR verification.
+The checker can still miss mistakes. The v0.3 report on [call order](v0.3-open-call-order.md) lists five programs that passed checking at the time and were wrong.
 
 For a runnable example, generate an app with `slime new demo --template app`. In the expression `(a + b) * k`, change `k` to `false`. Run `slime check demo`, inspect the labeled operands, restore `k` and run `slime test demo/main.slime`.

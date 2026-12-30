@@ -44,7 +44,7 @@ test "linear checkout and deterministic sim replay" {
 
 When a scalar operation fails, replay distinguishes releases that happened before the failure from cleanup caused by the failure. A repair can keep an owner alive past that point. Earlier releases must still match, and a saved regression checks the repaired run’s full collection history. See the [move_label regression](v0.0.7-handoff.md#01-replay-regression).
 
-In the development CLI, a recorded failure can be checked against a typed expected result. For example, if an oversized debit should leave two items in stock, the expected answer is `u32:2`. A candidate returning 999 must fail. A candidate returning normally without a supplied expectation can establish only that the trap disappeared.
+A recorded failure can be checked against a typed expected result, with `slime prove RUN --original OLD --source NEW --expect T:V`. Keep the old source, because `prove` needs the exact version that crashed. For example, if an oversized debit should leave two items in stock, the expected answer is `u32:2`. A candidate returning 999 must fail. A candidate returning normally without a supplied expectation can establish only that the trap disappeared.
 
 Run `bash apps/slime_shop/verify_prove.sh` with the local release binary for the scalar example. The check is specific to the recorded inputs. Add a separate test for a successful debit. Replay coverage depends on the backend and captured inputs. Treat recordings as sensitive application data.
 
@@ -119,8 +119,8 @@ inside this block produces E0323. Slime already requires `let mut` to
 reassign a local binding. A mutable binding alone grants no OS access.
 
 The [capability specification](spec/04-capabilities-and-worlds.md)
-describes 0.0.6. In 0.0.8, the checker also recognizes operations such
-as `Net.tcp_connect` and `Fs.open`. Runtime grants still apply.
+lists the operations the checker recognizes, such as `Net.tcp_connect`
+and `Fs.open`. Runtime grants still apply.
 
 ## Check a batch of edits
 

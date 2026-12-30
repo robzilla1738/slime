@@ -1,4 +1,4 @@
-# Slime Specification — 02 · Memory, Views, Exclusivity, SoA Containers, and `@linear` (compiler 0.0.6)
+# Slime Specification — 02 · Memory, Views, Exclusivity, SoA Containers, and `@linear` (compiler 0.0.8)
 
 Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values, lifetime-free returned/aggregate views (`view T`, `view struct`, `StrSpan`, `Owned<V>`), handle-free dense SoA `columns<T>`, and generational `table<T>` collections (`Id<T>`).
 
