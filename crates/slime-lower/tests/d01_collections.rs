@@ -937,7 +937,9 @@ fn helper_dependencies_follow_the_contract_and_transitive_calls() {
     assert!(std_helper_modules_for_method("keys").is_empty());
     // The root contains no method calls. The imported UI module removes
     // entries from its undo stack, so method discovery also runs there.
-    let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), "use std.ui.{Rect}\n");
+    // (Named-import transitive discovery via `TextBoxState.insert_text` is
+    // covered in `crates/slime-hir/tests/std_pruning.rs`.)
+    let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), "use std.ui.*\n");
     assert!(!parsed.diagnostics.has_errors());
     let hir = slime_hir::lower_std_module(slime_hir::ModuleId(0), "transitive", &parsed.module);
     assert!(!hir.diagnostics.has_errors());
