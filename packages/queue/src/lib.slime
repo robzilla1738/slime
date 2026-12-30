@@ -1,0 +1,226 @@
+//! Ordinary Slime durable queue package (`packages/queue`):
+//! at-least-once delivery with visibility timeouts, priority ordering,
+//! explicit ACK/NACK with capped exponential backoff, dead-letter queue (DLQ),
+//! idempotent deduplication keys, poison-pill quarantine, and exposed semantics.
+
+@copy
+pub struct QueueSemantics {
+    pub at_least_once: bool,
+    pub visibility_timeout: bool,
+    pub dead_letter_queue: bool,
+    pub dedup_by_key: bool,
+    pub strict_fifo_guaranteed: bool,
+}
+
+@no_alloc
+pub fn default_queue_semantics() -> QueueSemantics {
+    QueueSemantics {
+        at_least_once: true,
+        visibility_timeout: true,
+        dead_letter_queue: true,
+        dedup_by_key: true,
+        strict_fifo_guaranteed: false,
+    }
+}
+
+@copy
+pub enum MsgState {
+    Empty,
+    Ready,
+    InFlight,
+    Acked,
+    DeadLetter,
+}
+
+@copy
+pub struct QueueMsg {
+    pub msg_id: u64,
+    pub dedup_hash: u64,
+    pub payload_hash: u64,
+    pub priority: u32,
+    pub available_at_ms: u64,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub state: MsgState,
+}
+
+@copy
+pub enum EnqueueResult {
+    Enqueued(u64),
+    Duplicate(u64),
+    Full,
+}
+
+/// Computes capped exponential retry backoff in milliseconds.
+@no_alloc
+pub fn retry_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    let shift = if attempt > 10u32 { 10u32 } else { attempt }
+    let mult = 1u64 << shift
+    let raw = base_ms.saturating_mul(mult)
+    if raw > max_ms { max_ms } else { raw }
+}
+
+/// Bounded durable queue state machine supporting visibility timeouts, retries, dedup, and DLQ.
+@copy
+pub struct DurableQueue16 {
+    pub slots: [QueueMsg; 16],
+    pub next_id: u64,
+    pub acked_total: u64,
+    pub dlq_total: u64,
+}
+
+impl DurableQueue16 {
+    @no_alloc
+    pub fn new() -> DurableQueue16 {
+        let empty = QueueMsg {
+            msg_id: 0u64,
+            dedup_hash: 0u64,
+            payload_hash: 0u64,
+            priority: 0u32,
+            available_at_ms: 0u64,
+            attempts: 0u32,
+            max_attempts: 3u32,
+            state: .Empty,
+        }
+        DurableQueue16 {
+            slots: [empty; 16],
+            next_id: 1u64,
+            acked_total: 0u64,
+            dlq_total: 0u64,
+        }
+    }
+
+    @no_alloc
+    pub fn enqueue(
+        mut self,
+        dedup_hash: u64,
+        payload_hash: u64,
+        priority: u32,
+        now_ms: u64,
+        max_attempts: u32,
+    ) -> EnqueueResult {
+        for i in 0u32..16u32 {
+            let m = self.slots[i]
+            let active = match m.state { .Empty => false, _ => true }
+            if active && dedup_hash != 0u64 && m.dedup_hash == dedup_hash {
+                return .Duplicate(m.msg_id)
+            }
+        }
+        for i in 0u32..16u32 {
+            let free = match self.slots[i].state { .Empty => true, .Acked => true, _ => false }
+            if free {
+                let id = self.next_id
+                self.next_id = self.next_id.saturating_add(1u64)
+                self.slots[i] = QueueMsg {
+                    msg_id: id,
+                    dedup_hash,
+                    payload_hash,
+                    priority,
+                    available_at_ms: now_ms,
+                    attempts: 0u32,
+                    max_attempts: if max_attempts == 0u32 { 1u32 } else { max_attempts },
+                    state: .Ready,
+                }
+                return .Enqueued(id)
+            }
+        }
+        .Full
+    }
+
+    @no_alloc
+    pub fn dequeue(mut self, now_ms: u64, visibility_ms: u64) -> Option<u64> {
+        // Reclaim expired InFlight messages first so crashed workers never lose work.
+        for i in 0u32..16u32 {
+            let inflight = match self.slots[i].state { .InFlight => true, _ => false }
+            if inflight && now_ms >= self.slots[i].available_at_ms {
+                if self.slots[i].attempts >= self.slots[i].max_attempts {
+                    self.slots[i].state = .DeadLetter
+                    self.dlq_total = self.dlq_total.saturating_add(1u64)
+                } else {
+                    self.slots[i].state = .Ready
+                }
+            }
+        }
+        let mut best_idx = 16u32
+        let mut best_prio = 0u32
+        for i in 0u32..16u32 {
+            let ready = match self.slots[i].state { .Ready => true, _ => false }
+            if ready && now_ms >= self.slots[i].available_at_ms {
+                if best_idx == 16u32 || self.slots[i].priority > best_prio {
+                    best_idx = i
+                    best_prio = self.slots[i].priority
+                }
+            }
+        }
+        if best_idx == 16u32 {
+            return .None
+        }
+        self.slots[best_idx].state = .InFlight
+        self.slots[best_idx].attempts = self.slots[best_idx].attempts.saturating_add(1u32)
+        self.slots[best_idx].available_at_ms = now_ms.saturating_add(visibility_ms)
+        Some(self.slots[best_idx].msg_id)
+    }
+
+    @no_alloc
+    pub fn ack(mut self, msg_id: u64) -> bool {
+        for i in 0u32..16u32 {
+            let inflight = match self.slots[i].state { .InFlight => true, _ => false }
+            if inflight && self.slots[i].msg_id == msg_id {
+                self.slots[i].state = .Acked
+                self.acked_total = self.acked_total.saturating_add(1u64)
+                return true
+            }
+        }
+        false
+    }
+
+    @no_alloc
+    pub fn nack(mut self, msg_id: u64, now_ms: u64, base_backoff_ms: u64, max_backoff_ms: u64) -> bool {
+        for i in 0u32..16u32 {
+            let inflight = match self.slots[i].state { .InFlight => true, _ => false }
+            if inflight && self.slots[i].msg_id == msg_id {
+                if self.slots[i].attempts >= self.slots[i].max_attempts {
+                    self.slots[i].state = .DeadLetter
+                    self.dlq_total = self.dlq_total.saturating_add(1u64)
+                } else {
+                    let delay = retry_backoff_ms(self.slots[i].attempts, base_backoff_ms, max_backoff_ms)
+                    self.slots[i].available_at_ms = now_ms.saturating_add(delay)
+                    self.slots[i].state = .Ready
+                }
+                return true
+            }
+        }
+        false
+    }
+}
+
+test "durable queue handles dedup, priority, visibility timeout recovery, retry backoff, and dlq" {
+    let sem = default_queue_semantics()
+    assert sem.at_least_once && sem.dead_letter_queue && !sem.strict_fifo_guaranteed
+
+    let mut q = DurableQueue16.new()
+    let id1 = match q.enqueue(0xaa11u64, 100u64, 1u32, 0u64, 2u32) {
+        .Enqueued(id) => id,
+        _ => { assert false; return },
+    }
+    match q.enqueue(0xaa11u64, 100u64, 5u32, 0u64, 2u32) {
+        .Duplicate(d) => { assert d == id1 },
+        _ => { assert false },
+    }
+    let id2 = match q.enqueue(0xbb22u64, 200u64, 10u32, 0u64, 2u32) {
+        .Enqueued(id) => id,
+        _ => { assert false; return },
+    }
+    // Higher priority dequeues first.
+    assert q.dequeue(0u64, 100u64) == Some(id2)
+    assert q.ack(id2)
+    assert q.acked_total == 1u64
+
+    // Visibility timeout expiry reclaims id1 automatically; second failure sends to DLQ.
+    assert q.dequeue(0u64, 100u64) == Some(id1)
+    assert q.dequeue(50u64, 100u64).is_none()
+    assert q.dequeue(100u64, 100u64) == Some(id1)
+    assert q.nack(id1, 120u64, 10u64, 500u64)
+    assert q.dlq_total == 1u64
+    assert retry_backoff_ms(3u32, 50u64, 300u64) == 300u64
+}

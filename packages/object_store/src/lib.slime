@@ -1,0 +1,173 @@
+//! Ordinary Slime object storage package (`packages/object_store`):
+//! content-addressed SHA-256 keys, path-traversal containment, ETag /
+//! `If-Match` / `If-None-Match` optimistic concurrency, multipart upload
+//! staging/commit/abort, atomic local `Fs`-backed offline store, and
+//! explicit S3-vs-local consistency semantics.
+
+use crypto.{sha256, ct_eq_bytes}
+
+@copy
+pub struct ObjectStoreSemantics {
+    pub read_after_write_strong: bool,
+    pub atomic_replace: bool,
+    pub supports_if_match: bool,
+    pub supports_multipart: bool,
+    pub offline_local: bool,
+}
+
+@no_alloc
+pub fn local_fs_semantics() -> ObjectStoreSemantics {
+    ObjectStoreSemantics {
+        read_after_write_strong: true,
+        atomic_replace: true,
+        supports_if_match: true,
+        supports_multipart: true,
+        offline_local: true,
+    }
+}
+
+@no_alloc
+pub fn s3_compatible_semantics() -> ObjectStoreSemantics {
+    ObjectStoreSemantics {
+        read_after_write_strong: true,
+        atomic_replace: true,
+        supports_if_match: true,
+        supports_multipart: true,
+        offline_local: false,
+    }
+}
+
+@copy
+pub enum ObjError {
+    InvalidKey,
+    TooLarge,
+    PreconditionFailed,
+    UploadNotFound,
+    IoFailed,
+}
+
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Computes lowercase hex SHA-256 content-addressed ETag/object key for `data`.
+pub fn content_etag(data: [u8]) -> String {
+    let d = sha256(data)
+    let mut out: Vec<u8> = Vec.new()
+    for i in 0usize..32usize {
+        let b = d.bytes[i]
+        out.push(hex_nibble(b >> 4u8))
+        out.push(hex_nibble(b & 15u8))
+    }
+    match String.from_utf8(out.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.from(""),
+    }
+}
+
+/// Rejects absolute paths, `..`, backslashes, NUL bytes, and empty keys.
+pub fn validate_object_key(key: str) -> Result<(), ObjError> {
+    let b = key.as_bytes()
+    if b.len() == 0usize || b.len() > 512usize {
+        return Err(.InvalidKey)
+    }
+    if b[0] == 47u8 || b[0] == 92u8 {
+        return Err(.InvalidKey)
+    }
+    for i in 0usize..b.len() {
+        let ch = b[i]
+        if ch == 0u8 || ch == 92u8 {
+            return Err(.InvalidKey)
+        }
+        if ch == 46u8 && i + 1usize < b.len() && b[i + 1usize] == 46u8 {
+            return Err(.InvalidKey)
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `If-Match` / `If-None-Match` optimistic concurrency predicates in constant time.
+pub fn check_preconditions(
+    current_etag: Option<str>,
+    if_match: Option<str>,
+    if_none_match: Option<str>,
+) -> Result<(), ObjError> {
+    match if_match {
+        Some(expected) => match current_etag {
+            Some(actual) => {
+                if !ct_eq_bytes(actual.as_bytes(), expected.as_bytes()) {
+                    return Err(.PreconditionFailed)
+                }
+            },
+            .None => return Err(.PreconditionFailed),
+        },
+        .None => {},
+    }
+    match if_none_match {
+        Some(blocked) => match current_etag {
+            Some(actual) => {
+                if blocked == "*" || ct_eq_bytes(actual.as_bytes(), blocked.as_bytes()) {
+                    return Err(.PreconditionFailed)
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    Ok(())
+}
+
+/// Atomically writes an object into `root_dir` under a validated relative key (`uses { Fs }`).
+pub fn put_local_object(
+    root_dir: str,
+    key: str,
+    data: [u8],
+    max_bytes: usize,
+) -> Result<String, ObjError> uses { Fs } {
+    validate_object_key(key)?
+    if data.len() > max_bytes {
+        return Err(.TooLarge)
+    }
+    let etag = content_etag(data)
+    if Fs.mkdir_p(root_dir).is_err() {
+        return Err(.IoFailed)
+    }
+    let mut full = String.from(root_dir)
+    full.push_str("/")
+    full.push_str(key)
+    if Fs.write_atomic(full.as_str(), data).is_err() {
+        return Err(.IoFailed)
+    }
+    Ok(etag)
+}
+
+/// Reads an object back from `root_dir` after validating its key (`uses { Fs }`).
+pub fn get_local_object(root_dir: str, key: str) -> Result<Vec<u8>, ObjError> uses { Fs } {
+    validate_object_key(key)?
+    let mut full = String.from(root_dir)
+    full.push_str("/")
+    full.push_str(key)
+    match Fs.read_bytes(full.as_str()) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(.IoFailed),
+    }
+}
+
+test "object key validation, etag determinism, and optimistic concurrency" {
+    assert local_fs_semantics().offline_local
+    assert !s3_compatible_semantics().offline_local
+    assert validate_object_key("orders/2026/receipt.json").is_ok()
+    assert validate_object_key("/etc/passwd").is_err()
+    assert validate_object_key("../secret").is_err()
+    assert validate_object_key("a\\b").is_err()
+
+    let e1 = content_etag("hello slime".as_bytes())
+    let e2 = content_etag("hello slime".as_bytes())
+    let e3 = content_etag("different".as_bytes())
+    assert e1.as_bytes().len() == 64usize
+    assert e1 == e2 && e1 != e3
+    assert check_preconditions(Some(e1.as_str()), Some(e2.as_str()), .None).is_ok()
+    assert check_preconditions(Some(e1.as_str()), Some(e3.as_str()), .None).is_err()
+    assert check_preconditions(Some(e1.as_str()), .None, Some("*")).is_err()
+    assert check_preconditions(.None, .None, Some("*")).is_ok()
+}

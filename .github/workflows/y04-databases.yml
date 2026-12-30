@@ -1,0 +1,72 @@
+name: Y04 Real Database Integration
+
+on:
+  pull_request:
+    paths:
+      - 'crates/slime-store/**'
+      - 'crates/slime-check/src/t13_t14_t20_t21.rs'
+      - 'packages/db/**'
+      - 'packages/db_sqlite/**'
+      - 'packages/db_postgres/**'
+      - 'packages/cache/**'
+      - 'packages/queue/**'
+      - 'packages/object_store/**'
+      - 'crates/slime-cli/tests/y04_data_apps.rs'
+      - '.github/workflows/y04-databases.yml'
+  workflow_dispatch:
+
+jobs:
+  real-databases:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: slime
+          POSTGRES_PASSWORD: slime_ci_pw
+          POSTGRES_DB: slime_y04
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U slime -d slime_y04"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      mysql:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: slime_ci_pw
+          MARIADB_DATABASE: slime_y04
+          MARIADB_USER: slime
+          MARIADB_PASSWORD: slime_ci_pw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install sqlite3
+        run: sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev
+      - name: Checked queries (46 wrong kinds), byte-by-byte fault sweep, and live SQLite
+        run: cargo test --locked -p slime-store --features drivers -- --nocapture
+      - name: Live PostgreSQL, MariaDB/MySQL, and Redis suites
+        env:
+          SLIME_Y04_PG_URL: postgres://slime:slime_ci_pw@127.0.0.1:5432/slime_y04
+          SLIME_Y04_MYSQL_URL: mysql://slime:slime_ci_pw@127.0.0.1:3306/slime_y04
+          SLIME_Y04_REDIS_URL: redis://127.0.0.1:6379
+        run: cargo test --locked -p slime-store --features drivers --test y04_live_servers -- --ignored --nocapture
