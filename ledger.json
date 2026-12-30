@@ -812,6 +812,16 @@
    "open": "hardware: one integrated and one discrete graphics chip on each of Metal, Vulkan and D3D12",
    "reviewer": "g06-reviewer"
   },
+  "P05": {
+   "at": "2026-12-30T14:55:53Z",
+   "author": "p05-builder",
+   "commit": "cddde5998285036aa9d90880838623171639439f",
+   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar asks for 45/50 top Rust crates without hand-written glue; verified 50/50 rustdoc JSON extracted, bound (0 errors), slime check, and cargo check clean, with 44/50 emitting wrapped APIs (1 wrapped_complete: sha2 own-crate items; 43 wrapped_with_diagnostics; 2,385 items wrapped / 2,266 skipped with R_BIND_* diagnostics) and 6/50 diagnostics_only (3 macro-only: serde_derive, cfg-if, thiserror; 3 cross-crate pub-use re-export facades absent from single-crate rustdoc JSON: serde, clap, futures; note collect_module_items drops missing pub-use target IDs instead of emitting per-item reasons). For owner decision.",
+   "reviewer": "p05-reviewer",
+   "second": "p05-second-reviewer"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -888,25 +898,6 @@
     "crates/slime-vm/src/gpu/eval.rs",
     "docs/v0.1.0/evidence/orders/M01",
     "runtime/gpu-tests"
-   ]
-  },
-  "P05": {
-   "agent": "p05-builder",
-   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
-   "commit": "80c28e709c9ba2c711c6bd0f5f031e95c8ef0891",
-   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
-   "returned": "Administrative SHA refresh: ledger held 7a5dc726 while PR #106 merged cleanly at ecedcf18 from 80694d1a (post-PR-#113 packages/stream_parser/slime.lock sync); please submit 80694d1a so accept passes check_merge cleanly.",
-   "since": "2026-12-30T13:27:44Z",
-   "submitted": "2026-12-30T14:55:31Z",
-   "writes": [
-    "crates/slime-cli/src/cartridge.rs",
-    "crates/slime-cli/src/native_output/rust_wrapper.rs",
-    "crates/slime-cli/tests/rust_reuse.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/rust_bind.rs",
-    "crates/slime-interop/src/rust_emit.rs",
-    "docs/v0.1.0/evidence/orders/P05",
-    "packages/stream_parser"
    ]
   }
  }
