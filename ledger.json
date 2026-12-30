@@ -443,6 +443,18 @@
   }
  },
  "active": {
+  "G04": {
+   "agent": "g04-builder",
+   "branch": "v0.1.0/work/G04-give-wasm-a-complete-execution-path",
+   "since": "2026-12-30T11:56:52Z",
+   "until": "2026-12-30T23:56:52Z",
+   "writes": [
+    "crates/slime-wasm",
+    "docs/v0.1.0/evidence/orders/G04",
+    "runtime/slime-rt-web",
+    "tools/compute-runtime"
+   ]
+  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
